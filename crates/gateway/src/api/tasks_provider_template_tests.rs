@@ -76,16 +76,7 @@ async fn setup(app: &Application) -> (TestState, i64) {
     db::record_seal_key(MAC, &s.bus.agent().unwrap().seal_key(MAC))
         .await
         .unwrap();
-    db::node_settings::set_settings(
-        MAC,
-        &orbit_proto::RoleSettings {
-            task_instances: Some(true),
-            max_concurrent_vms: Some(1),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    opt_in(Some(true)).await;
     report(
         &s,
         MAC,
@@ -198,6 +189,83 @@ async fn provider_template_refuses_ineligible_and_waits_for_a_parked_task(app: A
     let next = todo(&s, project, json!({})).await;
     assert_eq!(start(&s, &next).await.0, StatusCode::ACCEPTED);
     created(&s, 1).await;
+}
+
+async fn opt_in(task_instances: Option<bool>) {
+    db::node_settings::set_settings(
+        MAC,
+        &orbit_proto::RoleSettings {
+            task_instances,
+            max_concurrent_vms: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[laravel::test(app = template_app)]
+async fn provider_template_refuses_a_mac_outside_the_pool_and_leaves_hinted_starts(
+    app: Application,
+) {
+    let (s, project) = setup(&app).await;
+    for task_instances in [None, Some(false)] {
+        opt_in(task_instances).await;
+        let (code, body) = request(&s, "mac-base").await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "node.busy");
+    }
+    assert_eq!(
+        count("SELECT COUNT(*) FROM operations WHERE params LIKE '%provider_template%'").await,
+        0
+    );
+    // The Project's node hint still starts its tasks there.
+    let task = todo(&s, project, json!({})).await;
+    assert_eq!(start(&s, &task).await.0, StatusCode::ACCEPTED);
+    created(&s, 1).await;
+}
+
+#[laravel::test(app = template_app)]
+async fn provider_template_wait_ends_when_the_mac_opts_out(app: Application) {
+    let (s, project) = setup(&app).await;
+    let [first, earlier, later] = [
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+    ];
+    running(&s, &first, 901).await;
+    begin(&app, &s, &earlier).await;
+    let id = refresh(&s, "mac-base").await;
+    begin(&app, &s, &later).await;
+    queued_at(&s, &later, 2).await;
+    assert_eq!(status(&id).await, "queued");
+    let (code, body) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/nodes/{MAC}/settings"),
+        Some(json!({"task_instances": false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let done = finished(&s, &id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
+    assert_eq!(
+        db::get_operation(id.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .error_code
+            .as_deref(),
+        Some("provider_template.unavailable")
+    );
+    // The hinted starts go on in order, the later one included.
+    assert_eq!(set_cap(&s, json!(2)).await.0, StatusCode::OK);
+    created(&s, 1).await;
+    assert_eq!(Some(ordered(&s, 0)), reserved(&earlier["id"]).await);
+    cancel(&app, &s, &first).await;
+    created(&s, 2).await;
+    assert_eq!(Some(ordered(&s, 1)), reserved(&later["id"]).await);
 }
 
 #[laravel::test(app = template_app)]

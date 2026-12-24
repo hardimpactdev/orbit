@@ -1272,63 +1272,77 @@ async fn maintenance_held(host: &str) -> Result<bool> {
     .unwrap_or(false))
 }
 
-/// Whether a template refresh holds any Mac. Only one does at a time.
-async fn refresh_held() -> Result<bool> {
-    Ok(sql("SELECT EXISTS(SELECT 1 FROM operations
-        WHERE kind = 'node.converge' AND status = 'running'
-        AND json_type(params, '$.provider_template') = 'object')")?
-    .scalar()
+/// The templates of the Macs a template refresh holds: what each reports, and the one it refreshes,
+/// which its report can miss while the Mac swaps it.
+async fn held_templates(nodes: &[NodeFacts]) -> Result<Vec<String>> {
+    let mut templates = Vec::new();
+    for held in sql(
+        "SELECT node, json_extract(params, '$.provider_template.name') FROM operations
+         WHERE kind = 'node.converge' AND status = 'running'
+           AND json_type(params, '$.provider_template') = 'object'",
+    )?
+    .select()
     .await?
-    .unwrap_or(false))
+    {
+        let host: String = held.try_get(0)?;
+        templates.push(held.try_get(1)?);
+        if let Some(node) = nodes.iter().find(|node| node.name == host) {
+            templates.extend(node.vm_templates.iter().cloned());
+        }
+    }
+    Ok(templates)
 }
 
-/// The queued template refreshes as Mac FIFO entries: when each was requested and its Mac. A later
-/// start may not take that Mac, as it may not take one an older start can use. While another
-/// refresh holds a Mac none can take its turn, so they keep nothing from later starts.
-pub(crate) async fn refresh_waiters() -> Result<Vec<(String, String)>> {
-    if refresh_held().await? {
+/// The Macs that template refreshes queued before `at` keep from a start of `runner` queued at `at`,
+/// as an older start does. Once a held Mac serves the same template, they keep nothing from it:
+/// their Macs share its work, so they wait for that refresh to end ([`provider_template_turn`]).
+pub(crate) async fn refreshes_ahead(
+    runner: &Runner,
+    nodes: &[NodeFacts],
+    at: &str,
+) -> Result<Vec<String>> {
+    if held_templates(nodes).await?.contains(&runner.vm_template) {
         return Ok(Vec::new());
     }
-    sql("SELECT created_at, node FROM operations
-         WHERE kind = 'node.converge' AND status = 'queued'
-           AND json_type(params, '$.provider_template') = 'object'
-         ORDER BY created_at, rowid")?
+    sql("SELECT DISTINCT node FROM operations
+         WHERE kind = 'node.converge' AND status = 'queued' AND created_at < ?1
+           AND json_type(params, '$.provider_template') = 'object'")?
+    .bind(at)
     .select()
     .await?
     .iter()
-    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .map(|r| r.try_get(0).map_err(Error::from))
     .collect()
 }
 
-/// The Macs that queued template refreshes requested before `at` keep from a start queued at `at`.
-pub(crate) fn refreshes_before(refreshes: &[(String, String)], at: &str) -> Vec<String> {
-    refreshes
-        .iter()
-        .filter(|(since, _)| since.as_str() < at)
-        .map(|(_, node)| node.clone())
-        .collect()
+/// Whether a refresh of `template` can run on `node` as it is now.
+fn refreshable(node: &NodeFacts, template: &str) -> bool {
+    node.online && node.in_mac_task_pool() && node.vm_templates.iter().any(|name| name == template)
 }
 
 /// Called inside the Gateway transaction that claims a queued template refresh. Its turn comes
-/// when no other refresh holds a Mac and no start queued before it can use `node`. From then on
-/// `node` takes no new task, while its running and parked tasks continue.
+/// when no start or refresh queued before it can use `node`, and no refresh holds a Mac that
+/// shares a template with `node`: one of the Macs that can run a task stays available. From then
+/// on `node` takes no new task, while its running and parked tasks continue.
 pub(crate) async fn provider_template_turn(
     node: &NodeFacts,
+    nodes: &[NodeFacts],
     template: &str,
     operation: &str,
 ) -> orbit_extension::HostResult<bool> {
-    let target = Runner {
-        hint_node: None,
-        vm_template: template.to_owned(),
-    };
-    if !target.accepts(node)
-        || node.max_concurrent_vms > orbit_proto::role_settings::MAX_CONCURRENT_VMS_LIMIT
-        || refresh_held().await?
-    {
+    if !refreshable(node, template) || maintenance_held(&node.name).await? {
         return Ok(false);
     }
-    let Some(since) = sql("SELECT created_at FROM operations
-         WHERE id = ?1 AND node = ?2 AND kind = 'node.converge' AND status = 'queued'")?
+    let held = held_templates(nodes).await?;
+    if node.vm_templates.iter().any(|name| held.contains(name)) {
+        return Ok(false);
+    }
+    let Some(since) = sql("SELECT o.created_at FROM operations o
+         WHERE o.id = ?1 AND o.node = ?2 AND o.kind = 'node.converge' AND o.status = 'queued'
+           AND NOT EXISTS (SELECT 1 FROM operations older
+               WHERE older.node = o.node AND older.kind = 'node.converge' AND older.status = 'queued'
+                 AND json_type(older.params, '$.provider_template') = 'object'
+                 AND (older.created_at, older.rowid) < (o.created_at, o.rowid))")?
     .bind(operation)
     .bind(&node.name)
     .scalar::<String>()
@@ -1338,10 +1352,7 @@ pub(crate) async fn provider_template_turn(
         return Ok(false);
     };
     Ok(!mac_waiters().await?.iter().any(|(_, queued, runner)| {
-        queued < &since
-            && runner
-                .as_ref()
-                .is_some_and(|r| r.hint_node.as_ref() == Some(&node.name) || r.accepts(node))
+        queued < &since && runner.as_ref().is_some_and(|r| r.accepts(node))
     }))
 }
 
@@ -1352,14 +1363,7 @@ pub(crate) async fn provider_template_idle(
     node: &NodeFacts,
     template: &str,
 ) -> orbit_extension::HostResult<bool> {
-    let target = Runner {
-        hint_node: None,
-        vm_template: template.to_owned(),
-    };
-    if !target.accepts(node)
-        || node.max_concurrent_vms > orbit_proto::role_settings::MAX_CONCURRENT_VMS_LIMIT
-        || node.task_vm_count != 0
-    {
+    if !refreshable(node, template) || node.task_vm_count != 0 {
         return Ok(false);
     }
     let busy = sql(
@@ -1427,7 +1431,19 @@ pub(crate) async fn take_slot(task: i64, host: &str, now: DateTime<Utc>) -> Resu
     Ok(())
 }
 
-/// Move an uncreated VM to another free Mac under the same attempt fence.
+/// The task's place in the Mac FIFO; `now` when it has none yet.
+async fn queued_since(task: i64, now: DateTime<Utc>) -> Result<String> {
+    Ok(
+        sql("SELECT queued_at FROM task_instances WHERE task_id = ?1 AND queued_at IS NOT NULL")?
+            .bind(task)
+            .scalar::<String>()
+            .await?
+            .unwrap_or_else(|| ts(now)),
+    )
+}
+
+/// Move an uncreated VM to another free Mac under the same attempt fence. It may not take a Mac
+/// from a template refresh queued before it.
 pub(crate) async fn spillover(
     task: i64,
     runner: &Runner,
@@ -1435,7 +1451,9 @@ pub(crate) async fn spillover(
     excluded: &[String],
     now: DateTime<Utc>,
 ) -> Result<Option<String>> {
-    let Some(node) = select_mac_task_placement(runner, nodes, excluded).await? else {
+    let mut excluded = excluded.to_vec();
+    excluded.extend(refreshes_ahead(runner, nodes, &queued_since(task, now).await?).await?);
+    let Some(node) = select_mac_task_placement(runner, nodes, &excluded).await? else {
         return Ok(None);
     };
     take_slot(task, node, now).await?;
@@ -1498,12 +1516,7 @@ pub(crate) async fn admit(
     {
         return Ok(Admission::Slot(host));
     }
-    let at =
-        sql("SELECT queued_at FROM task_instances WHERE task_id = ?1 AND queued_at IS NOT NULL")?
-            .bind(task)
-            .scalar::<String>()
-            .await?
-            .unwrap_or_else(|| ts(now));
+    let at = queued_since(task, now).await?;
     let waiters = mac_waiters().await?;
     let ahead = waiters
         .iter()
@@ -1518,7 +1531,7 @@ pub(crate) async fn admit(
         })
         .map(|node| node.name.clone())
         .collect::<Vec<_>>();
-    reserved.extend(refreshes_before(&refresh_waiters().await?, &at));
+    reserved.extend(refreshes_ahead(runner, nodes, &at).await?);
     if let Some(host) = select_mac_task_placement(runner, nodes, &reserved).await? {
         take_slot(task, host, now).await?;
         return Ok(Admission::Slot(host.to_owned()));

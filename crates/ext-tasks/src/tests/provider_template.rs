@@ -29,15 +29,32 @@ fn at(seconds: i64) -> DateTime<Utc> {
 
 /// The Gateway records a refresh request as this queued Operation: its place in the Mac FIFO.
 async fn request(node: &str, id: &str, seconds: i64) {
+    request_template(node, "base", id, seconds).await;
+}
+
+async fn request_template(node: &str, template: &str, id: &str, seconds: i64) {
     store::sql("INSERT INTO operations (id, node, kind, status, params, created_at)
-        VALUES (?1, ?2, 'node.converge', 'queued', '{\"provider_template\":{\"name\":\"base\"}}', ?3)")
-        .unwrap().bind(id).bind(node).bind(store::ts(at(seconds))).statement().await.unwrap();
+        VALUES (?1, ?2, 'node.converge', 'queued', json_object('provider_template', json_object('name', ?4)), ?3)")
+        .unwrap().bind(id).bind(node).bind(store::ts(at(seconds))).bind(template).statement().await.unwrap();
+}
+
+async fn turn(node: &NodeFacts, id: &str) -> bool {
+    turn_among(std::slice::from_ref(node), &node.name, id).await
 }
 
 /// The Gateway claims the turn in this same check-and-claim transaction.
-async fn turn(node: &NodeFacts, id: &str) -> bool {
+async fn turn_among(nodes: &[NodeFacts], node: &str, id: &str) -> bool {
+    let node = nodes.iter().find(|facts| facts.name == node).unwrap();
     tasks::transaction(async {
-        if !provider_template_turn(node, "base", id).await? {
+        let template = store::sql(
+            "SELECT json_extract(params, '$.provider_template.name') FROM operations WHERE id = ?1",
+        )?
+        .bind(id)
+        .scalar::<String>()
+        .await
+        .map_err(database_error)?
+        .unwrap();
+        if !provider_template_turn(node, nodes, &template, id).await? {
             return Ok(false);
         }
         store::sql("UPDATE operations SET status = 'running' WHERE id = ?1")?
@@ -51,6 +68,22 @@ async fn turn(node: &NodeFacts, id: &str) -> bool {
     .unwrap()
 }
 
+/// A requested task whose own runner names `template`, and `node` as its hint.
+async fn requested_on(node: Option<&str>, template: &str) -> (i64, runner::Runner) {
+    let task = requested(1).await;
+    store::sql("UPDATE tasks SET runner_node = ?2, runner_template = ?3 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(node)
+        .bind(template)
+        .statement()
+        .await
+        .unwrap();
+    let runner =
+        runner::Runner::from_columns(node.map(str::to_owned), Some(template.to_owned())).unwrap();
+    (task, runner)
+}
+
 async fn settle(id: &str, status: &str) {
     store::sql("UPDATE operations SET status = ?2 WHERE id = ?1")
         .unwrap()
@@ -62,7 +95,16 @@ async fn settle(id: &str, status: &str) {
 }
 
 async fn admit(task: i64, nodes: &[NodeFacts], seconds: i64) -> Admission {
-    tasks::transaction(async { Ok(store::admit(task, &runner(), nodes, at(seconds)).await?) })
+    admit_on(task, &runner(), nodes, seconds).await
+}
+
+async fn admit_on(
+    task: i64,
+    runner: &runner::Runner,
+    nodes: &[NodeFacts],
+    seconds: i64,
+) -> Admission {
+    tasks::transaction(async { Ok(store::admit(task, runner, nodes, at(seconds)).await?) })
         .await
         .unwrap()
 }
@@ -190,9 +232,9 @@ async fn provider_template_holds_one_mac_while_another_keeps_taking_tasks(_app: 
     let nodes = [node.clone(), other.clone()];
     request("nick", "first", 0).await;
     request("studio", "second", 1).await;
-    assert!(turn(&node, "first").await);
+    assert!(turn_among(&nodes, "nick", "first").await);
     // Only one Mac is held at a time, and the waiting one keeps nothing from later starts.
-    assert!(!turn(&other, "second").await);
+    assert!(!turn_among(&nodes, "studio", "second").await);
     let task = requested(1).await;
     assert_eq!(
         admit(task, &nodes, 2).await,
@@ -206,7 +248,7 @@ async fn provider_template_holds_one_mac_while_another_keeps_taking_tasks(_app: 
     );
     // A failed refresh frees its Mac at once; the next one takes its turn.
     settle("first", "failed").await;
-    assert!(turn(&other, "second").await);
+    assert!(turn_among(&nodes, "studio", "second").await);
     let next_task = requested(1).await;
     assert_eq!(
         admit(next_task, &nodes, 3).await,
@@ -218,37 +260,142 @@ async fn provider_template_holds_one_mac_while_another_keeps_taking_tasks(_app: 
 }
 
 #[laravel::test(app = app)]
-async fn provider_template_turn_waits_for_hinted_and_older_requests_only(_app: Application) {
+async fn provider_template_passes_an_older_start_its_mac_cannot_run(_app: Application) {
     let node = fixture().await;
+    let nodes = std::slice::from_ref(&node);
+    // The hint names this Mac, but its report lacks the template: the start waits for that report.
+    let (missing, hint) = requested_on(Some("nick"), "missing").await;
+    assert_eq!(
+        admit_on(missing, &hint, nodes, 1).await,
+        Admission::Queued { position: 1 }
+    );
+    request("nick", "refresh", 2).await;
+    let later = requested(1).await;
+    assert_eq!(
+        admit(later, nodes, 3).await,
+        Admission::Queued { position: 2 }
+    );
+    assert_eq!(next(nodes).await, None);
+    assert!(turn(&node, "refresh").await);
+    assert!(idle(&node).await);
+    settle("refresh", "succeeded").await;
+    assert_eq!(next(nodes).await, Some(later));
+    // It kept its place, and starts once the Mac reports the template.
+    finish(later).await;
+    assert_eq!(next(nodes).await, None);
+    let reported = NodeFacts {
+        vm_templates: vec!["base".into(), "missing".into()],
+        ..node
+    };
+    assert_eq!(next(&[reported]).await, Some(missing));
+}
+
+#[laravel::test(app = app)]
+async fn provider_template_refreshes_of_one_mac_keep_their_order(_app: Application) {
+    let node = NodeFacts {
+        vm_templates: vec!["base".into(), "other".into()],
+        ..fixture().await
+    };
     let nodes = std::slice::from_ref(&node);
     let busy = requested(1).await;
     assert_eq!(admit(busy, nodes, 0).await, Admission::Slot("nick".into()));
-    // A legacy hint for another template is an earlier request for this Mac.
-    store::sql("UPDATE task_project_runners SET node = 'nick', vm_template = 'other'")
-        .unwrap()
-        .statement()
-        .await
-        .unwrap();
-    let hinted = requested(1).await;
-    let hint = runner::Runner::from_columns(Some("nick".into()), Some("other".into())).unwrap();
-    assert!(matches!(
-        tasks::transaction(async { Ok(store::admit(hinted, &hint, nodes, at(1)).await?) })
-            .await
-            .unwrap(),
-        Admission::Queued { .. }
-    ));
-    request("nick", "refresh", 2).await;
-    assert!(!turn(&node, "refresh").await);
-    store::sql("UPDATE task_project_runners SET node = 'studio'")
-        .unwrap()
-        .statement()
-        .await
-        .unwrap();
-    assert!(
-        !provider_template_turn(&node, "missing", "refresh")
-            .await
-            .unwrap()
+    let start = requested(1).await;
+    assert_eq!(
+        admit(start, nodes, 1).await,
+        Admission::Queued { position: 1 }
     );
+    request("nick", "older", 2).await;
+    request_template("nick", "other", "newer", 3).await;
+    finish(busy).await;
+    // Both wait only for this start. Once it has its slot, checking first wins the newer nothing.
+    assert_eq!(next(nodes).await, Some(start));
+    assert!(!turn(&node, "newer").await);
+    assert!(turn(&node, "older").await);
+    assert!(!turn(&node, "newer").await);
+    settle("older", "failed").await;
+    assert!(turn(&node, "newer").await);
+}
+
+#[laravel::test(app = app)]
+async fn provider_template_keeps_its_place_on_a_mac_that_shares_no_held_work(_app: Application) {
+    let node = fixture().await;
+    let studio = NodeFacts {
+        name: "studio".into(),
+        vm_templates: vec!["other".into()],
+        ..node.clone()
+    };
+    let nodes = [node, studio];
+    let long = requested(1).await;
+    assert_eq!(admit(long, &nodes, 0).await, Admission::Slot("nick".into()));
+    request("nick", "first", 1).await;
+    assert!(turn_among(&nodes, "nick", "first").await);
+    // nick drains a long task and cannot run `other`: studio's refresh still goes before this start.
+    request_template("studio", "other", "second", 2).await;
+    let (later, other) = requested_on(None, "other").await;
+    assert_eq!(
+        admit_on(later, &other, &nodes, 3).await,
+        Admission::Queued { position: 1 }
+    );
+    assert_eq!(next(&nodes).await, None);
+    // No task can use both Macs, so studio need not wait for nick either.
+    assert!(turn_among(&nodes, "studio", "second").await);
+    settle("second", "succeeded").await;
+    assert_eq!(next(&nodes).await, Some(later));
+}
+
+#[laravel::test(app = app)]
+async fn provider_template_yields_only_shared_work_while_another_mac_is_held(_app: Application) {
+    let node = fixture().await;
+    let studio = NodeFacts {
+        name: "studio".into(),
+        vm_templates: vec!["base".into(), "other".into()],
+        max_concurrent_vms: 2,
+        ..node.clone()
+    };
+    let nodes = [node, studio];
+    request("nick", "first", 0).await;
+    assert!(turn_among(&nodes, "nick", "first").await);
+    request("studio", "second", 1).await;
+    // Both Macs run `base`, so studio stays available for it and its refresh waits.
+    assert!(!turn_among(&nodes, "studio", "second").await);
+    let shared = requested(1).await;
+    assert_eq!(
+        admit(shared, &nodes, 2).await,
+        Admission::Slot("studio".into())
+    );
+    // Only studio runs `other`: that start keeps its place behind the refresh despite the free slot.
+    let (only, other) = requested_on(None, "other").await;
+    assert_eq!(
+        admit_on(only, &other, &nodes, 3).await,
+        Admission::Queued { position: 1 }
+    );
+    assert_eq!(next(&nodes).await, None);
+    settle("first", "succeeded").await;
+    assert!(turn_among(&nodes, "studio", "second").await);
+    settle("second", "succeeded").await;
+    assert_eq!(next(&nodes).await, Some(only));
+}
+
+#[laravel::test(app = app)]
+async fn provider_template_ignores_stale_records_and_waits_for_open_mac_work(_app: Application) {
+    let node = fixture().await;
+    request("nick", "refresh", 2).await;
+    for ineligible in [
+        NodeFacts {
+            vm_templates: vec!["missing".into()],
+            ..node.clone()
+        },
+        NodeFacts {
+            task_instances: None,
+            ..node.clone()
+        },
+        NodeFacts {
+            online: false,
+            ..node.clone()
+        },
+    ] {
+        assert!(!turn(&ineligible, "refresh").await);
+    }
     // Stale refreshes and CLI installs claim nothing.
     store::sql(
         "INSERT INTO operations (id, node, kind, status, params, created_at) VALUES
@@ -262,7 +409,6 @@ async fn provider_template_turn_waits_for_hinted_and_older_requests_only(_app: A
     assert!(turn(&node, "refresh").await);
     assert!(!turn(&node, "refresh").await);
     // Open Mac work keeps a held refresh from being sent.
-    finish(busy).await;
     store::sql("INSERT INTO operations (id, node, kind, status, params) VALUES ('live','nick','instance.wake','running','{}')")
         .unwrap().statement().await.unwrap();
     assert!(!idle(&node).await);

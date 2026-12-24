@@ -357,7 +357,7 @@ cases:
     batch: enrolled-nodes
     covers: [refused, provider-template]
     summary: >-
-      A template refresh names a single VM template without roles or full, and only an online task Mac that reports
+      A template refresh names a single VM template without roles or full, and only an online Mac in the task pool that reports
       it can queue one: a Linux node answers 409 node.busy and no Operation waits.
     act:
       - api:

@@ -280,7 +280,7 @@ async fn admit_provider_template(
     let ineligible = || {
         ApiError::conflict(
             "node.busy",
-            "Provider refresh requires an online task Mac that reports this template.",
+            "Provider refresh requires an online Mac with task_instances on that reports this template.",
         )
     };
     let record = db::get_node(node)
@@ -296,7 +296,11 @@ async fn admit_provider_template(
         return Err(ineligible());
     }
     let host = laravel::resolve::<dyn orbit_extension::Host>().await?;
-    let facts = host.node(node).await?.ok_or_else(ineligible)?;
+    let facts = host
+        .node(node)
+        .await?
+        .filter(orbit_extension::NodeFacts::in_mac_task_pool)
+        .ok_or_else(ineligible)?;
     let target = orbit_proto::provider_template::Target {
         node: node.to_owned(),
         name: name.to_owned(),
@@ -1332,6 +1336,44 @@ mod tests {
             running.status = db::Status::Succeeded;
             running.finished_at = Some(Utc::now());
             db::finish_operation(&running).await.unwrap();
+        }
+    }
+
+    /// A converge that waits behind a deploy already owns its node: only a waiting template refresh does not.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_converge_queued_behind_a_deploy_refuses_a_duplicate(app: Application) {
+        let state = state(&app).await;
+        for (name, uri, body) in [
+            ("n1", "/api/v1/nodes/n1/converge", None),
+            (
+                "n2",
+                "/api/v1/nodes/converge",
+                Some(json!({"nodes": ["n2"]})),
+            ),
+        ] {
+            node(name, &[("app-dev", "active")]).await;
+            let deploy = crate::operations::record(
+                name,
+                crate::operations::kinds::instances::DEPLOY,
+                json!({"instance_id": 1}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(deploy.status, db::Status::Running);
+            let (status, queued) = post(&state, uri, body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+            assert_eq!(queued["data"]["status"], "queued", "{queued}");
+            for (uri, body) in [
+                (format!("/api/v1/nodes/{name}/converge"), None),
+                (
+                    "/api/v1/nodes/converge".to_owned(),
+                    Some(json!({"nodes": [name]})),
+                ),
+            ] {
+                let (status, refused) = post(&state, &uri, body).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{uri}: {refused}");
+                assert_eq!(refused["error"]["code"], "operation.target_busy");
+            }
         }
     }
 

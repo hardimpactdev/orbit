@@ -31,6 +31,14 @@ pub(crate) fn reported(state: &AppState, node: &str, name: &str) -> bool {
             .is_some_and(|report| report.vm_templates.iter().filter(|n| *n == name).count() == 1)
 }
 
+/// The online Mac's last report no longer names the template exactly once. Without a report, such
+/// as right after a Hub start, nothing is known yet.
+fn withdrawn(state: &AppState, node: &str, name: &str) -> bool {
+    state.presence.is_online(node)
+        && state.node_states.reported(node).is_some()
+        && !reported(state, node, name)
+}
+
 pub(crate) fn stopped(state: &AppState, node: &str, name: &str) -> bool {
     reported(state, node, name)
         && state
@@ -75,24 +83,35 @@ async fn pool_check(
             return Ok(true);
         }
         let host = laravel::resolve::<dyn orbit_extension::Host>().await?;
-        let (Some(facts), Some(pool), true) = (
-            host.node(&target.node).await?,
+        let nodes = host.mac_task_nodes().await?;
+        // A Mac that can no longer be refreshed ends the wait, or it would keep its place ahead of
+        // later tasks for good.
+        let (Some(facts), Some(pool), true, false) = (
+            nodes
+                .iter()
+                .find(|node| node.name == target.node && node.in_mac_task_pool()),
             crate::extensions::registry().find("tasks"),
             db::extensions::is_enabled("tasks").await?,
+            withdrawn(state, &target.node, &target.name),
         ) else {
             return Err(crate::api::ApiError::conflict(
                 "provider_template.unavailable",
-                "The Mac left the task pool before its template refresh.",
+                "The Mac left the task pool or no longer reports the template.",
             ));
         };
         if turn {
-            return Ok(status == Some(Status::Queued)
+            let claimed = status == Some(Status::Queued)
                 && pool
-                    .provider_template_turn(&facts, &target.name, &id.to_string())
+                    .provider_template_turn(facts, &nodes, &target.name, &id.to_string())
                     .await?
-                && db::claim_operation_in_tx(id).await?);
+                && db::claim_operation_in_tx(id).await?;
+            if claimed {
+                // Later tasks may now use the Macs that share this one's work.
+                orbit_gateway_core::extensions::vm_capacity_raised(&target.node).await?;
+            }
+            return Ok(claimed);
         }
-        Ok(pool.provider_template_idle(&facts, &target.name).await?
+        Ok(pool.provider_template_idle(facts, &target.name).await?
             && stopped(state, &target.node, &target.name))
     })
     .await

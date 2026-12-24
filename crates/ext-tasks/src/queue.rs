@@ -180,7 +180,6 @@ pub(crate) async fn take_next(
     tried: &[i64],
     now: DateTime<Utc>,
 ) -> HostResult<Option<i64>> {
-    let refreshes = store::refresh_waiters().await?;
     for (task, queued, runner) in store::mac_waiters().await? {
         if tried.contains(&task) {
             continue;
@@ -191,7 +190,7 @@ pub(crate) async fn take_next(
         }
         if let Some(runner) = runner {
             // A template refresh requested earlier goes first on its Mac.
-            let excluded = store::refreshes_before(&refreshes, &queued);
+            let excluded = store::refreshes_ahead(&runner, nodes, &queued).await?;
             let Some(host) = store::select_mac_task_placement(&runner, nodes, &excluded).await?
             else {
                 continue;
