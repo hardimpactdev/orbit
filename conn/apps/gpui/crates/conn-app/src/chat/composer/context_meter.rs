@@ -10,9 +10,9 @@ use std::time::Duration;
 use conn_theme::Tokens;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathBuilder, Role, StatefulInteractiveElement as _, Styled as _, canvas,
-    div, point, px,
+    Anchor, AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathBuilder, Role, StatefulInteractiveElement as _, Styled as _, anchored,
+    canvas, div, point, px,
 };
 
 use super::super::cards::outline_button_surface;
@@ -31,6 +31,8 @@ const RING_VIEWBOX: f32 = 24.0;
 const RING_SIZE_PX: f32 = 16.0;
 /// Button size (`size-7`).
 const BUTTON_SIZE_PX: f32 = 28.0;
+/// The least space the details popover keeps from the window's edges.
+const POPOVER_WINDOW_MARGIN_PX: f32 = 8.0;
 /// Line segments used to approximate the ring.
 const RING_SEGMENTS: usize = 72;
 
@@ -394,6 +396,7 @@ pub(super) fn render_context_meter(
     let mut slot = div().relative().flex_none().child(
         div()
             .id("composer-context-meter")
+            .test_support()
             .a11y_button("composer.context-meter", aria)
             .flex()
             .items_center()
@@ -415,35 +418,46 @@ pub(super) fn render_context_meter(
     if open {
         slot = slot.child(
             conn_ui::overlay::deferred(
-                // The 6px gap is padding of the hover area, so the pointer can cross it from the
-                // trigger to the popover without leaving both.
-                div()
-                    .id("composer-context-meter-hover-area")
-                    .absolute()
-                    .bottom_full()
-                    .right_0()
-                    .pb(px(6.0))
-                    .on_hover(cx.listener(move |composer, hovered: &bool, _, cx| {
-                        composer.meter_popover_hover(*hovered, close_delay, cx);
-                    }))
-                    .on_mouse_down_out(cx.listener(|composer, _, _, cx| {
-                        composer.meter_press_outside(cx);
-                    }))
-                    .child(
-                        popover_surface("composer-context-meter-popup", tokens)
-                            .a11y_group("composer.context-meter.popover", "Context window details")
-                            .w(px(240.0))
-                            .child(render_popover_body(
-                                usage,
-                                model_display_name,
-                                show_compact,
-                                used_label.as_deref(),
-                                normalized,
-                                usage_color,
-                                tokens,
-                                cx,
-                            )),
-                    ),
+                // Above the meter, its right edge on the meter's, and moved in from the window's
+                // edge when the meter sits too far left for it (a narrow thread with the sidebar
+                // closed). The 6px gap is padding of the hover area, so the pointer can cross it
+                // from the trigger to the popover without leaving both.
+                div().absolute().top_0().right_0().child(
+                    anchored()
+                        .anchor(Anchor::BottomRight)
+                        .snap_to_window_with_margin(px(POPOVER_WINDOW_MARGIN_PX))
+                        .child(
+                            div()
+                                .id("composer-context-meter-hover-area")
+                                .test_support()
+                                .pb(px(6.0))
+                                .on_hover(cx.listener(move |composer, hovered: &bool, _, cx| {
+                                    composer.meter_popover_hover(*hovered, close_delay, cx);
+                                }))
+                                .on_mouse_down_out(cx.listener(|composer, _, _, cx| {
+                                    composer.meter_press_outside(cx);
+                                }))
+                                .child(
+                                    popover_surface("composer-context-meter-popup", tokens)
+                                        .test_support()
+                                        .a11y_group(
+                                            "composer.context-meter.popover",
+                                            "Context window details",
+                                        )
+                                        .w(px(240.0))
+                                        .child(render_popover_body(
+                                            usage,
+                                            model_display_name,
+                                            show_compact,
+                                            used_label.as_deref(),
+                                            normalized,
+                                            usage_color,
+                                            tokens,
+                                            cx,
+                                        )),
+                                ),
+                        ),
+                ),
             )
             .with_priority(3),
         );

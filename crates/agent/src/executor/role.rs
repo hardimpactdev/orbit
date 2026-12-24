@@ -90,6 +90,22 @@ pub(crate) fn parse_station(
     }
 }
 
+/// Parses optional `params.provider_clis`: the provider CLI releases the Hub approved. The error never echoes a URL.
+pub(crate) fn parse_provider_clis(
+    params: &Value,
+) -> Result<Option<orbit_proto::provider_cli::ApprovedSet>, String> {
+    match params.get("provider_clis") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => {
+            let set = orbit_proto::provider_cli::ApprovedSet::deserialize(val)
+                .map_err(|_| "invalid provider_clis: expected the four known CLIs".to_owned())?;
+            set.validate()
+                .map_err(|e| format!("invalid provider_clis: {e}"))?;
+            Ok(Some(set))
+        }
+    }
+}
+
 /// Parses optional `params.nats`: the broker config the Hub sends the `nats` node in its sealed orders. The error never
 /// echoes the payload, which holds the WebSocket leaf's private key.
 pub(crate) fn parse_broker(
@@ -261,11 +277,13 @@ fn add_with(
     let runtimes = parse_runtimes(params)?;
     let station = parse_station(params)?;
     let broker = parse_broker(params)?;
+    let provider_clis = parse_provider_clis(params)?;
     let _lock = lock(&ctx.roles)?;
     let s = resolve_settings(&ctx.roles, requested)?
         .with_runtimes(runtimes)?
         .with_pki(pki)?
         .with_broker(broker)?
+        .with_provider_clis(provider_clis)?
         .effective();
     let plan_settings = match &station {
         Some(pin) => s.with_station_pin(pin),
@@ -286,7 +304,18 @@ fn add_with(
         }
         report
     } else {
-        apply(&plan_settings, role, &plan, &mut roles::Run::default())?
+        let mut run = roles::Run::default();
+        let report = apply(&plan_settings, role, &plan, &mut run)?;
+        // A CLI that did not install is reported by the node, never as done; the role's other steps stand.
+        if run.provider_failure.is_some() {
+            orbit_agent::provider_cli::record_outcome(
+                std::path::Path::new(&s.state),
+                Some(orbit_proto::provider_cli::INSTALL_FAILED),
+            )?;
+        } else if s.provider_clis.is_some() && matches!(role, "app-dev" | "app-prod") {
+            orbit_agent::provider_cli::record_outcome(std::path::Path::new(&s.state), None)?;
+        }
+        report
     };
     if role == "app-dev"
         && let Some(pin) = &station

@@ -392,6 +392,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         runtimes: Option<&'a str>,
         station: Option<&'a str>,
         station_observation: Option<&'a orbit_proto::station::StationObservation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_clis: Option<&'a orbit_proto::provider_cli::Report>,
         bridge_address: Option<&'a str>,
         firewall: Option<FirewallState>,
         wireguard_peer: Option<&'a orbit_proto::state::WireGuardPeerState>,
@@ -429,6 +431,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         runtimes,
         station,
         station_observation,
+        provider_clis,
         bridge_address,
         firewall,
         wireguard_peer,
@@ -475,6 +478,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         runtimes: runtimes.as_deref(),
         station: station.as_deref(),
         station_observation: station_observation.as_ref(),
+        provider_clis: provider_clis.as_ref(),
         bridge_address: bridge_address.as_deref(),
         firewall: *firewall,
         wireguard_peer: wireguard_peer.as_ref(),
@@ -946,6 +950,10 @@ pub struct Desired {
     pub station: Option<String>,
     /// Archive SHA-256 of that same pin for the independent host service.
     pub host_station: Option<String>,
+    /// The provider CLI releases every machine that runs CLIs should hold and run ([`approved_provider_clis`]). A
+    /// machine reporting another set needs it: its app roles converge, and a host Conn service gets provider work.
+    /// `None` compares nothing, and neither does an Agent that reports no provider CLIs.
+    pub provider_clis: Option<orbit_proto::provider_cli::ApprovedSet>,
     /// The public Fleet Root CA PEM Linux nodes should trust.
     pub fleet_root_ca: Option<String>,
     /// Gateway transport configuration, when planning a converge.
@@ -964,6 +972,7 @@ impl Default for Desired {
             runtimes: None,
             station: None,
             host_station: None,
+            provider_clis: None,
             fleet_root_ca: None,
             transport_ports: None,
             agent_roles: KnownRoles::default(),
@@ -986,12 +995,22 @@ impl Desired {
     fn role_matches(&self, role: &str, s: &NodeState) -> bool {
         self.settings_match(s)
             && (!APP_ROLES.contains(&role)
-                || runtimes_match(self.runtimes.as_deref(), s.runtimes.as_deref()))
+                || (runtimes_match(self.runtimes.as_deref(), s.runtimes.as_deref())
+                    && !self.provider_clis_outdated(s)))
             && (role != "app-dev"
                 || self
                     .station
                     .as_deref()
                     .is_none_or(|expected| !station_rollout(expected, Some(s)).needs_converge()))
+    }
+
+    /// Whether the node reports provider CLIs and holds a set other than the approved one.
+    #[must_use]
+    pub fn provider_clis_outdated(&self, s: &NodeState) -> bool {
+        match (&self.provider_clis, &s.provider_clis) {
+            (Some(set), Some(report)) => report.approved.as_deref() != Some(set.digest().as_str()),
+            _ => false,
+        }
     }
 
     fn fleet_root_ca_hashes<'a>(
@@ -1011,6 +1030,15 @@ pub fn runtimes_match(desired: Option<&str>, reported: Option<&str>) -> bool {
         (Some(desired), Some(reported)) => desired == reported,
         _ => true,
     }
+}
+
+/// The provider CLI releases the Hub approves for every machine. For now they follow the Core YAML compiled into this
+/// Hub, so a Hub release carries its CLI versions and setting the Hub back sets the machines back.
+#[must_use]
+pub fn approved_provider_clis() -> &'static orbit_proto::provider_cli::ApprovedSet {
+    static SET: std::sync::LazyLock<orbit_proto::provider_cli::ApprovedSet> =
+        std::sync::LazyLock::new(orbit_proto::provider_cli::ApprovedSet::core);
+    &SET
 }
 
 /// The roles whose install serves Instances, and so the node's PHP and Bun minors.
@@ -1205,6 +1233,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option
         runtimes: None,
         station: None,
         host_station: None,
+        provider_clis: Some(approved_provider_clis().clone()),
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
         agent_roles: KnownRoles::default(),
@@ -1329,6 +1358,28 @@ fn compare_items(
             matches: disabled,
             unverifiable: false,
             drift: Vec::new(),
+        });
+    }
+    if let (Some(set), Some(report)) = (
+        &desired.provider_clis,
+        observed.and_then(|state| state.provider_clis.as_ref()),
+    ) {
+        let rollout = report.rollout(set);
+        out.push(Item {
+            family: "host",
+            resource: "provider_clis".into(),
+            expected: "current".into(),
+            observed: Some(
+                match rollout {
+                    orbit_proto::provider_cli::Rollout::Current => "current",
+                    orbit_proto::provider_cli::Rollout::Pending => "pending",
+                    orbit_proto::provider_cli::Rollout::Failed => "failed",
+                }
+                .into(),
+            ),
+            matches: rollout == orbit_proto::provider_cli::Rollout::Current,
+            unverifiable: false,
+            drift: report.failed.iter().cloned().collect(),
         });
     }
     if let Some((expected, observed)) = desired.fleet_root_ca_hashes(observed) {
@@ -1525,9 +1576,15 @@ pub fn plan(
             .as_deref()
             .and_then(|sha| host_station_rollout(sha, reported))
             .is_some_and(StationRollout::needs_converge),
-        provider_cli: reported
-            .and_then(|s| s.station_observation.as_ref())
-            .is_some_and(|o| o.provider_cli_pending),
+        // A host Conn service asks for provider work, or its machine holds another approved set than the Hub's. Its
+        // own report says it has one: the service need not be a Station the Hub can replace.
+        provider_cli: reported.is_some_and(|s| {
+            s.station_observation
+                .as_ref()
+                .is_some_and(|o| o.provider_cli_pending)
+                || (s.provider_clis.as_ref().is_some_and(|r| r.host.is_some())
+                    && desired.provider_clis_outdated(s))
+        }),
         unattended_apt: observed.is_some_and(|s| s.apt_auto_upgrades_disabled == Some(false)),
         fleet_root_ca,
         firewall,
@@ -1594,6 +1651,82 @@ mod tests {
             applied: Some(if in_sync { "p" } else { "q" }.into()),
             drift: vec![],
         }
+    }
+
+    #[test]
+    fn a_machine_holding_another_provider_set_gets_the_approved_one() {
+        use orbit_proto::provider_cli::{INSTALL_FAILED, Report};
+        let approved = approved_provider_clis().clone();
+        let desired = Desired {
+            roles: vec!["app-dev".into(), "database".into()],
+            provider_clis: Some(approved.clone()),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles = BTreeMap::from([
+            ("app-dev".into(), role(true)),
+            ("database".into(), role(true)),
+        ]);
+        // An Agent that reports no provider CLIs predates the approved set: nothing to compare.
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+
+        // An earlier set (a rollback, or a machine that never heard from the Hub) converges the app roles only.
+        let mut earlier = approved.clone();
+        earlier.claude.version = "0.0.1".into();
+        for held in [None, Some(earlier.digest())] {
+            state.provider_clis = Some(Report {
+                approved: held,
+                ..Report::default()
+            });
+            let work = plan(&desired, Some(&state), None, false);
+            assert_eq!(work.roles, ["app-dev"]);
+            assert!(!work.provider_cli);
+        }
+        let current = Report {
+            approved: Some(approved.digest()),
+            active: approved.versions(),
+            failed: None,
+            host: None,
+        };
+        state.provider_clis = Some(current.clone());
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+        let item = |state: &NodeState| {
+            items(&desired, Some(state))
+                .into_iter()
+                .find(|item| item.resource == "provider_clis")
+                .unwrap()
+        };
+        assert!(item(&state).matches);
+
+        // A failed activation is visible on the machine, never as current, and leaves its roles in sync.
+        state.provider_clis = Some(Report {
+            failed: Some(INSTALL_FAILED.into()),
+            ..current
+        });
+        let failed = item(&state);
+        assert_eq!(
+            (failed.observed.as_deref(), failed.matches),
+            (Some("failed"), false)
+        );
+        assert_eq!(failed.drift, [INSTALL_FAILED]);
+        assert!(plan(&desired, Some(&state), None, false).roles.is_empty());
+
+        // A standalone host Conn service holding another set gets provider work without roles.
+        let host_only = Desired {
+            provider_clis: Some(approved),
+            ..Default::default()
+        };
+        state.roles.clear();
+        // It runs outside the Station release tree, so the Station observation names no host.
+        state.provider_clis = Some(Report {
+            approved: Some(earlier.digest()),
+            host: Some(orbit_proto::provider_cli::HostUse::Managed),
+            ..Report::default()
+        });
+        assert!(plan(&host_only, Some(&state), None, false).provider_cli);
+        // Without a service of its own the machine has nothing to refresh, so no such order goes out.
+        state.provider_clis.as_mut().unwrap().host = None;
+        assert!(!plan(&host_only, Some(&state), None, false).provider_cli);
     }
 
     #[test]
@@ -1731,6 +1864,7 @@ mod tests {
 
     fn observed() -> NodeState {
         NodeState {
+            provider_clis: None,
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,

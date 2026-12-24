@@ -4,8 +4,8 @@
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_gateway_operations::Reply;
 use orbit_hub_operations::{InstanceResolution, instance_resolve};
+use orbit_hub_shared_operations::Reply;
 use serde_json::{Value, json};
 
 use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count};
@@ -188,7 +188,7 @@ async fn resolve_answers_alike_over_http_and_mcp(app: Application) {
     assert_eq!(miss.status, StatusCode::NOT_FOUND, "{}", miss.json);
     assert!(matches!(
         instance_resolve::decode(404, &miss.bytes),
-        Ok(Reply::Refusal(code, _)) if *code == orbit_gateway_operations::NOT_FOUND
+        Ok(Reply::Refusal(code, _)) if *code == orbit_hub_shared_operations::NOT_FOUND
     ));
     let (error, text) = tool_call(&app, ADMIN_IP, json!({"domain": "unserved.test"})).await;
     assert!(error);

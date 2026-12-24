@@ -12,6 +12,10 @@ struct Unit {
     implicit: Cell<bool>,
     needs_reload: Cell<bool>,
     failure: Cell<&'static str>,
+    startup: Cell<Duration>,
+    /// What each look after a restart sees first, before the process as it is.
+    early: Cell<&'static [&'static str]>,
+    looks: RefCell<std::collections::VecDeque<&'static str>>,
     calls: RefCell<Vec<String>>,
     endpoints: RefCell<Vec<SocketAddrV4>>,
 }
@@ -50,6 +54,9 @@ impl Unit {
             implicit: Cell::new(false),
             needs_reload: Cell::new(false),
             failure: Cell::new(""),
+            startup: Cell::new(Duration::ZERO),
+            early: Cell::new(&[]),
+            looks: Default::default(),
             calls: Default::default(),
             endpoints: Default::default(),
         };
@@ -60,6 +67,7 @@ impl Unit {
     fn host(&self) -> Host<'_> {
         let mut host = self.fixture.host();
         host.manager = self;
+        host.startup_timeout = self.startup.get();
         let kernel = std::sync::Arc::new(orbit_agent_vpn::fixture::FakeKernel::default());
         kernel.add_link("fixture", Some("wireguard"), &["192.0.2.10/24"]);
         host.vpn.kernel = kernel;
@@ -90,32 +98,31 @@ impl Unit {
             self.current().join("conn-server").canonicalize().unwrap()
         };
         symlink(exe, dir.join("exe")).unwrap();
-        if self.implicit.get() {
-            fs::write(
-                dir.join("cmdline"),
-                b"conn-server\0serve\0--host\x00192.0.2.10\0",
-            )
-            .unwrap();
-            fs::create_dir(dir.join("net")).unwrap();
-            fs::create_dir(dir.join("fd")).unwrap();
-            symlink("socket:[102]", dir.join("fd/4")).unwrap();
-            // The namespace lists an unrelated listener on 3773. Only 3774
-            // belongs to the unit, including after its MainPID changes.
-            fs::write(
-                dir.join("net/tcp"),
-                concat!(
-                    "sl local_address rem_address st\n",
-                    "0: 0A0200C0:0EBD 00000000:0000 0A 0 0 0 0 0 101\n",
-                    "1: 0A0200C0:0EBE 00000000:0000 0A 0 0 0 0 0 102\n",
-                ),
-            )
-            .unwrap();
+        let (args, socket) = if self.implicit.get() {
+            ("", "socket:[102]")
         } else {
-            fs::write(
-                dir.join("cmdline"),
-                b"conn-server\0serve\0--host\x00192.0.2.10\0--port\x003773\0",
-            )
-            .unwrap();
+            ("--port\x003773\0", "socket:[101]")
+        };
+        fs::write(
+            dir.join("cmdline"),
+            format!("conn-server\0serve\0--host\x00192.0.2.10\0{args}"),
+        )
+        .unwrap();
+        fs::create_dir(dir.join("net")).unwrap();
+        fs::create_dir(dir.join("fd")).unwrap();
+        // The namespace lists two listeners. Only one belongs to the unit,
+        // including after its MainPID changes: 3774 when it chose the port.
+        fs::write(
+            dir.join("net/tcp"),
+            concat!(
+                "sl local_address rem_address st\n",
+                "0: 0A0200C0:0EBD 00000000:0000 0A 0 0 0 0 0 101\n",
+                "1: 0A0200C0:0EBE 00000000:0000 0A 0 0 0 0 0 102\n",
+            ),
+        )
+        .unwrap();
+        if self.failure.get() != "taken" {
+            symlink(socket, dir.join("fd/4")).unwrap();
         }
         let runtime = self.host().root;
         let dropin = self.fixture.dir.path().join("system/conn-server.service.d");
@@ -138,6 +145,47 @@ impl Unit {
             )
         };
         fs::write(dir.join("environ"), environment).unwrap();
+    }
+
+    /// The running process as a look during its start may find it.
+    fn starting(&self, service: &Station, state: &str) -> Result<Option<Process>, Unready> {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join(self.pid.get().to_string());
+        let mut account = service.station.account.clone();
+        if state != "gone" {
+            fs::create_dir(&dir).unwrap();
+            let exe = match state {
+                "program" => PathBuf::from("/usr/lib/systemd/systemd-executor"),
+                _ => fs::read_link(self.proc_dir().join("exe")).unwrap(),
+            };
+            symlink(exe, dir.join("exe")).unwrap();
+            for file in ["cmdline", "environ"] {
+                fs::copy(self.proc_dir().join(file), dir.join(file)).unwrap();
+            }
+        }
+        match state {
+            "owner" => account.uid += 1,
+            "listener" => fs::write(
+                dir.join("cmdline"),
+                b"conn-server\0serve\0--port=4999\0--token=synthetic-private\0",
+            )
+            .unwrap(),
+            "PATH" => fs::write(
+                dir.join("environ"),
+                b"PATH=/synthetic-private\0SHELL=/synthetic-private\0",
+            )
+            .unwrap(),
+            _ => {}
+        }
+        let seen = Station::scoped(
+            HostStation {
+                account,
+                ..service.station.clone()
+            },
+            RunAs::Named(None),
+        );
+        let started = self.fixture.process.borrow().started;
+        read_process(&seen, self.pid.get(), started, scratch.path(), false).map(Some)
     }
 
     fn pin(&self, smoke: bool) -> StationPin {
@@ -190,6 +238,39 @@ impl Unit {
             .serve(steps, || self.host().reconcile_station(pin))
     }
 
+    /// Leaves the running process with the environment it had before Orbit managed its CLIs.
+    fn unmanaged(&self) {
+        fs::write(
+            self.proc_dir().join("environ"),
+            b"PATH=/usr/bin:/bin\0SHELL=/bin/bash\0TOKEN=synthetic-private\0",
+        )
+        .unwrap();
+    }
+
+    fn refresh(&self, steps: &[&str]) -> Result<(), &'static str> {
+        self.fixture.serve(steps, || {
+            let host = self.host();
+            let prepared = host
+                .prepare(&mut roles::Run::default(), true, false, false)?
+                .unwrap();
+            host.finish(prepared)
+        })
+    }
+
+    /// The result of `run` and what the agent logged meanwhile.
+    fn logged<T>(&self, run: impl FnOnce() -> T) -> (T, String) {
+        // With a single subscriber, tracing can cache a parallel test's lack of interest
+        // in a warning. Keep both dispatches registered so it checks each thread.
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let log = self.fixture.dir.path().join("events");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(fs::File::create(&log).unwrap())
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, run);
+        (result, fs::read_to_string(log).unwrap())
+    }
+
     fn converge(&self, pin: Option<&StationPin>, steps: &[&str]) -> Value {
         let mut ctx = ctx();
         ctx.roles.state = self.fixture.dir.path().join("state").display().to_string();
@@ -236,7 +317,7 @@ impl Manager for Unit {
         )
     }
 
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
         if service.station.environment_id == "second" {
             assert!(service.user);
         }
@@ -246,9 +327,14 @@ impl Manager for Unit {
         if self.pid.get() == 0 {
             return Ok(None);
         }
+        let state = self.looks.borrow_mut().pop_front();
+        if let Some(state) = state.filter(|state| *state != "ready") {
+            return self.starting(service, state);
+        }
         read_process(
             service,
             self.pid.get(),
+            self.fixture.process.borrow().started,
             &self.fixture.dir.path().join("proc"),
             self.needs_reload.get(),
         )
@@ -266,6 +352,8 @@ impl Manager for Unit {
         }
         assert_eq!(args[1], SYSTEMD_UNIT);
         self.calls.borrow_mut().push(args[0].to_owned());
+        self.looks
+            .replace(self.early.get().iter().copied().collect());
         match (args[0], self.failure.get()) {
             ("try-restart", "restart" | "rollback") => {
                 self.pid.set(0);
@@ -281,7 +369,7 @@ impl Manager for Unit {
                     fs::read_link(self.current()).unwrap(),
                     self.root().join(OLD)
                 );
-                self.pid.set(20);
+                self.pid.set(self.pid.get().max(20));
                 self.start(false);
             }
             _ => panic!("unexpected service control"),
@@ -381,6 +469,174 @@ fn host_station_cutover_restores_exact_link_and_reverifies_even_a_failed_unit() 
             assert_eq!(report.active.as_deref(), Some(OLD));
             assert!(report.healthy && report.outcome == HostStationOutcome::Failed);
         }
+    }
+}
+
+/// What systemd shows between the end of `systemctl` and the start of the service program.
+const STARTING: &[&str] = &["program", "owner", "gone"];
+
+#[test]
+fn host_station_start_waits_for_the_new_process_on_upgrade_and_rollback() {
+    let unit = Unit::new();
+    let pin = unit.pin(true);
+    unit.startup.set(Duration::from_secs(30));
+    unit.early.set(STARTING);
+    // The unit fails at once, so only the previous version is waited for.
+    unit.failure.set("restart");
+    assert_eq!(unit.adopt(&pin, &[IDLE, READY].concat()), Err(RESTART));
+    assert_eq!(*unit.calls.borrow(), ["try-restart", "restart"]);
+    assert!(unit.looks.borrow().is_empty());
+    assert_eq!(
+        fs::read_link(unit.current()).unwrap(),
+        unit.root().join(OLD)
+    );
+
+    // The new version is also not ready while it answers unhealthy, and no answer
+    // counts when the process changed meanwhile.
+    unit.failure.set("");
+    unit.early
+        .set(&["program", "owner", "gone", "ready", "ready", "program"]);
+    let steps = [IDLE, &["env", "unhealthy"], READY, READY].concat();
+    assert_eq!(unit.adopt(&pin, &steps), Ok(()));
+    assert_eq!(unit.calls.borrow().len(), 3);
+    assert_eq!(unit.adopt(&pin, READY), Ok(()));
+    assert_eq!(unit.calls.borrow().len(), 3);
+}
+
+#[test]
+fn host_station_start_rolls_back_a_wrong_program_only_after_the_timeout() {
+    let unit = Unit::new();
+    let pin = unit.pin(true);
+    let timeout = Duration::from_millis(400);
+    unit.startup.set(timeout);
+    unit.failure.set("wrong");
+    let begun = Instant::now();
+    assert_eq!(unit.adopt(&pin, &[IDLE, READY].concat()), Err(IDENTITY));
+    assert!(begun.elapsed() >= timeout);
+    assert_eq!(*unit.calls.borrow(), ["try-restart", "restart"]);
+}
+
+#[test]
+fn host_station_start_never_asks_another_owner_of_the_port() {
+    // The listener would answer as the right, healthy server. Only the socket
+    // is missing from the new process, so no request may follow the idle check.
+    for implicit in [true, false] {
+        let unit = Unit::new();
+        unit.implicit.set(implicit);
+        unit.start(false);
+        let pin = unit.pin(true);
+        unit.failure.set("taken");
+        let (result, events) = unit.logged(|| unit.adopt(&pin, IDLE));
+        assert_eq!(result, Err("conn.host_station_rollback_failed"));
+        assert_eq!(*unit.calls.borrow(), ["try-restart", "restart"]);
+        let check = if implicit { "port" } else { "port owner" };
+        assert_eq!(events.matches(&format!("check=\"{check}\"")).count(), 2);
+
+        // The provider switch gives its session to no other listener either.
+        let unit = Unit::new();
+        unit.implicit.set(implicit);
+        unit.start(false);
+        unit.unmanaged();
+        unit.failure.set("taken");
+        let (result, events) = unit.logged(|| unit.refresh(&ADOPT[..5]));
+        assert_eq!(result, Err(PENDING));
+        assert!(unit.host().pending.exists());
+        let line = format!("step=\"provider refresh\" check=\"{check}\"");
+        assert_eq!(events.matches(&line).count(), 1);
+    }
+}
+
+#[test]
+fn host_station_start_port_owner_reads_both_socket_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    for folder in ["fd", "net"] {
+        fs::create_dir(dir.path().join(folder)).unwrap();
+    }
+    symlink("socket:[7]", dir.path().join("fd/3")).unwrap();
+    let owns = |v4: &[&str], v6: &[&str]| {
+        for (file, rows) in [("net/tcp", v4), ("net/tcp6", v6)] {
+            let rows: String = rows
+                .iter()
+                .map(|row| {
+                    let (at, inode) = row.split_once(' ').unwrap();
+                    format!("0: {at} 0:0 0A 0 0 0 0 0 {inode}\n")
+                })
+                .collect();
+            fs::write(dir.path().join(file), format!("header\n{rows}")).unwrap();
+        }
+        owns_port(dir.path(), "192.0.2.10:3773".parse().unwrap()).unwrap()
+    };
+    let any = format!("{}:0EBD", "0".repeat(32));
+    let mapped = "0000000000000000FFFF00000A0200C0:0EBD";
+    // A socket on the address, on every address, or handed over by systemd.
+    assert!(owns(&["0A0200C0:0EBD 7"], &[]));
+    assert!(owns(&["00000000:0EBD 7"], &[]));
+    assert!(owns(&[], &[&format!("{any} 7")]));
+    assert!(owns(&[], &[&format!("{mapped} 7")]));
+    // Another service may take the same port for IPv6 only.
+    assert!(owns(&["0A0200C0:0EBD 7"], &[&format!("{any} 8")]));
+    // Another owner, another port or address, or an unclear owner.
+    assert!(!owns(&["0A0200C0:0EBD 8"], &[]));
+    assert!(!owns(&["0A0200C0:0EBE 7", "0100007F:0EBD 7"], &[]));
+    assert!(!owns(&["0A0200C0:0EBD 8"], &[&format!("{any} 7")]));
+    assert!(!owns(&[], &[&format!("{any} 8")]));
+    fs::remove_file(dir.path().join("net/tcp6")).unwrap();
+    assert_eq!(
+        owns_port(dir.path(), "192.0.2.10:3773".parse().unwrap()),
+        Ok(false)
+    );
+}
+
+#[test]
+fn host_station_start_rejected_provider_restart_logs_the_step_and_stays_pending() {
+    let unit = Unit::new();
+    unit.unmanaged();
+    unit.failure.set("restart");
+    let (result, events) = unit.logged(|| unit.refresh(&ADOPT[..5]));
+    assert_eq!(result, Err(UNAVAILABLE));
+    assert!(unit.host().pending.exists());
+    assert_eq!(*unit.calls.borrow(), ["try-restart"]);
+    assert_eq!(events.matches("WARN").count(), 1);
+    assert!(events.contains("step=\"provider refresh\" check=\"systemctl try-restart\""));
+    assert!(!events.contains("synthetic-private"));
+}
+
+#[test]
+fn host_station_start_provider_switch_waits_and_keeps_the_marker_on_failure() {
+    let unit = Unit::new();
+    unit.unmanaged();
+    unit.early.set(&["PATH"]);
+    assert_eq!(unit.refresh(&ADOPT[..5]), Err(PENDING));
+    assert!(unit.host().pending.exists());
+
+    unit.unmanaged();
+    unit.startup.set(Duration::from_secs(30));
+    unit.early.set(STARTING);
+    unit.refresh(ADOPT).unwrap();
+    assert!(unit.looks.borrow().is_empty());
+    assert!(!unit.host().pending.exists());
+    assert_eq!(*unit.calls.borrow(), ["try-restart", "try-restart"]);
+}
+
+#[test]
+fn host_station_start_failure_logs_the_check_without_any_value() {
+    let unit = Unit::new();
+    let pin = unit.pin(true);
+    for (early, check) in [
+        (&["program"][..], "program"),
+        (&["owner"], "owner"),
+        (&["listener"], "listener"),
+        (&["PATH"], "PATH"),
+        (&["gone"], "process entry"),
+    ] {
+        unit.early.set(early);
+        let (result, events) = unit.logged(|| unit.adopt(&pin, IDLE));
+        assert_eq!(result, Err("conn.host_station_rollback_failed"));
+        for step in ["upgrade", "rollback"] {
+            let line = format!("step=\"{step}\" check=\"{check}\"");
+            assert_eq!(events.matches(&line).count(), 1, "{line}");
+        }
+        assert!(!events.contains("synthetic-private"));
     }
 }
 
@@ -680,7 +936,13 @@ fn host_station_safety_account_environment_and_cli_errors_fail_closed() {
     assert_eq!(unit.adopt(&pin, READY), Err(UNAVAILABLE));
     let mut service = discover(&unit.fixture).unwrap().unwrap();
     service.station.account.uid += 1;
-    assert!(matches!(unit.host().process(&service), Err(UNAVAILABLE)));
+    assert!(matches!(
+        unit.host().process(&service),
+        Err(Unready {
+            code: UNAVAILABLE,
+            check: "owner"
+        })
+    ));
     fs::write(
         unit.proc_dir().join("environ"),
         b"OTHER=synthetic-private\0",

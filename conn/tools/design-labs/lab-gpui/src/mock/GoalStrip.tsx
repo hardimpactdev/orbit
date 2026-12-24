@@ -86,9 +86,9 @@ export function GoalStrip({ threadId, hasGoal }: { threadId: string; hasGoal: bo
     setDraft(null);
   };
 
-  // One line only (Nick, 2026-12-06): no last-check row; saving says what it does in its tip.
+  // One line only (2026-12-06): no last-check row; saving says what it does in its tip.
 
-  // Lab design (Nick, 2026-12-06): the goal tucks under the composer's bottom edge, in the queue
+  // Lab design (2026-12-06): the goal tucks under the composer's bottom edge, in the queue
   // tray's style, instead of a separate strip above it.
   return (
     <div

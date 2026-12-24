@@ -58,6 +58,14 @@ pub(super) struct CheckCall {
 }
 
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReviewScopes {
+    commit: Commit,
+    base: Option<Commit>,
+    round: Option<Commit>,
+    repair: Option<Commit>,
+}
+
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) gateway_access_checks: std::sync::atomic::AtomicUsize,
@@ -98,6 +106,8 @@ pub(crate) struct Fake {
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
     pub(super) targets: Mutex<Vec<orbit_proto::rpc::TaskTurnTarget>>,
+    /// The `(commit, base, round, repair)` scopes of each restricted review RPC sent, in order.
+    pub(super) review_scopes: Mutex<Vec<ReviewScopes>>,
     /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
@@ -631,6 +641,33 @@ impl Host for Fake {
         unreachable!("github_runner_remove")
     }
 
+    fn task_page<'a>(
+        &'a self,
+        ask: &'a orbit_extension::TaskPageAsk,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::TaskPageFacts>> {
+        Box::pin(async move {
+            let mut facts = orbit_extension::TaskPageFacts::default();
+            for id in &ask.instances {
+                facts.instances.extend(self.instance(*id).await?);
+            }
+            for id in &ask.operations {
+                let run = self.operation(*id).await?;
+                facts.running.extend(
+                    run.filter(|op| op.status == OperationStatus::Running)
+                        .map(|op| op.id),
+                );
+            }
+            for id in &ask.projects {
+                facts.projects.extend(self.project_by_id(*id).await?);
+            }
+            facts.nodes.extend(self.node("mini").await?);
+            for domain in &ask.domains {
+                facts.routes.extend(self.route(domain).await?);
+            }
+            Ok(facts)
+        })
+    }
+
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         if let Some(refusal) = self.instance_refusal.lock().unwrap().clone() {
             return Box::pin(async move { Err(refusal) });
@@ -692,7 +729,22 @@ impl Host for Fake {
             self.request_ids.lock().unwrap().push(call.request_id);
             let review = matches!(call.target, rpc::TaskTurnTarget::Review { .. });
             let target = match call.target {
-                rpc::TaskTurnTarget::Review { target, .. } => *target,
+                rpc::TaskTurnTarget::Review {
+                    target,
+                    commit,
+                    base,
+                    round,
+                    repair,
+                    ..
+                } => {
+                    self.review_scopes.lock().unwrap().push(ReviewScopes {
+                        commit,
+                        base,
+                        round,
+                        repair,
+                    });
+                    *target
+                }
                 target => target,
             };
             self.targets.lock().unwrap().push(target.clone());
@@ -1626,7 +1678,8 @@ pub(crate) async fn catalog(case: &str) {
     *fixture.0.lock().unwrap() = Some(
         serde_json::to_vec(&json!({
             "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
-            "models":answer["data"], "catalog":answer["catalog"], "offered":offered,
+            "models":answer["data"], "catalog":answer["catalog"],
+            "released":answer["released"], "offered":offered,
         }))
         .unwrap(),
     );
@@ -5396,9 +5449,11 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             .unwrap();
         let candidate = (role == Role::Reviewer).then(|| commit(HEAD));
         let instruction = match &candidate {
-            Some(commit) => review_instruction(group.id, commit, None, None)
-                .await
-                .unwrap(),
+            Some(commit) => {
+                review_instruction(group.id, commit, None, context::ConflictScope::Draft, None)
+                    .await
+                    .unwrap()
+            }
             None => "Implement.".into(),
         };
         let observed = task_checks::Observation::live(
@@ -5643,6 +5698,43 @@ async fn task_family_wake_binds_after_promotion_and_lost_ack_replays(_app: Appli
 }
 
 #[laravel::test(app = app)]
+async fn task_family_release_moves_new_requests_and_never_a_frozen_one(_app: Application) {
+    use crate::roles;
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
+        panic!("no queued agent");
+    };
+    let agent = store::agent(active.id).await.unwrap();
+    roles::set_project(
+        1,
+        &json!({"implementer":{"provider_instance_id":"codex","model":"astra"}}),
+    )
+    .await
+    .unwrap();
+    let freeze = async |request| {
+        roles::freeze(&*fake, group.id, 1, &agent, "Work".into(), request)
+            .await
+            .map(|frozen| (frozen.selection.model, frozen.replay))
+    };
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let (old, new) = ("gpt-6.3-astra".to_owned(), "gpt-6.10-astra".to_owned());
+
+    // The router offers 6.10 while the Hub has released 6.3.
+    catalog("held").await;
+    assert_eq!(freeze(first).await.unwrap(), (old.clone(), false));
+    catalog("release").await;
+    assert_eq!(freeze(first).await.unwrap(), (old.clone(), true));
+    assert_eq!(freeze(second).await.unwrap(), (new, false));
+
+    // Only 6.10 is offered while 6.3 is released: the family stops instead of moving.
+    catalog("withdrawn").await;
+    let refusal = freeze(Uuid::new_v4()).await.unwrap_err();
+    assert!(refusal.message.contains(&old), "{}", refusal.message);
+    assert_eq!(freeze(first).await.unwrap(), (old, true));
+}
+
+#[laravel::test(app = app)]
 async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_reselects(
     _app: Application,
 ) {
@@ -5856,4 +5948,104 @@ async fn check_failing_objectives(group: &Row, last: Value) {
         prompt.contains("Objective first: failed, exit code 7") && prompt.contains("failed test")
     );
     assert!(!prompt.contains("Objective last: passed") && !prompt.contains("synthetic-secret"));
+}
+
+#[laravel::test(app = app)]
+async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+
+    let incoming_base = commit("1111111111111111111111111111111111111111");
+    let published_head = commit("2222222222222222222222222222222222222222");
+    let rejected = commit("3333333333333333333333333333333333333333");
+    let feedback_base = commit("4444444444444444444444444444444444444444");
+    let candidate = commit(HEAD);
+
+    let prior: crate::receipt::Review = serde_json::from_value(json!({
+        "verdict": "changes_requested",
+        "commit": rejected.as_str(),
+        "blocking_findings": [{"category": "regression", "description": "Conflict dropped check."}],
+    }))
+    .unwrap();
+    let reviewer = store::agent_for(group.id, Role::Reviewer).await.unwrap();
+    store::handoff(
+        group.id,
+        group.id,
+        reviewer,
+        "run-prev",
+        Receipt::Review(&prior),
+    )
+    .await
+    .unwrap();
+
+    // Plain conflict re-review: `base` (scope task) is incoming base, `round` is published head, `repair` is rejected.
+    let mut workflow = queue_with(
+        &group,
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review conflict.",
+        None,
+        context::Pins {
+            round: true,
+            merge_base: Some(&incoming_base),
+            conflict_scope: context::ConflictScope::Draft,
+            rejected: Some(&rejected),
+            check: None,
+        },
+    )
+    .await
+    .unwrap();
+    workflow.merge_round = Some(MergeRound {
+        head: published_head.clone(),
+        base: incoming_base.clone(),
+        base_branch: "main".into(),
+    });
+    workflow.review.rejected = Some(rejected.clone());
+    store::save(group.id, &workflow).await.unwrap();
+    resume(&host, group.id).await.unwrap();
+
+    // Simultaneous feedback + conflict round: `base` (scope task) is incoming base while `round` preserves `feedback_base`.
+    let mut combined = queue_with(
+        &group,
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review feedback conflict.",
+        None,
+        context::Pins {
+            round: true,
+            merge_base: Some(&incoming_base),
+            conflict_scope: context::ConflictScope::Draft,
+            rejected: None,
+            check: None,
+        },
+    )
+    .await
+    .unwrap();
+    combined.feedback_base = Some(feedback_base.clone());
+    combined.merge_round = Some(MergeRound {
+        head: published_head.clone(),
+        base: incoming_base.clone(),
+        base_branch: "main".into(),
+    });
+    store::save(group.id, &combined).await.unwrap();
+    resume(&host, group.id).await.unwrap();
+
+    assert_eq!(
+        *fake.review_scopes.lock().unwrap(),
+        vec![
+            ReviewScopes {
+                commit: candidate.clone(),
+                base: Some(incoming_base.clone()),
+                round: Some(published_head),
+                repair: Some(rejected),
+            },
+            ReviewScopes {
+                commit: candidate,
+                base: Some(incoming_base),
+                round: Some(feedback_base),
+                repair: None,
+            },
+        ]
+    );
 }

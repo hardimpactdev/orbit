@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     SLUG,
-    catalog::{Catalog, Pin},
+    catalog::{Catalog, Pin, Release},
     collector::{Config, Management},
     snapshot::{self, BUCKET, CATALOG_KEY, KEY, Snapshot, unavailable},
 };
@@ -207,8 +207,8 @@ async fn collect(
     }
 }
 
-// The private snapshot commits the rows, revision and pins together. Serialize
-// refresh and PATCH through publication so a slow fetch cannot overwrite a pin.
+// The private snapshot commits the rows, revision, pins and released versions together. Serialize
+// refresh, pin and release through publication so a slow fetch cannot overwrite either choice.
 pub(crate) struct Publisher {
     js: jetstream::Context,
     writer: Arc<Mutex<()>>,
@@ -225,20 +225,42 @@ impl Publisher {
     async fn refresh(&self, mut next: Snapshot) -> HostResult<()> {
         let _guard = self.writer.lock().await;
         let bucket = self.bucket().await?;
-        let previous = snapshot::load(&bucket).await?.map_or_default(|s| s.catalog);
-        next.refresh_catalog(&previous)?;
+        let (previous, released) = snapshot::load(&bucket)
+            .await?
+            .map_or_default(|s| (s.catalog, s.released));
+        next.refresh_catalog(&previous, released)?;
         save(&bucket, &next).await
     }
 
     pub(crate) async fn pin(&self, pin: &Pin) -> HostResult<Option<Snapshot>> {
+        let model = pin.model.as_deref();
+        self.change(&pin.provider, &pin.family, model, |s| s.change_pin(pin))
+            .await
+    }
+
+    pub(crate) async fn release(&self, release: &Release) -> HostResult<Option<Snapshot>> {
+        let model = Some(release.model.as_str());
+        self.change(&release.provider, &release.family, model, |s| {
+            s.change_release(release)
+        })
+        .await
+    }
+
+    async fn change(
+        &self,
+        provider: &str,
+        family: &str,
+        model: Option<&str>,
+        change: impl FnOnce(&mut Snapshot) -> HostResult<bool>,
+    ) -> HostResult<Option<Snapshot>> {
         let _guard = self.writer.lock().await;
         let bucket = self.bucket().await?;
         let Some(mut current) = snapshot::load(&bucket).await? else {
             // Validate against an empty catalog before the first collection.
-            Catalog::default().validate(pin)?;
+            Catalog::default().validate(provider, family, model)?;
             return Ok(None);
         };
-        if current.change_pin(pin)? {
+        if change(&mut current)? {
             save(&bucket, &current).await?;
         }
         Ok(Some(current))

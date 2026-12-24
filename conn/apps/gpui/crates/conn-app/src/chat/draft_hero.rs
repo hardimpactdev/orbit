@@ -4,7 +4,7 @@ use super::color::hsla;
 use super::composer_state::{
     draft_id_from_key, new_thread_draft_key, thread_draft_key, thread_id_from_key,
 };
-use super::{CHAT_CONTENT_MAX_WIDTH_PX, CHAT_LANE_PADDING_X_PX, ChatView};
+use super::{CHAT_CONTENT_MAX_WIDTH_PX, ChatView};
 use crate::a11y::ConnA11yExt as _;
 use crate::drafts::DraftContent;
 use gpui_kit::TestSupportExt as _;
@@ -171,7 +171,7 @@ impl ChatView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .px(px(CHAT_LANE_PADDING_X_PX))
+            .px(px(self.width.lane_padding_px()))
             .child(
                 div()
                     .flex_1()

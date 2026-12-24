@@ -56,7 +56,7 @@
   <circle cx="880" cy="407" r="5.5" fill="#ff5f57"/>
   <circle cx="898" cy="407" r="5.5" fill="#febc2e"/>
   <circle cx="916" cy="407" r="5.5" fill="#28c840"/>
-  <text x="1038" y="411" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">agent@mac-builder-1 — zsh</text>
+  <text x="1038" y="411" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">agent@mac-runner-1 — zsh</text>
   <text x="880" y="454" fill="#86efac" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">$ xcrun simctl list devices booted</text>
   <text x="880" y="480" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">== Devices ==</text>
   <text x="880" y="504" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">-- iOS 27 --</text>

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use orbit_extension::{Host, HostResult, Refusal};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use crate::{
@@ -60,24 +60,43 @@ pub(crate) struct Pin {
     pub(crate) model: Option<String>,
 }
 
+/// The model a family runs without a pin. Kept beside the published catalog, never in it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Release {
+    pub(crate) provider: String,
+    pub(crate) family: String,
+    pub(crate) model: String,
+}
+
+/// Each released model ID by provider, then family.
+pub(crate) type Released = BTreeMap<String, BTreeMap<String, String>>;
+
 fn invalid(field: &str, message: &str) -> Refusal {
     Refusal::new(422, "validation.failed", "The request data is invalid.")
         .with_details(json!({(field): [message]}))
 }
 
+fn parse<T: DeserializeOwned>(body: &[u8], expected: &str) -> HostResult<T> {
+    // serde also accepts positional arrays for structs. Accept an object only.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(invalid("model", expected));
+    }
+    serde_json::from_slice(body).map_err(|_| invalid("model", expected))
+}
+
 impl Pin {
     pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
-        let malformed = || {
-            invalid(
-                "model",
-                "Send provider, family and an explicit model ID or null.",
-            )
-        };
-        // serde also accepts positional arrays for structs. PATCH accepts an object only.
-        if !body.trim_ascii_start().starts_with(b"{") {
-            return Err(malformed());
-        }
-        serde_json::from_slice(body).map_err(|_| malformed())
+        parse(
+            body,
+            "Send provider, family and an explicit model ID or null.",
+        )
+    }
+}
+
+impl Release {
+    pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
+        parse(body, "Send provider, family and an explicit model ID.")
     }
 }
 
@@ -183,6 +202,12 @@ fn release<'a>(provider: &str, id: &'a str) -> Option<(&'a str, Vec<u32>, bool)>
     curated(provider, key).then_some((key, version, variant))
 }
 
+/// Whether `id` names a release of this family, offered or not.
+fn is_release(provider: &str, family: &str, id: &str) -> bool {
+    snapshot::valid_id(id)
+        && matches!(release(provider, id), Some((key, _, false)) if key == family)
+}
+
 impl Selection {
     fn new(provider: &str, family: &str, latest: Option<String>) -> Self {
         let mut label = family.to_owned();
@@ -193,8 +218,8 @@ impl Selection {
             provider: provider.to_owned(),
             family: family.to_owned(),
             label,
-            effective: latest.clone(),
             latest,
+            effective: None,
             pin: None,
         }
     }
@@ -214,7 +239,23 @@ impl Default for Catalog {
 type Pins<'a> = BTreeMap<(&'a str, &'a str), &'a str>;
 
 impl Snapshot {
-    pub(crate) fn refresh_catalog(&mut self, previous: &Catalog) -> HostResult<()> {
+    /// Rebuilds the catalog from the collected rows. Pins and released versions carry over, so a
+    /// newer model moves no family. A catalog saved before versions were released (`None`)
+    /// releases what it had in effect.
+    pub(crate) fn refresh_catalog(
+        &mut self,
+        previous: &Catalog,
+        released: Option<Released>,
+    ) -> HostResult<()> {
+        let mut released = released.unwrap_or_else(|| previous.versions(|f| &f.effective));
+        for (provider, families) in &mut released {
+            // A family that the Hub no longer serves has nothing to hold.
+            families.retain(|family, _| curated(provider, family));
+            if !families.iter().all(|(f, id)| is_release(provider, f, id)) {
+                return Err(snapshot::unavailable());
+            }
+        }
+        self.released = Some(released);
         self.catalog = Catalog::project(self, &previous.pins());
         self.catalog.revision = previous.revision;
         if &self.catalog != previous {
@@ -224,7 +265,8 @@ impl Snapshot {
     }
 
     pub(crate) fn change_pin(&mut self, pin: &Pin) -> HostResult<bool> {
-        self.catalog.validate(pin)?;
+        self.catalog
+            .validate(&pin.provider, &pin.family, pin.model.as_deref())?;
         let mut pins = self.catalog.pins();
         let key = (pin.provider.as_str(), pin.family.as_str());
         if pins.get(&key).copied() == pin.model.as_deref() {
@@ -241,14 +283,74 @@ impl Snapshot {
         self.catalog = next;
         Ok(true)
     }
+
+    fn offers(&self, provider: &str, id: &str) -> bool {
+        aliases::provider(provider)
+            .and_then(|p| self.offered.get(&p))
+            .is_some_and(|ids| ids.contains(id))
+    }
+
+    /// Never touches a pin. While one is set, the catalog and its revision stay the same.
+    pub(crate) fn change_release(&mut self, release: &Release) -> HostResult<bool> {
+        let mut released = self.released.clone().unwrap_or_default();
+        let before = released
+            .entry(release.provider.clone())
+            .or_default()
+            .insert(release.family.clone(), release.model.clone());
+        // Under a pin the catalog need not list the released spelling as a member, so a repeat
+        // asks whether the router still offers it as a model of this provider. A credential can
+        // also offer a model that belongs to another provider.
+        let listed = self
+            .models
+            .iter()
+            .any(|m| m.provider == release.provider && m.id == release.model);
+        if before.as_ref() == Some(&release.model)
+            && listed
+            && self.offers(&release.provider, &release.model)
+        {
+            return Ok(false);
+        }
+        self.catalog
+            .validate(&release.provider, &release.family, Some(&release.model))?;
+        let previous = std::mem::take(&mut self.catalog);
+        self.refresh_catalog(&previous, Some(released))?;
+        Ok(true)
+    }
+
+    /// The model a family runs, or why it runs none.
+    pub(crate) fn effective(&self, provider: &str, family: &str) -> Result<String, String> {
+        let name = format!("{provider}/{family}");
+        let Some(row) = self
+            .catalog
+            .families
+            .iter()
+            .find(|f| f.provider == provider && f.family == family)
+        else {
+            return Err(format!("AI Router offers no release of {name}."));
+        };
+        if let Some(id) = &row.effective {
+            return Ok(id.clone());
+        }
+        let released = self.released.as_ref();
+        Err(if let Some(pin) = &row.pin {
+            format!(
+                "{name} is pinned to {pin}, which AI Router no longer offers. Change or clear the pin."
+            )
+        } else if let Some(id) = released.and_then(|r| r.get(provider)?.get(family)) {
+            format!(
+                "{name} is released at {id}, which AI Router no longer offers. Release another version."
+            )
+        } else {
+            format!("{name} has no released version yet. Release one.")
+        })
+    }
 }
 
 impl Catalog {
     pub(crate) fn restore(&self, models: &mut [Model]) -> HostResult<()> {
         for row in &self.families {
             if let Some(pin) = &row.pin
-                && (!snapshot::valid_id(pin)
-                    || !matches!(release(&row.provider, pin), Some((key, _, false)) if key == row.family))
+                && !is_release(&row.provider, &row.family, pin)
             {
                 return Err(snapshot::unavailable());
             }
@@ -279,7 +381,37 @@ impl Catalog {
             .collect()
     }
 
+    /// One version per family that has one: the newest offered or the one in effect.
+    fn versions(&self, version: fn(&Selection) -> &Option<String>) -> Released {
+        let mut versions = Released::new();
+        for row in &self.families {
+            if let Some(id) = version(row) {
+                versions
+                    .entry(row.provider.clone())
+                    .or_default()
+                    .insert(row.family.clone(), id.clone());
+            }
+        }
+        versions
+    }
+
+    pub(crate) fn newest(&self) -> Released {
+        self.versions(|f| &f.latest)
+    }
+
+    /// A family runs its pin, else its released version, and only while that ID is offered.
     pub(crate) fn project(snapshot: &Snapshot, pins: &Pins<'_>) -> Self {
+        let unpinned: Pins<'_> = snapshot
+            .released
+            .iter()
+            .flatten()
+            .flat_map(|(provider, families)| {
+                families
+                    .iter()
+                    .map(move |(family, id)| ((provider.as_str(), family.as_str()), id.as_str()))
+            })
+            .collect();
+        let choice = |key: &(&str, &str)| pins.get(key).or(unpinned.get(key)).copied();
         let mut models = Vec::new();
         // Keep one launch ID per release. Prefer undated IDs and Claude's
         // native dashed spelling over dated or dotted aliases.
@@ -307,14 +439,11 @@ impl Catalog {
                             .join("."),
                     );
                 }
-                if !variant
-                    && aliases::provider(provider)
-                        .and_then(|p| snapshot.offered.get(&p))
-                        .is_some_and(|ids| ids.contains(id))
-                {
-                    // An offered pin remains selectable even when another
-                    // spelling becomes the canonical ID for this release.
-                    if pins.get(&(provider, family)).copied() == Some(id) {
+                if !variant && snapshot.offers(provider, id) {
+                    // The ID in effect remains a member even when another spelling becomes
+                    // the canonical ID for this release. A released ID behind a pin does
+                    // not count: the published catalog must not depend on it.
+                    if choice(&(provider, family)) == Some(id) {
                         member.family = Some(family.to_owned());
                     }
                     let rank = (
@@ -332,8 +461,12 @@ impl Catalog {
             }
             models.push(member);
         }
-        // A missing pin keeps its family visible even if no release is offered.
-        let mut latest: BTreeMap<_, _> = pins.keys().map(|&key| (key, None)).collect();
+        // A pinned or released family stays visible even if no release is offered.
+        let mut latest: BTreeMap<_, _> = pins
+            .keys()
+            .chain(unpinned.keys())
+            .map(|&key| (key, None))
+            .collect();
         // BTreeMap visits versions in numeric component order, highest last.
         for ((provider, family, _), (_, index)) in releases {
             models[index].family = Some(family.to_owned());
@@ -344,22 +477,14 @@ impl Catalog {
             .map(|((provider, family), index)| {
                 let latest = index.map(|i| models[i].id.clone());
                 let mut row = Selection::new(provider, family, latest);
-                if let Some(&pin) = pins.get(&(provider, family)) {
-                    row.pin = Some(pin.to_owned());
-                    row.effective = models
-                        .iter_mut()
-                        .find(|m| {
-                            m.provider == provider
-                                && m.family.as_deref() == Some(family)
-                                && m.id == pin
-                        })
-                        .map(|member| {
-                            member.legacy = false;
-                            member.id.clone()
-                        });
-                } else if let Some(i) = index {
-                    models[i].legacy = false;
-                }
+                row.pin = pins.get(&(provider, family)).map(|&id| id.to_owned());
+                row.effective = choice(&(provider, family)).and_then(|id| {
+                    let member = models.iter_mut().find(|m| {
+                        m.provider == provider && m.family.as_deref() == Some(family) && m.id == id
+                    })?;
+                    member.legacy = false;
+                    Some(member.id.clone())
+                });
                 row
             })
             .collect();
@@ -379,16 +504,21 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) fn validate(&self, pin: &Pin) -> HostResult<()> {
-        if !curated(&pin.provider, &pin.family) {
+    pub(crate) fn validate(
+        &self,
+        provider: &str,
+        family: &str,
+        model: Option<&str>,
+    ) -> HostResult<()> {
+        if !curated(provider, family) {
             return Err(invalid(
                 "family",
                 "Choose a curated family for this provider.",
             ));
         }
-        if let Some(id) = &pin.model
+        if let Some(id) = model
             && !self.models.iter().any(|m| {
-                m.provider == pin.provider && m.family.as_ref() == Some(&pin.family) && m.id == *id
+                m.provider == provider && m.family.as_deref() == Some(family) && m.id == id
             })
         {
             return Err(invalid(
@@ -398,16 +528,10 @@ impl Catalog {
         }
         Ok(())
     }
-
-    fn family(&self, provider: &str, family: &str) -> Option<&Selection> {
-        self.families
-            .iter()
-            .find(|f| f.provider == provider && f.family == family)
-    }
 }
 
-/// Resolves a catalog provider and family to its concrete launch ID.
-/// Returns `None` for an unavailable family, including a missing pinned release.
+/// Resolves a catalog provider and family to its concrete launch ID: the pin, else the released
+/// version. The inner error says why the family is unavailable.
 ///
 /// # Errors
 /// Returns the snapshot refusal when AI Router is off, unconfigured or unreadable.
@@ -415,16 +539,17 @@ pub async fn resolve_model_family(
     host: &dyn Host,
     provider: &str,
     family: &str,
-) -> HostResult<Option<String>> {
+) -> HostResult<Result<String, String>> {
     if !host.extension_enabled(crate::SLUG).await? {
         return Err(Refusal::conflict(
             "extension.disabled",
             "AI Router is disabled.",
         ));
     }
-    Ok(api::read_snapshot(host)
-        .await?
-        .and_then(|s| s.catalog.family(provider, family)?.effective.clone()))
+    Ok(match api::read_snapshot(host).await? {
+        Some(snapshot) => snapshot.effective(provider, family),
+        None => Err("AI Router has collected no models yet.".to_owned()),
+    })
 }
 
 #[cfg(test)]

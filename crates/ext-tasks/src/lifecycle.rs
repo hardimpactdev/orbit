@@ -9,9 +9,9 @@ use std::{
 use chrono::Utc;
 use orbit_ext_ai_router::{InstanceCredentials, TaskPolicy};
 use orbit_extension::{
-    AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, MacRunner,
-    OperationFacts, OperationOutput, OperationStatus, Refusal, RestrictedClone,
-    task_merge::PullRequestState,
+    AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, InstanceFacts,
+    MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts, Refusal,
+    RestrictedClone, RouteFacts, TaskPageFacts, task_merge::PullRequestState,
 };
 use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED};
 use serde::{Deserialize, Serialize};
@@ -257,17 +257,36 @@ async fn group(id: i64) -> HostResult<Row> {
 
 /// Validate first starts against the current task. Recovery uses the existing Instance.
 pub(crate) async fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
+    let publication = if publish_failed(task) {
+        workflow::failed_publication(task.id).await?
+    } else {
+        workflow::FailedPublication::default()
+    };
+    let check = if tasks::status_of(task)? == TaskStatus::Todo {
+        crate::check::command(task.project_id).await?
+    } else {
+        None
+    };
+    judge_start(task, instance, check.as_deref(), &publication)
+}
+
+fn publish_failed(task: &Row) -> bool {
+    task.attention
+        .as_ref()
+        .is_some_and(|a| a.reason == AttentionReason::PublishFailed)
+}
+
+/// [`check_start`] over records already read: the Project's `check` and the workflow's part in a failed publication.
+pub(crate) fn judge_start(
+    task: &Row,
+    instance: Option<i64>,
+    check: Option<&str>,
+    publication: &workflow::FailedPublication,
+) -> HostResult<()> {
     let status = tasks::status_of(task)?;
     if status.active() {
         crate::objective::require(task.objectives.as_deref())?;
-        if task
-            .attention
-            .as_ref()
-            .is_some_and(|a| a.reason == AttentionReason::PublishFailed)
-            && workflow::conflict_view(task.id)
-                .await?
-                .is_some_and(|v| v.round.is_some())
-        {
+        if publish_failed(task) && publication.conflict_round {
             return Err(Refusal::conflict(
                 "tasks.not_ready",
                 workflow::PUBLISH_CONFLICT_RETRY,
@@ -275,7 +294,7 @@ pub(crate) async fn check_start(task: &Row, instance: Option<i64>) -> HostResult
         }
     }
     if status == TaskStatus::Todo {
-        return tasks::check_todo(task).await;
+        return crate::brief::assert_leaves_backlog(&task.brief, task.objectives.as_deref(), check);
     }
     if (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
         // A step whose task instance could not be woken: the start wakes it again and resumes the step.
@@ -287,7 +306,8 @@ pub(crate) async fn check_start(task: &Row, instance: Option<i64>) -> HostResult
     // `task:resolve-conflicts`, so its `publish_failed` never starts the round's turn here.
     if status == TaskStatus::WaitingForReview
         && instance.is_some()
-        && workflow::publication_retry(task).await?
+        && publish_failed(task)
+        && publication.retries
     {
         return Ok(());
     }
@@ -379,14 +399,6 @@ fn macos_runner_required() -> Refusal {
     )
 }
 
-/// Whether the task's Project serves web pages, so an interactive task without a macOS runner can run on Linux.
-pub(crate) async fn serves_web(host: &dyn Host, project: i64) -> HostResult<bool> {
-    Ok(host
-        .project_by_id(project)
-        .await?
-        .is_some_and(|project| project.serves_web))
-}
-
 /// Queues the start of top-level task `task` as it enters `todo`, in the caller's transaction, so no one has to press
 /// `task:start`. A move no wait fixes is refused: an interactive task with neither a macOS runner nor a web-serving
 /// Project, or a runner on an unknown or non-macOS node or in a Project without a `default_branch`. Only an undeclared
@@ -433,29 +445,52 @@ pub(crate) async fn admit_start(
     admission: StartAdmission,
 ) -> HostResult<()> {
     let project = runner::project(task.project_id).await?;
-    admit_project_start(host, task, admission, &project).await
-}
-
-pub(crate) async fn admit_project_start(
-    host: &dyn Host,
-    task: &Row,
-    admission: StartAdmission,
-    project: &runner::Project,
-) -> HostResult<()> {
-    if let Target::Mac(runner) = project_target(host, task, project).await? {
-        let may_wait = match admission {
-            StartAdmission::Todo => project.execution.is_none(),
-            StartAdmission::Start => false,
-            StartAdmission::Recovery => true,
-        };
-        match runner::admit(host, &runner, task.project_id).await {
-            Err(refusal) if may_wait && refusal.code == runner::NODE_UNAVAILABLE => {}
-            admitted => {
-                admitted?;
-            }
-        }
+    if let Target::Mac(runner) = project_target(host, task, &project).await? {
+        let admitted = runner::admit(host, &runner, task.project_id).await;
+        waitable(&admission, &project, admitted.map(drop))?;
     }
     Ok(())
+}
+
+/// Whether a read offers a start that [`admit_start`] would admit, from the page's fleet facts.
+pub(crate) fn admits(
+    fleet: &TaskPageFacts,
+    task: &Row,
+    admission: &StartAdmission,
+    project: &runner::Project,
+) -> bool {
+    let facts = fleet.projects.iter().find(|p| p.id == task.project_id);
+    let admitted = project
+        .resolve(task.runner.as_ref())
+        .and_then(|runner| target_of(runner, task, facts))
+        .and_then(|target| match target {
+            Target::Mac(runner) => {
+                let hint = fleet
+                    .nodes
+                    .iter()
+                    .find(|node| runner.hint_node.as_ref() == Some(&node.name));
+                let judged = runner::judge(&runner, task.project_id, &fleet.nodes, hint, facts);
+                waitable(admission, project, judged)
+            }
+            Target::Linux { .. } => Ok(()),
+        });
+    admitted.is_ok()
+}
+
+fn waitable(
+    admission: &StartAdmission,
+    project: &runner::Project,
+    admitted: HostResult<()>,
+) -> HostResult<()> {
+    let may_wait = match admission {
+        StartAdmission::Todo => project.execution.is_none(),
+        StartAdmission::Start => false,
+        StartAdmission::Recovery => true,
+    };
+    match admitted {
+        Err(refusal) if may_wait && refusal.code == runner::NODE_UNAVAILABLE => Ok(()),
+        admitted => admitted,
+    }
 }
 
 /// Record intent once. Neither a draft nor a blocked task owns a provisioning reservation.
@@ -556,14 +591,29 @@ async fn project_target(
     task: &Row,
     project: &runner::Project,
 ) -> HostResult<Target> {
+    let runner = project.resolve(task.runner.as_ref())?;
+    let facts = if runner.is_none() && task.mode.is_interactive() {
+        host.project_by_id(task.project_id).await?
+    } else {
+        None
+    };
+    target_of(runner, task, facts.as_ref())
+}
+
+/// `project` decides only for an interactive task without a runner.
+fn target_of(
+    runner: Option<runner::Runner>,
+    task: &Row,
+    project: Option<&ProjectFacts>,
+) -> HostResult<Target> {
     let interactive = task.mode.is_interactive();
-    if let Some(runner) = project.resolve(task.runner.as_ref())? {
-        return Ok(Target::Mac(runner));
+    match runner {
+        Some(runner) => Ok(Target::Mac(runner)),
+        None if interactive && !project.is_some_and(|p| p.serves_web) => {
+            Err(macos_runner_required())
+        }
+        None => Ok(Target::Linux { interactive }),
     }
-    if interactive && !serves_web(host, task.project_id).await? {
-        return Err(macos_runner_required());
-    }
-    Ok(Target::Linux { interactive })
 }
 
 pub(crate) async fn start(
@@ -2193,35 +2243,60 @@ pub(crate) async fn preview(
     task: &Row,
     binding: &store::TaskInstance,
 ) -> HostResult<Option<Preview>> {
+    let Some(domain) = preview_domain(host, task, binding) else {
+        return Ok(None);
+    };
     let Some(id) = binding.instance_id else {
         return Ok(None);
     };
-    if !task.mode.is_interactive() || tasks::status_of(task)?.ended() {
-        return Ok(None);
-    }
-    let Some(facts) = host.instance(id).await? else {
-        return Ok(None);
-    };
-    let domain = format!("{}.{}", binding.name, host.domain_suffix());
-    if facts.project_id != task.project_id
-        || facts.name != binding.name
-        || !facts.restricted
-        || facts.production
-        || facts.status != "active"
-        || facts.domain.as_deref() != Some(domain.as_str())
-    {
-        return Ok(None);
-    }
-    let live = host.route(&domain).await?.is_some_and(|route| {
-        route.instance_id == Some(id)
+    let facts = host.instance(id).await?;
+    let route = host.route(&domain).await?;
+    Ok(live_preview(
+        task,
+        binding,
+        &domain,
+        facts.as_ref(),
+        route.as_ref(),
+    ))
+}
+
+/// The private domain an interactive task's copy would serve its preview at; none for a task that has no preview.
+pub(crate) fn preview_domain(
+    host: &dyn Host,
+    task: &Row,
+    binding: &store::TaskInstance,
+) -> Option<String> {
+    let open = tasks::status_of(task).is_ok_and(|status| !status.ended());
+    (binding.instance_id.is_some() && task.mode.is_interactive() && open)
+        .then(|| format!("{}.{}", binding.name, host.domain_suffix()))
+}
+
+/// The preview at `domain`, only while the task's own active copy serves it through a live private Route.
+pub(crate) fn live_preview(
+    task: &Row,
+    binding: &store::TaskInstance,
+    domain: &str,
+    facts: Option<&InstanceFacts>,
+    route: Option<&RouteFacts>,
+) -> Option<Preview> {
+    let facts = facts.filter(|facts| {
+        facts.project_id == task.project_id
+            && facts.name == binding.name
+            && facts.restricted
+            && !facts.production
+            && facts.status == "active"
+            && facts.domain.as_deref() == Some(domain)
+    })?;
+    route.filter(|route| {
+        route.instance_id == Some(facts.id)
             && route.node == facts.node
             && route.publication == "private"
             && route.status == "active"
-    });
-    Ok(live.then(|| Preview {
+    })?;
+    Some(Preview {
         url: format!("https://{domain}"),
-        node: facts.node,
-    }))
+        node: facts.node.clone(),
+    })
 }
 
 enum SlotAdmission {

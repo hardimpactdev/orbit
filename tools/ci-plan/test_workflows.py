@@ -160,13 +160,13 @@ ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENA
 ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LINUX_RELEASE_CI_ENABLED", "orbit-linux-release")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "macos-agent"): ORBIT_STUDIO_RUNS_ON,
-    ("ci.yml", "release-agent-darwin"): ORBIT_MINI_VM_RUNS_ON,
+    ("ci.yml", "release-agent-darwin"): ORBIT_STUDIO_RUNS_ON,
     ("macos-ipc.yml", "swift"): ORBIT_MINI_VM_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_STUDIO_RUNS_ON,
     ("conn-ios-checks.yml", "apple"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-station"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
-    ("apple-signing-inputs.yml", "build-orbit"): ORBIT_MINI_VM_RUNS_ON,
+    ("apple-signing-inputs.yml", "build-orbit"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-ios"): ORBIT_STUDIO_RUNS_ON,
 }
 REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON = {
@@ -308,6 +308,22 @@ def runner_policy_problem(workflow_name, job_name, runner):
         return f"{workflow_name} {job_name}: vars.* is forbidden in runs-on ({runner!r})"
     if not isinstance(runner, str) or HOSTED_RUNNER_RE.fullmatch(runner) is None:
         return f"{workflow_name} {job_name}: {runner!r} is not an allowed GitHub-hosted runner"
+    return None
+
+
+# The runner labels the Hub accepts for macOS builds it signs: hosted `xcode-27`, plus the operator
+# setting ORBIT_MACOS_BUILD_RUNNER_LABELS (`is_trusted_runner` in
+# crates/gateway-projects/src/github/release/signing.rs). Add a label here only after the Hub's
+# setting has it: the Hub refuses other builds with `macos_signing.ci_runner_untrusted`.
+HUB_SIGNING_RUNNER_LABELS = {"xcode-27", "orbit-studio"}
+
+
+def signing_runner_problem(runner):
+    """Return None when every label `runner` can resolve to is one the Hub signs, else an error."""
+    routed = re.fullmatch(r"\$\{\{ .+ && '([^']+)' \|\| '([^']+)' \}\}", str(runner))
+    labels = set(routed.groups()) if routed else {str(runner)}
+    if refused := sorted(labels - HUB_SIGNING_RUNNER_LABELS):
+        return f"the Hub does not sign builds from {refused}; add the label to ORBIT_MACOS_BUILD_RUNNER_LABELS first"
     return None
 
 
@@ -722,6 +738,34 @@ class WorkflowTests(unittest.TestCase):
                     else:
                         self.assertIsNone(runner_policy_problem(path.name, name, runner))
 
+    def test_signed_builds_run_only_on_labels_the_hub_accepts(self):
+        import apple_signing_plan as asp
+
+        # Every build job whose artifact the Hub signs, by the job name the Hub looks up.
+        names = {job["name"]: ("ci.yml", key, job) for key, job in self.jobs.items()}
+        for key, job in load("apple-signing-inputs.yml")["jobs"].items():
+            names[f"{asp.CALLER_JOB_NAME} / {job['name']}"] = ("apple-signing-inputs.yml", key, job)
+        signed = [names[spec["build_job"]] for spec in asp.TARGETS.values()]
+        self.assertEqual(
+            {(workflow, key) for workflow, key, _ in signed},
+            {
+                ("ci.yml", "release-agent-darwin"),
+                ("apple-signing-inputs.yml", "build-station"),
+                ("apple-signing-inputs.yml", "build-commander"),
+                ("apple-signing-inputs.yml", "build-orbit"),
+                ("apple-signing-inputs.yml", "build-remote-control"),
+                ("apple-signing-inputs.yml", "build-ios"),
+            },
+        )
+        for workflow, key, job in signed:
+            with self.subTest(workflow=workflow, job=key):
+                self.assertIsNone(signing_runner_problem(job["runs-on"]))
+        # A move to the Mini VMs or to a label the Hub does not know is refused.
+        for runner in (ORBIT_MINI_VM_RUNS_ON, _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-new"),
+                       "orbit-mini-vm", "xcode-28", ["orbit-studio", "orbit-mini-vm"], "${{ inputs.runner }}"):
+            with self.subTest(refused=runner):
+                self.assertIsNotNone(signing_runner_problem(runner))
+
     def test_runner_policy_rejects_copied_or_altered_self_hosted_expressions(self):
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-nick"))
@@ -1016,13 +1060,13 @@ class WorkflowTests(unittest.TestCase):
 
         job_specs = (
             ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
-            ("ci.yml", "release-agent-darwin", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
+            ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("macos-ipc.yml", "swift", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
-            ("apple-signing-inputs.yml", "build-orbit", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
+            ("apple-signing-inputs.yml", "build-orbit", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-ios", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
         )
 
@@ -2776,12 +2820,12 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(steps[name]["working-directory"], "contracts", name)
         # The exporter's offline shape proofs: after the tests, the locked crates fetched first.
         names = list(steps)
-        shape = steps["Exporter shape proofs (contracts/gateway-openapi/check-shape.sh)"]
+        shape = steps["Exporter shape proofs (contracts/hub-openapi/check-shape.sh)"]
         self.assertLess(names.index("test"), names.index(shape["name"]))
         self.assertEqual((shape["working-directory"], shape["env"]), ("contracts", {"CI": "true"}))
-        self.assertLess(shape["run"].index("cargo fetch --locked"), shape["run"].index("gateway-openapi/check-shape.sh"))
+        self.assertLess(shape["run"].index("cargo fetch --locked"), shape["run"].index("hub-openapi/check-shape.sh"))
         self.assertIn("pipefail", shape["run"])
-        self.assertTrue((ROOT / "contracts/gateway-openapi/check-shape.sh").exists())
+        self.assertTrue((ROOT / "contracts/hub-openapi/check-shape.sh").exists())
         self.assertIn("contracts/check_boundaries.py", steps["Cargo dependency boundaries"]["run"])
         self.assertIn("contracts/test_check_boundaries.py", steps["Boundary check unit tests"]["run"])
         self.assertIn("contracts", jobs["checks"]["needs"])
@@ -2918,7 +2962,6 @@ class WorkflowTests(unittest.TestCase):
             if job_name.startswith("build-"):
                 expected_runs_on = (
                     "xcode-27" if job_name == "build-remote-control" else
-                    ORBIT_MINI_VM_RUNS_ON if job_name == "build-orbit" else
                     ORBIT_STUDIO_RUNS_ON
                 )
                 self.assertEqual(job["runs-on"], expected_runs_on, job_name)

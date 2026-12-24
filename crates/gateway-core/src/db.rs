@@ -403,8 +403,18 @@ pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> 
     .select()
     .await?;
     let mut nodes = rows.iter().map(node_row).collect::<Result<Vec<_>>>()?;
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    let rows = sql("SELECT role, status, created_at, node FROM node_roles
+         WHERE node IN (SELECT value FROM json_each(?1)) ORDER BY node, role")?
+    .bind(json_list(&names)?)
+    .select()
+    .await?;
+    let mut roles = std::collections::HashMap::<String, Vec<Role>>::new();
+    for r in &rows {
+        roles.entry(r.try_get(3)?).or_default().push(role_row(r)?);
+    }
     for n in &mut nodes {
-        n.roles = list_roles(&n.name).await?;
+        n.roles = roles.remove(&n.name).unwrap_or_default();
     }
     Ok(nodes)
 }
@@ -1400,6 +1410,29 @@ pub async fn get_operation(id: Uuid) -> Result<Option<Operation>> {
     .as_ref()
     .map(|r| operation_row(r).map(|(_, op)| op))
     .transpose()
+}
+
+/// The Operations of `ids` that have not ended, in one query.
+pub async fn still_running(ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    sql("SELECT id FROM operations
+         WHERE id IN (SELECT value FROM json_each(?1)) AND status IN (?2, ?3)")?
+    .bind(json_list(ids)?)
+    .bind(Status::Queued.as_str())
+    .bind(Status::Running.as_str())
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        r.try_get::<String>(0)?
+            .parse()
+            .map_err(|e| laravel::Error::msg(format!("stored Operation id: {e}")))
+    })
+    .collect()
+}
+
+/// `values` as the JSON list a `json_each` parameter reads, so one statement takes any number of them.
+pub(crate) fn json_list(values: &(impl serde::Serialize + ?Sized)) -> Result<String> {
+    serde_json::to_string(values).map_err(|e| laravel::Error::msg(format!("query list: {e}")))
 }
 
 #[derive(Debug, Default)]

@@ -1,13 +1,14 @@
 //! Portable, verified provider CLI releases under a shared runtime root.
-//! The caller serializes publication and supplies the artifact for the generated target pin.
+//! The caller serializes publication and supplies the artifact for a pin of the Hub's approved set
+//! ([`orbit_proto::provider_cli`]), which the Agent keeps in its state folder ([`load_approved`]).
 
-use crate::pins;
+use orbit_proto::provider_cli::{ApprovedSet, Artifact, HostUse, Report};
 use sha2::{Digest as _, Sha256};
 use std::fs;
 use std::io::{self, Read as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use orbit_agent_tools::tarball::{self, Symlinks};
@@ -30,6 +31,9 @@ pub enum AgentCli {
 }
 
 impl AgentCli {
+    /// Every CLI, in the order of [`orbit_proto::provider_cli::CLIS`].
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Agy, Self::Grok];
+
     /// The tool folder under the runtime root, and the name steps describe it by.
     pub fn folder(self) -> &'static str {
         match self {
@@ -50,7 +54,7 @@ impl AgentCli {
     }
 }
 
-/// Platforms with verified archives in Core YAML.
+/// Platforms the Hub's approved set carries downloads for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     LinuxX64,
@@ -66,43 +70,30 @@ impl Target {
         }
     }
 
-    pub fn pins(self) -> [Pin; 4] {
-        use pins::*;
-        let select = |linux, darwin| match self {
-            Self::LinuxX64 => linux,
-            Self::DarwinArm64 => darwin,
-        };
-        [
-            (
-                AgentCli::Claude,
-                CLAUDE_CODE_VERSION,
-                select(CLAUDE_CODE, CLAUDE_CODE_DARWIN_ARM64),
-            ),
-            (
-                AgentCli::Codex,
-                CODEX_VERSION,
-                select(CODEX, CODEX_DARWIN_ARM64),
-            ),
-            (AgentCli::Agy, AGY_VERSION, select(AGY, AGY_DARWIN_ARM64)),
-            (
-                AgentCli::Grok,
-                GROK_VERSION,
-                select(GROK, GROK_DARWIN_ARM64),
-            ),
-        ]
-        .map(|(cli, version, artifact)| Pin {
-            cli,
-            version,
-            artifact,
+    /// This platform's release of each CLI in the Hub's approved `set`. Never the recipe this Agent was built with.
+    pub fn pins(self, set: &ApprovedSet) -> [Pin; 4] {
+        AgentCli::ALL.map(|cli| {
+            let release = set
+                .release(cli.folder())
+                .expect("an approved set holds every known CLI");
+            Pin {
+                cli,
+                version: release.version.clone(),
+                artifact: match self {
+                    Self::LinuxX64 => release.linux_x64.clone(),
+                    Self::DarwinArm64 => release.darwin_arm64.clone(),
+                },
+            }
         })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One CLI release to install on this platform: the approved version, its download and the download's SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
     pub cli: AgentCli,
-    pub version: &'static str,
-    pub artifact: pins::Artifact,
+    pub version: String,
+    pub artifact: Artifact,
 }
 
 impl AgentCli {
@@ -192,6 +183,116 @@ pub fn installed(root: &Path, cli: AgentCli, version: &str, digest: &str) -> boo
     fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir())
         && fs::read_to_string(proof(&dir, version))
             .is_ok_and(|expected| stamp(&dir, digest).is_ok_and(|actual| actual == expected))
+}
+
+/// The version `cli`'s active executable belongs to: `<root>/bin/<cli>` names `current`, `current` names one release
+/// folder, and that release holds the executable. `None` when any link is missing or foreign.
+pub fn active(root: &Path, cli: AgentCli) -> Option<String> {
+    let name = cli.folder();
+    if fs::read_link(root.join("bin").join(name)).ok()? != Path::new(&cli.bin_target()) {
+        return None;
+    }
+    let version = fs::read_link(root.join(name).join("current"))
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()?;
+    let entry = root.join(name).join(&version).join(cli.entry());
+    (stage::plain_name(&version)
+        && fs::symlink_metadata(entry).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
+    .then_some(version)
+}
+
+/// Each CLI the root exposes, by Conn driver, with its active version ([`active`]).
+pub fn active_drivers(root: &Path) -> Vec<crate::conn_guest::Driver> {
+    AgentCli::ALL
+        .into_iter()
+        .filter_map(|cli| active(root, cli).map(|version| (cli.driver(), version)))
+        .collect()
+}
+
+/// Where the Agent keeps the Hub's approved set. Only a Hub order writes it.
+fn approved_path(state: &Path) -> PathBuf {
+    state.join("provider-clis.json")
+}
+
+/// The digest of the set whose activation failed, and the failure's code.
+fn failed_path(state: &Path) -> PathBuf {
+    state.join("provider-clis.failed")
+}
+
+/// The approved set the Hub last sent this machine. `None` until a Hub sends one: the machine then keeps the CLIs it
+/// has and installs none.
+pub fn load_approved(state: &Path) -> Option<ApprovedSet> {
+    let bytes = fs::read(approved_path(state)).ok()?;
+    serde_json::from_slice::<ApprovedSet>(&bytes)
+        .ok()
+        .filter(|set| set.validate().is_ok())
+}
+
+/// Keeps `set` as the approved set, so a restart, an Agent update and every later state tick activate the same
+/// versions. Refuses a set that fails [`ApprovedSet::validate`].
+pub fn save_approved(state: &Path, set: &ApprovedSet) -> Result<(), String> {
+    set.validate()?;
+    let bytes = serde_json::to_vec(set).map_err(|e| format!("encode the provider CLIs: {e}"))?;
+    orbit_atomic_file::publish_file_if_changed(&approved_path(state), &bytes, 0o600)
+        .map(|_| ())
+        .map_err(|e| format!("save the provider CLIs: {e}"))
+}
+
+/// This platform's pins of the approved set, if the Hub sent one.
+pub fn approved_pins(state: &Path) -> Option<[Pin; 4]> {
+    let target = Target::native()?;
+    load_approved(state).map(|set| target.pins(&set))
+}
+
+/// Records the outcome of activating the held set: `failed` names the error code, `None` clears an earlier failure.
+/// A failure stays reported until the same set activates or the Hub sends another one.
+pub fn record_outcome(state: &Path, failed: Option<&str>) -> Result<(), String> {
+    let path = failed_path(state);
+    match (failed, load_approved(state)) {
+        (Some(code), Some(set)) => {
+            orbit_atomic_file::publish_file_if_changed(
+                &path,
+                format!("{} {code}\n", set.digest()).as_bytes(),
+                0o600,
+            )
+            .map_err(|e| format!("record the provider CLI outcome: {e}"))?;
+        }
+        _ => match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("record the provider CLI outcome: {e}")),
+        },
+    }
+    Ok(())
+}
+
+/// What this machine reports about its provider CLIs: the held set, each CLI's active version, the last failure to
+/// activate the held set and whether its own Conn Server (`host`) uses them. While that is pending the managed links say
+/// nothing about what runs, so no version is claimed.
+pub fn report(state: &Path, root: &Path, host: Option<HostUse>) -> Report {
+    let approved = load_approved(state).map(|set| set.digest());
+    let failed = fs::read_to_string(failed_path(state))
+        .ok()
+        .and_then(|text| {
+            let (digest, code) = text.trim_end().split_once(' ')?;
+            (Some(digest) == approved.as_deref()
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+            .then(|| code.to_owned())
+        });
+    Report {
+        approved,
+        active: AgentCli::ALL
+            .into_iter()
+            .filter(|_| host != Some(HostUse::Pending))
+            .filter_map(|cli| active(root, cli).map(|v| (cli.folder().to_owned(), v)))
+            .collect(),
+        failed,
+        host,
+    }
 }
 
 fn executable(root: &Path, rel: &str, target: Target) -> Result<(), String> {
@@ -349,11 +450,11 @@ fn prove_version(cli: AgentCli, staged: &Path, version: &str) -> Result<(), Stri
 }
 
 /// Run the activated bin link, including on a fresh boot with no publication.
-pub fn verify_active(root: &Path, pin: Pin) -> Result<(), String> {
+pub fn verify_active(root: &Path, pin: &Pin) -> Result<(), String> {
     check_version(
         pin.cli,
         &root.join("bin").join(pin.cli.folder()),
-        pin.version,
+        &pin.version,
     )
 }
 
@@ -464,6 +565,92 @@ pub fn switch(path: &Path, target: &str, cli: AgentCli) -> Result<bool, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn approved(claude: &str) -> ApprovedSet {
+        let mut set = ApprovedSet::core();
+        set.claude.version = claude.into();
+        set
+    }
+
+    #[test]
+    fn pins_come_from_the_approved_set_for_each_platform() {
+        let set = approved("9.9.9");
+        let [claude, _, _, grok] = Target::LinuxX64.pins(&set);
+        assert_eq!(
+            (claude.cli, claude.version.as_str()),
+            (AgentCli::Claude, "9.9.9")
+        );
+        assert_eq!(claude.artifact, set.claude.linux_x64);
+        assert_eq!(grok.artifact, set.grok.linux_x64);
+        assert_eq!(
+            Target::DarwinArm64.pins(&set)[3].artifact,
+            set.grok.darwin_arm64
+        );
+    }
+
+    #[test]
+    fn the_report_names_the_active_release_and_a_failure_only_for_the_held_set() {
+        use std::os::unix::fs::symlink;
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (state, root) = (state.path(), root.path());
+        // Nothing held and nothing active: an Agent that has not heard from a Hub.
+        assert_eq!(report(state, root, None), Report::default());
+        assert!(load_approved(state).is_none());
+
+        for version in ["1.0.0", "1.1.0"] {
+            let release = root.join("grok").join(version);
+            fs::create_dir_all(&release).unwrap();
+            fs::write(release.join("grok"), b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(release.join("grok"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::create_dir_all(root.join("bin")).unwrap();
+        symlink(AgentCli::Grok.bin_target(), root.join("bin/grok")).unwrap();
+        symlink("1.0.0", root.join("grok/current")).unwrap();
+        // A link to another program is not an active release.
+        symlink("/usr/bin/env", root.join("bin/codex")).unwrap();
+        for host in [None, Some(HostUse::Managed)] {
+            assert_eq!(
+                report(state, root, host).active,
+                [("grok".to_owned(), "1.0.0".to_owned())].into()
+            );
+        }
+        assert!(
+            report(state, root, Some(HostUse::Pending))
+                .active
+                .is_empty()
+        );
+        assert_eq!(active_drivers(root), [("grok", "1.0.0".to_owned())]);
+
+        let first = approved("9.9.9");
+        save_approved(state, &first).unwrap();
+        assert_eq!(load_approved(state), Some(first.clone()));
+        record_outcome(state, Some(orbit_proto::provider_cli::INSTALL_FAILED)).unwrap();
+        let failed = report(state, root, None);
+        assert_eq!(failed.approved, Some(first.digest()));
+        assert_eq!(
+            failed.failed.as_deref(),
+            Some("conn.provider_install_failed")
+        );
+        assert_eq!(
+            failed.rollout(&first),
+            orbit_proto::provider_cli::Rollout::Failed
+        );
+
+        // Another approved set: the earlier failure says nothing about it.
+        let second = approved("9.9.8");
+        save_approved(state, &second).unwrap();
+        assert_eq!(report(state, root, None).failed, None);
+        record_outcome(state, Some(orbit_proto::provider_cli::INSTALL_FAILED)).unwrap();
+        record_outcome(state, None).unwrap();
+        assert_eq!(report(state, root, None).failed, None);
+
+        // A set naming a foreign download is refused and never replaces the held one.
+        let mut foreign = approved("9.9.7");
+        foreign.codex.darwin_arm64.url = "https://downloads.example/codex.tar.gz".into();
+        assert!(save_approved(state, &foreign).is_err());
+        assert_eq!(load_approved(state), Some(second));
+    }
 
     #[test]
     fn stamp_survives_a_device_change_for_the_whole_tree() {

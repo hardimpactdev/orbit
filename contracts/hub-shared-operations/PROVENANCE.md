@@ -1,6 +1,6 @@
 # Provenance
 
-`orbit-gateway-operations` is written here. It copies no other crate's code. The Hub's own operations and the Node observations moved to `orbit-hub-operations` (see its `PROVENANCE.md`), which builds on this crate's primitives.
+`orbit-hub-shared-operations` is written here. It copies no other crate's code. The Hub's own operations and the Node observations moved to `orbit-hub-operations` (see its `PROVENANCE.md`), which builds on this crate's primitives.
 
 - Contract source: `docs/openapi.json` at `e8b28986` (sha256 `5b43ef58…`), which holds the migrated operations, their answers and the published descriptions. The shared fixture `contracts/conn-session.json` holds the answers.
 - Producers checked against this definition, at the same revision:
@@ -22,4 +22,4 @@
 ## Dependencies
 
 - `serde`, `serde_json`: MIT OR Apache-2.0.
-- `schemars` `=1.0.4` (MIT, <https://github.com/GREsau/schemars>, crates.io checksum `82d20c44…`). This dependency is optional: only the `schema` feature enables it, and only `orbit-gateway-openapi` turns that feature on. It derives the JSON Schemas of the wire types. The exact pin matters because its output is published byte for byte in `docs/openapi.json`. Upgrade it in one change together with the exporter's output.
+- `schemars` `=1.0.4` (MIT, <https://github.com/GREsau/schemars>, crates.io checksum `82d20c44…`). This dependency is optional: only the `schema` feature enables it, and only `orbit-hub-openapi` turns that feature on. It derives the JSON Schemas of the wire types. The exact pin matters because its output is published byte for byte in `docs/openapi.json`. Upgrade it in one change together with the exporter's output.

@@ -52,6 +52,9 @@ impl Handler for Calls {
     }
 
     async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
+        crate::observer::conn::Guests(self.0.roles.clone())
+            .require_managed_cli(&call)
+            .await?;
         self.3.task_turn(call).await
     }
 

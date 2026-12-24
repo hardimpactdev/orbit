@@ -3,7 +3,7 @@
 //! to read; an optional field is skipped when absent. Unknown fields are ignored on read.
 //!
 //! With the `schema` feature each type also derives its JSON Schema, which
-//! `orbit-gateway-openapi` publishes as the document's component of the same shape. The doc
+//! `orbit-hub-openapi` publishes as the document's component of the same shape. The doc
 //! comments are the published descriptions; `schemars` attributes add only what the Rust type
 //! cannot say: the component name, a string's `format`, and that an optional field, when sent,
 //! is never `null`.

@@ -251,6 +251,8 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
         None,
         context::Pins {
             round: false,
+            merge_base: None,
+            conflict_scope: context::ConflictScope::Draft,
             rejected: Some(&rejected),
             check: None,
         },
@@ -684,11 +686,15 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
     for pins in [
         context::Pins {
             round: false,
+            merge_base: None,
+            conflict_scope: context::ConflictScope::Draft,
             rejected: Some(&rejected),
             check: Some(&current),
         },
         context::Pins {
             round: true,
+            merge_base: None,
+            conflict_scope: context::ConflictScope::Draft,
             rejected: None,
             check: Some(&current),
         },
@@ -933,4 +939,74 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
             assert_ne!(first_policy, rereview_policy);
         }
     }
+}
+
+#[test]
+fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
+    let incoming_base = commit("9999999999999999999999999999999999999999");
+    let passed_check = live(
+        task_checks::Kind::Command,
+        Checked {
+            objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
+            exit_code: 0,
+            output: String::new(),
+            report: None,
+        },
+    );
+    let facts = context::Facts {
+        orbit: true,
+        task_check: true,
+        round: true,
+        base: Some(commit(BASE)),
+        merge_base: Some(incoming_base.clone()),
+        conflict_scope: context::ConflictScope::PriorApproved,
+        candidate: Some(commit(CANDIDATE)),
+        rejected: Some((
+            commit(REJECTED),
+            vec![Finding {
+                category: crate::receipt::Category::Regression,
+                description: "prior finding".into(),
+            }],
+        )),
+        check: Some(passed_check),
+        ..context::Facts::default()
+    };
+
+    let rendered = context::render(&facts);
+    let rendered_policy = policy(&rendered);
+    // Conflict reviews pin the incoming base commit as scope task instead of the stale task-start base.
+    assert!(
+        rendered.contains(&format!(
+            "- Incoming base (scope task) diff: {}..{}",
+            incoming_base.as_str(),
+            CANDIDATE
+        )),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("- Task diff:"), "{rendered}");
+    assert!(
+        rendered_policy
+            .contains("- Conflict review: the prior published head already passed review."),
+        "{rendered_policy}"
+    );
+    assert!(
+        rendered_policy.contains("Do not reopen untouched code already approved in the prior head"),
+        "{rendered_policy}"
+    );
+    assert!(
+        rendered_policy.contains("do not block on pre-existing defects inherited unchanged"),
+        "{rendered_policy}"
+    );
+    // Re-review forbids drip-feeding non-catastrophic pre-existing defects.
+    assert!(
+        !rendered_policy.contains("routine failure of an existing requirement"),
+        "{rendered_policy}"
+    );
+    // Worst-case combined policy (passed command check + re-review + post-approval conflict review + Orbit review) stays within POLICY_LIMIT.
+    assert!(
+        rendered_policy.contains("Never rerun a failed PR or merge-group check"),
+        "ORBIT_REVIEW overflowed POLICY_LIMIT:\n{rendered_policy}"
+    );
 }

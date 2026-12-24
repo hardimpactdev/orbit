@@ -32,6 +32,12 @@
           {"provider": "codex", "id": "gpt-image-1", "legacy": true},
           {"provider": "grok", "id": "grok-4.7", "display_name": "Grok 4.7", "family": "grok", "version": "4.7", "effort_levels": ["low", "medium", "high", "xhigh"], "context_window": 500000, "legacy": false}
         ]
+      },
+      "released": {
+        "antigravity": {"helium": "gemini-helium", "neon": "gemini-4-neon"},
+        "claude": {"opus": "claude-opus-5-5"},
+        "codex": {"astra": "gpt-6.10-astra"},
+        "grok": {"grok": "grok-4.7"}
       }
     }
   },
@@ -53,7 +59,8 @@
           {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "legacy": true},
           {"provider": "codex", "id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "family": "astra", "version": "6.3", "legacy": false}
         ]
-      }
+      },
+      "released": {"codex": {"astra": "gpt-6.10-astra"}}
     }
   },
   "unavailable": {
@@ -69,7 +76,8 @@
         "models": [
           {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "legacy": true}
         ]
-      }
+      },
+      "released": {"codex": {"astra": "gpt-6.10-astra"}}
     }
   },
   "clear": {
@@ -86,7 +94,70 @@
         "models": [
           {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "legacy": false}
         ]
-      }
+      },
+      "released": {"codex": {"astra": "gpt-6.10-astra"}}
+    }
+  },
+  "held": {
+    "status": 200,
+    "answer": {
+      "data": [
+        {"id": "gpt-6.3-astra", "provider": "codex"},
+        {"id": "gpt-6.10-astra", "provider": "codex"}
+      ],
+      "catalog": {
+        "schema_version": 1,
+        "revision": 15,
+        "families": [
+          {"provider": "codex", "family": "astra", "label": "Astra", "latest": "gpt-6.10-astra", "effective": "gpt-6.3-astra", "pin": null}
+        ],
+        "models": [
+          {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "legacy": true},
+          {"provider": "codex", "id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "family": "astra", "version": "6.3", "legacy": false}
+        ]
+      },
+      "released": {"codex": {"astra": "gpt-6.3-astra"}}
+    }
+  },
+  "release": {
+    "request": {"provider": "codex", "family": "astra", "model": "gpt-6.10-astra"},
+    "status": 200,
+    "answer": {
+      "data": [
+        {"id": "gpt-6.3-astra", "provider": "codex"},
+        {"id": "gpt-6.10-astra", "provider": "codex"}
+      ],
+      "catalog": {
+        "schema_version": 1,
+        "revision": 16,
+        "families": [
+          {"provider": "codex", "family": "astra", "label": "Astra", "latest": "gpt-6.10-astra", "effective": "gpt-6.10-astra", "pin": null}
+        ],
+        "models": [
+          {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "legacy": false},
+          {"provider": "codex", "id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "family": "astra", "version": "6.3", "legacy": true}
+        ]
+      },
+      "released": {"codex": {"astra": "gpt-6.10-astra"}}
+    }
+  },
+  "withdrawn": {
+    "status": 200,
+    "answer": {
+      "data": [
+        {"id": "gpt-6.10-astra", "provider": "codex"}
+      ],
+      "catalog": {
+        "schema_version": 1,
+        "revision": 17,
+        "families": [
+          {"provider": "codex", "family": "astra", "label": "Astra", "latest": "gpt-6.10-astra", "effective": null, "pin": null}
+        ],
+        "models": [
+          {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "legacy": true}
+        ]
+      },
+      "released": {"codex": {"astra": "gpt-6.3-astra"}}
     }
   },
   "invalid": {

@@ -14,7 +14,10 @@
 //! For a blocker in the task's own Project, the task's starting commit must contain the blocker's merge commit
 //! ([`base_contains`]). For a blocker in another Project only the order of completion is enforced.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use chrono::Utc;
 use orbit_extension::{Host, HostResult, Refusal};
@@ -70,48 +73,43 @@ impl Blocker {
 
 /// The blockers of `task`, in the order they were given.
 pub(crate) async fn blockers(task: i64) -> store::Result<Vec<Blocker>> {
-    sql(
-        "SELECT d.blocker_id, t.project_id, t.status, t.merge_commit_sha
+    Ok(of_tasks(&store::id_list(&[task]))
+        .await?
+        .remove(&task)
+        .unwrap_or_default())
+}
+
+/// The blockers of each task in the JSON list `ids`, in the order they were given, in one query.
+pub(crate) async fn of_tasks(ids: &str) -> store::Result<HashMap<i64, Vec<Blocker>>> {
+    let rows = sql(
+        "SELECT d.blocker_id, t.project_id, t.status, t.merge_commit_sha, d.task_id
          FROM task_dependencies d
          LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
-         WHERE d.task_id = ?1 ORDER BY d.position, d.blocker_id",
+         WHERE d.task_id IN (SELECT value FROM json_each(?1)) ORDER BY d.task_id, d.position, d.blocker_id",
     )?
-    .bind(task)
+    .bind(ids)
     .select()
-    .await?
-    .iter()
-    .map(|r| {
+    .await?;
+    let mut tasks = HashMap::<i64, Vec<Blocker>>::new();
+    for r in &rows {
         let status: Option<String> = r.try_get(2)?;
-        Ok(Blocker {
+        tasks.entry(r.try_get(4)?).or_default().push(Blocker {
             id: r.try_get(0)?,
             project_id: r.try_get(1)?,
             status: status.and_then(|s| s.parse().ok()),
             merge_commit: r.try_get(3)?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(tasks)
 }
 
 /// `blocked_by` as a task shows it: each blocker's ID, Project and current status; a blocker deleted individually or with its Project
 /// shows `null` for both.
-pub(crate) async fn view(task: i64) -> HostResult<Value> {
-    Ok(Value::Array(
-        blockers(task)
-            .await?
-            .iter()
-            .map(|b| json!({"id": b.id, "project_id": b.project_id, "status": b.status}))
-            .collect(),
-    ))
-}
-
-/// The IDs of `task`'s blockers that have not completed.
-pub(crate) async fn waiting_for(task: i64) -> HostResult<Vec<i64>> {
-    Ok(blockers(task)
-        .await?
-        .into_iter()
-        .filter(|b| !b.done())
-        .map(|b| b.id)
-        .collect())
+pub(crate) fn view(blockers: &[Blocker]) -> Value {
+    blockers
+        .iter()
+        .map(|b| json!({"id": b.id, "project_id": b.project_id, "status": b.status}))
+        .collect()
 }
 
 // ---- the field ----

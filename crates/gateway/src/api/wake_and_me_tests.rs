@@ -1,5 +1,5 @@
 //! `instance:wake` and `conn:me` through the Gateway's real router, over HTTP and over MCP, read with the shared
-//! decoders in `orbit-gateway-operations` and compared with the published document and frozen data.
+//! decoders in `orbit-hub-shared-operations` and compared with the published document and frozen data.
 //!
 //! Both operations keep their pre-definition behavior: who may call them, every answer and code, the optional
 //! `Idempotency-Key` (an HTTP header that MCP forwards from the `/mcp` request, never a tool argument), Activity
@@ -10,7 +10,7 @@ use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
 use orbit_gateway_core::operations as ops;
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     BoundProfile, ConnMe, ErrorCode, OperationStatus, Reply, conn_me, instance_wake,
 };
 use serde_json::{Value, json};
@@ -179,7 +179,7 @@ fn listed<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
 
 /// The documented refusal `body` decodes to with `decode`, which must be `expected`.
 fn refusal<T: std::fmt::Debug>(
-    decoded: Result<Reply<T>, orbit_gateway_operations::DecodeError>,
+    decoded: Result<Reply<T>, orbit_hub_shared_operations::DecodeError>,
     expected: &ErrorCode,
 ) {
     match decoded {
@@ -475,7 +475,10 @@ async fn instance_wake_answers_and_replays_alike_over_http_and_mcp(app: Applicat
         &[("Idempotency-Key", "wake-1")],
     )
     .await;
-    wake_refusal(&conflict, &orbit_gateway_operations::IDEMPOTENCY_CONFLICT);
+    wake_refusal(
+        &conflict,
+        &orbit_hub_shared_operations::IDEMPOTENCY_CONFLICT,
+    );
     let mcp_conflict = tool(
         &app,
         PHONE_IP,
@@ -495,7 +498,7 @@ async fn instance_wake_answers_and_replays_alike_over_http_and_mcp(app: Applicat
         &[("Idempotency-Key", "bad key")],
     )
     .await;
-    wake_refusal(&invalid, &orbit_gateway_operations::VALIDATION_FAILED);
+    wake_refusal(&invalid, &orbit_hub_shared_operations::VALIDATION_FAILED);
     assert!(invalid.json["error"]["details"]["Idempotency-Key"][0].is_string());
     let mcp_invalid = tool(
         &app,
@@ -584,10 +587,13 @@ async fn instance_wake_refuses_the_same_callers_over_http_and_mcp(app: Applicati
     let id = wake_fixture().await;
 
     let stranger = http(&app, Method::POST, &wake_uri(id), STRANGER_IP, &[]).await;
-    wake_refusal(&stranger, &orbit_gateway_operations::PEER_IDENTITY_UNKNOWN);
+    wake_refusal(
+        &stranger,
+        &orbit_hub_shared_operations::PEER_IDENTITY_UNKNOWN,
+    );
 
     let denied = http(&app, Method::POST, &wake_uri(id), LAPTOP_IP, &[]).await;
-    wake_refusal(&denied, &orbit_gateway_operations::NODE_ACCESS_REQUIRED);
+    wake_refusal(&denied, &orbit_hub_shared_operations::NODE_ACCESS_REQUIRED);
     assert_eq!(
         denied.json["error"]["details"]["serving_node"]["name"], "dev",
         "{}",
@@ -604,10 +610,10 @@ async fn instance_wake_refuses_the_same_callers_over_http_and_mcp(app: Applicati
     refused_at_mcp(&denied, &mcp_denied);
 
     let hidden = http(&app, Method::POST, &wake_uri(999_999), TABLET_IP, &[]).await;
-    wake_refusal(&hidden, &orbit_gateway_operations::NODE_ACCESS_REQUIRED);
+    wake_refusal(&hidden, &orbit_hub_shared_operations::NODE_ACCESS_REQUIRED);
 
     let missing = http(&app, Method::POST, &wake_uri(999_999), PHONE_IP, &[]).await;
-    wake_refusal(&missing, &orbit_gateway_operations::NOT_FOUND);
+    wake_refusal(&missing, &orbit_hub_shared_operations::NOT_FOUND);
     let mcp_missing = tool(
         &app,
         PHONE_IP,
@@ -732,7 +738,7 @@ async fn conn_me_answers_and_refuses_alike_over_http_and_mcp(app: Application) {
     assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.json);
     refusal(
         conn_me::decode(409, &off.bytes),
-        &orbit_gateway_operations::EXTENSION_DISABLED,
+        &orbit_hub_shared_operations::EXTENSION_DISABLED,
     );
     same_refusal(&off, &tool(&app, PHONE_IP, &[], "conn-me", json!({})).await);
     let listed_tools = tools(&app, PHONE_IP).await;
@@ -806,7 +812,7 @@ async fn conn_me_answers_and_refuses_alike_over_http_and_mcp(app: Application) {
     assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.json);
     refusal(
         conn_me::decode(403, &denied.bytes),
-        &orbit_gateway_operations::NODE_ACCESS_REQUIRED,
+        &orbit_hub_shared_operations::NODE_ACCESS_REQUIRED,
     );
     refused_at_mcp(
         &denied,
@@ -829,6 +835,6 @@ async fn conn_me_answers_and_refuses_alike_over_http_and_mcp(app: Application) {
     assert_eq!(stranger.status, StatusCode::FORBIDDEN);
     refusal(
         conn_me::decode(403, &stranger.bytes),
-        &orbit_gateway_operations::PEER_IDENTITY_UNKNOWN,
+        &orbit_hub_shared_operations::PEER_IDENTITY_UNKNOWN,
     );
 }

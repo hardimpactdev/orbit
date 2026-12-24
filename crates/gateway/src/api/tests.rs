@@ -4705,3 +4705,17 @@ async fn live_nats_unjoined_node_add_revoke_purges_state_key(app: Application) {
         "unjoined revoke must purge the node's KV_<prefix>_node_state key"
     );
 }
+
+/// The next number of a task a fixture inserts with plain SQL, from the counter every create uses.
+pub(super) async fn next_task_number(project: i64) -> i64 {
+    crate::db::sql(
+        "INSERT INTO task_number_counters (project_id, last_number) VALUES (?1, 1)
+         ON CONFLICT (project_id) DO UPDATE SET last_number = last_number + 1 RETURNING last_number",
+    )
+    .unwrap()
+    .bind(project)
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap()
+}

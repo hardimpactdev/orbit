@@ -1,10 +1,8 @@
 //! Artifact identities shared by the machine recipe and manual release discovery.
 
-use std::collections::BTreeMap;
-
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{Package, Proof, Recipe, minor_of};
+use crate::{Package, Proof, minor_of};
 
 /// The original Linux identifier also names the prefix for the Darwin constant.
 #[must_use]
@@ -16,18 +14,6 @@ pub fn linux_key(name: &str) -> Option<&'static str> {
         "grok" => Some("GROK"),
         _ => None,
     }
-}
-
-/// The version of each provider CLI that `recipe` pins, by package name. Other packages change
-/// the recipe without changing these.
-#[must_use]
-pub fn versions(recipe: &Recipe) -> BTreeMap<String, String> {
-    recipe
-        .packages
-        .iter()
-        .filter(|(name, _)| linux_key(name).is_some())
-        .filter_map(|(name, package)| Some((name.clone(), package.version.clone()?)))
-        .collect()
 }
 
 /// Check the Linux identity and return the only matching Darwin URL.

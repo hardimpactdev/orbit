@@ -150,9 +150,12 @@ enum SeamDrag {
         from_x: f32,
         start: f32,
     },
+    /// `from_x` and `start` move to where the panel stopped, so the first move back moves it;
+    /// `initial` is the width the drag began at, which decides whether a width is kept.
     RightPanel {
         from_x: f32,
         start: f32,
+        initial: f32,
     },
     /// The terminal drawer's top edge: where the drag started, and the height then.
     TerminalDrawer {

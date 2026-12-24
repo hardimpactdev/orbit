@@ -22,7 +22,7 @@ use std::{
 use chrono::Utc;
 use orbit_extension::{
     AdmitOperation, Caller, Host, HostLock, HostResult, InstanceFacts, OperationOutput,
-    OperationStatus, Refusal, task_merge::TaskMergeQueue,
+    OperationStatus, Refusal, TaskPageAsk, TaskPageFacts, task_merge::TaskMergeQueue,
 };
 use orbit_hub_operations::task::TaskInstanceState;
 use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
@@ -520,11 +520,10 @@ async fn begin(
 /// Task `task`'s `tasks.wake` Operation while it runs. A recorded Operation that ended, or that a
 /// Gateway restart cut off, is none.
 pub(crate) async fn running(host: &dyn Host, task: i64) -> HostResult<Option<Uuid>> {
-    running_operation(host, store::wake_operation(task).await?.as_deref()).await
-}
-
-async fn running_operation(host: &dyn Host, operation: Option<&str>) -> HostResult<Option<Uuid>> {
-    let Some(id) = operation.and_then(|id| id.parse::<Uuid>().ok()) else {
+    let Some(id) = store::wake_operation(task)
+        .await?
+        .and_then(|id| id.parse::<Uuid>().ok())
+    else {
         return Ok(None);
     };
     Ok(host
@@ -534,22 +533,17 @@ async fn running_operation(host: &dyn Host, operation: Option<&str>) -> HostResu
         .map(|op| op.id))
 }
 
-/// Wake fields read together with the summary's instance binding.
-#[derive(Default)]
+/// The wake fields a page reads together with its instance bindings.
+#[derive(Debug, Default)]
 pub(crate) struct WakeRecord {
     pub requested: bool,
     pub operation: Option<String>,
 }
 
-/// Whether a task wake is requested or running for task `task`: the `waking` state.
-async fn pending(host: &dyn Host, task: i64, record: Option<&WakeRecord>) -> HostResult<bool> {
-    if let Some(record) = record {
-        return Ok(record.requested
-            || running_operation(host, record.operation.as_deref())
-                .await?
-                .is_some());
+impl WakeRecord {
+    pub(crate) fn operation(&self) -> Option<Uuid> {
+        self.operation.as_deref()?.parse().ok()
     }
-    Ok(store::wake_requested(task).await? || running(host, task).await?.is_some())
 }
 
 /// The result of a `tasks.wake` Operation.
@@ -955,20 +949,20 @@ pub(crate) fn copy_of(task: &Row, binding: &TaskInstance, facts: &InstanceFacts)
         && !facts.production
 }
 
-/// Derives `hub.instance_state` for top-level task `task` in `status` with its `binding`. Anything unreadable,
-/// contradictory or mismatched is `unknown`, which offers nothing.
-pub(crate) async fn observe(
-    host: &dyn Host,
+/// Derives `hub.instance_state` for top-level task `task` in `status` with its `binding`, from the page's `fleet` facts.
+/// Anything unreadable, contradictory or mismatched is `unknown`, which offers nothing.
+pub(crate) fn observe(
+    fleet: Option<&TaskPageFacts>,
     task: &Row,
     status: TaskStatus,
     binding: Option<&TaskInstance>,
-    wake: Option<&WakeRecord>,
+    wake: &WakeRecord,
 ) -> Observed {
     if status.ended() {
         return Observed::unknown();
     }
     let Some((binding, id)) = binding.and_then(|b| b.instance_id.map(|id| (b, id))) else {
-        if let Some(state) = unbound(host, task, binding).await {
+        if let Some(state) = unbound(fleet, task, binding) {
             return Observed { state, facts: None };
         }
         // `provisioned` records the Instance and moves the task on together: a started task without one is contradictory.
@@ -981,54 +975,50 @@ pub(crate) async fn observe(
             facts: None,
         };
     };
-    let facts = match host.instance(id).await {
-        Ok(Some(facts)) => facts,
-        Ok(None) => {
-            return Observed {
-                state: TaskInstanceState::Missing,
-                facts: None,
-            };
-        }
-        Err(_) => return Observed::unknown(),
+    let Some(fleet) = fleet else {
+        return Observed::unknown();
     };
-    if !matches(task, binding, id, &facts) {
+    let Some(facts) = fleet.instances.iter().find(|facts| facts.id == id) else {
+        return Observed {
+            state: TaskInstanceState::Missing,
+            facts: None,
+        };
+    };
+    if !matches(task, binding, id, facts) {
         return Observed::unknown();
     }
-    let state = match facts.status.as_str() {
-        "creating" => TaskInstanceState::Creating,
-        "failed" => TaskInstanceState::Failed,
-        "destroying" => TaskInstanceState::Removing,
-        "active" if matches!(facts.power.as_str(), "awake" | "asleep") => {
-            match pending(host, task.id, wake).await {
-                Ok(true) => TaskInstanceState::Waking,
-                Ok(false) if facts.power == "awake" => TaskInstanceState::Awake,
-                Ok(false) => TaskInstanceState::Asleep,
-                Err(_) => TaskInstanceState::Unknown,
-            }
-        }
+    let waking = wake.requested
+        || wake
+            .operation()
+            .is_some_and(|operation| fleet.running.contains(&operation));
+    let state = match (facts.status.as_str(), facts.power.as_str()) {
+        ("creating", _) => TaskInstanceState::Creating,
+        ("failed", _) => TaskInstanceState::Failed,
+        ("destroying", _) => TaskInstanceState::Removing,
+        ("active", "awake" | "asleep") if waking => TaskInstanceState::Waking,
+        ("active", "awake") => TaskInstanceState::Awake,
+        ("active", "asleep") => TaskInstanceState::Asleep,
         _ => TaskInstanceState::Unknown,
     };
     Observed {
         state,
-        facts: Some(facts),
+        facts: Some(facts.clone()),
     }
 }
 
 /// The state of the copy a start reserved under `binding`'s name before `provisioned` recorded its ID: the clone runs,
 /// failed or is being rolled back. Read by Project and name for this answer only; it grants nothing, so the read keeps no
 /// facts and no ID of it.
-async fn unbound(
-    host: &dyn Host,
+fn unbound(
+    fleet: Option<&TaskPageFacts>,
     task: &Row,
     binding: Option<&TaskInstance>,
 ) -> Option<TaskInstanceState> {
     let binding = binding.filter(|binding| binding.instance_id.is_none())?;
-    let copy = host
-        .instance_named(task.project_id, &binding.name)
-        .await
-        .ok()
-        .flatten()
-        .filter(|copy| copy_of(task, binding, copy))?;
+    let copy = fleet?
+        .instances
+        .iter()
+        .find(|copy| copy_of(task, binding, copy))?;
     Some(match copy.status.as_str() {
         "creating" | "active" => TaskInstanceState::Creating,
         "failed" => TaskInstanceState::Failed,
@@ -1235,14 +1225,18 @@ pub(crate) async fn explicit(
     authorize(&*host, caller).await?;
     let task = tasks::find(id).await?;
     let binding = store::task_instance(id).await?;
+    let ask = TaskPageAsk {
+        instances: binding.iter().filter_map(|b| b.instance_id).collect(),
+        ..TaskPageAsk::default()
+    };
     let observed = observe(
-        &*host,
+        host.task_page(&ask).await.ok().as_ref(),
         &task,
         tasks::status_of(&task)?,
         binding.as_ref(),
-        None,
-    )
-    .await;
+        // A wake in progress is joined below, so it needs no state of its own here.
+        &WakeRecord::default(),
+    );
     let Some(facts) = observed.facts else {
         return Err(unavailable());
     };

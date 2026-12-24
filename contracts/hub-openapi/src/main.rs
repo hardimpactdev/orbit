@@ -1,9 +1,9 @@
 //! Writes the Gateway's OpenAPI document: `docs/openapi.json` with every operation defined in
-//! `orbit-gateway-operations` and `orbit-hub-operations` and every component schema their wire
+//! `orbit-hub-shared-operations` and `orbit-hub-operations` and every component schema their wire
 //! types derive written into their slots. Offline; builds without the Gateway.
 //!
 //! ```text
-//! orbit-gateway-openapi [--base <file>] [--fixtures <dir>] [--check | --write | --out <file>]
+//! orbit-hub-openapi [--base <file>] [--fixtures <dir>] [--check | --write | --out <file>]
 //! ```
 //!
 //! - `--base`: the document (default: the monorepo's `docs/openapi.json`).
@@ -18,15 +18,15 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
-use orbit_gateway_openapi::{Fixtures, assemble, operations};
+use orbit_hub_openapi::{Fixtures, assemble, operations};
 
-const USAGE: &str = "usage: orbit-gateway-openapi [--base <file>] [--fixtures <dir>] [--check | --write | --out <file>]";
+const USAGE: &str = "usage: orbit-hub-openapi [--base <file>] [--fixtures <dir>] [--check | --write | --out <file>]";
 
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("orbit-gateway-openapi: {e}");
+            eprintln!("orbit-hub-openapi: {e}");
             ExitCode::from(2)
         }
     }
@@ -81,7 +81,7 @@ fn run() -> Result<ExitCode, String> {
         }
         Mode::Check => {
             eprintln!(
-                "{}: not the exporter's output; run orbit-gateway-openapi --write",
+                "{}: not the exporter's output; run orbit-hub-openapi --write",
                 base.display()
             );
             for d in &assembly.drift {

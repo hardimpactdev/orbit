@@ -2248,6 +2248,56 @@ mod tests {
     }
 
     #[test]
+    fn rows_with_the_board_card_fields_decode_with_every_value_and_with_null() {
+        let mut card = hub_task_row();
+        card["number"] = json!(12);
+        card["todo_since"] = json!("2026-12-07T10:00:00Z");
+        card["merged_at"] = json!("2026-12-08T10:00:00Z");
+        card["tokens"] = json!(1_234_567);
+        card["line_diff"] = json!({ "additions": 0, "deletions": 3 });
+        card["objective_counts"] = json!({ "checked": 1, "total": 2 });
+        let mut rows = Vec::new();
+        for state in [json!("open"), json!("merged"), json!("closed"), Value::Null] {
+            for checks in [
+                json!("passing"),
+                json!("pending"),
+                json!("failing"),
+                Value::Null,
+            ] {
+                card["pull_request"] = json!({ "number": 5, "url": "u", "commit": "c", "state": state, "checks": checks });
+                rows.push(card.clone());
+            }
+        }
+        for field in [
+            "todo_since",
+            "merged_at",
+            "tokens",
+            "line_diff",
+            "objective_counts",
+            "pull_request",
+        ] {
+            card[field] = Value::Null;
+        }
+        rows.push(card);
+        let page = decode_tasks_page(&json!({ "data": rows, "meta": {} })).expect("page");
+        assert_eq!(page.skipped, 0);
+        for (row, summary) in rows.iter().zip(&page.tasks) {
+            let detail = try_decode_task_detail(&json!({ "data": row })).expect("detail");
+            assert_eq!(&detail.summary, summary);
+        }
+        let state = |index: usize| {
+            page.tasks[index]
+                .pull_request
+                .as_ref()
+                .and_then(|p| p.state)
+        };
+        assert_eq!(state(0), Some(PullRequestState::Open));
+        assert_eq!(state(4), Some(PullRequestState::Merged));
+        assert_eq!(state(8), Some(PullRequestState::Closed));
+        assert_eq!(state(12), None);
+    }
+
+    #[test]
     fn decodes_hub_2e_facts_identically_across_list_and_detail() {
         let mut row = hub_task_row();
         row["status"] = json!("backlog");

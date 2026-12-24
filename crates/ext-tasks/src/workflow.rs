@@ -235,6 +235,9 @@ struct Workflow {
     setup_recoveries: Option<SetupRecoveries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_round: Option<MergeRound>,
+    /// True when the active conflict round started from an already-approved published head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    conflict_prior_approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feedback_base: Option<Commit>,
     /// The feedback source completed by approval of this round.
@@ -1077,6 +1080,7 @@ async fn queue_with(
         same_failed_commit_streak: 0,
         setup_recoveries: None,
         merge_round: None,
+        conflict_prior_approved: false,
         feedback_base: None,
         feedback_source: None,
         conflict_implementer: None,
@@ -1191,6 +1195,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                 .is_some_and(|state| state.last_request.is_some());
             let rejected = workflow.review.rejected.clone();
             let round = workflow.in_round();
+            let conflict_scope = workflow.conflict_scope();
             if let Step::Agent(active) = &mut workflow.step
                 && let Turn::Accepted { terminal, .. } = active.turn
                 && ((terminal && retry.is_some())
@@ -1219,6 +1224,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                         task,
                         commit,
                         workflow.merge_round.as_ref(),
+                        conflict_scope,
                         workflow.feedback_source.as_deref(),
                     )
                     .await?;
@@ -1238,6 +1244,8 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     active.candidate.as_ref(),
                     Pins {
                         round,
+                        merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
+                        conflict_scope,
                         rejected: rejected.as_ref(),
                         check: None,
                     },
@@ -1362,6 +1370,7 @@ async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> H
     .await?;
     next.conflict_implementer = workflow.conflict_implementer.take();
     next.merge_round = workflow.merge_round.take();
+    next.conflict_prior_approved = workflow.conflict_prior_approved;
     next.feedback_base = workflow.feedback_base.take();
     next.feedback_source = workflow.feedback_source.take();
     next.interactive = workflow.interactive.take();
@@ -1474,6 +1483,7 @@ pub(crate) async fn begin_merge_round(
         .await?
         .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
     let mut instruction = instruction.to_owned();
+    let mut draft_rejected = false;
     if let Some(draft) = current
         .review
         .draft
@@ -1482,10 +1492,15 @@ pub(crate) async fn begin_merge_round(
     {
         let verdict = store::review_at(task, &round.head, draft.rejection).await?;
         if !verdict.findings().is_empty() {
+            draft_rejected = true;
             instruction.push_str("\n\n");
             instruction.push_str(&findings_prompt(&round.head, verdict.findings()));
         }
     }
+    let prior_approved = !draft_rejected
+        && (matches!(&current.step, Step::Approved(head) if *head == round.head)
+            || (current.merge_round.is_some() && current.conflict_prior_approved)
+            || current.review_approval_id.is_some());
     let instruction = with_fixup(task, instruction, current.feedback_source.as_deref()).await?;
     let mut next = queue_with(
         &group,
@@ -1515,7 +1530,12 @@ pub(crate) async fn begin_merge_round(
         next.feedback_source = current.feedback_source;
         next.feedback_base = current.feedback_base;
     }
+    if draft_rejected {
+        next.review.rejected = Some(round.head.clone());
+        next.review.count = current.review.count;
+    }
     next.merge_round = Some(round);
+    next.conflict_prior_approved = prior_approved;
     next.conflict_implementer = Some(implementer);
     next.review.restore = current.review.draft.map(|draft| draft.head);
     next.interactive = current.interactive;
@@ -1625,6 +1645,7 @@ pub(crate) async fn finish_merge_round(task: i64, published: &Commit) -> HostRes
         return Ok(());
     }
     crate::conflict::complete(task, &round, published).await?;
+    workflow.conflict_prior_approved = false;
     workflow.conflict_implementer = None;
     store::save(task, &workflow).await
 }
@@ -1993,7 +2014,10 @@ fn dispatch_inner<'a>(
                                 (Role::Reviewer, Some(commit)) => rpc::TaskTurnTarget::Review {
                                     target: Box::new(target),
                                     commit: commit.clone(),
-                                    base: store::checkout(task).await?.and_then(|c| c.base),
+                                    base: match &workflow.merge_round {
+                                        Some(merge) => Some(merge.base.clone()),
+                                        None => store::checkout(task).await?.and_then(|c| c.base),
+                                    },
                                     round: match (&workflow.feedback_base, &workflow.merge_round) {
                                         (Some(base), _) => Some(base.clone()),
                                         (_, Some(merge)) => Some(merge.head.clone()),
@@ -3075,10 +3099,20 @@ impl Workflow {
         self.merge_round.is_some() || self.feedback_base.is_some()
     }
 
+    fn conflict_scope(&self) -> context::ConflictScope {
+        if self.conflict_prior_approved {
+            context::ConflictScope::PriorApproved
+        } else {
+            context::ConflictScope::Draft
+        }
+    }
+
     /// The commits a turn of this workflow's piece of work compares in its context.
     fn pins(&self) -> Pins<'_> {
         Pins {
             round: self.in_round(),
+            merge_base: self.merge_round.as_ref().map(|round| &round.base),
+            conflict_scope: self.conflict_scope(),
             rejected: self.review.rejected.as_ref(),
             check: None,
         }
@@ -3128,6 +3162,32 @@ pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
     }
 }
 
+/// The workflow's part in a `publish_failed` task: what a start may do about it.
+#[derive(Debug, Default)]
+pub(crate) struct FailedPublication {
+    /// A conflict round holds the task; its own retry is `task:resolve-conflicts`.
+    pub conflict_round: bool,
+    /// The approval can be published again outside a conflict round.
+    pub retries: bool,
+}
+
+impl From<&Workflow> for FailedPublication {
+    fn from(workflow: &Workflow) -> Self {
+        let conflict_round = workflow.merge_round.is_some();
+        Self {
+            conflict_round,
+            retries: workflow.publication_candidate().is_some() && !conflict_round,
+        }
+    }
+}
+
+pub(crate) async fn failed_publication(task: i64) -> HostResult<FailedPublication> {
+    Ok(store::workflow(task)
+        .await?
+        .as_ref()
+        .map_or_else(FailedPublication::default, FailedPublication::from))
+}
+
 /// Whether a wake or start retries the task's failed publication: a `publish_failed` approval outside a conflict
 /// round, whose own retry is `task:resolve-conflicts`.
 pub(crate) async fn publication_retry(task: &Row) -> HostResult<bool> {
@@ -3136,9 +3196,7 @@ pub(crate) async fn publication_retry(task: &Row) -> HostResult<bool> {
     {
         return Ok(false);
     }
-    Ok(store::workflow(task.id).await?.is_some_and(|workflow| {
-        workflow.publication_candidate().is_some() && workflow.merge_round.is_none()
-    }))
+    Ok(failed_publication(task.id).await?.retries)
 }
 
 /// Only a passing check of the pending delivery may open an automated draft.
@@ -5043,18 +5101,42 @@ async fn review_instruction(
     task: i64,
     commit: &Commit,
     merge_round: Option<&MergeRound>,
+    conflict_scope: context::ConflictScope,
     fixup: Option<&str>,
 ) -> HostResult<String> {
     let instruction = format!("Independently review checked commit {}.", commit.as_str());
     let mut instruction = with_fixup(task, instruction, fixup).await?;
     if let Some(round) = merge_round {
-        let _ = write!(
-            instruction,
-            "\n\nThis commit resolves a merge conflict: it must merge the published head {} with the base {} of {}. Review the whole merge, including how each conflict was resolved.",
-            round.head.as_str(),
-            round.base.as_str(),
-            round.base_branch,
-        );
+        if conflict_scope == context::ConflictScope::PriorApproved {
+            let _ = write!(
+                instruction,
+                "\n\nThis commit resolves a merge conflict by merging the already-approved head {} with the pinned base {} of {}. The prior head {} already passed review. Inspect only the conflict resolution and interactions with the incoming {} changes ({}..{}). Block only on incorrect or incomplete conflict resolution (such as dropping incoming {} or task changes), a defect introduced by the merge, or data loss/corruption, a security hole, or stopping live work outside this task. Do not reopen untouched code already approved in {}, and do not block on pre-existing defects inherited unchanged from {}.",
+                round.head.as_str(),
+                round.base.as_str(),
+                round.base_branch,
+                round.head.as_str(),
+                round.base_branch,
+                round.base.as_str(),
+                commit.as_str(),
+                round.base_branch,
+                round.head.as_str(),
+                round.base.as_str(),
+            );
+        } else {
+            let _ = write!(
+                instruction,
+                "\n\nThis commit resolves a merge conflict by merging the published head {} with the pinned base {} of {}. Compare against the incoming base ({}..{}) and the prior published head ({}..{}). Block only on defects introduced by this task, incorrect conflict resolution, or genuine interactions between this task and the incoming {} changes; do not block on pre-existing defects inherited unchanged from {}.",
+                round.head.as_str(),
+                round.base.as_str(),
+                round.base_branch,
+                round.base.as_str(),
+                commit.as_str(),
+                round.head.as_str(),
+                commit.as_str(),
+                round.base_branch,
+                round.base.as_str(),
+            );
+        }
     }
     Ok(instruction)
 }
@@ -5067,10 +5149,12 @@ async fn checked_delivery(
     check: &task_checks::Observation,
 ) -> HostResult<()> {
     let group = tasks::find(task).await?;
+    let conflict_scope = workflow.conflict_scope();
     let instruction = review_instruction(
         task,
         &commit,
         workflow.merge_round.as_ref(),
+        conflict_scope,
         workflow.feedback_source.as_deref(),
     )
     .await?;
@@ -5109,6 +5193,8 @@ async fn checked_delivery(
     }
     let pins = Pins {
         round: fixup || workflow.merge_round.is_some(),
+        merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
+        conflict_scope,
         rejected: review.rejected.as_ref(),
         check: Some(check),
     };
@@ -5122,6 +5208,7 @@ async fn checked_delivery(
     )
     .await?;
     next.merge_round = workflow.merge_round;
+    next.conflict_prior_approved = workflow.conflict_prior_approved;
     next.conflict_implementer = workflow.conflict_implementer;
     next.feedback_base = workflow.feedback_base;
     next.feedback_source = workflow.feedback_source;
@@ -6424,9 +6511,8 @@ impl Workflow {
     }
 }
 
-/// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it. A task
-/// group holds one workflow, for its agents. Groups without a running accepted turn, or whose
-/// workflow state no longer reads, are left out. One query for the whole list; it only reads.
+/// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it.
+#[cfg(test)]
 pub(crate) async fn live_progress(
     tasks: &[i64],
 ) -> HostResult<std::collections::HashMap<i64, DateTime<Utc>>> {
@@ -6437,33 +6523,39 @@ pub(crate) async fn live_progress(
         .collect())
 }
 
-/// Reuse the page's workflow read for progress and idle approvals. As with
-/// `correction::offer`, missing review evidence grants no action.
-pub(crate) async fn summary_state(
-    ids: &[i64],
-    authorized_rows: Option<&[Row]>,
+/// Adds what the workflows of the page's `rows` say, from one read of them: the running turn's last progress, a failed
+/// publication, the idle approvals a read can offer changes on, and for full tasks the interactive state. As
+/// with `correction::offer`, missing review evidence grants no action.
+pub(crate) async fn page_state(
+    rows: &[Row],
+    depth: tasks_store::summary::Depth,
     page: &mut tasks_store::summary::Page,
 ) -> HostResult<()> {
-    let waiting: std::collections::HashMap<_, _> = authorized_rows
-        .unwrap_or_default()
-        .iter()
-        .filter(|task| {
-            task.status == "waiting_for_review"
-                && task.attention.is_none()
-                && task.merged_at.is_none()
-        })
-        .map(|task| (task.id, task))
-        .collect();
+    let ids: Vec<i64> = rows.iter().map(|task| task.id).collect();
+    let mut workflows: std::collections::HashMap<_, _> =
+        store::workflows(&ids).await?.into_iter().collect();
     let mut candidates = std::collections::HashMap::new();
-    for (id, workflow) in store::workflows(ids).await? {
-        let data = page.tasks.entry(id).or_default();
+    for task in rows {
+        let workflow = workflows.remove(&task.id);
+        let data = page.tasks.entry(task.id).or_default();
+        if depth == tasks_store::summary::Depth::Full {
+            data.interactive = interactive_state(task, workflow.as_ref(), &data.agents)?;
+        }
+        let Some(workflow) = workflow else { continue };
         data.latest = data.latest.max(workflow.live_progress_at());
-        if let Some(&task) = waiting.get(&id)
+        data.publication = FailedPublication::from(&workflow);
+        if task.status == "waiting_for_review"
+            && task.attention.is_none()
+            && task.merged_at.is_none()
             && workflow.merge_round.is_none()
             && workflow.publish_operation.is_none()
             && !editing(task, Some(&workflow))
             && let Step::Approved(commit) = workflow.step
-            && data.pull.as_ref().is_some_and(|pull| pull.commit == commit)
+            && data
+                .card
+                .pull
+                .as_ref()
+                .is_some_and(|pull| pull.commit == commit)
         {
             candidates.insert(
                 task.id,
@@ -6485,18 +6577,34 @@ pub(crate) async fn summary_state(
     Ok(())
 }
 
+/// [`interactive_state`] of one task.
+#[cfg(test)]
+pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
+    let mut page =
+        tasks_store::summary::load(&[task.id], tasks_store::summary::Depth::Summary).await?;
+    page_state(
+        std::slice::from_ref(task),
+        tasks_store::summary::Depth::Full,
+        &mut page,
+    )
+    .await?;
+    Ok(page.tasks.remove(&task.id).unwrap_or_default().interactive)
+}
+
 /// Durable read view of an interactive task's state (`null` for automated tasks). Exposes only structured state and
 /// Conn thread references, never prompt text or private conversation history.
-pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
+fn interactive_state(
+    task: &Row,
+    workflow: Option<&Workflow>,
+    agents: &[tasks_store::summary::AgentLink],
+) -> HostResult<Value> {
     if !task.mode.is_interactive() {
         return Ok(Value::Null);
     }
     let status = tasks::board_status(task)?;
-    let workflow = store::workflow(task.id).await?;
-    let agents = store::agents(task.id, None).await?;
     let implementer = agents
         .iter()
-        .rfind(|agent| agent.role == Role::Implementer)
+        .rfind(|agent| agent.role == Role::Implementer.as_str())
         .map(|agent| {
             let link = agent
                 .environment_id
@@ -6512,14 +6620,12 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
             })
         });
     let turns = workflow
-        .as_ref()
         .and_then(|wf| wf.interactive.as_ref())
         .map_or(0, |i| i.turns);
     let last_run_id = workflow
-        .as_ref()
         .and_then(|wf| wf.interactive.as_ref())
         .and_then(|i| i.last_run_id.as_deref());
-    let candidate_commit = workflow.as_ref().and_then(|wf| match &wf.step {
+    let candidate_commit = workflow.and_then(|wf| match &wf.step {
         Step::InteractiveIdle { candidate, .. } => candidate.as_ref().map(|c| c.commit.as_str()),
         _ => wf
             .interactive
@@ -6527,7 +6633,7 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
             .and_then(|i| i.finished_commit.as_ref())
             .map(Commit::as_str),
     });
-    let pending_request_id = workflow.as_ref().and_then(|wf| {
+    let pending_request_id = workflow.and_then(|wf| {
         if !wf.is_interactive_editing() || status.is_some_and(TaskStatus::ended) {
             return None;
         }
@@ -6541,7 +6647,7 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
     });
     let phase = if status.is_some_and(TaskStatus::ended) {
         "ended"
-    } else if let Some(wf) = &workflow {
+    } else if let Some(wf) = workflow {
         if wf
             .interactive
             .as_ref()

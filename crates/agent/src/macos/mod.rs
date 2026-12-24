@@ -121,7 +121,6 @@ impl AgentFacts {
             runtime_version: self.runtime_version.clone(),
             sha256: self.sha256.clone(),
             install: install_record(state),
-            recipe_sha256: Some(orbit_proto::provider_template::recipe_sha256()),
             seal_key: seal_key.to_owned(),
         }
     }

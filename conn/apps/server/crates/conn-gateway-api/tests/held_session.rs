@@ -1,7 +1,7 @@
 //! The shared held-session machine, driven by a scripted transport on a fake monotonic clock.
 //! Answers come from `contracts/conn-session.json` or are synthetic; nothing touches a network.
 //!
-//! The machine decodes with the Rust definitions in `contracts/gateway-operations`, not with the
+//! The machine decodes with the Rust definitions in `contracts/hub-shared-operations`, not with the
 //! document, so a document without the session's 502 does not change what it does here:
 //! `tests/contract.rs` catches that. `session_failed_502_ends_the_read_as_upstream_failed` is the
 //! one test here that a broken 502 decoding fails.
@@ -14,7 +14,7 @@ use conn_gateway_api::held_session::{
     Mismatch, OperationId, PENDING_INTERVAL, Stage, Step,
 };
 use conn_gateway_api::{AuthKind, Method};
-use orbit_gateway_operations::{conn_environment_session as session, operation_show as show};
+use orbit_hub_shared_operations::{conn_environment_session as session, operation_show as show};
 use serde_json::{Value, json};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
@@ -800,7 +800,7 @@ fn a_hold_with_a_non_object_input_or_result_ends_the_read() {
     // `operation_show_answers_the_shared_node_action_fixtures`).
     let node_actions: Value = serde_json::from_str(
         &std::fs::read_to_string(format!(
-            "{ROOT}/../../../../../contracts/gateway-operations/tests/operation-show-node-action.json"
+            "{ROOT}/../../../../../contracts/hub-shared-operations/tests/operation-show-node-action.json"
         ))
         .expect("operation-show-node-action.json"),
     )
@@ -812,7 +812,7 @@ fn a_hold_with_a_non_object_input_or_result_ends_the_read() {
     assert!(
         matches!(
             show::decode(200, &serde_json::to_vec(&array_result).expect("encodes")),
-            Ok(orbit_gateway_operations::Reply::Answer(ref op)) if op.result == teardown
+            Ok(orbit_hub_shared_operations::Reply::Answer(ref op)) if op.result == teardown
         ),
         "the definition reads an array result"
     );

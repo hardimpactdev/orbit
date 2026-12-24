@@ -226,7 +226,7 @@ pub(crate) enum ProviderPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderFailure {
     Guest,
-    Recipe,
+    Approved,
     ConnSignature,
     ConnServer,
     Install,
@@ -240,7 +240,7 @@ pub(crate) enum ProviderFailure {
 impl ProviderFailure {
     pub(crate) const ALL: [Self; 9] = [
         Self::Guest,
-        Self::Recipe,
+        Self::Approved,
         Self::ConnSignature,
         Self::ConnServer,
         Self::Install,
@@ -262,7 +262,7 @@ impl ProviderFailure {
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Guest => "the guest is not a supported macOS VM",
-            Self::Recipe => "the guest agent has another recipe than the host",
+            Self::Approved => "the guest agent got no valid approved provider CLIs",
             Self::ConnSignature => "the guest's Conn Server failed its signature check",
             Self::ConnServer => "the guest's Conn Server is not running as expected",
             Self::Install => "the provider CLI install failed in the guest",

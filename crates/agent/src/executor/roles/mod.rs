@@ -131,6 +131,10 @@ pub struct Settings {
     /// Ephemeral presigned HTTPS download URL for [`Self::station`]. Held in memory only, never
     /// persisted to disk, and redacted in `Debug`.
     pub station_url: EphemeralUrl,
+    /// The provider CLI releases the Hub approved, persisted under `<state>/provider-clis.json`
+    /// ([`orbit_agent::provider_cli::load_approved`]). `None` until a Hub sends a set: the app roles then plan no CLI
+    /// and the node keeps the CLIs it has.
+    pub provider_clis: Option<orbit_proto::provider_cli::ApprovedSet>,
     /// The Fleet Root CA and this node's intermediate CA the Gateway last delivered, for a node that serves sites
     /// (persisted under `<state>/pki.json`). Caddy issues the private sites' certificates with them, and the Instance
     /// images carry the root.
@@ -248,6 +252,7 @@ impl Settings {
             runtimes: None,
             station: None,
             station_url: EphemeralUrl::none(),
+            provider_clis: None,
             broker: None,
             pki: None,
             agent: AgentBinary::current().context("read the running agent binary")?,
@@ -353,6 +358,10 @@ impl Settings {
         }
         if out.station.is_none() {
             out.station = self.read_persisted_station();
+        }
+        if out.provider_clis.is_none() {
+            out.provider_clis =
+                orbit_agent::provider_cli::load_approved(std::path::Path::new(&self.state));
         }
         if out.broker.is_none() {
             out.broker = std::fs::read(self.broker_path())
@@ -474,6 +483,21 @@ impl Settings {
         let bytes =
             serde_json::to_vec(station).map_err(|e| format!("encode the station identity: {e}"))?;
         write_private(&self.state, &self.station_path(), &bytes)
+    }
+
+    /// Records the Hub's approved provider CLI `set`, or keeps the recorded one when the order carries none. Every later
+    /// plan, state tick and restart installs exactly these releases.
+    pub fn with_provider_clis(
+        &self,
+        set: Option<orbit_proto::provider_cli::ApprovedSet>,
+    ) -> Result<Self, String> {
+        let Some(set) = set else {
+            return Ok(self.effective());
+        };
+        orbit_agent::provider_cli::save_approved(std::path::Path::new(&self.state), &set)?;
+        let mut out = self.clone();
+        out.provider_clis = Some(set);
+        Ok(out)
     }
 
     /// The PHP and Bun minors the node serves: the Gateway's last set, else the default PHP minor alone.
@@ -1107,6 +1131,7 @@ pub(crate) mod tests {
             runtimes: None,
             station: None,
             station_url: EphemeralUrl::none(),
+            provider_clis: None,
             broker: None,
             pki: None,
             agent: AgentBinary {

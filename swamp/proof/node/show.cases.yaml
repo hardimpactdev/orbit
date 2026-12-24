@@ -34,6 +34,11 @@ cases:
               - {path: data.kernel.security_update_available, in: [true, false, null]}
               - {path: data.reboot_required, type: boolean}
               - {path: data, has_keys: [name, host, roles, online, health, last_seen, version, nats_key, seal_key, drift]}
+              # The app-dev node runs the Hub's approved provider CLIs and reports their active versions.
+              - {path: data.provider_clis.state, equals: current}
+              - {path: data.provider_clis.active.claude, type: string, min_len: 1}
+              - {path: data.provider_clis.error_code, equals: null}
+              - {path: data.provider_clis.possibly_outdated, equals: false}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -129,6 +134,7 @@ cases:
                   - {path: data.kernel.running_release, type: string, min_len: 1}
                   - {path: data.reboot_required, type: boolean}
                   - {path: data.drift.items, type: array, min_len: 1}
+                  - {path: data.provider_clis.possibly_outdated, equals: true}
       - act:
           - node_sh: {on: app-prod, cmd: "systemctl start orbit-agent.service"}
           - api:

@@ -145,15 +145,10 @@ pub fn shared_bin(root: &str) -> String {
     format!("{root}/bin")
 }
 
-/// Conn provider drivers whose managed CLI executables are currently exposed under `<root>/bin/`.
-pub(crate) fn installed_agent_drivers(s: &Settings) -> Vec<&'static str> {
-    let bin = shared_bin(&root(s));
-    orbit_agent::provider_cli::Target::LinuxX64
-        .pins()
-        .into_iter()
-        .filter(|pin| Path::new(&bin).join(pin.cli.folder()).is_file())
-        .map(|pin| pin.cli.driver())
-        .collect()
+/// Conn provider drivers whose managed CLI executables are currently exposed under `<root>/bin/`, each with the
+/// version of its active release.
+pub(crate) fn installed_agent_drivers(s: &Settings) -> Vec<orbit_agent::conn_guest::Driver> {
+    orbit_agent::provider_cli::active_drivers(Path::new(&root(s)))
 }
 
 /// Whether any changed step description from an `app-dev` converge installed or relinked an agent CLI.
@@ -161,15 +156,12 @@ pub(crate) fn agent_cli_step_changed(s: &Settings, changed_steps: &[&str]) -> bo
     let root = root(s);
     changed_steps.iter().any(|step| {
         *step == format!("file {root}/conn-login")
-            || orbit_agent::provider_cli::Target::LinuxX64
-                .pins()
-                .iter()
-                .any(|pin| {
-                    let cli = pin.cli.folder();
-                    step.starts_with(&format!("runtime {cli} "))
-                        || step.starts_with(&format!("link {root}/bin/{cli} -> "))
-                        || step.starts_with(&format!("link {root}/{cli}/current -> "))
-                })
+            || AgentCli::ALL.iter().any(|cli| {
+                let cli = cli.folder();
+                step.starts_with(&format!("runtime {cli} "))
+                    || step.starts_with(&format!("link {root}/bin/{cli} -> "))
+                    || step.starts_with(&format!("link {root}/{cli}/current -> "))
+            })
     })
 }
 
@@ -285,14 +277,9 @@ pub struct Layout {
     pub composer: String,
     pub phpactor: String,
     pub vp: String,
-    /// The Claude Code release each development Instance's Conn Server runs.
-    pub claude: String,
-    /// The Codex CLI that each development Instance's Conn Server runs.
-    pub codex: String,
-    /// The Antigravity (`agy`) CLI that each development Instance's Conn Server runs.
-    pub agy: String,
-    /// The Grok Unified CLI that each development Instance's Conn Server runs.
-    pub grok: String,
+    /// The approved release of each agent CLI (Claude Code, Codex, Antigravity, Grok) every Instance's Conn Server
+    /// runs, by tool folder. Empty until the Hub sends an approved set ([`Layout::with_providers`]).
+    pub providers: BTreeMap<String, String>,
     /// The Station (`conn-server`) release ID installed on `app-dev` nodes (`None` on `app-prod`).
     pub conn_server: Option<String>,
     /// The `nats-server` release development Instances' live NATS tests run, on `app-dev` nodes (`None` on `app-prod`).
@@ -328,10 +315,7 @@ impl Layout {
             composer: pins::COMPOSER_VERSION.to_owned(),
             phpactor: PHPACTOR_VERSION.to_owned(),
             vp: pins::VITE_PLUS_VERSION.to_owned(),
-            claude: pins::CLAUDE_CODE_VERSION.to_owned(),
-            codex: pins::CODEX_VERSION.to_owned(),
-            agy: pins::AGY_VERSION.to_owned(),
-            grok: pins::GROK_VERSION.to_owned(),
+            providers: BTreeMap::new(),
             conn_server: None,
             nats_server: None,
             actionlint: None,
@@ -362,6 +346,12 @@ impl Layout {
         layout.conn_server = station.map(|identity| identity.sha256.clone());
         layout
     }
+
+    /// The layout with the approved agent CLI releases of `set`.
+    pub fn with_providers(mut self, set: Option<&orbit_proto::provider_cli::ApprovedSet>) -> Self {
+        self.providers = set.map(|set| set.versions()).unwrap_or_default();
+        self
+    }
 }
 
 fn link(path: String, target: impl Into<String>) -> Step {
@@ -371,13 +361,13 @@ fn link(path: String, target: impl Into<String>) -> Step {
     }
 }
 
-/// Each CLI becomes usable before starting the next download.
+/// Each CLI of the Hub's approved set becomes usable before starting the next download.
 pub(crate) fn provider_steps(
     root: &str,
     cache: &str,
-    pins: [orbit_agent::provider_cli::Pin; 4],
+    pins: &[orbit_agent::provider_cli::Pin],
 ) -> Vec<Step> {
-    pins.into_iter()
+    pins.iter()
         .flat_map(|pin| {
             let cli = pin.cli;
             let name = cli.folder();
@@ -385,10 +375,10 @@ pub(crate) fn provider_steps(
                 Step::RuntimeAgentCli {
                     cli,
                     root: root.into(),
-                    version: pin.version.into(),
-                    archive: Download::pinned(cache, &pin.artifact),
+                    version: pin.version.clone(),
+                    archive: Download::new(cache, &pin.artifact.url, &pin.artifact.sha256),
                 },
-                link(format!("{root}/{name}/current"), pin.version),
+                link(format!("{root}/{name}/current"), pin.version.clone()),
                 link(format!("{root}/bin/{name}"), cli.bin_target()),
             ]
         })
@@ -411,7 +401,8 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
     let layout = match flavor {
         Flavor::Development => Layout::of_dev(&runtimes, s.station.as_ref()),
         Flavor::Production => Layout::of(&runtimes),
-    };
+    }
+    .with_providers(s.provider_clis.as_ref());
     let cache_dir = cache(s);
     let node = Download::pinned(&cache_dir, &pins::NODE);
     let mut steps = vec![
@@ -446,11 +437,14 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         ),
         Step::Dir(Owned::root(shared_bin(&root), 0o755)),
     ];
-    steps.extend(provider_steps(
-        &root,
-        &cache_dir,
-        orbit_agent::provider_cli::Target::LinuxX64.pins(),
-    ));
+    // Only the Hub's approved set: without one the node keeps the CLIs it has.
+    if let Some(set) = &s.provider_clis {
+        steps.extend(provider_steps(
+            &root,
+            &cache_dir,
+            &orbit_agent::provider_cli::Target::LinuxX64.pins(set),
+        ));
+    }
     // Each served minor: its patch unpacked and checked, then its live link.
     let served = [
         (
@@ -1181,6 +1175,12 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
 
     let none = BTreeSet::new();
     let single = |version: &str| BTreeMap::from([(String::new(), version.to_owned())]);
+    let cli = |name: &str| {
+        keep.providers
+            .get(name)
+            .map(|v| single(v))
+            .unwrap_or_default()
+    };
     // On a co-located app-prod host, or an `app-dev` node without a pinned Station, `keep.conn_server` is `None`;
     // `prune_tool` still preserves `conn-server/current` (and its target) plus every running process ref in `/proc`.
     let conn_server_desired = keep.conn_server.as_deref().map(single).unwrap_or_default();
@@ -1205,10 +1205,10 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("composer", single(&keep.composer), &none),
         ("phpactor", single(&keep.phpactor), &none),
         ("vp", single(&keep.vp), &none),
-        ("claude", single(&keep.claude), &none),
-        ("codex", single(&keep.codex), &none),
-        ("agy", single(&keep.agy), &none),
-        ("grok", single(&keep.grok), &none),
+        ("claude", cli("claude"), &none),
+        ("codex", cli("codex"), &none),
+        ("agy", cli("agy"), &none),
+        ("grok", cli("grok"), &none),
         ("nats-server", nats_server_desired, &none),
         ("actionlint", actionlint_desired, &none),
         ("mold", mold_desired, &none),
@@ -1361,7 +1361,8 @@ pub(crate) fn prune_after_reconcile(s: &Settings) {
         }
     };
     let effective = s.effective();
-    let keep = Layout::of_dev(&effective.runtimes(), effective.station.as_ref());
+    let keep = Layout::of_dev(&effective.runtimes(), effective.station.as_ref())
+        .with_providers(effective.provider_clis.as_ref());
     if let Err(error) = prune(Path::new(&root(&effective)), &keep) {
         tracing::warn!(%error, "post-reconcile runtime prune failed");
     }
@@ -1384,7 +1385,11 @@ pub(super) fn prune(root: &Path, keep: &Layout) -> Result<bool, String> {
 
 // A standalone host owns only stamped releases, never another program's
 // cache or a pre-existing, unmarked installation.
-pub(crate) fn prune_providers(root: &Path, inspect: &Inspect) {
+pub(crate) fn prune_providers(
+    root: &Path,
+    inspect: &Inspect,
+    pins: &[orbit_agent::provider_cli::Pin],
+) {
     let Some(refs) = inspect_references(
         root,
         &inspect.proc_root,
@@ -1393,7 +1398,7 @@ pub(crate) fn prune_providers(root: &Path, inspect: &Inspect) {
     ) else {
         return;
     };
-    for pin in orbit_agent::provider_cli::Target::LinuxX64.pins() {
+    for pin in pins {
         let name = pin.cli.folder();
         let dir = root.join(name);
         let Some(entries) = read_entries(&dir, name) else {

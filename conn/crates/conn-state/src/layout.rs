@@ -317,8 +317,9 @@ impl LayoutState {
 /// What the chat and the right panel need to the right of the thread sidebar
 /// (`THREAD_MAIN_CONTENT_MIN_WIDTH`, `threadSidebarWidth.ts`).
 pub const MAIN_CONTENT_MIN_WIDTH: f32 = 640.0;
-/// The chat column's least width beside an open right panel (`SIBLING_COLUMN_MIN_WIDTH`).
-pub const CHAT_BESIDE_PANEL_MIN_WIDTH: f32 = 360.0;
+/// The chat column's least width beside an open right panel. Conn for Mac lays the thread out
+/// narrow at this width (`conn-app`'s `chat::CHAT_NARROW_MAX_WIDTH_PX`).
+pub const CHAT_BESIDE_PANEL_MIN_WIDTH: f32 = 280.0;
 /// The right panel's widest share of the window (`PREVIEW_PANEL_MAX_WIDTH_FRACTION`).
 const RIGHT_PANEL_MAX_WINDOW_FRACTION: f32 = 0.7;
 
@@ -330,7 +331,7 @@ pub fn sidebar_max_width(viewport_w: f32, rail_w: f32) -> f32 {
     (viewport_w - rail_w - MAIN_CONTENT_MIN_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
 }
 
-/// How wide the right panel may be with `left_w` of rail and sidebar beside it
+/// How wide the right panel may be with `left_w` of rail, sidebar and seams beside it
 /// (`getPreviewPanelMaxWidth`): at most 70% of the window and leaving the chat
 /// `CHAT_BESIDE_PANEL_MIN_WIDTH`, never under its own minimum.
 #[must_use]
@@ -352,16 +353,12 @@ impl LayoutState {
     }
 
     /// A right-panel seam drag: the width `wanted` by the pointer, held between the minimum and
-    /// what the window and the sidebar leave.
-    pub fn drag_right_panel_width(&mut self, wanted: f32, viewport_w: f32, rail_w: f32) {
+    /// what the window leaves beside the chat. `left_w` is everything else the window draws in
+    /// that row: the rail and the sidebar when they are open, and any seams
+    /// (`right_panel_max_width`).
+    pub fn drag_right_panel_width(&mut self, wanted: f32, viewport_w: f32, left_w: f32) {
         if wanted.is_finite() {
-            // The rail goes with the sidebar when it is closed.
-            let left = if self.sidebar_open {
-                rail_w + self.sidebar_width
-            } else {
-                0.0
-            };
-            let max = right_panel_max_width(viewport_w, left);
+            let max = right_panel_max_width(viewport_w, left_w);
             self.right_panel_width = wanted.clamp(RIGHT_PANEL_MIN_WIDTH, max);
         }
     }
@@ -551,13 +548,15 @@ mod width_tests {
     }
 
     #[test]
-    fn the_right_panel_may_grow_until_the_chat_has_360_or_it_takes_70_percent() {
-        // 1440 - 287 - 360 = 793, under 70% of 1440 (1008).
-        assert_eq!(right_panel_max_width(1440.0, 287.0), 793.0);
+    fn the_right_panel_may_grow_until_the_chat_has_280_or_it_takes_70_percent() {
+        // 1300 - 287 - 280 = 733, under 70% of 1300 (910).
+        assert_eq!(right_panel_max_width(1300.0, 287.0), 733.0);
+        // 1440 - 287 - 280 = 873, under 70% of 1440 (1008).
+        assert_eq!(right_panel_max_width(1440.0, 287.0), 873.0);
         // A wide window: the 70% cap binds.
         assert_eq!(right_panel_max_width(1600.0, 100.0), 1120.0);
-        // No room: the panel keeps its minimum.
-        assert_eq!(right_panel_max_width(700.0, 287.0), RIGHT_PANEL_MIN_WIDTH);
+        // No room for both minimums: the panel keeps its 360 and the chat gets the rest.
+        assert_eq!(right_panel_max_width(600.0, 287.0), RIGHT_PANEL_MIN_WIDTH);
         // A wide display: no fixed cap, 70% of a 3008 window (Nick's) is 2105.
         assert_eq!(right_panel_max_width(3008.0, 280.0), 2105.0);
     }
@@ -569,12 +568,31 @@ mod width_tests {
             right_panel_width: 600.0,
             ..LayoutState::default()
         };
-        layout.drag_right_panel_width(680.0, 1440.0, RAIL);
+        let left = RAIL + layout.sidebar_width;
+        layout.drag_right_panel_width(680.0, 1440.0, left);
         assert_eq!(layout.right_panel_width, 680.0);
-        layout.drag_right_panel_width(2000.0, 1440.0, RAIL);
-        assert_eq!(layout.right_panel_width, 793.0);
-        layout.drag_right_panel_width(100.0, 1440.0, RAIL);
+        // 1440 - (54 + 233) - 280 = 873: the chat keeps 280.
+        layout.drag_right_panel_width(2000.0, 1440.0, left);
+        assert_eq!(layout.right_panel_width, 873.0);
+        layout.drag_right_panel_width(100.0, 1440.0, left);
         assert_eq!(layout.right_panel_width, RIGHT_PANEL_MIN_WIDTH);
+    }
+
+    #[test]
+    fn a_width_past_the_chat_limit_stops_at_it_and_a_narrower_one_is_taken_as_is() {
+        let mut layout = LayoutState {
+            sidebar_width: 233.0,
+            right_panel_width: 600.0,
+            ..LayoutState::default()
+        };
+        let left = RAIL + layout.sidebar_width;
+        // Far past the limit, the panel stops where the chat has 280 ...
+        layout.drag_right_panel_width(1400.0, 1440.0, left);
+        assert_eq!(layout.right_panel_width, 873.0);
+        assert_eq!(1440.0 - left - layout.right_panel_width, 280.0);
+        // ... and a width under it is taken as asked: nothing of the overshoot is kept.
+        layout.drag_right_panel_width(860.0, 1440.0, left);
+        assert_eq!(layout.right_panel_width, 860.0);
     }
 
     #[test]
@@ -583,7 +601,11 @@ mod width_tests {
             sidebar_open: false,
             ..LayoutState::default()
         };
-        layout.drag_right_panel_width(2000.0, 1440.0, RAIL);
+        // Nothing beside the chat: 70% of 1440 (1008) binds before 1440 - 280 (1160).
+        layout.drag_right_panel_width(2000.0, 1440.0, 0.0);
         assert_eq!(layout.right_panel_width, 1008.0);
+        // In a window 900 wide, the chat's 280 binds: 900 - 280 = 620, under 70% (630).
+        layout.drag_right_panel_width(2000.0, 900.0, 0.0);
+        assert_eq!(layout.right_panel_width, 620.0);
     }
 }

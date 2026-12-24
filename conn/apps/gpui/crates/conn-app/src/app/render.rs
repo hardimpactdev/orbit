@@ -3,13 +3,14 @@
 
 use conn_state::RightPanelTab;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window,
-    div, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+    TestSupportExt as _, Window, div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
+use crate::chat::ChatWidth;
 use crate::header::details_card::{
-    DetailsCardProps, THREAD_DETAILS_CARD_GAP_PX, render_thread_details_card,
+    DETAILS_CARD_WIDTH_PX, DetailsCardProps, THREAD_DETAILS_CARD_GAP_PX, render_thread_details_card,
 };
 use crate::header::{ChatHeaderProps, render_chat_header};
 use crate::shell::{CardJoin, inset_card, two_tone_divider};
@@ -34,7 +35,7 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         use crate::panels::chrome::ConnTooltipExt as _;
-        use gpui_kit::{CursorStyle, MouseButton, MouseDownEvent, TestSupportExt as _};
+        use gpui_kit::{CursorStyle, MouseButton, MouseDownEvent};
         let stripe = hsla(self.tokens.sidebar_border);
         // The panel as drawn, which may be narrower than the width kept for it: the drag starts
         // from what the user sees.
@@ -108,6 +109,7 @@ impl ConnApp {
                         app.seam_drag = Some(SeamDrag::RightPanel {
                             from_x: x,
                             start: panel_width_now,
+                            initial: panel_width_now,
                         });
                     } else {
                         app.seam_drag = Some(SeamDrag::Sidebar {
@@ -127,7 +129,13 @@ impl ConnApp {
     }
 
     /// The thread header: the [`regions::ShellRegion`] that draws it renders through here.
-    pub(crate) fn render_header_region(&self, cx: &mut Context<'_, Self>) -> gpui_kit::AnyElement {
+    pub(crate) fn render_header_region(
+        &self,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::AnyElement {
+        let chat_width =
+            ChatWidth::of(self.chat_column_width(f32::from(window.viewport_size().width)));
         render_chat_header(
             &ChatHeaderProps {
                 timeline: self
@@ -142,6 +150,7 @@ impl ConnApp {
                 terminal_open: self.terminal_drawer_open,
                 header_rename: (self.rename_in_header && self.renaming_thread_id.is_some())
                     .then_some(&self.rename_input),
+                chat_width,
                 tokens: &self.tokens,
                 geometry: &self.geometry,
             },
@@ -152,7 +161,7 @@ impl ConnApp {
 
     pub(super) fn render_chat_column(
         &self,
-        viewport_h: f32,
+        (viewport_w, viewport_h): (f32, f32),
         scale_factor: f32,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
@@ -199,6 +208,7 @@ impl ConnApp {
 
         let mut column = div()
             .id("conn-chat-column")
+            .test_support()
             .a11y(gpui_kit::Role::Main, "shell.chat-column", "Conversation")
             .relative()
             .flex()
@@ -224,6 +234,20 @@ impl ConnApp {
                     self.subagent_children(timeline, self.layout.selected_thread_id.as_deref())
                 })
                 .unwrap_or_default();
+            // Sits inside the chat card with Conn's `THREAD_DETAILS_CARD_GAP` (12px) from its
+            // top and right edges (`threadDetailsCardLayout.ts`); the card has no right margin
+            // when the right panel is joined to it. A thread narrower than the card and its gaps
+            // narrows the card to fit.
+            let card_right_margin = if self.layout.right_panel_open {
+                0.0
+            } else {
+                self.geometry.shell_inset_px
+            };
+            let card_width = DETAILS_CARD_WIDTH_PX.min(
+                self.chat_column_width(viewport_w)
+                    - card_right_margin
+                    - 2.0 * THREAD_DETAILS_CARD_GAP_PX,
+            );
             let card = render_thread_details_card(
                 &DetailsCardProps {
                     shell: &self.shell,
@@ -238,6 +262,7 @@ impl ConnApp {
                     turning: &self.regions.details_badges,
                     scale_factor,
                     environment_label: &environment_label,
+                    width: card_width,
                     max_height: (viewport_h
                         - self.geometry.header_height_px
                         - self.geometry.shell_inset_px
@@ -247,14 +272,6 @@ impl ConnApp {
                 },
                 cx,
             );
-            // Sits inside the chat card with Conn's `THREAD_DETAILS_CARD_GAP` (12px) from its
-            // top and right edges (`threadDetailsCardLayout.ts`); the card has no right margin
-            // when the right panel is joined to it.
-            let card_right_margin = if self.layout.right_panel_open {
-                0.0
-            } else {
-                self.geometry.shell_inset_px
-            };
             column = column.child(conn_ui::overlay::scoped(
                 &self.regions.details_cover,
                 || {
@@ -903,7 +920,15 @@ impl Render for ConnApp {
 
         let maximized = self.layout.right_panel_open && self.right_panel_maximized;
         if !maximized {
-            root = root.child(self.render_chat_column(viewport_h, window.scale_factor(), cx));
+            // The thread is laid out for the width it is drawn at, before it renders this frame.
+            let chat_width = ChatWidth::of(self.chat_column_width(viewport_w));
+            self.chat
+                .update(cx, |chat, cx| chat.set_width(chat_width, cx));
+            root = root.child(self.render_chat_column(
+                (viewport_w, viewport_h),
+                window.scale_factor(),
+                cx,
+            ));
         }
 
         if self.layout.right_panel_open {

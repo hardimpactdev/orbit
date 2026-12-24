@@ -9,6 +9,8 @@
 //!
 //! System-authored tasks start with an approval. Historical verdicts keep their reviewer names.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use orbit_extension::{HostResult, Refusal};
 use serde::Serialize;
@@ -350,34 +352,50 @@ impl State {
 
 /// The task's review state.
 pub(crate) async fn state(task: i64) -> store::Result<State> {
-    let Some(version) = current(task).await? else {
-        return Ok(State::default());
-    };
-    let verdict = sql(
-        "SELECT verdict, reviewer, findings, created_at FROM task_brief_reviews
-         WHERE task_id = ?1 AND version = ?2 ORDER BY id DESC LIMIT 1",
+    Ok(states(&store::id_list(&[task]))
+        .await?
+        .remove(&task)
+        .unwrap_or_default())
+}
+
+/// The review state of each task in the JSON list `ids`, in one query.
+pub(crate) async fn states(ids: &str) -> store::Result<HashMap<i64, State>> {
+    sql(
+        "WITH latest AS (
+             SELECT task_id, max(version) AS version FROM task_brief_versions
+             WHERE task_id IN (SELECT value FROM json_each(?1)) GROUP BY task_id
+         )
+         SELECT l.task_id, l.version, r.verdict, r.reviewer, r.findings, r.created_at
+         FROM latest l LEFT JOIN task_brief_reviews r ON r.id = (
+             SELECT max(x.id) FROM task_brief_reviews x WHERE x.task_id = l.task_id AND x.version = l.version)",
     )?
-    .bind(task)
-    .bind(version)
-    .select_one()
+    .bind(ids)
+    .select()
     .await?
-    .map(|r| -> store::Result<Review> {
-        let text: String = r.try_get(0)?;
-        Ok(Review {
-            version,
-            verdict: text
-                .parse()
-                .map_err(|e| laravel::Error::msg(format!("stored brief verdict {text:?}: {e}")))?,
-            reviewer: r.try_get(1)?,
-            findings: r.try_get(2)?,
-            created_at: r.try_get(3)?,
-        })
+    .iter()
+    .map(|r| {
+        let version = r.try_get(1)?;
+        let verdict = match r.try_get::<Option<String>>(2)? {
+            Some(text) => Some(Review {
+                version,
+                verdict: text.parse().map_err(|e| {
+                    laravel::Error::msg(format!("stored brief verdict {text:?}: {e}"))
+                })?,
+                reviewer: r.try_get(3)?,
+                findings: r.try_get(4)?,
+                created_at: r.try_get(5)?,
+            }),
+            None => None,
+        };
+        Ok((
+            r.try_get(0)?,
+            State {
+                version: Some(version),
+                verdict,
+            },
+        ))
     })
-    .transpose()?;
-    Ok(State {
-        version: Some(version),
-        verdict,
-    })
+    .collect()
 }
 
 /// `brief_review` on a task: its current version, `pending`, `approved` or `changes_requested`, and the verdict.

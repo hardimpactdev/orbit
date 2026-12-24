@@ -1,6 +1,7 @@
 use super::*;
 use crate::executor::{converge::converge_with_hooks, tests::ctx};
 use host::{Account, Descriptor};
+use orbit_proto::provider_cli::{ApprovedSet, Rollout};
 use runtime::tests::native_stub;
 use serde_json::{Value, json};
 use std::{
@@ -14,10 +15,10 @@ use std::{
 fn fixtures(dir: &Path) -> [Pin; 4] {
     let cache = dir.join("cache");
     fs::create_dir_all(&cache).unwrap();
-    Target::LinuxX64.pins().map(|mut pin| {
+    Target::LinuxX64.pins(&ApprovedSet::core()).map(|mut pin| {
         let src = dir.join(pin.cli.folder());
         let archive = dir.join("archive");
-        let v = pin.version;
+        let v = pin.version.clone();
         match pin.cli {
             provider_cli::AgentCli::Claude => {
                 native_stub(
@@ -77,8 +78,8 @@ fn fixtures(dir: &Path) -> [Pin; 4] {
         }
         let hash = orbit_agent_tools::agent_install::runtime::sha256_file(&archive).unwrap();
         fs::rename(archive, cache.join(&hash)).unwrap();
-        pin.artifact.url = "http://offline.invalid";
-        pin.artifact.sha256 = hash.leak();
+        pin.artifact.url = "http://offline.invalid".into();
+        pin.artifact.sha256 = hash;
         pin
     })
 }
@@ -136,7 +137,7 @@ impl HostSystem for Fixture {
 }
 
 impl Manager for Fixture {
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
         if fs::remove_file(self.dir.path().join("replaced")).is_ok() {
             self.process.borrow_mut().pid += 1;
         }
@@ -145,7 +146,7 @@ impl Manager for Fixture {
             .station
             .binary
             .canonicalize()
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| Unready::unavailable("program"))?;
         let units = self.units.borrow();
         let unit = &units[0];
         let env = |name: &str| {
@@ -159,7 +160,8 @@ impl Manager for Fixture {
             &unit.program.iter().map(String::as_str).collect::<Vec<_>>(),
             env("T3CODE_HOST"),
             env("T3CODE_PORT"),
-        )?;
+        )
+        .map_err(|_| Unready::unavailable("listener"))?;
         Ok(Some(current))
     }
     fn control(&self, s: &Station, args: &[&str]) -> Result<String, &'static str> {
@@ -189,6 +191,16 @@ impl Manager for Fixture {
                     }
                 }
                 p.pid += 1;
+                let port = self.listener.local_addr().unwrap().port();
+                let proc = self.dir.path().join("proc").join(p.pid.to_string());
+                fs::create_dir_all(proc.join("fd")).unwrap();
+                fs::create_dir(proc.join("net")).unwrap();
+                std::os::unix::fs::symlink("socket:[101]", proc.join("fd/4")).unwrap();
+                fs::write(
+                    proc.join("net/tcp"),
+                    format!("header\n0: 0100007F:{port:04X} 00000000:0000 0A 0 0 0 0 0 101\n"),
+                )
+                .unwrap();
             }
             _ => panic!("unexpected service change"),
         }
@@ -258,6 +270,7 @@ exec /bin/sh -c "$2"
             units: RefCell::new(vec![unit]),
             process: RefCell::new(Process {
                 pid: 42,
+                started: Utc::now(),
                 executable: cli,
                 listener: Listener {
                     bind: None,
@@ -286,7 +299,7 @@ exec /bin/sh -c "$2"
             systemd: dir.into(),
             host: self,
             manager: self,
-            pins: self.pins,
+            pins: Some(self.pins.clone()),
             inspect: runtime::Inspect {
                 proc_root: dir.join("proc"),
                 incus_dir: dir.join("incus"),
@@ -332,7 +345,7 @@ exec /bin/sh -c "$2"
                 |_, _| unreachable!(),
                 |_, _| Ok(()),
                 |_, _, _, run| {
-                    run.providers(&host.root, &host.cache, host.pins)?;
+                    run.providers(&host.root, &host.cache, host.pins.as_ref().unwrap())?;
                     Ok(vec![])
                 },
                 crate::observer::state::observe,
@@ -390,17 +403,29 @@ fn respond(stream: TcpStream, step: &str) {
                 "archivedThreads":[]
             })
         }
-        "running" | "stopped" | "queued" => {
+        "running" | "stopped" | "queued" | "detached" | "restarted" => {
             assert!(request.starts_with("GET /api/orchestration/threads/one "));
-            let (session, run) = if step == "queued" {
-                ("stopped", "queued")
-            } else {
-                (step, "completed")
+            let (session, run) = match step {
+                "queued" => ("stopped", "queued"),
+                "detached" => ("stopped", "completed"),
+                // The turn completed, and the server restarted before its session expired.
+                "restarted" => ("ready", "completed"),
+                step => (step, "completed"),
+            };
+            // An earlier server process wrote the row, or this one did.
+            let written = |own: bool| {
+                let year = if own { "2100" } else { "2020" };
+                format!("{year}-01-01T00:00:00.000Z")
             };
             json!({"snapshotSequence":7,"projection":{
                 "thread":{"id":"one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
-                "providerSessions":[{"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z"}],
+                "providerSessions":[
+                    {"id":"replaced","status":"ready","createdAt":"2020-01-01T00:00:00.000Z",
+                     "updatedAt":written(step == "detached")},
+                    {"id":"current","status":session,"createdAt":"2020-01-02T00:00:00.000Z",
+                     "updatedAt":written(step != "restarted")}
+                ],
                 "runs":[{"status":run}]
             }})
         }
@@ -467,6 +492,18 @@ const ADOPT: &[&str] = &[
     "env", "shell", "stopped", "shell", "logout", "env", "ws", "logout",
 ];
 
+/// [`ADOPT`] with a completed thread whose only live session predates the server's restart.
+const ADOPT_AFTER_RESTART: &[&str] = &[
+    "env",
+    "shell",
+    "restarted",
+    "shell",
+    "logout",
+    "env",
+    "ws",
+    "logout",
+];
+
 #[test]
 fn warm_host_reclaims_four_downloads_and_repairs_links_offline() {
     let f = Fixture::new(false);
@@ -474,8 +511,8 @@ fn warm_host_reclaims_four_downloads_and_repairs_links_offline() {
     let cache = Path::new(&host.cache);
     assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
     assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
-    for pin in f.pins {
-        fs::write(cache.join(pin.artifact.sha256), "old download").unwrap();
+    for pin in &f.pins {
+        fs::write(cache.join(&pin.artifact.sha256), "old download").unwrap();
     }
     assert!(host.needs_work());
     assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
@@ -493,8 +530,8 @@ fn warm_host_reclaims_four_downloads_and_repairs_links_offline() {
 fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     let mut f = Fixture::new(false);
     let cache = f.dir.path().join("cache");
-    let old = f.pins[3];
-    let stale = cache.join(old.artifact.sha256);
+    let old = f.pins[3].clone();
+    let stale = cache.join(&old.artifact.sha256);
     let original = fs::read(&stale).unwrap();
     assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
     fs::write(&stale, original).unwrap();
@@ -504,18 +541,31 @@ fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     native_stub(&source, "echo grok 9.0.0");
     let hash = orbit_agent_tools::agent_install::runtime::sha256_file(&source).unwrap();
     let part = cache.join(&hash);
-    f.pins[3].version = "9.0.0";
-    f.pins[3].artifact.sha256 = hash.leak();
+    f.pins[3].version = "9.0.0".into();
+    f.pins[3].artifact.sha256 = hash;
+    let serving = ApprovedSet::core().versions();
+    let mut approved = ApprovedSet::core();
+    approved.grok.version = "9.0.0".into();
+    let state = f.dir.path().join("state");
+    provider_cli::save_approved(&state, &approved).unwrap();
 
     fs::write(&part, b"corrupt").unwrap();
-    assert_eq!(
-        f.converge(&[], &[]).0["provider_cli_problem"],
-        "conn.provider_install_failed"
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            f.converge(&[], &[]).0["provider_cli_problem"],
+            "conn.provider_install_failed"
+        );
+        // The failure is reported beside the versions that still serve, and is tried again.
+        let report = f.host().report_clis(&state, false).unwrap();
+        assert_eq!(report.rollout(&approved), Rollout::Failed);
+        assert_eq!(report.host, Some(HostUse::Managed));
+        assert_eq!(report.active, serving);
+        assert!(f.host().needs_work());
+    }
     let grok = f.dir.path().join("runtime/grok");
     assert_eq!(
         fs::read_link(grok.join("current")).unwrap(),
-        Path::new(old.version)
+        Path::new(&old.version)
     );
     assert!(stale.is_file() && interrupted.is_file() && part.is_file());
     fs::rename(source, &part).unwrap();
@@ -523,9 +573,11 @@ fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
     assert_eq!(
         fs::read_link(grok.join("previous")).unwrap(),
-        Path::new(old.version)
+        Path::new(&old.version)
     );
     assert!(grok.join("previous/grok").is_file() && f.host().installed());
+    let report = f.host().report_clis(&state, false).unwrap();
+    assert_eq!(report.rollout(&approved), Rollout::Current);
     assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
     assert!(!f.host().needs_work());
 }
@@ -535,11 +587,15 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
 {
     let f = Fixture::new(true);
     let host = f.host();
+    let approved = ApprovedSet::core();
+    let state = f.dir.path().join("state");
+    provider_cli::save_approved(&state, &approved).unwrap();
     for steps in [
         &["env", "active", "logout"][..],
         &["env", "refused", "logout"],
         &["env", "shell", "running", "logout"],
         &["env", "shell", "queued", "logout"],
+        &["env", "shell", "detached", "logout"],
         &["env", "shell", "stopped", "active", "logout"],
     ] {
         let (out, guests) = f.converge(&[], steps);
@@ -548,10 +604,19 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
         assert_eq!(fs::read_dir(&host.cache).unwrap().count(), 4);
         assert_eq!(f.restarts.get(), 0);
         assert!(host.needs_work());
+        // The releases are published, but the busy server still resolves its earlier path.
+        assert!(host.installed());
+        let report = host.report_clis(&state, false).unwrap();
+        assert_eq!(report.host, Some(HostUse::Pending));
+        assert!(report.active.is_empty() && report.failed.is_none());
+        assert_eq!(report.rollout(&approved), Rollout::Pending);
     }
     assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
     assert_eq!(f.restarts.get(), 1);
     assert!(!host.needs_work());
+    let report = host.report_clis(&state, false).unwrap();
+    assert_eq!(report.active, approved.versions());
+    assert_eq!(report.rollout(&approved), Rollout::Current);
     let root = Path::new(&host.root);
     assert!(!root.join("php").exists());
     let p = f.process.borrow().clone();
@@ -570,14 +635,14 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
         String::from_utf8_lossy(&output.stdout).trim(),
         format!("codex-cli {}", orbit_agent::pins::CODEX_VERSION)
     );
-    for pin in f.pins {
+    for pin in &f.pins {
         let out = Command::new(pin.cli.folder())
             .env_clear()
             .env("PATH", &p.path)
             .arg("--version")
             .output()
             .unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).contains(pin.version));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(pin.version.as_str()));
     }
     assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
     assert_eq!(f.reloads.get(), 1);
@@ -594,7 +659,7 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
 #[test]
 fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery() {
     let mut f = Fixture::new(false);
-    let codex = f.pins[1].artifact.sha256;
+    let codex = f.pins[1].artifact.sha256.clone();
     let archive = f.dir.path().join("cache").join(codex);
     let repair = fs::read(&archive).unwrap();
     let (out, guests) = f.converge(&["app-dev", "app-prod"], ADOPT);
@@ -614,11 +679,9 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
     let grok = &mut f.pins[3];
     let bad = f.dir.path().join("bad");
     fs::write(&bad, b"wrong target").unwrap();
-    grok.artifact.sha256 = orbit_agent_tools::agent_install::runtime::sha256_file(&bad)
-        .unwrap()
-        .leak();
-    fs::rename(bad, f.dir.path().join("cache").join(grok.artifact.sha256)).unwrap();
-    let failed_input = f.dir.path().join("cache").join(grok.artifact.sha256);
+    grok.artifact.sha256 = orbit_agent_tools::agent_install::runtime::sha256_file(&bad).unwrap();
+    fs::rename(bad, f.dir.path().join("cache").join(&grok.artifact.sha256)).unwrap();
+    let failed_input = f.dir.path().join("cache").join(&grok.artifact.sha256);
     let (out, guests) = f.converge(&["app-dev"], &["env", "ws", "logout"]);
     assert!(failed_input.is_file());
     assert_eq!(out["roles"]["app-dev"]["status"], "failed");
@@ -629,6 +692,94 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
     assert_eq!(
         f.converge(&[], &[]).0["provider_cli_problem"],
         "conn.host_station_ambiguous"
+    );
+}
+
+#[test]
+fn provider_cli_host_reports_a_service_outside_the_station_release_tree() {
+    for user in [true, false] {
+        let f = Fixture::new(user);
+        let host = f.host();
+        let state = f.dir.path().join("state");
+        // The Hub cannot replace this Station, yet the service runs the CLIs.
+        assert!(host.observe_station().is_none());
+        assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+        let report = host.report_clis(&state, false).unwrap();
+        assert_eq!(report.host, Some(HostUse::Managed));
+        assert_eq!(report.active, ApprovedSet::core().versions());
+        assert_eq!(report.approved, None);
+
+        f.units.borrow_mut().clear();
+        assert!(host.report_clis(&state, false).is_none());
+        assert_eq!(host.report_clis(&state, true).unwrap().host, None);
+    }
+}
+
+#[test]
+fn provider_cli_host_reports_a_failed_install_while_the_service_is_busy() {
+    let mut f = Fixture::new(true);
+    let approved = ApprovedSet::core();
+    let state = f.dir.path().join("state");
+    provider_cli::save_approved(&state, &approved).unwrap();
+    let good = std::mem::replace(&mut f.pins[3].artifact.sha256, "ab".repeat(32));
+    let (out, _) = f.converge(&[], &["env", "active", "logout"]);
+    assert_eq!(out["provider_cli_problem"], BUSY);
+    let report = f.host().report_clis(&state, false).unwrap();
+    assert_eq!(
+        report.failed.as_deref(),
+        Some("conn.provider_install_failed")
+    );
+    assert_eq!(report.rollout(&approved), Rollout::Failed);
+
+    // The three that were published still have to be taken up, whatever the fourth download does.
+    let out = f.converge(&[], ADOPT).0;
+    assert_eq!(out["provider_cli_problem"], "conn.provider_install_failed");
+    assert_eq!(f.restarts.get(), 1);
+    let report = f.host().report_clis(&state, false).unwrap();
+    assert_eq!(report.rollout(&approved), Rollout::Failed);
+    assert_eq!(report.host, Some(HostUse::Managed));
+    let mut serving = approved.versions();
+    serving.remove("grok");
+    assert_eq!(report.active, serving);
+
+    f.pins[3].artifact.sha256 = good;
+    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert_eq!(f.restarts.get(), 1);
+    let report = f.host().report_clis(&state, false).unwrap();
+    assert_eq!(report.rollout(&approved), Rollout::Current);
+}
+
+#[test]
+fn provider_cli_host_waits_for_an_order_before_it_uses_published_releases() {
+    let f = Fixture::new(true);
+    let state = f.dir.path().join("state");
+    let mut host = f.host();
+    // An earlier agent published its own releases while the service was busy.
+    roles::Run::default()
+        .providers(&host.root, &host.cache, host.pins.as_ref().unwrap())
+        .unwrap();
+    host.pins = None;
+    for marked in [false, true] {
+        if marked {
+            fs::write(&host.pending, "pending\n").unwrap();
+        }
+        assert!(!host.needs_work());
+        for requested in [false, true] {
+            let prepared = host.prepare(&mut roles::Run::default(), requested, true, false);
+            assert!(matches!(prepared, Ok(None)));
+        }
+        let report = host.report_clis(&state, false).unwrap();
+        assert_eq!(report.host, Some(HostUse::Pending));
+        assert!(report.active.is_empty() && report.approved.is_none());
+    }
+    assert!(!f.dir.path().join("system").exists() && !f.dir.path().join("user").exists());
+    assert_eq!((f.restarts.get(), f.reloads.get()), (0, 0));
+
+    assert!(f.converge(&[], ADOPT_AFTER_RESTART).0["provider_cli_problem"].is_null());
+    assert_eq!(f.restarts.get(), 1);
+    assert_eq!(
+        host.report_clis(&state, false).unwrap().host,
+        Some(HostUse::Managed)
     );
 }
 
@@ -741,7 +892,7 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
 #[test]
 fn provider_cli_host_every_install_and_link_triggers_refresh() {
     let s = roles::tests::settings("orbit");
-    for pin in Target::LinuxX64.pins() {
+    for pin in Target::LinuxX64.pins(&ApprovedSet::core()) {
         let cli = pin.cli.folder();
         for change in [
             format!("runtime {cli} {}", pin.version),
