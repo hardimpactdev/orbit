@@ -57,6 +57,14 @@ const STALE_REFUSAL: TimeDelta = TimeDelta::minutes(60);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum Period {
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "3h")]
+    ThreeHours,
+    #[serde(rename = "6h")]
+    SixHours,
+    #[serde(rename = "12h")]
+    TwelveHours,
     #[serde(rename = "24h")]
     Day,
     #[serde(rename = "7d")]
@@ -67,32 +75,54 @@ enum Period {
 }
 
 impl Period {
-    fn days(self) -> i64 {
+    /// The period's duration and the step of its trend. The windows and the buckets both follow from it.
+    fn span(self) -> (TimeDelta, TimeDelta) {
         match self {
-            Self::Day => 1,
-            Self::Week => 7,
-            Self::Month => 30,
+            Self::OneHour => (TimeDelta::hours(1), TimeDelta::minutes(5)),
+            Self::ThreeHours => (TimeDelta::hours(3), TimeDelta::minutes(15)),
+            Self::SixHours => (TimeDelta::hours(6), TimeDelta::minutes(15)),
+            Self::TwelveHours => (TimeDelta::hours(12), TimeDelta::minutes(30)),
+            Self::Day => (TimeDelta::hours(24), TimeDelta::hours(1)),
+            Self::Week => (TimeDelta::days(7), TimeDelta::days(1)),
+            Self::Month => (TimeDelta::days(30), TimeDelta::days(1)),
         }
     }
 
-    /// `24h` counts whole UTC hours up to the end of the current hour; the others count whole UTC days up to the end
-    /// of today.
-    fn window(self, now: DateTime<Utc>) -> Range<DateTime<Utc>> {
-        let unit = self.bucket();
-        let end = truncate(now, unit) + unit;
-        end - TimeDelta::days(self.days())..end
+    /// The previous and the current window. The current one ends at the next UTC boundary of the period's step, so it
+    /// includes the bucket in progress; the previous one is as long and ends where the current one starts.
+    fn windows(self, now: DateTime<Utc>) -> (Range<DateTime<Utc>>, Range<DateTime<Utc>>) {
+        let (duration, step) = self.span();
+        let to = truncate(now, step) + step;
+        let from = to - duration;
+        (from - duration..from, from..to)
     }
 
-    fn bucket(self) -> TimeDelta {
-        match self {
-            Self::Day => TimeDelta::hours(1),
-            Self::Week | Self::Month => TimeDelta::days(1),
+    /// The trend of the window that starts at `from`, oldest first, with every empty bucket: by day, or intraday for
+    /// a period of hours. The other series is empty.
+    fn series(self, rows: &[Row], from: DateTime<Utc>) -> (Vec<Day>, Vec<Hour>) {
+        let (duration, step) = self.span();
+        let to = from + duration;
+        let buckets = std::iter::successors(Some(from), |start| Some(*start + step))
+            .take_while(|start| *start < to)
+            .map(|start| (start, summary(&within(rows, &(start..start + step)))));
+        if step < TimeDelta::days(1) {
+            let hourly = buckets.map(|(start, summary)| Hour {
+                hour: rfc3339(start),
+                summary,
+            });
+            (Vec::new(), hourly.collect())
+        } else {
+            let daily = buckets.map(|(start, summary)| Day {
+                date: start.format("%Y-%m-%d").to_string(),
+                summary,
+            });
+            (daily.collect(), Vec::new())
         }
     }
 }
 
 fn truncate(time: DateTime<Utc>, unit: TimeDelta) -> DateTime<Utc> {
-    // Whole hours and days since the Unix epoch are UTC hours and days, so this cannot fail.
+    // Every step divides the UTC day, so its multiples since the Unix epoch are UTC boundaries and this cannot fail.
     time.duration_trunc(unit).unwrap_or(time)
 }
 
@@ -119,9 +149,9 @@ struct Report {
     previous: Summary,
     /// The last 12 whole UTC weeks, oldest first.
     weekly: Vec<Week>,
-    /// Each day of a `7d` or `30d` period, oldest first; empty for `24h`.
+    /// Each day of a `7d` or `30d` period, oldest first; empty for a period of hours.
     daily: Vec<Day>,
-    /// Each hour of a `24h` period, oldest first; empty for `7d` and `30d`.
+    /// Each intraday bucket ([`Period::span`]) of a period of hours, oldest first; empty for `7d` and `30d`.
     hourly: Vec<Hour>,
     breakdowns: Breakdowns,
     /// The per-Project summary of the same window, as Metrics reads it.
@@ -215,6 +245,7 @@ struct Day {
 
 #[derive(Debug, Serialize)]
 struct Hour {
+    /// The UTC start of the bucket, which need not be a whole hour.
     hour: String,
     #[serde(flatten)]
     summary: Summary,
@@ -248,7 +279,7 @@ pub(super) async fn show(
         Refusal::new(
             422,
             "validation_failed",
-            "Use period 24h, 7d, or 30d and a positive Project ID.",
+            "Use period 1h, 3h, 6h, 12h, 24h, 7d, or 30d and a positive Project ID.",
         )
     };
     let Query(filters) = query.map_err(|_| invalid())?;
@@ -325,9 +356,7 @@ async fn report(
     now: DateTime<Utc>,
 ) -> laravel::Result<Report> {
     let project_id = scope.project_id;
-    let window = period.window(now);
-    let length = TimeDelta::days(period.days());
-    let previous = window.start - length..window.start;
+    let (previous, window) = period.windows(now);
     let trend_start = week_start(now) - TimeDelta::weeks(i64::from(WEEKS - 1));
     let trend_end = trend_start + TimeDelta::weeks(WEEKS.into());
     let rows = rows(
@@ -336,37 +365,8 @@ async fn report(
         trend_start.min(previous.start)..window.end.max(trend_end),
     )
     .await?;
-    let within = |range: Range<DateTime<Utc>>| -> Vec<&Row> {
-        let range = range.start.timestamp_millis()..range.end.timestamp_millis();
-        rows.iter().filter(|row| range.contains(&row.at)).collect()
-    };
-    let current = within(window.clone());
-    let buckets = |count: i64| {
-        (0..count).map(|index| {
-            let start = window.start + period.bucket() * i32::try_from(index).unwrap_or(0);
-            (start, summary(&within(start..start + period.bucket())))
-        })
-    };
-    let (daily, hourly) = match period {
-        Period::Day => (
-            Vec::new(),
-            buckets(24)
-                .map(|(start, summary)| Hour {
-                    hour: start.format("%Y-%m-%dT%H:00:00Z").to_string(),
-                    summary,
-                })
-                .collect(),
-        ),
-        Period::Week | Period::Month => (
-            buckets(period.days())
-                .map(|(start, summary)| Day {
-                    date: start.format("%Y-%m-%d").to_string(),
-                    summary,
-                })
-                .collect(),
-            Vec::new(),
-        ),
-    };
+    let current = within(&rows, &window);
+    let (daily, hourly) = period.series(&rows, window.start);
     Ok(Report {
         period,
         from: rfc3339(window.start),
@@ -374,7 +374,7 @@ async fn report(
         weekly: (0..WEEKS)
             .map(|week| {
                 let start = trend_start + TimeDelta::weeks(week.into());
-                let rows = within(start..start + TimeDelta::weeks(1));
+                let rows = within(&rows, &(start..start + TimeDelta::weeks(1)));
                 Week {
                     start: start.format("%Y-%m-%d").to_string(),
                     tasks: count(&rows, |_| true),
@@ -388,12 +388,18 @@ async fn report(
         breakdowns: Breakdowns {
             model: by_model(&current),
         },
-        previous: summary(&within(previous)),
+        previous: summary(&within(&rows, &previous)),
         current: summary(&current),
         projects: summarize(db, project_id, window.clone()).await?,
         open: open(db, project_id, now).await?,
         attention_causes: attention_causes(db, project_id, window).await?,
     })
+}
+
+/// The rows that count in the half-open range.
+fn within<'a>(rows: &'a [Row], range: &Range<DateTime<Utc>>) -> Vec<&'a Row> {
+    let range = range.start.timestamp_millis()..range.end.timestamp_millis();
+    rows.iter().filter(|row| range.contains(&row.at)).collect()
 }
 
 fn rfc3339(time: DateTime<Utc>) -> String {
@@ -1117,29 +1123,189 @@ mod tests {
         );
     }
 
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text).unwrap().to_utc()
+    }
+
     #[test]
-    fn periods_align_to_whole_utc_hours_and_days() {
-        let now = DateTime::parse_from_rfc3339("2026-12-12T10:42:05.5Z")
-            .unwrap()
-            .to_utc();
-        let at = |text| DateTime::parse_from_rfc3339(text).unwrap().to_utc();
-        assert_eq!(
-            Period::Day.window(now),
-            at("2026-12-11T11:00:00Z")..at("2026-12-12T11:00:00Z")
-        );
-        assert_eq!(
-            Period::Week.window(now),
-            at("2026-12-06T00:00:00Z")..at("2026-12-13T00:00:00Z")
-        );
-        assert_eq!(
-            Period::Month.window(now),
-            at("2026-11-13T00:00:00Z")..at("2026-12-13T00:00:00Z")
-        );
+    fn windows_end_at_the_next_utc_boundary_and_follow_an_equal_previous_one() {
+        for (period, now, before, from, to) in [
+            // A nonzero minute: the step's bucket in progress is included.
+            (
+                Period::OneHour,
+                "2026-12-12T10:42:05.5Z",
+                "2026-12-12T08:45:00Z",
+                "2026-12-12T09:45:00Z",
+                "2026-12-12T10:45:00Z",
+            ),
+            (
+                Period::ThreeHours,
+                "2026-12-12T10:42:05.5Z",
+                "2026-12-12T04:45:00Z",
+                "2026-12-12T07:45:00Z",
+                "2026-12-12T10:45:00Z",
+            ),
+            (
+                Period::SixHours,
+                "2026-12-12T10:42:05.5Z",
+                "2026-12-11T22:45:00Z",
+                "2026-12-12T04:45:00Z",
+                "2026-12-12T10:45:00Z",
+            ),
+            (
+                Period::TwelveHours,
+                "2026-12-12T10:42:05.5Z",
+                "2026-12-11T11:00:00Z",
+                "2026-12-11T23:00:00Z",
+                "2026-12-12T11:00:00Z",
+            ),
+            (
+                Period::Day,
+                "2026-12-12T10:42:05.5Z",
+                "2026-12-10T11:00:00Z",
+                "2026-12-11T11:00:00Z",
+                "2026-12-12T11:00:00Z",
+            ),
+            (
+                Period::Week,
+                "2026-12-12T10:42:05.5Z",
+                "2026-11-29T00:00:00Z",
+                "2026-12-06T00:00:00Z",
+                "2026-12-13T00:00:00Z",
+            ),
+            (
+                Period::Month,
+                "2026-12-12T10:42:05.5Z",
+                "2026-10-14T00:00:00Z",
+                "2026-11-13T00:00:00Z",
+                "2026-12-13T00:00:00Z",
+            ),
+            // The last bucket of a UTC day and year ends at midnight.
+            (
+                Period::OneHour,
+                "2026-12-31T23:58:59Z",
+                "2026-12-31T22:00:00Z",
+                "2026-12-31T23:00:00Z",
+                "2027-01-01T00:00:00Z",
+            ),
+            // On a boundary, the bucket that starts there is the one in progress.
+            (
+                Period::OneHour,
+                "2027-01-01T00:00:00Z",
+                "2026-12-31T22:05:00Z",
+                "2026-12-31T23:05:00Z",
+                "2027-01-01T00:05:00Z",
+            ),
+        ] {
+            assert_eq!(
+                period.windows(at(now)),
+                (at(before)..at(from), at(from)..at(to)),
+                "{period:?} at {now}"
+            );
+        }
+    }
+
+    #[test]
+    fn trends_cover_the_window_with_every_bucket_and_add_up_to_its_summary() {
+        let now = at("2026-12-12T00:07:30Z");
+        for (period, count, second, last) in [
+            (
+                Period::OneHour,
+                12,
+                "2026-12-11T23:15:00Z",
+                "2026-12-12T00:05:00Z",
+            ),
+            (
+                Period::ThreeHours,
+                12,
+                "2026-12-11T21:30:00Z",
+                "2026-12-12T00:00:00Z",
+            ),
+            (
+                Period::SixHours,
+                24,
+                "2026-12-11T18:30:00Z",
+                "2026-12-12T00:00:00Z",
+            ),
+            (
+                Period::TwelveHours,
+                24,
+                "2026-12-11T13:00:00Z",
+                "2026-12-12T00:00:00Z",
+            ),
+            (
+                Period::Day,
+                24,
+                "2026-12-11T02:00:00Z",
+                "2026-12-12T00:00:00Z",
+            ),
+            (Period::Week, 7, "2026-12-07", "2026-12-12"),
+            (Period::Month, 30, "2026-11-14", "2026-12-12"),
+        ] {
+            let (previous, current) = period.windows(now);
+            let row = |time: DateTime<Utc>, millis: i64| {
+                let time = time.timestamp_millis() + millis;
+                Facts {
+                    at: time,
+                    ready: Some(time - 1000),
+                    merged: Some(time),
+                    ..merged()
+                }
+                .row()
+            };
+            // A window holds its start and its last millisecond, and its end belongs to the next one.
+            let rows = [
+                row(previous.start, -1),
+                row(previous.start, 0),
+                row(current.start, -1),
+                row(current.start, 0),
+                row(current.end, -1),
+                row(current.end, 0),
+            ];
+            let total = summary(&within(&rows, &current));
+            assert_eq!((total.tasks, total.tokens), (2, Some(200)), "{period:?}");
+            assert_eq!(summary(&within(&rows, &previous)).tasks, 2, "{period:?}");
+
+            let (daily, hourly) = period.series(&rows, current.start);
+            let intraday = !matches!(period, Period::Week | Period::Month);
+            assert_eq!(
+                (daily.is_empty(), hourly.is_empty()),
+                (intraday, !intraday),
+                "{period:?}"
+            );
+            let buckets: Vec<(String, Summary)> = daily
+                .into_iter()
+                .map(|day| (day.date, day.summary))
+                .chain(hourly.into_iter().map(|hour| (hour.hour, hour.summary)))
+                .collect();
+            assert_eq!(buckets.len(), count, "{period:?}");
+            assert!(buckets.is_sorted_by(|a, b| a.0 < b.0), "{period:?}");
+            assert_eq!(buckets[1].0, second, "{period:?}");
+            assert_eq!(buckets[count - 1].0, last, "{period:?}");
+            // One row in the first bucket and one in the last; the others are empty, with null where nothing counts.
+            assert_eq!(buckets[0].1.tasks, 1, "{period:?}");
+            assert_eq!(buckets[count - 1].1.tasks, 1, "{period:?}");
+            assert!(
+                buckets[1..count - 1]
+                    .iter()
+                    .all(|(_, bucket)| *bucket == Summary::default()),
+                "{period:?}"
+            );
+            let sum = |read: fn(&Summary) -> u64| -> u64 {
+                buckets.iter().map(|(_, bucket)| read(bucket)).sum()
+            };
+            assert_eq!(sum(|bucket| bucket.tasks), total.tasks, "{period:?}");
+            assert_eq!(sum(|bucket| bucket.merged), total.merged, "{period:?}");
+            assert_eq!(
+                sum(|bucket| bucket.tokens.unwrap_or(0)),
+                total.tokens.unwrap_or(0),
+                "{period:?}"
+            );
+        }
     }
 
     #[test]
     fn weeks_start_on_monday_at_midnight_utc() {
-        let at = |text| DateTime::parse_from_rfc3339(text).unwrap().to_utc();
         // 2026-12-12 is a Saturday, 2026-12-07 its Monday.
         assert_eq!(
             week_start(at("2026-12-12T10:42:05Z")),

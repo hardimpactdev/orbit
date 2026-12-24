@@ -556,12 +556,47 @@ async fn admissible(
     eligible(reviews, task, repository, pull, cached).await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CiGate {
+    Required,
+    AllowNoChecks,
+}
+
 async fn eligible(
     reviews: &dyn TaskReviews,
     task: i64,
     repository: &Repository,
     pull: &PullRequest,
     cached: Option<&Ci>,
+) -> HostResult<Commit> {
+    eligible_with(reviews, task, repository, pull, cached, CiGate::Required).await
+}
+
+async fn eligible_no_checks(
+    reviews: &dyn TaskReviews,
+    task: i64,
+    repository: &Repository,
+    pull: &PullRequest,
+    cached: Option<&Ci>,
+) -> HostResult<Commit> {
+    eligible_with(
+        reviews,
+        task,
+        repository,
+        pull,
+        cached,
+        CiGate::AllowNoChecks,
+    )
+    .await
+}
+
+async fn eligible_with(
+    reviews: &dyn TaskReviews,
+    task: i64,
+    repository: &Repository,
+    pull: &PullRequest,
+    cached: Option<&Ci>,
+    ci_gate: CiGate,
 ) -> HostResult<Commit> {
     let head = Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
     if !reviews.approved(task, &head).await? {
@@ -579,16 +614,18 @@ async fn eligible(
     if pull.mergeable == Some(false) {
         return Err(conflicted(pull.number));
     }
-    let green = match cached {
-        Some(ci) if ci.head == head && ci.base == pull.base.name => ci.green,
-        _ => {
-            Ci::read(repository, &pull.base.name, head.clone())
-                .await?
-                .green
+    if ci_gate == CiGate::Required {
+        let green = match cached {
+            Some(ci) if ci.head == head && ci.base == pull.base.name => ci.green,
+            _ => {
+                Ci::read(repository, &pull.base.name, head.clone())
+                    .await?
+                    .green
+            }
+        };
+        if !green {
+            return Err(ci_not_green());
         }
-    };
-    if !green {
-        return Err(ci_not_green());
     }
     // A previous approval of a different revision must never admit a head
     // that moved independently of this task's publication.
@@ -627,6 +664,12 @@ struct Ci {
 }
 
 impl Ci {
+    /// Whether the base branch has no required checks (outside Orbit's aggregate-gated repo)
+    /// and GitHub reports zero check runs and zero commit statuses for this head.
+    fn no_checks(&self) -> bool {
+        self.scope == CiScope::All && self.runs.is_empty() && self.statuses.is_empty()
+    }
+
     fn settled(&self) -> bool {
         if self.green {
             return true;

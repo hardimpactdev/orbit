@@ -1,6 +1,8 @@
 //! The extension's SQL on the Gateway's default connection. Every function joins the caller's transaction when there
 //! is one.
 
+pub(crate) mod summary;
+
 use crate::runner::Runner;
 use chrono::{DateTime, Utc};
 use laravel::db::{Query, Row as SqlRow};
@@ -27,7 +29,14 @@ impl From<Error> for Refusal {
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static QUERIES: std::cell::RefCell<Vec<&'static str>>;
+}
+
 pub(crate) fn sql(sql: &'static str) -> Result<Query<'static>> {
+    #[cfg(test)]
+    let _ = QUERIES.try_with(|queries| queries.borrow_mut().push(sql));
     Ok(laravel::db::default_connection()?.query(sql))
 }
 
@@ -164,14 +173,16 @@ fn row(r: &SqlRow) -> Result<Row> {
     })
 }
 
-/// A query that reads whole rows of `tasks`, in the column order [`row`] reads.
+/// Keep both list projections in the column order [`row`] reads.
 macro_rules! select {
-    ($tail:literal) => {
+    ($tail:expr) => {
+        select!($tail, "brief", "deliverables", "objectives")
+    };
+    ($tail:expr, $brief:literal, $deliverables:literal, $objectives:literal) => {
         sql(concat!(
-            "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
+            "SELECT id, project_id, parent_id, position, title, ", $brief, ", status, ", $deliverables, ", issue, \
              attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, runner_node, runner_template, mode, merged_at, admission_refusal, archived_at, \
-             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, objectives \
-             FROM tasks ",
+             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, " FROM tasks ",
             $tail
         ))
     };
@@ -200,34 +211,98 @@ pub(crate) async fn subtasks(parent: i64) -> Result<Vec<Row>> {
 /// The filters of `task:list`.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Filter {
+    pub summary: bool,
     pub project_id: Option<i64>,
     pub status: Option<String>,
+    pub lane: Option<String>,
     pub needs_attention: Option<bool>,
     pub mode: Option<TaskMode>,
 }
 
-/// Tasks (not subtasks), newest first, with an id below `before`.
-pub(crate) async fn list(filter: &Filter, before: Option<i64>, limit: usize) -> Result<Vec<Row>> {
-    select!(
+// Keep the SQL mapping shared by page selection and counts. Reserved and settling are
+// board statuses even though the current lifecycle no longer writes either one.
+macro_rules! task_lane {
+    () => {
+        "CASE WHEN status = 'backlog' THEN 'backlog'
+              WHEN status IN ('todo','reserved') THEN 'todo'
+              WHEN status IN ('running','reviewing','settling','waiting_for_review') THEN 'in_progress'
+              WHEN status IN ('completed','failed','cancelled') THEN 'done' END"
+    };
+}
+
+macro_rules! board_filter {
+    () => {
         "WHERE parent_id IS NULL
            AND (?1 IS NULL OR project_id = ?1)
-           AND (?2 IS NULL OR status = ?2)
-           AND (?3 IS NULL OR (attention_reason IS NOT NULL) = ?3)
-           AND (?4 IS NULL OR id < ?4)
-           AND (?5 IS NULL OR COALESCE(mode, 'automated') = ?5)
-         ORDER BY id DESC LIMIT ?6"
-    )?
-    .bind(filter.project_id)
-    .bind(filter.status.clone())
-    .bind(filter.needs_attention)
-    .bind(before)
-    .bind(filter.mode.map(TaskMode::as_str))
-    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-    .select()
-    .await?
-    .iter()
-    .map(row)
-    .collect()
+           AND (?2 IS NULL OR (attention_reason IS NOT NULL) = ?2)
+           AND (?3 IS NULL OR COALESCE(mode, 'automated') = ?3) "
+    };
+}
+
+impl Filter {
+    fn board(&self, query: Query<'static>) -> Query<'static> {
+        query
+            .bind(self.project_id)
+            .bind(self.needs_attention)
+            .bind(self.mode.map(TaskMode::as_str))
+    }
+}
+
+/// Tasks (not subtasks), newest first, with an id below `before`.
+pub(crate) async fn list(filter: &Filter, before: Option<i64>, limit: usize) -> Result<Vec<Row>> {
+    // Only the readiness and start guards need the brief and objectives. Never fetch
+    // historical deliverables for the summary, or parse ended tasks' objectives.
+    let query = select!(concat!(
+        board_filter!(),
+        "AND (?4 IS NULL OR id < ?4)
+         AND (?5 IS NULL OR status = ?5)
+         AND (?6 IS NULL OR CASE WHEN ?6 = 'open' THEN status NOT IN ('completed','failed','cancelled')
+                                 ELSE ", task_lane!(), " = ?6 END)
+         ORDER BY id DESC LIMIT ?7"
+    ),
+        "CASE WHEN ?8 AND status NOT IN ('backlog','todo') THEN '' ELSE brief END",
+        "CASE WHEN ?8 THEN NULL ELSE deliverables END",
+        "CASE WHEN ?8 AND status IN ('completed','failed','cancelled') THEN NULL ELSE objectives END"
+    )?;
+    filter
+        .board(query)
+        .bind(before)
+        .bind(filter.status.clone())
+        .bind(filter.lane.clone())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(filter.summary)
+        .select()
+        .await?
+        .iter()
+        .map(row)
+        .collect()
+}
+
+pub(crate) async fn lane_counts(
+    filter: &Filter,
+) -> Result<orbit_hub_operations::task::TaskLaneCounts> {
+    let rows = filter
+        .board(sql(concat!(
+            "SELECT ",
+            task_lane!(),
+            " AS lane, COUNT(*) FROM tasks ",
+            board_filter!(),
+            "GROUP BY lane"
+        ))?)
+        .select()
+        .await?;
+    let mut counts = orbit_hub_operations::task::TaskLaneCounts::default();
+    for row in rows {
+        let n = row.try_get(1)?;
+        match row.try_get::<String>(0)?.as_str() {
+            "backlog" => counts.backlog = n,
+            "todo" => counts.todo = n,
+            "in_progress" => counts.in_progress = n,
+            "done" => counts.done = n,
+            _ => return Err(laravel::Error::msg("Unknown task lane").into()),
+        }
+    }
+    Ok(counts)
 }
 
 pub(crate) fn objectives_text(items: Option<&[TaskObjective]>) -> Option<String> {
@@ -333,16 +408,19 @@ pub(crate) async fn project(id: i64) -> Result<Option<Project>> {
         .bind(id)
         .select_one()
         .await?
-        .map(|r| {
-            Ok(Project {
-                id: r.try_get(0)?,
-                slug: r.try_get(1)?,
-                name: r.try_get(2)?,
-                code: r.try_get(3)?,
-                source_access: r.try_get(4)?,
-            })
-        })
+        .as_ref()
+        .map(project_row)
         .transpose()
+}
+
+fn project_row(r: &SqlRow) -> Result<Project> {
+    Ok(Project {
+        id: r.try_get(0)?,
+        slug: r.try_get(1)?,
+        name: r.try_get(2)?,
+        code: r.try_get(3)?,
+        source_access: r.try_get(4)?,
+    })
 }
 
 /// The top-level tasks that will disappear with a deleted Project.
@@ -455,29 +533,32 @@ pub(crate) async fn start_record(task: i64) -> Result<Option<TaskInstance>> {
     .bind(task)
     .select_one()
     .await?
-    .map(|r| {
-        let code: Option<String> = r.try_get(2)?;
-        let waiting = match (code, opt_time(&r, 4)?) {
-            (Some(code), Some(since)) => Some(Waiting {
-                code,
-                message: r.try_get::<Option<String>>(3)?.unwrap_or_default(),
-                since,
-            }),
-            _ => None,
-        };
-        Ok(TaskInstance {
-            reserved: r.try_get::<i64>(10)? != 0,
-            name: r.try_get(0)?,
-            instance_id: r.try_get(1)?,
-            waiting,
-            start_policy: r.try_get(5)?,
-            requested: r.try_get::<i64>(6)? != 0,
-            requested_at: opt_time(&r, 9)?,
-            host: r.try_get(7)?,
-            slot_held: r.try_get::<i64>(8)? != 0,
-        })
-    })
+    .as_ref()
+    .map(start_row)
     .transpose()
+}
+
+fn start_row(r: &SqlRow) -> Result<TaskInstance> {
+    let code: Option<String> = r.try_get(2)?;
+    let waiting = match (code, opt_time(r, 4)?) {
+        (Some(code), Some(since)) => Some(Waiting {
+            code,
+            message: r.try_get::<Option<String>>(3)?.unwrap_or_default(),
+            since,
+        }),
+        _ => None,
+    };
+    Ok(TaskInstance {
+        reserved: r.try_get::<i64>(10)? != 0,
+        name: r.try_get(0)?,
+        instance_id: r.try_get(1)?,
+        waiting,
+        start_policy: r.try_get(5)?,
+        requested: r.try_get::<i64>(6)? != 0,
+        requested_at: opt_time(r, 9)?,
+        host: r.try_get(7)?,
+        slot_held: r.try_get::<i64>(8)? != 0,
+    })
 }
 
 /// Transfer the request, including its original FIFO time and policy, in the caller's transaction.

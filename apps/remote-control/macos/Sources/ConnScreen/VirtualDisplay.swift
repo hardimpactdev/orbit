@@ -42,6 +42,19 @@ struct SavedDisplayModes<Mode> {
     }
 }
 
+/// What `VideoPipeline` needs from the virtual display controller: the real one, or a test
+/// double that never touches the window server.
+protocol VirtualDisplays: AnyObject {
+    func acquire(
+        owner: Int,
+        width: Int,
+        height: Int,
+        completion: @escaping (Result<VirtualDisplayController.Ready, VirtualDisplayController.Failure>) -> Void
+    )
+    func release(owner: Int, completion: (() -> Void)?)
+    func whenIdle(_ body: @escaping () -> Void)
+}
+
 /// The dynamic mode's display: one `CGVirtualDisplay`, sized to the client's view at 2x and
 /// made the Mac's main display, so macOS lays its desktop out for exactly that view.
 ///
@@ -57,15 +70,23 @@ struct SavedDisplayModes<Mode> {
 ///
 /// Calls carry an owner (a session id). A session that ends releases the display only while it
 /// is still the owner, so it cannot take the display from the session that replaced it.
-final class VirtualDisplayController: @unchecked Sendable {
+final class VirtualDisplayController: VirtualDisplays, @unchecked Sendable {
     static let shared = VirtualDisplayController()
 
-    /// The view sizes served, in points.
-    static let widthRange = 480...1920
-    static let heightRange = 480...1500
+    /// The view sizes served, in points: up to a 6K Pro Display XDR panel in landscape
+    /// (3008x1692 pt) and a Studio Display panel in portrait (1440x2560 pt). Commander's
+    /// `DYNAMIC_WIDTH` and `DYNAMIC_HEIGHT` ask for the same range.
+    ///
+    /// Measured on macOS 27.2 (studio-vm, 24 Dec 2026) with a 6144x5120 descriptor: new displays
+    /// of 1644x1500, 3008x1692, 1440x2560, 2560x2560, 3072x1728 and 3072x2560 pt each settled at
+    /// exact 2x as the main display, in 0.4 to 0.8 s. The whole box is served; no lower
+    /// single-axis or area ceiling showed. A view this large needs HEVC to stay at exact 2x:
+    /// `StreamRequest.dynamicSize` shrinks it for H.264.
+    static let widthRange = 480...3072
+    static let heightRange = 480...2560
     /// The 2x pixels of the largest size. A HiDPI mode above these falls back to 1x.
-    static let maxPixelsWide: UInt32 = 3840
-    static let maxPixelsHigh: UInt32 = 3000
+    static let maxPixelsWide: UInt32 = 6144
+    static let maxPixelsHigh: UInt32 = 5120
     /// How long a change may take to show in the display's bounds and mode.
     static let settleTimeout: TimeInterval = 1.5
     static let pollInterval: TimeInterval = 0.004
@@ -119,7 +140,8 @@ final class VirtualDisplayController: @unchecked Sendable {
     }
 
     /// Makes `owner`'s view-sized display ready: created and arranged the first time, resized
-    /// after. `completion` runs on the controller's queue.
+    /// after. A change that fails, a resize included, removes the display, so no display is
+    /// ever left at an unverified mode. `completion` runs on the controller's queue.
     func acquire(owner: Int, width: Int, height: Int, completion: @escaping (Result<Ready, Failure>) -> Void) {
         queue.async { [self] in
             let started = Date()
@@ -178,7 +200,7 @@ final class VirtualDisplayController: @unchecked Sendable {
                 return display?.apply(settings) ?? false
             }
             guard applied else {
-                if created { tearDown() }
+                tearDown()
                 return .failure(.applyFailed(width: width, height: height))
             }
             size = (width, height)
@@ -206,7 +228,9 @@ final class VirtualDisplayController: @unchecked Sendable {
             let pixels = CGDisplayCopyDisplayMode(id).map { "\($0.pixelWidth)x\($0.pixelHeight)" } ?? "none"
             let detail = "display \(id) is \(Int(bounds.width))x\(Int(bounds.height)) pt, \(pixels) px, "
                 + "main display \(CGMainDisplayID()); modes \(Self.modeList(id))"
-            if created { tearDown() }
+            // Also a resize: the display may be left at 1x or between sizes, and nothing may
+            // capture it until it is verified at 2x again.
+            tearDown()
             return .failure(.notSettled(detail))
         }
         return .success(id)

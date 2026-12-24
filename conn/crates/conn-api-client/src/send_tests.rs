@@ -108,6 +108,28 @@ async fn handle(mut stream: TcpStream) {
             )
             .await;
         }
+        "/gzip" => {
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "accept-encoding" && value.contains("gzip")),
+                "client negotiates gzip"
+            );
+            respond(
+                &mut stream,
+                "200 OK",
+                &[
+                    ("content-type", "application/json"),
+                    ("content-encoding", "gzip"),
+                ],
+                &[
+                    31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 73, 44, 73, 84, 178, 138, 142,
+                    173, 5, 0, 148, 100, 178, 94, 11, 0, 0, 0,
+                ],
+            )
+            .await;
+        }
         "/binary" => {
             respond(
                 &mut stream,
@@ -746,4 +768,15 @@ async fn returns_http_statuses_without_retrying() {
         assert_eq!(hits(&client.attempts), 1, "{status} attempts");
         assert_eq!(hits(&deliveries), 1, "{status} deliveries");
     }
+}
+
+#[tokio::test]
+async fn panel_receives_decoded_json_without_compressed_headers() {
+    let address = server().await;
+    let response = send(&request("GET", format!("http://{address}/gzip"))).await;
+    assert_eq!(response.body, r#"{"data":[]}"#);
+    assert_eq!(response.size, response.body.len() as u64);
+    assert_eq!(response.header("content-encoding"), None);
+    assert_eq!(response.header("content-length"), None);
+    assert_eq!(response.header("content-type"), Some("application/json"));
 }

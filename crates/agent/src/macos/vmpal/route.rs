@@ -942,9 +942,9 @@ pub(crate) mod fake {
 
     /// Starts a loopback holder with `start` and claims its port on `listen` for the route under test, once `free` has
     /// confirmed the unclaimed endpoint (it runs first: macOS drops connections to a socket that is bound and does not
-    /// listen, so a claimed endpoint no longer refuses). When `free` says no, or another socket holds the port on `listen`,
-    /// the holder is dropped and a new one started: only the test's own setup repeats, never the code under test. After
-    /// [`CLAIM_ATTEMPTS`] the test fails and says which.
+    /// listen, so a claimed endpoint no longer refuses). When `free` says no, or another socket holds the port on `listen`
+    /// or (on macOS) on a wildcard address, the holder is dropped and a new one started: only the test's own setup
+    /// repeats, never the code under test. After [`CLAIM_ATTEMPTS`] the test fails and says which.
     pub(crate) fn claimed<T>(
         listen: Ipv4Addr,
         mut start: impl FnMut() -> T,
@@ -960,7 +960,11 @@ pub(crate) mod fake {
                 continue;
             }
             match claim(at) {
-                Ok(claim) => return (holder, claim),
+                Ok(claim) => match wildcard_free(at) {
+                    Ok(()) => return (holder, claim),
+                    Err(e) if e.starts_with("conn.listen_conflict") => taken.push(at),
+                    Err(e) => panic!("cannot check the wildcards of {at}: {e}"),
+                },
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => taken.push(at),
                 Err(e) => panic!("cannot claim {at}: {e}"),
             }
@@ -969,6 +973,19 @@ pub(crate) mod fake {
             "no endpoint on {listen} was free in {CLAIM_ATTEMPTS} attempts: already answering before the route opened \
              {answering:?}, already bound {taken:?}"
         );
+    }
+
+    /// Whether the route's wildcard check passes for the claimed `at`. On macOS a concurrent wildcard listener can take
+    /// the holder's port before the claim does, since BSD lets the `SO_REUSEADDR` claim bind beneath it; once claimed,
+    /// the system assigns the port to no other wildcard socket. Linux refuses that claim itself (`AddrInUse`). There the
+    /// claim also holds the port without reuse until the route takes it, so probing it now would meet the test's own
+    /// socket.
+    fn wildcard_free(at: SocketAddrV4) -> Result<(), String> {
+        if cfg!(target_os = "macos") {
+            unclaimed_wildcard(at.port())
+        } else {
+            Ok(())
+        }
     }
 
     /// Whether `at` refuses a connection now. A test that has not claimed `at` yet asks it once: nothing of its own was

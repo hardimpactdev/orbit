@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 
 use crate::live::RT;
 
-mod diagrams;
+pub(in crate::ui_tests) mod diagrams;
 mod diffs;
 
 use super::{

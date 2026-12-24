@@ -60,6 +60,7 @@ pub(super) struct CheckCall {
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
 #[derive(Default)]
 pub(crate) struct Fake {
+    pub(crate) gateway_access_checks: std::sync::atomic::AtomicUsize,
     pub(super) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
@@ -438,6 +439,8 @@ impl Host for Fake {
         &'a self,
         caller: &'a orbit_extension::Caller,
     ) -> BoxFuture<'a, HostResult<bool>> {
+        self.gateway_access_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Only the operator node has Gateway access here.
         let allowed = caller.node() == Some("operator");
         Box::pin(async move { Ok(allowed) })
@@ -4770,7 +4773,7 @@ async fn task_wake_of_an_awake_task_instance_needs_no_node_task_slot(_app: Appli
 }
 
 /// `group` approved `HEAD` with a review receipt and waits for review, unpublished: the approval publishes on its own.
-async fn approved_unpublished(group: &Row, publish_operation: Option<Uuid>) {
+pub(crate) async fn approved_unpublished(group: &Row, publish_operation: Option<Uuid>) {
     let mut workflow = queue(group, Role::Reviewer, Some(commit(HEAD)), "Review.")
         .await
         .unwrap();

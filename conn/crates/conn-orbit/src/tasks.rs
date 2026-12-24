@@ -316,6 +316,12 @@ pub struct TaskSummary {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_enum"
+    )]
+    pub started_at: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "lenient_hub_state"
     )]
     pub hub: Option<HubTaskState>,
@@ -911,6 +917,15 @@ impl TaskDetail {
     }
 }
 
+/// Board totals before lane selection and pagination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLaneCounts {
+    pub backlog: u64,
+    pub todo: u64,
+    pub in_progress: u64,
+    pub done: u64,
+}
+
 /// One page of the task list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TasksPage {
@@ -918,11 +933,19 @@ pub struct TasksPage {
     /// Rows left out because they did not match the contract, such as an unknown status.
     pub skipped: usize,
     pub next_cursor: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_enum"
+    )]
+    pub lane_counts: Option<TaskLaneCounts>,
 }
 
-/// The filters of `GET /conn/tasks`.
+/// The filters of `GET /api/v1/tasks`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TasksListQuery {
+    pub view: Option<String>,
+    pub lane: Option<String>,
     /// Orbit Project id. Without it the list is every task this Node may read.
     pub project: Option<i64>,
     pub instance: Option<i64>,
@@ -1355,6 +1378,7 @@ pub fn decode_tasks_page(json: &Value) -> Option<TasksPage> {
         })
         .collect();
     Some(TasksPage {
+        lane_counts: serde_json::from_value(json["meta"]["lane_counts"].clone()).ok(),
         skipped: rows.len() - tasks.len(),
         tasks,
         next_cursor,
@@ -2175,6 +2199,26 @@ mod tests {
         assert_eq!(page.skipped, 2);
         let detail = try_decode_task_detail(&json!({ "data": odd_state })).expect("detail");
         assert_eq!(detail.summary.pull_request.map(|p| p.number), Some(1));
+    }
+
+    #[test]
+    fn summary_times_and_lane_counts_are_optional() {
+        let mut row = hub_task_row();
+        row["started_at"] = json!("2026-11-23T12:00:00Z");
+        let mut page = json!({"data":[row], "meta":{"lane_counts":{"backlog":1,"todo":2,"in_progress":3,"done":4}}});
+        let decoded = decode_tasks_page(&page).expect("page");
+        assert_eq!(
+            decoded.tasks[0].started_at.as_deref(),
+            Some("2026-11-23T12:00:00Z")
+        );
+        assert_eq!(decoded.lane_counts.expect("totals").in_progress, 3);
+        for invalid in [Value::Null, json!(7)] {
+            page["data"][0]["started_at"] = invalid.clone();
+            page["meta"]["lane_counts"] = invalid;
+            let decoded = decode_tasks_page(&page).expect("page");
+            assert_eq!(decoded.tasks[0].started_at, None);
+            assert_eq!(decoded.lane_counts, None);
+        }
     }
 
     fn hub_task_row() -> Value {

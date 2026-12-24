@@ -64,14 +64,14 @@ pub fn components() -> Map<String, Value> {
 }
 
 /// The task routes still own their surrounding schema by hand.
-pub(crate) fn hub_task_state() -> Value {
+pub(crate) fn task_schema<T: schemars::JsonSchema>() -> Value {
     let mut settings = SchemaSettings::draft2020_12();
     settings.contract = Contract::Serialize;
     settings.meta_schema = None;
     settings.inline_subschemas = true;
     let mut schema = settings
         .into_generator()
-        .into_root_schema_for::<orbit_hub_operations::task::HubTaskState>()
+        .into_root_schema_for::<T>()
         .to_value();
     normalize(&mut schema);
     schema
@@ -79,16 +79,7 @@ pub(crate) fn hub_task_state() -> Value {
 
 /// An ordered list on the task or its check evidence.
 pub(crate) fn task_list<T: schemars::JsonSchema>() -> Value {
-    let mut settings = SchemaSettings::draft2020_12();
-    settings.contract = Contract::Serialize;
-    settings.meta_schema = None;
-    settings.inline_subschemas = true;
-    let mut schema = settings
-        .into_generator()
-        .into_root_schema_for::<Vec<T>>()
-        .to_value();
-    normalize(&mut schema);
-    schema
+    task_schema::<Vec<T>>()
 }
 
 /// Writes share the read model's fields, with progress reserved for receipts.
@@ -119,7 +110,7 @@ pub(crate) fn objective_input() -> Value {
 }
 
 /// `delivery_revisions` on the task GET: a list of the inlined
-/// [`orbit_hub_operations::task::TaskDeliveryRevision`] schema, like [`hub_task_state`].
+/// [`orbit_hub_operations::task::TaskDeliveryRevision`] schema, like [`task_schema`].
 pub(crate) fn delivery_revisions() -> Value {
     let mut settings = SchemaSettings::draft2020_12();
     settings.contract = Contract::Serialize;

@@ -632,12 +632,13 @@ fn segments(path: &str) -> Option<Vec<&str>> {
     path.strip_prefix('/').map(|rest| rest.split('/').collect())
 }
 
-/// The Tasks board's insights: one of the board's periods, and optionally one Project.
+/// `task:insights`' query: one of the periods the Gateway reports, and optionally one Project. The native board offers
+/// fewer ([`super::tasks::InsightsPeriod`]).
 fn is_task_insights_query(query: &BTreeMap<String, String>) -> bool {
     query.iter().all(|(key, value)| match key.as_str() {
-        "period" => super::tasks::InsightsPeriod::ALL
-            .iter()
-            .any(|period| period.as_str() == value),
+        "period" => value
+            .parse::<conn_gateway_api::types::TaskInsightsPeriod>()
+            .is_ok(),
         "project_id" => is_orbit_id(value),
         _ => false,
     })
@@ -850,6 +851,14 @@ pub fn is_allowed_conn_query(request: &GatewayRequest) -> bool {
         .query
         .iter()
         .all(|(key, value)| match (request.path.as_str(), key.as_str()) {
+            ("/tasks", "view") => value == "summary",
+            ("/tasks", "lane") => {
+                !request.query.contains_key("status")
+                    && matches!(
+                        value.as_str(),
+                        "backlog" | "todo" | "in_progress" | "done" | "open"
+                    )
+            }
             ("/tasks", "project_id") => is_orbit_id(value),
             ("/tasks", "needs_attention") => matches!(value.as_str(), "true" | "false"),
             ("/tasks", "status") => matches!(
@@ -907,6 +916,77 @@ mod tests {
                 .as_deref()
                 .map(|layer| layer as &(dyn std::error::Error + 'static))
         }
+    }
+
+    #[test]
+    fn task_list_filters_are_scoped_to_the_board() {
+        let request = GatewayRequest::get("/tasks")
+            .at_root()
+            .with_query("view", "summary");
+        for lane in ["backlog", "todo", "in_progress", "done", "open"] {
+            assert!(
+                is_allowed_conn_query(&request.clone().with_query("lane", lane)),
+                "{lane}"
+            );
+        }
+        assert!(
+            !is_allowed_conn_query(&request.clone().with_query("lane", "unknown")),
+            "invalid lane"
+        );
+        assert!(
+            !is_allowed_conn_query(&request.clone().with_query("view", "unknown")),
+            "invalid view"
+        );
+        assert!(
+            !is_allowed_conn_query(
+                &request
+                    .with_query("lane", "open")
+                    .with_query("status", "running")
+            ),
+            "mutually exclusive"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_negotiates_and_decodes_gzip() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let gateway = OrbitGateway::with_base_url(&format!(
+            "http://{}",
+            listener.local_addr().expect("address")
+        ))
+        .expect("gateway");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut lines = BufReader::new(&mut socket).lines();
+            let mut gzip = false;
+            while let Some(line) = lines.next_line().await.expect("read") {
+                if line.is_empty() {
+                    break;
+                }
+                gzip |= line.to_ascii_lowercase().starts_with("accept-encoding:")
+                    && line.contains("gzip");
+            }
+            assert!(gzip, "client negotiates gzip");
+            let body = [
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 73, 44, 73, 84, 178, 138, 142, 173,
+                5, 0, 148, 100, 178, 94, 11, 0, 0, 0,
+            ];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("head");
+            socket.write_all(&body).await.expect("body");
+        });
+        let response = gateway
+            .send(&GatewayRequest::get("/tasks").at_root())
+            .await
+            .expect("response");
+        server.await.expect("serve");
+        assert_eq!(response.body, r#"{"data":[]}"#);
     }
 
     /// Serves every request with `head` and then a body shorter than its `Content-Length`,
@@ -1134,6 +1214,45 @@ mod tests {
                 "{request:?}"
             );
         }
+    }
+
+    #[test]
+    fn task_insights_admits_every_gateway_period_and_nothing_else() {
+        let insights = |period: &str| {
+            GatewayRequest::get("/task-insights")
+                .at_root()
+                .with_query("period", period)
+        };
+        for period in ["1h", "3h", "6h", "12h", "24h", "7d", "30d"] {
+            for request in [
+                insights(period),
+                insights(period).with_query("project_id", "7"),
+            ] {
+                assert!(checked_url(&request).is_ok(), "{request:?}");
+            }
+        }
+        for request in [
+            insights("2h"),
+            insights("1H"),
+            insights("60m"),
+            insights(""),
+            insights("1h").with_query("project_id", "0"),
+            insights("1h").with_query("step", "5m"),
+            GatewayRequest::get("/tasks")
+                .at_root()
+                .with_query("period", "1h"),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::QueryNotAllowed),
+                "{request:?}"
+            );
+        }
+        // The native board keeps its own choices.
+        assert_eq!(
+            super::super::tasks::InsightsPeriod::ALL.map(|period| period.as_str()),
+            ["24h", "7d", "30d"]
+        );
     }
 
     #[test]

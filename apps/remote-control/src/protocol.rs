@@ -665,6 +665,43 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_configure_carries_xdr_and_portrait_sizes_unchanged() {
+        // A wide XDR panel past H.264's 9.44 MP at 2x, a full 6K Pro Display XDR panel in
+        // landscape, a Studio Display panel in portrait, and the helper's largest size. The
+        // relay passes them on as they are: the helper alone clamps.
+        for (width, height) in [(1644, 1500), (3008, 1692), (1440, 2560), (3072, 2560)] {
+            let json = format!(
+                r#"{{"type":"configure","max_width":{},"max_height":{},"fps":60,"mode":"dynamic","logical_width":{width},"logical_height":{height},"codecs":["hevc","h264"]}}"#,
+                width * 2,
+                height * 2,
+            );
+            let configure: ScreenClientMessage = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                configure,
+                ScreenClientMessage::Configure {
+                    max_width: Some(width * 2),
+                    max_height: Some(height * 2),
+                    fps: Some(60),
+                    mode: Some(ScreenDisplayMode::Dynamic),
+                    logical_width: Some(width),
+                    logical_height: Some(height),
+                    codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
+                },
+                "{width}x{height} pt decodes without clamping"
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(
+                    &serde_json::to_string(&configure).unwrap()
+                )
+                .unwrap(),
+                serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+                "{width}x{height} pt serializes back to the same JSON"
+            );
+            round_trip_client(&configure);
+        }
+    }
+
+    #[test]
     fn video_frames_keep_tag_and_bytes_and_match_the_ws_message() {
         let nal = [0, 0, 0, 2, 0x65, 0x88];
         let frame = encode_uds_frame(ScreenTag::KeyFrame, &nal).unwrap();

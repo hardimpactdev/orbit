@@ -3,6 +3,7 @@
 #
 #   dev/cargo.sh test -p orbit-agent <filter>
 #   dev/cargo.sh clippy -p orbit-agent --tests -- -D warnings
+#   dev/cargo.sh run --locked -p orbit-gateway-openapi -- --check
 #
 # At most MIG_CARGO_SLOTS (default 3 on >=12-core hosts, else 2) cargo runs at once per host, shared with dev/fanout
 # (dev/fanout/fanout-slots.sh). Each run gets cores / MIG_CARGO_SLOTS jobs (CARGO_BUILD_JOBS), so builds stay parallel
@@ -60,6 +61,36 @@ for arg in "$@"; do
   fi
   prev=$arg
 done
+
+# From the checkout root, resolve packages exclusive to contracts/ with that
+# workspace's lockfile and pinned toolchain. Leave explicit workspace choices,
+# mixed selections and packages already in Orbit's dependency graph alone.
+selects_contracts_only() {
+  case "${1:-}" in
+    build | check | clippy | fmt | run | test | tree) ;;
+    *) return 1 ;;
+  esac
+  local selected=0 package
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --) break ;;
+      --manifest-path | --manifest-path=* | --workspace | --all) return 1 ;;
+      -p | --package) shift; package=${1:-} ;;
+      --package=* | -p=*) package=${1#*=} ;;
+      -p?*) package=${1#-p} ;;
+      *) shift; continue ;;
+    esac
+    case "$package" in
+      orbit-gateway-openapi | orbit-target-notices | screen-transport) selected=1 ;;
+      *) return 1 ;;
+    esac
+    shift
+  done
+  [ "$selected" = 1 ]
+}
+if [ "$PWD" = "${here%/dev}" ] && selects_contracts_only "$@"; then
+  cd "$PWD/contracts"
+fi
 
 # Avoid SQLite's process-wide allocation counter lock. GCC looks for ld.mold, including
 # in its own search directories, so prefer the pinned sibling when both share a bin folder.

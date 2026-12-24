@@ -516,6 +516,9 @@ impl ActionsClient {
     }
 }
 
+/// Context kept before `##[error]` when looking for a panic/assertion head buried above a long backtrace.
+const ERROR_CONTEXT_WINDOW: usize = 32 * 1024;
+
 /// Keep a rolling tail and one snapshot so post-job cleanup cannot displace the failure.
 struct JobLogTail {
     max: usize,
@@ -534,11 +537,20 @@ impl JobLogTail {
         }
     }
 
+    fn context_window(&self) -> usize {
+        if self.max >= 512 {
+            (2 * self.max).max(ERROR_CONTEXT_WINDOW)
+        } else {
+            2 * self.max
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) {
         const ERROR: &[u8] = b"##[error]";
         let take = chunk.len().min(LOG_DOWNLOAD_LIMIT - self.read);
         self.read += take;
-        let window = (2 * self.max + 1).max(ERROR.len());
+        let context = self.context_window();
+        let window = (context + 1).max(ERROR.len());
         for block in chunk[..take].chunks(window) {
             let previous = self.kept.len();
             self.kept.extend_from_slice(block);
@@ -549,7 +561,7 @@ impl JobLogTail {
                 .rposition(|bytes| bytes == ERROR);
             if let Some(offset) = marker {
                 let end = from + offset + ERROR.len();
-                let start = whole_line_start(&self.kept[..end], 2 * self.max);
+                let start = whole_line_start(&self.kept[..end], context);
                 let error = self.last_error.get_or_insert_default();
                 error.reset(&self.kept[start..end]);
                 error.extend(&block[end - previous..], self.max);
@@ -567,7 +579,7 @@ impl JobLogTail {
             return log_tail(&self.kept, self.max, self.read);
         };
         let text = redact_error(&error.bytes);
-        text[whole_line_start(text.as_bytes(), self.max)..].to_owned()
+        excerpt_with_diagnostic_head(&text, self.max)
     }
 }
 
@@ -576,6 +588,7 @@ impl JobLogTail {
 #[derive(Default)]
 struct ErrorExcerpt {
     bytes: Vec<u8>,
+    context_len: usize,
     alphanumeric_run: usize,
 }
 
@@ -583,6 +596,7 @@ impl ErrorExcerpt {
     fn reset(&mut self, context: &[u8]) {
         self.bytes.clear();
         self.bytes.extend_from_slice(context);
+        self.context_len = self.bytes.len();
         self.alphanumeric_run = 0;
     }
 
@@ -603,8 +617,8 @@ impl ErrorExcerpt {
             } else {
                 self.alphanumeric_run = 0;
             }
-            // Two windows of context, one of diagnostics and two for a long value.
-            if self.bytes.len() >= 5 * keep && !self.compact_assignment(keep) {
+            // One window of diagnostics and two for a long value after the `##[error]` marker.
+            if self.bytes.len() - self.context_len >= 3 * keep && !self.compact_assignment(keep) {
                 // An ambiguous cut could unmask a credential. Omit the line.
                 self.bytes.clear();
                 break;
@@ -619,12 +633,15 @@ impl ErrorExcerpt {
     /// A long assigned value can itself contain punctuation or quoted spaces.
     /// Only fold its interior if the shared redactor masks the entire value.
     fn compact_assignment(&mut self, keep: usize) -> bool {
-        let Some(equal) = self.bytes[..self.bytes.len() - 2 * keep]
+        let search_end = self.bytes.len().saturating_sub(2 * keep);
+        let search_start = self.context_len.min(search_end);
+        let Some(rel) = self.bytes[search_start..search_end]
             .iter()
             .rposition(|&b| b == b'=')
         else {
             return false;
         };
+        let equal = search_start + rel;
         let value = &self.bytes[equal + 1..];
         let length = match value[0] {
             quote @ (b'\'' | b'"') => value[1..]
@@ -687,6 +704,80 @@ fn whole_line_start(bytes: &[u8], max: usize) -> usize {
         .iter()
         .position(|&byte| byte == b'\n')
         .map_or(bytes.len(), |offset| before + offset + 1)
+}
+
+/// Keep the redacted tail up to `max` bytes, or — when a long backtrace pushed the actual panic,
+/// assertion, or compiler error above the tail cut — pair that diagnostic head with the tail.
+fn excerpt_with_diagnostic_head(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let tail_start = whole_line_start(text.as_bytes(), max);
+    if max < 512 || tail_start == 0 {
+        return text[tail_start..].to_owned();
+    }
+    let Some(anchor) = last_diagnostic_line_start(&text[..tail_start]) else {
+        return text[tail_start..].to_owned();
+    };
+    const OMITTED: &str = "\n... [backtrace omitted] ...\n";
+    let Some(avail) = max.checked_sub(OMITTED.len()) else {
+        return text[tail_start..].to_owned();
+    };
+    let head_start = prev_non_empty_line_start(text, anchor).unwrap_or(anchor);
+    let head_budget = (avail * 3) / 5;
+    let head = whole_lines_prefix(&text[head_start..], head_budget);
+    if head.is_empty() {
+        return text[tail_start..].to_owned();
+    }
+    let tail_budget = avail - head.len();
+    let end_start = whole_line_start(text.as_bytes(), tail_budget);
+    if end_start <= head_start + head.len() || end_start >= text.len() {
+        return text[tail_start..].to_owned();
+    }
+    format!("{head}{OMITTED}{}", &text[end_start..])
+}
+
+fn last_diagnostic_line_start(prefix: &str) -> Option<usize> {
+    const ANCHORS: &[&str] = &[
+        "panicked at ",
+        "assertion ",
+        "FAIL [",
+        "FAILURES:",
+        "test result: FAILED",
+        "error[E",
+        "Traceback (most recent call last):",
+    ];
+    let mut offset = 0;
+    let mut found = None;
+    for line in prefix.split_inclusive('\n') {
+        if ANCHORS.iter().any(|needle| line.contains(needle)) {
+            found = Some(offset);
+        }
+        offset += line.len();
+    }
+    found
+}
+
+fn prev_non_empty_line_start(text: &str, line_start: usize) -> Option<usize> {
+    let before = text.get(..line_start)?.strip_suffix('\n')?;
+    let prev_start = before.rfind('\n').map_or(0, |idx| idx + 1);
+    let prev = &before[prev_start..];
+    (!prev.trim().is_empty()).then_some(prev_start)
+}
+
+fn whole_lines_prefix(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text.trim_end_matches('\n');
+    }
+    let limit = text.floor_char_boundary(max);
+    if text.as_bytes().get(limit) == Some(&b'\n') {
+        return text[..limit].trim_end_matches('\n');
+    }
+    let cut = text[..limit].rfind('\n');
+    match cut {
+        Some(idx) if idx > 0 => text[..idx].trim_end_matches('\n'),
+        _ => "",
+    }
 }
 
 fn redact_log(bytes: &[u8]) -> String {

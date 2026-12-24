@@ -678,12 +678,9 @@ impl FilesPanel {
         let mut column = v_flex().w_full().min_w_0().gap(px(8.0));
         for (index, segment) in segments(source).into_iter().enumerate() {
             column = column.child(match segment {
-                Segment::Markdown(text) => match &self.markdown {
-                    Some(render) => {
-                        render(&format!("file-preview-{path}-{index}"), &text, &self.tokens)
-                    }
-                    None => div().child(text).into_any_element(),
-                },
+                Segment::Markdown(text) => {
+                    self.render_markdown(&format!("file-preview-{path}-{index}"), &text, cx)
+                }
                 Segment::Image { alt, url } => {
                     let picture = self.orbit.as_ref().and_then(|state| state.inline.get(&url));
                     let name = if alt.trim().is_empty() {
