@@ -1,7 +1,7 @@
 //! Replay the collector's public KV entry when a Conn Server becomes reachable.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
@@ -25,14 +25,21 @@ enum Scope {
 pub struct Readiness {
     events: broadcast::Sender<Scope>,
     // Retry an unacknowledged host delivery on its next healthy KV report.
-    retry: Arc<Mutex<HashSet<String>>>,
+    hosts: Arc<Mutex<HashMap<String, HostDelivery>>>,
+}
+
+#[derive(Default)]
+struct HostDelivery {
+    revision: u64,
+    generation: u64,
+    retry: bool,
 }
 
 impl Default for Readiness {
     fn default() -> Self {
         Self {
             events: broadcast::channel(256).0,
-            retry: Default::default(),
+            hosts: Default::default(),
         }
     }
 }
@@ -47,6 +54,29 @@ fn ready_host(station: &orbit_proto::station::StationObservation) -> Option<&str
 }
 
 impl Readiness {
+    // The collector spawns independent deliveries. A delayed task can start
+    // after a newer publication, or finish after a replay to a replacement.
+    fn begin_host(&self, node: &str, revision: u64) -> Option<u64> {
+        let mut hosts = self.hosts.lock().expect("catalog deliveries");
+        let delivery = hosts.entry(node.to_owned()).or_default();
+        if revision < delivery.revision {
+            return None;
+        }
+        delivery.revision = revision;
+        delivery.generation += 1;
+        delivery.retry = false;
+        Some(delivery.generation)
+    }
+
+    fn finish_host(&self, node: &str, generation: u64, acknowledged: bool) {
+        let mut hosts = self.hosts.lock().expect("catalog deliveries");
+        if let Some(delivery) = hosts.get_mut(node)
+            && delivery.generation == generation
+        {
+            delivery.retry = !acknowledged;
+        }
+    }
+
     pub(crate) fn node(&self, node: &str) {
         let _ = self.events.send(Scope::Node(node.to_owned()));
     }
@@ -71,10 +101,11 @@ impl Readiness {
             let previous = before.and_then(|report| report.station_observation.as_ref());
             if let Some(active) = ready_host(station)
                 && (self
-                    .retry
+                    .hosts
                     .lock()
-                    .expect("catalog retries")
-                    .remove(&now.node)
+                    .expect("catalog deliveries")
+                    .get_mut(&now.node)
+                    .is_some_and(|d| std::mem::take(&mut d.retry))
                     || previous.and_then(ready_host) != Some(active))
             {
                 self.host(&now.node);
@@ -255,6 +286,14 @@ async fn send_one(
         environment_id,
         catalog: catalog.clone(),
     };
+    let generation = if instance_id.is_none() {
+        let Some(generation) = state.catalog_ready.begin_host(&node, catalog.revision) else {
+            return Ok(());
+        };
+        Some(generation)
+    } else {
+        None
+    };
     let answer = state
         .bus
         .call_retrying(
@@ -267,13 +306,10 @@ async fn send_one(
         .await;
     // A peer can return arbitrary error text. Only acknowledge the requested revision.
     let acknowledged = answer.is_ok_and(|ack| ack.revision == catalog.revision);
-    if instance_id.is_none() {
-        let mut retry = state.catalog_ready.retry.lock().expect("catalog retries");
-        if acknowledged {
-            retry.remove(&node);
-        } else {
-            retry.insert(node.clone());
-        }
+    if let Some(generation) = generation {
+        state
+            .catalog_ready
+            .finish_host(&node, generation, acknowledged);
     }
     if !acknowledged {
         tracing::warn!(%node, instance_id, revision = catalog.revision, "model catalog not acknowledged");
@@ -501,6 +537,59 @@ mod tests {
         assert!(matches!(events.try_recv(), Ok(Scope::Host(node)) if node == "mac"));
         ready.reported(Some(&report), &report);
         assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_station_replay_late_ack_cannot_cancel_a_newer_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert_eq!(params["catalog"]["revision"], 8);
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(orbit_proto::ActionError::coded(
+                    "conn.unavailable",
+                    "synthetic-private",
+                )),
+                1 => Ok(json!({"revision":8,"applied":true})),
+                _ => panic!("duplicate replay after latest acknowledgement"),
+            }
+        });
+        let app = hub(agent.clone());
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            let name = "station-two";
+            node(&state, name, "192.0.2.11").await;
+            host(name, "env-two").await;
+            state
+                .presence
+                .test_put(presence::test_beat(name), Utc::now());
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let report = serde_json::from_value(json!({
+                "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing",
+                    "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
+            }))
+            .unwrap();
+            let mut catalog: ModelCatalog = serde_json::from_value(fixture("list")).unwrap();
+            let older = ready.begin_host(name, catalog.revision).unwrap();
+            catalog.revision = 8;
+            deliver(&state, Scope::All, &catalog).await.unwrap();
+            ready.finish_host(name, older, true);
+            assert!(ready.begin_host(name, 7).is_none());
+            ready.reported(Some(&report), &report);
+            let retry = events.try_recv().unwrap();
+            assert!(matches!(&retry, Scope::Host(n) if n == name));
+            // The same catalog can also be in flight to a previous host process.
+            let previous = ready.begin_host(name, 8).unwrap();
+            deliver(&state, retry, &catalog).await.unwrap();
+            ready.finish_host(name, previous, false);
+            ready.reported(Some(&report), &report);
+            assert!(events.is_empty());
+            assert_eq!(agent.runs().len(), 2);
+        })
+        .await;
     }
 
     #[tokio::test]

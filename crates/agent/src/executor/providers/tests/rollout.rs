@@ -92,13 +92,26 @@ impl Unit {
         )
         .unwrap();
         let runtime = self.host().root;
-        fs::write(
-            dir.join("environ"),
+        let dropin = self.fixture.dir.path().join("system/conn-server.service.d");
+        let environment = if dropin.join("orbit-provider.env").exists() {
+            let config = fs::read_to_string(dropin.join("99-orbit-provider.conf")).unwrap();
+            let unit = host::parse_systemd_unit(
+                &dropin.join(SYSTEMD_UNIT),
+                &format!("[Service]\nExecStart=/bin/true\n{config}"),
+                None,
+                &|path| fs::read_to_string(path).ok(),
+            )
+            .unwrap();
+            unit.environment
+                .into_iter()
+                .map(|(key, value)| format!("{key}={value}\0"))
+                .collect()
+        } else {
             format!(
                 "PATH={runtime}/bin:/bin\0SHELL={runtime}/conn-login\0ORBIT_CONN_SHELL=/bin/bash\0"
-            ),
-        )
-        .unwrap();
+            )
+        };
+        fs::write(dir.join("environ"), environment).unwrap();
     }
 
     fn pin(&self, smoke: bool) -> StationPin {
@@ -115,15 +128,11 @@ impl Unit {
             fs::write(path, "{}").unwrap();
         }
         let bin = source.join("conn-server");
-        fs::write(
-            &bin,
-            if smoke {
-                "#!/bin/sh\necho candidate\n"
-            } else {
-                "#!/bin/sh\nexit 1\n"
-            },
-        )
-        .unwrap();
+        if smoke {
+            fs::copy(dir.join("conn-server"), &bin).unwrap();
+        } else {
+            fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
+        }
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let archive = dir.join("build.tar.gz");
         assert!(
@@ -178,6 +187,9 @@ impl Manager for Unit {
     }
 
     fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+        if service.station.environment_id == "second" {
+            assert!(service.user);
+        }
         if self.fixture.dir.path().join("replaced").exists() {
             self.pid.set(999);
         }
@@ -194,6 +206,10 @@ impl Manager for Unit {
     }
 
     fn control(&self, _: &Station, args: &[&str]) -> Result<String, &'static str> {
+        if args == ["daemon-reload"] {
+            self.fixture.reloads.set(self.fixture.reloads.get() + 1);
+            return Ok(String::new());
+        }
         assert_eq!(args[1], SYSTEMD_UNIT);
         self.calls.borrow_mut().push(args[0].to_owned());
         match (args[0], self.failure.get()) {
@@ -452,4 +468,153 @@ fn host_station_safety_account_environment_and_cli_errors_fail_closed() {
     .unwrap();
     assert_eq!(unit.adopt(&pin, &[]), Err(UNAVAILABLE));
     unit.unchanged();
+}
+
+#[test]
+fn host_station_cutover_adopts_pending_provider_login_on_upgrade_and_recovery() {
+    for fail_health in [false, true] {
+        let unit = Unit::new();
+        let host = unit.host();
+        let pin = unit.pin(true);
+        let original = "PATH=/custom/bin:/usr/bin:/bin\0SHELL=/bin/bash\0";
+        fs::write(unit.proc_dir().join("environ"), original).unwrap();
+        let refresh = || host.reconcile(&mut roles::Run::default(), true, false, false);
+        assert_eq!(
+            unit.fixture.serve(&["env", "active", "logout"], refresh),
+            Err(BUSY)
+        );
+        assert_eq!(unit.fixture.reloads.get(), 1);
+        assert!(host.pending.exists());
+        unit.unchanged();
+        assert_eq!(
+            fs::read_to_string(unit.proc_dir().join("environ")).unwrap(),
+            original
+        );
+        let folder = unit.fixture.dir.path().join("system/conn-server.service.d");
+        let env = fs::read(folder.join("orbit-provider.env")).unwrap();
+        let dropin = fs::read(folder.join("99-orbit-provider.conf")).unwrap();
+        if fail_health {
+            assert_eq!(
+                unit.adopt(&pin, &[IDLE, &["env", "unhealthy"], READY].concat()),
+                Err("conn.host_station_health_failed")
+            );
+            assert_eq!(
+                fs::read_link(unit.current()).unwrap(),
+                unit.root().join(OLD)
+            );
+            assert_eq!(*unit.calls.borrow(), ["try-restart", "restart"]);
+        } else {
+            unit.adopt(&pin, &[IDLE, READY].concat()).unwrap();
+            assert_eq!(*unit.calls.borrow(), ["try-restart"]);
+            assert_eq!(
+                fs::read_link(unit.current()).unwrap(),
+                Path::new(&pin.identity.sha256)
+            );
+        }
+        let service = discover(&unit.fixture).unwrap().unwrap();
+        let process = host.process(&service).unwrap().unwrap();
+        assert!(host.correct(&process));
+        assert!(process.path.contains("/custom/bin:/usr/bin:/bin"));
+        assert_eq!(process.original_shell.as_deref(), Some("/bin/bash"));
+        let restarts = unit.calls.borrow().len();
+        unit.fixture
+            .serve(&["env", "ws", "logout"], refresh)
+            .unwrap();
+        assert!(!host.pending.exists());
+        assert_eq!(unit.calls.borrow().len(), restarts);
+        assert_eq!(fs::read(folder.join("orbit-provider.env")).unwrap(), env);
+        assert_eq!(
+            fs::read(folder.join("99-orbit-provider.conf")).unwrap(),
+            dropin
+        );
+    }
+}
+
+#[test]
+fn host_station_cutover_leaves_unowned_incomplete_destinations_untouched() {
+    let unit = Unit::new();
+    let pin = unit.pin(true);
+    let target = unit.root().join(&pin.identity.sha256);
+    fs::create_dir(&target).unwrap();
+    let sentinel = target.join("unrelated");
+    fs::write(&sentinel, "preserve").unwrap();
+    assert_eq!(unit.adopt(&pin, &[]), Err("conn.host_station_stage_failed"));
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "preserve");
+    assert!(!target.join(".orbit-verified").exists());
+    unit.unchanged();
+}
+
+#[test]
+fn host_station_cutover_never_repairs_an_unverified_running_release_in_place() {
+    let unit = Unit::new();
+    let pin = unit.pin(true);
+    unit.adopt(&pin, &[IDLE, READY].concat()).unwrap();
+    let pid = unit.pid.get();
+    for file in [".orbit-verified", "sdk-host/index.mjs"] {
+        let path = unit.current().join(file);
+        let contents = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let observed = unit
+            .fixture
+            .serve(READY, || unit.host().observe_station().unwrap());
+        assert_eq!(observed.active.as_ref(), Some(&pin.identity.sha256));
+        assert!(observed.healthy);
+        assert_eq!(observed.outcome, HostStationOutcome::Unverified);
+        assert_eq!(unit.adopt(&pin, &[]), Err("conn.host_station_unverified"));
+        assert!(!path.exists());
+        assert_eq!(unit.pid.get(), pid);
+        assert_eq!(*unit.calls.borrow(), ["try-restart"]);
+        assert_eq!(
+            fs::read_link(unit.current()).unwrap(),
+            Path::new(&pin.identity.sha256)
+        );
+        fs::write(path, contents).unwrap();
+    }
+}
+
+#[test]
+fn host_station_rollout_distinguishes_unreadable_service_and_process_from_removal() {
+    let unit = Unit::new();
+    let host = unit.host();
+    let unreadable = unit.fixture.dir.path().join("unreadable");
+    fs::write(&unreadable, "").unwrap();
+    let report = host.observe_station().unwrap();
+    assert_eq!(report.outcome, HostStationOutcome::Unknown);
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("synthetic-private")
+    );
+    fs::remove_file(unreadable).unwrap();
+    fs::remove_file(unit.proc_dir().join("environ")).unwrap();
+    let report = host.observe_station().unwrap();
+    assert_eq!(report.outcome, HostStationOutcome::Unknown);
+    assert!(!report.healthy);
+    unit.fixture.units.borrow_mut().clear();
+    assert!(host.observe_station().is_none());
+    unit.unchanged();
+}
+
+#[test]
+fn host_station_replay_linux_prompt_selects_matching_user_or_system_environment() {
+    let unit = Unit::new();
+    let host = unit.host();
+    assert!(
+        matches!(host.relay_prompt("other"), Err(e) if e.starts_with("conn.environment_mismatch:"))
+    );
+    assert!(unit.endpoints.borrow().is_empty());
+    let mut second = unit.fixture.units.borrow()[0].clone();
+    second.source = unit.fixture.dir.path().join("user").join(SYSTEMD_UNIT);
+    second.user = RunAs::Owner(unit.fixture.account.clone());
+    second
+        .program
+        .extend(["--state-dir".to_owned(), "/fixture/second-state".to_owned()]);
+    unit.fixture.units.borrow_mut().push(second);
+    assert!(host.relay_prompt("second").is_ok());
+    assert!(host.relay_prompt("fixture").is_ok());
+    assert_eq!(unit.endpoints.borrow().len(), 2);
+    assert!(matches!(
+        discover(&unit.fixture),
+        Err("conn.host_station_ambiguous")
+    ));
 }

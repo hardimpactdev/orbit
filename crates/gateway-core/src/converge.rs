@@ -35,7 +35,34 @@ use uuid::Uuid;
 use crate::{db, presence::Liveness};
 
 /// A node's state, when the bucket stored it, and its content digest.
-type Received = (Arc<NodeState>, DateTime<Utc>, [u8; 32]);
+#[derive(Clone, Debug)]
+struct Received {
+    state: Arc<NodeState>,
+    at: DateTime<Utc>,
+    digest: [u8; 32],
+    // Only the pruner reads this. Never fill gaps in the agent's actual observation.
+    retained_host: Option<String>,
+}
+
+impl Received {
+    fn new(state: NodeState, at: DateTime<Utc>, digest: [u8; 32], previous: Option<&Self>) -> Self {
+        let retained_host = match &state.station_observation {
+            Some(station) if station.host.is_none() => None,
+            observation => observation
+                .as_ref()
+                .and_then(|station| station.host.as_ref())
+                .filter(|host| host.outcome != orbit_proto::station::HostStationOutcome::Unknown)
+                .and_then(|host| host.active.clone())
+                .or_else(|| previous?.retained_host.clone()),
+        };
+        Self {
+            digest,
+            state: Arc::new(state),
+            at,
+            retained_host,
+        }
+    }
+}
 
 /// A node report with the Gateway transport configuration used when comparing it for drift.
 #[derive(Debug)]
@@ -79,20 +106,19 @@ impl NodeStates {
     /// keepalive puts return `false` and emit nothing.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let digest = content_digest(&state);
-        let state = Arc::new(state);
+        let mut reports = self
+            .reports
+            .write()
+            .expect("node state write lock is not poisoned");
+        let previous = reports.get(&state.node);
+        let received = Received::new(state, received_at, digest, previous);
+        let changed = previous.is_none_or(|old| old.digest != received.digest);
         self.reported
             .write()
             .expect("node state write lock is not poisoned")
-            .insert(
-                state.node.clone(),
-                (Arc::clone(&state), received_at, digest),
-            );
-        let previous = self
-            .reports
-            .write()
-            .expect("node state write lock is not poisoned")
-            .insert(state.node.clone(), (state, received_at, digest));
-        previous.is_none_or(|(_, _, prev_digest)| prev_digest != digest)
+            .insert(received.state.node.clone(), received.clone());
+        reports.insert(received.state.node.clone(), received);
+        changed
     }
 
     /// Checks and records `(boot_id, seq)` ordering for a `NodeState` KV put.
@@ -129,9 +155,10 @@ impl NodeStates {
             .expect("node state write lock is not poisoned");
         if reports
             .get(&state.node)
-            .is_none_or(|(current, _, _)| state.observed_at > current.observed_at)
+            .is_none_or(|current| state.observed_at > current.state.observed_at)
         {
-            if let Some((current, _, _)) = reports.get(&state.node) {
+            if let Some(current) = reports.get(&state.node) {
+                let current = &current.state;
                 if state.agent.is_none() {
                     state.agent = current.agent.clone();
                 }
@@ -140,8 +167,10 @@ impl NodeStates {
                     state.seq = current.seq;
                 }
             }
+            let previous = reports.get(&state.node);
             let digest = content_digest(&state);
-            reports.insert(state.node.clone(), (Arc::new(state), seen_at, digest));
+            let received = Received::new(state, seen_at, digest, previous);
+            reports.insert(received.state.node.clone(), received);
         }
     }
 
@@ -203,7 +232,7 @@ impl NodeStates {
             .read()
             .expect("node state read lock is not poisoned")
             .get(node)
-            .map(|(state, _, _)| state.as_ref().clone())
+            .map(|report| report.state.as_ref().clone())
     }
 
     /// Whether `node`'s latest state bucket report lists `lan_ip` among its current LAN IPv4 addresses.
@@ -216,7 +245,7 @@ impl NodeStates {
             .read()
             .expect("node state read lock is not poisoned")
             .get(node)
-            .is_some_and(|(state, _, _)| state.lan_addresses.contains(&lan_ip))
+            .is_some_and(|report| report.state.lan_addresses.contains(&lan_ip))
     }
 
     /// The node's latest state (from the node state bucket or a newer converge/doctor receipt).
@@ -225,12 +254,12 @@ impl NodeStates {
             .read()
             .expect("node state read lock is not poisoned")
             .get(node)
-            .map(|(state, _, _)| state.as_ref().clone())
+            .map(|report| report.state.as_ref().clone())
     }
 
     /// The node's newest state and when it arrived, however old.
     pub fn newest(&self, node: &str) -> Option<(Observation, DateTime<Utc>)> {
-        let (state, at, _) = self
+        let Received { state, at, .. } = self
             .reports
             .read()
             .expect("node state read lock is not poisoned")
@@ -266,18 +295,26 @@ impl NodeStates {
     /// its verified digest ([`Self::reported_station_digests`]) already names another.
     #[must_use]
     pub fn reported_station_releases(&self) -> BTreeSet<String> {
-        let mut releases = BTreeSet::new();
+        // A newer receipt can confirm replacement before the next bucket report.
+        let mut releases: BTreeSet<_> = self
+            .reports
+            .read()
+            .expect("node state read lock is not poisoned")
+            .values()
+            .flat_map(|report| {
+                let active = report
+                    .state
+                    .station_observation
+                    .as_ref()
+                    .and_then(|station| station.host.as_ref()?.active.as_ref());
+                report.retained_host.iter().chain(active).cloned()
+            })
+            .collect();
         self.for_each_known(|state| {
             let Some(observation) = state.station_observation.as_ref() else {
                 return;
             };
             releases.extend(observation.active.iter().cloned());
-            releases.extend(
-                observation
-                    .host
-                    .iter()
-                    .filter_map(|host| host.active.clone()),
-            );
             releases.extend(
                 observation
                     .instances
@@ -291,12 +328,12 @@ impl NodeStates {
     /// Calls `f` with every bucket report and converge receipt held for any node, however old.
     fn for_each_known(&self, mut f: impl FnMut(&NodeState)) {
         for map in [&self.reports, &self.reported] {
-            for (state, _, _) in map
+            for report in map
                 .read()
                 .expect("node state read lock is not poisoned")
                 .values()
             {
-                f(state);
+                f(&report.state);
             }
         }
     }
@@ -991,7 +1028,7 @@ pub fn host_station_rollout(target: &str, observed: Option<&NodeState>) -> Optio
     let host = observed?.station_observation.as_ref()?.host.as_ref()?;
     match host.outcome {
         H::Inactive => None,
-        H::Unknown => Some(StationRollout::Unknown),
+        H::Unknown | H::Unverified => Some(StationRollout::Unknown),
         _ if !host.healthy || host.active.is_none() => Some(StationRollout::Unknown),
         H::Failed => Some(StationRollout::Failed),
         H::Deferred => Some(StationRollout::Outdated),
@@ -1561,7 +1598,7 @@ mod tests {
         };
         assert!(plan(&wanted, None, None, false).is_empty());
         assert!(plan(&wanted, Some(&state), None, false).is_empty());
-        for outcome in [H::Unknown, H::Inactive, H::Ready] {
+        for outcome in [H::Unknown, H::Unverified, H::Inactive, H::Ready] {
             state.station_observation = Some(report("new", outcome));
             assert!(plan(&wanted, Some(&state), None, false).is_empty());
         }

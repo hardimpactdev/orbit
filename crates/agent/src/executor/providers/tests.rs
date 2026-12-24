@@ -112,6 +112,9 @@ struct Fixture {
 
 impl HostSystem for Fixture {
     fn descriptors(&self) -> Vec<Result<Descriptor, String>> {
+        if self.dir.path().join("unreadable").exists() {
+            return vec![Err("unreadable synthetic-private".into())];
+        }
         self.units.borrow().iter().cloned().map(Ok).collect()
     }
     fn account(&self, _: &str) -> Result<Account, String> {
@@ -120,8 +123,15 @@ impl HostSystem for Fixture {
     fn executable(&self, path: &Path) -> bool {
         path.is_file()
     }
-    fn environment_id(&self, _: &Path) -> Result<Option<String>, String> {
-        Ok(Some("fixture".into()))
+    fn environment_id(&self, path: &Path) -> Result<Option<String>, String> {
+        Ok(Some(
+            if path.ends_with("second-state") {
+                "second"
+            } else {
+                "fixture"
+            }
+            .into(),
+        ))
     }
 }
 
@@ -204,6 +214,7 @@ impl Fixture {
         fs::write(
             &cli,
             r#"#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; exit 0; fi
 [ "$3" = issue ] || exit 1
 if [ -f "$HOME/replace" ]; then mv "$HOME/replace" "$HOME/replaced"; fi
 if [ -f "$HOME/refuse" ]; then echo synthetic-private >&2; exit 1; fi

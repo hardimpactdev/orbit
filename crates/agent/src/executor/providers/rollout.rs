@@ -7,6 +7,16 @@ const RESTART: &str = "conn.host_station_restart_failed";
 const IDENTITY: &str = "conn.host_station_identity_failed";
 const HEALTH: &str = "conn.host_station_health_failed";
 const ROLLBACK: &str = "conn.host_station_rollback_failed";
+const UNVERIFIED: &str = "conn.host_station_unverified";
+
+// Legacy installs predate archive digests and the standalone installer.
+fn verified(process: &Process, id: &str) -> bool {
+    !orbit_proto::station::is_valid_sha256(id)
+        || process
+            .executable
+            .parent()
+            .is_some_and(|dir| runtime::station::managed(dir, id))
+}
 
 fn healthy(at: SocketAddrV4, service: &Station) -> bool {
     conn_guest::environment(at).is_ok_and(|env| env.id == service.station.environment_id)
@@ -57,12 +67,48 @@ impl Host<'_> {
         self.pending.with_file_name("host-station.outcome")
     }
 
+    pub(super) fn verified_release(&self, process: &Process) -> Result<String, &'static str> {
+        let id = self.release(process).ok_or(UNAVAILABLE)?;
+        if !verified(process, &id) {
+            return Err(UNVERIFIED);
+        }
+        Ok(id)
+    }
+
+    // Provider refresh publishes and reloads the drop-in before testing for
+    // idle. Both the candidate and a rollback will inherit that same change.
+    fn restart_expectations(
+        &self,
+        service: &Station,
+        mut running: Process,
+    ) -> Result<Process, &'static str> {
+        let (config, dropin, contents) = self.provider_paths(service);
+        match fs::read(dropin) {
+            Ok(data) if data == contents.as_bytes() => {
+                let expected = self.login(service, Some(&running))?;
+                if fs::read(config).map_err(|_| UNAVAILABLE)? != expected.render().as_bytes() {
+                    return Err(UNAVAILABLE);
+                }
+                running.path = expected.path;
+                running.shell = expected.shell;
+                running.original_shell = Some(expected.original_shell);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(UNAVAILABLE),
+        }
+        Ok(running)
+    }
+
     pub(crate) fn observe_station(&self) -> Option<HostStationObservation> {
-        let service = self.standalone().ok()??;
         let mut report = HostStationObservation {
             active: None,
             healthy: false,
             outcome: Outcome::Unknown,
+        };
+        let service = match self.standalone() {
+            Ok(service) => service?,
+            Err(_) => return Some(report),
         };
         let outcome = match fs::read(self.outcome_path()) {
             Ok(bytes) if bytes == b"deferred" => Outcome::Deferred,
@@ -73,7 +119,7 @@ impl Host<'_> {
         match self.manager.process(&service) {
             Ok(Some(process)) => {
                 report.active = self.release(&process);
-                if report.active.is_some()
+                if let Some(id) = report.active.as_deref()
                     && !process.needs_reload
                     && self
                         .endpoint(&process)
@@ -81,7 +127,11 @@ impl Host<'_> {
                     && self.process(&service).ok().flatten().as_ref() == Some(&process)
                 {
                     report.healthy = true;
-                    report.outcome = outcome;
+                    report.outcome = if verified(&process, id) {
+                        outcome
+                    } else {
+                        Outcome::Unverified
+                    };
                 }
             }
             Ok(None) if outcome == Outcome::Failed => report.outcome = Outcome::Failed,
@@ -127,7 +177,7 @@ impl Host<'_> {
         let current = root.join("current");
         let previous = fs::read_link(&current).map_err(|_| UNAVAILABLE)?;
         let before = self.process(&service)?.ok_or(UNAVAILABLE)?;
-        let old = self.release(&before).ok_or(UNAVAILABLE)?;
+        let old = self.verified_release(&before)?;
         if before.needs_reload || matches!(old.split('-').next(), Some("0.7.3" | "0.7.5")) {
             return Err(UNAVAILABLE);
         }
@@ -159,15 +209,19 @@ impl Host<'_> {
             return Err(UNAVAILABLE);
         }
         self.idle(&service, &before, at)?;
+        let expected = self.restart_expectations(&service, before)?;
+        if !runtime::station::managed(&root.join(id), id) {
+            return Err(UNVERIFIED);
+        }
         if fs::read_link(&current).as_ref().ok() != Some(&previous) {
             return Err(BUSY);
         }
         replace_link(&current, Path::new(id))?;
         let candidate = root.join(id).join("conn-server");
-        if let Err(failure) = self.restart(&service, &before, at, &candidate, "try-restart") {
+        if let Err(failure) = self.restart(&service, &expected, at, &candidate, "try-restart") {
             replace_link(&current, &previous).map_err(|_| ROLLBACK)?;
             // try-restart would silently skip a unit that failed to start.
-            self.restart(&service, &before, at, &before.executable, "restart")
+            self.restart(&service, &expected, at, &expected.executable, "restart")
                 .map_err(|_| ROLLBACK)?;
             return Err(failure);
         }
@@ -224,6 +278,7 @@ impl Host<'_> {
                 return Err(IDENTITY);
             }
             if healthy(at, service) {
+                self.verified_release(&next)?;
                 return if self.process(service).map_err(|_| IDENTITY)? == Some(next) {
                     Ok(())
                 } else {

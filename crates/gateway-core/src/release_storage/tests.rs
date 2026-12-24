@@ -2729,10 +2729,40 @@ async fn station_prune(standalone: bool) {
                 node_report.station_observation = Some(serde_json::from_value(json!({
                     "install":"missing",
                     "host":{"active": HEXLOWER.encode(&Sha256::digest(b"linux-station-archive-0")),
-                            "healthy":true, "outcome":"deferred"}
+                            "healthy":true, "outcome":"ready"}
                 })).unwrap());
             }
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
+            if standalone {
+                // Both the receipt and the next KV put lose access to the
+                // running process. Only retention may use the previous ID.
+                let mut unreadable = node_report.clone();
+                unreadable.observed_at += TimeDelta::minutes(1);
+                unreadable.station_observation = Some(
+                    serde_json::from_value(json!({
+                        "install":"missing", "host":{"outcome":"unknown"}
+                    }))
+                    .unwrap(),
+                );
+                node_states.record_receipt(unreadable.clone(), unreadable.observed_at);
+                node_states.record(unreadable, base_time + TimeDelta::minutes(12));
+                let latest = node_states.latest(&node_report.node).unwrap();
+                assert!(
+                    latest
+                        .station_observation
+                        .as_ref()
+                        .unwrap()
+                        .host
+                        .as_ref()
+                        .unwrap()
+                        .active
+                        .is_none()
+                );
+                assert_eq!(
+                    crate::converge::host_station_rollout(&active.archive_sha256, Some(&latest)),
+                    Some(crate::converge::StationRollout::Unknown)
+                );
+            }
 
             // Defense-in-depth fail-closed guard: omitting `node_states` skips S3 deletion for
             // `linux/station` so no caller can accidentally prune a revision active on a host.
@@ -2820,7 +2850,8 @@ async fn station_prune(standalone: bool) {
             } else {
                 node_report.station = Some(digests[6].clone());
             }
-            node_states.record(node_report, prune_now);
+            node_report.observed_at = prune_now;
+            node_states.record(node_report.clone(), prune_now);
             let report2 = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
@@ -2844,6 +2875,16 @@ async fn station_prune(standalone: bool) {
                     .objects
                     .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
             );
+            if standalone {
+                assert!(
+                    node_states
+                        .reported_station_releases()
+                        .contains(&active.archive_sha256)
+                );
+                node_report.station_observation.as_mut().unwrap().host = None;
+                node_states.record(node_report, prune_now + TimeDelta::minutes(2));
+                assert!(node_states.reported_station_releases().is_empty());
+            }
         })
         .await;
     })

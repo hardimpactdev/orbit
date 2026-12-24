@@ -257,8 +257,18 @@ pub(in crate::executor::roles) fn install(
 
 /// Only releases staged by this installer may be reused or pruned on standalone hosts.
 pub(in crate::executor) fn managed(dir: &Path, id: &str) -> bool {
-    is_installed(dir)
-        && fs::read(dir.join(".orbit-verified")).is_ok_and(|bytes| bytes == id.as_bytes())
+    is_installed(dir) && owned_release(dir, id)
+}
+
+fn owned_release(dir: &Path, id: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let marker = dir.join(".orbit-verified");
+    let trusted = |meta: &fs::Metadata| {
+        meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
+    };
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && trusted(&m))
+        && fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && trusted(&m))
+        && fs::read(marker).is_ok_and(|bytes| bytes == id.as_bytes())
 }
 
 pub(in crate::executor) fn install_standalone(
@@ -284,10 +294,10 @@ fn install_release(
     let io = |what: &str, error: io::Error| format!("Station {id}: {what}: {error}");
     let existing = match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => {
+            if standalone && !owned_release(&dir, id) {
+                return Err("unverified standalone release directory".into());
+            }
             if is_installed(&dir) {
-                if standalone && !managed(&dir, id) {
-                    return Err("unverified standalone release directory".into());
-                }
                 return Ok(false);
             }
             Existing::Replace

@@ -587,10 +587,15 @@ cases:
             [Service]
             User=station-proof
             WorkingDirectory=/var/lib/station-proof
-            Environment=PATH=/opt/orbit-runtime/bin:/usr/bin:/bin
+            Environment=PATH=/usr/bin:/bin SHELL=/bin/bash
             ExecStartPre=/bin/sh -c 'test ! -f reject || test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171'
             ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.1 --port 43773 --state-dir /var/lib/station-proof/state --no-browser
             UNIT
+            systemctl daemon-reload
+            systemctl start conn-server
+            curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.1:43773/health >/dev/null
+            systemctl show -p MainPID --value conn-server > old-pid
+            # Provider maintenance wrote the drop-in but deferred its restart.
             dropin=/etc/systemd/system/conn-server.service.d
             mkdir "$dropin"
             cat > "$dropin/orbit-provider.env" <<'ENV'
@@ -601,9 +606,6 @@ cases:
             printf '[Service]\nEnvironmentFile=-%s/orbit-provider.env\n' "$dropin" > "$dropin/99-orbit-provider.conf"
             sha256sum /etc/systemd/system/conn-server.service "$dropin/99-orbit-provider.conf" "$dropin/orbit-provider.env" > config.sha256
             systemctl daemon-reload
-            systemctl start conn-server
-            curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.1:43773/health >/dev/null
-            systemctl show -p MainPID --value conn-server > old-pid
             date -u +%Y-%m-%dT%H:%M:%S.%NZ
             systemctl restart orbit-agent
           save_stdout: host_ready
@@ -624,6 +626,7 @@ cases:
             set -eu
             cd /var/lib/station-proof
             test "$(systemctl show -p MainPID --value conn-server)" = "$(cat old-pid)"
+            tr '\0' '\n' < "/proc/$(cat old-pid)/environ" | grep -qx 'PATH=/usr/bin:/bin'
             test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171
             rm busy
       - api:
@@ -644,6 +647,9 @@ cases:
             pid=$(systemctl show -p MainPID --value conn-server)
             test "$pid" != "$(cat old-pid)"
             test "$(readlink /proc/$pid/exe)" = /opt/conn-server/0.7.7-station-4ca9442a0171/conn-server
+            tr '\0' '\n' < /proc/$pid/environ | grep -qx 'PATH=/opt/orbit-runtime/bin:/usr/bin:/bin'
+            tr '\0' '\n' < /proc/$pid/environ | grep -qx 'SHELL=/opt/orbit-runtime/conn-login'
+            sha256sum --status -c config.sha256
             curl --noproxy '*' -fsS http://127.0.0.1:43773/health >/dev/null
             rm reject
       - api:

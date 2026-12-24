@@ -85,6 +85,21 @@ fn discover(host: &dyn HostSystem) -> Result<Option<Station>, &'static str> {
     }))
 }
 
+struct Login {
+    path: String,
+    shell: String,
+    original_shell: String,
+}
+
+impl Login {
+    fn render(&self) -> String {
+        format!(
+            "PATH='{}'\nSHELL='{}'\nORBIT_CONN_SHELL='{}'\n",
+            self.path, self.shell, self.original_shell
+        )
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Process {
     pid: u32,
@@ -225,7 +240,11 @@ impl Manager for Systemd {
             service,
             pid,
             Path::new("/proc"),
-            prop("NeedDaemonReload")? == "yes",
+            match prop("NeedDaemonReload")? {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(UNAVAILABLE),
+            },
         )
         .map(Some)
     }
@@ -365,16 +384,24 @@ impl Host<'_> {
         }
     }
 
-    pub(super) fn relay_station(
+    pub(super) fn relay_prompt(
         &self,
         environment: &str,
-    ) -> Result<(HostStation, SocketAddrV4), &'static str> {
-        let service = discover(self.host)?.ok_or("conn.host_station_missing")?;
-        if service.station.environment_id != environment {
-            return Err("conn.environment_mismatch");
-        }
+    ) -> Result<orbit_agent::conn_relay::Session, String> {
+        let (station, scope) = host::locate_with_scope(self.host, environment)?;
+        let service = Station {
+            station,
+            user: matches!(scope, RunAs::Owner(_)),
+            configured_path: None,
+            shell: None,
+        };
         let process = self.process(&service)?.ok_or(UNAVAILABLE)?;
-        Ok((service.station, self.endpoint(&process)?))
+        let address = self.endpoint(&process)?;
+        conn_guest::relay_session(
+            &|args| service.station.cli(args),
+            format!("http://{address}"),
+            orbit_agent::conn_relay::Access::Prompt,
+        )
     }
 
     fn installed(&self) -> bool {
@@ -389,14 +416,7 @@ impl Host<'_> {
         })
     }
 
-    // EnvironmentFile takes precedence over Environment, including the user's
-    // existing files. The user manager expands %U to its own uid. Never write
-    // through a user-owned parent directory as root.
-    fn files(
-        &self,
-        service: &Station,
-        process: Option<&Process>,
-    ) -> Result<[(PathBuf, String, u32); 3], &'static str> {
+    fn provider_paths(&self, service: &Station) -> (PathBuf, PathBuf, String) {
         let scope = if service.user { "user" } else { "system" };
         let folder = self.systemd.join(scope).join("conn-server.service.d");
         let file = if service.user {
@@ -406,6 +426,14 @@ impl Host<'_> {
         };
         let config = folder.join(file);
         let dropin = format!("[Service]\nEnvironmentFile=-{}\n", config.display());
+        (
+            folder.join(file.replace("%U", &service.station.account.uid.to_string())),
+            folder.join("99-orbit-provider.conf"),
+            dropin,
+        )
+    }
+
+    fn login(&self, service: &Station, process: Option<&Process>) -> Result<Login, &'static str> {
         let mut path = process
             .map(|p| p.path.clone())
             .or_else(|| service.configured_path.clone())
@@ -433,23 +461,30 @@ impl Host<'_> {
         {
             return Err(UNAVAILABLE);
         }
-        let env = format!(
-            "PATH='{}'\nSHELL='{}/conn-login'\nORBIT_CONN_SHELL='{shell}'\n",
-            path_first(&self.root, &path),
-            self.root
-        );
+        Ok(Login {
+            path: path_first(&self.root, &path),
+            shell: format!("{}/conn-login", self.root),
+            original_shell: shell.to_owned(),
+        })
+    }
+
+    // EnvironmentFile takes precedence over Environment, including the user's
+    // existing files. The user manager expands %U to its own uid. Never write
+    // through a user-owned parent directory as root.
+    fn files(
+        &self,
+        service: &Station,
+        process: Option<&Process>,
+    ) -> Result<[(PathBuf, String, u32); 3], &'static str> {
+        let (config, dropin, contents) = self.provider_paths(service);
         Ok([
             (
                 Path::new(&self.root).join("conn-login"),
                 LOGIN.into(),
                 0o755,
             ),
-            (
-                folder.join(file.replace("%U", &service.station.account.uid.to_string())),
-                env,
-                0o644,
-            ),
-            (folder.join("99-orbit-provider.conf"), dropin, 0o644),
+            (config, self.login(service, process)?.render(), 0o644),
+            (dropin, contents, 0o644),
         ])
     }
 
@@ -592,6 +627,9 @@ impl Host<'_> {
         let serving_pid = if self.correct(process) {
             process.pid
         } else {
+            if station.binary == self.opt.join("conn-server/current/conn-server") {
+                self.verified_release(process)?;
+            }
             self.idle(service, process, at)?;
             self.manager
                 .control(service, &["try-restart", SYSTEMD_UNIT])?;

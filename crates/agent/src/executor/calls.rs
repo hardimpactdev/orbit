@@ -31,16 +31,8 @@ impl Calls {
         &self,
     ) -> impl FnOnce(&str) -> Result<orbit_agent::conn_relay::Session, String> + Send + 'static + use<>
     {
-        use orbit_agent::conn_guest;
-        use orbit_agent::conn_relay::Access;
-
         let roles = self.0.roles.clone();
-        move |environment| {
-            let (station, address) =
-                super::providers::Host::live(&roles).relay_station(environment)?;
-            let origin = format!("http://{address}");
-            conn_guest::relay_session(&|args| station.cli(args), origin, Access::Prompt)
-        }
+        move |environment| super::providers::Host::live(&roles).relay_prompt(environment)
     }
 }
 

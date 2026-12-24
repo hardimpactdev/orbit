@@ -252,7 +252,7 @@ pub struct StationObservation {
     pub instances: BTreeMap<u64, InstanceStation>,
 }
 
-/// Only a recognized standalone service can report a host observation.
+/// An unreadable service reports Unknown. A confirmed absence omits the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostStationObservation {
     /// Release containing the running executable, independent of the Instance runtime.
@@ -272,6 +272,8 @@ pub enum HostStationOutcome {
     Deferred,
     Failed,
     Inactive,
+    /// A running archive release lost its marker or part of its installation.
+    Unverified,
     #[default]
     #[serde(other)]
     Unknown,
@@ -362,6 +364,12 @@ mod tests {
             report
         );
         assert_eq!(wire["host"].as_object().unwrap().len(), 3);
+        report.host.as_mut().unwrap().outcome = HostStationOutcome::Unverified;
+        assert_eq!(
+            serde_json::from_slice::<StationObservation>(&serde_json::to_vec(&report).unwrap())
+                .unwrap(),
+            report
+        );
         for unknown in [json!({}), json!({"outcome":"future"})] {
             let host: HostStationObservation = serde_json::from_value(unknown).unwrap();
             assert_eq!(host.outcome, HostStationOutcome::Unknown);
