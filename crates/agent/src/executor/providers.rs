@@ -20,12 +20,54 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PENDING: &str = "conn.provider_refresh_pending";
 const UNAVAILABLE: &str = "conn.host_station_unavailable";
 const BUSY: &str = "conn.host_station_busy";
+const RESTART: &str = "conn.host_station_restart_failed";
+const IDENTITY: &str = "conn.host_station_identity_failed";
+
+/// Why the service's process was not accepted. `check` is a fixed name for the log, never a value that was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unready {
+    code: &'static str,
+    check: &'static str,
+}
+
+impl Unready {
+    fn unavailable(check: &'static str) -> Self {
+        Self {
+            code: UNAVAILABLE,
+            check,
+        }
+    }
+
+    fn unless(met: bool, code: &'static str, check: &'static str) -> Result<(), Self> {
+        if met {
+            Ok(())
+        } else {
+            Err(Self { code, check })
+        }
+    }
+
+    fn log(self, step: &'static str) -> &'static str {
+        tracing::warn!(
+            step,
+            check = self.check,
+            code = self.code,
+            "the restarted host Conn Server was not accepted"
+        );
+        self.code
+    }
+}
+
+impl From<Unready> for &'static str {
+    fn from(problem: Unready) -> Self {
+        problem.code
+    }
+}
 
 // Conn captures login-shell PATH at startup and again on source-control
 // discovery. Prefix it after profile evaluation too. All other invocations
@@ -253,7 +295,7 @@ trait Manager {
     fn local_listener(&self, at: SocketAddrV4) -> SocketAddrV4 {
         at
     }
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str>;
+    fn process(&self, service: &Station) -> Result<Option<Process>, Unready>;
     fn control(&self, service: &Station, args: &[&str]) -> Result<String, &'static str>;
 }
 
@@ -276,46 +318,54 @@ impl Manager for Systemd {
         Ok(out.stdout_lossy())
     }
 
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
-        let out = self.control(
-            service,
-            &[
-                "show",
-                "--property=ActiveState,MainPID,FragmentPath,NeedDaemonReload,ExecMainStartTimestamp",
-                SYSTEMD_UNIT,
-            ],
-        )?;
-        let prop = |key: &str| {
+    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
+        let out = self
+            .control(
+                service,
+                &[
+                    "show",
+                    "--property=ActiveState,MainPID,FragmentPath,NeedDaemonReload,ExecMainStartTimestamp",
+                    SYSTEMD_UNIT,
+                ],
+            )
+            .map_err(|_| Unready::unavailable("systemctl show"))?;
+        let prop = |key: &'static str| {
             out.lines()
                 .find_map(|line| {
                     line.split_once('=')
                         .filter(|(k, _)| *k == key)
                         .map(|(_, v)| v)
                 })
-                .ok_or(UNAVAILABLE)
+                .ok_or(Unready::unavailable(key))
         };
         if Path::new(prop("FragmentPath")?) != service.station.source {
-            return Err(UNAVAILABLE);
+            return Err(Unready::unavailable("FragmentPath"));
         }
         match prop("ActiveState")? {
             "inactive" | "failed" => return Ok(None),
             "active" => {}
-            _ => return Err(BUSY),
+            _ => {
+                return Err(Unready {
+                    code: BUSY,
+                    check: "ActiveState",
+                });
+            }
         }
         let pid = prop("MainPID")?
             .parse::<u32>()
             .ok()
             .filter(|n| *n != 0)
-            .ok_or(UNAVAILABLE)?;
+            .ok_or(Unready::unavailable("MainPID"))?;
         read_process(
             service,
             pid,
-            conn_guest::systemd_time(prop("ExecMainStartTimestamp")?).ok_or(UNAVAILABLE)?,
+            conn_guest::systemd_time(prop("ExecMainStartTimestamp")?)
+                .ok_or(Unready::unavailable("ExecMainStartTimestamp"))?,
             Path::new("/proc"),
             match prop("NeedDaemonReload")? {
                 "yes" => true,
                 "no" => false,
-                _ => return Err(UNAVAILABLE),
+                _ => return Err(Unready::unavailable("NeedDaemonReload")),
             },
         )
         .map(Some)
@@ -328,47 +378,57 @@ fn read_process(
     started: DateTime<Utc>,
     root: &Path,
     needs_reload: bool,
-) -> Result<Process, &'static str> {
+) -> Result<Process, Unready> {
     let dir = root.join(pid.to_string());
-    if fs::metadata(&dir).map_err(|_| UNAVAILABLE)?.uid() != service.station.account.uid {
-        return Err(UNAVAILABLE);
+    let entry = fs::metadata(&dir).map_err(|_| Unready::unavailable("process entry"))?;
+    if entry.uid() != service.station.account.uid {
+        return Err(Unready::unavailable("owner"));
     }
-    let executable = fs::read_link(dir.join("exe")).map_err(|_| UNAVAILABLE)?;
-    let command = zeroize::Zeroizing::new(fs::read(dir.join("cmdline")).map_err(|_| UNAVAILABLE)?);
+    let executable = fs::read_link(dir.join("exe")).map_err(|_| Unready::unavailable("program"))?;
+    let unread = || Unready::unavailable("command line");
+    let command = zeroize::Zeroizing::new(fs::read(dir.join("cmdline")).map_err(|_| unread())?);
     let args = std::str::from_utf8(&command)
-        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| unread())?
         .strip_suffix('\0')
-        .ok_or(UNAVAILABLE)?
+        .ok_or_else(unread)?
         .split('\0')
         .skip(1)
         .collect::<Vec<_>>();
-    let bytes = zeroize::Zeroizing::new(fs::read(dir.join("environ")).map_err(|_| UNAVAILABLE)?);
-    let value = |key: &[u8]| {
+    let bytes = zeroize::Zeroizing::new(
+        fs::read(dir.join("environ")).map_err(|_| Unready::unavailable("environment"))?,
+    );
+    let value = |key: &'static str| {
         bytes
             .split(|b| *b == 0)
-            .find_map(|pair| pair.strip_prefix(key))
+            .find_map(|pair| pair.strip_prefix(key.as_bytes())?.strip_prefix(b"="))
             .map(|b| {
                 std::str::from_utf8(b)
                     .map(str::to_owned)
-                    .map_err(|_| UNAVAILABLE)
+                    .map_err(|_| Unready::unavailable(key))
             })
             .transpose()
     };
     let listener = Listener::parse(
         &args,
-        value(b"T3CODE_HOST=")?.as_deref(),
-        value(b"T3CODE_PORT=")?.as_deref(),
-    )?;
+        value("T3CODE_HOST")?.as_deref(),
+        value("T3CODE_PORT")?.as_deref(),
+    )
+    .map_err(|_| Unready::unavailable("listener"))?;
     Ok(Process {
         pid,
         started,
         executable,
         listener,
-        path: value(b"PATH=")?.ok_or(UNAVAILABLE)?,
-        shell: value(b"SHELL=")?.unwrap_or_default(),
-        original_shell: value(b"ORBIT_CONN_SHELL=")?,
+        path: value("PATH")?.ok_or(Unready::unavailable("PATH"))?,
+        shell: value("SHELL")?.unwrap_or_default(),
+        original_shell: value("ORBIT_CONN_SHELL")?,
         needs_reload,
     })
+}
+
+/// Whether the server at `at` names this service's environment.
+fn serves(at: SocketAddrV4, service: &Station) -> bool {
+    conn_guest::environment(at).is_ok_and(|env| env.id == service.station.environment_id)
 }
 
 pub(super) struct PreparedRefresh {
@@ -447,19 +507,56 @@ impl Host<'_> {
         Ok(at)
     }
 
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
         let process = self.manager.process(service)?;
         if let Some(current) = &process
-            && current.executable
-                != service
-                    .station
-                    .binary
-                    .canonicalize()
-                    .map_err(|_| UNAVAILABLE)?
+            && !service
+                .station
+                .binary
+                .canonicalize()
+                .is_ok_and(|binary| current.executable == binary)
         {
-            return Err(UNAVAILABLE);
+            return Err(Unready::unavailable("program"));
         }
         Ok(process)
+    }
+
+    /// The process `accept` takes after a restart. systemctl returns before the service program runs, so systemd's own
+    /// start program, a root-owned entry and a server that does not listen yet are all "not ready" until the timeout.
+    fn restarted(
+        &self,
+        service: &Station,
+        accept: impl Fn(&Process) -> Result<(), Unready>,
+    ) -> Result<Process, Unready> {
+        let identity = |check| Unready {
+            code: IDENTITY,
+            check,
+        };
+        let deadline = Instant::now() + self.startup_timeout;
+        loop {
+            let look = || self.process(service).map_err(|p| identity(p.check));
+            let judged = match look() {
+                // systemd runs nothing and starts nothing by itself.
+                Ok(None) => {
+                    return Err(Unready {
+                        code: RESTART,
+                        check: "ActiveState",
+                    });
+                }
+                // An answer counts only while the process that was judged still serves.
+                Ok(Some(next)) => accept(&next).and_then(|()| match look()? {
+                    Some(current) if current == next => Ok(next),
+                    _ => Err(identity("process changed")),
+                }),
+                Err(problem) => Err(problem),
+            };
+            match judged {
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                judged => return judged,
+            }
+        }
     }
 
     fn idle(
@@ -513,7 +610,10 @@ impl Host<'_> {
     ) -> Result<orbit_agent::conn_relay::Session, String> {
         let (station, scope) = host::locate_with_scope(self.host, environment)?;
         let service = Station::scoped(station, scope);
-        let process = self.process(&service)?.ok_or(UNAVAILABLE)?;
+        let process = self
+            .process(&service)
+            .map_err(|problem| problem.code)?
+            .ok_or(UNAVAILABLE)?;
         let address = self.endpoint(&process)?;
         conn_guest::relay_session(
             &|args| service.station.cli(args),
@@ -635,10 +735,16 @@ impl Host<'_> {
         ])
     }
 
-    fn correct(&self, p: &Process) -> bool {
+    fn managed_path(&self, p: &Process) -> bool {
         p.path.split(':').next() == Some(&runtime::shared_bin(&self.root))
-            && p.shell == format!("{}/conn-login", self.root)
-            && !p.needs_reload
+    }
+
+    fn managed_shell(&self, p: &Process) -> bool {
+        p.shell == format!("{}/conn-login", self.root)
+    }
+
+    fn correct(&self, p: &Process) -> bool {
+        self.managed_path(p) && self.managed_shell(p) && !p.needs_reload
     }
 
     fn drift(&self, service: &Station) -> Result<bool, &'static str> {
@@ -793,10 +899,8 @@ impl Host<'_> {
             return Err(PENDING);
         }
         let at = self.endpoint(process)?;
-        let matches =
-            || conn_guest::environment(at).is_ok_and(|env| env.id == station.environment_id);
         let cli = |args: &[&str]| station.cli(args);
-        if !matches() {
+        if !serves(at, service) {
             return Err(UNAVAILABLE);
         }
         let serving_pid = if self.correct(process) {
@@ -808,16 +912,21 @@ impl Host<'_> {
             self.idle(service, process, at)?;
             self.manager
                 .control(service, &["try-restart", SYSTEMD_UNIT])?;
-            let next = self.process(service)?.ok_or(PENDING)?;
-            if next.pid == process.pid
-                || next.listener != process.listener
-                || !self.correct(&next)
-                || self.endpoint(&next)? != at
-                || !matches()
-            {
-                return Err(PENDING);
-            }
-            next.pid
+            self.restarted(service, |next| {
+                let need = |met, check| Unready::unless(met, IDENTITY, check);
+                need(next.pid != process.pid, "MainPID")?;
+                need(next.listener == process.listener, "listener")?;
+                need(self.managed_path(next), "PATH")?;
+                need(self.managed_shell(next), "SHELL")?;
+                need(!next.needs_reload, "NeedDaemonReload")?;
+                need(self.endpoint(next) == Ok(at), "port")?;
+                need(serves(at, service), "environment ID")
+            })
+            .map_err(|problem| {
+                problem.log("provider refresh");
+                PENDING
+            })?
+            .pid
         };
         conn_guest::with_provider_session(at, &cli, |token| {
             conn_guest::refresh_providers_if_needed(
