@@ -683,10 +683,15 @@ impl ConnApp {
 
     /// Whose right panel draft `draft` shows: the draft on its project's environment.
     pub(super) fn panel_owner_of_draft(&self, draft: &str, project_id: &str) -> PanelOwner {
-        let environment = self
-            .linked_environment_of_project(project_id)
-            .map_or_else(|| self.primary_panel_environment(), str::to_owned);
-        PanelOwner::new(environment, draft)
+        let linked = match self.draft_session(draft).and_then(|d| d.machine.as_ref()) {
+            Some(machine) => (machine.server_id != self.primary_environment_id())
+                .then_some(machine.server_id.as_str()),
+            None => self.linked_environment_of_project(project_id),
+        };
+        PanelOwner::new(
+            linked.map_or_else(|| self.primary_panel_environment(), str::to_owned),
+            draft,
+        )
     }
 
     /// A thread deleted here takes its right panel and browsers with it. Shell events do not:

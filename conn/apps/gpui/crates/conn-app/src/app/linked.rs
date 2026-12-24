@@ -1108,33 +1108,101 @@ impl ConnApp {
             .map(|(_, environment)| environment.as_str())
     }
 
-    /// The linked environment new General threads start on: the fleet's primary agent Node, when
-    /// it is not the primary connection and its saved session is connected here. A reconnecting
-    /// agent falls back to the primary connection, since its requests would queue unanswered.
-    pub(super) fn general_environment(&self) -> Option<(String, Connection)> {
-        let agent = self.orbit.fleet.select_primary_agent_node(None)?;
-        if agent.server_id == self.primary_environment_id()
-            || !matches!(
-                self.linked.statuses.get(&agent.server_id),
-                Some(ConnectionStatus::Connected)
+    pub(super) fn general_environment(&self) -> Option<&conn_desktop::orbit::OrbitServerTarget> {
+        // Tests supply a fleet directly, without running live profile sync.
+        if !cfg!(test) && !crate::orbit_sync::orbit_sync_enabled_by_env() {
+            return None;
+        }
+        self.orbit.fleet.select_primary_agent_node(None)
+    }
+
+    pub(super) fn draft_machine(&self) -> Option<&crate::drafts::DraftMachine> {
+        self.draft.as_ref()?.machine.as_ref()
+    }
+
+    fn machine_status(&self, id: &str) -> Option<&ConnectionStatus> {
+        if id == self.primary_environment_id() {
+            self.status.as_ref()
+        } else {
+            self.linked.statuses.get(id)
+        }
+    }
+
+    /// Absence of a session is normal: the planner can pair a newly picked Node.
+    pub(super) fn machine_available(&self, id: &str) -> bool {
+        self.orbit.fleet.nodes.iter().any(|node| {
+            node.server_id == id
+                && !node.cleanup_pending
+                && node.status == conn_desktop::orbit::OrbitTargetStatus::Registered
+        }) && (id == self.primary_environment_id()
+            || (!self.linked.settings.disabled.contains(id)
+                && !self.linked.pair_failures.contains_key(id)))
+            && !matches!(
+                self.machine_status(id),
+                Some(ConnectionStatus::Failed(_) | ConnectionStatus::Reconnecting { .. })
             )
+    }
+
+    pub(super) fn machine_connection(&self, id: &str) -> Option<Connection> {
+        if !self.machine_available(id)
+            || self.machine_status(id) != Some(&ConnectionStatus::Connected)
         {
             return None;
         }
-        let connection = self.linked_connection(&agent.server_id)?;
-        Some((agent.server_id.clone(), connection))
+        if id == self.primary_environment_id() {
+            self.connection.clone()
+        } else {
+            self.linked_connection(id)
+        }
+    }
+
+    pub(super) fn draft_machine_picker(&self) -> Option<crate::chat::MachinePicker> {
+        let draft = self.draft.as_ref()?;
+        if draft.launching || (draft.machine.is_none() && self.general_environment().is_none()) {
+            return None;
+        }
+        let owner = self
+            .context_environment()
+            .unwrap_or_else(|| self.primary_environment_id());
+        let selected = draft
+            .machine
+            .as_ref()
+            .map_or(owner.as_str(), |m| &m.server_id);
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        for node in &self.orbit.fleet.nodes {
+            if seen.insert(&node.server_id) {
+                rows.push(crate::chat::MachineRow {
+                    id: node.server_id.clone(),
+                    label: node.label.clone(),
+                    available: self.machine_available(&node.server_id),
+                });
+            }
+        }
+        let label = rows
+            .iter()
+            .find(|row| row.id == selected)
+            .map(|row| row.label.clone())
+            .or_else(|| draft.machine.as_ref().map(|m| m.label.clone()))
+            .unwrap_or_else(|| "Machine".to_owned());
+        Some(crate::chat::MachinePicker {
+            general: draft.machine.is_some(),
+            selected: selected.to_owned(),
+            label,
+            rows,
+        })
     }
 
     /// Keeps a thread just launched in a linked project on that environment until its shell
     /// lists it, so a follow-up sent in between goes to the same server.
-    pub(super) fn record_launched_thread(&mut self, thread_id: &str, project_id: &str) {
+    pub(super) fn record_launched_thread(&mut self, thread_id: &str, environment: Option<String>) {
         if self.shell.find_thread(thread_id).is_some() {
             return;
         }
-        if let Some(environment) = self.linked_environment_of_project(project_id) {
+        if let Some(environment) = environment {
             self.linked.opened_thread = Some(OpenedThread {
                 id: thread_id.to_owned(),
-                linked_environment: Some(environment.to_owned()),
+                linked_environment: Some(environment),
             });
         }
     }
@@ -1365,6 +1433,9 @@ impl ConnApp {
     /// The connection for what the user has open: the selected thread's environment, else the
     /// open draft's (or selected) project's, else the primary one.
     pub(crate) fn context_connection(&self) -> Option<Connection> {
+        if let Some(machine) = self.draft_machine() {
+            return self.machine_connection(&machine.server_id);
+        }
         if let Some(thread_id) = self.layout.selected_thread_id.as_deref() {
             return self.connection_for_thread(thread_id);
         }
@@ -1428,6 +1499,10 @@ impl ConnApp {
 
     /// The environment [`Self::context_connection`] belongs to; `None` is the primary one.
     pub(super) fn context_environment(&self) -> Option<String> {
+        if let Some(machine) = self.draft_machine() {
+            return (machine.server_id != self.primary_environment_id())
+                .then(|| machine.server_id.clone());
+        }
         if let Some(thread_id) = self.layout.selected_thread_id.as_deref() {
             return self
                 .linked_environment_of_thread(thread_id)
@@ -1505,23 +1580,24 @@ impl ConnApp {
     /// another environment since the last call.
     pub(super) fn sync_chat_environment(&mut self, cx: &mut Context<'_, Self>) {
         let environment = self.context_environment();
-        if environment == self.linked.chat_env {
+        let connection = self.context_connection();
+        if environment == self.linked.chat_env
+            && self.chat.read(cx).uses_connection(connection.as_ref())
+        {
             return;
         }
-        let Some(connection) = self.context_connection() else {
-            return;
-        };
         let url = self
             .context_server_url(environment.as_deref())
             .map(str::to_owned);
+        let upload_server = environment.clone().or_else(|| url.clone());
         self.linked.chat_env = environment;
         self.push_server_config(cx);
         self.chat.update(cx, |chat, cx| {
             chat.set_environment_key(url);
-            chat.set_connection(Some(connection.clone()), cx);
+            chat.set_connection_on(connection.clone(), upload_server, cx);
         });
         self.right_panel
-            .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
+            .update(cx, |panel, cx| panel.set_connection(connection, cx));
         self.sync_screen_candidates(cx);
     }
 
@@ -2506,6 +2582,9 @@ impl ConnApp {
     /// restored) thread lists on, a subagent the user clicked, the Tasks panel's agent page.
     fn linked_foreground(&self) -> HashSet<String> {
         let mut wanted = HashSet::new();
+        if let Some(machine) = self.draft_machine() {
+            wanted.insert(machine.server_id.clone());
+        }
         if let Some(pending) = &self.linked.pending_child {
             wanted.insert(pending.environment.clone());
         }
@@ -2636,7 +2715,7 @@ impl ConnApp {
         for environment_id in &verdict.gone {
             changed |= self.forget_unlisted_thread_on(environment_id);
         }
-        if changed {
+        if changed || self.draft.is_some() {
             self.sync_chat(cx);
             cx.notify();
         }
@@ -2790,6 +2869,13 @@ impl ConnApp {
         self.watch_linked_status(&environment_id, &status, cx);
         self.linked.statuses.insert(environment_id.clone(), status);
         if connected
+            && self
+                .draft_machine()
+                .is_some_and(|m| m.server_id == environment_id)
+        {
+            self.resolve_machine_scratch(cx).detach();
+        }
+        if connected
             && let (Some(pending), Some((clicked, at))) =
                 (&self.linked.pending_child, &self.linked.child_click)
             && pending.environment == environment_id
@@ -2931,15 +3017,14 @@ impl ConnApp {
         let attempts = failure.attempts;
         if log {
             eprintln!(
-                "linked environment {label}: pairing failed: {error} (attempt {attempts}; next in {}s)",
+                "linked environment {label}: pairing failed (attempt {attempts}; next in {}s)",
                 wait_ms / 1000
             );
         }
-        self.fail_pending_child_of(
-            environment_id,
-            format!("Couldn’t connect to {label}: {error}"),
-            cx,
-        );
+        if self.draft.is_some() {
+            self.sync_chat(cx);
+        }
+        self.fail_pending_child_of(environment_id, format!("Couldn’t connect to {label}."), cx);
         // Plan again once the wait is over; a fleet or profile refresh before then plans too,
         // and the planner holds the pairing back until the wait ends.
         let generation = self.connection_gen;

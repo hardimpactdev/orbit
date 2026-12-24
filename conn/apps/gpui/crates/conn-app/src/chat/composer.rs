@@ -167,6 +167,7 @@ struct EditingQueuedRun {
 /// Events emitted by [`Composer`] to its host view (`ChatView` -> `ConnApp`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ComposerEvent {
+    PickMachine(String),
     Send {
         text: String,
         attachments: Vec<ChatAttachment>,
@@ -300,6 +301,9 @@ pub(crate) struct Composer {
     selected_model: String,
     executed_model: Option<String>,
     selected_options: Option<serde_json::Map<String, serde_json::Value>>,
+    machines: Option<super::MachinePicker>,
+    machine_picker_open: bool,
+    machine_trigger_hovered: bool,
     model_picker_open: bool,
     /// Menu, cursor and focus of the picker's settings column.
     picker_settings: picker_settings::SettingsState,
@@ -534,6 +538,9 @@ impl Composer {
             selected_model: "Default model".to_owned(),
             executed_model: None,
             selected_options: None,
+            machines: None,
+            machine_picker_open: false,
+            machine_trigger_hovered: false,
             model_picker_open: false,
             picker_settings: picker_settings::SettingsState::new(cx),
             model_trigger_hovered: false,
@@ -978,6 +985,10 @@ impl Composer {
         }
     }
 
+    fn disconnected_machine_draft(&self) -> bool {
+        self.machines.as_ref().is_some_and(|p| p.general) && self.connection.is_none()
+    }
+
     /// Marks whether the composer is currently composing a new-thread draft and whether launch is
     /// in flight.
     pub(crate) fn set_draft_mode(
@@ -1122,6 +1133,7 @@ impl Composer {
         };
         self.close_overlays(cx);
         self.attachments = next.attachments;
+        self.restart_uploads(cx);
         self.textarea.update(cx, |input, cx| {
             input.set_value(next.text, window, cx);
         });

@@ -108,6 +108,7 @@ impl Composer {
         };
         let base = div()
             .id("composer-provider-unavailable")
+            .test_support()
             .a11y_button("composer.provider-unavailable", label)
             .flex()
             .flex_row()
@@ -162,10 +163,14 @@ impl Render for Composer {
             .attachments
             .iter()
             .any(|a| matches!(a.status, AttachmentUploadStatus::Ready(_)));
-        let is_uploading = self
-            .attachments
-            .iter()
-            .any(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)));
+        // An offline General draft can still explain why Send cannot proceed,
+        // including when a file is waiting for its destination's connection.
+        let disconnected_draft = self.disconnected_machine_draft();
+        let is_uploading = !disconnected_draft
+            && self
+                .attachments
+                .iter()
+                .any(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)));
         let has_non_empty_text = !self.textarea.read(cx).value().trim().is_empty();
         let send_action = composer_send_action(&self.pending_request, !has_non_empty_text);
         let choice_only = self
@@ -185,6 +190,7 @@ impl Render for Composer {
             .filter(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)))
             .count();
         let attachment_block_reason = match uploading_count {
+            _ if disconnected_draft => None,
             0 => None,
             1 => Some("Attachment still uploading".to_owned()),
             _ => Some("Attachments still uploading".to_owned()),
@@ -357,7 +363,8 @@ impl Render for Composer {
                 .send_disabled_reason
                 .clone()
                 .or(attachment_block_reason),
-            environment_unavailable: self.environment_unavailable || self.connection.is_none(),
+            environment_unavailable: !disconnected_draft
+                && (self.environment_unavailable || self.connection.is_none()),
             preparing_worktree: self.preparing_worktree,
             has_sendable_content: has_sendable,
             can_resume: self.can_resume && !self.working,
@@ -826,6 +833,9 @@ impl Render for Composer {
                             .justify_end()
                             .gap(px(4.0))
                             .min_w_0()
+                            .when_some(self.machines.as_ref(), |el, picker| {
+                                el.child(super::footer::render_machine_picker(picker, self.machine_picker_open, &tokens, cx))
+                            })
                             .when(!provider_unavailable, |el| {
                                 el.child(model_trigger)
                                     .when_some(permissions_chip, |el, chip| el.child(chip))

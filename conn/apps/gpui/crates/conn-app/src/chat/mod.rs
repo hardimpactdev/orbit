@@ -44,6 +44,7 @@ mod diagram;
 pub(crate) mod diagram_viewer;
 mod diff_fence;
 mod draft_hero;
+pub(crate) use draft_hero::{MachinePicker, MachineRow};
 pub(crate) mod embedded_document;
 mod embedded_mount;
 mod goal_banner;
@@ -229,6 +230,7 @@ pub(crate) struct SenderView {
 /// Events emitted by [`ChatView`] to the host shell.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ChatEvent {
+    PickMachine(String),
     Send {
         text: String,
         attachments: Vec<conn_contract::ChatAttachment>,
@@ -703,6 +705,7 @@ impl ChatView {
                     }
                     this.schedule_typing_guard_idle(cx);
                 }
+                ComposerEvent::PickMachine(id) => cx.emit(ChatEvent::PickMachine(id.clone())),
                 ComposerEvent::Resume => cx.emit(ChatEvent::Resume),
                 ComposerEvent::ImplementPlanInNewThread { text } => {
                     cx.emit(ChatEvent::ImplementPlanInNewThread { text: text.clone() });
@@ -905,20 +908,29 @@ impl ChatView {
         connection: Option<conn_client::Connection>,
         cx: &mut Context<'_, Self>,
     ) {
-        if !matches!((&self.connection, &connection), (None, None))
-            && !self
-                .connection
-                .as_ref()
-                .zip(connection.as_ref())
-                .is_some_and(|(a, b)| a.same_connection(b))
-        {
+        self.set_connection_on(connection, self.environment_key.clone(), cx);
+    }
+
+    pub(crate) fn uses_connection(&self, connection: Option<&conn_client::Connection>) -> bool {
+        match (&self.connection, connection) {
+            (Some(current), Some(next)) => current.same_connection(next),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn set_connection_on(
+        &mut self,
+        connection: Option<conn_client::Connection>,
+        server: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.uses_connection(connection.as_ref()) {
             self.mount_epoch = self.mount_epoch.wrapping_add(1);
         }
         self.connected = connection.is_some();
         self.connection = connection.clone();
         self.cancel_thumb_loads(cx);
-        // The environment key names the server, so each draft's files upload to its own one.
-        let server = self.environment_key.clone();
         self.composer
             .update(cx, |c, cx| c.set_connection(connection, server, cx));
         cx.notify();
@@ -1024,17 +1036,6 @@ impl ChatView {
     ) -> bool {
         self.composer
             .update(cx, |c, cx| c.settle_held_draft(clear, window, cx))
-    }
-
-    /// Restores or sets the composer textarea text (for example if a launch fails).
-    pub(crate) fn set_draft_text(
-        &mut self,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.composer
-            .update(cx, |c, cx| c.set_draft_text(text, window, cx));
     }
 
     /// Adds a file mention at the end of the composer's draft ("Add to chat").

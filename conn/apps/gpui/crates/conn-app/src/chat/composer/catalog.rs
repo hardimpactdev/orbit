@@ -17,6 +17,34 @@ use super::model_picker::{self, ModelOption};
 use super::{Composer, ComposerEvent, FILE_SEARCH_LIMIT, step_index};
 
 impl Composer {
+    pub(crate) fn set_machine_picker(
+        &mut self,
+        machines: Option<crate::chat::MachinePicker>,
+        use_default: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.machines != machines {
+            if machines.is_none() {
+                self.machine_picker_open = false;
+            }
+            self.machines = machines;
+            cx.notify();
+        }
+        if use_default {
+            let model = self.catalog.default_model();
+            self.set_model_selection(
+                model.map(|m| m.instance_id.clone()),
+                model.map(|m| m.driver.clone()),
+                model.map_or_else(
+                    || "Default model".to_owned(),
+                    |m| m.picker_selection("").to_owned(),
+                ),
+                None,
+                cx,
+            );
+        }
+    }
+
     /// Returns the composer's resolved `(instance_id, model_slug, options)` selection,
     /// falling back to the loaded `server.getConfig` catalog default when unset.
     #[must_use]
@@ -229,6 +257,7 @@ impl Composer {
             changed = true;
         }
         for open in [
+            &mut self.machine_picker_open,
             &mut self.footer_permissions_open,
             &mut self.strip_permissions_open,
             &mut self.implement_menu_open,
@@ -262,6 +291,7 @@ impl Composer {
     /// True while any composer popup, menu, or drawer is open.
     pub(super) fn any_overlay_open(&self) -> bool {
         self.model_picker_open
+            || self.machine_picker_open
             || self.footer_permissions_open
             || self.strip_permissions_open
             || self.implement_menu_open

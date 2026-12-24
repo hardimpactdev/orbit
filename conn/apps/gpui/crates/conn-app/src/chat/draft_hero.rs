@@ -13,7 +13,57 @@ use gpui_kit::{
     Styled as _, div, px,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MachinePicker {
+    pub(crate) general: bool,
+    pub(crate) selected: String,
+    pub(crate) label: String,
+    pub(crate) rows: Vec<MachineRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MachineRow {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) available: bool,
+}
+
 impl ChatView {
+    pub(crate) fn set_machine_picker(
+        &mut self,
+        machines: Option<MachinePicker>,
+        use_default: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.composer
+            .update(cx, |c, cx| c.set_machine_picker(machines, use_default, cx));
+    }
+
+    pub(crate) fn move_draft_files(
+        &mut self,
+        id: &str,
+        server: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        self.composer.update(cx, |c, cx| {
+            c.move_draft_files(&new_thread_draft_key(id), server, cx)
+        })
+    }
+
+    pub(crate) fn draft_files_ready(
+        &self,
+        id: &str,
+        connection: &conn_client::Connection,
+        files: &[conn_contract::ChatAttachment],
+        cx: &gpui_kit::App,
+    ) -> bool {
+        self.uses_connection(Some(connection))
+            && self
+                .composer
+                .read(cx)
+                .draft_files_ready(&new_thread_draft_key(id), files)
+    }
+
     /// Calls `visit(draft id, text, attachment count)` for every new-thread draft the composer
     /// holds, the shown one included.
     pub(crate) fn visit_drafts(

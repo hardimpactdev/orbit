@@ -14,12 +14,26 @@ use conn_state::{
 };
 use serde::{Deserialize, Serialize};
 
+/// A General draft stays pinned even when the fleet no longer lists its owner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct DraftMachine {
+    pub(crate) server_id: String,
+    pub(crate) label: String,
+    /// Only this request may fill in the project's id. A second pick invalidates it,
+    /// including when the user has already switched back to the same server.
+    #[serde(skip)]
+    pub(crate) request: Option<std::sync::Arc<()>>,
+}
+
 /// State of a brand-new thread draft being composed before `orchestration.launchThread`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DraftThreadState {
     pub(crate) draft_id: String,
     /// The connected environment the draft was made in.
     pub(crate) environment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) machine: Option<DraftMachine>,
+    /// Empty while the selected machine is preparing General.
     pub(crate) project_id: String,
     pub(crate) created_at_ms: u64,
     pub(crate) model_instance_id: Option<String>,
@@ -302,6 +316,7 @@ mod tests {
 
     fn draft(id: &str, project: &str) -> DraftThreadState {
         DraftThreadState {
+            machine: None,
             draft_id: id.to_owned(),
             environment_id: "env".to_owned(),
             project_id: project.to_owned(),

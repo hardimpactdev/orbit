@@ -1866,7 +1866,7 @@ impl ConnApp {
         self.park_active_draft();
         self.pending_restore_thread_id = None;
         // The keyboard follows GO's focus ([`Self::apply_go_view`]), not the switch.
-        self.activate_draft(session, None, cx);
+        self.activate_draft(session, None, cx).detach();
         true
     }
 

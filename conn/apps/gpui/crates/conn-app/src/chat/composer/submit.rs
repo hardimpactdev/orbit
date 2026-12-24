@@ -201,7 +201,7 @@ impl Composer {
             .attachments
             .iter()
             .any(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)));
-        if still_uploading {
+        if still_uploading && !self.disconnected_machine_draft() {
             return;
         }
         let ready_attachments: Vec<ChatAttachment> = self
@@ -278,7 +278,11 @@ impl Composer {
         self.implement_menu_open = false;
         // Approvals are declined before the message goes, so the draft stays until then: an
         // edit meanwhile, or a refused decline, keeps it (`useComposerSend`).
-        let held_draft = if holds_draft {
+        let held_draft = if self.is_draft {
+            // Promotion discards this key on success. A refused launch keeps the original
+            // text, local bytes and server descriptors, including while parked.
+            None
+        } else if holds_draft {
             self.answering_approval = true;
             Some(self.held_draft(cx))
         } else {

@@ -30,7 +30,7 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         if self.draft.is_some() {
-            self.launch_draft(text, attachments, window, cx);
+            self.launch_draft(text, attachments, cx);
             return;
         }
         let (Some(connection), Some(thread_id)) = (

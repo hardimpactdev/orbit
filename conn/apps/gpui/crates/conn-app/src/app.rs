@@ -782,6 +782,7 @@ impl ConnApp {
             // The startup server is the primary environment: its key scopes banner dismissals,
             // drafts' uploads and kept attachment bytes, as a later connect sets it.
             chat.set_environment_key(server_url.clone());
+            chat.set_connection(connection.clone(), cx);
             chat
         });
         cx.subscribe_in(
@@ -817,6 +818,7 @@ impl ConnApp {
                         cx,
                     );
                 }
+                crate::chat::ChatEvent::PickMachine(id) => app.pick_draft_machine(id, cx),
                 crate::chat::ChatEvent::Resume => {
                     // `useComposerResume`: continue the interrupted run.
                     app.send_prompt("Continue where you left off.".to_owned(), cx);

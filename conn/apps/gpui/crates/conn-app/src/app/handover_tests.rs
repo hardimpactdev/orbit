@@ -1171,6 +1171,7 @@ mod prewarm {
 
     fn draft(id: &str, project: &str) -> DraftThreadState {
         DraftThreadState {
+            machine: None,
             draft_id: id.to_owned(),
             environment_id: "env".to_owned(),
             project_id: project.to_owned(),

@@ -434,7 +434,7 @@ fn render_details_agents_screenshots() {
 
 /// A server config of environment `environment` that lists provider `instance` (driver `driver`)
 /// with one model `slug`.
-fn config_listing(
+pub(super) fn config_listing(
     environment: &str,
     instance: &str,
     driver: &str,

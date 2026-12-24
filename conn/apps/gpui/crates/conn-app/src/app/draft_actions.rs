@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{App, Context, Window};
 
-use crate::drafts::{DraftContent, DraftThreadState, new_draft_id, now_ms};
+use crate::drafts::{DraftContent, DraftMachine, DraftThreadState, new_draft_id, now_ms};
 
 use super::{ConnApp, DiscardedDraft, draft_workspace_strategy};
 
@@ -23,20 +23,44 @@ impl ConnApp {
         }
     }
 
-    /// Opens General on the fleet's primary agent Node when it is connected as a linked
-    /// environment, else on the primary server, whatever thread is selected.
+    /// Open a fresh draft immediately, before the agent has paired or provided scratch.
     pub(crate) fn start_general_draft(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) -> gpui_kit::Task<Option<String>> {
-        let (environment, connection) = match self.general_environment() {
-            Some((environment, connection)) => (Some(environment), Some(connection)),
-            None => (None, self.connection.clone()),
-        };
+        if let Some(agent) = self.general_environment() {
+            let session = DraftThreadState {
+                draft_id: new_draft_id(),
+                environment_id: self.environment_id(),
+                machine: Some(DraftMachine {
+                    server_id: agent.server_id.clone(),
+                    label: agent.label.clone(),
+                    request: None,
+                }),
+                project_id: String::new(),
+                created_at_ms: now_ms(),
+                model_instance_id: None,
+                model_slug: None,
+                model_options: None,
+                runtime_mode: "full-access".to_owned(),
+                interaction_mode: "default".to_owned(),
+                use_worktree: false,
+                branch: None,
+                worktree_path: None,
+                start_from_origin: false,
+                launching: false,
+                launching_timeline: None,
+            };
+            self.user_selected_thread = true;
+            self.pending_restore_thread_id = None;
+            self.park_active_draft();
+            return self.activate_draft(session, window, cx);
+        }
+        let connection = self.connection.clone();
         if let Some(project) = self.shell.projects.iter().find(|p| {
             p.archived_at.is_none()
-                && self.linked_environment_of_project(&p.id) == environment.as_deref()
+                && self.linked_environment_of_project(&p.id).is_none()
                 && self.is_scratch_project(&p.id, Some(&p.workspace_root))
         }) {
             return gpui_kit::Task::ready(Some(self.open_project_draft(
@@ -75,12 +99,7 @@ impl ConnApp {
                 }
                 match result {
                     Ok(project) => {
-                        match environment {
-                            Some(environment) => {
-                                app.record_linked_scratch(project.project_id.clone(), environment);
-                            }
-                            None => app.scratch_project_id = Some(project.project_id.clone()),
-                        }
+                        app.scratch_project_id = Some(project.project_id.clone());
                         let id = app.open_project_draft(project.project_id, None, cx);
                         if let Some(window) = window {
                             let chat = app.chat.clone();
@@ -90,16 +109,166 @@ impl ConnApp {
                         }
                         Some(id)
                     }
-                    Err(err) => {
+                    Err(_) => {
                         app.chat.update(cx, |chat, cx| {
-                            chat.set_error(
-                                Some(format!("Could not open a General thread. {err}")),
-                                cx,
-                            )
+                            chat.set_error(Some("Could not open a General thread.".to_owned()), cx)
                         });
                         None
                     }
                 }
+            })
+            .ok()
+            .flatten()
+        })
+    }
+
+    pub(super) fn pick_draft_machine(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let Some(draft) = self.draft.as_ref().filter(|d| !d.launching) else {
+            return;
+        };
+        let Some(node) = self
+            .orbit
+            .fleet
+            .nodes
+            .iter()
+            .find(|node| node.server_id == id)
+        else {
+            return;
+        };
+        if !self.machine_available(id) {
+            return;
+        }
+        if draft.machine.as_ref().is_some_and(|m| m.server_id == id) {
+            self.prepare_machine_draft(cx).detach();
+            return;
+        }
+        let label = node.label.clone();
+        let draft_id = draft.draft_id.clone();
+        let primary = self.primary_environment_id();
+        let previous = self
+            .context_environment()
+            .unwrap_or_else(|| primary.clone());
+        let upload_server = if id == primary {
+            self.server_url.clone()
+        } else {
+            Some(id.to_owned())
+        };
+        if previous != id
+            && !self.chat.update(cx, |chat, cx| {
+                chat.move_draft_files(&draft_id, upload_server, cx)
+            })
+        {
+            let message = "This draft is still on its original machine. Remove the restored files, switch machines, then reattach them.";
+            self.chat
+                .update(cx, |chat, cx| chat.set_error(Some(message.to_owned()), cx));
+            return;
+        }
+        let Some(draft) = self.draft.as_mut() else {
+            return;
+        };
+        self.drafts.forget(&draft_id);
+        draft.machine = Some(DraftMachine {
+            server_id: id.to_owned(),
+            label,
+            request: None,
+        });
+        draft.project_id.clear();
+        draft.model_instance_id = None;
+        draft.model_slug = None;
+        draft.model_options = None;
+        draft.use_worktree = false;
+        draft.branch = None;
+        draft.worktree_path = None;
+        draft.start_from_origin = false;
+        self.layout.selected_project_id = None;
+        self.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+        self.sync_chat(cx);
+        self.prepare_machine_draft(cx).detach();
+        self.settle_drafts(cx);
+        cx.notify();
+    }
+
+    fn prepare_machine_draft(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::Task<Option<String>> {
+        if self
+            .draft_machine()
+            .is_some_and(|m| m.server_id != self.primary_environment_id())
+        {
+            self.sync_linked_environments(cx);
+        }
+        self.resolve_machine_scratch(cx)
+    }
+
+    pub(super) fn resolve_machine_scratch(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::Task<Option<String>> {
+        let Some(draft) = &self.draft else {
+            return gpui_kit::Task::ready(None);
+        };
+        let draft_id = draft.draft_id.clone();
+        let Some(machine) = &draft.machine else {
+            return gpui_kit::Task::ready(Some(draft_id));
+        };
+        let id = machine.server_id.clone();
+        if !draft.project_id.is_empty() || draft.launching {
+            return gpui_kit::Task::ready(Some(draft_id));
+        }
+        let Some(connection) = self.machine_connection(&id) else {
+            return gpui_kit::Task::ready(Some(draft_id));
+        };
+        let request = std::sync::Arc::new(());
+        if let Some(machine) = self.draft.as_mut().and_then(|d| d.machine.as_mut()) {
+            machine.request = Some(request.clone());
+        }
+        cx.spawn(async move |this, cx| {
+            use conn_contract::rpc::projects::ensure_scratch;
+            let result = connection
+                .call::<ensure_scratch::Payload, ensure_scratch::Success>(
+                    "projects.ensureScratch",
+                    &conn_contract::ServerProbePayload {},
+                )
+                .await;
+            this.update(cx, |app, cx| {
+                let machine = app.draft_machine()?;
+                if !machine
+                    .request
+                    .as_ref()
+                    .is_some_and(|r| std::sync::Arc::ptr_eq(r, &request))
+                    || !app
+                        .machine_connection(&id)
+                        .is_some_and(|c| c.same_connection(&connection))
+                {
+                    return None;
+                }
+                let label = machine.label.clone();
+                let draft = app.draft.as_mut()?;
+                draft.machine.as_mut()?.request = None;
+                match result {
+                    Ok(project) => {
+                        draft.project_id.clone_from(&project.project_id);
+                        app.layout.selected_project_id = Some(project.project_id.clone());
+                        if id == app.primary_environment_id() {
+                            app.scratch_project_id = Some(project.project_id);
+                        } else {
+                            app.record_linked_scratch(project.project_id, id);
+                        }
+                        app.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+                    }
+                    Err(_) => {
+                        let message = format!(
+                            "Could not prepare General on {label}. Pick the machine again to retry."
+                        );
+                        app.chat
+                            .update(cx, |chat, cx| chat.set_error(Some(message), cx));
+                    }
+                }
+                app.sync_chat(cx);
+                app.settle_drafts(cx);
+                cx.notify();
+                Some(draft_id)
             })
             .ok()
             .flatten()
@@ -167,6 +336,7 @@ impl ConnApp {
             .take_for_project(&project_key)
             .unwrap_or_else(|| {
                 let session = DraftThreadState {
+                    machine: None,
                     draft_id: new_draft_id(),
                     environment_id: self.environment_id(),
                     project_id,
@@ -187,7 +357,7 @@ impl ConnApp {
                 session
             });
         let id = session.draft_id.clone();
-        self.activate_draft(session, window, cx);
+        self.activate_draft(session, window, cx).detach();
         id
     }
 
@@ -198,8 +368,9 @@ impl ConnApp {
         session: DraftThreadState,
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
-    ) {
-        self.layout.selected_project_id = Some(session.project_id.clone());
+    ) -> gpui_kit::Task<Option<String>> {
+        self.layout.selected_project_id =
+            (!session.project_id.is_empty()).then(|| session.project_id.clone());
         self.leave_unlisted_thread(None);
         self.layout.selected_thread_id = None;
         let frozen = self.sidebar_row_of_opening_draft(&session, cx);
@@ -213,6 +384,7 @@ impl ConnApp {
         }
         self.settle_drafts(cx);
         cx.notify();
+        self.prepare_machine_draft(cx)
     }
 
     /// Opens a draft from its sidebar row, after parking the open one. Opening an unmapped draft
@@ -235,7 +407,7 @@ impl ConnApp {
         }
         self.park_active_draft();
         if let Some(session) = self.drafts.take(draft_id) {
-            self.activate_draft(session, window, cx);
+            self.activate_draft(session, window, cx).detach();
         }
     }
 
@@ -419,14 +591,20 @@ impl ConnApp {
                 attachment_count: count,
             }));
         });
+        // A machine draft can be parked before ensureScratch or the first shell snapshot.
+        rows.retain(|row| {
+            self.shell.project(&row.project_id).is_some()
+                || self
+                    .draft_session(&row.draft_id)
+                    .is_some_and(|d| d.machine.is_some())
+        });
         conn_state::sidebar_draft_rows(rows, |project_id| {
-            self.shell.project(project_id).is_some()
-                && crate::sidebar::thread_list::project_in_scope(
-                    &self.shell,
-                    &self.orbit.workspaces,
-                    self.active_workspace.as_deref(),
-                    project_id,
-                )
+            crate::sidebar::thread_list::project_in_scope(
+                &self.shell,
+                &self.orbit.workspaces,
+                self.active_workspace.as_deref(),
+                project_id,
+            )
         })
     }
 
@@ -694,30 +872,58 @@ impl ConnApp {
         &mut self,
         text: String,
         attachments: Vec<conn_contract::ChatAttachment>,
-        window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
+        let Some(draft) = self.draft.clone().filter(|d| !d.launching) else {
+            return;
+        };
+        let environment = self.context_environment();
         let Some(connection) = self.context_connection() else {
-            self.chat.update(cx, |chat, cx| {
-                chat.set_error(
-                    Some(
-                        "Not connected to a conn-server. Open Settings → Connections to connect."
-                            .to_owned(),
-                    ),
-                    cx,
-                );
-            });
-            if let Some(window) = window {
-                self.chat
-                    .update(cx, |chat, cx| chat.set_draft_text(text, window, cx));
+            let error = draft.machine.as_ref().map_or_else(
+                || {
+                    "Not connected to a conn-server. Open Settings → Connections to connect."
+                        .to_owned()
+                },
+                |machine| {
+                    format!(
+                        "{} is unavailable. Reconnect or choose another machine.",
+                        machine.label
+                    )
+                },
+            );
+            self.chat
+                .update(cx, |chat, cx| chat.set_error(Some(error), cx));
+            return;
+        };
+        if let Some(machine) = &draft.machine {
+            if draft.project_id.is_empty() {
+                self.chat.update(cx, |chat, cx| {
+                    chat.set_error(
+                        Some(format!(
+                            "General on {} is not ready. Pick the machine again to retry.",
+                            machine.label
+                        )),
+                        cx,
+                    )
+                });
+                return;
             }
-            return;
-        };
-        let Some(draft) = self.draft.clone() else {
-            return;
-        };
-        if draft.launching {
-            return;
+            if !self
+                .chat
+                .read(cx)
+                .draft_files_ready(&draft.draft_id, &connection, &attachments, cx)
+            {
+                self.chat.update(cx, |chat, cx| {
+                    chat.set_error(
+                        Some(
+                            "Wait for uploads to finish or reattach failed files before sending."
+                                .to_owned(),
+                        ),
+                        cx,
+                    )
+                });
+                return;
+            }
         }
         let project_id = draft.project_id.clone();
         let draft_id = draft.draft_id.clone();
@@ -753,6 +959,8 @@ impl ConnApp {
                 );
             }
             Some(serde_json::Value::Object(obj))
+        } else if draft.machine.is_some() {
+            None
         } else {
             self.shell
                 .project(&project_id)
@@ -779,10 +987,6 @@ impl ConnApp {
                     cx,
                 );
             });
-            if let Some(window) = window {
-                self.chat
-                    .update(cx, |chat, cx| chat.set_draft_text(text, window, cx));
-            }
             return;
         };
 
@@ -859,8 +1063,8 @@ impl ConnApp {
         cx.notify();
 
         let generation = self.connection_gen;
-        let fallback_text = text;
-        let launch_window = window.map(|w| w.window_handle());
+        let owner = draft.machine.map(|m| m.label);
+        let draft_owner = self.panel_owner_of_draft(&draft_id, &project_id);
         cx.spawn(async move |this, cx| {
             let result = connection
                 .call_json("orchestration.launchThread", payload)
@@ -884,7 +1088,7 @@ impl ConnApp {
                         };
                         let was_open = app.draft.as_ref().is_some_and(|d| d.draft_id == draft_id);
                         if was_open {
-                            app.record_launched_thread(&final_thread_id, &project_id);
+                            app.record_launched_thread(&final_thread_id, environment);
                         }
                         if let Ok(res) = parsed {
                             app.remember_launch(
@@ -903,7 +1107,6 @@ impl ConnApp {
                             app.drafts.set_frozen_active(None);
                         }
                         app.drafts.forget(&draft_id);
-                        let draft_owner = app.panel_owner_of_draft(&draft_id, &project_id);
                         app.thread_panels
                             .rename(&draft_owner, final_thread_id.clone());
                         app.save_thread_panels(cx);
@@ -912,44 +1115,28 @@ impl ConnApp {
                             app.layout.selected_thread_id = Some(final_thread_id.clone());
                         }
                         app.ended_threads.remove(&final_thread_id);
-                        app.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+                        if was_open {
+                            app.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+                        }
                         app.sync_chat(cx);
                         app.settle_drafts(cx);
                         cx.notify();
                     }
-                    Err(err) => {
-                        let msg = crate::commands::format_client_error(&err);
-                        eprintln!("new thread: launchThread failed: {msg}");
-                        let was_open = app.draft.as_ref().is_some_and(|d| d.draft_id == draft_id);
-                        if let Some(active_draft) = app.draft.as_mut().filter(|_| was_open) {
-                            active_draft.launching = false;
-                            active_draft.launching_timeline = None;
+                    Err(_) => {
+                        // The composer holds the original contents (including upload sources)
+                        // until promotion, even when the draft was parked during launch.
+                        if let Some(active) = app.draft.as_mut().filter(|d| d.draft_id == draft_id) {
+                            active.launching = false;
+                            active.launching_timeline = None;
                             app.drafts.set_frozen_active(None);
+                            let error = match owner {
+                                Some(label) => format!("Could not create a thread on {label}. Check the connection and try again."),
+                                None => "Could not create a thread. Check the connection and try again.".to_owned(),
+                            };
+                            app.chat.update(cx, |chat, cx| chat.set_error(Some(error), cx));
                         } else if let Some(parked) = app.drafts.get_mut(&draft_id) {
                             parked.launching = false;
                             parked.launching_timeline = None;
-                        }
-                        app.chat.update(cx, |chat, cx| {
-                            chat.set_error(Some(format!("Could not create thread: {msg}")), cx);
-                        });
-                        if was_open && let Some(win) = launch_window {
-                            let chat = app.chat.clone();
-                            let restore = fallback_text.clone();
-                            let _ = win.update(cx, |_, window, cx| {
-                                chat.update(cx, |c, cx| c.set_draft_text(restore, window, cx));
-                            });
-                        } else if !was_open {
-                            // The user moved on; the text goes back to the draft they left.
-                            app.chat.update(cx, |chat, cx| {
-                                chat.restore_draft(
-                                    &draft_id,
-                                    DraftContent {
-                                        text: fallback_text.clone(),
-                                        attachments: Vec::new(),
-                                    },
-                                    cx,
-                                );
-                            });
                         }
                         app.sync_chat(cx);
                         app.settle_drafts(cx);

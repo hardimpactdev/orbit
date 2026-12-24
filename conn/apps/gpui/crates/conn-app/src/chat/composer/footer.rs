@@ -154,6 +154,140 @@ pub(super) fn render_interaction_mode_toggle(
         .into_any_element()
 }
 
+/// New-thread destination, independent of provider availability.
+pub(super) fn render_machine_picker(
+    picker: &crate::chat::MachinePicker,
+    open: bool,
+    tokens: &Tokens,
+    cx: &mut Context<'_, Composer>,
+) -> AnyElement {
+    let fg = hsla(tokens.foreground);
+    let muted = hsla(tokens.muted_foreground);
+    let hover = hsla(tokens.shell_highlight);
+    let unavailable = picker.general
+        && !picker
+            .rows
+            .iter()
+            .any(|r| r.id == picker.selected && r.available);
+    let label = if unavailable {
+        format!("{} · Unavailable", picker.label)
+    } else {
+        picker.label.clone()
+    };
+    let mut slot = div().relative().flex_none().child(
+        div()
+            .id("composer-machine-chip")
+            .test_support()
+            .a11y_button("composer.machine", format!("Machine: {label}"))
+            .aria_expanded(open)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(FOOTER_CONTROL_HEIGHT_PX))
+            .px(px(8.0))
+            .rounded_full()
+            .cursor_pointer()
+            .text_size(px(13.0))
+            .line_height(px(20.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if open {
+                fg
+            } else {
+                hsla_alpha(tokens.foreground, 0.80)
+            })
+            .when(open, |el| el.bg(hover))
+            .hover(move |el| el.bg(hover).text_color(fg))
+            .conn_tooltip(format!("Choose machine · {label}"), tokens)
+            .on_hover(cx.listener(|composer, hovered: &bool, _, _| {
+                composer.machine_trigger_hovered = *hovered;
+            }))
+            .on_click(cx.listener(|composer, _, window, cx| {
+                let show = !composer.machine_picker_open;
+                composer.close_overlays(cx);
+                composer.machine_picker_open = show;
+                composer.focus_input(window, cx);
+                cx.notify();
+            }))
+            .child(icons::icon(
+                "superhero/server.svg",
+                16.0,
+                if unavailable {
+                    hsla(tokens.destructive)
+                } else {
+                    muted
+                },
+            ))
+            .child(div().max_w(px(112.0)).truncate().child(label)),
+    );
+    if open {
+        let mut menu = popover_surface("composer-machine-popup", tokens)
+            .a11y_group("composer.machine.menu", "General thread machine")
+            .w(px(236.0))
+            .max_h(px(208.0))
+            .overflow_y_scroll();
+        for row in &picker.rows {
+            let id = row.id.clone();
+            let selected = id == picker.selected;
+            let label = if row.available {
+                row.label.clone()
+            } else {
+                format!("{} · Unavailable", row.label)
+            };
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("composer-machine-{id}")))
+                    .test_support()
+                    .a11y_button(
+                        format!("composer.machine.{id}"),
+                        format!("Use machine {label}"),
+                    )
+                    .aria_selected(selected)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(px(32.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .text_color(if row.available { fg } else { muted })
+                    .when(row.available, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |composer, _, _, cx| {
+                                composer.machine_picker_open = false;
+                                cx.emit(super::ComposerEvent::PickMachine(id.clone()));
+                                cx.notify();
+                            }))
+                    })
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(selected, |el| {
+                        el.child(icons::icon("superhero/check.svg", 16.0, fg))
+                    }),
+            );
+        }
+        slot = slot.child(
+            conn_ui::overlay::deferred(
+                div()
+                    .absolute()
+                    .bottom_full()
+                    .left_0()
+                    .mb(px(4.0))
+                    .on_mouse_down_out(cx.listener(|composer, _, _, cx| {
+                        if !composer.machine_trigger_hovered {
+                            composer.machine_picker_open = false;
+                            cx.notify();
+                        }
+                    }))
+                    .child(menu),
+            )
+            .with_priority(3),
+        );
+    }
+    slot.into_any_element()
+}
+
 /// Footer permissions chip (only rendered while the mode differs from the default).
 pub(super) fn render_permissions_chip(
     runtime_mode: &str,

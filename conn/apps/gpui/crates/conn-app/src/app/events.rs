@@ -193,7 +193,8 @@ impl ConnApp {
             .unwrap_or_default();
         let project_id = shell_thread
             .map(|t| t.project_id.clone())
-            .or_else(|| self.draft.as_ref().map(|d| d.project_id.clone()));
+            .or_else(|| self.draft.as_ref().map(|d| d.project_id.clone()))
+            .filter(|id| !id.is_empty());
         let thread_id = selected.map(str::to_owned);
         let open_tabs = self.right_panel_tabs.clone();
         let surface = self.right_panel_surface();
@@ -348,7 +349,9 @@ impl ConnApp {
             .unwrap_or_default();
         let branch_context = self.branch_context(shell_thread, &branch);
         let has_projects = self.shell.projects.iter().any(|p| p.archived_at.is_none());
-        let connected = self.connection.is_some();
+        let connected = self.context_connection().is_some();
+        let machines = self.draft_machine_picker();
+        let machine_default = self.draft_machine().is_some() && model.is_none();
         self.chat.update(cx, |chat, cx| {
             if let Some((perf_thread, opened_at)) = perf_open {
                 chat.set_perf_open(perf_thread, opened_at);
@@ -358,6 +361,7 @@ impl ConnApp {
             }
             chat.set_shell_availability(has_projects, connected, cx);
             chat.set_draft(draft_view, cx);
+            chat.set_machine_picker(machines, machine_default, cx);
             chat.set_project_id(project_id.clone(), cx);
             chat.set_workspace_root(root, cx);
             chat.set_open_thread(open_thread.map(|open| (open.state, open.stale)), cx);
@@ -702,6 +706,13 @@ impl ConnApp {
                 self.perf_shell_pending = true;
                 self.watch_primary_status(&status, cx);
                 self.status = Some(status);
+                if matches!(self.status, Some(ConnectionStatus::Connected))
+                    && self
+                        .draft_machine()
+                        .is_some_and(|m| m.server_id == self.primary_environment_id())
+                {
+                    self.resolve_machine_scratch(cx).detach();
+                }
             }
             ClientEvent::BearerIssued(token) => {
                 if let Some(sid) = orbit_server_id {

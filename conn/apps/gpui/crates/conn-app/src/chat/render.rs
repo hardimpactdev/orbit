@@ -291,6 +291,7 @@ impl ChatView {
             .child(
                 div()
                     .id("chat-error-banner-dismiss")
+                    .test_support()
                     .a11y_button("chat.error.dismiss", "Dismiss error")
                     .flex()
                     .items_center()
@@ -1109,7 +1110,10 @@ impl Render for ChatView {
         // The composer lane sits at the bottom of `TimelineStack`'s flex column over the
         // full-bleed timeline. `TimelineStack::prepaint` reads its laid-out bounds before
         // prepainting the list so `EndSpacer` matches on Frame 1.
-        let composer_lane: Option<AnyElement> = (!self.read_only).then(|| {
+        // The first message already appears in the optimistic timeline. Its unsent
+        // contents stay under the draft key until launch succeeds or fails.
+        let launching = self.draft.as_ref().is_some_and(|draft| draft.launching);
+        let composer_lane: Option<AnyElement> = (!self.read_only && !launching).then(|| {
             let mut lane = div()
                 .relative()
                 .flex_shrink_0()

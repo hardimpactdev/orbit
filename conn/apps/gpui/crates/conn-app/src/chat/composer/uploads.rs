@@ -21,19 +21,73 @@ pub(super) fn chip_upload(status: &AttachmentUploadStatus) -> attachment_thumb::
 }
 
 impl Composer {
-    /// The connection moved: this server's unfinished or failed uploads start (again) on it.
-    /// Attachments of drafts on other servers keep their own queues and wait for their server.
+    /// Only a deliberate change of machine transfers files. Ordinary navigation merely parks
+    /// the current key. Validate the entire batch before releasing any original upload.
+    pub(crate) fn move_draft_files(
+        &mut self,
+        key: &str,
+        server: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.drafts.active_key() != Some(key)
+            || self.attachments.iter().any(|a| a.source.is_none())
+        {
+            return false;
+        }
+        for file in &mut self.attachments {
+            let old = file.local_id;
+            if let Some(queue) = self.upload_queues.iter().find(|q| q.server == file.server) {
+                let _ = queue.uploads.forget(&[old.to_string()]);
+            }
+            // A late event from the previous queue must not win even after A → B → A.
+            file.local_id = self.next_attachment_id;
+            self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
+            if let Some(preview @ attachment_thumb::SentImage::Ready(_)) =
+                self.attachment_previews.remove(&old)
+            {
+                self.attachment_previews.insert(file.local_id, preview);
+            }
+            file.server.clone_from(&server);
+            file.status = AttachmentUploadStatus::Uploading(0.0);
+        }
+        // set_connection restarts these from source once the selected server connects.
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn draft_files_ready(&self, key: &str, files: &[ChatAttachment]) -> bool {
+        if self.drafts.active_key() != Some(key) {
+            return files.is_empty()
+                && !self
+                    .drafts
+                    .parked_drafts()
+                    .any(|(k, d)| k == key && !d.attachments.is_empty());
+        }
+        if self.attachments.len() != files.len() {
+            return false;
+        }
+        self.attachments.iter().zip(files).all(|(file, descriptor)| {
+            let restored = file.server.is_none() && file.source.is_none();
+            (file.server == self.server || restored)
+                && matches!(&file.status, AttachmentUploadStatus::Ready(ready) if ready == descriptor)
+        })
+    }
+
+    /// Resume only the visible draft. A machine pick must not retry a different draft's
+    /// failed uploads, even if it is parked on the destination. Existing queues keep running.
     pub(super) fn restart_uploads(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.attachments.iter().any(|a| {
+            a.server == self.server
+                && a.source.is_some()
+                && !matches!(a.status, AttachmentUploadStatus::Ready(_))
+        }) {
+            return;
+        }
         let Some(uploads) = self.upload_queue(cx) else {
             return;
         };
         let server = self.server.clone();
-        for attachment in self
-            .attachments
-            .iter_mut()
-            .chain(self.drafts.parked_attachments_mut())
-            .filter(|a| a.server == server)
-        {
+        for attachment in self.attachments.iter_mut().filter(|a| a.server == server) {
             let Some(source) = &attachment.source else {
                 continue;
             };
@@ -127,11 +181,26 @@ impl Composer {
         else {
             return;
         };
+        // The upload may finish after the user switched threads; its draft is parked then.
+        let Some(slot) = self
+            .attachments
+            .iter_mut()
+            .chain(self.drafts.parked_attachments_mut())
+            .find(|a| {
+                a.local_id == local_id
+                    && a.server == server
+                    && !matches!(a.status, AttachmentUploadStatus::Ready(_))
+            })
+        else {
+            return;
+        };
         let next = match status {
             Some(UploadStatus::Uploading { progress }) => {
                 AttachmentUploadStatus::Uploading(progress)
             }
-            Some(UploadStatus::Failed { reason }) => AttachmentUploadStatus::Error(reason),
+            Some(UploadStatus::Failed { .. }) => {
+                AttachmentUploadStatus::Error("Upload failed".to_owned())
+            }
             Some(UploadStatus::Ready) => match ready {
                 Some(ReadyUpload { attachment, bytes }) => {
                     if let ChatAttachment::Image(image) = &attachment {
@@ -144,20 +213,8 @@ impl Composer {
             },
             None => return,
         };
-        // The upload may finish after the user switched threads; its draft is parked then.
-        if let Some(slot) = self
-            .attachments
-            .iter_mut()
-            .chain(self.drafts.parked_attachments_mut())
-            .find(|a| {
-                a.local_id == local_id
-                    && a.server == server
-                    && !matches!(a.status, AttachmentUploadStatus::Ready(_))
-            })
-        {
-            slot.status = next;
-            cx.notify();
-        }
+        slot.status = next;
+        cx.notify();
     }
 
     /// Starts a failed upload again, on its own server only.

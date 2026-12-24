@@ -12,6 +12,7 @@ use super::Composer;
 /// A composer popover that must not overlap another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Popover {
+    MachinePicker,
     ModelPicker,
     FooterPermissions,
     Implement,
@@ -34,6 +35,7 @@ pub(super) fn popover_to_keep(open: &[Popover], previous: &[Popover]) -> Option<
 impl Composer {
     fn open_popovers(&self) -> Vec<Popover> {
         let flags = [
+            (Popover::MachinePicker, self.machine_picker_open),
             (Popover::ModelPicker, self.model_picker_open),
             (Popover::FooterPermissions, self.footer_permissions_open),
             (Popover::Implement, self.implement_menu_open),
@@ -50,6 +52,7 @@ impl Composer {
 
     fn close_popover(&mut self, popover: Popover) {
         match popover {
+            Popover::MachinePicker => self.machine_picker_open = false,
             Popover::ModelPicker => {
                 self.model_picker_open = false;
                 self.picker_settings.reset();

@@ -181,13 +181,18 @@ impl Composer {
     /// it held, for an undo. The live draft clears on the next sync.
     pub(crate) fn discard_draft_key(&mut self, key: &str, cx: &App) -> Option<DraftContent> {
         let live = (self.drafts.active_key() == Some(key)).then(|| {
+            self.forget_uploads();
             let text = self.textarea.read(cx).value().to_string();
             saved_content(&text, &self.attachments)
         });
-        let parked = self
-            .drafts
-            .discard(key)
-            .map(|draft| saved_content(&draft.text, &draft.attachments));
+        let parked = self.drafts.discard(key).map(|draft| {
+            for file in &draft.attachments {
+                if let Some(uploads) = self.queue_of(&file.server) {
+                    let _ = uploads.forget(&[file.local_id.to_string()]);
+                }
+            }
+            saved_content(&draft.text, &draft.attachments)
+        });
         live.or(parked).filter(DraftContent::has_content)
     }
 }
