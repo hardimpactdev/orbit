@@ -306,9 +306,19 @@ pub(crate) struct Draft {
     pub needs_evidence: bool,
     pub ci: Option<CiOutcome>,
     pub reviewed: bool,
+    /// The exact change request to carry through the live conflict refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejection: Option<i64>,
     /// Once Ready, a human converting the PR back to draft is an explicit hold.
     #[serde(default)]
     pub ready: bool,
+}
+
+impl Draft {
+    /// Only a head already known to be red waits to combine findings with CI failures.
+    pub(crate) fn return_findings(&self) -> bool {
+        self.rejection.is_some() && self.ci != Some(CiOutcome::Red)
+    }
 }
 
 impl ReviewRounds {
@@ -1453,11 +1463,25 @@ pub(crate) async fn begin_merge_round(
     let current = store::workflow(task)
         .await?
         .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
+    let mut instruction = instruction.to_owned();
+    if let Some(draft) = current
+        .review
+        .draft
+        .as_ref()
+        .filter(|d| d.reviewed && d.head == round.head)
+    {
+        let verdict = store::review_at(task, &round.head, draft.rejection).await?;
+        if !verdict.findings().is_empty() {
+            instruction.push_str("\n\n");
+            instruction.push_str(&findings_prompt(&round.head, verdict.findings()));
+        }
+    }
+    let instruction = with_fixup(task, instruction, current.feedback_source.as_deref()).await?;
     let mut next = queue_with(
         &group,
         Role::Implementer,
         None,
-        instruction,
+        &instruction,
         Some(implementer),
         Pins {
             round: true,
@@ -1471,6 +1495,15 @@ pub(crate) async fn begin_merge_round(
     }) = &mut next.step
     {
         *id = request_id;
+    }
+    // The checked publication supersedes the old pins, but has not yet
+    // earned approval or completed any feedback. Both rows change together.
+    if let Some(previous) = current.merge_round {
+        crate::conflict::complete(task, &previous, &round.head).await?;
+    }
+    if current.feedback_source.is_some() {
+        next.feedback_source = current.feedback_source;
+        next.feedback_base = current.feedback_base;
     }
     next.merge_round = Some(round);
     next.conflict_implementer = Some(implementer);
@@ -1514,7 +1547,8 @@ pub(crate) async fn repin_merge_round(
             "conflict round prompt without its base",
         ));
     }
-    *prompt = prompt.replace(round.base.as_str(), base.as_str());
+    // Feedback can quote the old SHA verbatim. Only rewrite the merge instruction.
+    *prompt = prompt.replacen(round.base.as_str(), base.as_str(), 1);
     round.base = base;
     *id = request_id;
     let round = round.clone();
@@ -1589,7 +1623,11 @@ pub(crate) async fn finish_merge_round(task: i64, published: &Commit) -> HostRes
 #[derive(Debug)]
 pub(crate) struct ConflictView {
     pub round: Option<MergeRound>,
-    /// The approved commit, when the step is `Approved`.
+    /// Only a published, checked draft whose reviewer can give way.
+    pub draft: Option<Commit>,
+    /// A feedback fixup retains ownership until the repaired head joins review and CI.
+    pub feedback_source: Option<String>,
+    /// The checked publication candidate or approved commit.
     pub approved: Option<Commit>,
     /// The client request ID of an implementer turn Conn never acknowledged.
     pub unacknowledged: Option<Uuid>,
@@ -1613,9 +1651,31 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
         }) if workflow.conflict_dispatch() => Some(*request_id),
         _ => None,
     };
+    // A draft is installed only by published(), after checking its delivery.
+    // Pending sends can already be in Conn. Only the hosted-evidence wait
+    // guarantees that the reviewer hasn't been sent.
+    let draft = workflow.review.draft.as_ref().filter(|draft| {
+        !draft.ready
+            && !workflow.review.held
+            && workflow.review.delivery.is_none()
+            && match &workflow.step {
+                Step::Approved(commit) => draft.reviewed && *commit == draft.head,
+                Step::Agent(active) if active.candidate.as_ref() == Some(&draft.head) => {
+                    match &active.turn {
+                        Turn::Pending { .. } => draft.needs_evidence,
+                        Turn::Accepted { terminal, .. } => *terminal && draft.reviewed,
+                    }
+                }
+                _ => false,
+            }
+    });
     Ok(Some(ConflictView {
+        draft: draft.map(|d| d.head.clone()),
         approved: workflow.publication_candidate().cloned(),
         unacknowledged,
+        feedback_source: workflow
+            .feedback_source
+            .filter(|_| workflow.feedback_base.is_some()),
         publishing: workflow.publish_operation.is_some(),
         round: workflow.merge_round,
     }))
@@ -1756,12 +1816,15 @@ pub(crate) async fn dispatch_feedback(host: &dyn Host, task: i64) -> HostResult<
         && matches!(
             workflow.step,
             Step::Agent(ActiveAgent {
+                candidate: None,
                 turn: Turn::Pending { .. },
                 ..
             })
         )
         && workflow.feedback_base.is_some()
         && workflow.feedback_source.is_some()
+        && workflow.merge_round.is_none()
+        && tasks::find(task).await?.attention.is_none()
     {
         dispatch(host, task).await?;
     }
@@ -2659,17 +2722,14 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
         Transition::Review(run_id, receipt) => {
             // The handoff names the dispatched run the receipt is named after.
             let run_id = &run_id;
-            store::handoff(task, task, active.id, run_id, Receipt::Review(&receipt)).await?;
+            let handoff =
+                store::handoff(task, task, active.id, run_id, Receipt::Review(&receipt)).await?;
             finish_turn(task, active.id).await?;
             if let Some(draft) = &workflow.review.draft {
                 if receipt.commit() != &draft.head {
                     return Err(stale_check());
                 }
-                // Only an already-red head has CI failures to include with the findings.
-                // Clear the join key before repair so late checks cannot start another turn.
-                let repair_now = matches!(receipt, Review::ChangesRequested { .. })
-                    && draft.ci != Some(CiOutcome::Red);
-                if repair_now || tasks::find(task).await?.merged_at.is_some() {
+                if tasks::find(task).await?.merged_at.is_some() {
                     workflow.review.draft = None;
                 }
             }
@@ -2677,7 +2737,11 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 if let Turn::Accepted { terminal, .. } = &mut active.turn {
                     *terminal = true;
                 }
+                // Keep the published head through settlement. The follow-up refresh
+                // chooses one repair, including when a buffered verdict is replayed.
                 draft.reviewed = true;
+                draft.rejection =
+                    matches!(receipt, Review::ChangesRequested { .. }).then_some(handoff);
             } else {
                 workflow.review.delivery = None;
                 Box::pin(apply_review(task, &mut workflow, receipt)).await?;
@@ -3078,6 +3142,7 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
             needs_evidence: items.iter().any(|o| o.requires_hosted_ci),
             ci: None,
             reviewed: false,
+            rejection: None,
             ready: false,
         });
         return store::save(task, &workflow).await;
@@ -3087,6 +3152,30 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
 
 pub(crate) async fn draft(task: i64) -> HostResult<Option<Draft>> {
     Ok(store::workflow(task).await?.and_then(|w| w.review.draft))
+}
+
+/// The locked refresh found no conflict. Consume the rejection once before
+/// dispatch so late CI cannot start a second repair. Runs in a transaction.
+pub(crate) async fn return_findings(task: i64, head: &Commit) -> HostResult<bool> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let Some(draft) = workflow
+        .review
+        .draft
+        .take()
+        .filter(|d| d.head == *head && d.return_findings())
+    else {
+        return Ok(false);
+    };
+    let verdict = store::review_at(task, head, draft.rejection).await?;
+    if !matches!(&verdict, Review::ChangesRequested { commit, .. } if commit == head) {
+        return Err(stale_check());
+    }
+    apply_review(task, &mut workflow, verdict).await?;
+    store::save(task, &workflow).await?;
+    changed(task).await?;
+    Ok(!workflow.review.held)
 }
 
 /// Record Ready only after GitHub confirms the exact approved head.
@@ -3181,7 +3270,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
     {
         return Ok(false);
     }
-    let verdict = store::review(task, head).await?;
+    let verdict = store::review_at(task, head, draft.rejection).await?;
     if verdict.commit() != head
         || verdict
             .validate_objectives(crate::objective::require(group.objectives.as_deref())?)

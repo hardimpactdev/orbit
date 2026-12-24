@@ -419,11 +419,12 @@ impl Resources for GatewayResources {
         &self,
         id: i64,
         commit: Commit,
+        expected_head: Option<Commit>,
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             outside_transaction()?;
-            crate::task_publish::push(&self.state, id, commit, bundle).await
+            crate::task_publish::push(&self.state, id, commit, expected_head, bundle).await
         })
     }
 

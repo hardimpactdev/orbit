@@ -1,21 +1,28 @@
 # Resolve a confirmed merge conflict on a published task pull request (`task:resolve-conflicts`,
-# POST /api/v1/tasks/{task}/resolve-conflicts and MCP `task-resolve-conflicts`): refuses every task that is not a
-# top-level automated task waiting for review with its approved commit published, before it reads GitHub (including a
-# running task on its own task Instance and branch), every subtask and every caller without Gateway access. Refusals
-# start no Operation, read nothing from GitHub and change nothing on the task, its Instance, its branch or its agents.
+# POST /api/v1/tasks/{task}/resolve-conflicts and MCP task-resolve-conflicts). A Ready pull request
+# requires a published approval. The managed-draft exception requires an automated task's checked,
+# published head on its own open App pull request and a confirmed conflict on the expected branch.
+# A hosted-evidence wait may yield. Active turns, independent feedback holds and human re-drafts may not.
+# The refusal cases below change no task, instance, branch or agent and start no Operation.
 # Signed push delivery to a task Project (untrusted, duplicate, unrelated and ineligible) runs in
 # swamp/proof/github/app.cases.yaml against a synthetic App.
 #
-# Not proven here, and an explicit gap until an isolated agent provider and a GitHub App fixture can drive a task to a
-# published, approved pull request: the admitted path. A signed default-branch push and a racing request start exactly
-# one round with auto_merge off; one implementer turn in the original conversation; the pinned base fetched once; a
-# fresh reviewer; replay of the saved round; resume of an undelivered turn with its own client request ID and
-# 409 tasks.dispatch_unacknowledged; the publication-only retry, already_published, and 409 tasks.publication_moved on
-# an unrelated head or a closed pull request; 409 tasks.mergeability_unknown, tasks.no_conflict, tasks.not_published,
-# tasks.repair_held, tasks.capacity_unavailable (offline node) and tasks.instance_unavailable; a sleeping task
-# instance woken before the pinned base is fetched and the one turn is sent; no queue entry and no extra task
-# instance. These are proven by the Gateway's isolated tests in crates/gateway/src/api/extensions_tests/tasks_merge/
-# (webhook.rs and conflict.rs) with GitHub, node and Conn fixtures.
+# Gateway admission fixtures in tasks_merge::conflict and tasks_merge::webhook cover the managed path.
+# conflicted_draft_and_checked_successor_recover_once_without_ci checks duplicate events and polls,
+# the hosted-evidence wait, stale heads and a second round pinned to the checked successor.
+# conflicted_draft_preserves_fix_comment_and_queued_successor and
+# conflicted_draft_records_correction_only_at_repaired_join cover the active reviewer, retry,
+# retained feedback and its completion after fresh checks, review and CI.
+# conflicted_draft_rejection_repins_the_successor_and_keeps_findings_without_ci and
+# conflicted_draft_rejection_keeps_findings_after_red_ci check that reviewer settlement refreshes
+# the published successor and gives its findings to one turn on the new pins.
+# The extension fixture conflicted_draft_wake_rechecks_a_retried_publication_without_an_event
+# covers a parked retry while hosted evidence is absent. The Git fixture
+# a_revision_leaves_a_racing_reset_or_deletion_untouched checks the remote ref at push time.
+# tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_one_round_with_auto_merge_off
+# checks unknown mergeability through approval and a later positive answer before Ready.
+# Other Gateway cases in those modules cover Ready pull requests, identity and capacity refusals,
+# wake, replay, dispatch recovery and publication retries against GitHub, node and Conn fixtures.
 command: task:resolve-conflicts
 chart: task/resolve-conflicts
 target: gateway
@@ -28,7 +35,7 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a task that is not waiting for review with its approved commit published with 409 tasks.merge_round_unavailable, before it reads GitHub"
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a task with neither a published approval nor a checked managed draft with 409 tasks.merge_round_unavailable, before it reads GitHub"
       - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a task ID that is not a whole number with 422 validation_failed"
       - "POST /api/v1/tasks/{task}/resolve-conflicts refuses an unknown task with 404 not_found"
       - "MCP task-resolve-conflicts returns isError with the same tasks.merge_round_unavailable and not_found refusals"
@@ -349,10 +356,14 @@ cases:
       true for that pull request at a pinned head and base, and moving either), neither of which the 3-guest fan-out
       clone provides. The signed push itself runs in swamp/proof/github/app.cases.yaml. The admitted path, replay, resume, publication-only retry and the GitHub-dependent refusals are proven by the
       Gateway's isolated tests in crates/gateway/src/api/extensions_tests/tasks_merge/ (webhook.rs and conflict.rs).
+      The same admission path accepts a checked, published App-owned managed draft before CI settles.
+      See conflicted_draft_and_checked_successor_recover_once_without_ci,
+      conflicted_draft_preserves_fix_comment_and_queued_successor and
+      conflicted_draft_records_correction_only_at_repaired_join for this exception.
     covers:
       - "a signed default-branch push and a racing POST /api/v1/tasks/{task}/resolve-conflicts for the same confirmed conflict start exactly one tasks.resolve_conflicts round with auto_merge off; the loser replays the round's Operation"
-      - "the round sends one follow-up to the original implementer, a fresh reviewer approves the merge and the approved commit publishes to the same pull request before hosted CI passes, even with a CI hold on the previous head. No extra task Instance, draft promotion, queue entry or direct merge"
-      - "a repeat for the same task, pull request, head and base returns the saved round with replayed true"
+      - "the original implementer merges both pins and tasks.check passes before publication to the same draft. Fresh approval, green required CI and positive mergeability on that head precede Ready. No extra task Instance, queue entry or direct merge"
+      - "a repeat for the same task, pull request, head and base returns the original saved Operation"
       - "the request refuses 409 tasks.mergeability_unknown while GitHub has not computed mergeability and 409 tasks.no_conflict when it merges cleanly; neither starts work"
       - "the request refuses 409 tasks.publication_moved when the head or the base moved, and the push starts nothing"
     summary: Verify one conflict round for a racing signed push and request, and the GitHub-dependent refusals, against synthetic fixtures.

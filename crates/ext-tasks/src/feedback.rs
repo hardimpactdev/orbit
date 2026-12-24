@@ -91,6 +91,17 @@ pub(crate) async fn next(task: i64) -> HostResult<Option<Repair>> {
     .map_err(database_error)
 }
 
+/// Only the fixup that owns the oldest outstanding request can carry the
+/// queue through conflict repair. Unrelated pending feedback is still a hold.
+pub(crate) async fn holds_conflict(task: i64, active: Option<&str>) -> HostResult<bool> {
+    let Some(active) = active else {
+        return pending(task).await;
+    };
+    Ok(next(task)
+        .await?
+        .is_none_or(|repair| repair.source != active))
+}
+
 /// The requested change of the top-level fix-up `source`, for every turn of its round.
 pub(crate) async fn request(task: i64, source: &str) -> HostResult<Option<String>> {
     store::sql("SELECT brief FROM task_feedback_fixups WHERE task_id = ?1 AND source = ?2")?

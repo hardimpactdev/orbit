@@ -5,7 +5,7 @@ use laravel::config::Env;
 use orbit_extension::{
     Host, HostResult,
     task_merge::{
-        FeedbackAdmission, FeedbackSource, GitHubFeedback, TRUSTED_REVIEWERS_ENV,
+        ConflictCheck, FeedbackAdmission, FeedbackSource, GitHubFeedback, TRUSTED_REVIEWERS_ENV,
         TaskPublicationMatch, TaskReviews,
     },
 };
@@ -245,10 +245,10 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         .await;
     }
     let round = if draft.is_some() {
-        let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+        let lock = host.lock(TASKS, &red.task.to_string()).await?;
         let Some(current) = crate::workflow::draft(red.task)
             .await?
-            .filter(|d| d.head == *red.head && !d.ready)
+            .filter(|d| d.head == *red.head && !d.ready && !d.return_findings())
         else {
             return Ok(Red::Not);
         };
@@ -268,6 +268,14 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             || live.merged
         {
             return Ok(Red::Not);
+        }
+        // Evidence can take long enough for the base to move again.
+        if live.mergeable == Some(false) {
+            drop(lock);
+            let started = reviews
+                .conflict_event(host, red.task, red.number, live.mergeable)
+                .await?;
+            return Ok(Red::Round(matches!(started, ConflictCheck::Started)));
         }
         crate::workflow::observe_ci(
             red.task,

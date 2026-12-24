@@ -45,12 +45,13 @@ fn failed(message: impl Into<String>) -> Refusal {
     Refusal::conflict("tasks.branch_push_failed", message)
 }
 
-/// Import a credential-free bundle, check the exact ref it names and push a single non-forced refspec.
+/// Import a credential-free bundle, check the exact ref it names and push a single fast-forward update.
 /// Configuration and hooks in the source checkout never reach this repository.
 pub async fn push(
     bundle: &[u8],
     base: &Commit,
     checkout: &TaskCheckout,
+    expected_head: Option<&Commit>,
     remote: Remote<'_>,
     verify_checkout: impl AsyncFnOnce() -> HostResult<()>,
 ) -> HostResult<()> {
@@ -58,8 +59,15 @@ pub async fn push(
     let reference = format!("refs/heads/{}", checkout.branch);
     let url = remote.url()?;
     let refspec = format!("{expected}:{reference}");
+    // A non-forced push alone could recreate a deleted ref or advance a
+    // branch reset to an older ancestor. The explicit lease compares the
+    // recorded SHA at the remote update. A lease permits rewrites, so prove
+    // ancestry separately in the isolated repository before either push.
+    let lease =
+        expected_head.map(|head| format!("--force-with-lease={reference}:{}", head.as_str()));
     let push = async |folder: &Path, dry_run: Option<&str>| {
         let mut args = vec!["push", "--no-follow-tags", "--recurse-submodules=no"];
+        args.extend(lease.as_deref());
         args.extend(dry_run);
         args.extend(["--", url, &refspec]);
         git(folder, Some(remote), &args).await
@@ -68,7 +76,18 @@ pub async fn push(
     // A merge bundle can require older parents, and a remote branch can predate
     // the base. Let Git check the fast-forward without writing a ref. If either
     // check or the shallow fetch fails, start clean with the original full fetch.
-    let prepare = async |depth| stage(bundle, base, expected, &reference, remote, depth).await;
+    let prepare = async |depth| {
+        let repo = stage(bundle, base, expected, &reference, remote, depth).await?;
+        if let Some(head) = expected_head {
+            git(
+                repo.path(),
+                None,
+                &["merge-base", "--is-ancestor", head.as_str(), expected],
+            )
+            .await?;
+        }
+        Ok::<_, Refusal>(repo)
+    };
     let scratch = match prepare(Some("--depth=1")).await {
         Ok(repo) if push(repo.path(), Some("--dry-run")).await.is_ok() => repo,
         _ => prepare(None).await?,
@@ -236,6 +255,7 @@ mod tests {
                 &std::fs::read(work.join("reviewed.bundle")).unwrap(),
                 &base,
                 &checkout,
+                None,
                 Remote::Local(&remote),
                 async || Ok(()),
             )
@@ -299,6 +319,50 @@ mod tests {
         std::fs::read(path).unwrap()
     }
 
+    #[tokio::test]
+    async fn a_revision_leaves_a_racing_reset_or_deletion_untouched() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path();
+        run(work, &["init", "-q"]);
+        let base = commit(work, "base");
+        let published = commit(work, "published");
+        run(work, &["clone", "-q", "--bare", ".", "remote.git"]);
+        let remote = work.join("remote.git");
+        let checkout = TaskCheckout {
+            instance_id: 1,
+            branch: "task-1".into(),
+            commit: commit(work, "repair"),
+        };
+        let bundle = bundle(work, &checkout.branch, &checkout.commit);
+        let reference = "refs/heads/task-1";
+        for delete in [false, true] {
+            run(&remote, &["update-ref", reference, published.as_str()]);
+            let result = push(
+                &bundle,
+                &base,
+                &checkout,
+                Some(&published),
+                Remote::Local(&remote),
+                async || {
+                    // After staging and the dry run, just before the real push.
+                    if delete {
+                        run(&remote, &["update-ref", "-d", reference]);
+                    } else {
+                        run(&remote, &["update-ref", reference, base.as_str()]);
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap_err().code, "tasks.branch_push_failed");
+            let actual = run(
+                &remote,
+                &["for-each-ref", "--format=%(objectname)", reference],
+            );
+            assert_eq!(actual, if delete { "" } else { base.as_str() });
+        }
+    }
+
     /// A revision only fast-forwards the published branch: a candidate that does not descend from the published head is
     /// refused and leaves the branch where it was.
     #[tokio::test]
@@ -335,6 +399,7 @@ mod tests {
                 &bundle(&work, "task-1", commit),
                 &base,
                 &checkout,
+                Some(&published),
                 Remote::Local(&remote),
                 async || Ok(()),
             )

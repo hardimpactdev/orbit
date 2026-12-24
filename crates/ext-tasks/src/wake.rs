@@ -765,10 +765,14 @@ async fn wake_and_resume(
     }
     // A step that fails, such as a publication retry that fails again, still lets the waiting task park below.
     let resumed = workflow::resume(host, task).await;
-    let waiting = tasks::status_of(&tasks::find(task).await?)? == TaskStatus::WaitingForReview;
+    let status = tasks::status_of(&tasks::find(task).await?)?;
+    // A resumed publication can still be Reviewing with no reviewer dispatched
+    // and no CI event forthcoming. Refresh that draft after releasing the lock.
+    let refresh = status == TaskStatus::WaitingForReview
+        || (status == TaskStatus::Reviewing
+            && workflow::draft(task).await?.is_some_and(|d| !d.ready));
     drop(lock);
-    // The resumed steps ran above, a conflict round's included; the merge queue looks at the task's pull request again.
-    if waiting
+    if refresh
         && resumed.is_ok()
         && let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
         && let Err(error) = queue.task_published(task).await
