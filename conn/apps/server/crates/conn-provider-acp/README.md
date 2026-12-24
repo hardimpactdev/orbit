@@ -318,12 +318,26 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   the lock, `conversation_summaries.db*` and `jetbox_summaries_proto.pb` are cleared before
   boot. On the first resume of a conversation that still lives in `antigravity-acp/`, its
   `.meta`, `.db`, `.db-wal` and `.db-shm`, its `brain/<id>` and its subagents' conversations
-  are copied into the slot under staging names, and the `.db` is renamed last. The legacy
-  folder is never changed. The copy runs before the boot when agy (re)starts anyway; when it
+  are copied into the slot under staging names, and the `.db` is renamed last. A resume only
+  reads the legacy folder. The copy runs before the boot when agy (re)starts anyway; when it
   copies into the slot of a running agy, agy is restarted once before the resume. Live check
   (agy 1.5.25, 2026-12-09): a slot resumes its own conversation with its history after the
   summaries were cleared, and resumes or loads a conversation copied in after boot. The work
   readers (`antigravity_work.rs`) read the slot.
+- **Reclaiming disk space** (`src/antigravity_sweep.rs`): a committed thread delete empties the
+  thread's slot in every instance. The server's scheduled retention sweep does the rest, by the
+  engine's evidence alone (`conn_engine::retention_evidence`); what the evidence does not name
+  stays. It empties the slots of deleted and expired threads, and in the slots of threads that
+  are kept but quiet past `CONN_RETENTION_DAYS` it removes files that old from
+  `brain/<id>/.system_generated/{logs,steps,tasks}`. Both hold `.conn.lock` without waiting, skip
+  a slot in use until the next sweep, and leave the lock file, so an emptied slot stays as a
+  folder with that one file. In `antigravity-acp/`, a conversation goes with its subagents'
+  conversations and brains when nothing wrote to them within the window, no process has them
+  open, and every thread that names one is gone, or is quiet and has a complete copy in its slot
+  (every step and file, a sound database). One that no thread names stays. `antigravity-acp/log`
+  keeps the logs of running processes and the newest 64 others within the window. Account files
+  and settings are never removed, and links are never followed. With the turn store off
+  (`CONN_TURN_STORE=0`) only the delete reclaims.
 - **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; an agent that answers
   with a version below 1.5.1 serves only allowlisted editors and is refused, as T3 does;
   `authenticate` with the configured method

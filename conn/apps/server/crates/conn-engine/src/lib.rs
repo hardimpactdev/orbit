@@ -109,7 +109,7 @@ pub use guard::{
 pub use restart::RestartPolicy;
 pub use retention::{
     CompactionReport, DEFAULT_RETENTION_DAYS, RETENTION_DAYS_ENV, RetentionReport,
-    compact_v2_storage, configured_retention_days, run_retention_sweep,
+    compact_v2_storage, configured_retention_days, retention_evidence, run_retention_sweep,
 };
 pub use store::MaintenanceReport;
 pub use streaming::ResponseStreamingMode;

@@ -467,14 +467,15 @@ pub async fn serve_with_instances(
     };
     // The scheduled sweep, 30 s after start and then every 6 hours: `engine.sqlite`'s
     // superseded events, expired threads, old receipts and the space they leave, then the turn
-    // store's retention. An inert rehearsal copy sweeps nothing.
+    // store's retention, then the files Antigravity keeps for expired and deleted threads. An
+    // inert rehearsal copy sweeps nothing.
     let retention_sweep = conn_engine::configured_retention_days()
         .filter(|_| !inert)
         .map(|days| {
             spawn_retention_sweep(
                 sqlite_engine.clone(),
                 turn_hub.clone(),
-                state_dir.join("engine.sqlite"),
+                state_dir.clone(),
                 days,
             )
         });
@@ -610,74 +611,98 @@ pub async fn serve_with_instances(
     }
 }
 
-/// The scheduled retention sweep. Each pass runs the engine's sweep of `engine.sqlite`
-/// ([`conn_engine::SqliteEngine::maintenance_sweep`]), then, with a turn store, its retention
-/// ([`conn_engine::run_retention_sweep`]), which reads the legacy store the first pass cleaned.
+/// The scheduled retention sweep ([`retention_pass`]).
 fn spawn_retention_sweep(
     engine: Arc<conn_engine::SqliteEngine>,
     turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
-    v2_path: std::path::PathBuf,
+    state_dir: PathBuf,
     retention_days: u64,
 ) -> tokio::task::JoinHandle<()> {
-    let max_cold_bytes = conn_engine::ColdPackStore::configured_max_bytes();
     tokio::spawn(async move {
         let mut delay = Duration::from_secs(30);
         loop {
             tokio::time::sleep(delay).await;
             delay = Duration::from_secs(6 * 3600);
-            match engine.maintenance_sweep(retention_days).await {
-                Ok(rep) => eprintln!(
-                    "conn-server: engine sweep ({retention_days}d): pruned {} events, cleaned {} threads ({} events), pruned {} receipts, vacuumed {}, released {} pages, deferred {}, checkpointed {}, {} -> {} B",
-                    rep.events_pruned,
-                    rep.threads_cleaned,
-                    rep.thread_events_deleted,
-                    rep.receipts_pruned,
-                    rep.vacuumed,
-                    rep.pages_released,
-                    rep.reclaim_deferred,
-                    rep.checkpointed,
-                    rep.bytes_before,
-                    rep.bytes_after,
-                ),
-                Err(err) => eprintln!("conn-server: engine sweep error: {err}"),
-            }
-            let Some(hub) = &turn_hub else { continue };
-            let store = Arc::clone(hub.store());
-            let v2 = v2_path.clone();
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-            match tokio::task::spawn_blocking(move || {
-                conn_engine::run_retention_sweep(
-                    &store,
-                    Some(&v2),
-                    now_ms,
-                    retention_days,
-                    max_cold_bytes,
-                )
-            })
-            .await
-            {
-                Ok(Ok(rep))
-                    if rep.cold_files_removed > 0
-                        || rep.threads_stubbed > 0
-                        || rep.receipts_pruned > 0 =>
-                {
-                    eprintln!(
-                        "conn-server: retention sweep ({retention_days}d): removed {} cold packs ({} B), stubbed {} threads, pruned {} receipts",
-                        rep.cold_files_removed,
-                        rep.cold_bytes_freed,
-                        rep.threads_stubbed,
-                        rep.receipts_pruned,
-                    );
-                }
-                Ok(Err(err)) => {
-                    eprintln!("conn-server: retention sweep error: {err}");
-                }
-                _ => {}
-            }
+            let store = turn_hub.as_ref().map(|hub| Arc::clone(hub.store()));
+            retention_pass(&engine, store, &state_dir, retention_days).await;
         }
     })
+}
+
+/// One pass runs the engine's sweep of `engine.sqlite`
+/// ([`conn_engine::SqliteEngine::maintenance_sweep`]), then, with a turn store, its retention
+/// ([`conn_engine::run_retention_sweep`]), which reads the legacy store the first pass cleaned,
+/// then the Antigravity files of the threads both left expired or deleted
+/// ([`conn_provider_acp::sweep_antigravity`]).
+async fn retention_pass(
+    engine: &conn_engine::SqliteEngine,
+    store: Option<Arc<conn_engine::TurnStore>>,
+    state_dir: &Path,
+    retention_days: u64,
+) {
+    match engine.maintenance_sweep(retention_days).await {
+        Ok(rep) => eprintln!(
+            "conn-server: engine sweep ({retention_days}d): pruned {} events, cleaned {} threads ({} events), pruned {} receipts, vacuumed {}, released {} pages, deferred {}, checkpointed {}, {} -> {} B",
+            rep.events_pruned,
+            rep.threads_cleaned,
+            rep.thread_events_deleted,
+            rep.receipts_pruned,
+            rep.vacuumed,
+            rep.pages_released,
+            rep.reclaim_deferred,
+            rep.checkpointed,
+            rep.bytes_before,
+            rep.bytes_after,
+        ),
+        Err(err) => eprintln!("conn-server: engine sweep error: {err}"),
+    }
+    let Some(store) = store else { return };
+    let max_cold_bytes = conn_engine::ColdPackStore::configured_max_bytes();
+    let state_dir = state_dir.to_owned();
+    let swept = tokio::task::spawn_blocking(move || {
+        let v2 = state_dir.join("engine.sqlite");
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        };
+        let rep = conn_engine::run_retention_sweep(
+            &store,
+            Some(&v2),
+            now_ms(),
+            retention_days,
+            max_cold_bytes,
+        )?;
+        if rep.cold_files_removed > 0 || rep.threads_stubbed > 0 || rep.receipts_pruned > 0 {
+            eprintln!(
+                "conn-server: retention sweep ({retention_days}d): removed {} cold packs ({} B), stubbed {} threads, pruned {} receipts",
+                rep.cold_files_removed,
+                rep.cold_bytes_freed,
+                rep.threads_stubbed,
+                rep.receipts_pruned,
+            );
+        }
+        let rep = conn_provider_acp::sweep_antigravity(&state_dir, &|| {
+            conn_engine::retention_evidence(&store, Some(&v2), now_ms(), retention_days)
+        })?;
+        if rep != conn_provider_acp::AntigravitySweep::default() {
+            eprintln!(
+                "conn-server: Antigravity sweep ({retention_days}d): emptied {} thread folders, removed {} generated files, {} legacy conversations and {} logs ({} B), {} in use, {} failed",
+                rep.slots_removed,
+                rep.generated_files_removed,
+                rep.legacy_conversations_removed,
+                rep.logs_removed,
+                rep.bytes_freed,
+                rep.busy,
+                rep.failed,
+            );
+        }
+        Ok::<(), String>(())
+    })
+    .await;
+    if let Ok(Err(err)) = swept {
+        eprintln!("conn-server: retention sweep error: {err}");
+    }
 }
 
 struct StopParts<'a> {
@@ -925,5 +950,117 @@ mod stored_grok_settings_tests {
         assert!(legacy.enabled, "a legacy enable: on");
         assert_eq!(legacy.binary_path, "/opt/legacy-grok");
         assert!(!broken.enabled, "a broken file: off");
+    }
+}
+
+#[cfg(test)]
+mod retention_pass_tests {
+    use super::*;
+
+    /// The scheduled pass over real stores and folders: after the engine's cleanup the expired
+    /// and the deleted thread's Antigravity folders go in the same pass, the recent, pinned and
+    /// quiet ones stay whole, a folder in use goes in the next pass, and the shared account
+    /// file is untouched.
+    #[tokio::test(flavor = "current_thread")]
+    async fn retention_pass_reclaims_expired_antigravity_folders() {
+        use serde_json::json;
+        use sha2::Digest;
+        let sha = |text: &str| conn_support::hex::hex(&sha2::Sha256::digest(text.as_bytes()));
+        let dir = std::env::temp_dir().join(format!("conn-agy-pass-{}", conn_support::uuid_v4()));
+        let root = dir.join("project");
+        std::fs::create_dir_all(&root).expect("project");
+        let root = root.to_string_lossy().into_owned();
+        let day = Duration::from_secs(86_400);
+        let then = std::time::SystemTime::now() - day * 20;
+        let since = then
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis();
+        let clock = Arc::new(conn_engine::ManualClock::at(
+            u64::try_from(since).expect("clock"),
+        ));
+        let mut config = EngineConfig::new(dir.join("engine.sqlite"));
+        config.projects = vec![ProjectConfig {
+            title: "Project".into(),
+            workspace_root: root.clone(),
+        }];
+        config.clock = clock.clone();
+        let engine = SqliteEngine::open(config).expect("engine");
+        let send = |command: serde_json::Value| {
+            let engine = &engine;
+            async move {
+                let command = conn_contract::from_json(command).expect("command");
+                engine.dispatch(command).await.expect("dispatch");
+            }
+        };
+        let profile = dir.join("providers/antigravity").join(sha("antigravity"));
+        let token = profile.join("antigravity-acp/antigravity-oauth-token");
+        std::fs::create_dir_all(profile.join("antigravity-acp")).expect("shared");
+        std::fs::write(&token, "synthetic-oauth-secret").expect("token");
+        let slot = |thread: &str| profile.join("threads").join(&sha(thread)[..24]);
+        let all = [
+            "settled", "archived", "busy", "deleted", "pinned", "quiet", "recent",
+        ];
+        for thread in all {
+            if thread == "recent" {
+                clock.advance(day * 20);
+            }
+            send(
+                json!({"type":"thread.create","commandId":format!("create-{thread}"),
+                "threadId":thread,"projectId":SqliteEngine::project_id_for(&root),"title":thread,
+                "modelSelection":{"instanceId":"antigravity","model":"antigravity-default"},
+                "runtimeMode":"auto","interactionMode":"default","branch":null,
+                "worktreePath":null,"createdBy":"user","creationSource":"web"}),
+            )
+            .await;
+            let end = match thread {
+                "quiet" => None,
+                "archived" => Some("thread.archive"),
+                "deleted" => Some("thread.delete"),
+                _ => Some("thread.settle"),
+            };
+            if let Some(end) = end {
+                send(json!({"type":end,"commandId":format!("end-{thread}"),"threadId":thread}))
+                    .await;
+            }
+            if thread == "pinned" {
+                send(
+                    json!({"type":"thread.pin","commandId":"pin","threadId":thread,
+                    "orderKey":"a0"}),
+                )
+                .await;
+            }
+            let db = slot(thread).join("conversations/c.db");
+            std::fs::create_dir_all(slot(thread).join("conversations")).expect("slot");
+            std::fs::write(slot(thread).join(".conn.lock"), "").expect("lock");
+            std::fs::write(&db, "synthetic").expect("conversation");
+            let file = std::fs::File::options().write(true).open(&db);
+            file.expect("open").set_modified(then).expect("age");
+        }
+        let store = Arc::new(
+            conn_engine::TurnStore::open(&dir.join("turns-v3.sqlite")).expect("turn store"),
+        );
+        let left = || {
+            let mut left = all.to_vec();
+            left.retain(|thread| slot(thread).join("conversations/c.db").exists());
+            left
+        };
+        let agent = std::fs::File::options()
+            .write(true)
+            .open(slot("busy").join(".conn.lock"))
+            .expect("lock");
+        agent.try_lock().expect("held");
+        retention_pass(&engine, Some(store.clone()), &dir, 14).await;
+        assert_eq!(left(), ["busy", "pinned", "quiet", "recent"]);
+        agent.unlock().expect("release");
+        retention_pass(&engine, Some(store.clone()), &dir, 14).await;
+        assert_eq!(left(), ["pinned", "quiet", "recent"]);
+        assert_eq!(
+            std::fs::read_to_string(&token).expect("token"),
+            "synthetic-oauth-secret"
+        );
+        engine.shutdown().await;
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

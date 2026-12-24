@@ -42,8 +42,8 @@ pub(crate) use lease::{Lease, NOT_OWNER, lease_guard, owns};
 pub use maintenance::MaintenanceReport;
 pub(crate) use maintenance::{
     CLEANUP_EVENT_BATCH, INCREMENTAL_VACUUM_PAGES, RECEIPT_PRUNE_BATCH, Reclaim, SupersededPass,
-    expired_receipt_sql, expires, expiring_threads, kept_event_sql, lineage, merged_providers,
-    outlives_its_row, plan_reclaim,
+    expired_receipt_sql, expires, expiring_threads, has_open_work, is_quiet, kept_event_sql,
+    lineage, merged_providers, needs_cleanup, outlives_its_row, plan_reclaim,
 };
 pub(crate) use projects::new_project;
 pub(crate) use read_pool::ReadPool;

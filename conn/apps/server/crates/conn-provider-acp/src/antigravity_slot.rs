@@ -20,8 +20,11 @@
 //! - `<slot>/.conn.lock` (`flock`) is held for the process's lifetime; under it, the slot's
 //!   conversation summaries are cleared before the boot.
 //! - A conversation still in the legacy shared folder is copied into the slot on its first
-//!   resume, with its brain and its subagents' conversations; the legacy folder is never
-//!   changed.
+//!   resume, with its brain and its subagents' conversations. The resume only reads the legacy
+//!   folder.
+//! - A deleted or expired thread's slot is emptied under the same lock ([`CleanupLock`],
+//!   `antigravity_sweep`). The lock file stays, so every process and cleanup of a thread
+//!   always locks the same file.
 //!
 //! Everything here blocks: call it off the runtime thread.
 
@@ -64,12 +67,17 @@ pub(crate) struct SlotPath {
     pub disposable: bool,
 }
 
+/// The folder name of a thread's slot, below `threads/`.
+pub(crate) fn slot_key(thread_id: &str) -> String {
+    use sha2::Digest;
+    let mut hash = conn_support::hex::hex(&sha2::Sha256::digest(thread_id.as_bytes()));
+    hash.truncate(24);
+    hash
+}
+
 /// The slot of one Conn thread.
 pub(crate) fn thread_slot(profile: &Path, thread_id: &str) -> SlotPath {
-    use sha2::Digest;
-    let hash = conn_support::hex::hex(&sha2::Sha256::digest(thread_id.as_bytes()));
-    let key = hash.get(..24).unwrap_or(&hash);
-    let relative = format!("threads/{key}");
+    let relative = format!("threads/{}", slot_key(thread_id));
     SlotPath {
         dir: profile.join(&relative),
         relative,
@@ -195,6 +203,91 @@ impl Drop for Held {
     }
 }
 
+/// A thread's slot held for cleanup. Unlike [`Held`] it waits for nothing and prepares nothing
+/// for a boot; a process of the thread that starts meanwhile waits for it as for another
+/// process.
+pub(crate) struct CleanupLock {
+    dir: PathBuf,
+    shared: PathBuf,
+    lock: File,
+}
+
+impl CleanupLock {
+    /// `None` when the thread has no slot here, or a link is in its place. `WouldBlock` while a
+    /// process holds the slot.
+    pub(crate) fn acquire(profile: &Path, thread_id: &str) -> std::io::Result<Option<Self>> {
+        let managed = crate::antigravity_work::managed_dir;
+        let Some(dir) = managed(profile, &["threads", &slot_key(thread_id)]) else {
+            return Ok(None);
+        };
+        let path = dir.join(LOCK);
+        if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            return Err(std::io::Error::other("the slot's lock is not a file"));
+        }
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        Ok(Some(Self {
+            dir,
+            shared: profile.join(LEGACY),
+            lock,
+        }))
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Removes all the slot holds but its lock file. An account file agy wrote here in place of
+    /// its link goes to the shared folder first, as after an exit.
+    pub(crate) fn empty(&self) -> std::io::Result<()> {
+        if self.shared.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+            return Err(std::io::Error::other("the shared folder is not a folder"));
+        }
+        if holds_data(&self.dir)? {
+            reconcile(&self.dir, &self.shared)?;
+        }
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry.file_name() == LOCK {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                remove_file(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CleanupLock {
+    fn drop(&mut self) {
+        // As in [`Held::finish`]: a child between fork and exec may hold a duplicate.
+        let _ = self.lock.unlock();
+    }
+}
+
+/// Whether a slot holds more than its lock file.
+pub(crate) fn holds_data(slot: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(slot)? {
+        if entry?.file_name() != LOCK {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(unix)]
 fn private(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -293,7 +386,7 @@ fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
 }
 
 /// A native id that is safe as one path component.
-fn safe_id(id: &str) -> bool {
+pub(crate) fn safe_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -348,7 +441,7 @@ fn migrate_one(
         std::fs::rename(&staging, slot_brain.join(id))?;
     }
     if depth < MAX_CHILD_DEPTH {
-        for child in children(&slot_brain.join(id)) {
+        for child in children(&slot_brain.join(id))? {
             let _ = migrate_one(legacy, slot, &child, depth + 1, budget)?;
         }
     }
@@ -370,20 +463,20 @@ fn migrate_one(
 }
 
 /// The subagent conversations a brain names (`.system_generated/subagents/<id>.json`).
-fn children(brain: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(brain.join(".system_generated").join("subagents")) else {
-        return Vec::new();
+pub(crate) fn children(brain: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(brain.join(".system_generated").join("subagents")) {
+        Err(error) if error.kind() == NotFound => return Ok(Vec::new()),
+        entries => entries?,
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            name.to_str()
-                .and_then(|n| n.strip_suffix(".json"))
-                .filter(|id| safe_id(id))
-                .map(str::to_owned)
-        })
-        .collect()
+    let mut found = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let id = name.to_str().and_then(|n| n.strip_suffix(".json"));
+        if let Some(id) = id.filter(|id| safe_id(id)) {
+            found.push(id.to_owned());
+        }
+    }
+    Ok(found)
 }
 
 /// Copies a folder tree; links are not followed and not copied.
