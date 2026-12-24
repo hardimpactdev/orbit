@@ -716,3 +716,36 @@ async fn devices_grant_loss_notifies_the_mac_with_screen_off(app: Application) {
         &NODE_ACCESS_REQUIRED,
     );
 }
+
+/// The settings route is Gateway-only whatever its body holds, through the real admission. A grant to the node still
+/// reaches the general update.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn devices_settings_route_refuses_a_node_only_grant_for_any_setting(app: Application) {
+    super::tests::record_serving().await;
+    peer("mini", "10.44.0.9", &[]).await;
+    peer(VIEWER, "10.44.0.42", &["mini"]).await;
+    let send = async |path: &str, body: Value| {
+        app.request(Method::PATCH, path)
+            .with_ip(VIEWER_IP)
+            .json(body)
+            .await
+    };
+    for body in [
+        json!({"task_instances": false}),
+        json!({"devices": true}),
+        json!({}),
+    ] {
+        let reply = send("/api/v1/nodes/mini/settings", body.clone()).await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(reply.json()["error"]["code"], NODE_ACCESS_REQUIRED.code);
+    }
+    let settings = async || db::get_node("mini").await.unwrap().unwrap().settings;
+    assert_eq!(settings().await, orbit_proto::RoleSettings::default());
+    let general = |settings: Value| send("/api/v1/nodes/mini", json!({"settings": settings}));
+    let reply = general(json!({"devices": true})).await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    let reply = general(json!({"task_instances": false})).await;
+    assert_eq!(reply.status(), StatusCode::OK, "{}", reply.text());
+    assert_eq!(settings().await.task_instances, Some(false));
+    assert_eq!(settings().await.devices, None);
+}

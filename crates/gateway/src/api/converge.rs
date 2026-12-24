@@ -1212,10 +1212,14 @@ mod tests {
                         json!({"id": tool["id"], "status": "installed", "installed_version": version})
                     })
                     .collect();
-                Ok(if kind == orbit_proto::action::TOOL_CONVERGE {
-                    json!({"repositories": [], "tools": tools})
-                } else {
-                    json!({"roles": {}})
+                Ok(match kind {
+                    orbit_proto::action::TOOL_CONVERGE => {
+                        json!({"repositories": [], "tools": tools})
+                    }
+                    orbit_proto::action::TOOL_INSTALL => {
+                        json!({"status": "installed", "installed_version": "25.2.1"})
+                    }
+                    _ => json!({"roles": {}}),
                 })
             });
             state.bus = std::sync::Arc::new(
@@ -1370,6 +1374,138 @@ mod tests {
         assert_eq!(orders[1].kind, action::NODE_CONVERGE);
         assert_eq!(orders[1].params["settings"], json!({"devices": false}));
         assert_eq!(device_tools("mini").await, [], "no install stays pending");
+    }
+
+    /// A first Node install queued behind a Screen-only converge is another caller's: the converge leaves its record, and
+    /// it runs under its own Tool ID.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_off_keeps_a_queued_node_install_of_another_caller(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        let agent = state.bus.agent().unwrap();
+        let install = async |package: &str| {
+            let body = json!({"node": "mini", "manager": "brew", "package": package});
+            let (status, reply) = post(&state, "/api/v1/tools", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            reply["data"]["id"].as_str().unwrap().to_owned()
+        };
+        // Ongoing work holds the Mac, the converge waits behind it and the Node install behind both.
+        agent.hold_kind(action::TOOL_INSTALL);
+        install("jq").await;
+        agent.wait_for_held_receipt().await;
+        switch(&state, "mini", json!({"remote_control": true})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !db::has_running_node_operation("mini").await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the converge queues");
+        let queued = install("node").await;
+        let recorded = db::tools::find("mini", "brew", "node")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.status, "installing");
+        assert_eq!(agent.runs().len(), 1, "both wait");
+
+        state.bus.release_held();
+        let done = finished(&state, &queued).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let kinds: Vec<_> = agent.runs().into_iter().map(|run| run.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                action::TOOL_INSTALL,
+                action::NODE_CONVERGE,
+                action::TOOL_INSTALL
+            ]
+        );
+        assert_eq!(agent.runs()[2].params["id"], recorded.id);
+        let node = db::tools::find("mini", "brew", "node")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (node.id, node.status.as_str()),
+            (recorded.id, "installed"),
+            "{node:?}"
+        );
+    }
+
+    /// A converge that claimed its Tools, was interrupted and resumes with Simulators off takes back its own records only.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_off_after_an_interrupted_claim_releases_only_its_own_tools(app: Application) {
+        use crate::operations::{self, kind, tools::claim_device_tools};
+        use orbit_proto::{RoleSettings, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        let record = async |package: &str, manager: &str, version: Option<&str>| {
+            db::tools::insert(
+                &db::tools::NewTool {
+                    node: "mini",
+                    manager,
+                    package,
+                    desired_version: version,
+                    version_constraint: None,
+                    apt_repository_id: None,
+                    release: None,
+                    status: if version.is_some() {
+                        "installed"
+                    } else {
+                        "installing"
+                    },
+                    installed_version: version,
+                    owned: version.is_some(),
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+        };
+        // Another caller's queued Node, an older engine, and nothing for the last Tool.
+        let [node, engine, _] = DEVICE_TOOLS;
+        let queued = record(node.package, node.manager, None).await;
+        let older = record(engine.package, engine.manager, Some("0.0.1")).await;
+        let on = RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        };
+        db::node_settings::set_settings("mini", &on).await.unwrap();
+        let input = json!({"roles": null, "full": false});
+        let op = operations::record("mini", kind::NODE_CONVERGE, input)
+            .await
+            .unwrap();
+        operations::run(&state, op.clone(), move |_| async move {
+            let sent = claim_device_tools("mini", None, false).await?;
+            db::node_settings::set_settings(
+                "mini",
+                &RoleSettings {
+                    devices: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let after = claim_device_tools("mini", None, false).await?;
+            Ok(json!({"sent": sent.len(), "after": after.len()}))
+        });
+        let done = finished(&state, &op.id.to_string()).await;
+        assert_eq!(done["result"], json!({"sent": 3, "after": 0}), "{done}");
+
+        let left: Vec<_> = device_tools("mini")
+            .await
+            .into_iter()
+            .map(|t| (t.id, t.status, t.desired_version))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                (queued.id, "installing".to_owned(), None),
+                (older.id, "installed".to_owned(), Some("0.0.1".to_owned())),
+            ]
+        );
     }
 
     #[laravel::test(app = with_tool_agent)]

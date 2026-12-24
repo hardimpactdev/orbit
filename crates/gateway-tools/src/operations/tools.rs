@@ -19,7 +19,7 @@ use orbit_proto::{BusyReason, InstallOutcome, action, state::AgentState};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{JobResult, db_err, send_action, send_order, step_order_id};
+use super::{JobResult, db_err, load_step, record_step, send_action, send_order, step_order_id};
 use crate::{
     AppState,
     db::{
@@ -723,6 +723,9 @@ pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
 /// already holds at its version is adopted, never sent: an unpinned order would upgrade the Node its owner installed.
 /// `report` is the Mac's own report, since a converge receipt lists no packages. `full` sends every one. The calling
 /// Operation holds the node.
+///
+/// The Operation keeps which records it made pending ([`DeviceClaim`]). Only those are cleaned up when a Hub restart
+/// interrupted it and Simulators are off by the time it resumes. A record another caller's queued Operation wrote stays.
 pub async fn claim_device_tools(
     node: &str,
     report: Option<&orbit_proto::state::NodeState>,
@@ -736,20 +739,19 @@ pub async fn claim_device_tools(
                 .find(|t| t.manager == wanted.manager && t.package == wanted.package)
         };
         let now = Utc::now();
+        let step_error = |error: String| laravel::Error::msg(error);
         let offers = db::get_node(node)
             .await?
             .is_some_and(|n| n.settings.offers_devices());
         if !offers {
-            for tool in orbit_proto::tool_pins::DEVICE_TOOLS
-                .iter()
-                .filter_map(recorded)
-                .filter(|t| matches!(t.status.as_str(), "installing" | "updating"))
-            {
-                release_device_tool(tool, now).await?;
+            let claim = load_step(STEP_DEVICE_TOOLS).await.map_err(step_error)?;
+            if let Some(claim) = claim.and_then(|c| serde_json::from_value(c).ok()) {
+                release_device_tools(&claim, &records, now).await?;
             }
             return Ok(Vec::new());
         }
         let mut send = Vec::new();
+        let mut claim = DeviceClaim::default();
         for wanted in &orbit_proto::tool_pins::DEVICE_TOOLS {
             let installed = crate::converge::device_tool_version(wanted, &records, report);
             let id = match (recorded(wanted), installed.as_deref()) {
@@ -800,36 +802,74 @@ pub async fn claim_device_tools(
                 tdb::set_pinned(id, true).await?;
             }
             if full || installed.is_none() {
+                match recorded(wanted) {
+                    None => claim.added.push(id),
+                    // Pending already: an earlier caller's install or update waits behind this Operation.
+                    Some(t) if is_pending(t) => {}
+                    Some(_) => claim.changed.push(id),
+                }
                 send.extend(tdb::get(id).await?);
             }
         }
+        // A resumed Operation keeps its first claim: the records were pending when it looked again.
+        record_step(STEP_DEVICE_TOOLS, &json!(claim))
+            .await
+            .map_err(step_error)?;
         Ok(send)
     })
     .await
     .map_err(db_err)
 }
 
-/// Ends a device Tool write a Hub restart interrupted, when Simulators went off before it resumed: back to what was
-/// installed before, or gone when nothing was. A Mac that did install it is adopted from its report the next time.
-async fn release_device_tool(tool: &Tool, now: chrono::DateTime<Utc>) -> db::Result<()> {
-    match &tool.confirmed_intent {
-        Some(Intent {
-            desired_version,
-            apt_repository_id,
-            installed_version: Some(version),
-            ..
-        }) => {
-            tdb::adopt(
-                tool.id,
-                desired_version.as_deref(),
-                *apt_repository_id,
-                version,
-                now,
-            )
-            .await
+/// The step that keeps a Mac converge's [`DeviceClaim`].
+const STEP_DEVICE_TOOLS: &str = "device-tools";
+
+/// The Tool records one converge made pending, by id.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct DeviceClaim {
+    /// Recorded by the converge.
+    added: Vec<i64>,
+    /// Recorded before, and not pending then.
+    changed: Vec<i64>,
+}
+
+fn is_pending(tool: &Tool) -> bool {
+    matches!(tool.status.as_str(), "installing" | "updating")
+}
+
+/// Ends the writes of an interrupted `claim` that are still pending: a Tool goes back to what was installed before, and a
+/// record the claim added goes. A Mac that did install one is adopted from its report the next time.
+async fn release_device_tools(
+    claim: &DeviceClaim,
+    records: &[Tool],
+    now: chrono::DateTime<Utc>,
+) -> db::Result<()> {
+    for tool in records.iter().filter(|t| is_pending(t)) {
+        if claim.added.contains(&tool.id) {
+            tdb::delete(tool.id).await?;
+        } else if claim.changed.contains(&tool.id) {
+            match &tool.confirmed_intent {
+                Some(Intent {
+                    desired_version,
+                    apt_repository_id,
+                    installed_version: Some(version),
+                    ..
+                }) => {
+                    tdb::adopt(
+                        tool.id,
+                        desired_version.as_deref(),
+                        *apt_repository_id,
+                        version,
+                        now,
+                    )
+                    .await?;
+                }
+                // It never was installed: it failed before the claim, and it still did.
+                _ => tdb::set_failed(tool.id, "install", "tool.manager_failed", now).await?,
+            }
         }
-        _ => tdb::delete(tool.id).await,
     }
+    Ok(())
 }
 
 /// Sends `tool.converge` for `tools` on `node` as order `order`, records each Tool's result and waits for an agent
