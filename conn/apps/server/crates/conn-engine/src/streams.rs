@@ -241,13 +241,15 @@ pub(crate) async fn subscribe_thread(
             // Rows a client holds are patched by changed rows unless the server now hides some
             // (a rollback) or the thread was created again; then the snapshot below replaces them.
             // A long gap gets the newest window instead: changes grow with time away, a window
-            // does not. A deleted thread keeps the changes, which end in `thread.deleted`; if no
-            // changes remain after `after`, reject instead of opening an empty live stream.
+            // does not. A deleted thread has no snapshot to be reset to, so it always keeps the
+            // changes, which end in `thread.deleted`; if no changes remain after `after`, reject
+            // instead of opening an empty live stream.
             // `CHANGES_MAX_ITEMS` is one page, so changes that fit are the whole first page.
+            let exists = store.thread_exists(&id)?;
             if let Some(after) = changes_after.filter(|after| can_replay(*after, high, imported))
                 && store.thread_known(&id)?
-                && !store.thread_changes_need_reset(&id, after)?
-                && let Some(page) = if store.thread_exists(&id)? {
+                && !(exists && store.thread_changes_need_reset(&id, after)?)
+                && let Some(page) = if exists {
                     store.thread_changes_if_fit(&id, after, CHANGES_MAX_ITEMS, CHANGES_MAX_BYTES)?
                 } else {
                     let page = store.thread_changes_after(&id, after, LIVE_READ_BATCH)?;
@@ -267,7 +269,7 @@ pub(crate) async fn subscribe_thread(
             {
                 return first(items, high);
             }
-            if !store.thread_exists(&id)? {
+            if !exists {
                 return Ok(None);
             }
             first(vec![fresh_snapshot(store, &id, shape)?], high)

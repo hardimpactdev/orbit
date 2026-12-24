@@ -429,12 +429,12 @@ pub fn compact_v2_storage(
         "turn_item_positions",
         "legacy_cleanup",
     ] {
-        copy_table_verbatim(&src, &mut dst, table)?;
+        copy_table(&src, &mut dst, table, None)?;
     }
 
-    // Copy receipts (keep all recent receipts or last 100,000 by sequence for offline
-    // idempotency), with their own time when the source keeps one, so they expire when they
-    // would have.
+    // Receipts by the sweep's own rule ([`crate::store::expired_receipt_sql`]): every one inside
+    // the window or of unfinished work, however many there are and whatever sequence each
+    // answers. A source whose receipts keep no time yet, or no retention, copies them all.
     {
         let has_time: bool = src
             .query_row(
@@ -443,53 +443,11 @@ pub fn compact_v2_storage(
                 |r| r.get(0),
             )
             .map_err(|e| format!("compact: receipt columns: {e}"))?;
-        let tx = dst
-            .transaction()
-            .map_err(|e| format!("compact: receipts tx: {e}"))?;
-        if let Ok(mut stmt) = src.prepare(if has_time {
-            "SELECT command_id, command_type, sequence, owner_kind, owner_id, error, created_ms
-             FROM receipts ORDER BY sequence DESC LIMIT 100000"
-        } else {
-            "SELECT command_id, command_type, sequence, owner_kind, owner_id, error, NULL
-             FROM receipts ORDER BY sequence DESC LIMIT 100000"
-        }) {
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
-                    ))
-                })
-                .map_err(|e| format!("compact: read receipts: {e}"))?;
-            let mut ins = tx
-                .prepare(if has_time {
-                    "INSERT OR IGNORE INTO receipts
-                       (command_id, command_type, sequence, owner_kind, owner_id, error, created_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
-                } else {
-                    "INSERT OR IGNORE INTO receipts
-                       (command_id, command_type, sequence, owner_kind, owner_id, error)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-                })
-                .map_err(|e| format!("compact: ins receipts: {e}"))?;
-            for row in rows {
-                let (cid, ctype, seq, ok, oid, err_s, created) =
-                    row.map_err(|e| format!("compact: receipt row: {e}"))?;
-                let done = if has_time {
-                    ins.execute(params![cid, ctype, seq, ok, oid, err_s, created])
-                } else {
-                    ins.execute(params![cid, ctype, seq, ok, oid, err_s])
-                };
-                done.map_err(|e| format!("compact: insert receipt: {e}"))?;
-            }
-        }
-        tx.commit()
-            .map_err(|e| format!("compact: commit receipts: {e}"))?;
+        let expired = crate::store::expired_receipt_sql();
+        let leave_out = cutoff_ms
+            .filter(|_| has_time)
+            .map(|cutoff| (expired.as_str(), cutoff));
+        copy_table(&src, &mut dst, "receipts", leave_out)?;
     }
 
     // Copy threads: active/protected kept verbatim; >14d settled marked with `prunedAt` stub metadata.
@@ -544,6 +502,9 @@ pub fn compact_v2_storage(
     retained_sorted.sort();
     let pack_day_default = ColdPackStore::utc_day_from_ms(now_ms);
 
+    // The newest event left out of a kept thread: `afterSequence` resumes from before it get a
+    // snapshot, as after a live prune.
+    let mut pruned_through = 0i64;
     for tid in &retained_sorted {
         let mut seqs_to_keep: HashSet<i64> = HashSet::new();
         let tx = dst
@@ -675,44 +636,47 @@ pub fn compact_v2_storage(
             }
         }
 
-        // Keep ONLY current-entity `events` (with tiered `turn-item.updated` payloads!) +
-        // latest non-entity control events (max 64) so `changesAfterSequence` stays valid without
-        // storing 2.8 GiB of superseded historical `turn-item.updated` dumps!
+        // Events by the live prune's rule ([`crate::store::outlives_its_row`]): the one that last
+        // wrote each current row (with tiered `turn-item.updated` payloads), and every one that
+        // writes no row or that receipts and checkpoints read. Resumes from an older cursor
+        // then still get what changed, without the superseded historical dumps. Of the
+        // `thread.pull-request-synced` events, each with the whole thread, only the newest stays:
+        // a resume from before any of them gets that one.
         {
+            let newest_sync: i64 = src
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM events
+                     WHERE thread_id = ?1 AND type = 'thread.pull-request-synced'",
+                    [tid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("compact: newest sync: {e}"))?;
             let mut stmt = src
                 .prepare(
                     "SELECT seq, command_id, type, streaming, event
                      FROM events WHERE thread_id = ?1",
                 )
                 .map_err(|e| format!("compact: select events: {e}"))?;
-            let rows = stmt
-                .query_map([tid], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })
+            let mut rows = stmt
+                .query([tid])
                 .map_err(|e| format!("compact: select events: {e}"))?;
             let mut ins = tx
-                .prepare(
-                    "INSERT INTO events (seq, thread_id, command_id, type, streaming, event)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
+                .prepare(INSERT_EVENT_SQL)
                 .map_err(|e| format!("compact: ins events: {e}"))?;
-            for row in rows {
-                let (seq, cmd_id, typ, streaming, mut ev_json) =
-                    row.map_err(|e| format!("compact: ev row: {e}"))?;
-                let keep = seqs_to_keep.contains(&seq)
-                    || matches!(
-                        typ.as_str(),
-                        "thread.created" | "thread.deleted" | "checkpoint.captured"
-                    );
-                if !keep {
+            let ev_err = |e: rusqlite::Error| format!("compact: ev row: {e}");
+            while let Some(row) = rows.next().map_err(ev_err)? {
+                let seq: i64 = row.get(0).map_err(ev_err)?;
+                let typ: String = row.get(2).map_err(ev_err)?;
+                let superseded_sync = typ == "thread.pull-request-synced" && seq < newest_sync;
+                if superseded_sync
+                    || !(seqs_to_keep.contains(&seq) || crate::store::outlives_its_row(&typ))
+                {
+                    pruned_through = pruned_through.max(seq);
                     continue;
                 }
+                let cmd_id: Option<String> = row.get(1).map_err(ev_err)?;
+                let streaming: i64 = row.get(3).map_err(ev_err)?;
+                let mut ev_json: String = row.get(4).map_err(ev_err)?;
                 if typ == "turn-item.updated"
                     && ev_json.len() > crate::tool_tiering::INLINE_TOOL_THRESHOLD_BYTES
                     && let Ok(mut ev) = serde_json::from_str::<Value>(&ev_json)
@@ -734,6 +698,21 @@ pub fn compact_v2_storage(
         tx.commit()
             .map_err(|e| format!("compact: commit thread {tid}: {e}"))?;
     }
+
+    if pruned_through > 0 {
+        dst.execute(
+            "INSERT INTO meta (key, value) VALUES ('events_pruned_through', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+            [pruned_through],
+        )
+        .map_err(|e| format!("compact: prune mark: {e}"))?;
+    }
+    let gone: Vec<(&str, bool)> = all_threads
+        .iter()
+        .filter(|(tid, _, deleted, ..)| *deleted != 0 || expiring.contains(tid))
+        .map(|(tid, _, deleted, ..)| (tid.as_str(), *deleted != 0))
+        .collect();
+    copy_gone_thread_events(&src, &mut dst, &gone)?;
 
     // Preserve monotonic max sequence anchor in `events` so `next_seq` never regresses!
     let max_src_seq: i64 = src
@@ -821,6 +800,50 @@ pub fn compact_v2_storage(
     })
 }
 
+const INSERT_EVENT_SQL: &str = "INSERT INTO events
+   (seq, thread_id, command_id, type, streaming, event)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+/// The events of threads whose rows the compaction leaves out, given as `(id, deleted)`: the
+/// ones receipts and checkpoints read, as a live cleanup keeps them, and a deleted thread's last
+/// `thread.deleted`. That one ends a resume from any older cursor, and proves the id was used.
+fn copy_gone_thread_events(
+    src: &Connection,
+    dst: &mut Connection,
+    threads: &[(&str, bool)],
+) -> Result<(), String> {
+    let fail = |e: rusqlite::Error| format!("compact: events of gone threads: {e}");
+    let tx = dst.transaction().map_err(fail)?;
+    {
+        let mut select = src
+            .prepare(&format!(
+                "SELECT seq, command_id, type, streaming, event FROM events
+                 WHERE thread_id = ?1 AND (type IN ({})
+                   OR (?2 AND seq = (SELECT MAX(seq) FROM events
+                         WHERE thread_id = ?1 AND type = 'thread.deleted')))",
+                crate::store::KEPT_EVENT_TYPES
+            ))
+            .map_err(fail)?;
+        let mut insert = tx.prepare(INSERT_EVENT_SQL).map_err(fail)?;
+        for (thread, deleted) in threads {
+            let mut rows = select.query(params![thread, deleted]).map_err(fail)?;
+            while let Some(row) = rows.next().map_err(fail)? {
+                insert
+                    .execute(params![
+                        row.get::<_, i64>(0).map_err(fail)?,
+                        thread,
+                        row.get::<_, Option<String>>(1).map_err(fail)?,
+                        row.get::<_, String>(2).map_err(fail)?,
+                        row.get::<_, i64>(3).map_err(fail)?,
+                        row.get::<_, String>(4).map_err(fail)?,
+                    ])
+                    .map_err(fail)?;
+            }
+        }
+    }
+    tx.commit().map_err(fail)
+}
+
 /// For each thread the compaction stubbed: a `thread.created` boundary after every source
 /// sequence, so a client resuming from any cursor gets a fresh snapshot, and its
 /// `legacy_cleanup` evidence (the boundary, its highest run ordinal so no run id is handed out
@@ -904,7 +927,14 @@ fn write_stub_evidence(
         .map_err(|e| format!("compact: commit evidence: {e}"))
 }
 
-fn copy_table_verbatim(src: &Connection, dst: &mut Connection, table: &str) -> Result<(), String> {
+/// Copies `table` with every column the source has: all its rows, or all but the ones
+/// `leave_out` names, a condition on `r` with its one parameter.
+fn copy_table(
+    src: &Connection,
+    dst: &mut Connection,
+    table: &str,
+    leave_out: Option<(&str, i64)>,
+) -> Result<(), String> {
     let exists: bool = src
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -937,7 +967,8 @@ fn copy_table_verbatim(src: &Connection, dst: &mut Connection, table: &str) -> R
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let select_sql = format!("SELECT {col_list} FROM \"{table}\"");
+    let filter = leave_out.map_or(String::new(), |(sql, _)| format!(" WHERE NOT ({sql})"));
+    let select_sql = format!("SELECT {col_list} FROM \"{table}\" AS r{filter}");
     let insert_sql =
         format!("INSERT OR IGNORE INTO \"{table}\" ({col_list}) VALUES ({placeholders})");
 
@@ -951,7 +982,7 @@ fn copy_table_verbatim(src: &Connection, dst: &mut Connection, table: &str) -> R
         .prepare(&insert_sql)
         .map_err(|e| format!("compact: prepare ins {table}: {e}"))?;
     let mut rows = read_stmt
-        .query([])
+        .query(rusqlite::params_from_iter(leave_out.map(|(_, arg)| arg)))
         .map_err(|e| format!("compact: query {table}: {e}"))?;
     while let Some(row) = rows
         .next()

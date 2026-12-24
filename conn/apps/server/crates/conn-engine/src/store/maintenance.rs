@@ -18,7 +18,40 @@ use crate::shell::LIVE_RUN_STATUSES;
 
 /// Events a thread cleanup keeps, as [`prune_superseded_events`] keeps them: receipts read
 /// `run.created` (`accepted_first_message`, `created_run_status`), checkpoints read the other two.
-const KEPT_EVENT_TYPES: &str = "'run.created','checkpoint-scope.created','checkpoint.captured'";
+pub(crate) const KEPT_EVENT_TYPES: &str =
+    "'run.created','checkpoint-scope.created','checkpoint.captured'";
+
+/// Whether an event stays in the log after a newer event replaced its row: one that writes no
+/// row, or one of [`KEPT_EVENT_TYPES`]. The prune deletes every other superseded event, and the
+/// offline compaction copies by the same rule.
+pub(crate) fn outlives_its_row(event_type: &str) -> bool {
+    super::schema::collection_of(event_type).is_none()
+        || KEPT_EVENT_TYPES
+            .split(',')
+            .any(|kept| kept.trim_matches('\'') == event_type)
+}
+
+/// The condition under which receipt `r` has expired at `?1` (milliseconds): it was recorded
+/// (`created_ms`, not the sequence it answers) before then, its thread has no run that is not
+/// over (a held queue, a run a stop receipt fences), and neither is the run its command created.
+/// The sweep deletes these and the offline compaction leaves them out, so a retry of a pending
+/// command always gets its answer and never makes a second run.
+pub(crate) fn expired_receipt_sql() -> String {
+    let live = live_run_statuses_sql();
+    format!(
+        "r.created_ms < ?1
+         AND NOT (r.owner_kind = 'thread' AND EXISTS (
+           SELECT 1 FROM entities o WHERE o.thread_id = r.owner_id AND o.kind = 'runs'
+             AND o.body ->> '$.status' IN ({live})))
+         AND NOT EXISTS (
+           SELECT 1 FROM events e WHERE e.command_id = r.command_id
+             AND e.type = 'run.created'
+             AND EXISTS (SELECT 1 FROM entities o
+               WHERE o.thread_id = e.thread_id AND o.kind = 'runs'
+                 AND o.id = e.event ->> '$.payload.id'
+                 AND o.body ->> '$.status' IN ({live})))"
+    )
+}
 
 /// Old events one cleanup write deletes, so a long thread drains over several writes.
 pub(crate) const CLEANUP_EVENT_BATCH: i64 = 4096;
@@ -448,30 +481,17 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Deletes up to [`RECEIPT_PRUNE_BATCH`] receipts recorded before `cutoff_ms` (their own
-    /// `created_ms`, not the sequence they answer), in one write. A receipt stays while its
-    /// thread has a run that is not over (a held queue, a run a stop receipt fences) or while
-    /// the run its command created is not over, so a retry of such a command still gets its
-    /// answer and never makes a second run.
+    /// Deletes up to [`RECEIPT_PRUNE_BATCH`] receipts that expired at `cutoff_ms`
+    /// ([`expired_receipt_sql`]), in one write.
     pub(crate) fn prune_receipts_before(&mut self, cutoff_ms: u64) -> StoreResult<usize> {
-        let live = live_run_statuses_sql();
+        let expired = expired_receipt_sql();
         let tx = self.tx()?;
         let deleted = tx
             .tx
             .prepare_cached(&format!(
                 "DELETE FROM receipts WHERE command_id IN (
                    SELECT r.command_id FROM receipts r
-                   WHERE r.created_ms < ?1
-                     AND NOT (r.owner_kind = 'thread' AND EXISTS (
-                       SELECT 1 FROM entities o WHERE o.thread_id = r.owner_id AND o.kind = 'runs'
-                         AND o.body ->> '$.status' IN ({live})))
-                     AND NOT EXISTS (
-                       SELECT 1 FROM events e WHERE e.command_id = r.command_id
-                         AND e.type = 'run.created'
-                         AND EXISTS (SELECT 1 FROM entities o
-                           WHERE o.thread_id = e.thread_id AND o.kind = 'runs'
-                             AND o.id = e.event ->> '$.payload.id'
-                             AND o.body ->> '$.status' IN ({live})))
+                   WHERE {expired}
                    ORDER BY r.created_ms LIMIT ?2)"
             ))
             .map_err(err)?

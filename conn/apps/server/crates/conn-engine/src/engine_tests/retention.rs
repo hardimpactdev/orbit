@@ -502,3 +502,235 @@ async fn retention_legacy_protects_pinned_forked_and_held_threads() {
         );
     }
 }
+
+/// Reads a resumed stream up to its completion marker: the types of its events, and the
+/// payload of the last one.
+async fn resumed_events(engine: &SqliteEngine, input: Value) -> (Vec<String>, Value) {
+    let mut stream = engine
+        .subscribe_thread(from_json(input).unwrap())
+        .await
+        .expect("a valid cursor resumes");
+    let mut types = vec![];
+    let mut last = Value::Null;
+    loop {
+        let item = next(&mut stream).await;
+        if item["kind"] == "synchronized" {
+            return (types, last);
+        }
+        assert_eq!(item["kind"], "event", "{item}");
+        types.push(item["event"]["type"].as_str().unwrap().to_owned());
+        last = item["event"]["payload"].clone();
+    }
+}
+
+/// A client that went away before its settled thread was cleaned, and then deleted, resumes
+/// with the changes that end in `thread.deleted`: a deleted thread has no snapshot to be reset
+/// to. A cursor at or past the deletion is still refused.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_legacy_deletion_after_cleanup_reaches_an_older_cursor() {
+    let db = TempDb::new("retention-clean-delete");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    dispatch(&engine, create("t1", "create")).await;
+    dispatch(&engine, message("t1", "m1", "hello")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    settle(&engine, "t1", "settle").await;
+    let cursor = engine.inner().db(|store| store.high_water()).await;
+
+    clock.advance(Duration::from_millis(20 * DAY));
+    let report = engine.maintenance_sweep(14).await.unwrap();
+    assert_eq!(report.threads_cleaned, 1, "{report:?}");
+    dispatch(
+        &engine,
+        json!({"type": "thread.delete", "commandId": "delete", "threadId": "t1"}),
+    )
+    .await;
+    let deleted = engine.inner().db(|store| store.high_water()).await;
+
+    for resume in ["changesAfterSequence", "afterSequence"] {
+        let (types, _) = resumed_events(
+            &engine,
+            json!({"threadId": "t1", resume: cursor, "requestCompletionMarker": true}),
+        )
+        .await;
+        assert_eq!(
+            types.last().map(String::as_str),
+            Some("thread.deleted"),
+            "{resume}: {types:?}"
+        );
+    }
+    dispatch(&engine, create("t2", "create-2")).await;
+    let past = engine
+        .subscribe_thread(
+            from_json(json!({"threadId": "t1", "changesAfterSequence": deleted})).unwrap(),
+        )
+        .await;
+    assert!(matches!(past, Err(EngineError::Rejected(_))));
+}
+
+/// Offline compaction keeps what a client that was away has to hear: a kept thread's newest pull
+/// request state, though it writes no row and another thread wrote after it, and a deleted
+/// thread's `thread.deleted`. Older syncs go, and an `afterSequence` resume from before them
+/// gets a snapshot.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_legacy_compaction_keeps_sync_and_deletion_resumes() {
+    let db = TempDb::new("retention-compact-resume");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    for thread in ["a", "b", "gone"] {
+        dispatch(&engine, create(thread, &format!("create-{thread}"))).await;
+    }
+    dispatch(
+        &engine,
+        json!({"type": "thread.pull-request.link", "commandId": "link", "threadId": "a",
+            "host": "github.com", "repository": "o/r", "number": 14,
+            "url": "https://github.com/o/r/pull/14", "source": "manual"}),
+    )
+    .await;
+    let cursor = engine.inner().db(|store| store.high_water()).await;
+    let snapshot = |checks: &str| {
+        json!({"state": "open", "title": "Fix the chip", "headBranch": "fix",
+            "baseBranch": "main", "isDraft": false, "updatedAt": "2026-11-19T08:00:00Z",
+            "syncedAt": "2026-11-19T09:00:00.000Z", "closedAt": null, "mergedAt": null,
+            "checksState": checks, "reviewDecision": "review-required"})
+    };
+    for (id, checks) in [("s1", "failing"), ("s2", "passing")] {
+        dispatch(
+            &engine,
+            json!({"type": "thread.pull-request-link.sync", "commandId": id, "threadId": "a",
+                "host": "github.com", "repository": "o/r", "number": 14,
+                "snapshot": snapshot(checks), "stack": null}),
+        )
+        .await;
+    }
+    dispatch(
+        &engine,
+        json!({"type": "thread.delete", "commandId": "delete", "threadId": "gone"}),
+    )
+    .await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.metadata.update", "commandId": "rename", "threadId": "b",
+            "title": "Written last"}),
+    )
+    .await;
+    effects_settled(&engine).await;
+    engine.shutdown().await;
+    drop(engine);
+    crate::compact_v2_storage(&db.0, 14, T0 as i64).unwrap();
+
+    let engine = open_at(&db, &clock);
+    let (types, last) = resumed_events(
+        &engine,
+        json!({"threadId": "a", "changesAfterSequence": cursor, "requestCompletionMarker": true}),
+    )
+    .await;
+    assert_eq!(types, ["thread.pull-request-synced"], "only the newest");
+    assert_eq!(last["pullRequests"][0]["snapshot"], snapshot("passing"));
+    assert_eq!(synced_events(&engine).await, 1);
+    let mut replayed = engine
+        .subscribe_thread(from_json(json!({"threadId": "a", "afterSequence": cursor})).unwrap())
+        .await
+        .unwrap();
+    let item = next(&mut replayed).await;
+    assert_eq!(item["kind"], "snapshot", "{item}");
+    assert_eq!(
+        item["projection"]["thread"]["pullRequests"][0]["snapshot"],
+        snapshot("passing")
+    );
+    for resume in ["changesAfterSequence", "afterSequence"] {
+        let (types, _) = resumed_events(
+            &engine,
+            json!({"threadId": "gone", resume: cursor, "requestCompletionMarker": true}),
+        )
+        .await;
+        assert_eq!(types, ["thread.deleted"], "{resume}");
+    }
+}
+
+/// Offline compaction keeps receipts by the sweep's rule, not by how many have a higher
+/// sequence: beyond 100,000 newer ones, a held queue's old receipt still answers its retry
+/// with no second run, and a fresh no-op on a quiet thread and a fresh refusal that answers 0
+/// stay. An old receipt of finished work goes.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_legacy_compaction_keeps_a_held_runs_receipt_past_any_count() {
+    let db = TempDb::new("retention-compact-receipts");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    dispatch(&engine, create("quiet", "create-quiet")).await;
+    dispatch(&engine, create("t1", "create")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "first", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    let answer = dispatch(&engine, message("t1", "later", "later")).await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.stop", "commandId": "stop", "threadId": "t1"}),
+    )
+    .await;
+    until_run_ends(&mut thread).await;
+    drop(thread);
+    effects_settled(&engine).await;
+    let held = projection(&engine, "t1").await["runs"][1].clone();
+    assert_eq!(held["status"], "queued");
+    assert_eq!(held["queueHeld"], true);
+
+    clock.advance(Duration::from_millis(20 * DAY));
+    // Nothing links this pull request: no event, and the answer is the thread's old sequence.
+    dispatch(
+        &engine,
+        json!({"type": "thread.pull-request-link.sync", "commandId": "noop", "threadId": "quiet",
+            "host": "github.com", "repository": "o/r", "number": 99, "stack": null,
+            "snapshot": {"state": "open", "title": "Other", "headBranch": "x",
+                "baseBranch": "main", "isDraft": false, "updatedAt": "2026-11-19T08:00:00Z",
+                "syncedAt": "2026-11-19T09:00:00.000Z", "closedAt": null, "mergedAt": null,
+                "checksState": "passing", "reviewDecision": "approved"}}),
+    )
+    .await;
+    let now_ms = (T0 + 20 * DAY) as i64;
+    engine
+        .inner()
+        .db(move |store| {
+            store.record_refusal(
+                &crate::store::ReceiptKey {
+                    command_id: "refused",
+                    command_type: "project.create",
+                    owner: crate::store::ReceiptOwner::Project("p"),
+                },
+                "No.",
+            )?;
+            let high = store.high_water() as i64;
+            store
+                .raw()
+                .execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100001)
+                     INSERT INTO receipts
+                       (command_id, command_type, sequence, owner_kind, owner_id, created_ms)
+                     SELECT 'bulk-' || i, 'x', ?1, 'thread', 'quiet', ?2 FROM n",
+                    rusqlite::params![high, now_ms],
+                )
+                .map_err(crate::store::err)
+        })
+        .await
+        .unwrap();
+    engine.shutdown().await;
+    drop(engine);
+    crate::compact_v2_storage(&db.0, 14, now_ms).unwrap();
+
+    let engine = open_at(&db, &clock);
+    for kept in ["later", "noop", "refused", "bulk-1", "bulk-100001"] {
+        assert!(has_receipt(&engine, kept).await, "{kept} stays");
+    }
+    assert!(!has_receipt(&engine, "create-quiet").await, "expired");
+    let retried = dispatch(&engine, message("t1", "later", "later")).await;
+    assert_eq!(retried, answer, "the retry gets the original answer");
+    let runs = projection(&engine, "t1").await["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().len(), 2, "no second run: {runs}");
+    assert_eq!(runs[1]["id"], held["id"]);
+    assert_eq!(runs[1]["status"], "queued");
+    assert_eq!(runs[1]["queueHeld"], true, "the queue is still held");
+}
