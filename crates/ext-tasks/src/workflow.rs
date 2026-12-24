@@ -3302,8 +3302,6 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
             )));
         }
         if feedback::red_rounds(task).await? >= POST_PUBLISH_LIMIT {
-            feedback::append(task, &source.key(), &brief).await?;
-            feedback::complete(task, &source.key()).await?;
             workflow.review.rejected = Some(head.clone());
             workflow.review_approval_id = None;
             workflow.review.held = true;

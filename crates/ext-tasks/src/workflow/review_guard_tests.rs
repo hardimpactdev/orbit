@@ -985,7 +985,7 @@ async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app
             assert_eq!(prompt.contains("missing validation"), n != 2);
         }
     }
-    assert_eq!(feedback::red_rounds(task).await.unwrap(), 3);
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
     let (reason, findings) = flagged(task).await.unwrap();
     assert_eq!(reason, "review_limit");
     assert!(
