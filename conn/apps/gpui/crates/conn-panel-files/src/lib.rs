@@ -60,6 +60,9 @@ use gpui_kit::component::input::{
 
 /// Space above the first source line in the preview.
 const PREVIEW_TOP_PAD_PX: f32 = 12.0;
+/// Space above a rendered Markdown document: it clears the file controls floating over the
+/// preview's top edge, so a card that opens the document keeps its own buttons clickable.
+const RENDERED_TOP_PAD_PX: f32 = TOOLBAR_PAD_PX + TOOLBAR_HEIGHT_PX + 8.0;
 /// What the preview says when a linked file is not on the thread's machine.
 const FILE_NOT_FOUND: &str = "This file does not exist.";
 /// The tree's status lines while it has no folder to list (see `unavailable_status`).
@@ -2521,12 +2524,14 @@ impl FilesPanel {
                         let (path, raw_contents) = (path.clone(), raw_contents.clone());
                         container
                             .px(px(16.0))
-                            .py(px(12.0))
+                            .pt(px(RENDERED_TOP_PAD_PX))
+                            .pb(px(12.0))
                             .child(self.render_orbit_markdown(&path, &raw_contents, cx))
                     }
                     _ => container
                         .px(px(16.0))
-                        .py(px(12.0))
+                        .pt(px(RENDERED_TOP_PAD_PX))
+                        .pb(px(12.0))
                         .child(self.render_markdown(&format!("file-preview-{path}"), raw_contents, cx)),
                 }
             }

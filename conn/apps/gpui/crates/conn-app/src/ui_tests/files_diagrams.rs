@@ -1,6 +1,10 @@
 //! Mermaid fences in the Files panel's rendered Markdown: a workspace file and an Orbit document
 //! draw them inline with the chat's card, each toggles and copies on its own, they open in the
 //! diagram viewer and come back on close, and only blocks in or near the view hold a page.
+//!
+//! The window draws only the frames it asks for here ([`requested_frames`]), as an idle app
+//! does, so a block that waits for a frame nobody requested stays visibly blank. Each block's
+//! own buttons are found by its block id, never by label: the file's own controls share them.
 
 use std::rc::Rc;
 
@@ -17,8 +21,8 @@ use crate::app::ConnApp;
 use crate::chat::diagram::inline_pages_for_test;
 use crate::chat::markdown::diagram_key;
 
-use super::timeline::diagrams::{all_labelled, click_nth, clipboard, count};
-use super::{mount_app, render_frames};
+use super::mount_app;
+use super::timeline::diagrams::{all_labelled, click_at, click_nth, clipboard, count};
 
 const SEQUENCE: &str = "sequenceDiagram
     participant A as Alpha
@@ -35,6 +39,19 @@ const UNSUPPORTED: &str = "classDiagram\n    A <|-- B";
 
 fn fence(body: &str) -> String {
     format!("```mermaid\n{body}\n```")
+}
+
+/// Lets the window draw only what it asks for: a frame when a view changed, and the frames its
+/// views request for later, as the platform's frame source delivers them. Nothing forces a
+/// redraw.
+fn requested_frames(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    for _ in 0..4 {
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+        })
+        .expect("mounted window");
+        cx.run_until_parked();
+    }
 }
 
 fn files_of(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Entity<FilesPanel> {
@@ -59,7 +76,7 @@ fn show_file(
             files.show_rendered_for_test(path, contents, cx);
         });
     });
-    render_frames(cx, window);
+    requested_frames(cx, window);
 }
 
 /// Opens the right panel's file tab on `path`, showing `contents` rendered.
@@ -74,7 +91,7 @@ fn open_file(
             app.select_right_panel_surface(PanelSurface::File(path.to_owned()), cx);
         });
     });
-    render_frames(cx, window);
+    requested_frames(cx, window);
     let files = files_of(cx, &app);
     show_file(cx, window, &files, path, contents);
     (window, app, files)
@@ -85,8 +102,10 @@ fn keys(cx: &mut TestAppContext, files: &Entity<FilesPanel>) -> Vec<String> {
     cx.read(|cx| files.read(cx).diagrams_for_test().placed_keys())
 }
 
-fn block_of(key: &str) -> &str {
-    key.rsplit_once('@').map_or(key, |(block, _)| block)
+fn block_of(key: &str) -> String {
+    key.rsplit_once('@')
+        .map_or(key, |(block, _)| block)
+        .to_owned()
 }
 
 fn report(cx: &mut TestAppContext, files: &Entity<FilesPanel>, key: &str, message: PageMessage) {
@@ -104,18 +123,28 @@ fn held(base: usize) -> usize {
     inline_pages_for_test().1 - base
 }
 
-fn bounds_of(cx: &mut TestAppContext, window: AnyWindowHandle, id: String) -> Bounds<Pixels> {
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.find(SharedString::from(id)).bounds()
+/// The element `id` in the last drawn frame.
+fn find(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> Option<Bounds<Pixels>> {
+    let id = SharedString::from(id.to_owned());
+    cx.update_window(window, |_, window, _| {
+        window.try_find(id).map(|element| element.bounds())
     })
     .expect("mounted window")
 }
 
+fn exists(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> bool {
+    find(cx, window, id).is_some()
+}
+
 fn has_page(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) -> bool {
-    let id = SharedString::from(format!("diagram-page-{}", block_of(key)));
-    cx.update_window(window, |_, window, _| window.try_find(id).is_some())
-        .expect("mounted window")
+    exists(cx, window, &format!("diagram-page-{}", block_of(key)))
+}
+
+/// Clicks the pointer at the middle of element `id`, so whatever is drawn on top takes it.
+fn click_id(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) {
+    let bounds = find(cx, window, id).unwrap_or_else(|| panic!("no element {id}"));
+    click_at(cx, window, bounds.center());
+    requested_frames(cx, window);
 }
 
 /// Scrolls the Files preview so its view starts `top` pixels down the document.
@@ -133,7 +162,7 @@ fn scroll_to(
             cx.notify();
         });
     });
-    render_frames(cx, window);
+    requested_frames(cx, window);
 }
 
 /// The blocks in or near the Files preview's view, as the panel placed them.
@@ -156,8 +185,9 @@ fn near_keys(cx: &mut TestAppContext, files: &Entity<FilesPanel>, keys: &[String
 }
 
 /// A workspace Markdown file draws its sequence chart and flowchart inline with the chat's
-/// card. Each toggles to source on its own and Copy writes its exact body; an unsupported kind
-/// and an unclosed fence stay plain code; a chart the renderer fails on shows its source and why.
+/// card, from the frames the window asks for. Each toggles to source on its own and Copy writes
+/// its exact body; an unsupported kind and an unclosed fence stay plain code; a chart the
+/// renderer fails on shows its source and why.
 #[gpui_kit::test]
 fn files_markdown_diagram_blocks_draw_toggle_copy_and_fail_in_a_workspace_file(
     cx: &mut TestAppContext,
@@ -172,39 +202,43 @@ fn files_markdown_diagram_blocks_draw_toggle_copy_and_fail_in_a_workspace_file(
     let (window, _app, files) = open_file(cx, "docs/flows.md", &contents);
     let keys = keys(cx, &files);
     assert_eq!(keys.len(), 2, "two drawn blocks: {keys:?}");
-    assert_eq!(keys[0], diagram_key(block_of(&keys[0]), SEQUENCE));
-    assert_eq!(keys[1], diagram_key(block_of(&keys[1]), FLOW));
+    assert_eq!(keys[0], diagram_key(&block_of(&keys[0]), SEQUENCE));
+    assert_eq!(keys[1], diagram_key(&block_of(&keys[1]), FLOW));
     assert!(keys[0].starts_with("file-preview-docs/flows.md-b"));
+    // Both pages came from requested frames alone: no forced redraw drew them.
+    assert_eq!(held(base), 2, "a page for each drawn block");
+    assert!(has_page(cx, window, &keys[0]) && has_page(cx, window, &keys[1]));
+    let (seq, flow) = (block_of(&keys[0]), block_of(&keys[1]));
 
     assert_eq!(count(cx, window, "Mermaid diagram"), 2);
-    assert_eq!(count(cx, window, "Mermaid diagram preview"), 2);
-    assert_eq!(held(base), 2, "a page for each drawn block");
-    assert_eq!(count(cx, window, "Show source"), 2);
-    assert_eq!(count(cx, window, "Expand diagram"), 2);
     assert_eq!(count(cx, window, "Open diagram viewer"), 2);
-    assert_eq!(count(cx, window, "Show diagram"), 0);
+    for block in [&seq, &flow] {
+        assert!(exists(cx, window, &format!("diagram-source-{block}")));
+        assert!(exists(cx, window, &format!("diagram-expand-{block}")));
+        assert!(!exists(cx, window, &format!("diagram-preview-{block}")));
+    }
     assert_eq!(
         count(cx, window, "Code block (mermaid)"),
         2,
         "the class diagram and the unclosed fence"
     );
 
-    // Copy on the flowchart (the second of four cards) gives its body as written.
-    click_nth(cx, window, "Copy code", 1);
+    // Copy on the flowchart gives its body as written.
+    click_id(cx, window, &format!("copy-{flow}"));
     assert_eq!(clipboard(cx).as_deref(), Some(FLOW));
 
     // The sequence chart shows its source; the flowchart stays drawn.
-    click_nth(cx, window, "Show source", 0);
-    render_frames(cx, window);
+    click_id(cx, window, &format!("diagram-source-{seq}"));
+    assert!(exists(cx, window, &format!("diagram-preview-{seq}")));
+    assert!(!exists(cx, window, &format!("diagram-source-{seq}")));
+    assert!(exists(cx, window, &format!("diagram-source-{flow}")));
+    assert!(!has_page(cx, window, &keys[0]) && has_page(cx, window, &keys[1]));
     assert_eq!(count(cx, window, "Mermaid diagram"), 1);
-    assert_eq!(count(cx, window, "Show diagram"), 1);
-    assert_eq!(count(cx, window, "Show source"), 1);
     assert_eq!(count(cx, window, "Code block (mermaid)"), 3);
     assert_eq!(held(base), 1, "the source view released its page");
-    click_nth(cx, window, "Copy code", 0);
+    click_id(cx, window, &format!("copy-{seq}"));
     assert_eq!(clipboard(cx).as_deref(), Some(SEQUENCE));
-    click_nth(cx, window, "Show diagram", 0);
-    render_frames(cx, window);
+    click_id(cx, window, &format!("diagram-preview-{seq}"));
     assert_eq!(count(cx, window, "Mermaid diagram"), 2);
     assert_eq!(held(base), 2);
     assert_eq!(sizes(cx, &files).0, 0, "no block left in source");
@@ -216,7 +250,7 @@ fn files_markdown_diagram_blocks_draw_toggle_copy_and_fail_in_a_workspace_file(
         &keys[1],
         PageMessage::Failed("Parse error on line 3: expected a node.".into()),
     );
-    render_frames(cx, window);
+    requested_frames(cx, window);
     assert_eq!(count(cx, window, "Mermaid diagram"), 1);
     assert_eq!(
         count(
@@ -226,8 +260,10 @@ fn files_markdown_diagram_blocks_draw_toggle_copy_and_fail_in_a_workspace_file(
         ),
         1
     );
+    assert!(!exists(cx, window, &format!("diagram-source-{flow}")));
+    assert!(exists(cx, window, &format!("diagram-source-{seq}")));
     assert_eq!(held(base), 1);
-    click_nth(cx, window, "Copy code", 1);
+    click_id(cx, window, &format!("copy-{flow}"));
     assert_eq!(clipboard(cx).as_deref(), Some(FLOW));
 }
 
@@ -245,10 +281,10 @@ fn files_markdown_diagram_state_starts_clean_for_changed_content_and_another_fil
     report(cx, &files, &keys[1], PageMessage::Failed("No.".into()));
     cx.update(|cx| {
         files.update(cx, |files, cx| {
-            files.toggle_diagram_source(keys[0].clone(), cx)
+            files.toggle_diagram_source(keys[0].clone(), cx);
         });
     });
-    render_frames(cx, window);
+    requested_frames(cx, window);
     assert_eq!(sizes(cx, &files), (1, 1, 1));
     assert_eq!(count(cx, window, "Mermaid diagram"), 0);
     assert_eq!(held(base), 0);
@@ -263,11 +299,16 @@ fn files_markdown_diagram_state_starts_clean_for_changed_content_and_another_fil
         &format!("{contents}\nOne more line.\n"),
     );
     assert_eq!(sizes(cx, &files), (0, 0, 0));
-    assert_eq!(count(cx, window, "Mermaid diagram"), 2);
-    assert_eq!(count(cx, window, "Show diagram"), 0);
     assert_eq!(held(base), 2);
     assert_eq!(inline_pages_for_test().0, made + 2, "new pages");
-    let chart = bounds_of(cx, window, format!("diagram-open-{}", block_of(&keys[0])));
+    assert_eq!(count(cx, window, "Mermaid diagram"), 2);
+    assert!(!exists(
+        cx,
+        window,
+        &format!("diagram-preview-{}", block_of(&keys[0]))
+    ));
+    let chart = find(cx, window, &format!("diagram-open-{}", block_of(&keys[0])))
+        .expect("the chart is drawn");
     assert_eq!(
         f32::from(chart.size.height),
         chat_mermaid::INLINE_DEFAULT_HEIGHT_PX
@@ -284,18 +325,24 @@ fn files_markdown_diagram_state_starts_clean_for_changed_content_and_another_fil
     assert_eq!(held(base), 1);
 }
 
-/// Hub as this test sees it: Orbit document 408, two charts around an inline picture.
+/// Hub as these tests see it: Orbit document 408, two charts around an inline picture, and
+/// document 409, which opens with a chart.
 struct ScriptedHub;
 
 impl ScriptedHub {
-    const DOCUMENT: u64 = 408;
-
-    fn body() -> String {
-        format!(
-            "# Automatic provider updates\n\n{}\n\n![Shot](conn://document/orbit/9)\n\n{}\n",
-            fence(FLOW),
-            fence(SEQUENCE)
-        )
+    fn body(entry: u64) -> Option<String> {
+        match entry {
+            408 => Some(format!(
+                "# Automatic provider updates\n\n{}\n\n![Shot](conn://document/orbit/9)\n\n{}\n",
+                fence(FLOW),
+                fence(SEQUENCE)
+            )),
+            409 => Some(format!(
+                "{}\n\n![Shot](conn://document/orbit/9)\n",
+                fence(FLOW)
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -314,16 +361,15 @@ impl conn_panel_files::OrbitDocumentSource for ScriptedHub {
         document: conn_state::OrbitDocumentRef,
     ) -> conn_panel_files::LocalFuture<Result<conn_panel_files::OrbitDocumentView, String>> {
         use conn_panel_files::{OrbitDocumentContent, OrbitDocumentView};
-        let answer = if document.entry() == Self::DOCUMENT {
-            Ok(OrbitDocumentView {
+        let answer = match Self::body(document.entry()) {
+            Some(body) => Ok(OrbitDocumentView {
                 name: "automatic-provider-updates.md".into(),
                 path: "Plans/automatic-provider-updates.md".into(),
                 revision: 3,
                 media_type: "text/markdown".into(),
-                content: OrbitDocumentContent::Text(Self::body()),
-            })
-        } else {
-            Err("This Orbit document does not exist.".into())
+                content: OrbitDocumentContent::Text(body),
+            }),
+            None => Err("This Orbit document does not exist.".into()),
         };
         Box::pin(async move { answer })
     }
@@ -336,13 +382,11 @@ impl conn_panel_files::OrbitDocumentSource for ScriptedHub {
     }
 }
 
-/// An Orbit document split around an inline picture draws both charts with the chat's card,
-/// toggles each on its own and opens the viewer on the one asked for.
-#[gpui_kit::test]
-fn files_markdown_diagram_blocks_draw_in_an_orbit_document_with_an_inline_picture(
+/// Opens Orbit document `entry` from the scripted Hub, rendered.
+fn open_orbit_document(
     cx: &mut TestAppContext,
-) {
-    let base = inline_pages_for_test().1;
+    entry: u64,
+) -> (AnyWindowHandle, Entity<ConnApp>, Entity<FilesPanel>) {
     let (window, app) = mount_app(cx);
     let files = files_of(cx, &app);
     cx.update(|cx| {
@@ -352,13 +396,23 @@ fn files_markdown_diagram_blocks_draw_in_an_orbit_document_with_an_inline_pictur
     });
     assert!(cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.handle_deep_link("conn://document/orbit/408", cx)
+            app.handle_deep_link(&format!("conn://document/orbit/{entry}"), cx)
         })
     }));
-    render_frames(cx, window);
+    requested_frames(cx, window);
     cx.update(|cx| files.update(cx, |files, cx| files.set_render_preview_for_test(true, cx)));
-    render_frames(cx, window);
+    requested_frames(cx, window);
+    (window, app, files)
+}
 
+/// An Orbit document split around an inline picture draws both charts with the chat's card,
+/// toggles each on its own and opens the viewer on the one asked for.
+#[gpui_kit::test]
+fn files_markdown_diagram_blocks_draw_in_an_orbit_document_with_an_inline_picture(
+    cx: &mut TestAppContext,
+) {
+    let base = inline_pages_for_test().1;
+    let (window, app, files) = open_orbit_document(cx, 408);
     assert_eq!(
         count(cx, window, "Preview Shot"),
         1,
@@ -366,31 +420,28 @@ fn files_markdown_diagram_blocks_draw_in_an_orbit_document_with_an_inline_pictur
     );
     let keys = keys(cx, &files);
     assert_eq!(keys.len(), 2, "{keys:?}");
-    assert_eq!(keys[0], diagram_key(block_of(&keys[0]), FLOW));
-    assert_eq!(keys[1], diagram_key(block_of(&keys[1]), SEQUENCE));
+    assert_eq!(keys[0], diagram_key(&block_of(&keys[0]), FLOW));
+    assert_eq!(keys[1], diagram_key(&block_of(&keys[1]), SEQUENCE));
+    let (flow, seq) = (block_of(&keys[0]), block_of(&keys[1]));
     assert_ne!(
-        block_of(&keys[0])
-            .rsplit_once("-b")
-            .map(|(segment, _)| segment),
-        block_of(&keys[1])
-            .rsplit_once("-b")
-            .map(|(segment, _)| segment),
+        flow.rsplit_once("-b").map(|(segment, _)| segment),
+        seq.rsplit_once("-b").map(|(segment, _)| segment),
         "the charts sit in the Markdown on either side of the picture"
     );
-    assert_eq!(count(cx, window, "Mermaid diagram"), 2);
     assert_eq!(held(base), 2);
+    assert_eq!(count(cx, window, "Mermaid diagram"), 2);
 
     // The second chart shows its source; the first stays drawn.
-    click_nth(cx, window, "Show source", 1);
-    render_frames(cx, window);
-    assert_eq!(count(cx, window, "Mermaid diagram"), 1);
-    assert_eq!(count(cx, window, "Show diagram"), 1);
+    click_id(cx, window, &format!("diagram-source-{seq}"));
+    assert!(exists(cx, window, &format!("diagram-preview-{seq}")));
+    assert!(exists(cx, window, &format!("diagram-source-{flow}")));
+    assert!(has_page(cx, window, &keys[0]) && !has_page(cx, window, &keys[1]));
     assert_eq!(held(base), 1);
-    click_nth(cx, window, "Copy code", 1);
+    click_id(cx, window, &format!("copy-{seq}"));
     assert_eq!(clipboard(cx).as_deref(), Some(SEQUENCE));
 
     // Expand on the first opens the viewer on it.
-    click_nth(cx, window, "Expand diagram", 0);
+    click_id(cx, window, &format!("diagram-expand-{flow}"));
     let viewer = cx
         .read(|cx| app.read(cx).diagram_viewer_for_test())
         .expect("Expand opens the viewer");
@@ -400,8 +451,68 @@ fn files_markdown_diagram_blocks_draw_in_an_orbit_document_with_an_inline_pictur
         assert_eq!(block.source, FLOW);
     });
     click_nth(cx, window, "Close diagram", 0);
-    render_frames(cx, window);
-    assert_eq!(count(cx, window, "Mermaid diagram preview"), 1);
+    requested_frames(cx, window);
+    assert!(has_page(cx, window, &keys[0]));
+    assert_eq!(held(base), 1);
+}
+
+/// Pointer clicks on the buttons of a card that opens the document reach the card, not the
+/// file's floating controls: Copy copies the chart, Expand opens the viewer on it and Show
+/// source shows its source while the file stays rendered.
+fn first_block_card_stays_clear_of_the_file_controls(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+    files: &Entity<FilesPanel>,
+) {
+    let keys = keys(cx, files);
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let block = block_of(&keys[0]);
+    let controls = find(cx, window, "files-file-controls").expect("file controls");
+    let card = find(cx, window, &format!("md-{block}-diagram")).expect("the card");
+    assert!(
+        controls.bottom() <= card.top(),
+        "the controls {controls:?} sit above the card {card:?}"
+    );
+
+    click_id(cx, window, &format!("copy-{block}"));
+    assert_eq!(clipboard(cx).as_deref(), Some(FLOW), "the chart's body");
+
+    click_id(cx, window, &format!("diagram-expand-{block}"));
+    let viewer = cx
+        .read(|cx| app.read(cx).diagram_viewer_for_test())
+        .expect("Expand opens the viewer");
+    assert_eq!(cx.read(|cx| viewer.read(cx).block().key.clone()), keys[0]);
+    click_nth(cx, window, "Close diagram", 0);
+    requested_frames(cx, window);
+
+    click_id(cx, window, &format!("diagram-source-{block}"));
+    assert!(
+        exists(cx, window, &format!("diagram-preview-{block}")),
+        "the chart shows its source"
+    );
+    assert!(
+        cx.read(|cx| files.read(cx).renders_preview_for_test()),
+        "the file stays rendered"
+    );
+}
+
+/// A workspace Markdown file that opens with a chart keeps the card clear of the file controls.
+#[gpui_kit::test]
+fn files_markdown_diagram_first_block_of_a_workspace_file_stays_clear_of_the_controls(
+    cx: &mut TestAppContext,
+) {
+    let (window, app, files) = open_file(cx, "docs/only-a-chart.md", &format!("{}\n", fence(FLOW)));
+    first_block_card_stays_clear_of_the_file_controls(cx, window, &app, &files);
+}
+
+/// An Orbit document that opens with a chart keeps the card clear of the file controls.
+#[gpui_kit::test]
+fn files_markdown_diagram_first_block_of_an_orbit_document_stays_clear_of_the_controls(
+    cx: &mut TestAppContext,
+) {
+    let (window, app, files) = open_orbit_document(cx, 409);
+    first_block_card_stays_clear_of_the_file_controls(cx, window, &app, &files);
 }
 
 /// The chart, Expand and the keyboard open the viewer on a Files block. Its inline page goes
@@ -420,6 +531,7 @@ fn files_markdown_diagram_opens_the_viewer_and_closing_restores_the_block(cx: &m
     let keys = keys(cx, &files);
     assert_eq!(keys.len(), 1);
     let key = keys[0].clone();
+    let block_id = block_of(&key);
     report(cx, &files, &key, PageMessage::Height(300.0));
     // Bring the block into the middle of the view.
     let top = cx.read(|cx| {
@@ -438,12 +550,11 @@ fn files_markdown_diagram_opens_the_viewer_and_closing_restores_the_block(cx: &m
     assert!(has_page(cx, window, &key));
 
     for (opener, closer) in [
-        ("Open diagram viewer", "escape"),
-        ("Expand diagram", "close"),
-        ("Open diagram viewer", "close"),
+        ("diagram-open", "escape"),
+        ("diagram-expand", "close"),
+        ("diagram-open", "close"),
     ] {
-        click_nth(cx, window, opener, 0);
-        render_frames(cx, window);
+        click_id(cx, window, &format!("{opener}-{block_id}"));
         let viewer = cx
             .read(|cx| app.read(cx).diagram_viewer_for_test())
             .unwrap_or_else(|| panic!("{opener} opens the viewer"));
@@ -468,14 +579,13 @@ fn files_markdown_diagram_opens_the_viewer_and_closing_restores_the_block(cx: &m
             "escape" => {
                 cx.update_window(window, |_, window, cx| {
                     window.key_down("escape", false, cx);
-                    window.render_frame(cx);
                 })
                 .expect("mounted window");
                 cx.run_until_parked();
             }
             _ => click_nth(cx, window, "Close diagram", 0),
         }
-        render_frames(cx, window);
+        requested_frames(cx, window);
         assert!(
             cx.read(|cx| app.read(cx).diagram_viewer_for_test())
                 .is_none()
@@ -496,7 +606,6 @@ fn files_markdown_diagram_opens_the_viewer_and_closing_restores_the_block(cx: &m
         if closer == "escape" {
             cx.update_window(window, |_, window, cx| {
                 window.key_down("enter", false, cx);
-                window.render_frame(cx);
             })
             .expect("mounted window");
             cx.run_until_parked();
@@ -506,7 +615,7 @@ fn files_markdown_diagram_opens_the_viewer_and_closing_restores_the_block(cx: &m
                 "Enter on the focused block opens it"
             );
             click_nth(cx, window, "Close diagram", 0);
-            render_frames(cx, window);
+            requested_frames(cx, window);
         }
     }
 }
@@ -527,10 +636,10 @@ fn files_markdown_diagram_pages_live_only_near_the_view(cx: &mut TestAppContext)
     let keys = keys(cx, &files);
     assert_eq!(keys.len(), 30, "every block laid out");
     for (index, key) in keys.iter().enumerate() {
-        assert_eq!(*key, diagram_key(block_of(key), &body(index)));
+        assert_eq!(*key, diagram_key(&block_of(key), &body(index)));
         report(cx, &files, key, PageMessage::Height(150.0 + index as f32));
     }
-    render_frames(cx, window);
+    requested_frames(cx, window);
     let pages_match = |cx: &mut TestAppContext, at: &str| {
         let near = near_keys(cx, &files, &keys);
         assert!(
@@ -597,7 +706,8 @@ fn files_markdown_diagram_pages_live_only_near_the_view(cx: &mut TestAppContext)
     );
     assert_eq!(placed(cx, &keys[0]), first);
     assert_eq!(placed(cx, &keys[29]), last);
-    let chart = bounds_of(cx, window, format!("diagram-open-{}", block_of(&keys[0])));
+    let chart = find(cx, window, &format!("diagram-open-{}", block_of(&keys[0])))
+        .expect("the chart is drawn");
     assert_eq!(f32::from(chart.size.height), 150.0);
 
     // A theme change draws every held page again.
@@ -606,7 +716,7 @@ fn files_markdown_diagram_pages_live_only_near_the_view(cx: &mut TestAppContext)
         &conn_theme::theme_by_id("t3-code-light").expect("built-in light theme"),
     );
     cx.update(|cx| app.update(cx, |app, cx| app.set_tokens(light, cx)));
-    render_frames(cx, window);
+    requested_frames(cx, window);
     assert_eq!(
         inline_pages_for_test(),
         (made + (held_now - base), held_now)
@@ -615,25 +725,25 @@ fn files_markdown_diagram_pages_live_only_near_the_view(cx: &mut TestAppContext)
     // One block's source view releases its page.
     cx.update(|cx| {
         files.update(cx, |files, cx| {
-            files.toggle_diagram_source(keys[0].clone(), cx)
+            files.toggle_diagram_source(keys[0].clone(), cx);
         });
     });
-    render_frames(cx, window);
+    requested_frames(cx, window);
     assert!(!has_page(cx, window, &keys[0]));
     assert_eq!(held(base), held_now - base - 1);
     cx.update(|cx| {
         files.update(cx, |files, cx| {
-            files.toggle_diagram_source(keys[0].clone(), cx)
+            files.toggle_diagram_source(keys[0].clone(), cx);
         });
     });
-    render_frames(cx, window);
+    requested_frames(cx, window);
 
     // The file's source view releases them all, and the rendered view draws them again.
     cx.update(|cx| files.update(cx, |files, cx| files.set_render_preview_for_test(false, cx)));
-    render_frames(cx, window);
+    requested_frames(cx, window);
     assert_eq!(held(base), 0, "source view");
     cx.update(|cx| files.update(cx, |files, cx| files.set_render_preview_for_test(true, cx)));
-    render_frames(cx, window);
+    requested_frames(cx, window);
     assert!(held(base) > 0);
 
     // Another file releases them all.
@@ -644,7 +754,7 @@ fn files_markdown_diagram_pages_live_only_near_the_view(cx: &mut TestAppContext)
 
     // A closed panel releases them all.
     cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
-    render_frames(cx, window);
+    requested_frames(cx, window);
     assert!(!cx.read(|cx| app.read(cx).layout().right_panel_open));
     assert_eq!(held(base), 0, "closed panel");
 }

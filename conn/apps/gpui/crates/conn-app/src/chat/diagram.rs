@@ -57,7 +57,8 @@ pub(crate) struct DiagramHost {
     pub(crate) on_toggle_source: ToggleHook,
     pub(crate) on_page_message: MessageHook,
     pub(crate) on_open: OpenHook,
-    /// Draws the host again: a block moved into or out of reach of the view.
+    /// Draws the host again: a block moved into or out of reach of the view. It runs on the
+    /// frame after the layout that moved it.
     pub(crate) on_moved: Rc<dyn Fn(&mut App)>,
 }
 
@@ -243,7 +244,7 @@ impl RenderOnce for DiagramMount {
         };
         let open_by_key = open.clone();
         // In a document that lays out whole, the block notes where it is after each layout, and
-        // draws again when that takes it into or out of reach of the view.
+        // draws again on the next frame when that takes it into or out of reach of the view.
         let placement = self.host.scroll.clone().map(|scroll| {
             let (facts, key, host) = (
                 self.facts.clone(),
@@ -251,12 +252,13 @@ impl RenderOnce for DiagramMount {
                 self.host.clone(),
             );
             canvas(
-                move |bounds, _, cx| {
+                move |bounds, window, _| {
                     let top = bounds.top() - scroll.bounds().top() - scroll.offset().y;
                     let placed = (f32::from(top), f32::from(bounds.size.height));
                     facts.place(&key, placed.0, placed.1);
+                    // A notify while the frame draws is lost: ask for the next frame instead.
                     if near_view(&scroll, Some(placed)) != near {
-                        (host.on_moved)(cx);
+                        window.on_next_frame(move |_, cx| (host.on_moved)(cx));
                     }
                 },
                 |_, (), _, _| {},

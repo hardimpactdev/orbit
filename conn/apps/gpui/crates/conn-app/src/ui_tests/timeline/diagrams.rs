@@ -100,7 +100,11 @@ pub(in crate::ui_tests) fn count(
     all_labelled(cx, window, label).len()
 }
 
-fn click_at(cx: &mut TestAppContext, window: AnyWindowHandle, at: Point<Pixels>) {
+pub(in crate::ui_tests) fn click_at(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    at: Point<Pixels>,
+) {
     cx.update_window(window, |_, window, cx| {
         window.pointer_move(at, None, cx);
         window.render_frame(cx);
