@@ -14,7 +14,7 @@ use super::{
 };
 
 /// A top-level `status` task of Project 1 with its reserved Instance name, and no workflow.
-async fn task(status: &str, name: &str) -> i64 {
+pub(super) async fn task(status: &str, name: &str) -> i64 {
     tasks_store::sql(
         "INSERT OR IGNORE INTO projects (id, name, slug, code, source_access)
          VALUES (1, 'p', 'p', 'PPP', 'github_app')",
@@ -788,12 +788,12 @@ async fn fencing_a_stale_attempt_moves_no_workflow_on(_app: Application) {
     let stale = crate::lifecycle::claim_for_test(id).await;
     let owner = crate::lifecycle::claim_for_test(id).await;
 
-    let refused = start(&host, id, &stale).await.unwrap_err();
+    let refused = start(&host, id, &stale, None).await.unwrap_err();
     assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
     assert!(store::workflow(id).await.unwrap().is_none());
     assert!(!fake.calls().contains(&"task_turn"));
 
-    start(&host, id, &owner).await.unwrap();
+    start(&host, id, &owner, None).await.unwrap();
     assert!(store::workflow(id).await.unwrap().is_some());
 }
 

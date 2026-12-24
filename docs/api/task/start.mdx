@@ -11,6 +11,14 @@ Entering `todo` requests a start automatically. Use `task:start` to retry or res
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 ```
 
+To steer one more repair round after you know why a task got stuck, send [`guidance`](#guide-a-repair-round):
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/1/start" \
+  -H 'Content-Type: application/json' \
+  -d '{"guidance": "Keep the public signature. Fix the rounding in the total instead."}'
+```
+
 ## Behavior
 
 If the Agent is restarting, Orbit retries the pending review with the same model selection. If a review reports `turn_failed` because read-only access is unavailable, update the Agent and Conn Server or select a supported reviewer provider before retrying. Orbit stops an older writable review before resuming the same checked candidate in a restricted conversation.
@@ -36,6 +44,25 @@ Read the task’s [attention reason](/concepts/tasks#when-a-task-needs-attention
 
 - **Retrying a publication**: On a task flagged `publish_failed` outside a conflict round, `task:start` publishes the checked commit again instead of starting the task: it exports the commit from the task's Instance, pushes it through the Gateway's GitHub App, and opens or updates the pull request (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`). Success records the pull request and clears the flag. A publication that fails again keeps the flag with the new error, and the Operation fails with that error. When the task instance sleeps, the Operation fails with `409 tasks.instance_waking` and the wake publishes once the task instance is awake. An idle automated Instance can park again. A recorded merge takes precedence over publication and starts guarded cleanup. See [task lifecycle](/concepts/tasks#while-the-pull-request-is-open).
 - **Review limits.** The automated repair budget stays exhausted across starts. Interactive tasks can resume a held implementer turn. The start body rejects `evidence` with `422 validation_failed`.
+
+### Guide a repair round
+
+`guidance` is an optional string for the implementer. Orbit trims it. It must not be blank and holds at most 2,000 characters, otherwise the start answers `422 validation_failed`.
+
+Orbit accepts it only when the start gives the implementer a turn that was never sent:
+
+| Attention | The turn that carries the guidance |
+| --- | --- |
+| `review_limit` | The held turn, after its saved findings. |
+| `check_failed` | The new repair turn, with the check failure. A start that only runs the check again takes no guidance. |
+| `turn_failed`, `missing_receipt` | The new implementer turn that retries the ended one. It does not render earlier findings again. |
+
+Any other startable task refuses it with `409 tasks.guidance_unused`: a `todo` task, a publication retry, a check that runs again without an agent turn, an unacknowledged prompt that is sent again under its request ID, and a failed reviewer turn. The refusal changes, wakes and sends nothing. Start again without `guidance` to resume that step.
+
+- **One round.** The round's check repairs, its automatic stalled-turn retry and its review receive the same guidance. The recorded verdict clears it. If you start the same round again with more guidance, the later text follows the earlier one.
+- **Repeats.** While the guided turn waits to be sent, for example for a wake, the same guidance is accepted and added once. Different guidance is refused with `409 tasks.guidance_unused`, and the saved prompt stays.
+- **Steering, not evidence.** Guidance checks no objective and replaces no CI result. It leaves the review limit, the model guard and the request limit as they are. [`task:show`](/api/task/show) does not return it.
+- **Keep secrets out.** Orbit stores the text and sends it to both agents.
 
 ### Provisioning and capacity
 
@@ -126,9 +153,10 @@ A refusal is never shortened to fit, never recognized from its English wording, 
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |
 | `422` | `tasks.brief_invalid`, `validation_failed` | A first start needs a complete brief and a nonempty objective checklist. |
 | `409` | `tasks.not_ready` | The task is not startable, and is not a `waiting_for_review` task flagged `wake_failed`, or `publish_failed` outside a conflict round. |
+| `409` | `tasks.guidance_unused` | This start gives the implementer no unsent turn for `guidance`, or a turn with other guidance already waits. Nothing changed. |
 | `422` | `tasks.macos_runner_required` | An interactive task has no macOS runner and its Project is not web-serving. |
 | `422` | `validation.failed` | Invalid request. |
-| `422` | `validation_failed` | Invalid body, or `allowed_models` omits a required model. |
+| `422` | `validation_failed` | Invalid body or `guidance`, or `allowed_models` omits a required model. |
 | `503` | `node.unavailable` | An offline Mac outside the pool is needed for this start. |
 
 The Operation fails without retrying with `route.domain_conflict` when another Route holds the preview domain.

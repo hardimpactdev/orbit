@@ -73,7 +73,7 @@ pub(crate) struct Fake {
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
     /// While set, a wake waits for it, as one the node is still carrying out.
-    gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(super) gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
     /// The code a freeze-only sleep refuses with; `None` puts the task instance to sleep.
@@ -1747,7 +1747,7 @@ fn commit(text: &str) -> Commit {
 }
 
 /// A top-level task with its task instance.
-async fn task_with_instance() -> Row {
+pub(super) async fn task_with_instance() -> Row {
     tasks_store::sql(
         "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
     )
@@ -1826,7 +1826,7 @@ async fn feedback_round(host: &Arc<dyn Host>, group: &Row) {
 }
 
 /// Waits for the background wake a step just requested to start and end, with every Operation it started.
-async fn woken(fake: &Fake) {
+pub(super) async fn woken(fake: &Fake) {
     for _ in 0..400 {
         if fake
             .operations

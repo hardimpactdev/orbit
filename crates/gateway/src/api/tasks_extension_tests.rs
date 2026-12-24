@@ -704,6 +704,76 @@ async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
     )
 }
 
+/// `task:start` guidance is published with its limit in the served document and the MCP tool, and refused the same way
+/// over both when it is invalid or no implementer turn can use it.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn task_start_guidance_is_published_and_refused_over_http_and_mcp(app: Application) {
+    let (s, project) = ready(&app).await;
+    let (status, document) = call(&s, Method::GET, "/api/v1/openapi.json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let start = &document["paths"]["/api/v1/tasks/{task}/start"]["post"];
+    let served = &start["requestBody"]["content"]["application/json"]["schema"];
+    let listed = s
+        .app
+        .request(Method::POST, "/mcp")
+        .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .await;
+    let listed: Value = serde_json::from_str(&listed.text()).unwrap();
+    let tool_input = &listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "task-start")
+        .unwrap()["inputSchema"];
+    for schema in [served, tool_input] {
+        let guidance = &schema["properties"]["guidance"];
+        assert_eq!(guidance["type"], "string", "{schema}");
+        assert_eq!(guidance["maxLength"], 2000);
+        let required = schema["required"].as_array();
+        assert!(required.is_none_or(|names| !names.contains(&json!("guidance"))));
+    }
+
+    let created = create_unqueued(
+        &s,
+        json!({"project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
+            "objectives": command()}),
+    )
+    .await;
+    let id = &created["id"];
+    let before = show(&s, id).await;
+    for (guidance, expected, reason) in [
+        (
+            json!(" \n"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        ),
+        (
+            json!("x".repeat(2001)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        ),
+        (
+            json!(7),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        ),
+        (
+            json!("Try again."),
+            StatusCode::CONFLICT,
+            "tasks.guidance_unused",
+        ),
+    ] {
+        let path = format!("{T}/{id}/start");
+        let (status, body) =
+            call(&s, Method::POST, &path, Some(json!({"guidance": guidance}))).await;
+        assert_eq!((status, code(&body)), (expected, reason), "{body}");
+        let (body, error) = tool(&s, "task-start", json!({"task": id, "guidance": guidance})).await;
+        assert!(error, "{body}");
+        assert_eq!(code(&body), reason, "{body}");
+    }
+    assert_eq!(show(&s, id).await, before);
+}
+
 /// A Backlog draft over HTTP and MCP: its provenance round-trips, an incomplete draft is saved in backlog, concurrent
 /// and sequential retries of one `submission_id` answer one task, a changed request conflicts, and a foreign repository
 /// or a caller without Gateway access is refused with nothing recorded.

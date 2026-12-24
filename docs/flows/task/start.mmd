@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:start
   %% kind: tasks.provision
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
-  %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a Factory maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and Gateway startup queues eligible unflagged `todo` tasks left unqueued, oldest `ready_at` first; `task:start` stays for retries, `evidence` and the optional `allowed_models` / `max_requests`
+  %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a Factory maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and Gateway startup queues eligible unflagged `todo` tasks left unqueued, oldest `ready_at` first; `task:start` stays for retries and the optional `allowed_models`, `max_requests` and `guidance`
   %% deviation: a publication retry runs inside the `tasks.provision` Operation and fails with the failed publication step's own error, not `tasks.publish_failed`
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -21,7 +21,8 @@ sequenceDiagram
   participant GH as GitHub<br/>task pull request
   C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n }`
+  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n, "guidance": "..." }`
+  %%> - `guidance` is a string, trimmed and nonblank, of at most 2,000 characters; anything else is `422 validation_failed`. It steers one more repair round, and never changes the model guard or request limit
   %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
   %%> - If supplied, `allowed_models` must include both effective models. Otherwise the Gateway returns `422 validation_failed` and names the missing model.
   %%> - MCP: `tools/call` `task-start` with `{ "task": <id>, ... }`
@@ -32,6 +33,9 @@ sequenceDiagram
   %%> - A task at its automated repair limit keeps the findings. The start body rejects operator evidence (422 validation_failed).
   %%> - a `running` task flagged `check_failed` whose last failure was the unchanged candidate refusal resumes with one new implementer turn carrying the refusal and the last findings, not a second check of the same commit
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
+  %%> - `guidance` needs an implementer turn that was never sent: the turn held by `review_limit`, or the new turn this start builds for `check_failed`, `turn_failed` or `missing_receipt`. Every other startable task refuses it with `409 tasks.guidance_unused`: `todo`, a publication retry, a check that runs again without an agent turn, a resend of an unacknowledged prompt under its request ID, and a failed reviewer turn
+  %%> - while a guided turn waits to be sent, such as for a wake, the same `guidance` is admitted and adds nothing; different `guidance` is refused with `409 tasks.guidance_unused` and the saved prompt stays
+  %%> - a refused `guidance` starts no Operation or wake, and leaves the retries, the kept start policy and the workflow as they were
   %%> - A todo task must pass the same shape, brief and proof checks (including objective verification notes or commands) as task:update (422). Every queued start and retry checks the saved task. Brief verdicts do not affect admission or recovery of running tasks.
   %%> - a macOS runner requires a `vm_template` and the Project's `default_branch` for the checkout. The optional `runner.node` hint must name a Mac when set (`422 validation.failed`). If no Mac qualifies, an offline hint outside the pool returns `503 node.unavailable`. A pooled start can wait for a matching Mac to come online
   %%> - an interactive task (`mode: interactive`) with a macOS runner (its own or its Project's) always starts on it and never falls back to a Linux Instance; without one, it starts on Linux only when its Project is web-serving (any type but `laravel-package` and `node-package`), else `422 tasks.macos_runner_required`
@@ -74,6 +78,10 @@ sequenceDiagram
     else running or reviewing with its Instance
       G->>D: Reuse the bound Instance and saved workflow
       G->>S: Resume the pending step when awake · respect review holds
+      %%> With `guidance`:
+      %%> - the implementer turn is saved with it before the wake: added after the held turn's findings, or in the newly built prompt. A retried `turn_failed` or `missing_receipt` turn renders no findings again
+      %%> - it belongs to this round: the round's check repairs, automatic stalled-turn retry, conflict refresh and review carry it, and the recorded verdict clears it. Guidance added by a later start in the same round follows the earlier one
+      %%> - it is steering, not evidence: it checks no objective and replaces no CI result. The review limit, parking and slots stay as they are
     else first start in todo
       G->>D: Check the current task and blockers<br/>record start intent separately from the Instance reservation
       %%> What it does:
