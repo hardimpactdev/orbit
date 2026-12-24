@@ -20,6 +20,7 @@ use orbit_agent::{
     provider_cli::{self, Pin, Target},
 };
 use orbit_atomic_file::Publish;
+use orbit_proto::provider_cli::HostUse;
 
 use launchd::{Job, Manager};
 
@@ -30,6 +31,8 @@ const PENDING: &str = "conn.provider_refresh_pending";
 const INSTALL: &str = orbit_proto::provider_cli::INSTALL_FAILED;
 /// Where a Mac host's provider CLIs live.
 const ROOT: &str = "/opt/orbit-runtime";
+/// In the state folder while the host Conn Server still has to take up published CLIs.
+const REFRESH_PENDING: &str = "provider-refresh.pending";
 type Outcome<T> = Result<T, &'static str>;
 
 // Conn reads the login shell's PATH at startup and on refresh. A login
@@ -72,9 +75,15 @@ fn converge_current(
     running: Option<&str>,
     reconcile: impl FnOnce() -> Outcome<()>,
 ) -> Outcome<()> {
+    // Only a running swap holds this back. After a rollback the previous agent runs on and keeps taking orders.
     if super::install_record(state).is_some_and(|record| {
-        record.outcome == orbit_proto::InstallOutcome::Installed
-            && Some(record.version.as_str()) == running
+        use orbit_proto::InstallOutcome::{Installed, RollbackFailed, RolledBack, Swapping};
+        let settled = match record.outcome {
+            Swapping => return false,
+            Installed => record.version,
+            RolledBack | RollbackFailed => record.previous,
+        };
+        Some(settled.as_str()) == running
     }) {
         reconcile()?;
     }
@@ -90,30 +99,14 @@ pub(super) fn converge(primary_user: Option<&str>, state: &Path) -> Outcome<()> 
         user: primary_user.map(str::to_owned),
     };
     let pins = provider_cli::approved_pins(state);
-    let outcome = reconcile(
+    reconcile(
         &host,
         &launchd::Launchd(Path::new("/bin/launchctl")),
         Path::new(ROOT),
-        &state.join("provider-refresh.pending"),
+        &state.join(REFRESH_PENDING),
         pins.as_ref().map_or(&[][..], |pins| &pins[..]),
         releases::download,
-    );
-    record(state, pins.is_some(), outcome)
-}
-
-/// Keeps a failed activation of the held set reported until it activates.
-fn record(state: &Path, held: bool, outcome: Outcome<()>) -> Outcome<()> {
-    if held {
-        let recorded = match outcome {
-            Err(INSTALL) => provider_cli::record_outcome(state, Some(INSTALL)),
-            Ok(()) => provider_cli::record_outcome(state, None),
-            Err(_) => Ok(()),
-        };
-        if recorded.is_err() {
-            tracing::warn!("could not record the provider CLI outcome");
-        }
-    }
-    outcome
+    )
 }
 
 /// What the Mac reports about its provider CLIs while it hosts Conn Server. Without one nothing keeps them current.
@@ -127,7 +120,25 @@ pub(super) fn report(
     let host = host::LiveHost {
         user: primary_user.map(str::to_owned),
     };
-    (!host.descriptors().is_empty()).then(|| provider_cli::report(state, Path::new(ROOT)))
+    report_from(&host, Path::new(ROOT), &state.join(REFRESH_PENDING))
+}
+
+/// The marker outlives every publish until the serving Conn Server runs with the managed CLIs and has read them, so a
+/// busy one is never reported as using them.
+fn report_from(
+    host: &dyn HostSystem,
+    root: &Path,
+    pending: &Path,
+) -> Option<orbit_proto::provider_cli::Report> {
+    let state = pending.parent()?;
+    (!host.descriptors().is_empty()).then(|| {
+        let host = if matches!(pending.try_exists(), Ok(false)) {
+            HostUse::Managed
+        } else {
+            HostUse::Pending
+        };
+        provider_cli::report(state, root, Some(host))
+    })
 }
 
 fn reconcile(
@@ -149,10 +160,18 @@ fn reconcile(
     let login_changed =
         fs::read(&login).ok().as_deref() != Some(LOGIN.as_bytes()) || !releases::executable(&login);
     let retry = pending.try_exists().map_err(|_| PENDING)?;
+    // The install outcome stands on its own: a busy server or a failed refresh later must not hide it.
+    let record = |failed: bool| {
+        provider_cli::record_outcome(pending.parent().ok_or(PENDING)?, failed.then_some(INSTALL))
+            .map_err(|_| PENDING)
+    };
     if !install && !login_changed && !retry && !plan.changed() && plan.matches(&before) {
-        return Ok(());
+        return record(false);
     }
-    releases::prepare(root)?;
+    if let Err(problem) = releases::prepare(root) {
+        record(true)?;
+        return Err(problem);
+    }
     // Persist the obligation before the first publish, including a partial
     // install, an interrupted link pair, or a successful reload with no RPC.
     orbit_atomic_file::publish_file_if_changed(pending, b"pending\n", 0o600)
@@ -164,6 +183,7 @@ fn reconcile(
             failed = true;
         }
     }
+    record(failed)?;
     if failed && !changed && !retry {
         // Re-attempt the missing installs on the next converge, without
         // forcing adoption or a refresh for a change that never happened.

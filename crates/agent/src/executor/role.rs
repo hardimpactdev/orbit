@@ -307,7 +307,7 @@ fn add_with(
         let mut run = roles::Run::default();
         let report = apply(&plan_settings, role, &plan, &mut run)?;
         // A CLI that did not install is reported by the node, never as done; the role's other steps stand.
-        if run.provider_failed {
+        if run.provider_failure.is_some() {
             orbit_agent::provider_cli::record_outcome(
                 std::path::Path::new(&s.state),
                 Some(orbit_proto::provider_cli::INSTALL_FAILED),

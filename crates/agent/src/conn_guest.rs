@@ -669,15 +669,7 @@ fn provider_pending(settings: &Value, entry: &Value, available: &[Driver], verif
     if entry["enabled"] == false {
         return false;
     }
-    let id = entry["instanceId"].as_str().unwrap_or(driver);
-    let config = &settings["providerInstances"][id]["config"];
-    if [
-        &config["binaryPath"],
-        &settings["providers"][driver]["binaryPath"],
-    ]
-    .iter()
-    .any(|path| path.as_str().is_some_and(|p| !p.trim().is_empty()))
-    {
+    if explicit_binary(settings, entry, driver) {
         return false;
     }
     if entry["enabled"] != true || entry["installed"] != true {
@@ -687,6 +679,57 @@ fn provider_pending(settings: &Value, entry: &Value, available: &[Driver], verif
         .as_str()
         .or_else(|| entry["installedVersion"].as_str());
     (verify || version.is_some()) && version != Some(active.as_str())
+}
+
+/// Whether the user configured an executable of their own for this provider.
+fn explicit_binary(settings: &Value, entry: &Value, driver: &str) -> bool {
+    let id = entry["instanceId"].as_str().unwrap_or(driver);
+    let config = &settings["providerInstances"][id]["config"];
+    [
+        &config["binaryPath"],
+        &settings["providers"][driver]["binaryPath"],
+    ]
+    .iter()
+    .any(|path| path.as_str().is_some_and(|p| !p.trim().is_empty()))
+}
+
+/// The managed CLI the provider instance `provider` needs and the machine does not have (`active`), from a Conn Server's
+/// `server.getConfig` answer. `None` when it is there, when the user configured their own executable, and for a disabled
+/// or unknown instance, which the Conn Server refuses itself.
+#[must_use]
+pub fn missing_cli(
+    config: &Value,
+    active: &[Driver],
+    provider: &str,
+) -> Option<crate::provider_cli::AgentCli> {
+    let entry = config["providers"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["instanceId"] == provider)?;
+    let driver = entry["driver"].as_str().unwrap_or(provider);
+    let cli = crate::provider_cli::AgentCli::ALL
+        .into_iter()
+        .find(|cli| cli.driver() == driver)?;
+    (entry["enabled"] != false
+        && !explicit_binary(&config["settings"], entry, driver)
+        && !active.iter().any(|(d, _)| *d == driver))
+    .then_some(cli)
+}
+
+/// [`missing_cli`] of a running Conn Server.
+///
+/// # Errors
+/// The server could not be read. The bearer token is never included.
+pub fn read_missing_cli(
+    at: SocketAddrV4,
+    bearer: &str,
+    active: &[Driver],
+    provider: &str,
+) -> Result<Option<crate::provider_cli::AgentCli>, String> {
+    let mut ws = WsClient::connect(at, bearer)?;
+    let config = ws.rpc("1", "server.getConfig", json!({}))?;
+    ws.close();
+    Ok(missing_cli(&config, active, provider))
 }
 
 /// Checks a running Conn Server over `/ws?orchestrationProtocol=2` and runs a non-disruptive
@@ -1759,6 +1802,34 @@ mod tests {
         assert!(!provider_pending(&settings, &row, &codex, true));
         row["version"] = json!(crate::pins::CODEX_VERSION);
         assert!(provider_pending(&settings, &row, &codex, true));
+    }
+
+    #[test]
+    fn a_missing_cli_holds_only_the_managed_provider_that_needs_it() {
+        use crate::provider_cli::AgentCli;
+        let mut config = json!({
+            "providers": [
+                {"instanceId": "codex", "driver": "codex", "enabled": true},
+                {"instanceId": "work", "driver": "codex", "enabled": true},
+                {"instanceId": "own", "driver": "codex", "enabled": true},
+                {"instanceId": "grok", "driver": "grok", "enabled": false},
+                {"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true},
+            ],
+            "settings": {"providerInstances": {"own": {"config": {"binaryPath": "/user/codex"}}}},
+        });
+        let active = [("claudeAgent", "1.0.0".to_owned())];
+        for provider in ["codex", "work"] {
+            assert_eq!(
+                missing_cli(&config, &active, provider),
+                Some(AgentCli::Codex)
+            );
+        }
+        // An executable of the user's own, a disabled provider, an unknown one, and one whose CLI is there.
+        for provider in ["own", "grok", "elsewhere", "claudeAgent"] {
+            assert_eq!(missing_cli(&config, &active, provider), None, "{provider}");
+        }
+        config["settings"]["providers"]["codex"]["binaryPath"] = json!("/user/codex");
+        assert_eq!(missing_cli(&config, &active, "codex"), None);
     }
 
     #[test]

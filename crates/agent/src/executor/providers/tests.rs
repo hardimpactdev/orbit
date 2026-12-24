@@ -1,7 +1,7 @@
 use super::*;
 use crate::executor::{converge::converge_with_hooks, tests::ctx};
 use host::{Account, Descriptor};
-use orbit_proto::provider_cli::ApprovedSet;
+use orbit_proto::provider_cli::{ApprovedSet, Rollout};
 use runtime::tests::native_stub;
 use serde_json::{Value, json};
 use std::{
@@ -536,6 +536,9 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
 {
     let f = Fixture::new(true);
     let host = f.host();
+    let approved = ApprovedSet::core();
+    let state = f.dir.path().join("state");
+    provider_cli::save_approved(&state, &approved).unwrap();
     for steps in [
         &["env", "active", "logout"][..],
         &["env", "refused", "logout"],
@@ -549,10 +552,19 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
         assert_eq!(fs::read_dir(&host.cache).unwrap().count(), 4);
         assert_eq!(f.restarts.get(), 0);
         assert!(host.needs_work());
+        // The releases are published, but the busy server still resolves its earlier path.
+        assert!(host.installed());
+        let report = host.report_clis(&state, false).unwrap();
+        assert_eq!(report.host, Some(HostUse::Pending));
+        assert!(report.active.is_empty() && report.failed.is_none());
+        assert_eq!(report.rollout(&approved), Rollout::Pending);
     }
     assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
     assert_eq!(f.restarts.get(), 1);
     assert!(!host.needs_work());
+    let report = host.report_clis(&state, false).unwrap();
+    assert_eq!(report.active, approved.versions());
+    assert_eq!(report.rollout(&approved), Rollout::Current);
     let root = Path::new(&host.root);
     assert!(!root.join("php").exists());
     let p = f.process.borrow().clone();
@@ -629,6 +641,48 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
         f.converge(&[], &[]).0["provider_cli_problem"],
         "conn.host_station_ambiguous"
     );
+}
+
+#[test]
+fn provider_cli_host_reports_a_service_outside_the_station_release_tree() {
+    for user in [true, false] {
+        let f = Fixture::new(user);
+        let host = f.host();
+        let state = f.dir.path().join("state");
+        // The Hub cannot replace this Station, yet the service runs the CLIs.
+        assert!(host.observe_station().is_none());
+        assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+        let report = host.report_clis(&state, false).unwrap();
+        assert_eq!(report.host, Some(HostUse::Managed));
+        assert_eq!(report.active, ApprovedSet::core().versions());
+        assert_eq!(report.approved, None);
+
+        f.units.borrow_mut().clear();
+        assert!(host.report_clis(&state, false).is_none());
+        assert_eq!(host.report_clis(&state, true).unwrap().host, None);
+    }
+}
+
+#[test]
+fn provider_cli_host_reports_a_failed_install_while_the_service_is_busy() {
+    let mut f = Fixture::new(true);
+    let approved = ApprovedSet::core();
+    let state = f.dir.path().join("state");
+    provider_cli::save_approved(&state, &approved).unwrap();
+    let good = std::mem::replace(&mut f.pins[3].artifact.sha256, "ab".repeat(32));
+    let (out, _) = f.converge(&[], &["env", "active", "logout"]);
+    assert_eq!(out["provider_cli_problem"], BUSY);
+    let report = f.host().report_clis(&state, false).unwrap();
+    assert_eq!(
+        report.failed.as_deref(),
+        Some("conn.provider_install_failed")
+    );
+    assert_eq!(report.rollout(&approved), Rollout::Failed);
+
+    f.pins[3].artifact.sha256 = good;
+    assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+    let report = f.host().report_clis(&state, false).unwrap();
+    assert_eq!(report.rollout(&approved), Rollout::Current);
 }
 
 #[test]

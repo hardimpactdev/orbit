@@ -372,10 +372,10 @@ pub(super) fn converge_with_hooks(
                 json!(app_dev_problems);
         }
     }
-    // Report a failed activation of the held set until it activates; never as done.
+    // Report a failed install of the held set until it is installed, whatever the host refresh met; never as done.
     if s.provider_clis.is_some() {
         let state = std::path::Path::new(&s.state);
-        if run.provider_failed || problem == Some(orbit_proto::provider_cli::INSTALL_FAILED) {
+        if run.provider_failure.is_some() {
             orbit_agent::provider_cli::record_outcome(
                 state,
                 Some(orbit_proto::provider_cli::INSTALL_FAILED),
@@ -387,7 +387,7 @@ pub(super) fn converge_with_hooks(
     configure_firewall(&after, p.transport_ports)?;
     if station_problem.is_none()
         && problem.is_none()
-        && !run.provider_failed
+        && run.provider_failure.is_none()
         && !outcomes
             .values()
             .any(|outcome| outcome["status"] == "failed")
@@ -413,7 +413,7 @@ pub(super) fn converge_with_hooks(
     }
     if let Some(error) = problem {
         result["provider_cli_problem"] = json!(error);
-    } else if run.provider_failed {
+    } else if run.provider_failure.is_some() {
         result["provider_cli_problem"] = json!(orbit_proto::provider_cli::INSTALL_FAILED);
     }
     Ok(result)

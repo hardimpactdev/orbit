@@ -747,6 +747,7 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         approved: Some(approved.digest()),
         active: active.clone(),
         failed: Some(INSTALL_FAILED.into()),
+        host: Some(orbit_proto::provider_cli::HostUse::Managed),
     });
     gateway.node_states.record(report, Utc::now());
     let show = async || {
@@ -759,6 +760,7 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
     assert_eq!(clis["active"], json!(active));
     assert_eq!(clis["approved"], json!(approved.versions()));
     assert_eq!(clis["error_code"], INSTALL_FAILED);
+    assert_eq!(clis["host"], "managed");
     assert_eq!(clis["possibly_outdated"], false);
     // An offline machine keeps showing its last report, marked as possibly old.
     crate::presence::test_seen("beast", "0.1.0", Utc::now() - chrono::TimeDelta::minutes(5))

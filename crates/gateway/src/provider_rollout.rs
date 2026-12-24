@@ -114,7 +114,7 @@ mod tests {
     use laravel::Application;
     use orbit_proto::{
         action,
-        provider_cli::{ApprovedSet, INSTALL_FAILED, Report},
+        provider_cli::{ApprovedSet, HostUse, INSTALL_FAILED, Report},
         state::NodeState,
     };
     use serde_json::{Value, json};
@@ -156,6 +156,7 @@ mod tests {
                         set.versions()
                     },
                     failed: failed.then(|| INSTALL_FAILED.to_owned()),
+                    host: (!failed).then_some(HostUse::Managed),
                 };
                 let roles = if failed {
                     json!({"app-dev": {"status": "converged"}})
@@ -205,9 +206,16 @@ mod tests {
             approved: Some(earlier.digest()),
             active: earlier.versions(),
             failed: None,
+            host: None,
         };
-        // A Mac without a Remote Control setting, a Linux app node, and an Agent from before the approved set.
-        machine(&state, "mac", "macos", Some(earlier.clone())).await;
+        let hosting = Report {
+            host: Some(HostUse::Managed),
+            ..earlier.clone()
+        };
+        // A Mac without a Remote Control setting, a Linux app node, a Linux machine without roles whose own Conn
+        // service lives outside the Station release tree, and an Agent from before the approved set.
+        machine(&state, "mac", "macos", Some(hosting.clone())).await;
+        machine(&state, "solo", "linux", Some(hosting)).await;
         machine(&state, "dev", "linux", Some(earlier)).await;
         machine(&state, "old", "linux", None).await;
         db::set_role("dev", "app-dev", "active", Utc::now())
@@ -219,7 +227,7 @@ mod tests {
         let mut started = pass(&state, &mut retries, now).await.unwrap();
         started.sort();
         let names: Vec<_> = started.iter().map(|(node, _)| node.as_str()).collect();
-        assert_eq!(names, ["dev", "mac"]);
+        assert_eq!(names, ["dev", "mac", "solo"]);
         for (_, id) in &started {
             let done = finished(&state, &id.to_string()).await;
             assert_eq!(done["status"], "succeeded", "{done}");
@@ -237,8 +245,10 @@ mod tests {
         // The Mac's order carries the set alone, never settings nobody made.
         assert_eq!(order("mac")["roles"], json!([]));
         assert!(order("mac").get("settings").is_none());
+        assert_eq!(order("solo")["roles"], json!([]));
+        assert_eq!(order("solo")["provider_cli"], true);
 
-        // The Mac holds the set now. The failed Linux node waits before its next order.
+        // The Mac and the standalone service hold the set now. The failed node waits before its next order.
         assert_eq!(pass(&state, &mut retries, now).await.unwrap(), []);
         let later = now + TimeDelta::seconds(RETRY_INITIAL_SECS);
         let again = pass(&state, &mut retries, later).await.unwrap();

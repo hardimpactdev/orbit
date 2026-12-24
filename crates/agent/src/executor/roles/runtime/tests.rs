@@ -106,7 +106,8 @@ fn the_vite_plus_home_follows_the_vp_release_and_node() {
 
 #[test]
 fn a_node_without_instances_installs_the_default_php_minor_alone() {
-    let s = settings("orbit");
+    let mut s = settings("orbit");
+    s.provider_clis = Some(orbit_proto::provider_cli::ApprovedSet::core());
     let steps = install(&s);
     let php = pins::php(pins::PHP_DEFAULT).unwrap();
     let inputs: Vec<(&str, &str)> = steps
@@ -1557,15 +1558,26 @@ fn agent_cli_step(cli: AgentCli, root: &Path, version: &str, archive: &Path) -> 
     }
 }
 
-/// Runs one agent CLI step through the role runner, as a converge does, and returns whether it changed anything.
+/// Runs one agent CLI step through the role runner, as a converge does, and returns whether it changed anything or why
+/// the release did not install. That refusal does not fail the run.
 fn run_agent_cli(
     cli: AgentCli,
     root: &Path,
     version: &str,
     archive: &Path,
 ) -> Result<bool, String> {
-    let report = super::super::runner::run(&[agent_cli_step(cli, root, version, archive)])?;
-    Ok(report[0]["changed"].as_bool().unwrap())
+    let mut run = super::super::Run::default();
+    let report = run
+        .steps(&[agent_cli_step(cli, root, version, archive)])
+        .map_err(|error| error.to_string())?;
+    let changed = report[0]["changed"].as_bool().unwrap();
+    match run.provider_failure.take() {
+        Some(error) => {
+            assert!(!changed && !run.provider_changed);
+            Err(error)
+        }
+        None => Ok(changed),
+    }
 }
 
 /// Claude Code through the runner: a fresh install, a repeat, a retry after an interrupted run, an upgrade beside the
@@ -1638,8 +1650,7 @@ fn provider_cli_install_claude_code_installs_once_upgrades_beside_the_live_relea
     );
     symlink("2.1.338", root.join("claude/current")).unwrap();
 
-    // Refusals: nothing published, nothing staged, `current` unchanged. A failing step stops the run before the link
-    // that would name its release.
+    // Refusals: nothing published, nothing staged, `current` unchanged, and the role's other steps still run.
     let (wrong, _) = archive("wrong.tgz", "2.1.336 (Claude Code)", &none);
     let (silent, _) = archive("silent.tgz", "", &none);
     let (unsafe_link, _) = archive("link.tgz", "", &|src| {
@@ -1656,20 +1667,28 @@ fn provider_cli_install_claude_code_installs_once_upgrades_beside_the_live_relea
         (missing.as_path(), "has no package/claude"),
     ];
     let later = dir.join("later-step");
-    fs::write(&later, "").unwrap();
     for (bad, why) in refused {
-        let error = super::super::runner::run(&[
-            agent_cli_step(AgentCli::Claude, &root, "2.1.339", bad),
-            // Stands in for the link flip that follows in the plan: a step a non-root test may run.
-            Step::Remove {
-                path: later.to_str().unwrap().to_owned(),
-            },
-        ])
-        .unwrap_err();
+        fs::write(&later, "").unwrap();
+        let mut run = super::super::Run::default();
+        let report = run
+            .steps(&[
+                agent_cli_step(AgentCli::Claude, &root, "2.1.339", bad),
+                // Stands in for unrelated role work: a step a non-root test may run.
+                Step::Remove {
+                    path: later.to_str().unwrap().to_owned(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(changed_steps(&report), [false, true]);
+        let error = run.provider_failure.clone().unwrap();
         assert!(error.contains(why), "{}: {error}", bad.display());
+        assert_eq!(
+            run.take_problems(),
+            ["claude 2.1.339: conn.provider_install_failed"]
+        );
         assert!(!release("2.1.339").exists());
         assert!(!stage("2.1.339").exists());
-        assert!(later.exists(), "the run stops at the failing step");
+        assert!(!later.exists(), "unrelated work goes on");
         assert_eq!(
             fs::read_link(root.join("claude/current")).unwrap(),
             Path::new("2.1.338")
@@ -3574,13 +3593,15 @@ fn going_back_to_the_previous_approved_release_sticks_without_a_download() {
     );
     assert!(root.join("grok/1.1.0/grok").is_file());
 
-    // A download that does not match its digest is refused before unpacking and never activated; the role goes on.
-    let mut bad = grok("1.2.0");
+    // A download that does not match its digest is refused before unpacking and never activated.
+    let bad = grok("1.2.0");
     fs::write(cache.join(&bad.artifact.sha256), b"tampered").unwrap();
     let mut run = super::super::Run::default();
-    let steps = provider_steps(&root_s, &cache_s, std::slice::from_ref(&bad));
-    assert!(run.steps(&steps).is_ok());
-    assert!(run.provider_failed);
+    let error = run
+        .providers(&root_s, &cache_s, std::slice::from_ref(&bad))
+        .unwrap_err();
+    assert_eq!(error.code(), orbit_proto::provider_cli::INSTALL_FAILED);
+    assert!(run.provider_failure.is_some());
     assert_eq!(
         run.take_problems(),
         ["grok 1.2.0: conn.provider_install_failed"]
@@ -3590,6 +3611,57 @@ fn going_back_to_the_previous_approved_release_sticks_without_a_download() {
         provider_cli::active(&root, AgentCli::Grok).as_deref(),
         Some("1.0.0")
     );
-    bad.version = "1.2.1".into();
-    assert!(activate(&bad).is_err());
+}
+
+/// A fresh node whose first download fails has no such CLI: a turn that needs it waits, one that does not goes ahead,
+/// and the next attempt of the same set lets it through.
+#[test]
+fn a_cold_install_with_a_failed_download_holds_agent_work_until_the_retry_succeeds() {
+    use orbit_agent::{
+        conn_guest::missing_cli,
+        provider_cli::{Pin, active_drivers},
+    };
+    let _stubs = stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let (root, cache) = (dir.path().join("runtime"), dir.path().join("cache"));
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let download = dir.path().join("agent-host");
+    native_stub(&download, "echo grok 1.0.0");
+    let pin = Pin {
+        cli: AgentCli::Grok,
+        version: "1.0.0".into(),
+        artifact: orbit_proto::provider_cli::Artifact {
+            // Refused without a request: only the cache can serve it.
+            url: "http://offline.invalid/agent-host".into(),
+            sha256: sha256(&download),
+        },
+    };
+    let config = serde_json::json!({
+        "providers": [
+            {"instanceId": "grok", "driver": "grok", "enabled": true},
+            {"instanceId": "own", "driver": "grok", "enabled": true},
+        ],
+        "settings": {"providerInstances": {"own": {"config": {"binaryPath": "/user/grok"}}}},
+    });
+    let attempt = || {
+        super::super::Run::default().providers(
+            root.to_str().unwrap(),
+            cache.to_str().unwrap(),
+            std::slice::from_ref(&pin),
+        )
+    };
+    let missing = |provider| missing_cli(&config, &active_drivers(&root), provider);
+
+    assert_eq!(
+        attempt().unwrap_err().code(),
+        orbit_proto::provider_cli::INSTALL_FAILED
+    );
+    assert!(fs::symlink_metadata(root.join("bin/grok")).is_err());
+    assert_eq!(missing("grok"), Some(AgentCli::Grok));
+    assert_eq!(missing("own"), None);
+
+    fs::rename(&download, cache.join(&pin.artifact.sha256)).unwrap();
+    attempt().unwrap();
+    assert_eq!(missing("grok"), None);
 }

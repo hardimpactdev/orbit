@@ -153,9 +153,11 @@ sequenceDiagram
       end
       Note over N: Activate the approved provider CLIs
       %%> - App roles and a host Conn service install exactly the held set. Each download is checked against its SHA-256 before unpacking. A release already on disk, such as the previous one when the set goes back, is activated without a download, and the earlier release stays on disk as `previous`. Running processes keep their binary.
-      %%> - A CLI that does not install keeps its earlier release active and never fails the role's other steps or later roles: the receipt carries `provider_cli_problem` (`conn.provider_install_failed`), the role lists the CLI in `problems`, its step drifts so the next converge retries, and the node reports the failure until the set activates.
+      %%> - A CLI that does not install keeps its earlier release active and never fails the role's other steps or later roles: the receipt carries `provider_cli_problem` (`conn.provider_install_failed`), the role lists the CLI in `problems`, its step drifts so the next converge retries, and the node reports the failure until the set is installed, also when a busy Conn Server stops the refresh after it.
+      %%> - A machine with its own Conn Server reports `host`: `managed` once that server runs with the managed CLIs and has read them, else `pending`. A busy server keeps its earlier environment after the releases are published, so while it is `pending` the machine claims no active version and is not `current`. Any user or system service that provider maintenance finds counts, including one outside the Station release tree that the Hub cannot replace.
+      %%> - The first task turn on a node that lacks its provider's approved CLI waits for the install (see `task/start`).
       %%> - Explicit provider binary paths and disabled providers in Conn Server settings are left as they are.
-      %%> - A Mac saves the set from its node order and its next state tick activates it.
+      %%> - A Mac saves the set from its node order and its next state tick activates it. Only a running agent swap holds this back: after a rolled-back or abandoned agent update the previous agent still activates the sets it is ordered.
       Note over N: Reconcile the firewall<br/>host policy · transport ports
       %%> What it does:
       %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Gateway's transport ports

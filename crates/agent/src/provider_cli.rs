@@ -2,7 +2,7 @@
 //! The caller serializes publication and supplies the artifact for a pin of the Hub's approved set
 //! ([`orbit_proto::provider_cli`]), which the Agent keeps in its state folder ([`load_approved`]).
 
-use orbit_proto::provider_cli::{ApprovedSet, Artifact, Report};
+use orbit_proto::provider_cli::{ApprovedSet, Artifact, HostUse, Report};
 use sha2::{Digest as _, Sha256};
 use std::fs;
 use std::io::{self, Read as _};
@@ -268,9 +268,10 @@ pub fn record_outcome(state: &Path, failed: Option<&str>) -> Result<(), String> 
     Ok(())
 }
 
-/// What this machine reports about its provider CLIs: the held set, each CLI's active version and the last failure
-/// to activate the held set.
-pub fn report(state: &Path, root: &Path) -> Report {
+/// What this machine reports about its provider CLIs: the held set, each CLI's active version, the last failure to
+/// activate the held set and whether its own Conn Server (`host`) uses them. While that is pending the managed links say
+/// nothing about what runs, so no version is claimed.
+pub fn report(state: &Path, root: &Path, host: Option<HostUse>) -> Report {
     let approved = load_approved(state).map(|set| set.digest());
     let failed = fs::read_to_string(failed_path(state))
         .ok()
@@ -286,9 +287,11 @@ pub fn report(state: &Path, root: &Path) -> Report {
         approved,
         active: AgentCli::ALL
             .into_iter()
+            .filter(|_| host != Some(HostUse::Pending))
             .filter_map(|cli| active(root, cli).map(|v| (cli.folder().to_owned(), v)))
             .collect(),
         failed,
+        host,
     }
 }
 
@@ -592,7 +595,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (state, root) = (state.path(), root.path());
         // Nothing held and nothing active: an Agent that has not heard from a Hub.
-        assert_eq!(report(state, root), Report::default());
+        assert_eq!(report(state, root, None), Report::default());
         assert!(load_approved(state).is_none());
 
         for version in ["1.0.0", "1.1.0"] {
@@ -606,9 +609,16 @@ mod tests {
         symlink("1.0.0", root.join("grok/current")).unwrap();
         // A link to another program is not an active release.
         symlink("/usr/bin/env", root.join("bin/codex")).unwrap();
-        assert_eq!(
-            report(state, root).active,
-            [("grok".to_owned(), "1.0.0".to_owned())].into()
+        for host in [None, Some(HostUse::Managed)] {
+            assert_eq!(
+                report(state, root, host).active,
+                [("grok".to_owned(), "1.0.0".to_owned())].into()
+            );
+        }
+        assert!(
+            report(state, root, Some(HostUse::Pending))
+                .active
+                .is_empty()
         );
         assert_eq!(active_drivers(root), [("grok", "1.0.0".to_owned())]);
 
@@ -616,7 +626,7 @@ mod tests {
         save_approved(state, &first).unwrap();
         assert_eq!(load_approved(state), Some(first.clone()));
         record_outcome(state, Some(orbit_proto::provider_cli::INSTALL_FAILED)).unwrap();
-        let failed = report(state, root);
+        let failed = report(state, root, None);
         assert_eq!(failed.approved, Some(first.digest()));
         assert_eq!(
             failed.failed.as_deref(),
@@ -630,10 +640,10 @@ mod tests {
         // Another approved set: the earlier failure says nothing about it.
         let second = approved("9.9.8");
         save_approved(state, &second).unwrap();
-        assert_eq!(report(state, root).failed, None);
+        assert_eq!(report(state, root, None).failed, None);
         record_outcome(state, Some(orbit_proto::provider_cli::INSTALL_FAILED)).unwrap();
         record_outcome(state, None).unwrap();
-        assert_eq!(report(state, root).failed, None);
+        assert_eq!(report(state, root, None).failed, None);
 
         // A set naming a foreign download is refused and never replaces the held one.
         let mut foreign = approved("9.9.7");

@@ -136,6 +136,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             "approved": set.versions(),
             "active": report.active,
             "error_code": report.failed,
+            "host": report.host,
             "reported_at": at,
             "possibly_outdated": liveness.is_offline(),
         });

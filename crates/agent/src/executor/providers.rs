@@ -13,6 +13,7 @@ use orbit_agent::{
 };
 use orbit_atomic_file::Publish;
 use orbit_command::BoundedCommand;
+use orbit_proto::provider_cli::{HostUse, Report};
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddrV4},
@@ -527,6 +528,34 @@ impl Host<'_> {
         })
     }
 
+    /// Whether the machine's own Conn Server uses the managed CLIs: any user or system service provider maintenance
+    /// adopts, whether or not the Hub can replace its Station. Publishing the CLIs is not enough. A busy service keeps
+    /// its earlier environment, and the pending marker stays until it was refreshed.
+    fn conn_use(&self) -> Option<HostUse> {
+        if Target::native() != Some(Target::LinuxX64) {
+            return None;
+        }
+        let managed = match discover(self.host) {
+            Ok(None) => return None,
+            Ok(Some(service)) => {
+                !self.pending.exists() && self.drift(&service).is_ok_and(|drift| !drift)
+            }
+            Err(_) => false,
+        };
+        Some(if managed {
+            HostUse::Managed
+        } else {
+            HostUse::Pending
+        })
+    }
+
+    /// What the machine reports about its provider CLIs, when an app role (`app`) or its own Conn Server runs them. No
+    /// other machine is kept current.
+    pub(crate) fn report_clis(&self, state: &Path, app: bool) -> Option<Report> {
+        let host = self.conn_use();
+        (app || host.is_some()).then(|| provider_cli::report(state, Path::new(&self.root), host))
+    }
+
     fn provider_paths(&self, service: &Station) -> (PathBuf, PathBuf, String) {
         let scope = if service.user { "user" } else { "system" };
         let folder = self.systemd.join(scope).join("conn-server.service.d");
@@ -700,6 +729,11 @@ impl Host<'_> {
         let pins = self.pins.as_ref().map_or(&[][..], |pins| &pins[..]);
         let failed =
             install && (app_attempted || run.providers(&self.root, &self.cache, pins).is_err());
+        if failed {
+            // The caller records this even when a busy service stops the refresh below.
+            run.provider_failure
+                .get_or_insert_with(|| "the approved provider CLIs are not active".into());
+        }
         if failed && !changed && !run.provider_changed {
             return Err(orbit_proto::provider_cli::INSTALL_FAILED);
         }

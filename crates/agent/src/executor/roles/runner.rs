@@ -87,9 +87,10 @@ pub struct Run {
     /// The links of agent CLIs whose approved release could not be installed in this run: they keep their target.
     failed_provider_links: HashSet<String>,
     pub provider_changed: bool,
-    /// An approved agent CLI release failed to install. The role's other steps still run; the CLI's step drifts, so
-    /// the next converge tries again, and the node reports the failure ([`orbit_agent::provider_cli::report`]).
-    pub provider_failed: bool,
+    /// Why the first approved agent CLI release that failed did not install, for the agent's own log and tests. The
+    /// role's other steps still run; the CLI's step drifts, so the next converge tries again, and the node reports the
+    /// failure ([`orbit_agent::provider_cli::report`]).
+    pub provider_failure: Option<String>,
     /// Paths that changed in this run; services restart or reload on them.
     changed: HashSet<String>,
     /// A unit file changed and systemd has not reloaded since.
@@ -180,7 +181,7 @@ impl Run {
         for step in super::runtime::provider_steps(root, cache, pins) {
             self.step(&step)?;
         }
-        if self.provider_failed {
+        if self.provider_failure.is_some() {
             return Err(ActionError::coded(
                 orbit_proto::provider_cli::INSTALL_FAILED,
                 "an approved provider CLI did not install",
@@ -356,7 +357,7 @@ impl Run {
                     Err(error) => {
                         // Never point a link at a release that is not there; the previous one keeps serving.
                         tracing::warn!(cli = name, version, %error, "approved provider CLI did not install");
-                        self.provider_failed = true;
+                        self.provider_failure.get_or_insert(error);
                         self.failed_provider_links
                             .insert(format!("{root}/{name}/current"));
                         self.failed_provider_links

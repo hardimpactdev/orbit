@@ -1576,11 +1576,14 @@ pub fn plan(
             .as_deref()
             .and_then(|sha| host_station_rollout(sha, reported))
             .is_some_and(StationRollout::needs_converge),
-        // A host Conn service asks for provider work, or holds another approved set than the Hub's.
+        // A host Conn service asks for provider work, or its machine holds another approved set than the Hub's. Its
+        // own report says it has one: the service need not be a Station the Hub can replace.
         provider_cli: reported.is_some_and(|s| {
-            s.station_observation.as_ref().is_some_and(|o| {
-                o.provider_cli_pending || (o.host.is_some() && desired.provider_clis_outdated(s))
-            })
+            s.station_observation
+                .as_ref()
+                .is_some_and(|o| o.provider_cli_pending)
+                || (s.provider_clis.as_ref().is_some_and(|r| r.host.is_some())
+                    && desired.provider_clis_outdated(s))
         }),
         unattended_apt: observed.is_some_and(|s| s.apt_auto_upgrades_disabled == Some(false)),
         fleet_root_ca,
@@ -1683,6 +1686,7 @@ mod tests {
             approved: Some(approved.digest()),
             active: approved.versions(),
             failed: None,
+            host: None,
         };
         state.provider_clis = Some(current.clone());
         assert!(plan(&desired, Some(&state), None, false).is_empty());
@@ -1713,22 +1717,16 @@ mod tests {
             ..Default::default()
         };
         state.roles.clear();
+        // It runs outside the Station release tree, so the Station observation names no host.
         state.provider_clis = Some(Report {
             approved: Some(earlier.digest()),
+            host: Some(orbit_proto::provider_cli::HostUse::Managed),
             ..Report::default()
         });
-        state.station_observation = Some(orbit_proto::station::StationObservation {
-            host: Some(orbit_proto::station::HostStationObservation {
-                active: Some("release".into()),
-                healthy: true,
-                outcome: orbit_proto::station::HostStationOutcome::Ready,
-            }),
-            provider_cli_pending: false,
-            install: orbit_proto::station::StationInstall::Current,
-            active: None,
-            instances: BTreeMap::new(),
-        });
         assert!(plan(&host_only, Some(&state), None, false).provider_cli);
+        // Without a service of its own the machine has nothing to refresh, so no such order goes out.
+        state.provider_clis.as_mut().unwrap().host = None;
+        assert!(!plan(&host_only, Some(&state), None, false).provider_cli);
     }
 
     #[test]

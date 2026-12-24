@@ -1853,6 +1853,39 @@ pub(super) fn refresh_providers_if_needed(
     )
 }
 
+/// Refuses the first turn on a new thread while the approved CLI its provider runs is not installed on the node. The
+/// Hub keeps the turn and sends it again; the provider rollout installs the CLI meanwhile.
+pub(crate) fn require_managed_cli(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    provider: &str,
+) -> Result<(), String> {
+    let active = roles::runtime::installed_agent_drivers(s);
+    if active.len() == roles::runtime::AgentCli::ALL.len() {
+        return Ok(());
+    }
+    let exe = running_service_exe(project, name)?
+        .ok_or("conn.unavailable: the Instance's Conn Server is not running")?;
+    let at = published(project, name)?;
+    let missing = conn_guest::with_provider_session(
+        at,
+        &|a| cli_with_exe(s, project, name, id, Some(&exe), a, None),
+        |token| conn_guest::read_missing_cli(at, token, &active, provider),
+    )?;
+    missing_cli_refusal(missing)
+}
+
+fn missing_cli_refusal(missing: Option<roles::runtime::AgentCli>) -> Result<(), String> {
+    missing.map_or(Ok(()), |cli| {
+        Err(format!(
+            "conn.provider_cli_missing: the node has not installed the approved {} CLI yet",
+            cli.folder()
+        ))
+    })
+}
+
 pub(crate) enum RelayPurpose {
     Task(Access),
     Annotation,

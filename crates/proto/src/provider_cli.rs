@@ -215,28 +215,42 @@ impl ApprovedSet {
     }
 }
 
+/// Whether a machine's own Conn Server uses the managed CLIs. A busy one keeps its earlier environment until it is idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostUse {
+    /// It runs with the managed CLIs first on its path and has read their versions.
+    Managed,
+    /// It may still run other executables, or could not be checked.
+    Pending,
+}
+
 /// What one machine reports about its provider CLIs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// The [`ApprovedSet::digest`] of the set the machine holds. `None` until a Hub has sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<String>,
-    /// The version each CLI's active executable belongs to, by CLI name. A CLI without a verified active release has
-    /// no entry.
+    /// The version each CLI's active executable belongs to, by CLI name. A CLI without an active release has no entry,
+    /// and none has one while [`Self::host`] is [`HostUse::Pending`]: the machine cannot say what its Conn Server runs.
     #[serde(default)]
     pub active: BTreeMap<String, String>,
     /// The error code of the last failed attempt to activate the held set, until it is activated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
+    /// The machine's own Conn Server, installed anywhere and in any user or system service. `None` without one: only
+    /// Instances run the CLIs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostUse>,
 }
 
 /// How one machine's CLIs compare with the approved set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rollout {
-    /// The machine holds the approved set and runs every approved version.
+    /// The machine holds the approved set and runs every approved version, its own Conn Server included.
     Current,
-    /// The machine has not received or not yet activated the approved set.
+    /// The machine has not received or not yet activated the approved set, or its Conn Server does not use it yet.
     Pending,
     /// The machine's last attempt to activate the approved set failed.
     Failed,
@@ -251,7 +265,7 @@ impl Report {
             Rollout::Pending
         } else if self.failed.is_some() {
             Rollout::Failed
-        } else if self.active == approved.versions() {
+        } else if self.host != Some(HostUse::Pending) && self.active == approved.versions() {
             Rollout::Current
         } else {
             Rollout::Pending
@@ -376,7 +390,12 @@ mod tests {
             approved: Some(approved.digest()),
             active: approved.versions(),
             failed: None,
+            host: None,
         };
+        assert_eq!(report.rollout(&approved), Rollout::Current);
+        report.host = Some(HostUse::Pending);
+        assert_eq!(report.rollout(&approved), Rollout::Pending);
+        report.host = Some(HostUse::Managed);
         assert_eq!(report.rollout(&approved), Rollout::Current);
         report.active.insert("claude".into(), "0.9.0".into());
         assert_eq!(report.rollout(&approved), Rollout::Pending);

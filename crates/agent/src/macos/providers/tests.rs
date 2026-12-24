@@ -2,7 +2,7 @@ use super::*;
 use host::{Account, Descriptor};
 use orbit_agent::provider_cli::{self, AgentCli};
 use orbit_agent_tools::agent_install::{self, launchd::Service, runtime::sha256_file};
-use orbit_proto::provider_cli::ApprovedSet;
+use orbit_proto::provider_cli::{ApprovedSet, Report, Rollout};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -220,6 +220,9 @@ impl Fixture {
     }
     fn root(&self) -> PathBuf {
         self.account.home.join("runtime")
+    }
+    fn report(&self) -> Report {
+        report_from(self, &self.root(), &self.account.home.join("pending")).unwrap()
     }
     fn run(&self, expected: &[&str]) -> Outcome<()> {
         self.with_station(expected, || {
@@ -465,6 +468,8 @@ const REFRESH: &[&str] = &["env", "ws", "logout"];
 fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
     let f = Fixture::new(true);
     let original = fs::read(&f.source).unwrap();
+    let approved = ApprovedSet::core();
+    provider_cli::save_approved(&f.account.home, &approved).unwrap();
     for (steps, problem) in [
         (&["env", "active", "logout"][..], BUSY),
         (&["env", "shell", "running", "logout"], BUSY),
@@ -475,8 +480,17 @@ fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
         assert_eq!(f.run(steps), Err(problem));
         assert_eq!(fs::read(&f.source).unwrap(), original);
         assert_eq!(f.restarts.get(), 0);
+        // Every release is published, but the serving process still resolves its earlier path.
+        assert!(f.pins.iter().all(|pin| releases::ready(&f.root(), pin)));
+        let report = f.report();
+        assert_eq!(report.host, Some(HostUse::Pending));
+        assert!(report.active.is_empty() && report.failed.is_none());
+        assert_eq!(report.rollout(&approved), Rollout::Pending);
     }
     assert_eq!(f.run(ADOPT), Ok(()));
+    let report = f.report();
+    assert_eq!(report.active, approved.versions());
+    assert_eq!(report.rollout(&approved), Rollout::Current);
     let job = f.descriptors().pop().unwrap().unwrap();
     let env = job
         .environment
@@ -565,6 +579,47 @@ fn mac_provider_host_partial_failure_retains_open_binary_and_refreshes() {
         fs::metadata(&bin).unwrap().len()
     );
     assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_reports_a_failed_install_while_the_server_is_busy() {
+    let mut f = Fixture::new(true);
+    let approved = ApprovedSet::core();
+    provider_cli::save_approved(&f.account.home, &approved).unwrap();
+    let good = std::mem::replace(&mut f.pins[3].artifact.sha256, "ab".repeat(32));
+    assert_eq!(f.run(&["env", "active", "logout"]), Err(BUSY));
+    assert_eq!(f.report().failed.as_deref(), Some(INSTALL));
+    assert_eq!(f.report().rollout(&approved), Rollout::Failed);
+    f.pins[3].artifact.sha256 = good;
+    assert_eq!(f.run(ADOPT), Ok(()));
+    assert_eq!(f.report().rollout(&approved), Rollout::Current);
+}
+
+#[test]
+fn mac_provider_host_a_rolled_back_agent_activates_a_later_set() {
+    let mut f = Fixture::new(true);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    let dir = tempfile::tempdir().unwrap();
+    let binary = native(dir.path(), "1.0.0");
+    let mut pin = f.pins[3].clone();
+    pin.version = "1.0.0".into();
+    f.pins[3] = archive(dir.path(), &binary, pin);
+    let state = &f.account.home;
+    let grok = || provider_cli::active(&f.root(), AgentCli::Grok);
+    let before = grok();
+    // The swap still runs, or the version it gave up is asking: nothing changes.
+    save_install_record(state, orbit_proto::InstallOutcome::Swapping);
+    assert_eq!(converge_current(state, Some("old"), || f.run(&[])), Ok(()));
+    save_install_record(state, orbit_proto::InstallOutcome::RolledBack);
+    assert_eq!(converge_current(state, Some("new"), || f.run(&[])), Ok(()));
+    assert_eq!(grok(), before);
+    // The previous agent runs on and takes up the set it was ordered.
+    assert_eq!(
+        converge_current(state, Some("old"), || f.run(REFRESH)),
+        Ok(())
+    );
+    assert_eq!(grok().as_deref(), Some("1.0.0"));
+    assert_eq!(converge_current(state, Some("old"), || f.run(&[])), Ok(()));
 }
 
 #[test]
@@ -752,26 +807,29 @@ fn mac_provider_host_disabled_and_failed_bootstrap_preserve_definition() {
     assert_eq!(f.run(&[]), Ok(()));
 }
 
+/// The record of a swap from `old` to `new`.
+fn save_install_record(state: &Path, outcome: orbit_proto::InstallOutcome) {
+    agent_install::write_json(
+        &agent_install::record_path(state),
+        &orbit_proto::InstallRecord {
+            id: uuid::Uuid::nil(),
+            version: "new".into(),
+            previous: "old".into(),
+            outcome,
+            error: None,
+            error_code: None,
+            busy_reason: None,
+            at: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+}
+
 #[test]
 fn mac_provider_host_non_full_after_swap_retries_busy_until_current() {
     let f = Fixture::new(true);
     let state = &f.account.home;
-    let record = |outcome| {
-        agent_install::write_json(
-            &agent_install::record_path(state),
-            &orbit_proto::InstallRecord {
-                id: uuid::Uuid::nil(),
-                version: "new".into(),
-                previous: "old".into(),
-                outcome,
-                error: None,
-                error_code: None,
-                busy_reason: None,
-                at: chrono::Utc::now(),
-            },
-        )
-        .unwrap();
-    };
+    let record = |outcome| save_install_record(state, outcome);
     let tick = |running, steps: &[&str]| converge_current(state, Some(running), || f.run(steps));
     record(orbit_proto::InstallOutcome::Swapping);
     assert_eq!(tick("new", &[]), Ok(()));
