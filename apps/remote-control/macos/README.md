@@ -133,7 +133,8 @@ viewer then sends only `key`, `text` and scroll events without the new fields.
     learned: it rides on that key and on every later event, clicks, scrolls, `key` and `text`
     included, which never release it. When a raw key's `mods` stops naming a modifier, the
     helper releases it on every raw-held side and what it learned, with a `flagsChanged`
-    through the HID source. So switching Shift hands after a press it never saw (right down,
+    through the HID source, and one a click, scroll or `key` latched through the private
+    source, so letting go of Option during a drag ends Option at once. So switching Shift hands after a press it never saw (right down,
     left up, right up) ends with no Shift held. The key's own modifier follows its press or
     release, and the Fn bit is ignored on keys that carry Fn by themselves.
   - A key keeps the flags macOS puts on it by itself: Fn on the arrow, function and navigation

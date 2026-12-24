@@ -410,14 +410,16 @@ final class InputInjector {
     /// on every later event. The key's own modifier follows its press or release, and the Fn a
     /// key carries by itself says nothing about a held Fn.
     private func reconcile(to snapshot: CGEventFlags, for keyCode: CGKeyCode, ownModifier: CGEventFlags?) throws {
-        var ignored = ownModifier ?? []
-        if KeyMap.builtInFlags(for: keyCode).contains(.maskSecondaryFn) {
-            ignored.insert(.maskSecondaryFn)
-        }
+        let builtInFn: CGEventFlags = KeyMap.builtInFlags(for: keyCode).contains(.maskSecondaryFn) ? .maskSecondaryFn : []
+        let ignored = builtInFn.union(ownModifier ?? [])
+        // The own modifier's raw sides follow the key's press or release below.
         for (mask, code) in Self.modifierKeys where !snapshot.contains(mask) && !ignored.contains(mask) {
             try clearModifier(mask, releaseKey: code, except: nil)
         }
-        settleFlags(keep: snapshot.union(ignored))
+        // A stateless latch only the snapshot can end, the own modifier's included: Option
+        // that a drag's pointer down carried goes up the moment its raw release says so,
+        // through the private source that latched it.
+        settleFlags(keep: snapshot.union(builtInFn))
         learn(snapshot.subtracting(ignored))
     }
 

@@ -278,6 +278,41 @@ final class RawKeyTests: XCTestCase {
         }
     }
 
+    func testLettingGoOfOptionDuringADragReleasesItOnceAndAtOnce() throws {
+        for start in ["before focus", "across release_all"] {
+            let (input, posted) = makeInjector()
+            if start == "across release_all" {
+                try input.rawKey(raw(.down, Code.option, Mods.option))
+                input.releaseAll()
+            }
+            _ = posted.take()
+            // The drag starts with Option already down: the pointer down is the first input
+            // that carries it.
+            try input.pointer(click(.down, mods: Mods.option))
+            let down = posted.take()
+            XCTAssertEqual(down.map(\.type), [.leftMouseDown], start)
+            XCTAssertEqual(down.map(\.flags), [.maskAlternate], start)
+            // Option comes up while the button stays down.
+            try input.rawKey(raw(.flags, Code.option, 0))
+            let release = posted.take()
+            XCTAssertEqual(release.map(\.type), [.flagsChanged], "one immediate release: \(start)")
+            XCTAssertEqual(release.map(\.keycode), [Code.option], start)
+            XCTAssertEqual(release.first?.flags, [], start)
+            XCTAssertEqual(release.first?.origin, .legacy, "through the source that latched it: \(start)")
+            try input.pointer(PointerEvent(
+                epoch: 1, kind: .move, x: 0.6, y: 0.5, button: nil, clickCount: nil,
+                dx: nil, dy: nil, precise: nil, mods: 0
+            ))
+            try input.pointer(click(.up))
+            let rest = posted.take()
+            XCTAssertEqual(rest.map(\.type), [.leftMouseDragged, .leftMouseUp], "no second release: \(start)")
+            XCTAssertEqual(rest.map(\.flags), [[], []], start)
+            XCTAssertFalse(input.holdsInput, start)
+            input.releaseAll()
+            XCTAssertTrue(posted.take().isEmpty, "nothing on cleanup: \(start)")
+        }
+    }
+
     func testAModifierMissingFromModsIsReleasedBeforeTheKey() throws {
         let (input, posted) = makeInjector()
         try input.rawKey(raw(.down, Code.a, Mods.option))
