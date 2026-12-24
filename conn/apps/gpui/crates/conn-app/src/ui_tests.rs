@@ -61,6 +61,7 @@ mod linked_environments;
 #[cfg(feature = "memory-bench")]
 mod memory_bench;
 mod open_thread;
+mod orchestrator_thread;
 mod panel_route;
 mod panel_state;
 mod panels;
@@ -511,6 +512,28 @@ fn spawn_scratch_server(
     std::sync::mpsc::Receiver<String>,
     tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
 ) {
+    spawn_scratch_server_with(scratch_id, ScratchRefusal::Nothing)
+}
+
+/// What a [`spawn_scratch_server_with`] server refuses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScratchRefusal {
+    Nothing,
+    /// Every `orchestration.launchThread`.
+    Launch,
+    /// Every `projects.ensureScratch`.
+    Scratch,
+}
+
+/// [`spawn_scratch_server`], refusing what `refuse` names.
+fn spawn_scratch_server_with(
+    scratch_id: &'static str,
+    refuse: ScratchRefusal,
+) -> (
+    url::Url,
+    std::sync::mpsc::Receiver<String>,
+    tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+) {
     let (tags_tx, tags_rx) = std::sync::mpsc::channel::<String>();
     let (launch_tx, launch_rx) = tokio::sync::mpsc::unbounded_channel();
     let addr = RT.block_on(async {
@@ -534,11 +557,16 @@ fn spawn_scratch_server(
                         for frame in conn_ws::decode_client_message(&text).unwrap_or_default() {
                             if let conn_ws::FromClient::Request(req) = frame {
                                 if req.tag == "projects.ensureScratch" {
+                                    let exit = if refuse == ScratchRefusal::Scratch {
+                                        conn_ws::Exit::fail(
+                                            json!({"message": "synthetic scratch refusal"}),
+                                        )
+                                    } else {
+                                        conn_ws::Exit::success(json!({"projectId": scratch_id}))
+                                    };
                                     let reply = conn_ws::FromServer::Exit {
                                         request_id: req.id,
-                                        exit: conn_ws::Exit::success(
-                                            json!({"projectId": scratch_id}),
-                                        ),
+                                        exit,
                                     };
                                     ws.send(Message::Text(
                                         conn_ws::encode_server_frame(&reply).into(),
@@ -602,11 +630,18 @@ fn spawn_scratch_server(
                                     .expect("send file lookup");
                                 } else if req.tag == "orchestration.launchThread" {
                                     let _ = launch_tx.send(req.payload);
+                                    let exit = if refuse == ScratchRefusal::Launch {
+                                        conn_ws::Exit::fail(
+                                            json!({"message": "synthetic launch refusal"}),
+                                        )
+                                    } else {
+                                        conn_ws::Exit::success(
+                                            json!({"threadId": format!("{scratch_id}-thread")}),
+                                        )
+                                    };
                                     let reply = conn_ws::FromServer::Exit {
                                         request_id: req.id,
-                                        exit: conn_ws::Exit::success(
-                                            json!({"threadId": format!("{scratch_id}-thread")}),
-                                        ),
+                                        exit,
                                     };
                                     ws.send(Message::Text(
                                         conn_ws::encode_server_frame(&reply).into(),

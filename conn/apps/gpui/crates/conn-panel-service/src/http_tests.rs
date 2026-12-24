@@ -888,10 +888,46 @@ async fn forwarded_requests_are_checked_then_answered_with_the_bridge_envelopes(
         400,
         "typed diff input"
     );
+    for prompt in [
+        " \n".to_owned(),
+        "x".repeat(conn_panel_service_proto::MAX_PROMPT_BYTES + 1),
+    ] {
+        let start = json!({"action": "startOrchestratorThread", "prompt": prompt}).to_string();
+        assert_eq!(
+            send(port, &post("/conn/host-action", &auth, &start))
+                .await
+                .0,
+            400,
+            "blank or oversized orchestrator prompt"
+        );
+    }
     assert!(
         events.try_recv().is_err(),
         "nothing refused reached the core"
     );
+
+    // A valid start reaches the shell as exactly what the page sent, answered `{"ok":true}`.
+    let start =
+        json!({"action": "startOrchestratorThread", "prompt": "Triage task 42"}).to_string();
+    let answer =
+        tokio::spawn(async move { send(port, &post("/conn/host-action", &auth, &start)).await });
+    let Some(RelayEvent::Forward { reply, request, .. }) = events.recv().await else {
+        panic!("no forward");
+    };
+    assert_eq!(
+        request,
+        conn_panel_service_proto::ForwardKind::HostAction {
+            action: conn_panel_service_proto::HostPanelAction::StartOrchestratorThread {
+                prompt: "Triage task 42".into(),
+            },
+        }
+    );
+    let _ = reply.send(crate::relay::ForwardResult::Outcome(ForwardOutcome::Ok {
+        result: json!(null),
+    }));
+    let (got, _, body) = answer.await.expect("answer");
+    assert_eq!((got, json_of(&body)), (200, json!({"ok": true})));
+    let auth = bearer(&server);
 
     let cases = [
         (
