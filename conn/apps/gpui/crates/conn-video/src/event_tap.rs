@@ -255,6 +255,9 @@ pub struct TapControl {
     forget: AtomicU64,
     latched: AtomicBool,
     releasing: AtomicBool,
+    /// Hardware scrolls over the viewport the tap left to this Mac (a gesture that began
+    /// outside it), which the view's own scroll path must not forward.
+    local_scrolls: AtomicU64,
     viewport: Mutex<Option<TapRect>>,
 }
 
@@ -279,8 +282,17 @@ impl TapControl {
     /// Starts capture afresh, unless it already runs.
     pub fn capture(&self) {
         if !self.want.swap(true, Ordering::AcqRel) {
+            self.local_scrolls.store(0, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    /// Whether a scroll the view's own path sees over the viewport is one the tap left to
+    /// this Mac; each such scroll is told once. Otherwise another app posted it.
+    pub fn take_local_scroll(&self) -> bool {
+        self.local_scrolls
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     /// Stops capture: the callback passes everything but the rest of a release chord.
@@ -353,6 +365,9 @@ impl TapControl {
         if outputs.contains(&TapOutput::Released) {
             self.latched.store(true, Ordering::Release);
         }
+        if core.passed_local_scroll_over_viewport {
+            self.local_scrolls.fetch_add(1, Ordering::AcqRel);
+        }
         self.releasing.store(core.is_releasing(), Ordering::Release);
     }
 }
@@ -398,6 +413,8 @@ pub struct TapCore {
     caps_lock: bool,
     scroll: Option<Owner>,
     swipe: Option<Swipe>,
+    /// The last event was a hardware scroll over the viewport left to this Mac.
+    passed_local_scroll_over_viewport: bool,
 }
 
 /// The modifier a modifier key stands for, and the flag that says which side is down.
@@ -447,6 +464,7 @@ impl TapCore {
         event: &TapEvent,
         out: &mut Vec<TapOutput>,
     ) -> Verdict {
+        self.passed_local_scroll_over_viewport = false;
         if event.kind == TapEventKind::TapDisabled {
             // While off, keys went down and up on this Mac unseen.
             self.held.clear();
@@ -577,9 +595,10 @@ impl TapCore {
             }
             return Verdict::Swallow;
         }
-        // The repeat of a key held before capture started: it stays this Mac's.
+        // The repeat of a key held before capture started goes nowhere: this Mac's focused
+        // app is the viewer, which would send it on. Its release still reaches this Mac.
         if event.autorepeat {
-            return Verdict::Pass;
+            return Verdict::Swallow;
         }
         if inputs.blocked {
             self.held.insert(key, Hold::Dropped);
@@ -706,6 +725,7 @@ impl TapCore {
             self.scroll.unwrap_or(Owner::Local)
         };
         if owner == Owner::Local {
+            self.passed_local_scroll_over_viewport = inside;
             return Verdict::Pass;
         }
         if !inputs.blocked {

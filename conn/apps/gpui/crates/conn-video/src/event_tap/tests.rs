@@ -195,12 +195,22 @@ fn event_tap_key_repeats_follow_their_press() {
 #[test]
 fn event_tap_a_key_held_before_capture_stays_on_this_mac() {
     let mut rig = Rig::capturing();
-    // `a` and Command went down before capture started.
+    // Backspace and Command went down before capture started. Its repeats go nowhere (the
+    // viewer is this Mac's focused app and would send them on); its release reaches this Mac.
+    for _ in 0..3 {
+        let out = rig.swallow(TapEvent {
+            autorepeat: true,
+            ..down(0x33, CMD)
+        });
+        assert!(out.is_empty(), "a pre-capture repeat is not sent");
+    }
+    rig.pass(up(0x33, CMD));
+    // A posted repeat still passes, for the viewer's own path.
     rig.pass(TapEvent {
         autorepeat: true,
-        ..down(0x00, CMD)
+        source_pid: 4242,
+        ..down(0x33, CMD)
     });
-    rig.pass(up(0x00, CMD));
     rig.pass(flags_changed(keycode::COMMAND, 0));
     // A Tab while that Command was held goes to the viewed Mac without it.
     assert_eq!(
@@ -643,4 +653,39 @@ fn event_tap_live_creation_matches_the_permission() {
     let granted = permission().accessibility;
     let tap = EventTap::start(Arc::new(TapControl::default()), Arc::new(|_| {}));
     eprintln!("accessibility {granted}, tap created {}", tap.is_ok());
+}
+
+#[test]
+fn event_tap_counts_local_scrolls_over_the_viewport_for_the_view() {
+    let control = TapControl::default();
+    control.set_viewport(Some(VIEWPORT));
+    control.capture();
+    let mut core = TapCore::default();
+    let mut cache = None;
+    let mut feed = |event: TapEvent| {
+        let mut out = Vec::new();
+        let verdict = core.handle(&control.read(&mut cache), &event, &mut out);
+        control.publish(&core, &out);
+        verdict
+    };
+    // A gesture that began outside crosses in: each pass over the viewport is counted.
+    assert_eq!(feed(scroll_event(OUTSIDE, 1, 0)), Verdict::Pass);
+    assert_eq!(feed(scroll_event(INSIDE, 2, 0)), Verdict::Pass);
+    assert_eq!(feed(scroll_event(INSIDE, 0, 2)), Verdict::Pass);
+    // Posted scrolls and scrolls the viewport owns are not.
+    let posted = TapEvent {
+        source_pid: 4242,
+        ..scroll_event(INSIDE, 0, 0)
+    };
+    assert_eq!(feed(posted), Verdict::Pass);
+    assert_eq!(feed(scroll_event(INSIDE, 1, 0)), Verdict::Swallow);
+    assert!(control.take_local_scroll());
+    assert!(control.take_local_scroll());
+    assert!(!control.take_local_scroll(), "two, each told once");
+    // A new capture starts the count afresh.
+    assert_eq!(feed(scroll_event(OUTSIDE, 1, 0)), Verdict::Pass);
+    assert_eq!(feed(scroll_event(INSIDE, 2, 0)), Verdict::Pass);
+    control.stop_capture();
+    control.capture();
+    assert!(!control.take_local_scroll());
 }

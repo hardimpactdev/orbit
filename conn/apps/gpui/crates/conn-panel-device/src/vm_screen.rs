@@ -34,6 +34,7 @@
 //! The viewer closes when its target leaves the Hub’s ready list.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -117,7 +118,11 @@ pub(super) struct VmState {
     held_keys: HeldKeys,
     held_buttons: Vec<ScreenButton>,
     clipboard_nonce: u64,
-    paste_pending: Option<(u64, u32)>,
+    /// Every `set_clipboard` this socket has not acknowledged yet, oldest first. The VM
+    /// acknowledges them in order, so each `clipboard_ack` belongs to the front one.
+    pub(super) clipboard_writes: VecDeque<u64>,
+    /// Pastes waiting for their own write's acknowledgement: its nonce and the modifiers.
+    paste_pending: Vec<(u64, u32)>,
     pub(super) copy_delay: Option<Task<()>>,
     /// The Copy waiting for the VM's clipboard. A reply with none pending is dropped.
     pub(super) copy_pending: Option<u64>,
@@ -231,7 +236,8 @@ impl VmState {
             held_keys: HeldKeys::default(),
             held_buttons: Vec::new(),
             clipboard_nonce: 0,
-            paste_pending: None,
+            clipboard_writes: VecDeque::new(),
+            paste_pending: Vec::new(),
             copy_delay: None,
             copy_pending: None,
             marked: String::new(),
@@ -264,7 +270,7 @@ impl VmState {
         self.held_keys.clear();
         self.held_buttons.clear();
         self.marked.clear();
-        self.paste_pending = None;
+        self.paste_pending.clear();
         self.copy_delay = None;
         self.copy_pending = None;
         self.capture.forget_input();
@@ -404,6 +410,7 @@ impl DevicePanel {
     fn vm_stop_stream(&mut self, _cx: &mut Context<'_, Self>) {
         self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
         self.vm.reset_input();
+        self.vm.clipboard_writes.clear();
         self.vm.stream_tasks.clear();
         if let Some(mut stream) = self.vm.stream.take() {
             stream.stop();
@@ -541,6 +548,7 @@ impl DevicePanel {
                 if matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
                     // A new socket starts with nothing held or asked for.
                     self.vm.reset_input();
+                    self.vm.clipboard_writes.clear();
                     self.vm.configured = false;
                     self.vm.requested_size = None;
                     // The next socket numbers its epochs afresh; input waits for its config
@@ -591,10 +599,16 @@ impl DevicePanel {
                 }
             }
             VmEvent::ClipboardAck => {
-                if let Some(paste) = self.vm.capture.paste.take() {
-                    self.vm_raw_paste_ack(paste);
-                } else if let Some((_, key_mods)) = self.vm.paste_pending.take() {
-                    self.vm_tap("v", key_mods);
+                // The oldest write's answer; a paste dropped meanwhile stays dropped.
+                if let Some(nonce) = self.vm.clipboard_writes.pop_front() {
+                    if let Some(paste) = self.vm.capture.take_paste(nonce) {
+                        self.vm_raw_paste_ack(paste);
+                    } else if let Some(at) =
+                        self.vm.paste_pending.iter().position(|(n, _)| *n == nonce)
+                    {
+                        let (_, key_mods) = self.vm.paste_pending.remove(at);
+                        self.vm_tap("v", key_mods);
+                    }
                 }
             }
             VmEvent::VideoIssue(message) => self.vm.note = Some(message),
@@ -616,7 +630,9 @@ impl DevicePanel {
     /// What decides whether the viewer counts as focused for the Annotator.
     pub(super) fn vm_focus_gate(&self) -> FocusGate {
         FocusGate {
-            in_key_window: self.vm.in_key_window,
+            // After the release chord or a click outside, only a click on the viewport
+            // hands keys over again.
+            in_key_window: self.vm.in_key_window && !self.vm_capture_latched(),
             showing: self.visible && self.vm.selected.is_some(),
             connected: self.vm_connected(),
             epoch: self.vm_epoch(),
@@ -677,7 +693,7 @@ impl DevicePanel {
 
     /// The shell yields its own shortcuts only while this viewport can receive keys.
     fn vm_keyboard_epoch(&self) -> Option<u64> {
-        if self.visible && self.vm_connected() {
+        if self.visible && self.vm_connected() && !self.vm_capture_latched() {
             self.vm_epoch()
         } else {
             None
@@ -724,18 +740,20 @@ impl DevicePanel {
             Err(message) => self.vm.note = Some(message),
             Ok(None) => self.vm_tap("v", key_mods),
             Ok(Some(text)) => {
-                if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
+                let Some(nonce) = self.vm_send_clipboard(text) else {
                     self.vm.note = Some("Not connected; nothing pasted.".to_owned());
                     cx.notify();
                     return;
-                }
-                let nonce = self.vm_next_clipboard_nonce();
-                self.vm.paste_pending = Some((nonce, key_mods));
+                };
+                self.vm.paste_pending.push((nonce, key_mods));
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(CLIPBOARD_ACK_TIMEOUT).await;
                     let _ = this.update(cx, |panel, cx| {
-                        if panel.vm.paste_pending.is_some_and(|(n, _)| n == nonce) {
-                            panel.vm.paste_pending = None;
+                        if let Some(at) =
+                            panel.vm.paste_pending.iter().position(|(n, _)| *n == nonce)
+                        {
+                            // Its write's late answer is still taken off the queue.
+                            panel.vm.paste_pending.remove(at);
                             panel.vm.note = Some(
                                 "The VM did not confirm the clipboard; nothing pasted.".to_owned(),
                             );
@@ -747,6 +765,17 @@ impl DevicePanel {
             }
         }
         cx.notify();
+    }
+
+    /// Sends `text` as the VM's clipboard, queued for its acknowledgement; its nonce, or
+    /// `None` when the socket is down.
+    pub(super) fn vm_send_clipboard(&mut self, text: String) -> Option<u64> {
+        if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
+            return None;
+        }
+        let nonce = self.vm_next_clipboard_nonce();
+        self.vm.clipboard_writes.push_back(nonce);
+        Some(nonce)
     }
 
     /// A new nonce for a Paste or Copy, so a late answer to an older one is ignored.
@@ -1060,9 +1089,10 @@ impl DevicePanel {
     }
 
     fn vm_on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<'_, Self>) {
-        // Capture sends whole gestures over the placed viewport itself; what reaches here then
-        // is this Mac's (a gesture that began outside, momentum included).
-        if self.vm.capture.on && self.vm.capture.viewport_on_screen.get().is_some() {
+        // Capture sends gestures that began over the viewport itself. A hardware gesture that
+        // began outside stays this Mac's, momentum included; another app's posted scroll
+        // takes this path.
+        if self.vm.capture.on && self.vm.capture.control.take_local_scroll() {
             return;
         }
         let Some(epoch) = self.vm_epoch() else {

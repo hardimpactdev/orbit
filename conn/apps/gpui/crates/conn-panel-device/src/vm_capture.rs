@@ -13,12 +13,14 @@
 //!
 //! Control+Option (without Command or Shift), a click outside the viewport, or losing focus,
 //! the window, the app or the stream ends capture and sends `release_all`. After the chord or
-//! a click outside, only a new click on the viewport captures again. Without the grant, or
-//! when macOS refuses the tap, today's GPUI input path runs unchanged and the toolbar offers
-//! the System Settings page.
+//! a click outside, only a new click on the viewport captures again; until then no key, text
+//! or Annotator hotkey reaches the VM, even if focus comes back. Without the grant, or when
+//! macOS refuses the tap, today's GPUI input path runs unchanged and the toolbar offers the
+//! System Settings page.
 //!
 //! `Cmd+V` sends the host clipboard first and holds the physical V back; the paste goes out
-//! once, after `clipboard_ack`.
+//! once, after the `clipboard_ack` of its own write (the VM answers writes in order), and its
+//! V never repeats.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -160,6 +162,15 @@ pub(super) struct RawPaste {
     released: bool,
 }
 
+/// A raw key down on the VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawHeld {
+    /// The modifiers at the press.
+    mods: u32,
+    /// Its physical repeats go out too; a paste's V never repeats, so it pastes once.
+    repeats: bool,
+}
+
 /// Why capture ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Exit {
@@ -204,8 +215,9 @@ pub(super) struct Capture {
     /// The modifiers capture holds, as its last output said.
     pub(super) mods: TapModifiers,
     /// Raw keys down on the VM, and their modifiers at the press.
-    raw_down: HashMap<u16, u32>,
-    pub(super) paste: Option<RawPaste>,
+    raw_down: HashMap<u16, RawHeld>,
+    /// Pastes waiting for their own write's acknowledgement, oldest first.
+    pastes: Vec<RawPaste>,
     /// The viewport in the tap's global coordinates, as its last layout placed it.
     pub(super) viewport_on_screen: Rc<std::cell::Cell<Option<TapRect>>>,
 }
@@ -240,7 +252,7 @@ impl Capture {
             prompted: false,
             mods: TapModifiers::default(),
             raw_down: HashMap::new(),
-            paste: None,
+            pastes: Vec::new(),
             viewport_on_screen: Rc::default(),
         }
     }
@@ -248,8 +260,14 @@ impl Capture {
     /// Forgets what is held on the VM and any held-back paste.
     pub(super) fn forget_input(&mut self) {
         self.raw_down.clear();
-        self.paste = None;
+        self.pastes.clear();
         self.mods = TapModifiers::default();
+    }
+
+    /// The paste waiting for write `nonce`, taken.
+    pub(super) fn take_paste(&mut self, nonce: u64) -> Option<RawPaste> {
+        let at = self.pastes.iter().position(|p| p.nonce == nonce)?;
+        Some(self.pastes.remove(at))
     }
 
     /// A display change: the helper released everything, so the tap forgets it too.
@@ -472,13 +490,21 @@ impl DevicePanel {
         );
     }
 
-    /// The modifiers a pointer event carries: capture's while it runs.
+    /// The modifiers a pointer event carries. While capture runs, the ones it swallowed join
+    /// the event's own, so Cmd+click works whether or not the tap gets keys (Input Monitoring
+    /// refused, secure input).
     pub(super) fn vm_pointer_mods(&self, modifiers: &gpui_kit::Modifiers) -> u32 {
         if self.vm.capture.on {
-            mods_bits(self.vm.capture.mods)
+            mods_bits(self.vm.capture.mods) | mods_of(modifiers)
         } else {
             mods_of(modifiers)
         }
+    }
+
+    /// The release chord or a click outside ended capture, and no click on the viewport
+    /// lifted it yet: no key, text or hotkey goes to the VM meanwhile.
+    pub(super) fn vm_capture_latched(&self) -> bool {
+        self.vm.capture.latched || self.vm.capture.control.is_latched()
     }
 
     /// Handles what the tap hands over.
@@ -568,8 +594,14 @@ impl DevicePanel {
                 self.vm_send(message(RawKeyPhase::Flags));
             }
             TapKeyPhase::Down if repeat => {
-                // A held-back or dropped V does not repeat on the VM.
-                if self.vm.capture.raw_down.contains_key(&key) {
+                // A held-back, dropped or pasted V does not repeat on the VM.
+                if self
+                    .vm
+                    .capture
+                    .raw_down
+                    .get(&key)
+                    .is_some_and(|held| held.repeats)
+                {
                     self.vm_send(message(RawKeyPhase::Down));
                 }
             }
@@ -578,22 +610,35 @@ impl DevicePanel {
                     self.vm_raw_paste(key_mods, cx);
                     return;
                 }
-                self.vm.capture.raw_down.insert(key, key_mods);
+                self.vm.capture.raw_down.insert(
+                    key,
+                    RawHeld {
+                        mods: key_mods,
+                        repeats: true,
+                    },
+                );
                 self.vm_send(message(RawKeyPhase::Down));
             }
             TapKeyPhase::Up => {
+                // The physical V of the newest paste still waiting went up.
                 if key == keycode::ANSI_V
                     && !self.vm.capture.raw_down.contains_key(&key)
-                    && let Some(paste) = self.vm.capture.paste.as_mut()
+                    && let Some(paste) = self
+                        .vm
+                        .capture
+                        .pastes
+                        .iter_mut()
+                        .rev()
+                        .find(|p| !p.released)
                 {
                     paste.released = true;
                     return;
                 }
-                let Some(press_mods) = self.vm.capture.raw_down.remove(&key) else {
+                let Some(held) = self.vm.capture.raw_down.remove(&key) else {
                     return;
                 };
                 self.vm_send_release(message(RawKeyPhase::Up));
-                if is_copy(key, press_mods) {
+                if is_copy(key, held.mods) {
                     self.vm_schedule_copy(cx);
                 }
             }
@@ -607,7 +652,13 @@ impl DevicePanel {
             Err(message) => self.vm.note = Some(message),
             Ok(None) => {
                 if let Some(epoch) = self.vm_epoch() {
-                    self.vm.capture.raw_down.insert(keycode::ANSI_V, key_mods);
+                    self.vm.capture.raw_down.insert(
+                        keycode::ANSI_V,
+                        RawHeld {
+                            mods: key_mods,
+                            repeats: true,
+                        },
+                    );
                     self.vm_send(ScreenClientMessage::RawKey {
                         epoch,
                         phase: RawKeyPhase::Down,
@@ -617,12 +668,12 @@ impl DevicePanel {
                 }
             }
             Ok(Some(text)) => {
-                if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
+                let Some(nonce) = self.vm_send_clipboard(text) else {
                     self.vm.note = Some("Not connected; nothing pasted.".to_owned());
                     return;
-                }
-                let nonce = self.vm_next_clipboard_nonce();
-                self.vm.capture.paste = Some(RawPaste {
+                };
+                // Each press pastes once, after its own write is acknowledged.
+                self.vm.capture.pastes.push(RawPaste {
                     nonce,
                     mods: key_mods,
                     released: false,
@@ -630,8 +681,8 @@ impl DevicePanel {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(RAW_PASTE_ACK_TIMEOUT).await;
                     let _ = this.update(cx, |panel, cx| {
-                        if panel.vm.capture.paste.is_some_and(|p| p.nonce == nonce) {
-                            panel.vm.capture.paste = None;
+                        // Its write's late answer is still taken off the queue.
+                        if panel.vm.capture.take_paste(nonce).is_some() {
                             panel.vm.note = Some(
                                 "The VM did not confirm the clipboard; nothing pasted.".to_owned(),
                             );
@@ -665,7 +716,14 @@ impl DevicePanel {
                 mods: mods_bits(self.vm.capture.mods),
             });
         } else {
-            self.vm.capture.raw_down.insert(keycode::ANSI_V, paste.mods);
+            // Still held: its release follows, its repeats do not.
+            self.vm.capture.raw_down.insert(
+                keycode::ANSI_V,
+                RawHeld {
+                    mods: paste.mods,
+                    repeats: false,
+                },
+            );
         }
     }
 

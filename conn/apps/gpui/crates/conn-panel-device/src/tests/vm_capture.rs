@@ -6,8 +6,9 @@ use conn_client::screen::{
     ScreenClientMessage, ScreenCodec, ScreenTccStatus, ScrollPhase, mods,
 };
 use conn_video::event_tap::{
-    ACCESSIBILITY_SETTINGS_URL, INPUT_MONITORING_SETTINGS_URL, SpaceDirection, TapKeyPhase,
-    TapModifiers, TapOutput, TapPermission, TapPoint, TapRect, TapScroll, keycode,
+    ACCESSIBILITY_SETTINGS_URL, INPUT_MONITORING_SETTINGS_URL, SpaceDirection, TapCore, TapEvent,
+    TapEventKind, TapKeyPhase, TapModifiers, TapOutput, TapPermission, TapPoint, TapRect,
+    TapScroll, Verdict, keycode,
 };
 use gpui_kit::AppContext as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -19,7 +20,7 @@ use gpui_kit::{
 use super::super::DevicePanel;
 use super::super::vm_capture::PERMISSION_LABEL;
 use super::super::vm_stream::{VmConfig, VmEvent, VmHello, VmStatus};
-use super::{advance, blur, idle_runtime, labels, live_vm, sent, vm_event};
+use super::{HostShortcut, advance, blur, idle_runtime, key_up, labels, live_vm, sent, vm_event};
 
 const GRANTED: TapPermission = TapPermission {
     accessibility: true,
@@ -71,20 +72,93 @@ fn capturing(
     let (window, panel) = live_vm(cx, rt);
     update(cx, window, &panel, |p, _, _| {
         p.vm.capture.fake.os_permission = GRANTED;
-        p.vm.capture
-            .viewport_on_screen
-            .set(p.vm.viewport.get().map(|v| TapRect {
-                x: SCREEN_ORIGIN.0,
-                y: SCREEN_ORIGIN.1,
-                width: f64::from(f32::from(v.size.width)),
-                height: f64::from(f32::from(v.size.height)),
-            }));
+        let on_screen = p.vm.viewport.get().map(|v| TapRect {
+            x: SCREEN_ORIGIN.0,
+            y: SCREEN_ORIGIN.1,
+            width: f64::from(f32::from(v.size.width)),
+            height: f64::from(f32::from(v.size.height)),
+        });
+        p.vm.capture.viewport_on_screen.set(on_screen);
+        p.vm.capture.control.set_viewport(on_screen);
     });
     reactivate(cx, window, &panel);
     vm_event(cx, &panel, VmEvent::Hello(hello(true)));
     assert!(capture_on(cx, &panel), "every condition holds");
     sent(cx, &panel);
     (window, panel)
+}
+
+/// What GPUI would see of an event the tap passes on.
+enum Gpui {
+    /// Nothing reaches the viewport (it lands outside it).
+    Nothing,
+    KeyDown {
+        key: &'static str,
+        held: bool,
+    },
+    KeyUp(&'static str),
+    Scroll,
+}
+
+/// The whole route of one hardware or posted event: the tap's real decision on the panel's
+/// own control, its output to the panel, and, when it passes, GPUI's own input path.
+fn route(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<DevicePanel>,
+    core: &mut TapCore,
+    event: TapEvent,
+    gpui: Gpui,
+) -> Verdict {
+    let control = cx.read(|cx| std::sync::Arc::clone(&panel.read(cx).vm.capture.control));
+    let mut outputs = Vec::new();
+    let verdict = core.handle(&control.read(&mut None), &event, &mut outputs);
+    control.publish(core, &outputs);
+    for out in outputs {
+        output(cx, window, panel, out);
+    }
+    if verdict == Verdict::Pass {
+        let at = viewport_center(cx, panel);
+        let mut vcx = VisualTestContext::from_window(window, cx);
+        match gpui {
+            Gpui::Nothing => {}
+            Gpui::KeyDown { key, held } => vcx.simulate_event(gpui_kit::KeyDownEvent {
+                keystroke: gpui_kit::Keystroke::parse(key).expect("keystroke"),
+                is_held: held,
+                prefer_character_input: false,
+            }),
+            Gpui::KeyUp(key) => vcx.simulate_event(gpui_kit::KeyUpEvent {
+                keystroke: gpui_kit::Keystroke::parse(key).expect("keystroke"),
+            }),
+            Gpui::Scroll => vcx.simulate_event(gpui_kit::ScrollEvent {
+                position: at,
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-12.0))),
+                ..Default::default()
+            }),
+        }
+    }
+    verdict
+}
+
+const INSIDE: TapPoint = TapPoint {
+    x: SCREEN_ORIGIN.0 + 20.0,
+    y: SCREEN_ORIGIN.1 + 20.0,
+};
+
+fn hardware_scroll(location: TapPoint, phase: u8, momentum: u8) -> TapEvent {
+    TapEvent {
+        kind: TapEventKind::ScrollWheel,
+        location,
+        scroll: TapScroll {
+            point_dy: -3,
+            fixed_dy: -3.0,
+            continuous: true,
+            phase,
+            momentum,
+            ..TapScroll::default()
+        },
+        ..TapEvent::default()
+    }
 }
 
 fn output(
@@ -434,6 +508,52 @@ fn vm_capture_a_tap_macos_disabled_releases_and_returns_only_if_still_wanted(
     assert!(!cx.read(|cx| panel.read(cx).vm.capture.fake.enabled));
 }
 
+/// After a release, a late focus event brings the viewport's focus back: until a click on
+/// the viewport, Commander keeps its shortcuts and nothing typed or forwarded reaches the VM.
+fn assert_keyboard_stays_here(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<DevicePanel>,
+) {
+    let host = std::rc::Rc::new(std::cell::Cell::new(0));
+    cx.update(|cx| {
+        let host = host.clone();
+        cx.bind_keys([gpui_kit::KeyBinding::new("cmd-w", HostShortcut, None)]);
+        cx.on_action(move |_: &HostShortcut, _| host.set(host.get() + 1));
+    });
+    update(cx, window, panel, |p, window, cx| {
+        window.focus(&p.vm.focus, cx);
+        p.vm_track_focus(window);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(window, |_, w, cx| panel.read(cx).vm.focus.is_focused(w))
+            .expect("window"),
+        "the late focus event landed"
+    );
+    assert!(!capture_on(cx, panel), "focus alone does not capture");
+    cx.simulate_keystrokes(window, "cmd-w");
+    assert_eq!(host.get(), 1, "Commander handles its own shortcut");
+    update(cx, window, panel, |p, window, cx| {
+        use gpui_kit::EntityInputHandler as _;
+        assert!(
+            !p.accepts_text_input(window, cx),
+            "no composed text for the VM"
+        );
+        p.replace_text_in_range(None, "typed", window, cx);
+        p.vm_forward_hotkey(&conn_video::distributed::UserInfo::from([
+            ("keyCode".to_owned(), 0x00),
+            ("modifiers".to_owned(), 0x900),
+        ]));
+        assert_eq!(
+            p.vm.announced.last(),
+            Some(&false),
+            "the Annotator keeps its hotkey"
+        );
+    });
+    assert!(sent(cx, panel).is_empty(), "no remote input");
+}
+
 #[gpui_kit::test]
 fn vm_capture_release_chord_blurs_and_only_a_click_captures_again(cx: &mut TestAppContext) {
     let rt = idle_runtime();
@@ -471,12 +591,8 @@ fn vm_capture_release_chord_blurs_and_only_a_click_captures_again(cx: &mut TestA
         key(TapKeyPhase::Down, keycode::ESCAPE, held(false)),
     );
     assert!(sent(cx, &panel).is_empty());
-    // A late focus event does not capture again; a click does.
-    update(cx, window, &panel, |p, window, cx| {
-        window.focus(&p.vm.focus, cx);
-        p.vm_track_focus(window);
-    });
-    assert!(!capture_on(cx, &panel), "focus alone");
+    // A late focus event does not capture again, nor reopen forwarding; a click does.
+    assert_keyboard_stays_here(cx, window, &panel);
     VisualTestContext::from_window(window, cx).simulate_mouse_down(
         viewport_center(cx, &panel),
         MouseButton::Left,
@@ -499,12 +615,14 @@ fn vm_capture_a_click_outside_gives_the_keyboard_back(cx: &mut TestAppContext) {
     );
     assert!(!capture_on(cx, &panel));
     assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
-    update(cx, window, &panel, |p, window, cx| {
-        window.focus(&p.vm.focus, cx);
-        p.vm_track_focus(window);
-    });
+    assert_keyboard_stays_here(cx, window, &panel);
+    VisualTestContext::from_window(window, cx).simulate_mouse_down(
+        viewport_center(cx, &panel),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
     assert!(
-        !capture_on(cx, &panel),
+        capture_on(cx, &panel),
         "only a click on the viewport captures"
     );
 }
@@ -553,6 +671,151 @@ fn press_paste(cx: &mut TestAppContext, window: AnyWindowHandle, panel: &Entity<
         ],
         "the physical V is held back"
     );
+}
+
+fn v(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<DevicePanel>,
+    phase: TapKeyPhase,
+    repeat: bool,
+) {
+    output(
+        cx,
+        window,
+        panel,
+        TapOutput::Key {
+            phase,
+            keycode: keycode::ANSI_V,
+            mods: held(true),
+            repeat,
+        },
+    );
+}
+
+fn set_host() -> ScreenClientMessage {
+    ScreenClientMessage::SetClipboard {
+        text: "host".into(),
+    }
+}
+
+#[gpui_kit::test]
+fn vm_capture_each_paste_waits_for_its_own_write_and_never_repeats(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = paste_setup(cx, &rt);
+    // Two presses before any acknowledgement: two writes, and each paste follows its own.
+    press_paste(cx, window, &panel);
+    v(cx, window, &panel, TapKeyPhase::Up, false);
+    v(cx, window, &panel, TapKeyPhase::Down, false);
+    assert_eq!(sent(cx, &panel), [set_host()]);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            raw(RawKeyPhase::Down, keycode::ANSI_V, mods::COMMAND),
+            raw(RawKeyPhase::Up, keycode::ANSI_V, mods::COMMAND),
+        ],
+        "the first write's answer pastes the first press only"
+    );
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(
+        sent(cx, &panel),
+        [raw(RawKeyPhase::Down, keycode::ANSI_V, mods::COMMAND)],
+        "the second press, still held"
+    );
+    // Held past the repeat delay after its acknowledgement: no second paste.
+    for _ in 0..3 {
+        v(cx, window, &panel, TapKeyPhase::Down, true);
+    }
+    assert!(sent(cx, &panel).is_empty(), "a pasted V does not repeat");
+    v(cx, window, &panel, TapKeyPhase::Up, false);
+    assert_eq!(
+        sent(cx, &panel),
+        [raw(RawKeyPhase::Up, keycode::ANSI_V, mods::COMMAND)]
+    );
+    // Ordinary keys still repeat.
+    output(cx, window, &panel, key(TapKeyPhase::Down, 0x00, held(true)));
+    output(
+        cx,
+        window,
+        &panel,
+        TapOutput::Key {
+            phase: TapKeyPhase::Down,
+            keycode: 0x00,
+            mods: held(true),
+            repeat: true,
+        },
+    );
+    assert_eq!(sent(cx, &panel).len(), 2, "a held key repeats");
+}
+
+#[gpui_kit::test]
+fn vm_capture_a_timed_out_writes_late_answer_does_not_fire_its_retry(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = paste_setup(cx, &rt);
+    press_paste(cx, window, &panel);
+    v(cx, window, &panel, TapKeyPhase::Up, false);
+    advance(cx, 1501);
+    v(cx, window, &panel, TapKeyPhase::Down, false);
+    assert_eq!(sent(cx, &panel), [set_host()], "the retry writes again");
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert!(
+        sent(cx, &panel).is_empty(),
+        "the old write's answer fires nothing"
+    );
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(
+        sent(cx, &panel),
+        [raw(RawKeyPhase::Down, keycode::ANSI_V, mods::COMMAND)],
+        "the retry's own answer pastes it"
+    );
+}
+
+#[gpui_kit::test]
+fn vm_capture_todays_paste_path_keeps_writes_and_answers_in_step(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    // No raw input: Cmd+V takes today's path.
+    let (window, panel) = live_vm(cx, &rt);
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("host".into())));
+    let tap_v = [
+        ScreenClientMessage::Key {
+            epoch: 1,
+            phase: KeyPhase::Down,
+            key: "v".into(),
+            mods: mods::COMMAND,
+        },
+        ScreenClientMessage::Key {
+            epoch: 1,
+            phase: KeyPhase::Up,
+            key: "v".into(),
+            mods: mods::COMMAND,
+        },
+    ];
+    cx.simulate_keystrokes(window, "cmd-v");
+    key_up(cx, window, "cmd-v");
+    cx.simulate_keystrokes(window, "cmd-v");
+    key_up(cx, window, "cmd-v");
+    assert_eq!(sent(cx, &panel), [set_host(), set_host()]);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(sent(cx, &panel), tap_v, "one paste per answer");
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(sent(cx, &panel), tap_v);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert!(
+        sent(cx, &panel).is_empty(),
+        "an answer with no write does nothing"
+    );
+    // A timed-out paste's answer arriving during its retry does not fire the retry.
+    cx.simulate_keystrokes(window, "cmd-v");
+    key_up(cx, window, "cmd-v");
+    advance(cx, 1501);
+    cx.simulate_keystrokes(window, "cmd-v");
+    key_up(cx, window, "cmd-v");
+    assert_eq!(sent(cx, &panel), [set_host(), set_host()]);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert!(sent(cx, &panel).is_empty(), "the timed-out write's answer");
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(sent(cx, &panel), tap_v, "the retry's own answer");
 }
 
 #[gpui_kit::test]
@@ -835,14 +1098,172 @@ fn vm_capture_scroll_gestures_go_out_whole_and_never_twice(cx: &mut TestAppConte
             ..
         }
     ));
-    // What GPUI still sees (a gesture this Mac owns, or one posted by another app) stays
-    // local while capture runs.
-    VisualTestContext::from_window(window, cx).simulate_event(gpui_kit::ScrollEvent {
-        position: viewport_center(cx, &panel),
-        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-12.0))),
-        ..Default::default()
+    // A scroll another app posts over the viewport takes today's path, once.
+    let mut core = TapCore::default();
+    let posted = TapEvent {
+        source_pid: 4242,
+        ..hardware_scroll(INSIDE, 0, 0)
+    };
+    assert_eq!(
+        route(cx, window, &panel, &mut core, posted, Gpui::Scroll),
+        Verdict::Pass
+    );
+    let legacy = sent(cx, &panel);
+    assert!(
+        matches!(
+            legacy.as_slice(),
+            [ScreenClientMessage::Pointer {
+                kind: PointerKind::Scroll,
+                fixed_dy: None,
+                scroll_phase: None,
+                ..
+            }]
+        ),
+        "one legacy scroll: {legacy:?}"
+    );
+    // A gesture that began outside stays this Mac's over the viewport, momentum included.
+    let outside = TapPoint { x: 5.0, y: 5.0 };
+    for (location, phase, momentum, gpui) in [
+        (outside, 1, 0, Gpui::Nothing),
+        (INSIDE, 2, 0, Gpui::Scroll),
+        (INSIDE, 4, 0, Gpui::Scroll),
+        (INSIDE, 0, 1, Gpui::Scroll),
+        (INSIDE, 0, 3, Gpui::Scroll),
+    ] {
+        let event = hardware_scroll(location, phase, momentum);
+        assert_eq!(
+            route(cx, window, &panel, &mut core, event, gpui),
+            Verdict::Pass
+        );
+    }
+    assert!(
+        sent(cx, &panel).is_empty(),
+        "local momentum is never forwarded"
+    );
+    // A gesture that began inside goes through the tap only: no double scroll.
+    for phase in [1, 2, 4] {
+        let event = hardware_scroll(INSIDE, phase, 0);
+        assert_eq!(
+            route(cx, window, &panel, &mut core, event, Gpui::Scroll),
+            Verdict::Swallow
+        );
+    }
+    let forwarded = sent(cx, &panel);
+    assert_eq!(forwarded.len(), 3);
+    assert!(
+        forwarded.iter().all(|m| matches!(
+            m,
+            ScreenClientMessage::Pointer {
+                fixed_dy: Some(_),
+                ..
+            }
+        )),
+        "whole events only: {forwarded:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn vm_capture_keys_held_before_capture_never_repeat_into_the_viewed_mac(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = capturing(cx, &rt);
+    let mut core = TapCore::default();
+    // Backspace went down before the click that started capture: its repeats would reach the
+    // viewer through GPUI as legacy keys if the tap passed them.
+    let backspace = |autorepeat, source_pid| TapEvent {
+        kind: TapEventKind::KeyDown,
+        keycode: 0x33,
+        autorepeat,
+        source_pid,
+        ..TapEvent::default()
+    };
+    for _ in 0..3 {
+        let verdict = route(
+            cx,
+            window,
+            &panel,
+            &mut core,
+            backspace(true, 0),
+            Gpui::KeyDown {
+                key: "backspace",
+                held: true,
+            },
+        );
+        assert_eq!(verdict, Verdict::Swallow);
+    }
+    let up = TapEvent {
+        kind: TapEventKind::KeyUp,
+        keycode: 0x33,
+        ..TapEvent::default()
+    };
+    assert_eq!(
+        route(cx, window, &panel, &mut core, up, Gpui::KeyUp("backspace")),
+        Verdict::Pass,
+        "its release reaches this Mac"
+    );
+    assert!(
+        sent(cx, &panel).is_empty(),
+        "nothing deleted on the viewed Mac"
+    );
+    // A Backspace another app posts still takes today's path, once.
+    let verdict = route(
+        cx,
+        window,
+        &panel,
+        &mut core,
+        backspace(false, 4242),
+        Gpui::KeyDown {
+            key: "backspace",
+            held: false,
+        },
+    );
+    assert_eq!(verdict, Verdict::Pass);
+    assert_eq!(
+        sent(cx, &panel),
+        [ScreenClientMessage::Key {
+            epoch: 1,
+            phase: KeyPhase::Down,
+            key: "backspace".into(),
+            mods: 0,
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn vm_capture_cmd_click_keeps_its_command_when_the_tap_gets_no_keys(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    update(cx, window, &panel, |p, _, _| {
+        p.vm.capture.fake.os_permission = TapPermission {
+            accessibility: true,
+            input_monitoring: false,
+        };
     });
-    assert!(sent(cx, &panel).is_empty(), "no double scroll");
+    reactivate(cx, window, &panel);
+    vm_event(cx, &panel, VmEvent::Hello(hello(true)));
+    assert!(
+        capture_on(cx, &panel),
+        "the tap exists without Input Monitoring"
+    );
+    sent(cx, &panel);
+    VisualTestContext::from_window(window, cx).simulate_mouse_down(
+        viewport_center(cx, &panel),
+        MouseButton::Left,
+        Modifiers {
+            platform: true,
+            ..Modifiers::default()
+        },
+    );
+    assert!(
+        matches!(
+            sent(cx, &panel).as_slice(),
+            [ScreenClientMessage::Pointer {
+                kind: PointerKind::Down,
+                mods: mods::COMMAND,
+                ..
+            }]
+        ),
+        "the event's own Command"
+    );
 }
 
 #[gpui_kit::test]
