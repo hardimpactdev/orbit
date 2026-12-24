@@ -679,6 +679,7 @@ async fn candidate(
     }
     let ready = super::change_draft(repository, &live, super::DraftState::Ready).await?;
     crate::workflow::ready(task, head).await?;
+    crate::publish::record_ready(task, chrono::Utc::now()).await?;
     Ok(Some(ready))
 }
 
@@ -999,6 +1000,7 @@ impl Admission<'_> {
         let queue = queue_state(&repository, &pull, &head).await?;
         match queue {
             QueueState::Queued => {
+                crate::publish::record_enqueued(task, chrono::Utc::now()).await?;
                 reviews.set_admission_refusal(task, None).await?;
                 return Ok(false);
             }
@@ -1019,7 +1021,12 @@ impl Admission<'_> {
                     enqueue(&*worker, &repository, &pull, head).await
                 };
                 match &result {
-                    Ok(()) => recorder.set_admission_refusal(task, None).await?,
+                    Ok(()) => {
+                        if queue != QueueState::Unavailable {
+                            crate::publish::record_enqueued(task, chrono::Utc::now()).await?;
+                        }
+                        recorder.set_admission_refusal(task, None).await?;
+                    }
                     Err(refusal) if RECORDED.contains(&refusal.code) => {
                         recorder
                             .set_admission_refusal(task, Some(refusal.code.to_owned()))
