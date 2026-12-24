@@ -79,6 +79,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
                 let observer = app.resolve::<ActionsObserver>().await?;
                 Ok(Arc::new(PublicationHint(observer)) as Arc<dyn TaskPublicationHook>)
             });
+            services.singleton(|_| async { Ok(orbit_github_api::GitHubApi::laravel()) });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             services.singleton(|_| async {
                 Ok(orbit_gateway_projects::github::pull_requests::observe::PrObserver::default())
@@ -91,7 +92,11 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             }
             services.singleton_as(|app| async move {
                 let state = app.resolve::<AppState>().await?;
-                Ok(Arc::new(crate::extension_host::host(state)) as Arc<dyn orbit_extension::Host>)
+                let github_api = app.resolve::<orbit_github_api::GitHubApi>().await?;
+                Ok(
+                    Arc::new(crate::extension_host::host(state, (*github_api).clone()))
+                        as Arc<dyn orbit_extension::Host>,
+                )
             });
             // `orbit_extension::transaction` opens extension transactions through `db::transaction`.
             services.singleton_as(|_| async {

@@ -245,11 +245,11 @@ impl Harness {
             DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap(),
         ));
         let reading = Arc::clone(&now);
-        let observer = Arc::new(ActionsObserver::new(
-            vec![ORBIT],
-            limits,
-            Arc::new(move || *reading.lock().unwrap()),
-        ));
+        let clock: Clock = Arc::new(move || *reading.lock().unwrap());
+        orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .set_clock(Arc::clone(&clock));
+        let observer = Arc::new(ActionsObserver::new(vec![ORBIT], limits, clock));
         Self {
             world,
             http,

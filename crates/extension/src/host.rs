@@ -799,6 +799,13 @@ pub trait Host: Transactions {
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
     /// A Project by its stable ID.
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
+    /// Returns the Gateway's shared rate-limit-aware GitHub API service when available so extension
+    /// callers share the same installation quota ledger, priority reservation, and conditional `ETag`
+    /// cache as core Gateway GitHub callers.
+    fn github_api(&self) -> Option<orbit_github_api::GitHubApi> {
+        None
+    }
+
     /// Mints access to enqueue on a Project's GitHub App repository.
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
     /// [`Host::github_queue_access`] after GitHub refused its token: the cached access is dropped and minted again.

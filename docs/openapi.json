@@ -38364,6 +38364,96 @@
               }
             },
             "description": "GitHub Actions observation, one entry per observed source. Empty, or its source `unknown`, before the first complete reconciliation."
+          },
+          "github_api": {
+            "type": "object",
+            "description": "Live centralized GitHub API rate-limit ledger and rolling 60-minute per-caller accounting from `orbit-github-api`.",
+            "properties": {
+              "observed_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "quotas": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "scope": {
+                      "type": "string"
+                    },
+                    "bucket": {
+                      "type": "string"
+                    },
+                    "limit": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "remaining": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "used": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "reset_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "secondary_retry_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "updated_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              },
+              "callers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "caller": {
+                      "type": "string"
+                    },
+                    "sent": {
+                      "type": "integer"
+                    },
+                    "cached_304": {
+                      "type": "integer"
+                    },
+                    "shed": {
+                      "type": "integer"
+                    },
+                    "rate_limited": {
+                      "type": "integer"
+                    },
+                    "errors": {
+                      "type": "integer"
+                    },
+                    "last_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       },

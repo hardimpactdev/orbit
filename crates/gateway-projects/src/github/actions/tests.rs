@@ -486,6 +486,11 @@ async fn reads_report_authorization_rate_limits_and_5xx_from_github() {
         }
         other => panic!("expected a primary limit, got {other:?}"),
     }
+    // Reset the shared GitHub API quota ledger between distinct refusal scenarios so the next
+    // synthetic response reaches the fake GitHub instead of being shed pre-flight.
+    orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .clear_quotas();
     assert!(matches!(
         actions.recent_runs(since).await,
         Err(ReadError::RateLimited(RateLimit {
@@ -493,6 +498,9 @@ async fn reads_report_authorization_rate_limits_and_5xx_from_github() {
             ..
         }))
     ));
+    orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .clear_quotas();
     assert_eq!(
         actions.recent_runs(since).await,
         Err(ReadError::Unavailable)

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
+use orbit_github_api::{CachePolicy, GitHubApi, Priority, RequestSpec};
 use reqwest::{Client, Method, Response, StatusCode, Url, header};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -76,22 +77,18 @@ impl Builds {
             assets: HashMap::new(),
         };
         let response = builds
-            .get(
-                &format!("/releases/tags/{BUILDS_TAG}"),
-                "application/vnd.github+json",
-            )
+            .get_json(&format!("/releases/tags/{BUILDS_TAG}"))
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(builds);
         }
-        let release: Release = json(response).await?;
+        let release: Release = json(&response)?;
         for page in 1..=PAGES {
             let path = format!(
                 "/releases/{}/assets?per_page={PAGE_SIZE}&page={page}",
                 release.id
             );
-            let assets: Vec<Asset> =
-                json(builds.get(&path, "application/vnd.github+json").await?).await?;
+            let assets: Vec<Asset> = json(&builds.get_json(&path).await?)?;
             if assets.len() > PAGE_SIZE {
                 return Err(GitHubError::Unavailable);
             }
@@ -109,24 +106,26 @@ impl Builds {
         Err(GitHubError::Unavailable)
     }
 
-    async fn get(&self, path: &str, accept: &'static str) -> Result<Response> {
-        self.client
-            .request(
-                Method::GET,
-                format!(
-                    "{}{}/{}",
-                    self.api,
-                    self.repository,
-                    path.trim_start_matches('/')
-                ),
-            )
-            .header(header::ACCEPT, accept)
-            .header(header::USER_AGENT, "orbit-gateway")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .bearer_auth(self.token.as_str())
-            .send()
-            .await
-            .map_err(|_| GitHubError::Unavailable)
+    fn url(&self, path: &str) -> String {
+        format!(
+            "{}{}/{}",
+            self.api,
+            self.repository,
+            path.trim_start_matches('/')
+        )
+    }
+
+    async fn get_json(&self, path: &str) -> Result<orbit_github_api::Response> {
+        let api = GitHubApi::resolve_current().await;
+        api.send(
+            RequestSpec::new("release.assets", Method::GET, self.url(path))
+                .bearer_token(self.token.as_str())
+                .priority(Priority::Background)
+                .cache(CachePolicy::Conditional)
+                .body_limit(super::super::BODY_LIMIT),
+        )
+        .await
+        .map_err(|_| GitHubError::Unavailable)
     }
 
     fn uploaded_pair(&self, binary: Binary, sha: &str) -> Option<(&Asset, &Asset)> {
@@ -152,49 +151,71 @@ impl Builds {
         self.pair(binary, sha).is_some()
     }
 
-    async fn download_response(&self, asset: &Asset) -> Result<Response> {
-        let response = self
-            .get(
-                &format!("/releases/assets/{}", asset.id),
-                "application/octet-stream",
+    async fn download_asset(&self, asset: &Asset, max_inline: usize) -> Result<AssetDownload> {
+        let api = GitHubApi::resolve_current().await;
+        let response = api
+            .send(
+                RequestSpec::new(
+                    "release.assets",
+                    Method::GET,
+                    self.url(&format!("/releases/assets/{}", asset.id)),
+                )
+                .accept("application/octet-stream")
+                .bearer_token(self.token.as_str())
+                .priority(Priority::Background)
+                .cache(CachePolicy::Bypass)
+                .body_limit(max_inline)
+                .timeout(Duration::from_secs(120)),
             )
-            .await?;
+            .await
+            .map_err(|_| GitHubError::Unavailable)?;
         follow_download(&self.client, response).await
     }
 
     async fn checksum(&self, asset: &Asset, checksum: &Asset) -> Result<String> {
-        let response = self.download_response(checksum).await?;
-        let bytes = orbit_http::read_bounded_bytes(response, MAX_CHECKSUM as usize)
-            .await
-            .map_err(|_| GitHubError::Unavailable)?;
+        let bytes = match self.download_asset(checksum, MAX_CHECKSUM as usize).await? {
+            AssetDownload::Inline(bytes) => bytes,
+            AssetDownload::Stream(response) => {
+                orbit_http::read_bounded_bytes(response, MAX_CHECKSUM as usize)
+                    .await
+                    .map_err(|_| GitHubError::Unavailable)?
+            }
+        };
         parse_checksum(&bytes, &asset.name)
     }
 }
 
-async fn json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+enum AssetDownload {
+    Inline(Vec<u8>),
+    Stream(Response),
+}
+
+fn json<T: serde::de::DeserializeOwned>(response: &orbit_github_api::Response) -> Result<T> {
     if response.status() != StatusCode::OK {
         return Err(GitHubError::Unavailable);
     }
-    orbit_http::read_bounded_json(response, super::super::BODY_LIMIT)
-        .await
-        .map_err(|_| GitHubError::Unavailable)
+    response.json().map_err(|_| GitHubError::Unavailable)
 }
 
-async fn follow_download(client: &Client, response: Response) -> Result<Response> {
-    let response = if matches!(
+async fn follow_download(
+    client: &Client,
+    response: orbit_github_api::Response,
+) -> Result<AssetDownload> {
+    if matches!(
         response.status(),
         StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT
     ) {
-        storage_request(client, response.headers())
+        let storage = storage_request(client, response.headers())
             .ok_or(GitHubError::Unavailable)?
             .send()
             .await
-            .map_err(|_| GitHubError::Unavailable)?
-    } else {
-        response
-    };
+            .map_err(|_| GitHubError::Unavailable)?;
+        return (storage.status() == StatusCode::OK)
+            .then_some(AssetDownload::Stream(storage))
+            .ok_or(GitHubError::Unavailable);
+    }
     (response.status() == StatusCode::OK)
-        .then_some(response)
+        .then(|| AssetDownload::Inline(response.into_body()))
         .ok_or(GitHubError::Unavailable)
 }
 
@@ -275,22 +296,36 @@ impl Settings {
             tempfile::NamedTempFile::new_in(directory).map_err(|_| GitHubError::Unavailable)?;
         let mut out =
             tokio::fs::File::from_std(file.reopen().map_err(|_| GitHubError::Unavailable)?);
-        let mut response = builds.download_response(asset).await?;
+        let max_inline = usize::try_from(asset.size.min(MAX_ASSET)).unwrap_or(usize::MAX);
         let mut digest = Sha256::new();
-        let mut size = 0;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| GitHubError::Unavailable)?
-        {
-            size += chunk.len() as u64;
-            if size > asset.size {
-                return Err(GitHubError::Unavailable);
+        let mut size = 0u64;
+        match builds.download_asset(asset, max_inline).await? {
+            AssetDownload::Inline(bytes) => {
+                size = bytes.len() as u64;
+                if size > asset.size {
+                    return Err(GitHubError::Unavailable);
+                }
+                digest.update(&bytes);
+                out.write_all(&bytes)
+                    .await
+                    .map_err(|_| GitHubError::Unavailable)?;
             }
-            digest.update(&chunk);
-            out.write_all(&chunk)
-                .await
-                .map_err(|_| GitHubError::Unavailable)?;
+            AssetDownload::Stream(mut response) => {
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|_| GitHubError::Unavailable)?
+                {
+                    size += chunk.len() as u64;
+                    if size > asset.size {
+                        return Err(GitHubError::Unavailable);
+                    }
+                    digest.update(&chunk);
+                    out.write_all(&chunk)
+                        .await
+                        .map_err(|_| GitHubError::Unavailable)?;
+                }
+            }
         }
         out.flush().await.map_err(|_| GitHubError::Unavailable)?;
         if size != asset.size || format!("{:x}", digest.finalize()) != sha256 {

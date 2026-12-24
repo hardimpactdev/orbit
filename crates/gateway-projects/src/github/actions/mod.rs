@@ -20,12 +20,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use futures::StreamExt as _;
-use laravel::http::client::{
-    self,
-    reqwest::{Method, header::HeaderMap},
-};
-use laravel::time::ToSpan;
+use laravel::http::client::reqwest::{Method, header::HeaderMap};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -35,10 +30,7 @@ use model::{JobPage, JobRow, RunPage, RunRow};
 use super::checks::{PageFault, PageProgress, PageTally};
 use super::read_cache::{Permission, ReadCache};
 use super::token::{Token, checked};
-use super::{
-    CONNECT_TIMEOUT, Credentials, GitHubError, PAGE_SIZE, PAGES, READ_TIMEOUT, Repository, request,
-    send,
-};
+use super::{Credentials, GitHubError, PAGE_SIZE, PAGES, Repository, request, send};
 
 /// Pages of a run listing read before discovery reports itself incomplete.
 const RUN_PAGES: usize = PAGES;
@@ -370,26 +362,32 @@ impl ActionsClient {
         if job_id <= 0 {
             return Err(ReadError::Unavailable);
         }
-        let url = format!(
-            "{}/repositories/{}/actions/jobs/{job_id}/logs",
-            self.api.trim_end_matches('/'),
+        let path = format!(
+            "/repositories/{}/actions/jobs/{job_id}/logs",
             self.source.repository_id
         );
-        let answer = client::request(Method::GET, url)
-            .configure_transport(|transport| {
-                orbit_http::HardenedClient::new(CONNECT_TIMEOUT, READ_TIMEOUT)
-                    .follow_https_redirects(3)
-                    .apply(transport)
-            })
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .user_agent("orbit-gateway")
-            .timeout(30.seconds())
-            .token(&self.token)
-            .stream()
+        let spec =
+            orbit_github_api::RequestSpec::path("actions.job_log", Method::GET, &self.api, &path)
+                .bearer_token(&self.token)
+                .installation_id(self.source.installation_id)
+                .priority(orbit_github_api::Priority::Interactive)
+                .follow_https_redirects(3)
+                .body_limit(LOG_DOWNLOAD_LIMIT)
+                .truncate_at_limit()
+                .timeout(std::time::Duration::from_secs(30));
+        let answer = match orbit_github_api::GitHubApi::resolve_current()
             .await
-            .map_err(|_| ReadError::Unavailable)?;
-        let (status, headers) = (answer.status(), answer.headers().clone());
+            .send(spec)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(orbit_github_api::ApiError::RateLimited(rl)) => {
+                return Err(ReadError::RateLimited(map_api_rate_limit(rl)));
+            }
+            Err(_) => return Err(ReadError::Unavailable),
+        };
+        let status = answer.status();
+        let headers = answer.headers().clone();
         if let Some(budget) = Budget::from_headers(&headers) {
             *self.budget.lock().unwrap_or_else(PoisonError::into_inner) = Some(budget);
         }
@@ -397,11 +395,8 @@ impl ActionsClient {
             return Err(ReadError::NotAuthorized(Denial::NotFound));
         }
         if !status.is_success() {
-            let body = orbit_http::read_bounded_stream(None, answer.chunks(), LOG_REFUSAL_LIMIT)
-                .await
-                .ok()
-                .and_then(|body| serde_json::from_slice(&body).ok())
-                .unwrap_or(Value::Null);
+            let body_slice = &answer.body()[..answer.body().len().min(LOG_REFUSAL_LIMIT)];
+            let body = serde_json::from_slice(body_slice).unwrap_or(Value::Null);
             let refusal = classify::refusal(status, &headers, &body, Utc::now())
                 .unwrap_or(ReadError::Unavailable);
             if matches!(
@@ -414,14 +409,7 @@ impl ActionsClient {
             return Err(refusal);
         }
         let mut tail = JobLogTail::new(max_bytes);
-        let mut chunks = answer.chunks();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(|_| ReadError::Unavailable)?;
-            tail.push(&chunk);
-            if tail.read == LOG_DOWNLOAD_LIMIT {
-                break;
-            }
-        }
+        tail.push(answer.body());
         Ok(tail.finish())
     }
 
@@ -488,12 +476,24 @@ impl ActionsClient {
         path: &str,
         query: &[(&'static str, String)],
     ) -> Result<T> {
-        let answer = send(
-            request(Method::GET, &self.api, path)
-                .token(&self.token)
-                .query(query),
-        )
-        .await?;
+        let spec =
+            orbit_github_api::RequestSpec::path("actions_observer", Method::GET, &self.api, path)
+                .bearer_token(&self.token)
+                .installation_id(self.source.installation_id)
+                .priority(orbit_github_api::Priority::Background)
+                .cache(orbit_github_api::CachePolicy::Conditional)
+                .query(query.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+        let answer = match orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .send(spec)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(orbit_github_api::ApiError::RateLimited(rl)) => {
+                return Err(ReadError::RateLimited(map_api_rate_limit(rl)));
+            }
+            Err(_) => return Err(ReadError::Unavailable),
+        };
         if let Some(budget) = Budget::from_headers(answer.headers()) {
             *self.budget.lock().unwrap_or_else(PoisonError::into_inner) = Some(budget);
         }
@@ -513,6 +513,18 @@ impl ActionsClient {
             return Err(refusal);
         }
         answer.json().map_err(|_| ReadError::Unavailable)
+    }
+}
+
+fn map_api_rate_limit(limit: orbit_github_api::RateLimit) -> RateLimit {
+    RateLimit {
+        kind: match limit.kind {
+            orbit_github_api::RateLimitKind::Primary => RateLimitKind::Primary,
+            orbit_github_api::RateLimitKind::Secondary => RateLimitKind::Secondary,
+            _ => RateLimitKind::Secondary,
+        },
+        retry_at: limit.retry_at,
+        stated: limit.stated,
     }
 }
 

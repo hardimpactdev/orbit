@@ -270,26 +270,172 @@ async fn send(request: PendingRequest) -> Result<Answer> {
     send_bounded(request, BODY_LIMIT).await
 }
 
-/// Sends a request with an explicit response byte cap (e.g. 8 MiB for raw PR diffs, 1 MiB for file expansion).
+/// Sends a request with an explicit response byte cap (e.g. 8 MiB for raw PR diffs, 1 MiB for file expansion),
+/// routed through the shared [`orbit_github_api::GitHubApi`] rate-limit and `ETag` service.
 pub(super) async fn send_bounded(request: PendingRequest, limit: usize) -> Result<Answer> {
-    let response = request.stream().await.map_err(|err| {
-        // The client's error names only the URL, which holds no secret except a manifest code, consumed by then.
-        tracing::warn!(timeout = err.is_timeout(), "GitHub request failed");
-        GitHubError::Unavailable
-    })?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let length = response
-        .header("content-length")
-        .and_then(|length| length.parse().ok());
-    let body = orbit_http::read_bounded_stream(length, response.chunks(), limit)
+    let spec = pending_to_spec(&request, limit)?;
+    let response = orbit_github_api::GitHubApi::resolve_current()
         .await
-        .map_err(|_| GitHubError::Unavailable)?;
+        .send(spec)
+        .await
+        .map_err(|err| {
+            tracing::warn!(%err, "GitHub request failed");
+            GitHubError::Unavailable
+        })?;
     Ok(Answer {
-        status,
-        headers,
-        body,
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: response.into_body(),
     })
+}
+
+fn pending_to_spec(
+    request: &PendingRequest,
+    limit: usize,
+) -> Result<orbit_github_api::RequestSpec> {
+    use orbit_github_api::RequestSpec;
+
+    let url = request.url().map_err(|_| GitHubError::Unavailable)?;
+    let url_str = url.as_str().to_owned();
+    let path = url.path();
+    let method = request.method().clone();
+    let is_get = method == client::reqwest::Method::GET;
+
+    let (caller, priority, cache) = classify_route(path, is_get);
+    let mut spec = RequestSpec::new(caller, method, url_str)
+        .priority(priority)
+        .cache(cache)
+        .body_limit(limit);
+
+    let mut content_type: Option<String> = None;
+    for (name, value) in request.header_map() {
+        let Ok(val_str) = value.to_str() else {
+            continue;
+        };
+        let key = name.as_str();
+        if key.eq_ignore_ascii_case("authorization") {
+            if let Some(token) = val_str
+                .strip_prefix("Bearer ")
+                .or_else(|| val_str.strip_prefix("bearer "))
+            {
+                spec = spec.bearer_token(token);
+            }
+        } else if key.eq_ignore_ascii_case("accept") {
+            spec = spec.accept(val_str);
+        } else if key.eq_ignore_ascii_case("content-type") {
+            content_type = Some(val_str.to_owned());
+        } else if !key.eq_ignore_ascii_case("user-agent")
+            && !key.eq_ignore_ascii_case("x-github-api-version")
+        {
+            spec = spec.header(key, val_str);
+        }
+    }
+    if let Some(body) = request.body_bytes() {
+        let ct = content_type.unwrap_or_else(|| "application/json".to_owned());
+        spec = spec.raw_body(body.to_vec(), ct);
+    }
+    Ok(spec)
+}
+
+fn classify_route(
+    path: &str,
+    is_get: bool,
+) -> (
+    &'static str,
+    orbit_github_api::Priority,
+    orbit_github_api::CachePolicy,
+) {
+    use orbit_github_api::{CachePolicy, Priority};
+
+    if path.contains("/access_tokens") || path.ends_with("/installation") || path == "/app" {
+        return ("github.token_mint", Priority::Critical, CachePolicy::Bypass);
+    }
+    if path.contains("/app/hook/deliveries") {
+        return ("github.webhooks", Priority::Background, CachePolicy::Bypass);
+    }
+    if path.contains("/actions/runs") || path.contains("/actions/jobs") {
+        return (
+            "actions_observer",
+            Priority::Background,
+            if is_get {
+                CachePolicy::Conditional
+            } else {
+                CachePolicy::Bypass
+            },
+        );
+    }
+    if path.contains("/actions/runners") {
+        return (
+            "ci_inventory",
+            if is_get {
+                Priority::Interactive
+            } else {
+                Priority::Critical
+            },
+            if is_get {
+                CachePolicy::Conditional
+            } else {
+                CachePolicy::Bypass
+            },
+        );
+    }
+    if path.ends_with("/graphql") {
+        return (
+            "pull_requests.graphql",
+            Priority::Background,
+            CachePolicy::Bypass,
+        );
+    }
+    if path.contains("/pulls") {
+        return (
+            "pull_requests",
+            if is_get {
+                Priority::Interactive
+            } else {
+                Priority::Critical
+            },
+            if is_get {
+                CachePolicy::Conditional
+            } else {
+                CachePolicy::Bypass
+            },
+        );
+    }
+    if path.contains("/releases") {
+        return (
+            "release",
+            if is_get {
+                Priority::Background
+            } else {
+                Priority::Critical
+            },
+            if is_get {
+                CachePolicy::Conditional
+            } else {
+                CachePolicy::Bypass
+            },
+        );
+    }
+    if path.contains("/check-runs") || path.contains("/check-suites") {
+        return (
+            "deploy_checks",
+            Priority::Background,
+            if is_get {
+                CachePolicy::Conditional
+            } else {
+                CachePolicy::Bypass
+            },
+        );
+    }
+    if is_get {
+        (
+            "github.rest",
+            Priority::Interactive,
+            CachePolicy::Conditional,
+        )
+    } else {
+        ("github.rest", Priority::Critical, CachePolicy::Bypass)
+    }
 }
 
 /// The JSON of a 2xx answer.

@@ -730,6 +730,10 @@ async fn a_cached_listing_expires_after_its_ttl(_app: Application) {
         read
     );
     assert_eq!(received(&api).len(), 2, "mint and the refused page");
+    // Advance past GitHubApi's central rate-limit backoff so we specifically exercise inventory::Cache TTL expiry.
+    orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .clear_quotas();
     cache
         .read(&api, &credentials, &target, start + inventory::TTL)
         .await;

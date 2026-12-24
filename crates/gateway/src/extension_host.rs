@@ -52,10 +52,14 @@ pub(crate) mod clone_calls {
 
 pub struct GatewayResources {
     state: Arc<AppState>,
+    github_api: orbit_github_api::GitHubApi,
 }
 
-pub fn host(state: Arc<AppState>) -> GatewayHost<GatewayResources> {
-    GatewayHost::new(Arc::clone(&state), GatewayResources { state })
+pub fn host(
+    state: Arc<AppState>,
+    github_api: orbit_github_api::GitHubApi,
+) -> GatewayHost<GatewayResources> {
+    GatewayHost::new(Arc::clone(&state), GatewayResources { state, github_api })
 }
 
 fn github_runner_error(error: crate::github::GitHubError) -> Refusal {
@@ -96,6 +100,10 @@ fn project_facts(project: projects::Project) -> ProjectFacts {
 }
 
 impl Resources for GatewayResources {
+    fn github_api(&self) -> Option<orbit_github_api::GitHubApi> {
+        Some(self.github_api.clone())
+    }
+
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
         Box::pin(async move {
             outside_transaction()?;

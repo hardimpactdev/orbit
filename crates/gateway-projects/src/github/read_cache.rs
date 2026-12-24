@@ -214,6 +214,9 @@ impl ReadCache {
         {
             Ok(token) => {
                 let secret = token.secret().to_owned();
+                orbit_github_api::GitHubApi::resolve_current()
+                    .await
+                    .bind_token_installation(&secret, installation_id);
                 installation.tokens.insert(permission, token);
                 Ok(secret)
             }
