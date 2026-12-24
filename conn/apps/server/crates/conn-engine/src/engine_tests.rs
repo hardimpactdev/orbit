@@ -7570,6 +7570,89 @@ async fn stop_holds_the_queue_until_resume() {
     assert_eq!(shell["threads"][0]["latestRunId"], "run:t1:2");
 }
 
+/// The Orbit Agent restarts an idle server, and a held queue is work (`may_hold_queue` in Orbit's
+/// `crates/agent/src/conn_guest.rs`). The list does not show the queue and a restart does not
+/// renew the row, so the agent relies on what else the row says: a message after the newest shown
+/// run, or a newest run that is not the first. A thread with a queued message never settles.
+#[tokio::test(flavor = "current_thread")]
+async fn a_held_queue_shows_in_the_list_only_by_its_message_or_a_later_run() {
+    let db = TempDb::new("held-list");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    // The message times below are compared in whole milliseconds.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    dispatch(&engine, message("t1", "c3", "later")).await;
+    dispatch(&engine, message("t1", "c4", "hang")).await;
+    let stop =
+        |command: &str| json!({"type": "thread.stop", "commandId": command, "threadId": "t1"});
+    dispatch(&engine, stop("c5")).await;
+    until_run_ends(&mut thread).await;
+    drop(thread);
+
+    /// Reopens the store and answers the row, which the restart must not have changed.
+    async fn restarted(db: &TempDb, engine: SqliteEngine) -> (SqliteEngine, Value) {
+        engine.shutdown().await;
+        let before = engine.shell_snapshot().await.unwrap()["threads"][0].clone();
+        drop(engine);
+        let (engine, _) = open(db);
+        let row = engine.shell_snapshot().await.unwrap()["threads"][0].clone();
+        assert_eq!(row, before);
+        assert_eq!(row["status"], "interrupted");
+        assert!(row["activeRunId"].is_null() && row["activityRunStatus"].is_null());
+        (engine, row)
+    }
+    let settle =
+        |command: &str| json!({"type": "thread.settle", "commandId": command, "threadId": "t1"});
+
+    // Both messages wait behind the stopped first run.
+    let (engine, row) = restarted(&db, engine).await;
+    assert_eq!(row["latestRunId"], "run:t1:1");
+    assert!(row["latestUserMessageAt"].as_str() > row["latestRunRequestedAt"].as_str());
+    let error = refused(&engine, settle("c6")).await;
+    assert!(error.contains("has a queued message"), "{error}");
+
+    // The second one is sent and stopped, so the first one waits behind an earlier number.
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(
+        &engine,
+        json!({"type": "queued-run.start", "commandId": "c7", "threadId": "t1", "runId": "run:t1:3"}),
+    )
+    .await;
+    until_provider_turn(&mut thread).await;
+    dispatch(&engine, stop("c8")).await;
+    until_run_ends(&mut thread).await;
+    drop(thread);
+    let (engine, row) = restarted(&db, engine).await;
+    assert_eq!(row["latestRunId"], "run:t1:3");
+    assert_eq!(row["latestUserMessageAt"], row["latestRunRequestedAt"]);
+    let error = refused(&engine, settle("c9")).await;
+    assert!(error.contains("has a queued message"), "{error}");
+
+    // The agent finds the run in the bounded window.
+    let mut thread = engine
+        .subscribe_thread(
+            from_json(json!({"threadId": "t1", "acceptBoundedSnapshot": true})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let window = next(&mut thread).await;
+    assert_eq!(
+        run_of(&window["projection"], "run:t1:2")["status"],
+        "queued"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_steer_reaches_the_running_turn() {
     let db = TempDb::new("steer");

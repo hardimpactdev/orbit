@@ -498,6 +498,33 @@ fn waits_for_thread(thread: &Value) -> Result<bool, String> {
     }
 }
 
+/// Whether the server's list leaves open that the thread holds a queued message. A stopped queue
+/// is held, and the server shows a thread with one as its last other run left it. A restart does
+/// not renew such a thread either.
+///
+/// Every queued run has its own user message, so the list rules one out when nobody ever wrote,
+/// when the thread's first run is its newest and nobody wrote after it, and when the thread is
+/// settled and nobody wrote since: the server settles no thread with a queued message.
+fn may_hold_queue(id: &str, thread: &Value) -> bool {
+    let time = |key: &str| {
+        thread[key]
+            .as_str()
+            .and_then(|time| time.parse::<chrono::DateTime<chrono::Utc>>().ok())
+    };
+    let (message, run) = (&thread["latestUserMessageAt"], &thread["latestRunId"]);
+    if message.is_null() && run.is_null() {
+        return false;
+    }
+    let Some(message) = time("latestUserMessageAt") else {
+        return true;
+    };
+    let only_run = run.as_str() == Some(&format!("run:{id}:1"))
+        && time("latestRunRequestedAt") == Some(message);
+    let settled = thread["settledOverride"] == "settled"
+        && time("settledAt").is_some_and(|settled| message <= settled);
+    !(only_run || settled)
+}
+
 /// Whether [`idle_for_adoption`] knows what can finish a listed background task. It answers
 /// false for a kind or shape that the server does not write today.
 fn is_known_task(task: &Value) -> bool {
@@ -579,6 +606,8 @@ pub enum AdoptionCheck {
 /// Only a thread that can have live work is read in detail: one that changed since `started`, one
 /// that lists a background task, and one without a readable time. The server writes a session only
 /// through an event of its thread, and each such event moves the `updatedAt` in the thread list.
+/// Of the others, a thread that may hold a queued message is read as its newest window, which
+/// carries every unfinished run.
 ///
 /// # Errors
 /// A fixed code, never a value that was read:
@@ -678,30 +707,31 @@ pub fn idle_for_adoption(
     };
     // The thread's newest window. It leaves out old history, but holds every provider session,
     // every unfinished run and every unfinished subagent. The server has no HTTP route for it.
-    let read_window = |id: &str| -> Result<Value, String> {
-        let mut ws = WsClient::connect(at, bearer, MAX_ACTIVITY_ANSWER, Some(deadline))?;
-        let window = ws.first(
-            "1",
-            "orchestration.subscribeThread",
-            json!({"threadId": id, "acceptBoundedSnapshot": true}),
-        )?;
-        ws.close();
-        Ok(window)
+    let read_window = |id: &str| -> Result<Snapshot, String> {
+        let first = || {
+            let mut ws = WsClient::connect(at, bearer, MAX_ACTIVITY_ANSWER, Some(deadline))?;
+            let window = ws.first(
+                "1",
+                "orchestration.subscribeThread",
+                json!({"threadId": id, "acceptBoundedSnapshot": true}),
+            )?;
+            ws.close();
+            Ok(window)
+        };
+        serde_json::from_value(first().map_err(failed)?)
+            .map_err(|_| "conn.activity_unavailable".into())
     };
     let read_thread = |id: &str| -> Result<Option<Snapshot>, String> {
         // Encode every reserved byte, so an ID is always one part of this path.
         let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
-        let snapshot = match read(&format!("/api/orchestration/threads/{part}")) {
-            Ok(None) => return Ok(None),
-            Ok(Some(body)) => serde_json::from_str(&body),
-            Err(error) if error == TOO_LARGE => {
-                serde_json::from_value(read_window(id).map_err(failed)?)
-            }
-            Err(error) => return Err(error),
-        };
-        snapshot
-            .map(Some)
-            .map_err(|_| "conn.activity_unavailable".into())
+        match read(&format!("/api/orchestration/threads/{part}")) {
+            Ok(None) => Ok(None),
+            Ok(Some(body)) => serde_json::from_str(&body)
+                .map(Some)
+                .map_err(|_| "conn.activity_unavailable".into()),
+            Err(error) if error == TOO_LARGE => read_window(id).map(Some),
+            Err(error) => Err(error),
+        }
     };
     let shell = || -> Result<Value, String> {
         let body = read("/api/orchestration/shell")?.ok_or("conn.activity_unavailable")?;
@@ -737,6 +767,7 @@ pub fn idle_for_adoption(
     };
     let mut ids = BTreeSet::new();
     let mut listed = Vec::new();
+    let mut queues = Vec::new();
     for key in ["threads", "archivedThreads"] {
         for thread in doc[key].as_array().ok_or("conn.activity_unavailable")? {
             let id = thread["id"]
@@ -747,6 +778,8 @@ pub fn idle_for_adoption(
             let tasks = background_tasks(thread)?;
             if !tasks.is_empty() || !unchanged(thread) {
                 listed.push((id, tasks));
+            } else if may_hold_queue(id, thread) {
+                queues.push(id);
             }
         }
     }
@@ -764,15 +797,21 @@ pub fn idle_for_adoption(
         listed.iter().partition(|(_, tasks)| !tasks.is_empty());
     let threads = unlisted
         .iter()
-        .map(|id| (*id, true))
-        .chain(working.iter().map(|(id, _)| (*id, true)))
-        .chain(settled.iter().map(|(id, _)| (*id, false)));
+        .map(|id| (*id, true, false))
+        .chain(working.iter().map(|(id, _)| (*id, true, false)))
+        .chain(settled.iter().map(|(id, _)| (*id, false, false)))
+        .chain(queues.iter().map(|id| (*id, false, true)));
     let mut moved = false;
-    for (id, may_work) in threads {
+    for (id, may_work, only_window) in threads {
         if moved && !may_work {
             break;
         }
-        let Some(snapshot) = read_thread(id)? else {
+        let snapshot = if only_window {
+            Some(read_window(id)?)
+        } else {
+            read_thread(id)?
+        };
+        let Some(snapshot) = snapshot else {
             if unlisted.contains(id) {
                 continue;
             }
@@ -1118,28 +1157,25 @@ impl WsClient {
         let mask: [u8; 4] = uuid::Uuid::new_v4().as_bytes()[..4]
             .try_into()
             .unwrap_or([0x5a, 0xa5, 0x3c, 0xc3]);
-        let mut header = Vec::with_capacity(14);
-        header.push(0x80 | (opcode & 0x0f));
+        // One write per frame: a second small one would wait for the peer's delayed
+        // acknowledgement, about 40 ms for each request.
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | (opcode & 0x0f));
         let len = payload.len();
         if len < 126 {
-            header.push(0x80 | (len as u8));
+            frame.push(0x80 | (len as u8));
         } else if let Ok(len16) = u16::try_from(len) {
-            header.push(0x80 | 126);
-            header.extend_from_slice(&len16.to_be_bytes());
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&len16.to_be_bytes());
         } else {
-            header.push(0x80 | 127);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
-        header.extend_from_slice(&mask);
-        let masked: Vec<u8> = payload
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ mask[i % 4])
-            .collect();
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
         let stream = self.reader.get_mut();
         stream
-            .write_all(&header)
-            .and_then(|()| stream.write_all(&masked))
+            .write_all(&frame)
             .and_then(|()| stream.flush())
             .map_err(|e| format!("conn.ws_write: {e}"))
     }
@@ -2539,14 +2575,65 @@ mod tests {
         );
     }
 
-    /// A server that lists `count` completed threads, last changed the day before it started.
+    /// `count` completed threads, last changed the day before the server started: every other
+    /// one still open after its only run, the rest settled after their fourth.
     fn history(count: usize) -> Vec<Value> {
         (0..count)
             .map(|n| {
-                json!({"id": format!("old-{n}"), "status": "completed",
-                    "updatedAt": "2026-12-01T23:59:59.999Z"})
+                let mut row = stopped(&format!("old-{n}"), if n % 2 == 0 { 1 } else { 4 });
+                if n % 2 == 1 {
+                    row["settledOverride"] = json!("settled");
+                    row["settledAt"] = row["latestUserMessageAt"].clone();
+                }
+                row
             })
             .collect()
+    }
+
+    /// The row of an open thread whose newest shown run is its `run`th, as a server lists it
+    /// after a restart. Its last user message started that run.
+    fn stopped(id: &str, run: u32) -> Value {
+        json!({
+            "id": id, "status": "interrupted", "activeRunId": null, "activityRunStatus": null,
+            "latestRunId": format!("run:{id}:{run}"),
+            "latestRunRequestedAt": "2026-12-01T10:00:00.000Z",
+            "latestUserMessageAt": "2026-12-01T10:00:00.000Z",
+            "settledOverride": null, "settledAt": null,
+            "updatedAt": "2026-12-01T23:59:59.999Z",
+        })
+    }
+
+    /// Stop holds the messages queued behind a turn, and the server does not show them. After a
+    /// restart the row is older than the server, yet the queued run still counts.
+    #[test]
+    fn adoption_counts_a_queue_that_stop_held_before_a_restart() {
+        // Queued behind the stopped turn.
+        let mut behind = stopped("one", 1);
+        behind["latestUserMessageAt"] = json!("2026-12-01T10:00:05.000Z");
+        // Queued first, but a later message was sent before it and stopped too.
+        let ahead = stopped("one", 3);
+        // Queued after the thread was settled.
+        let mut settled = behind.clone();
+        settled["settledOverride"] = json!("settled");
+        settled["settledAt"] = json!("2026-12-01T10:00:04.000Z");
+        for row in [behind, ahead, settled] {
+            let mut listed = history(1_000);
+            listed.push(row.clone());
+            for (run, found) in [
+                ("queued", AdoptionCheck::Active),
+                ("cancelled", AdoptionCheck::Idle),
+            ] {
+                let one = projection("one", &[("s", "stopped", 1)], &["interrupted", run]);
+                let (result, paths) = adoption_of(json!(listed), vec![("one", 7, one)]);
+                assert_eq!(result, Ok(found), "{run} {row}");
+                // Only that thread is read, and never in full.
+                let read: Vec<_> = paths
+                    .iter()
+                    .filter(|path| !path.contains("shell"))
+                    .collect();
+                assert_eq!(read, ["window one"], "{row}");
+            }
+        }
     }
 
     #[test]
