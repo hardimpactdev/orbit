@@ -235,6 +235,9 @@ struct Workflow {
     setup_recoveries: Option<SetupRecoveries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_round: Option<MergeRound>,
+    /// True when the active conflict round started from an already-approved published head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    conflict_prior_approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feedback_base: Option<Commit>,
     /// The feedback source completed by approval of this round.
@@ -1077,6 +1080,7 @@ async fn queue_with(
         same_failed_commit_streak: 0,
         setup_recoveries: None,
         merge_round: None,
+        conflict_prior_approved: false,
         feedback_base: None,
         feedback_source: None,
         conflict_implementer: None,
@@ -1191,6 +1195,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                 .is_some_and(|state| state.last_request.is_some());
             let rejected = workflow.review.rejected.clone();
             let round = workflow.in_round();
+            let conflict_scope = workflow.conflict_scope();
             if let Step::Agent(active) = &mut workflow.step
                 && let Turn::Accepted { terminal, .. } = active.turn
                 && ((terminal && retry.is_some())
@@ -1219,6 +1224,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                         task,
                         commit,
                         workflow.merge_round.as_ref(),
+                        conflict_scope,
                         workflow.feedback_source.as_deref(),
                     )
                     .await?;
@@ -1239,6 +1245,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     Pins {
                         round,
                         merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
+                        conflict_scope,
                         rejected: rejected.as_ref(),
                         check: None,
                     },
@@ -1363,6 +1370,7 @@ async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> H
     .await?;
     next.conflict_implementer = workflow.conflict_implementer.take();
     next.merge_round = workflow.merge_round.take();
+    next.conflict_prior_approved = workflow.conflict_prior_approved;
     next.feedback_base = workflow.feedback_base.take();
     next.feedback_source = workflow.feedback_source.take();
     next.interactive = workflow.interactive.take();
@@ -1475,6 +1483,7 @@ pub(crate) async fn begin_merge_round(
         .await?
         .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
     let mut instruction = instruction.to_owned();
+    let mut draft_rejected = false;
     if let Some(draft) = current
         .review
         .draft
@@ -1483,10 +1492,15 @@ pub(crate) async fn begin_merge_round(
     {
         let verdict = store::review_at(task, &round.head, draft.rejection).await?;
         if !verdict.findings().is_empty() {
+            draft_rejected = true;
             instruction.push_str("\n\n");
             instruction.push_str(&findings_prompt(&round.head, verdict.findings()));
         }
     }
+    let prior_approved = !draft_rejected
+        && (matches!(&current.step, Step::Approved(head) if *head == round.head)
+            || (current.merge_round.is_some() && current.conflict_prior_approved)
+            || current.review_approval_id.is_some());
     let instruction = with_fixup(task, instruction, current.feedback_source.as_deref()).await?;
     let mut next = queue_with(
         &group,
@@ -1516,7 +1530,12 @@ pub(crate) async fn begin_merge_round(
         next.feedback_source = current.feedback_source;
         next.feedback_base = current.feedback_base;
     }
+    if draft_rejected {
+        next.review.rejected = Some(round.head.clone());
+        next.review.count = current.review.count;
+    }
     next.merge_round = Some(round);
+    next.conflict_prior_approved = prior_approved;
     next.conflict_implementer = Some(implementer);
     next.review.restore = current.review.draft.map(|draft| draft.head);
     next.interactive = current.interactive;
@@ -1626,6 +1645,7 @@ pub(crate) async fn finish_merge_round(task: i64, published: &Commit) -> HostRes
         return Ok(());
     }
     crate::conflict::complete(task, &round, published).await?;
+    workflow.conflict_prior_approved = false;
     workflow.conflict_implementer = None;
     store::save(task, &workflow).await
 }
@@ -3079,11 +3099,20 @@ impl Workflow {
         self.merge_round.is_some() || self.feedback_base.is_some()
     }
 
+    fn conflict_scope(&self) -> context::ConflictScope {
+        if self.conflict_prior_approved {
+            context::ConflictScope::PriorApproved
+        } else {
+            context::ConflictScope::Draft
+        }
+    }
+
     /// The commits a turn of this workflow's piece of work compares in its context.
     fn pins(&self) -> Pins<'_> {
         Pins {
             round: self.in_round(),
             merge_base: self.merge_round.as_ref().map(|round| &round.base),
+            conflict_scope: self.conflict_scope(),
             rejected: self.review.rejected.as_ref(),
             check: None,
         }
@@ -5048,24 +5077,42 @@ async fn review_instruction(
     task: i64,
     commit: &Commit,
     merge_round: Option<&MergeRound>,
+    conflict_scope: context::ConflictScope,
     fixup: Option<&str>,
 ) -> HostResult<String> {
     let instruction = format!("Independently review checked commit {}.", commit.as_str());
     let mut instruction = with_fixup(task, instruction, fixup).await?;
     if let Some(round) = merge_round {
-        let _ = write!(
-            instruction,
-            "\n\nThis commit resolves a merge conflict by merging the published head {} with the pinned base {} of {}. Compare against the incoming base ({}..{}) and the prior published head ({}..{}). Block only on defects introduced by this task, incorrect conflict resolution, or genuine interactions between this task and the incoming {} changes; do not block on pre-existing defects inherited unchanged from {}.",
-            round.head.as_str(),
-            round.base.as_str(),
-            round.base_branch,
-            round.base.as_str(),
-            commit.as_str(),
-            round.head.as_str(),
-            commit.as_str(),
-            round.base_branch,
-            round.base.as_str(),
-        );
+        if conflict_scope == context::ConflictScope::PriorApproved {
+            let _ = write!(
+                instruction,
+                "\n\nThis commit resolves a merge conflict by merging the already-approved head {} with the pinned base {} of {}. The prior head {} already passed review. Inspect only the conflict resolution and interactions with the incoming {} changes ({}..{}). Block only on incorrect or incomplete conflict resolution (such as dropping incoming {} or task changes), a defect introduced by the merge, or data loss/corruption, a security hole, or stopping live work outside this task. Do not reopen untouched code already approved in {}, and do not block on pre-existing defects inherited unchanged from {}.",
+                round.head.as_str(),
+                round.base.as_str(),
+                round.base_branch,
+                round.head.as_str(),
+                round.base_branch,
+                round.base.as_str(),
+                commit.as_str(),
+                round.base_branch,
+                round.head.as_str(),
+                round.base.as_str(),
+            );
+        } else {
+            let _ = write!(
+                instruction,
+                "\n\nThis commit resolves a merge conflict by merging the published head {} with the pinned base {} of {}. Compare against the incoming base ({}..{}) and the prior published head ({}..{}). Block only on defects introduced by this task, incorrect conflict resolution, or genuine interactions between this task and the incoming {} changes; do not block on pre-existing defects inherited unchanged from {}.",
+                round.head.as_str(),
+                round.base.as_str(),
+                round.base_branch,
+                round.base.as_str(),
+                commit.as_str(),
+                round.head.as_str(),
+                commit.as_str(),
+                round.base_branch,
+                round.base.as_str(),
+            );
+        }
     }
     Ok(instruction)
 }
@@ -5078,10 +5125,12 @@ async fn checked_delivery(
     check: &task_checks::Observation,
 ) -> HostResult<()> {
     let group = tasks::find(task).await?;
+    let conflict_scope = workflow.conflict_scope();
     let instruction = review_instruction(
         task,
         &commit,
         workflow.merge_round.as_ref(),
+        conflict_scope,
         workflow.feedback_source.as_deref(),
     )
     .await?;
@@ -5121,6 +5170,7 @@ async fn checked_delivery(
     let pins = Pins {
         round: fixup || workflow.merge_round.is_some(),
         merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
+        conflict_scope,
         rejected: review.rejected.as_ref(),
         check: Some(check),
     };
@@ -5134,6 +5184,7 @@ async fn checked_delivery(
     )
     .await?;
     next.merge_round = workflow.merge_round;
+    next.conflict_prior_approved = workflow.conflict_prior_approved;
     next.conflict_implementer = workflow.conflict_implementer;
     next.feedback_base = workflow.feedback_base;
     next.feedback_source = workflow.feedback_source;

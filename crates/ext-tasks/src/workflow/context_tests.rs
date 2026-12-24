@@ -252,6 +252,7 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
         context::Pins {
             round: false,
             merge_base: None,
+            conflict_scope: context::ConflictScope::Draft,
             rejected: Some(&rejected),
             check: None,
         },
@@ -686,12 +687,14 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
         context::Pins {
             round: false,
             merge_base: None,
+            conflict_scope: context::ConflictScope::Draft,
             rejected: Some(&rejected),
             check: Some(&current),
         },
         context::Pins {
             round: true,
             merge_base: None,
+            conflict_scope: context::ConflictScope::Draft,
             rejected: None,
             check: Some(&current),
         },
@@ -958,6 +961,7 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
         round: true,
         base: Some(commit(BASE)),
         merge_base: Some(incoming_base.clone()),
+        conflict_scope: context::ConflictScope::PriorApproved,
         candidate: Some(commit(CANDIDATE)),
         rejected: Some((
             commit(REJECTED),
@@ -983,18 +987,24 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
     );
     assert!(!rendered.contains("- Task diff:"), "{rendered}");
     assert!(
-        rendered_policy.contains("- Conflict review:"),
+        rendered_policy
+            .contains("- Conflict review: the prior published head already passed review."),
         "{rendered_policy}"
     );
     assert!(
-        rendered_policy.contains("scope task: incoming base..candidate"),
+        rendered_policy.contains("Do not reopen untouched code already approved in the prior head"),
         "{rendered_policy}"
     );
     assert!(
-        rendered_policy.contains("Do not block on pre-existing defects inherited unchanged"),
+        rendered_policy.contains("do not block on pre-existing defects inherited unchanged"),
         "{rendered_policy}"
     );
-    // Worst-case combined policy (passed command check + re-review + conflict review + Orbit review) stays within POLICY_LIMIT.
+    // Re-review forbids drip-feeding non-catastrophic pre-existing defects.
+    assert!(
+        !rendered_policy.contains("routine failure of an existing requirement"),
+        "{rendered_policy}"
+    );
+    // Worst-case combined policy (passed command check + re-review + post-approval conflict review + Orbit review) stays within POLICY_LIMIT.
     assert!(
         rendered_policy.contains("Never rerun a failed PR or merge-group check"),
         "ORBIT_REVIEW overflowed POLICY_LIMIT:\n{rendered_policy}"

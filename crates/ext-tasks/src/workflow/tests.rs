@@ -1718,6 +1718,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         same_failed_commit_streak: 0,
         setup_recoveries: None,
         merge_round: None,
+        conflict_prior_approved: false,
         feedback_base: None,
         feedback_source: None,
         conflict_implementer: None,
