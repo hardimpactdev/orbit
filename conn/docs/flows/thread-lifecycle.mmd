@@ -57,4 +57,24 @@ sequenceDiagram
     %%> - Records `executedModel`, terminal run status, and triggers parent wake-up if this thread is a delegated sub-agent
     %%> - A settled parent is not woken: the child's result is recorded on its task, and children that still run keep running
     %%> - If queued turns exist in `conn-engine`, the next queued run starts automatically
+    %%> - A run that ends on a settled thread closes all of the thread's provider sessions, so nothing that turn started survives. The next message starts or resumes a session
   end
+  Client->>Server: Settle thread<br/>thread.settle · thread.auto-settle
+  %%> Refusals:
+  %%> - A run is active, or a message the user queued still waits
+  Server->>Engine: Commit thread.settled<br/>watches · automatic runs · limit recovery
+  %%> What it does:
+  %%> - Ends pull request watches, cancels queued automatic runs and disarms limit recovery in the same commit
+  Engine->>Server: Disable bound schedules<br/>every scheduled task of the thread
+  %%> What it does:
+  %%> - Runs at once, beside the thread's other cleanup, so a slow provider does not hold it. Unsettling never enables a schedule again
+  %%> - Creating, binding or enabling a schedule for the thread waits for it, so an enable after an unsettle stays
+  Engine->>Provider: Close every provider session<br/>live and detached
+  %%> What it does:
+  %%> - Ends the session background work (monitors, wakeups, crons) that could wake the settled thread
+  Engine->>Server: Clean up the settled thread<br/>terminals · settle script
+  %%> What it does:
+  %%> - Closes its terminals and, for a new settlement, runs the project's settle script
+  %%> While the thread is settled:
+  %%> - Creating, binding or enabling a scheduled task for it fails with `ScheduledTaskError`
+  %%> - A message from the user still runs, and the thread stays settled

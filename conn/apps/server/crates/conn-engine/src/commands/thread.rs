@@ -162,7 +162,7 @@ fn archive_one(tx: &mut Tx<'_>, thread_id: &str) -> Outcome {
     }
     // T3's run end: a delegated child's task finalizes with its cancelled run.
     let mut effects = match &ended {
-        Some(run_id) => crate::families::on_run_end(tx, thread_id, run_id)?,
+        Some(run_id) => crate::families::deliver_run_end(tx, thread_id, run_id)?,
         None => vec![],
     };
     let now = tx.now().to_owned();

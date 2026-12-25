@@ -1810,6 +1810,47 @@ async fn a_rollback_admitted_while_a_run_waits_for_its_capture_rolls_it_back() {
     );
 }
 
+/// Stop on a settled thread, then the next message while the stopped run's capture waits for
+/// the busy checkout: the stopped turn's session closes before the new turn starts.
+#[tokio::test(flavor = "current_thread")]
+async fn a_settled_threads_stopped_session_closes_before_a_message_sent_during_the_capture() {
+    let db = TempDb::new("settled-stop-resend");
+    let repo = Repo::new("settled-stop-resend");
+    let (engine, provider) = open_repo(&db, &repo);
+    dispatch(&engine, create_in(&repo, "t1", "c1")).await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.settle", "commandId": "s1", "threadId": "t1"}),
+    )
+    .await;
+    let mut stream = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut stream).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut stream).await;
+    let held = engine.test_hold_workspace(&repo.root()).await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.stop", "commandId": "x1", "threadId": "t1"}),
+    )
+    .await;
+    until(&engine, |p| p["runs"][0]["status"] == "interrupted").await;
+    dispatch(&engine, message("t1", "c3", "hang")).await;
+    let p = projection(&engine, "t1").await;
+    assert_eq!(p["runs"][1]["status"], "starting", "behind the capture");
+    assert_eq!(count(&provider.sessions), 1);
+    assert_eq!(count(&provider.closed), 0);
+
+    drop(held);
+    until(&engine, |p| p["runs"][1]["status"] == "running").await;
+    assert_eq!(count(&provider.closed), 1, "the stopped turn's session");
+    assert_eq!(count(&provider.sessions), 2, "the new turn has its own");
+    let p = projection(&engine, "t1").await;
+    assert_eq!(p["thread"]["settledOverride"], "settled");
+}
+
 /// Admission asks the provider instance for its capabilities, as T3 does, not the stored
 /// session row (review finding 4.3): a provider that cannot roll back is refused with T3's
 /// reason, and nothing is sent to it.

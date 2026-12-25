@@ -376,6 +376,12 @@ pub trait EngineHost: Send + Sync {
         Box::pin(std::future::ready(Ok(())))
     }
 
+    /// A thread was settled; disable the scheduled tasks bound to it. An error is tried again as
+    /// [`Self::thread_closed`]'s is.
+    fn disable_schedules(&self, _thread_id: &str) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// A remote task of `thread_id` now owes its thread in a linked environment a stop.
     fn remote_task_changed(&self, _thread_id: &str, _task_id: &str) {}
 }
@@ -552,8 +558,9 @@ pub fn send_refusal(thread: &Value) -> Option<String> {
     })
 }
 
-/// Settled: the user is done with the thread, so only the user starts work in it.
-pub(crate) fn is_settled(thread: &Value) -> bool {
+/// Settled: the user is done with the thread, so only the user starts work in it, and no
+/// scheduled task bound to it is enabled. `thread` is a thread row or a projection's `thread`.
+pub fn is_settled(thread: &Value) -> bool {
     thread["settledOverride"] == "settled"
 }
 
@@ -586,6 +593,13 @@ pub trait Engine: Send + Sync {
         _settled_at: &'a str,
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(std::future::ready(Ok(true)))
+    }
+
+    /// Waits until every committed settle of `thread_id` disabled its scheduled tasks
+    /// ([`EngineHost::disable_schedules`]), so a task enabled after an unsettle stays enabled.
+    /// The caller holds nothing that disabling needs.
+    fn schedules_disabled<'a>(&'a self, _thread_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Whether a command already committed; retries must use its recorded target.

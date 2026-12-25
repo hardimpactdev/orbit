@@ -406,9 +406,35 @@ pub fn monitor_runs(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Called in the write that ends a run. Delivers what this thread's own children left pending
-/// while it ran, then publishes the thread's settled tasks to its parent.
+/// The close of a settled thread's provider sessions, for the write that ends its run: nothing
+/// the turn started survives it. The thread's effects run in order, so a run started after this
+/// write opens its own session. `None` while a run is active: its session stays until its end.
+pub(crate) fn close_settled(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Option<Effect>> {
+    let settled = tx
+        .thread(thread_id)?
+        .is_some_and(|thread| crate::is_settled(&thread));
+    Ok(
+        (settled && active_run(tx, thread_id)?.is_none()).then(|| Effect::CloseThreadSessions {
+            thread_id: thread_id.to_owned(),
+        }),
+    )
+}
+
+/// Called in the write that ends a run: [`close_settled`], then [`deliver_run_end`], which may
+/// start the next run.
 pub(crate) fn on_run_end(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    run_id: &str,
+) -> StoreResult<Vec<Effect>> {
+    let mut effects: Vec<Effect> = close_settled(tx, thread_id)?.into_iter().collect();
+    effects.extend(deliver_run_end(tx, thread_id, run_id)?);
+    Ok(effects)
+}
+
+/// Delivers what this thread's own children left pending while its run ran, then publishes the
+/// thread's settled tasks to its parent.
+pub(crate) fn deliver_run_end(
     tx: &mut Tx<'_>,
     thread_id: &str,
     run_id: &str,

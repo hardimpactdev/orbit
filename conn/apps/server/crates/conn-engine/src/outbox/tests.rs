@@ -135,6 +135,9 @@ fn every_effect_round_trips_under_its_effect_type() {
             thread_id: "t".into(),
             task_id: "x".into(),
         },
+        Effect::DisableSchedules {
+            thread_id: "t".into(),
+        },
         Effect::ThreadClosed {
             thread_id: "t".into(),
             reason: crate::ThreadClose::Deleted,

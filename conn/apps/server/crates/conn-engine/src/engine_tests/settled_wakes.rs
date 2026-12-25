@@ -169,8 +169,8 @@ async fn a_settled_thread_drops_a_provider_continuation() {
     dispatch(&engine, message("t1", "c2", "background")).await;
     let p = run_to_end(&engine, "t1", "run:t1:1").await;
     assert_eq!(p["runs"][0]["status"], "completed");
-    // The next turn's events follow the request on the session's stream, so its end proves
-    // the request was handled.
+    // The run's end closes its session, so the next turn runs in a new one, and the request
+    // the old session sent behind its turn starts no run between them.
     dispatch(&engine, message("t1", "c3", "hello")).await;
     let p = run_to_end(&engine, "t1", "run:t1:2").await;
     assert_eq!(

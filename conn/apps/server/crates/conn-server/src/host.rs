@@ -681,6 +681,20 @@ impl EngineHost for Host {
         }
     }
 
+    fn disable_schedules(&self, thread_id: &str) -> BoxFuture<'_, Result<(), String>> {
+        let tasks = self.features().and_then(|f| f.scheduled_tasks.clone());
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            let Some(tasks) = tasks else {
+                return Ok(());
+            };
+            tasks
+                .disable_for_thread(&thread_id)
+                .await
+                .map_err(|e| format!("disabling the thread's scheduled tasks: {e}"))
+        })
+    }
+
     fn thread_closed(
         &self,
         thread_id: &str,
@@ -2155,6 +2169,183 @@ mod tests {
             woke.is_ok(),
             "the held deletion reached the worktree cleanup"
         );
+
+        engine.shutdown().await;
+        host.terminals.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A settle, through the engine and the host, disables the thread's scheduled task and no
+    /// other thread's; the settled thread takes no new one, and an unsettle enables nothing.
+    /// None of it waits for a slow provider: a task enabled after the unsettle, while the
+    /// settle's session close still runs, stays enabled once that ends.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_settle_disables_the_threads_scheduled_tasks() {
+        use crate::services::scheduled::{
+            Config, EngineRunner, Failure, ScheduledTasks, TimeZone, UpsertInput,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("conn-settle-schedules-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = Arc::new(cleanup_host(&dir));
+        let root = dir.to_string_lossy().into_owned();
+        let project = conn_engine::SqliteEngine::project_id_for(&root);
+        let mut config = conn_engine::EngineConfig::new(dir.join("engine.sqlite"));
+        config.projects = vec![conn_engine::ProjectConfig {
+            title: "Project".into(),
+            workspace_root: root.clone(),
+        }];
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let provider = Arc::new(
+            conn_engine::fake::FakeProvider::new("claudeAgent").with_close_gate(gate.clone()),
+        );
+        config.providers = vec![provider.clone()];
+        config.host = Some(host.clone());
+        let engine = Arc::new(conn_engine::SqliteEngine::open(config).unwrap());
+        let tasks = ScheduledTasks::start(Config {
+            app: crate::laravel_app::boot_with_options(&dir, None, None)
+                .await
+                .unwrap(),
+            state_dir: dir.clone(),
+            clock: Arc::new(crate::services::clock::SystemClock),
+            zone: TimeZone::UTC,
+            runner: Arc::new(EngineRunner::new(engine.clone())),
+            secret_requests: None,
+            start_timer: false,
+        })
+        .await
+        .unwrap();
+        host.attach(EngineHooks {
+            features: crate::feature_ports::ServerFeatures {
+                scheduled_tasks: Some(tasks.clone()),
+                ..Default::default()
+            },
+            ..EngineHooks::default()
+        })
+        .unwrap();
+        let send = |command: serde_json::Value| {
+            let engine = engine.clone();
+            async move {
+                engine
+                    .dispatch(conn_contract::from_json(command).unwrap())
+                    .await
+                    .unwrap();
+            }
+        };
+        let task = |id: &str, thread: &str| -> UpsertInput {
+            serde_json::from_value(json!({
+                "id": id, "title": id, "prompt": id, "enabled": true,
+                "schedule": {"type": "interval", "everyMs": 86_400_000}, "projectId": project,
+                "threadId": thread, "workspaceStrategy": {"type": "root"},
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+                "runtimeMode": "auto", "interactionMode": "default",
+            }))
+            .unwrap()
+        };
+        for thread in ["settled", "other"] {
+            send(
+                json!({"type":"thread.create","commandId":format!("create-{thread}"),
+                "threadId":thread,"projectId":project,"title":thread,
+                "modelSelection":{"instanceId":"claudeAgent","model":"claude-haiku-5-5"},
+                "runtimeMode":"auto","interactionMode":"default","branch":null,
+                "worktreePath":null,"createdBy":"user","creationSource":"web"}),
+            )
+            .await;
+            tasks.upsert(task(thread, thread)).await.unwrap();
+        }
+        tasks.upsert(task("untouched", "settled")).await.unwrap();
+        send(
+            json!({"type":"message.dispatch","commandId":"send","threadId":"settled",
+            "messageId":"message","text":"hello","attachments":[],
+            "dispatchMode":{"type":"start_immediately"},"createdBy":"user",
+            "creationSource":"web"}),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let p = engine
+                    .get_thread_projection("settled".into())
+                    .await
+                    .unwrap();
+                if p["runs"][0]["status"] == "completed" {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run ends");
+        let enabled = |id: &'static str| {
+            let tasks = tasks.clone();
+            async move { tasks.find(id).await.unwrap().enabled }
+        };
+
+        send(json!({"type":"thread.settle","commandId":"settle","threadId":"settled"})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while enabled("settled").await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the settle disabled the task");
+        assert!(enabled("other").await);
+        let refused = tasks.set_enabled("settled", true).await.unwrap_err();
+        assert!(refused.message.contains("is settled"), "{refused}");
+        let refused = tasks.upsert(task("new", "settled")).await.unwrap_err();
+        assert!(
+            matches!(&refused, Failure::Task(e) if e.message.contains("is settled")),
+            "{refused}"
+        );
+
+        send(
+            json!({"type":"thread.unsettle","commandId":"unsettle","threadId":"settled",
+            "reason":"user"}),
+        )
+        .await;
+        assert!(!enabled("settled").await, "an unsettle enables nothing");
+        assert!(tasks.set_enabled("settled", true).await.unwrap().enabled);
+
+        // Settled and undone again, with the sessions of the first settle still closing: the
+        // enable follows at once and waits only for the settle's disable.
+        send(json!({"type":"thread.settle","commandId":"settle-2","threadId":"settled"})).await;
+        send(
+            json!({"type":"thread.unsettle","commandId":"unsettle-2","threadId":"settled",
+            "reason":"user"}),
+        )
+        .await;
+        assert!(tasks.set_enabled("settled", true).await.unwrap().enabled);
+        tasks.upsert(task("new", "settled")).await.unwrap();
+        assert_eq!(
+            provider.closed.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first settle's close started"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                host.settlement_wake.notified()
+            )
+            .await
+            .is_err(),
+            "and still holds the thread's other cleanup"
+        );
+        gate.add_permits(1);
+        // The host's cleanup is the last effect of each settle.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            host.settlement_wake.notified(),
+        )
+        .await
+        .expect("the held close ends");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        for (id, expected) in [
+            ("settled", true),
+            ("new", true),
+            ("other", true),
+            ("untouched", false),
+        ] {
+            assert_eq!(enabled(id).await, expected, "{id}");
+        }
 
         engine.shutdown().await;
         host.terminals.shutdown().await;

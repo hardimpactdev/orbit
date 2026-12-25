@@ -8,7 +8,8 @@
 //! generation apart from the thread's other work (`claimableCandidatePredicate`); so does
 //! [`Lane::Title`]. [`Lane::Free`] is ours: a Stop's `AbandonStart` must reach the provider while
 //! the start it abandons still runs, where T3 signals the running effect's cancellation instead,
-//! and `RemoteTaskChanged` only wakes a follower.
+//! `RemoteTaskChanged` only wakes a follower, and `DisableSchedules` must not wait for a settled
+//! thread's sessions to close.
 //!
 //! What a server process left `pending` or `running` when it stopped is reconciled at the next
 //! start (`reconcileAfterProcessLoss`): see [`PROCESS_BOUND`].
@@ -99,6 +100,9 @@ pub(crate) const PROCESS_BOUND: [&str; 9] = [
     "provider-session.apply-model-selection",
 ];
 
+/// [`Effect::DisableSchedules`]'s `effect_type`.
+const DISABLE_SCHEDULES: &str = "thread.disable-schedules";
+
 impl Effect {
     /// The row's `effect_type`: T3's name where T3 has the effect.
     pub(crate) fn effect_type(&self) -> &'static str {
@@ -118,6 +122,7 @@ impl Effect {
             Self::ApplyModelSelection { .. } => "provider-session.apply-model-selection",
             Self::CleanupAttachments { .. } => "attachment.cleanup",
             Self::RemoteTaskChanged { .. } => "delegated-task.remote-changed",
+            Self::DisableSchedules { .. } => DISABLE_SCHEDULES,
             Self::ThreadClosed { .. } => "thread.closed",
             Self::GenerateTitle { .. } => "thread-title.generate",
         }
@@ -140,6 +145,7 @@ impl Effect {
             | Self::ApplyModelSelection { thread_id, .. }
             | Self::CleanupAttachments { thread_id, .. }
             | Self::RemoteTaskChanged { thread_id, .. }
+            | Self::DisableSchedules { thread_id }
             | Self::ThreadClosed { thread_id, .. }
             | Self::GenerateTitle { thread_id, .. } => thread_id,
         }
@@ -148,7 +154,9 @@ impl Effect {
     pub(crate) fn outbox_lane(&self) -> Lane {
         match self {
             Self::GenerateTitle { .. } => Lane::Title,
-            Self::AbandonStart { .. } | Self::RemoteTaskChanged { .. } => Lane::Free,
+            Self::AbandonStart { .. }
+            | Self::RemoteTaskChanged { .. }
+            | Self::DisableSchedules { .. } => Lane::Free,
             _ => Lane::Thread,
         }
     }
@@ -375,6 +383,19 @@ impl Tx<'_> {
 }
 
 impl Store {
+    /// Whether a settle of the thread still has its scheduled tasks to disable.
+    pub(crate) fn disabling_schedules(&self, thread_id: &str) -> StoreResult<bool> {
+        self.raw()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM effect_outbox
+                 WHERE thread_id = ?1 AND lane = 'free' AND status IN ('pending', 'running')
+                   AND effect_type = ?2)",
+                [thread_id, DISABLE_SCHEDULES],
+                |row| row.get(0),
+            )
+            .map_err(err)
+    }
+
     fn now_iso(&self) -> String {
         conn_support::time::iso_from_ms(self.now_millis())
     }

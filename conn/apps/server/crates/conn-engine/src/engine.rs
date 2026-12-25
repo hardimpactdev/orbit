@@ -204,6 +204,9 @@ pub struct SqliteEngine {
 
 /// T3's `maxAttempts` for an effect, here for the host's cleanup of a closed thread.
 const CLOSE_ATTEMPTS: u32 = 5;
+/// How long an enable waits for an earlier settle to disable the thread's scheduled tasks: longer
+/// than all of the host's tries take.
+const DISABLE_WAIT: Duration = Duration::from_secs(10);
 
 /// Why an `existing_worktree` launch is refused: its path is not one of the project's git
 /// worktrees.
@@ -376,6 +379,8 @@ pub(crate) struct Inner {
     pub(crate) idle_session: IdleTimeout,
     /// Raised when outbox rows may be claimable (`outbox.rs`); the effect worker waits on it.
     pub(crate) effects_wake: Arc<tokio::sync::Notify>,
+    /// Notified after each effect's row settles ([`Inner::schedules_disabled`]).
+    pub(crate) effect_settled: tokio::sync::Notify,
     /// The effect worker started ([`Inner::ensure_effect_worker`]).
     pub(crate) effect_worker: std::sync::atomic::AtomicBool,
     /// [`EngineConfig::hold_effects`], until [`SqliteEngine::start_effects`].
@@ -683,6 +688,7 @@ impl SqliteEngine {
                 clock: config.clock.clone(),
                 idle_session: config.idle_session,
                 effects_wake,
+                effect_settled: tokio::sync::Notify::new(),
                 effect_worker: std::sync::atomic::AtomicBool::new(false),
                 effects_held: std::sync::atomic::AtomicBool::new(config.hold_effects),
                 engine_dropped,
@@ -2054,7 +2060,18 @@ impl Inner {
                 ) {
                     self.drop_kept_tools(|thread, _| thread == thread_id);
                 }
-                return EffectSettlement::Settle(self.close_on_host(&thread_id, reason).await);
+                return EffectSettlement::Settle(
+                    self.on_host(&thread_id, |host| {
+                        host.thread_closed(&thread_id, reason.clone())
+                    })
+                    .await,
+                );
+            }
+            Effect::DisableSchedules { thread_id } => {
+                return EffectSettlement::Settle(
+                    self.on_host(&thread_id, |host| host.disable_schedules(&thread_id))
+                        .await,
+                );
             }
             Effect::GenerateTitle {
                 thread_id,
@@ -2065,20 +2082,42 @@ impl Inner {
         EffectSettlement::Settle(Ok(()))
     }
 
-    /// The host's cleanup of a closed thread, tried again with T3's effect backoff (100 ms,
+    /// Waits until no settle of the thread still has its scheduled tasks to disable.
+    async fn schedules_disabled(&self, thread_id: &str) -> Result<(), String> {
+        let applied = async {
+            loop {
+                let mut settled = std::pin::pin!(self.effect_settled.notified());
+                // Listens before the read, so a row that settles after it is not missed.
+                settled.as_mut().enable();
+                let thread = thread_id.to_owned();
+                if !self
+                    .db(move |store| store.disabling_schedules(&thread))
+                    .await?
+                {
+                    return Ok(());
+                }
+                settled.await;
+            }
+        };
+        tokio::time::timeout(DISABLE_WAIT, applied)
+            .await
+            .unwrap_or_else(|_| Err("the thread's settlement is still being applied".into()))
+    }
+
+    /// The host's cleanup of a closed or settled thread, tried again with T3's effect backoff (100 ms,
     /// doubling) up to [`CLOSE_ATTEMPTS`] times (`maxAttempts`); the last error is the
     /// effect's.
-    async fn close_on_host(
+    async fn on_host(
         &self,
         thread_id: &str,
-        reason: crate::ThreadClose,
+        cleanup: impl for<'a> Fn(&'a dyn crate::EngineHost) -> crate::BoxFuture<'a, Result<(), String>>,
     ) -> Result<(), String> {
         let Some(host) = &self.host else {
             return Ok(());
         };
         let mut attempt = 1;
         loop {
-            match host.thread_closed(thread_id, reason.clone()).await {
+            match cleanup(host.as_ref()).await {
                 Ok(()) => return Ok(()),
                 Err(e) if attempt < CLOSE_ATTEMPTS => {
                     eprintln!("conn-engine: closing {thread_id} on the host failed: {e}");
@@ -3045,6 +3084,10 @@ fn projection_error(
 }
 
 impl Engine for SqliteEngine {
+    fn schedules_disabled<'a>(&'a self, thread_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.inner.schedules_disabled(thread_id))
+    }
+
     fn create_thread_in_folder(
         &self,
         command: Command,

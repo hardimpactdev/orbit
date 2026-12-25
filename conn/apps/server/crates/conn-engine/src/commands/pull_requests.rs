@@ -177,9 +177,7 @@ fn same_folder(thread: &Value, expected: &Value) -> bool {
 }
 
 fn is_settled_or_archived(thread: &Value) -> bool {
-    thread["settledOverride"] == "settled"
-        || !is_null(thread, "settledAt")
-        || !is_null(thread, "archivedAt")
+    crate::is_settled(thread) || !is_null(thread, "settledAt") || !is_null(thread, "archivedAt")
 }
 
 /// `thread.pull-request.watch`: starts or stops a watch (`PullRequestWatchService`, the client).

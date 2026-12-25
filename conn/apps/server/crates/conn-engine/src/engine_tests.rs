@@ -1131,6 +1131,128 @@ async fn auto_settle_rechecks_the_thread_against_its_snapshot() {
     );
 }
 
+/// A settle, the user's or the sweep's, ends every provider session of its thread: the current
+/// one and one a fresh schedule moved aside while its background work ran. Another thread's
+/// session stays, a second settle closes nothing more, and a refused settle closes nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_settle_closes_the_threads_live_and_detached_sessions() {
+    const CLOSE: &str = "provider-session.detach-thread";
+    for kind in ["thread.settle", "thread.auto-settle"] {
+        let db = TempDb::new("settle-sessions");
+        let (engine, provider) = open(&db);
+        let settle = |id: &str| {
+            json!({"type": kind, "commandId": id, "threadId": "t1",
+                "snapshotAt": "2100-01-01T00:00:00.000Z"})
+        };
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(&engine, create("t2", "c2")).await;
+        dispatch(&engine, message("t2", "c3", "background-hold")).await;
+        run_to_end(&engine, "t2", "run:t2:1").await;
+        let fire = |command: &str, text: &str| {
+            fresh_message(
+                "t1",
+                command,
+                text,
+                json!({"scheduledTaskId": "task:busy", "dispatchMode": {"type": "queue_after_active"}}),
+            )
+        };
+        dispatch(&engine, fire("c4", "background-hold")).await;
+        run_to_end(&engine, "t1", "run:t1:1").await;
+        let mut thread = engine
+            .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut thread).await;
+        dispatch(&engine, fire("c5", "hang")).await;
+        until_provider_turn(&mut thread).await;
+        assert_eq!(count(&provider.sessions), 3, "{kind}");
+
+        let refused = rejection(&engine, settle("s1")).await;
+        assert!(refused.contains("is still running"), "{kind}: {refused}");
+        assert!(outbox_statuses(&db, CLOSE).is_empty(), "{kind}");
+        dispatch(
+            &engine,
+            json!({"type": "thread.stop", "commandId": "x1", "threadId": "t1"}),
+        )
+        .await;
+        until_run_ends(&mut thread).await;
+        assert!(outbox_statuses(&db, CLOSE).is_empty(), "{kind}");
+        assert_eq!(count(&provider.closed), 0, "{kind}");
+
+        dispatch(&engine, settle("s2")).await;
+        assert_eq!(settled_statuses(&db, CLOSE).await, ["succeeded"], "{kind}");
+        assert_eq!(count(&provider.closed), 2, "{kind}: live and detached");
+        assert!(engine.inner().live_thread("t1").is_none(), "{kind}");
+        assert!(engine.inner().live_thread("t2").is_some(), "{kind}");
+
+        dispatch(
+            &engine,
+            json!({"type": "thread.settle", "commandId": "s3", "threadId": "t1"}),
+        )
+        .await;
+        assert_eq!(
+            settled_statuses(&db, CLOSE).await,
+            ["succeeded", "succeeded"],
+            "{kind}"
+        );
+        assert_eq!(count(&provider.closed), 2, "{kind}: nothing left to close");
+    }
+}
+
+/// A person's message to a settled thread runs and leaves it settled. The run's end closes the
+/// session with the background work the turn started, and the next message starts normally. A
+/// run that ends on an unsettled thread keeps its session.
+#[tokio::test(flavor = "current_thread")]
+async fn a_run_that_ends_on_a_settled_thread_closes_its_sessions() {
+    const CLOSE: &str = "provider-session.detach-thread";
+    let db = TempDb::new("settled-turn-end");
+    let (engine, provider) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    dispatch(&engine, message("t1", "c2", "background-hold")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    assert!(outbox_statuses(&db, CLOSE).is_empty(), "not settled");
+    assert_eq!(count(&provider.closed), 0);
+
+    dispatch(
+        &engine,
+        json!({"type": "thread.settle", "commandId": "s1", "threadId": "t1"}),
+    )
+    .await;
+    for (turn, command) in [(2, "c3"), (3, "c4")] {
+        dispatch(&engine, message("t1", command, "background-hold")).await;
+        let p = run_to_end(&engine, "t1", &format!("run:t1:{turn}")).await;
+        assert_eq!(p["runs"][turn - 1]["status"], "completed");
+        assert_eq!(p["thread"]["settledOverride"], "settled");
+        assert_eq!(
+            settled_statuses(&db, CLOSE).await,
+            vec!["succeeded"; turn],
+            "the settle's close and one per run"
+        );
+        assert_eq!(count(&provider.sessions), turn);
+        assert_eq!(count(&provider.closed), turn);
+    }
+
+    // An ended run's checkpoint can commit after the next run started: that run's session
+    // stays open until its own end.
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c5", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    let effects = engine
+        .inner()
+        .db(|store| {
+            let mut tx = store.tx().unwrap();
+            let effects = crate::families::on_run_end(&mut tx, "t1", "run:t1:3").unwrap();
+            tx.rollback();
+            effects.len()
+        })
+        .await;
+    assert_eq!(effects, 0);
+}
+
 /// A settle sent for a run that is no longer the thread's latest is refused, as T3's
 /// (`expectedLatestRunId`, every run by ordinal); a thread with no run has none to match.
 #[tokio::test(flavor = "current_thread")]

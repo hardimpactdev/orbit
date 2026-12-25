@@ -106,14 +106,24 @@ pub(super) fn thread_settle(tx: &mut Tx<'_>, command: Value) -> Outcome {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    Ok(vec![Effect::ThreadClosed {
-        thread_id,
-        reason: if again {
-            crate::ThreadClose::SettledAgain { settled_at }
-        } else {
-            crate::ThreadClose::Settled { settled_at }
+    // A session's background work (a monitor, a wakeup, a cron) holds it open with no time
+    // limit and could wake the settled thread, so the sessions close here.
+    Ok(vec![
+        Effect::DisableSchedules {
+            thread_id: thread_id.clone(),
         },
-    }])
+        Effect::CloseThreadSessions {
+            thread_id: thread_id.clone(),
+        },
+        Effect::ThreadClosed {
+            thread_id,
+            reason: if again {
+                crate::ThreadClose::SettledAgain { settled_at }
+            } else {
+                crate::ThreadClose::Settled { settled_at }
+            },
+        },
+    ])
 }
 
 /// `thread.unsettle` as `Orchestrator.ts`. An undo of a settle sends `restoreUnsettledAt`, the

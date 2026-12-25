@@ -706,10 +706,14 @@ impl Inner {
                 // admitted meanwhile runs after it and sees the run completed. The capture ends
                 // the run's end.
                 let effects = if captured {
-                    vec![crate::commands::Effect::CaptureCheckpoint {
+                    let mut effects = vec![crate::commands::Effect::CaptureCheckpoint {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
-                    }]
+                    }];
+                    // A stopped run is over now, so the next message can start its run before
+                    // the capture ends: a settled thread's sessions close ahead of that start.
+                    effects.extend(crate::families::close_settled(tx, &thread_id)?);
+                    effects
                 } else {
                     let mut effects = crate::families::on_run_end(tx, &thread_id, &run_id)?;
                     if status == "completed" {
@@ -4646,7 +4650,8 @@ impl Inner {
         }
     }
 
-    /// Force stop and deletion: the thread's session and every one a fresh run moved aside.
+    /// Force stop, deletion and settlement: the thread's session and every one a fresh run
+    /// moved aside.
     pub(crate) async fn close_thread_sessions(self: &Arc<Self>, thread_id: &str) {
         self.close_session(thread_id).await;
         let detached: Vec<(String, Arc<LiveThread>)> = lock(&self.detached)
