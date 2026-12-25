@@ -474,7 +474,7 @@ async fn a_worktree_childs_setup_script_runs_once_in_its_worktree() {
     let mut f = fixture_with_host("delegate-worktree-once", Some(host.clone()));
     let _terminals = with_terminals(&mut f);
     let root = git_project(&f).await;
-    set_setup_script(&f, "once", "pwd -P >> \"$T3CODE_PROJECT_ROOT/.ran\"", false).await;
+    set_setup_script(&f, "once", "pwd -P >> \"$CONN_PROJECT_ROOT/.ran\"", false).await;
     let (_, caller) = running_parent(&f).await;
     let mut agent = Client::open(&f.service, caller).await;
     let task = agent
@@ -509,7 +509,7 @@ async fn a_worktree_childs_setup_script_runs_once_in_its_worktree() {
 }
 
 /// A blocking script that waits for `.gate` in the project root, then exits with its contents.
-const HELD_SCRIPT: &str = "while [ ! -f \"$T3CODE_PROJECT_ROOT/.gate\" ]; do sleep 0.05; done; exit \"$(cat \"$T3CODE_PROJECT_ROOT/.gate\")\"";
+const HELD_SCRIPT: &str = "while [ ! -f \"$CONN_PROJECT_ROOT/.gate\" ]; do sleep 0.05; done; exit \"$(cat \"$CONN_PROJECT_ROOT/.gate\")\"";
 
 /// Gives the fixture a real terminal service, so project scripts run in a shell.
 fn with_terminals(f: &mut Fixture) -> conn_terminal::TerminalManager {

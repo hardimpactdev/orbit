@@ -25,14 +25,14 @@ every command.
 
 | Flag or variable                            | Default                                                | Meaning                                                            |
 | ------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------ |
-| `--host`, `--port` (`T3CODE_HOST`, `_PORT`) | `127.0.0.1`, first free from 3773                      | Listen address; `--listen <host:port>` sets both                   |
-| `--base-dir` (`T3CODE_HOME`)                | `~/.t3`                                                | T3 home; state lives in `<home>/userdata`, shared with T3's format |
-| `--state-dir`                               | `<home>/userdata`                                      | The state directory itself (`$CONN_SERVER_HOME` still works)       |
+| `--host`, `--port` (`CONN_HOST`, `_PORT`)   | `127.0.0.1`, first free from 3773                      | Listen address; `--listen <host:port>` sets both                   |
+| `--base-dir` (`CONN_HOME`)                  | `~/.conn`                                              | Conn home; state lives in `<home>/userdata`                        |
+| `--state-dir`                               | `<home>/userdata`                                      | The state directory itself                                         |
 | `<dir>`, `--auto-bootstrap-project-from-cwd` | the current folder in the short form; none with `serve` | The served folder, offered as a project                            |
 | `--label <name>`                            | the host name                                          | Environment label in clients                                       |
 | `--mode desktop`, `--bootstrap-fd <fd>`     | web                                                    | Conn desktop's start: reads its bootstrap line, accepts its token  |
 
-The default home is `~/.t3`, the T3 server's. To try the server next to a running T3 server,
+The default home is `~/.conn`. To try the server next to a running one,
 always pass `--base-dir` or `--state-dir` with a folder of its own.
 
 At start it takes the home's ownership lock (exit 78 when another server holds it), prints the
@@ -122,9 +122,9 @@ CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-
 | Canary (last)       | `node tools/canary.mjs verify` (set up before the first check) | No check read a decoy file of the home, changed the home, let a marker variable or file reach any output or written file, ran a provider or host CLI, or connected outside loopback; no passwd home lookup in our code |
 
 **The canary.** `tools/check.sh` runs every check with a decoy HOME (marker files where
-`~/.claude`, `~/.codex`, `~/.grok`, `~/.config/gh`, `~/.gitconfig`, `~/.netrc` and `~/.t3` would
+`~/.claude`, `~/.codex`, `~/.grok`, `~/.config/gh`, `~/.gitconfig`, `~/.netrc` and `~/.conn` would
 be; the credential files mode 000), marker values in `ANTHROPIC_*`, `OPENAI_API_KEY`,
-`CODEX_HOME`, `XAI_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `T3CODE_HOME` and
+`CODEX_HOME`, `XAI_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `CONN_HOME` and
 `CONN_CANARY`, a stand-in `SHELL`, and a `TMPDIR` that the canary scans twice a second. Cargo
 and rustup keep their real folders (`CARGO_HOME`, `RUSTUP_HOME`), and cargo runs without the
 global git configuration. Reads are seen by access time (a self-test fails the check on a

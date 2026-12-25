@@ -46,7 +46,7 @@ usage:
 
 A repeated --scope, or --scopes <list>, replaces the default scopes. thread --wait exits 1
 when the run fails and 2 when it waits for an answer.
-Every command takes --base-dir (or $T3CODE_HOME, default ~/.t3) or --state-dir.
+Every command takes --base-dir (or $CONN_HOME, default ~/.conn) or --state-dir.
 --session-idle-timeout (or $CONN_SESSION_IDLE_TIMEOUT): minutes before an idle provider
 session and its process close; 0 keeps them open. Default 2 for native-resumable sessions and 30 for other sessions.
 --sdk-host (or $CONN_SDK_HOST): the SDK host that runs Claude's Agent SDK, a single executable or
@@ -61,7 +61,7 @@ CONN_SERVER_INERT=1 serves a rehearsal copy of a state folder: it imports and an
 no agent (no providers, no run recovery, no scheduled tasks, no task followers or PR sweeps).
 Systemd socket activation: when LISTEN_PID matches this process and LISTEN_FDS>=1 on Linux, serves
 on the inherited TCP listener fd instead of binding a new socket.
-Environment: T3CODE_HOME, T3CODE_PORT, T3CODE_HOST, CONN_SERVER_BROWSER_PATH,
+Environment: CONN_HOME, CONN_PORT, CONN_HOST, CONN_SERVER_BROWSER_PATH,
 CONN_SERVER_INERT, LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES.";
 
 pub const DEFAULT_PORT: u16 = 3773;
@@ -468,9 +468,9 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
         None => {
             let host = args
                 .value("--host")
-                .or_else(|| env("T3CODE_HOST"))
+                .or_else(|| env("CONN_HOST"))
                 .unwrap_or_else(|| "127.0.0.1".into());
-            let port = match args.value("--port").or_else(|| env("T3CODE_PORT")) {
+            let port = match args.value("--port").or_else(|| env("CONN_PORT")) {
                 Some(port) => port.parse().map_err(|_| format!("invalid port `{port}`"))?,
                 None => free_port(&host, DEFAULT_PORT),
             };

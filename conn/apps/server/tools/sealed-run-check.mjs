@@ -74,7 +74,7 @@ for (const name of HOST_CLIS) {
 const shell = NodePath.join(root, "decoy-shell");
 NodeFS.writeFileSync(shell, "#!/bin/sh\nexec /bin/sh \"$@\"\n", { mode: 0o755 });
 
-const MARKERS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_HOME", "GH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "T3CODE_HOME", "SEALED_RUN_MARKER"];
+const MARKERS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_HOME", "GH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CONN_HOME", "SEALED_RUN_MARKER"];
 const cargoHome = process.env.CARGO_HOME ?? NodePath.join(NodeOS.homedir(), ".cargo");
 const rustupHome = process.env.RUSTUP_HOME ?? NodePath.join(NodeOS.homedir(), ".rustup");
 const outer = Object.fromEntries(

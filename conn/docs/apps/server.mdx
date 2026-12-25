@@ -40,7 +40,7 @@ Conn Server is designed around running **one server per Mac host or per Orbit co
 
 ## State directory layout
 
-The default state directory matches `~/.t3` (override with `--state-dir <path>`). Every test, script, and manual development run passes a disposable `--state-dir`:
+The default state directory matches `~/.conn` (override with `--state-dir <path>`). Every test, script, and manual development run passes a disposable `--state-dir`:
 
 ```text
 <state-dir>/
@@ -65,7 +65,7 @@ Settled threads older than 14 days are stubbed automatically (leaving raw provid
 
 ## Safety: sealed runs and the canary check
 
-Running tests or scripts must never touch a developer's real `~/.t3`, provider logins, `~/.gitconfig`, or external network:
+Running tests or scripts must never touch a developer's real `~/.conn`, provider logins, `~/.gitconfig`, or external network:
 
 - **Sealed cargo runner:** `apps/server/.cargo/config.toml` runs every test, example, and `cargo run` binary through `tools/cargo-runner` with a throwaway `HOME`, an allow-listed `PATH` excluding provider and host CLIs, and `conn_support::spawn_guard` blocking unexpected subprocesses. Opt out manually only with `CONN_UNSEALED=1` (refused by `tools/check.sh` and CI).
 - **Canary check (`tools/canary.mjs`):** Runs at the end of `tools/check.sh` with a decoy `HOME`, marker env vars, stand-in `SHELL`, marker executables first on `PATH`, and `CONN_NETWORK_LOG`. It fails if any test reads or mutates the decoy home, leaks a marker, invokes a host/provider CLI, or connects outside loopback.

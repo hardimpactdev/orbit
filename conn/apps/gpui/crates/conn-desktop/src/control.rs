@@ -1297,7 +1297,7 @@ mod tests {
     #[test]
     fn resolves_control_socket_address_matching_conn_hash() {
         let addr = resolve_control_socket_address(
-            Path::new("/Users/nick/.t3/userdata"),
+            Path::new("/Users/nick/.conn/userdata"),
             Path::new("/tmp"),
             Some(501),
         );
@@ -1308,7 +1308,7 @@ mod tests {
 
         let long_tmp = PathBuf::from(format!("/{}", "a".repeat(95)));
         let fallback = resolve_control_socket_address(
-            Path::new("/Users/nick/.t3/userdata"),
+            Path::new("/Users/nick/.conn/userdata"),
             &long_tmp,
             Some(501),
         );

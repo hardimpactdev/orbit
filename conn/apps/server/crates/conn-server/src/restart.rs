@@ -10,6 +10,9 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// The systemd unit that runs the server on Linux.
+const UNIT: &str = "conn-server.service";
+
 #[derive(Debug)]
 pub struct Restart {
     available: bool,
@@ -43,7 +46,7 @@ impl Restart {
             std::fs::File::open("/proc/self/cgroup")
                 .and_then(|f| f.take(64 * 1024).read_to_string(&mut text))
                 .is_ok()
-                && text.lines().any(|line| line.ends_with("/t3.service"))
+                && owned_by_unit(&text)
         })
         .await
         .unwrap_or(false);
@@ -53,12 +56,7 @@ impl Restart {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::process::Command::new("systemctl")
-                .args([
-                    "show",
-                    "t3.service",
-                    "--property=MainPID,Restart",
-                    "--no-pager",
-                ])
+                .args(["show", UNIT, "--property=MainPID,Restart", "--no-pager"])
                 .env_clear()
                 .env(
                     "PATH",
@@ -109,6 +107,13 @@ impl Restart {
     }
 }
 
+/// Whether `/proc/self/cgroup` puts this process in the server's unit.
+fn owned_by_unit(cgroup: &str) -> bool {
+    cgroup
+        .lines()
+        .any(|line| line.rsplit_once('/').is_some_and(|(_, unit)| unit == UNIT))
+}
+
 fn supervised(properties: &str, pid: u32) -> bool {
     let fields: Vec<_> = properties
         .lines()
@@ -125,6 +130,18 @@ fn supervised(properties: &str, pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_conn_server_unit_owns_the_process() {
+        assert!(owned_by_unit("0::/system.slice/conn-server.service\n"));
+        for other in [
+            "0::/system.slice/t3.service",
+            "0::/system.slice/my-conn-server.service",
+            "0::/system.slice/conn-server.service/child",
+            "0::/user.slice/session-1.scope",
+        ] {
+            assert!(!owned_by_unit(other), "{other}");
+        }
+    }
     #[test]
     fn only_the_own_supervised_process_can_restart() {
         assert!(supervised("MainPID=42\nRestart=always\n", 42));

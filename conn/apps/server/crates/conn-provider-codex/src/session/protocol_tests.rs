@@ -62,11 +62,11 @@ async fn workspace_mcp_and_delegated_start_receive_their_own_thread_identity() {
         .collect();
     for (start, id) in starts.iter().zip(["t1", "thread:delegated-task:abc"]) {
         let config = &start["params"]["config"];
-        assert_eq!(config["mcp_servers.local.env.T3CODE_THREAD_ID"], id);
-        assert!(config.get("mcp_servers.web.env.T3CODE_THREAD_ID").is_none());
+        assert_eq!(config["mcp_servers.local.env.CONN_THREAD_ID"], id);
+        assert!(config.get("mcp_servers.web.env.CONN_THREAD_ID").is_none());
         assert!(
             config
-                .get("mcp_servers.ignored.name.env.T3CODE_THREAD_ID")
+                .get("mcp_servers.ignored.name.env.CONN_THREAD_ID")
                 .is_none()
         );
     }

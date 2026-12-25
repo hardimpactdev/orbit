@@ -493,11 +493,11 @@ fn redact_tool_error(value: &mut Value, token: &str) {
 /// Runs a single call with the current ACP thread's MCP session credential.
 pub fn acp_mcp_call(args: &[String]) -> i32 {
     let (Ok(endpoint), Some(authorization)) = (
-        std::env::var("T3_ACP_MCP_ENDPOINT"),
+        std::env::var("CONN_ACP_MCP_ENDPOINT"),
         crate::acp_mcp_bridge::authorization_from_env(),
     ) else {
         eprintln!(
-            "acp-mcp-call requires T3_ACP_MCP_ENDPOINT and a valid CONN_ACP_MCP_AUTHORIZATION or T3_ACP_MCP_AUTHORIZATION."
+            "acp-mcp-call requires CONN_ACP_MCP_ENDPOINT and a valid CONN_ACP_MCP_AUTHORIZATION."
         );
         return 2;
     };
@@ -1847,7 +1847,10 @@ mod tests {
 
     #[test]
     fn the_base_dir_is_the_home_above_userdata() {
-        assert_eq!(base_dir(Path::new("/h/.t3/userdata")), Path::new("/h/.t3"));
+        assert_eq!(
+            base_dir(Path::new("/h/.conn/userdata")),
+            Path::new("/h/.conn")
+        );
         assert_eq!(base_dir(Path::new("/tmp/state")), Path::new("/tmp/state"));
     }
 

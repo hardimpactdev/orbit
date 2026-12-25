@@ -75,7 +75,7 @@ The SDK turns the query options into CLI arguments, environment and `initialize`
 - **Environment:** the host environment, `CLAUDE_CODE_ENTRYPOINT=t3-code` (or the user's or
   managed settings' `env.CLAUDE_CODE_ENTRYPOINT`), the parent Claude session's variables and
   `ELECTRON_RUN_AS_NODE` removed, the instance's own env, `CLAUDE_CONFIG_DIR` for `homePath`,
-  `MCP_CONNECTION_NONBLOCKING=0` on resume, `T3CODE_THREAD_ID`. The SDK adds its own.
+  `MCP_CONNECTION_NONBLOCKING=0` on resume, `CONN_THREAD_ID`. The SDK adds its own.
 - **Bypass downgrade:** when bypass is asked, the SDK's `resolveSettings` plus the home's and
   remote settings decide; settings that forbid bypass give `auto` (or `default`), as T3.
 - **Interrupt:** as `interruptTurn`: the SDK's `interrupt` (at most 10 s), then `close` (the

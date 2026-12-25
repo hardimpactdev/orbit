@@ -2,7 +2,7 @@
 // check `orbit-flow.mjs`: read a waiting run's question, or stop
 // that run, through the server's own WebSocket RPC.
 //
-// 1. `$HOME/.t3/userdata/server-runtime.json` names the origin.
+// 1. `$HOME/.conn/userdata/server-runtime.json` names the origin.
 // 2. `t3 auth session issue --scope orchestration:read [--scope orchestration:operate]
 //    --ttl 1m --label "orbit copy turn" --json` issues the session; `sessionId` and `token`
 //    come from its JSON.
@@ -48,7 +48,7 @@ const stoppable = (seen) =>
 export async function copyRpc(side, command, threadId, runId, stored) {
   const deadline = Date.now() + 42_000;
   const left = () => Math.max(0, deadline - Date.now());
-  const runtimeFile = NodePath.join(side.env.HOME, ".t3", "userdata", "server-runtime.json");
+  const runtimeFile = NodePath.join(side.env.HOME, ".conn", "userdata", "server-runtime.json");
   const origin = JSON.parse(NodeFS.readFileSync(runtimeFile, "utf8")).origin;
   const scopes = command === "read" ? ["orchestration:read"] : ["orchestration:read", "orchestration:operate"];
   let issued = null;

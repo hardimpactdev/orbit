@@ -36,7 +36,7 @@ fn ceil_div(value: u64, divisor: u64) -> u64 {
     value.div_ceil(divisor)
 }
 
-/// `T3CODE_CONTEXT_HANDOFF_TOKEN_CAP`, clamped to 1,024..64,000 (`handoffTokenCapConfig`).
+/// `CONN_CONTEXT_HANDOFF_TOKEN_CAP`, clamped to 1,024..64,000 (`handoffTokenCapConfig`).
 pub(crate) fn token_cap(value: Option<&str>) -> u64 {
     value
         .and_then(|text| text.parse::<i64>().ok())

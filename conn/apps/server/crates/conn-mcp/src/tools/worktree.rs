@@ -493,7 +493,7 @@ pub(crate) async fn start_project_script(
     };
     let input = from_json(json!({"threadId":thread,"terminalId":terminal,"cwd":path,"worktreePath":path,
         "stopOnSettle":script["stopOnSettle"].as_bool().unwrap_or(false),
-        "env":{"T3CODE_PROJECT_ROOT":project["workspaceRoot"],"T3CODE_WORKTREE_PATH":path,"COLORTERM":"","NO_COLOR":"1","FORCE_COLOR":"0"}})).map_err(|e|e.to_string())?;
+        "env":{"CONN_PROJECT_ROOT":project["workspaceRoot"],"CONN_WORKTREE_PATH":path,"COLORTERM":"","NO_COLOR":"1","FORCE_COLOR":"0"}})).map_err(|e|e.to_string())?;
     let manager = terminals.clone();
     let mut readiness = tokio::task::spawn_blocking(move ||manager.open_observed(input))
         .await.map_err(|e|e.to_string())?.map_err(|_|format!("Project setup script operation 'openTerminal' failed for thread '{thread}' in '{path}'."))?;

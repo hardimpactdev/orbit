@@ -2,7 +2,7 @@
 //!
 //! Codex starts MCP servers once per thread, so after a reboot it can spawn before the Orbit
 //! network is up. Before the first spawn the gate holds until every enabled `*.orbit` MCP URL
-//! in `$CODEX_HOME/config.toml` accepts TCP, up to `T3CODE_CODEX_MCP_WAIT_SECONDS` (default
+//! in `$CODEX_HOME/config.toml` accepts TCP, up to `CONN_CODEX_MCP_WAIT_SECONDS` (default
 //! 120, 0 disables), then goes ahead either way. It runs once per provider, as TS caches it
 //! per config file for the server's life.
 
@@ -12,7 +12,7 @@ use std::{
 };
 
 /// The variable that sets the budget in seconds.
-pub const WAIT_ENV: &str = "T3CODE_CODEX_MCP_WAIT_SECONDS";
+pub const WAIT_ENV: &str = "CONN_CODEX_MCP_WAIT_SECONDS";
 const DEFAULT_WAIT_SECONDS: f64 = 120.0;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);

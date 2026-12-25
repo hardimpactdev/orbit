@@ -1852,7 +1852,7 @@ async fn antigravity_1_5_26_session_loads_the_conn_mcp_server_eagerly() {
         params["mcpServers"][0]["env"],
         json!([
             {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
-            {"name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"}
+            {"name": "CONN_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"}
         ])
     );
     assert_eq!(params["mcpServers"][0]["args"], json!(["acp-mcp-bridge"]));

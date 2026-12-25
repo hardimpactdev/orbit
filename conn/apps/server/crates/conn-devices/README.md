@@ -25,7 +25,7 @@ The server side: `conn-server/src/methods/devices.rs` (the methods) and
 1. `device.list` (or a tool) makes the host ready. For an SSH host: `ssh … sh -c '<PATH setup>
    … exec node'` with T3's bootstrap script on stdin, in mode `probe`, then `start` (or
    `agent-start` for agents). The script installs the pinned expo-device-hub (and agent-device)
-   in `~/.t3/device/tools` on the Mac and starts them for this server's owner folder.
+   in `~/.conn/device/tools` on the Mac and starts them for this server's owner folder.
 2. One `ssh -L` forwards the hub (and the daemon) to loopback ports here. ssh's stdin stays
    open: when the server goes, the remote `cat` ends and the forward with it. Three missed
    health probes in a row, or an ssh exit, reconnect with a backoff of 1 to 30 s.

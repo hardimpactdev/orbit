@@ -125,8 +125,8 @@ pub(crate) fn wrap(command: &str, shell: CompletionShell, sentinel: &str) -> Str
             // Nu resolves imports before running cd; source a file rooted in the worktree.
             [
                 "$env.LAST_EXIT_CODE = 0".to_owned(),
-                "let __conn_file = try { mktemp --tmpdir-path $env.T3CODE_WORKTREE_PATH --suffix .nu .conn-setup-XXXXXXXX } catch {|e| print -e $e.msg; null }".to_owned(),
-                format!("if $__conn_file == null {{ $env.LAST_EXIT_CODE = 1 }} else {{ try {{ [$\"rm --permanent ($__conn_file | to nuon)\" \"{escaped}\"] | str join (char newline) | save --force --raw $__conn_file; ^$nu.current-exe --login --commands $\"cd $env.T3CODE_WORKTREE_PATH; source ($__conn_file | to nuon)\" }} catch {{|e| if $e != null and $e.exit_code? == null {{ print -e $e.msg }}; if $env.LAST_EXIT_CODE == 0 {{ $env.LAST_EXIT_CODE = 1 }} }} }}"),
+                "let __conn_file = try { mktemp --tmpdir-path $env.CONN_WORKTREE_PATH --suffix .nu .conn-setup-XXXXXXXX } catch {|e| print -e $e.msg; null }".to_owned(),
+                format!("if $__conn_file == null {{ $env.LAST_EXIT_CODE = 1 }} else {{ try {{ [$\"rm --permanent ($__conn_file | to nuon)\" \"{escaped}\"] | str join (char newline) | save --force --raw $__conn_file; ^$nu.current-exe --login --commands $\"cd $env.CONN_WORKTREE_PATH; source ($__conn_file | to nuon)\" }} catch {{|e| if $e != null and $e.exit_code? == null {{ print -e $e.msg }}; if $env.LAST_EXIT_CODE == 0 {{ $env.LAST_EXIT_CODE = 1 }} }} }}"),
                 "let __conn_code = $env.LAST_EXIT_CODE".to_owned(),
                 "try { if $__conn_file != null and ($__conn_file | path exists) { rm --permanent $__conn_file } } catch {|e| print -e $e.msg }".to_owned(),
                 format!("print $\"\\n{sentinel}($__conn_code)\""),

@@ -251,7 +251,7 @@ function profile(dir, extraEnv = {}) {
   fs.mkdirSync(temp, { recursive: true });
   return {
     ...sealedRunEnv(dir, { PATH: "/usr/bin:/bin", TMPDIR: temp }),
-    T3CODE_HOME: join(dir, "t3"),
+    CONN_HOME: join(dir, "conn"),
     CODEX_HOME: join(dir, "codex-home"),
     ...extraEnv,
   };

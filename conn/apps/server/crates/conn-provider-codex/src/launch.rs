@@ -22,9 +22,9 @@ pub const ORIGINATOR_ENV: &str = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE";
 /// [`ORIGINATOR_ENV`]'s value. OpenAI keys the model catalog on it, so it is not Conn's to rename.
 pub const ORIGINATOR: &str = "T3 Code";
 /// Launch args from the environment win over the instance setting (`resolveCodexLaunchArgs`).
-pub const LAUNCH_ARGS_ENV: &str = "T3CODE_CODEX_LAUNCH_ARGS";
+pub const LAUNCH_ARGS_ENV: &str = "CONN_CODEX_LAUNCH_ARGS";
 /// `PortScanner.AGENT_THREAD_ENV`, set per thread through shell config, not the process env.
-pub const AGENT_THREAD_ENV: &str = "T3CODE_THREAD_ID";
+pub const AGENT_THREAD_ENV: &str = "CONN_THREAD_ID";
 /// The `version` sent in `initialize`: the T3 server sends its own package version, so this is
 /// the pinned `apps/server` version, the one Conn Server reports as its server version.
 pub const CLIENT_VERSION: &str = conn_contract::CONTRACT_SERVER_VERSION;
@@ -128,7 +128,7 @@ impl CodexConfig {
         self
     }
 
-    /// `resolveCodexLaunchArgs`: `T3CODE_CODEX_LAUNCH_ARGS` from the instance's environment
+    /// `resolveCodexLaunchArgs`: `CONN_CODEX_LAUNCH_ARGS` from the instance's environment
     /// over the server's (`mergeProviderInstanceEnvironment`), else the setting.
     pub fn launch_args_env(&self) -> Option<String> {
         self.instance_env
@@ -1080,7 +1080,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
             "config": {"binaryPath": "  ~/bin/codex ", "homePath": "~/codex-work/./x/..", "launchArgs": " --enable a "},
             "environment": [
                 {"name": "SECRET", "value": "s3cret", "sensitive": true},
-                {"name": "T3CODE_CODEX_LAUNCH_ARGS", "value": "--enable b"},
+                {"name": "CONN_CODEX_LAUNCH_ARGS", "value": "--enable b"},
             ],
         });
         let config = CodexConfig::default().with_instance(Some(&entry));

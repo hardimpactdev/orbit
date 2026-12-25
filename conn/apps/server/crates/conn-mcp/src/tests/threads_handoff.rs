@@ -860,7 +860,7 @@ async fn handoff_setup_runs_in_a_thread_terminal_with_the_project_environment() 
         .unwrap()
         .terminals = Some(terminals.clone());
     let root = git_project(&f).await;
-    f.service.config.engine.call("projects.mutate",json!({"type":"project.update","commandId":"setup-script","projectId":project_id(),"scripts":[{"id":"setup","name":"Install","icon":"play","command":"printf '%s\\n%s\\n' \"$T3CODE_PROJECT_ROOT\" \"$T3CODE_WORKTREE_PATH\" > setup-proof.txt; printf 'SETUP-%s\\n' done","runOnWorktreeCreate":true}]})).await.unwrap();
+    f.service.config.engine.call("projects.mutate",json!({"type":"project.update","commandId":"setup-script","projectId":project_id(),"scripts":[{"id":"setup","name":"Install","icon":"play","command":"printf '%s\\n%s\\n' \"$CONN_PROJECT_ROOT\" \"$CONN_WORKTREE_PATH\" > setup-proof.txt; printf 'SETUP-%s\\n' done","runOnWorktreeCreate":true}]})).await.unwrap();
     let (parent, caller) = running_parent(&f).await;
     let thread = parent["threadId"].as_str().unwrap();
     let mut agent = Client::open(&f.service, caller).await;

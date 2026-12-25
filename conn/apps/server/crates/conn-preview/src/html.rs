@@ -51,7 +51,7 @@ impl HtmlPreview {
                     html,
                     width,
                     &appearance,
-                    std::env::var("T3CODE_SERVER_BROWSER_SANDBOX").as_deref() == Ok("0"),
+                    std::env::var("CONN_SERVER_BROWSER_SANDBOX").as_deref() == Ok("0"),
                 )
                 .await
         })

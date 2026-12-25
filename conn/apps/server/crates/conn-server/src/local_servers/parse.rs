@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Value, json};
 
 /// `AGENT_THREAD_ENV`: agents start with it set to their thread; their jobs inherit it.
-pub const AGENT_THREAD_ENV: &str = "T3CODE_THREAD_ID";
+pub const AGENT_THREAD_ENV: &str = "CONN_THREAD_ID";
 /// `CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS`.
 pub const CONFIGURED_MAX_ITEMS: usize = 32;
 /// `PREVIEW_URL_MAX_LENGTH`.
@@ -273,7 +273,7 @@ pub struct AgentListener {
     pub is_agent_cli: bool,
 }
 
-/// `AGENT_THREAD_ASSIGNMENT`: `(?:^|\s)T3CODE_THREAD_ID=(\S+)`.
+/// `AGENT_THREAD_ASSIGNMENT`: `(?:^|\s)CONN_THREAD_ID=(\S+)`.
 fn agent_thread_assignment(text: &str) -> Option<&str> {
     let needle = format!("{AGENT_THREAD_ENV}=");
     let mut from = 0;
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn ps_environments_name_agent_threads() {
-        let raw = "  12 1 node server.js T3CODE_THREAD_ID=thread-a HOME=/x\n13 99 codex T3CODE_THREAD_ID=thread-b\n14 1 sh -c XT3CODE_THREAD_ID=no\n";
+        let raw = "  12 1 node server.js CONN_THREAD_ID=thread-a HOME=/x\n13 99 codex CONN_THREAD_ID=thread-b\n14 1 sh -c XCONN_THREAD_ID=no\n";
         let threads = parse_ps_environment_threads(raw, 99);
         assert_eq!(
             threads[&12],

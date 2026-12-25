@@ -24,7 +24,7 @@ Paths here start in `conn/apps/server/`. This workspace has its own lockfile and
 
 ## Safety
 
-- The default base folder is `~/.t3`. Every test, script and manual run passes `--state-dir <temporary folder>`.
+- The default base folder is `~/.conn`. Every test, script and manual run passes `--state-dir <temporary folder>`.
 - Runs started by cargo are sealed (`.cargo/config.toml` -> `tools/cargo-runner`): throwaway `HOME`, allow-listed env (`tools/sealed-env.mjs`), no provider or host CLI on `PATH` (`conn_support::spawn_guard`). `CONN_UNSEALED=1` is only for live tests and manual runs. Never put it in a script.
 - Never read or change provider, `gh` or `git` settings on the machine. Tests call no live model.
 - Follow [Conn build safety](../../AGENTS.md#build-safety). Stop only processes you started, by PID.

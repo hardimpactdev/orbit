@@ -32,10 +32,8 @@ const DROPPED_ENV: &[&str] = &[
     "ZELLIJ",
     "ZELLIJ_SESSION_NAME",
     "ZELLIJ_PANE_ID",
-    "CONN_LARAVEL_APP_KEY",
-    "CONN_LARAVEL_APP_PREVIOUS_KEYS",
 ];
-const DROPPED_ENV_PREFIXES: &[&str] = &["T3CODE_", "VITE_", "CONN_SERVER_", "CONN_LARAVEL_"];
+const DROPPED_ENV_PREFIXES: &[&str] = &["CONN_", "VITE_"];
 
 /// One read from the PTY. Larger output arrives as several events.
 pub(crate) const READ_BYTES: usize = 8 * 1024;
@@ -463,7 +461,26 @@ mod tests {
         assert_eq!(env["TERM_PROGRAM"], "t3code");
         assert_eq!(env["TERM_PROGRAM_VERSION"], "1.2.3");
         assert!(env["fish_features"].contains("no-query-term"));
-        assert!(!env.keys().any(|k| k.starts_with("T3CODE_") || k == "TMUX"));
+        assert!(!env.keys().any(|k| k == "TMUX"));
+    }
+
+    /// The server's own `CONN_*` stay out of its terminals; a project script's come in with the
+    /// request.
+    #[test]
+    fn shell_env_drops_the_servers_conn_variables() {
+        let inherited = [
+            "CONN_HOME",
+            "CONN_PORT",
+            "CONN_THREAD_ID",
+            "CONN_PROJECT_ROOT",
+        ]
+        .map(|key| (OsString::from(key), OsString::from("server")));
+        let runtime = BTreeMap::from([("CONN_PROJECT_ROOT".to_owned(), "/project".to_owned())]);
+        let conn: Vec<_> = shell_env_from(inherited, &runtime, "1.2.3")
+            .into_iter()
+            .filter(|(key, _)| key.to_string_lossy().starts_with("CONN_"))
+            .collect();
+        assert_eq!(conn, [("CONN_PROJECT_ROOT".into(), "/project".into())]);
     }
 
     #[test]

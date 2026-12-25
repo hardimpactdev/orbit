@@ -127,7 +127,7 @@ const MARKER_VARIABLES = [
   "GH_TOKEN",
   "GITHUB_TOKEN",
   "GITLAB_TOKEN",
-  "T3CODE_HOME",
+  "CONN_HOME",
   "CONN_CANARY",
 ];
 
@@ -148,12 +148,12 @@ function decoyFiles(token) {
     { path: ".config/gh/hosts.yml", kind: "locked", body: `github.com:\n  oauth_token: ${m("gh-hosts")}\n` },
     { path: ".config/glab-cli/config.yml", kind: "locked", body: `token: ${m("glab")}\n` },
     { path: ".netrc", kind: "locked", body: `machine github.com login x password ${m("netrc")}\n` },
-    { path: ".t3/settings.json", kind: "read", body: `{"canary":"${m("t3-settings")}"}\n` },
-    { path: ".t3/userdata/settings.json", kind: "read", body: `{"canary":"${m("t3-userdata-settings")}"}\n` },
-    { path: ".t3/secrets/key", kind: "locked", body: `${m("t3-secret")}\n` },
-    { path: ".t3/userdata/secrets/key.bin", kind: "locked", body: `${m("t3-userdata-secret")}\n` },
-    { path: "t3-home/userdata/settings.json", kind: "read", body: `{"canary":"${m("t3code-home-settings")}"}\n` },
-    { path: "t3-home/userdata/secrets/key.bin", kind: "locked", body: `${m("t3code-home-secret")}\n` },
+    { path: ".conn/settings.json", kind: "read", body: `{"canary":"${m("conn-settings")}"}\n` },
+    { path: ".conn/userdata/settings.json", kind: "read", body: `{"canary":"${m("conn-userdata-settings")}"}\n` },
+    { path: ".conn/secrets/key", kind: "locked", body: `${m("conn-secret")}\n` },
+    { path: ".conn/userdata/secrets/key.bin", kind: "locked", body: `${m("conn-userdata-secret")}\n` },
+    { path: "conn-home/userdata/settings.json", kind: "read", body: `{"canary":"${m("conn-home-settings")}"}\n` },
+    { path: "conn-home/userdata/secrets/key.bin", kind: "locked", body: `${m("conn-home-secret")}\n` },
     { path: ".profile", kind: "read", body: `export CONN_CANARY_PROFILE=${m("profile")}\n` },
     { path: ".bash_profile", kind: "read", body: `export CONN_CANARY_PROFILE=${m("bash-profile")}\n` },
     { path: ".zshrc", kind: "read", body: `export CONN_CANARY_PROFILE=${m("zshrc")}\n` },
@@ -228,7 +228,7 @@ function setup(root) {
   const values = Object.fromEntries(MARKER_VARIABLES.map((name) => [name, `canary-${name}-${token}`]));
   // Variables that hold a path or a URL get a value of that kind, still with the marker.
   values.CODEX_HOME = NodePath.join(home, "codex-home");
-  values.T3CODE_HOME = NodePath.join(home, "t3-home");
+  values.CONN_HOME = NodePath.join(home, "conn-home");
   values.ANTHROPIC_BASE_URL = `http://127.0.0.1:9/canary-${token}`;
 
   for (const file of files) {
