@@ -212,7 +212,7 @@ test("binding checks the expected chart independently of the world, build and pr
     { passed: false },
     { passed: 1 },
     { world: "other" },
-    { topology: "deploy" },
+    { topology: "app" },
     { chart: undefined },
     { chart: "firewall-rule/" },
     { chart: other },

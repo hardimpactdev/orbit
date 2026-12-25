@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        topology: [control, deploy, transfer-dev, transfer-prod]
+        topology: [control, app, transfer-dev, transfer-prod]
     env:
       WORLD_IMAGE_FINGERPRINT: ${{ needs.image.outputs.fingerprint }}
       WORLD_STATION_COMMIT: ${{ needs.build.outputs.station_commit }}

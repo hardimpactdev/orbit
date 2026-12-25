@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { api, Events, get, observe, operationFact, uuid, type Request } from "./api";
+import { api, Events, get, observe, operationFact, uuid, type Body, type Request } from "./api";
 import type { Observations } from "./evidence";
 import { exec, script, until, type Guest, type World } from "./incus";
 
@@ -22,14 +22,14 @@ export function lifecycle(w: World, { facts, outcomes }: Observations, automatic
     return page.data.filter((op: any) => op.kind !== automatic).map((op: any) => op.id) as string[];
   };
 
-  function call(method: string, path: string, body?: object, options: Request = {}) {
+  function call(method: string, path: string, body?: Body, options: Request = {}) {
     const reply = api(w, path, method, body, options);
     facts.push({ method, path, as: options.as, source: options.source, status: reply.status, code: reply.code });
     return reply;
   }
 
   // A read or a change that answers at once and starts no Operation.
-  function ok(method: string, path: string, body?: object, options: Request & { status?: number } = {}) {
+  function ok(method: string, path: string, body?: Body, options: Request & { status?: number } = {}) {
     const reply = call(method, path, body, options);
     expect({ method, path, status: reply.status, code: reply.code }).toEqual({
       method,
@@ -46,7 +46,7 @@ export function lifecycle(w: World, { facts, outcomes }: Observations, automatic
     return op;
   }
 
-  function admit(method: string, path: string, body: object | undefined, { kind, node, as }: Expected) {
+  function admit(method: string, path: string, body: Body | undefined, { kind, node, as }: Expected) {
     const reply = call(method, path, body, as);
     expect({ method, path, status: reply.status, code: reply.code }).toEqual({ method, path, status: 202, code: undefined });
     expect(reply.data.id).toMatch(uuid);
@@ -55,7 +55,7 @@ export function lifecycle(w: World, { facts, outcomes }: Observations, automatic
     return reply.data;
   }
 
-  async function run(method: string, path: string, body: object | undefined, expected: Expected) {
+  async function run(method: string, path: string, body: Body | undefined, expected: Expected) {
     const admitted = admit(method, path, body, expected);
     const op = await wait(admitted.id, expected.seconds);
     const { status = "succeeded", code = null } = expected;
@@ -71,7 +71,7 @@ export function lifecycle(w: World, { facts, outcomes }: Observations, automatic
 
   // Each refusal names its status and code. Together they must leave no Operation, and
   // `state` must read the same before and after.
-  type Refusal = [status: number, code: string, method: string, path: string, body?: object, options?: Request];
+  type Refusal = [status: number, code: string, method: string, path: string, body?: Body, options?: Request];
   function refuse(refusals: Refusal[], state: () => unknown = () => null) {
     const before = { operations: operations(), state: state() };
     for (const [status, code, method, path, body, options] of refusals) {

@@ -12,11 +12,22 @@ export const topologies = {
     // virtual machine supplies its own kernel. It stays off until a proof starts it.
     machines: ["machine"],
   },
-  deploy: {
-    memory: nested,
-    poolGiB: 18,
-    roles: { "app-a": "app-dev", "app-b": "app-prod" },
-    pools: { "app-a": ["instance-pool"], "app-b": ["release-pool"] },
+  // World B: one development Node with every service an Instance uses, and two production
+  // Nodes. A database server can move from `dev` to `app-a`, never to `app-b`.
+  app: {
+    memory: { gateway: 2048, dev: 6144, "app-a": 6144, "app-b": 4096, allowed: 512, denied: 512 },
+    // A sleeping Instance is frozen and its memory moves to swap. Without any it is stopped.
+    swap: { dev: 4096, "app-a": 4096 },
+    poolGiB: 32,
+    roles: { dev: ["app-dev", "database", "websocket"], "app-a": ["app-prod", "database"], "app-b": "app-prod" },
+    pools: { dev: ["instance-pool"], "app-a": ["release-pool"], "app-b": ["release-pool"] },
+    composer: true,
+    packages: {
+      gateway: ["jq", "sqlite3"],
+      dev: ["docker.io", "python3", "busybox-static", "wireguard-tools"],
+      "app-a": ["docker.io", "wireguard-tools"],
+      denied: ["curl", "ca-certificates"],
+    },
   },
   "transfer-dev": {
     memory: nested,
@@ -36,7 +47,7 @@ export const topologies = {
 export type Topology = keyof typeof topologies;
 export const apps = ["app-a", "app-b"] as const;
 export type App = (typeof apps)[number];
-export type Node = App | "app-dev" | "node-a" | "node-b";
+export type Node = App | "dev" | "app-dev" | "node-a" | "node-b";
 export type Guest = Node | "gateway" | "allowed" | "denied" | "machine";
 export function topology(value: string): Topology {
   if (!Object.hasOwn(topologies, value)) throw Error("unknown proof topology");
@@ -44,19 +55,31 @@ export function topology(value: string): Topology {
 }
 export type Spec = {
   memory: Partial<Record<Guest, number>>;
-  // The Nodes that enroll while the world is made, each with its first role.
-  roles: Partial<Record<Node, string | null>>;
+  // The Nodes that enroll while the world is made, each with the roles it starts with.
+  roles: Partial<Record<Node, string | readonly string[] | null>>;
   managed?: boolean;
   poolGiB?: number;
   pools?: Partial<Record<Node, readonly string[]>>;
   machines?: readonly Guest[];
+  // MiB of the host's swap a guest may use. A guest that is not named gets none.
+  swap?: Partial<Record<Guest, number>>;
+  // Development Nodes keep the packages of the PHP applications in proofs/fixtures.
+  composer?: boolean;
+  // What a guest of this topology needs beyond what every world installs.
+  packages?: Partial<Record<Guest, readonly string[]>>;
 };
 export function spec(w: { topology: Topology }): Spec {
   return topologies[topology(w.topology)];
 }
 export const appNodes = (w: { topology: Topology }) => Object.keys(spec(w).roles) as Node[];
-export const devNodes = (w: { topology: Topology }) =>
-  appNodes(w).filter((n) => spec(w).roles[n] === "app-dev");
+export function rolesOf(w: { topology: Topology }, node: Node): readonly string[] {
+  const roles = spec(w).roles[node] ?? [];
+  return typeof roles === "string" ? [roles] : roles;
+}
+const nodesWith = (role: string) => (w: { topology: Topology }) =>
+  appNodes(w).filter((node) => rolesOf(w, node).includes(role));
+export const devNodes = nodesWith("app-dev");
+export const databaseNodes = nodesWith("database");
 
 // Only a world whose Nodes host Instances needs their origin repository.
 export const hosts = (w: { topology: Topology }) => !spec(w).managed;
@@ -64,7 +87,7 @@ export const hosts = (w: { topology: Topology }) => !spec(w).managed;
 // Every live proof belongs to one of three worlds, which a runner can pick by letter.
 export const worlds: Record<"a" | "b" | "c", readonly Topology[]> = {
   a: ["control"],
-  b: ["deploy"],
+  b: ["app"],
   c: ["transfer-dev", "transfer-prod"],
 };
 

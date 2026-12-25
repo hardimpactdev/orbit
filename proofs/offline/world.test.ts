@@ -27,7 +27,7 @@ test("world commands use an explicit state and reject ambiguous arguments", () =
       slot: 0,
     });
   }
-  expect(parse(["up", "--topology", "deploy", "--slot", "3"]).slot).toBe(3);
+  expect(parse(["up", "--topology", "app", "--slot", "3"]).slot).toBe(3);
   expect(parse(["prune-golden"]).action).toBe("prune-golden");
   for (const action of ["reset", "attest", "down"])
     expect(parse([action, "--state", "a.json"])).toEqual({ action, path: "a.json", topology: undefined, slot: 0 });
@@ -39,12 +39,12 @@ test("world commands use an explicit state and reject ambiguous arguments", () =
     ["up", "--topology", "unknown"],
     ["up", "--topology", "constructor"],
     ["down", "--topology", "control"],
-    ["up", "--topology", "control", "--topology", "deploy"],
+    ["up", "--topology", "control", "--topology", "app"],
     ["up", "--state"],
     ["up", "--x", "a"],
     ["reset", "--state", "--bad"],
     ["down", "a"],
-    ["up", "--topology", "deploy", "--slot", "10"],
+    ["up", "--topology", "app", "--slot", "10"],
     ["reset", "--slot", "1"],
     ["prune-golden", "--all"],
   ])
@@ -56,7 +56,7 @@ test("incomplete state is cleanup-only and down is idempotent on a missing file"
   try {
     const path = dir + "/state";
     expect(await manage("down", path)).toEqual({ removed: false });
-    const plain = { ...w, topology: "deploy" };
+    const plain = { ...w, topology: "app" };
     writeFileSync(path, JSON.stringify(plain));
     expect(readWorld(path)).toEqual(plain as World);
     await expect(manage("reset", path)).rejects.toThrow("incomplete");
@@ -398,7 +398,7 @@ test("nested worlds remove only owned volumes before a disposable pool and check
             return JSON.stringify([
               ...names.map((name) => ({ ...owned, name })),
               { ...owned, name: "unrelated" },
-              { name: "golden-deploy-0-" + "a".repeat(12) + "-app-a-instance-pool", config: {} },
+              { name: "golden-app-0-" + "a".repeat(12) + "-app-a-instance-pool", config: {} },
             ]);
           return JSON.stringify(args[1].includes("storage-pools") ? [kept ? pool : owned] : []);
         },
@@ -441,15 +441,15 @@ test("every topology and slot has its own subnet inside 10.241.0.0/16", () => {
   const all = (Object.keys(topologies) as Topology[]).flatMap((t) => Array.from({ length: 10 }, (_, i) => subnet(t, i)));
   expect(new Set(all).size).toBe(all.length);
   for (const cidr of all) expect(cidr).toMatch(/^10\.241\.[1-9]\d\.1\/24$/);
-  for (const slot of [-1, 10, 1.5]) expect(() => subnet("deploy", slot)).toThrow("slot");
+  for (const slot of [-1, 10, 1.5]) expect(() => subnet("app", slot)).toThrow("slot");
 });
 
 test("the recipe is deterministic and changes with every baked input", () => {
   const base = {
-    topology: "deploy" as Topology,
+    topology: "app" as Topology,
     image_fingerprint: "e".repeat(64),
     station: { commit: "c".repeat(40), sha256: "d".repeat(64) },
-    cidr: subnet("deploy"),
+    cidr: subnet("app"),
   };
   const key = recipe(base, spec(base), "source");
   expect(key).toMatch(/^[0-9a-f]{64}$/);
@@ -459,7 +459,7 @@ test("the recipe is deterministic and changes with every baked input", () => {
     recipe(base, { ...spec(base), poolGiB: 99 }, "source"),
     recipe({ ...base, image_fingerprint: "f".repeat(64) }, spec(base), "source"),
     recipe({ ...base, station: { ...base.station, sha256: "a".repeat(64) } }, spec(base), "source"),
-    recipe({ ...base, cidr: subnet("deploy", 1) }, spec(base), "source"),
+    recipe({ ...base, cidr: subnet("app", 1) }, spec(base), "source"),
     recipe(base, spec(base), "changed"),
   ];
   expect(new Set([key, ...others]).size).toBe(others.length + 1);
@@ -483,7 +483,7 @@ test("the recipe is deterministic and changes with every baked input", () => {
   expect(digestFiles(inputs)).toMatch(/^[0-9a-f]{64}$/);
 });
 
-const goldenWorld = { ...w, topology: "deploy", pool: "shared", slot: 0, golden: "b".repeat(64) } as World;
+const goldenWorld = { ...w, topology: "app", pool: "shared", slot: 0, golden: "b".repeat(64) } as World;
 function template(world: World, bakedAt: string, created = bakedAt): Inventory {
   const base = templateName(world);
   const config = { "user.proof-golden": world.golden! };
@@ -537,8 +537,8 @@ test("prune removes superseded, expired, abandoned and retired templates but nev
     abandoned: template(world("6"), "", "2026-01-09T12:00:00Z"),
   };
   const retired = structuredClone(template(world("8"), "2026-01-09T00:00:00Z"));
-  for (const item of [...retired.instances, ...retired.volumes]) item.name = item.name.replace("golden-deploy-", "golden-retired-");
-  const foreign = { name: "golden-deploy-0-" + "7".repeat(12) + "-gateway", config: {} };
+  for (const item of [...retired.instances, ...retired.volumes]) item.name = item.name.replace("golden-app-", "golden-retired-");
+  const foreign = { name: "golden-app-0-" + "7".repeat(12) + "-gateway", config: {} };
   const found = {
     instances: [...Object.values(sets).flatMap((s) => s.instances), foreign, ...retired.instances],
     volumes: [...Object.values(sets).flatMap((s) => s.volumes), ...retired.volumes],
@@ -600,7 +600,7 @@ test("the orchestrator covers every live proof and reports only its own leaks", 
     JSON.stringify(
       args[1].includes("volumes/custom")
         ? [{ name: w.id + "-app-a-instance-pool" }]
-        : args[1].includes("storage-pools") ? [{ name: "golden-deploy-0" }, { name: "default" }] : [],
+        : args[1].includes("storage-pools") ? [{ name: "golden-app-0" }, { name: "default" }] : [],
     );
   expect(leaks([w.id], kept, () => "")).toEqual([w.id + "-app-a-instance-pool"]);
   expect(leaks([w.id], () => "[]", () => `-A FORWARD -i ${w.id} -j ACCEPT`)).toHaveLength(2);
@@ -616,8 +616,8 @@ test("a run selects proofs by topology, world and name", () => {
   expect(picked()).toEqual(all);
   expect(picked("--world", "all")).toEqual(all);
   expect(Object.keys(parseRun([]).selected)).toEqual(Object.keys(catalog));
-  expect(parseRun(["deploy", "--slot", "2", "--out", "/x"])).toEqual({
-    selected: { deploy: catalog.deploy },
+  expect(parseRun(["app", "--slot", "2", "--out", "/x"])).toEqual({
+    selected: { app: catalog.app },
     base: 2,
     slots: undefined,
     out: "/x",
@@ -628,13 +628,13 @@ test("a run selects proofs by topology, world and name", () => {
   expect(Object.values(worlds).flat().toSorted()).toEqual(Object.keys(topologies).toSorted() as Topology[]);
   expect(["a", "b", "c"].flatMap((name) => picked("--world", name)).toSorted()).toEqual(all.toSorted());
   expect(picked("--only", "vpn/lifecycle")).toEqual(["vpn/lifecycle"]);
-  expect(picked("--only", "transfer,vpn").toSorted()).toEqual(["instance/transfer-dev", "instance/transfer-prod", "vpn/lifecycle"]);
+  expect(picked("--only", "transfer-,vpn").toSorted()).toEqual(["instance/transfer-dev", "instance/transfer-prod", "vpn/lifecycle"]);
   expect(picked("--world", "a", "--only", "node/")).toEqual(["node/converge", "node/lifecycle"]);
   expect(() => parseRun(["--world", "b", "--only", "vpn"])).toThrow('no proof matches "vpn"');
   expect(() => parseRun(["--only", "vpn,nope"])).toThrow('no proof matches "nope"');
   for (const bad of [
     ["nope"],
-    ["deploy", "deploy"],
+    ["app", "app"],
     ["--slot", "10"],
     ["--slot", "1", "--slot", "2"],
     ["--world-slots", "0"],
@@ -645,7 +645,7 @@ test("a run selects proofs by topology, world and name", () => {
     ["--world"],
     ["--world", "d"],
     ["--world", "constructor"],
-    ["deploy", "--world", "a"],
+    ["app", "--world", "a"],
     ["--only", "vpn,"],
     ["--shard", "0/2"],
     ["--shard", "3/2"],
@@ -720,9 +720,9 @@ test("slots shorten a run, and one slot keeps a topology's plain name", () => {
   expect(total(3)).toBeGreaterThanOrEqual(Math.max(...catalog.control.map((p) => p.seconds)));
   expect(spread(selected, 2, 1)).toMatchObject([{ name: "control", topology: "control", slot: 2 }]);
   expect(spread(selected, 2, 2).map((lane) => lane.name)).toEqual(["control-2", "control-3"]);
-  expect(spread({ deploy: catalog.deploy }, 0, 3)).toEqual([
-    { name: "deploy", topology: "deploy", slot: 0, proofs: catalog.deploy },
-  ]);
+  // A topology with one proof keeps its plain name however many slots there are.
+  const lone = catalog["transfer-dev"];
+  expect(spread({ "transfer-dev": lone }, 0, 3)).toEqual([{ name: "transfer-dev", topology: "transfer-dev", slot: 0, proofs: lone }]);
 });
 
 test("a run takes its slots from the command line and keeps shards whole", () => {
@@ -875,7 +875,7 @@ test("publishing removes what it replaces in its own slot, and only after it is 
   const old = template(world("1"), day);
   const interrupted = template(world("2"), "", day);
   const kept = [template(world("3", { slot: 1 }), day), template(world("4", { topology: "transfer-dev" }), day)];
-  const foreign = { name: "golden-deploy-0-" + "7".repeat(12) + "-gateway", config: {} };
+  const foreign = { name: "golden-app-0-" + "7".repeat(12) + "-gateway", config: {} };
   const found = {
     instances: [...[old, interrupted, ...kept].flatMap((s) => s.instances), foreign],
     volumes: [old, interrupted, ...kept].flatMap((s) => s.volumes.map((v) => ({ ...v, pool: "pool" }))),
