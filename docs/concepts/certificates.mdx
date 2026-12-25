@@ -51,17 +51,17 @@ Tools that read the system trust store (`curl`, PHP, Composer, Git) accept priva
 
 ## Generate or import the root
 
-The Gateway makes a root the first time a node needs one. To choose the root yourself, run `orbit-gateway fleet-ca` on the Gateway host with the Gateway's environment (`ORBIT_DB` and `APP_KEY`), before nodes are added or with `--replace`:
+The Gateway makes a root the first time a node needs one. To choose the root yourself, run `orbit-hub fleet-ca` on the Gateway host with the Gateway's environment (`ORBIT_DB` and `APP_KEY`), before nodes are added or with `--replace`:
 
 ```sh
 # A new ECDSA P-256 root, valid for 10 years
-orbit-gateway fleet-ca generate
+orbit-hub fleet-ca generate
 
 # A root your devices already trust: its certificate and private key as PEM files
-orbit-gateway fleet-ca import root.crt root.key
+orbit-hub fleet-ca import root.crt root.key
 
 # The stored root's public facts and certificate
-orbit-gateway fleet-ca show
+orbit-hub fleet-ca show
 ```
 
 Each command prints one JSON line with the root's `source` (`generated` or `imported`), `subject`, `sha256` (of the certificate's DER, as `openssl x509 -fingerprint -sha256` prints it, without colons), `not_after` and `certificate`. Nothing prints the key.

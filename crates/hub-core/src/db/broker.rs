@@ -9,7 +9,7 @@
 //! opens the file read-only on its own and treats a missing file or table like a missing row. [`get`] and [`put`] run
 //! on the Gateway's connection once it has migrated.
 //!
-//! [`adopt`] and [`unadopt`] serve `orbit-gateway broker-adopt` and `broker-unadopt`: once the read-only probe
+//! [`adopt`] and [`unadopt`] serve `orbit-hub broker-adopt` and `broker-unadopt`: once the read-only probe
 //! ([`crate::broker_probe`]) has verified an installed broker, [`adopt`] records the node's `nats` placement and the
 //! verified settings in one `BEGIN IMMEDIATE` transaction, with what it changed (provenance) on this same row, and
 //! [`unadopt`] puts back exactly that when nothing changed since. Neither touches the broker itself.

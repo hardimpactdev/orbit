@@ -279,6 +279,10 @@ pub fn serve(
                 }
             }
             let release = app.resolve::<crate::gateway_release::Service>().await?;
+            // Before the listener opens: the release helper may drop that database once `/health` answers.
+            crate::gateway_release::backup::hold_original(release.settings.database_path())
+                .await
+                .map_err(|err| laravel::Error::msg(format!("release database: {err:#}")))?;
             // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
             // meets `NoResponders`. Each listener runs supervised: the Gateway exits when one ends.
             let mut ready = ReadySubscribers::new(&state.nats);
@@ -474,7 +478,7 @@ pub fn serve(
             });
             // Record events only inform clients; a lost publisher loses no state.
             laravel::task::spawn(crate::realtime::run((*state).clone()));
-            tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
+            tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
             Ok(())
         });
     with_mcp(builder)
@@ -975,7 +979,7 @@ mod tests {
 
     #[test]
     fn the_gateway_database_is_wal_and_migrates_once() {
-        let dir = std::env::temp_dir().join(format!("orbit-gateway-wal-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orbit-hub-wal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gateway.db");
         let app = configure(
@@ -1434,7 +1438,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> (std::path::PathBuf, Application) {
-        let dir = std::env::temp_dir().join(format!("orbit-gateway-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orbit-hub-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let app = configure(
@@ -2238,7 +2242,7 @@ mod tests {
                 repository_id: 2,
                 scale_set_name: "orbit-proof-1",
                 runner_group_id: 1,
-                owner_name: "orbit-gateway",
+                owner_name: "orbit-hub",
                 image_alias: "orbit-ci-base",
                 image_fingerprint: "deadbeef",
             };

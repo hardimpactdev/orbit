@@ -204,7 +204,7 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
                     )
                     .await
                     .context("download the Gateway release from builds-main")?
-                    .context("no Gateway binary was published for this commit")?;
+                    .context("no Hub binary was published for this commit")?;
                 let sha = rec.sha.clone();
                 tokio::task::spawn_blocking(move || {
                     install::stage(target, &sha, download.file.path(), &download.sha256)
@@ -234,7 +234,9 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
     if let Some(source) = &rec.restore_from {
         backup::check_restore(source, &snapshot).context("check the previous release backup")?;
     }
-    let explicit = settings.layout != &LAYOUTS[0] || target != &LAYOUTS[0];
+    // A plan within the legacy layout names none, so an older retained release can still read it.
+    let legacy = install::legacy(&LAYOUTS);
+    let explicit = settings.layout != legacy || target != legacy;
     let plan = swap::Plan {
         operation: rec.operation_id,
         root: settings.layout.root.clone(),

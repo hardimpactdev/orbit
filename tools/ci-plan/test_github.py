@@ -1043,25 +1043,135 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual([call.args[3] for call in gh.call_args_list], [
                 "repos/example/orbit/releases/assets/101", "repos/example/orbit/releases/assets/100"])
 
-    def test_a_hub_publish_uploads_its_pair_and_never_prunes_gateway_builds(self):
+    def hub_directory(self, directory, sha, data=b"hub build"):
+        """The Hub's one build under both names, as ci.yml stages it."""
+        names = [f"{name}-{sha}-linux-x86_64" for name in github.HUB_NAMES]
+        for name in names:
+            (directory / name).write_bytes(data)
+            (directory / f"{name}.sha256").write_text(f"{github.hashlib.sha256(data).hexdigest()}  {name}\n")
+        return names
+
+    def test_a_hub_publish_refuses_one_name_or_different_bytes(self):
         sha = "a" * 40
-        hub = f"orbit-hub-{sha}-linux-x86_64"
+        for label, mutate in (
+                ("only the current name", lambda d, names: [(d / f"{names[1]}{ext}").unlink() for ext in ("", ".sha256")]),
+                ("only the former name", lambda d, names: [(d / f"{names[0]}{ext}").unlink() for ext in ("", ".sha256")]),
+                ("different bytes", lambda d, names: self.publish_directory(d, sha, names[1:]))):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                mutate(directory, self.hub_directory(directory, sha))
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                      patch.object(github, "rolling_release") as release):
+                    with self.assertRaises(ValueError):
+                        github.publish(directory, sha, ["orbit-hub"])
+                    release.assert_not_called()
+
+    def test_a_retried_hub_publish_gives_the_missing_name_the_published_bytes(self):
+        sha, published = "a" * 40, b"first build"
+        digest = github.hashlib.sha256(published).hexdigest()
+        for downloaded, held in ((published, 0), (published, 1), (b"other bytes", 0)):
+            with self.subTest(downloaded=downloaded, held=held), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                names = self.hub_directory(directory, sha, b"rebuilt bytes")
+                old = {"state": "uploaded", "digest": f"sha256:{digest}", "name": names[held]}
+
+                def gh(*args, **_):
+                    self.assertEqual(args[:7], ("release", "download", "builds-main", "--repo", "example/orbit",
+                                                "--pattern", names[held]))
+                    Path(args[8], names[held]).write_bytes(downloaded)
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                      patch.object(github, "rolling_release", return_value=1),
+                      patch.object(github, "assets", side_effect=[[old], []]),
+                      patch.object(github, "gh", side_effect=gh),
+                      patch.object(github, "upload") as upload):
+                    if downloaded != published:
+                        with self.assertRaisesRegex(ValueError, "not the published one"):
+                            github.publish(directory, sha, ["orbit-hub"])
+                        upload.assert_not_called()
+                        continue
+                    github.publish(directory, sha, ["orbit-hub"])
+                missing = names[1 - held]
+                self.assertEqual({call.args[1].name for call in upload.call_args_list},
+                                 {f"{names[held]}.sha256", missing, f"{missing}.sha256"})
+                self.assertEqual((directory / missing).read_bytes(), published)
+                for name in names:
+                    self.assertEqual((directory / f"{name}.sha256").read_text(), f"{digest}  {name}\n")
+
+    def test_a_hub_publish_refuses_published_names_that_hold_different_bytes(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            rows = [{"state": "uploaded", "digest": f"sha256:{digit * 64}", "name": name}
+                    for digit, name in zip("bc", self.hub_directory(directory, sha))]
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "rolling_release", return_value=1),
+                  patch.object(github, "assets", return_value=rows),
+                  patch.object(github, "upload") as upload):
+                with self.assertRaisesRegex(ValueError, "different bytes"):
+                    github.publish(directory, sha, ["orbit-hub"])
+                upload.assert_not_called()
+
+    def test_a_hub_publish_uploads_both_names_and_keeps_20_pairs_of_each(self):
+        sha = "a" * 40
         gateways = [{"id": i * 2 + extra, "name": f"orbit-gateway-{i:040x}-linux-x86_64{ext}",
                      "created_at": f"2026-11-{i + 1:02}", "state": "uploaded"}
                     for i in range(github.KEEP_BUILDS) for extra, ext in enumerate(("", ".sha256"))]
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            self.publish_directory(directory, sha, [hub])
+            hub, gateway = self.hub_directory(directory, sha)
             published = [{"id": 900 + i, "name": name, "created_at": "2026-12-01", "state": "uploaded"}
-                         for i, name in enumerate((hub, f"{hub}.sha256"))]
+                         for i, name in enumerate((hub, f"{hub}.sha256", gateway, f"{gateway}.sha256"))]
             with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
                   patch.object(github, "rolling_release", return_value=1),
                   patch.object(github, "assets", side_effect=[gateways, gateways + published]),
                   patch.object(github, "upload") as upload,
                   patch.object(github, "gh") as gh):
                 github.publish(directory, sha, ["orbit-hub"])
-            self.assertEqual([call.args[1].name for call in upload.call_args_list], [hub, f"{hub}.sha256"])
-            gh.assert_not_called()
+            self.assertEqual({call.args[1].name for call in upload.call_args_list}, {row["name"] for row in published})
+            # The 21st former pair goes; the Hub's own name has one pair and loses none.
+            self.assertEqual([call.args[3] for call in gh.call_args_list],
+                             ["repos/example/orbit/releases/assets/1", "repos/example/orbit/releases/assets/0"])
+
+    def test_an_interrupted_hub_publish_never_costs_a_retained_commit_one_of_its_names(self):
+        fake = TwoReleases()
+        for i in range(github.KEEP_BUILDS):
+            for name in github.HUB_NAMES:
+                for ext in ("", ".sha256"):
+                    fake.add(github.TAG, f"{name}-{i:040x}-linux-x86_64{ext}", b"old",
+                             created_at=f"2026-11-{i + 1:02}T00:00:00Z")
+
+        def names(commit):
+            return {row["name"] for row in fake.snapshot(github.TAG) if commit in row["name"]}
+
+        def publish(commit, package, uploads=None):
+            """`uploads` succeed before the network goes away."""
+            def gh(*args, **kwargs):
+                nonlocal uploads
+                if args[:2] == ("release", "upload") and uploads is not None:
+                    if not uploads:
+                        raise subprocess.CalledProcessError(1, "gh", stderr="connection reset")
+                    uploads -= 1
+                return fake.gh(*args, **kwargs)
+            with (tempfile.TemporaryDirectory() as directory,
+                  patch.dict(os.environ, {"GITHUB_REPOSITORY": fake.repo}), patch.object(github, "gh", gh)):
+                directory = Path(directory)
+                if package == "orbit-hub":
+                    self.hub_directory(directory, commit)
+                else:
+                    self.publish_directory(directory, commit, [f"{package}-{commit}-linux-x86_64"])
+                github.publish(directory, commit, [package])
+
+        both = [{f"{name}-{i:040x}-linux-x86_64{ext}" for name in github.HUB_NAMES for ext in ("", ".sha256")}
+                for i in range(github.KEEP_BUILDS)]
+        interrupted = "a" * 40
+        with self.assertRaises(subprocess.CalledProcessError):
+            publish(interrupted, "orbit-hub", uploads=2)
+        self.assertEqual(len(names(interrupted)), 2)  # One name's pair; the other has nothing.
+        publish("b" * 40, "orbit-dns")
+        self.assertEqual([names(f"{i:040x}") for i in range(github.KEEP_BUILDS)], both)
+        # The next Hub build moves both windows on, and the oldest commit leaves under both names at once.
+        publish("c" * 40, "orbit-hub")
+        self.assertEqual([names(f"{i:040x}") for i in range(github.KEEP_BUILDS)], [set(), *both[1:]])
 
     def test_a_dns_publish_refuses_darwin_extra_missing_or_mismatched_assets(self):
         sha = "a" * 40

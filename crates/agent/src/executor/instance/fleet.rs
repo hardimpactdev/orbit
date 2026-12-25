@@ -1482,7 +1482,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         /// The runtime's `orbit-gateway` (empty: [`G0`]) and what its unit runs (none: the same).
         gateway_bin: String,
         running_gateway: Option<String>,
-        /// The SHA-256 of `target/release/orbit-gateway` and `orbit-agent`, when both are there.
+        /// The SHA-256 of `target/release/orbit-hub` and `orbit-agent`, when both are there.
         target: Option<(String, String)>,
         pending: String,
         /// How many publishes fail after `current` and `VERSION` moved, before the Gateway restarts and the agent
@@ -1694,7 +1694,10 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         fn outer(&mut self, _secs: u64, argv: &[&str]) -> Result<String, String> {
             self.ran.push(argv.join(" "));
             match argv {
-                ["test", "-x", _] | ["install", "-d", ..] | ["rm", "-rf", ..] => Ok(String::new()),
+                ["test", "-x", _]
+                | ["install", "-d", ..]
+                | ["rm", "-rf", ..]
+                | ["ln", "-f", "-T", ..] => Ok(String::new()),
                 [
                     "sh",
                     "-c",
@@ -1739,7 +1742,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 ["sha256sum", "--", _, _] => self
                     .target
                     .as_ref()
-                    .map(|(g, a)| format!("{g}  orbit-gateway\n{a}  orbit-agent\n"))
+                    .map(|(g, a)| format!("{g}  orbit-hub\n{a}  orbit-agent\n"))
                     .ok_or_else(|| "sha256sum: No such file or directory".into()),
                 ["uname", "-m"] => Ok(format!("{}\n", self.arch.unwrap_or("x86_64"))),
                 ["su", "-", "agent", "-c", command] => {
@@ -1798,7 +1801,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 ["sh", "-c", script, "sh", path, ..]
                     if *script == runtime::CHECK_GATEWAY || *script == runtime::CHECK_AGENT =>
                 {
-                    let binary = if path.contains("orbit-gateway") {
+                    let binary = if path.contains("orbit-hub") {
                         Binary::Gateway
                     } else {
                         Binary::Agent
@@ -1811,7 +1814,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 }
                 ["mv", "-f", "-T", "--", _, to] => {
                     self.installed.push((*to).to_owned());
-                    if to.ends_with("orbit-gateway") {
+                    if to.ends_with("orbit-hub") {
                         self.set_target(Binary::Gateway, PUB_GW);
                     } else {
                         self.set_target(Binary::Agent, PUB_AG);
@@ -2825,7 +2828,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(
             sh.installed,
             [
-                "/srv/workspace/target/release/orbit-gateway",
+                "/srv/workspace/target/release/orbit-hub",
                 "/srv/workspace/target/release/orbit-agent"
             ]
         );

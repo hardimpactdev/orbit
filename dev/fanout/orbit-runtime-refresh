@@ -48,7 +48,11 @@ publish() {
 
 stage=$(mktemp -d "$RT/.stage-XXXXXX")
 install -d -m 755 "$stage/bin"
-install -m 755 "$SRC/orbit-gateway" "$stage/bin/"
+# The workspace builds orbit-hub. A commit from before the rename builds orbit-gateway, which an Agent from before it
+# also installs, so the newer file is the one that was just built. The inner guest's unit keeps its orbit-gateway name.
+hub=$SRC/orbit-hub
+if [ "$SRC/orbit-gateway" -nt "$hub" ]; then hub=$SRC/orbit-gateway; fi
+install -m 755 "$hub" "$stage/bin/orbit-gateway"
 install -m 755 "$NATS" "$stage/bin/nats-server"
 printf 'commit=%s\nbuilt=%s\nnats=%s\n' "$commit" "$(date -u +%FT%TZ)" "$NATS_VERSION" > "$stage/VERSION"
 old_nats=$(sha256sum "$RT/current/bin/nats-server" 2>/dev/null | cut -d' ' -f1 || true)

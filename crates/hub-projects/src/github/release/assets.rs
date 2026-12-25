@@ -28,10 +28,10 @@ pub enum Binary {
 }
 
 impl Binary {
-    /// The build's asset name: the Conn Server's is its current `conn-server-<sha>` one.
+    /// The build's current asset name: the Hub's is `orbit-hub-<sha>`, the Conn Server's `conn-server-<sha>`.
     pub fn asset(self, sha: &str) -> String {
         match self {
-            Self::Gateway => format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
+            Self::Gateway => format!("orbit-hub-{sha}-{}", Platform::LinuxX86_64.as_str()),
             Self::Dns => format!(
                 "{}-{sha}-{}",
                 orbit_proto::dns_binary::BINARY,
@@ -42,15 +42,15 @@ impl Binary {
         }
     }
 
-    /// Every name the build may be published under, preferred first. The Gateway's build moves to
-    /// `orbit-hub-<sha>`. A Conn Server build from before `conn-server-<sha>` was co-published has only
-    /// its `orbit-station-<sha>` name.
+    /// Every name the build may be published under, preferred first. A Hub build from before
+    /// `orbit-hub-<sha>` was published has only its `orbit-gateway-<sha>` name, and a Conn Server build
+    /// from before `conn-server-<sha>` only its `orbit-station-<sha>` one.
     fn published_names(self, sha: &str) -> Vec<String> {
         let name = self.asset(sha);
         match self {
             Self::Gateway => vec![
-                format!("orbit-hub-{sha}-{}", Platform::LinuxX86_64.as_str()),
                 name,
+                format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
             ],
             Self::Station(platform) => vec![
                 name,
@@ -400,7 +400,7 @@ mod tests {
         let sha = "a".repeat(40);
         assert_eq!(
             Binary::Gateway.asset(&sha),
-            format!("orbit-gateway-{sha}-linux-x86_64")
+            format!("orbit-hub-{sha}-linux-x86_64")
         );
         assert_eq!(
             Binary::Agent(Platform::LinuxX86_64).asset(&sha),

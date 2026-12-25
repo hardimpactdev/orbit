@@ -31,11 +31,11 @@ import { appNodes, apps, spec, type App, type Node, type Topology } from "./topo
 
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
-export const root = "/opt/orbit-gateway";
+export const root = "/opt/orbit-hub";
 const gatewayDir = (w: World) => (w.release ? root + "/current/bin" : runtime);
 const services = (w: World) =>
   [
-    ["gateway", "orbit-gateway", gatewayDir(w)],
+    ["gateway", "orbit-hub", gatewayDir(w)],
     ...appNodes(w).map((node) => [node, "orbit-agent", agent] as const),
   ] as const;
 export function verifyProcess(expected: string, before: string, after: string, hashes: string[]) {
@@ -88,7 +88,7 @@ export function attest(w: World) {
 export function layout(w: Pick<World, "build_sha" | "release" | "candidates">) {
   const b = w.release!;
   const a = w.build_sha.slice(0, 12);
-  const version = JSON.stringify({ commit: w.build_sha, sha256: w.candidates["orbit-gateway"] });
+  const version = JSON.stringify({ commit: w.build_sha, sha256: w.candidates["orbit-hub"] });
   const upload = root + "/artifacts/" + b.commit;
   return {
     upload,
@@ -114,20 +114,20 @@ install -d -o nats -g nats -m0700 /var/lib/nats
 install -d -o root -g nats -m0750 /etc/nats
 ln -s candidate /opt/orbit-agent/current
 ${managed?.setup ?? ""}
-ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/gateway
+ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/hub
 `,
   );
   if (managed)
     incus(
       "file",
       "push",
-      bin + "/orbit-gateway-b",
-      w.id + "-gateway" + managed.upload + "/orbit-gateway",
+      bin + "/orbit-hub-b",
+      w.id + "-gateway" + managed.upload + "/orbit-hub",
       "--mode",
       "0755",
     );
   for (const [name, dir] of [
-    ["orbit-gateway", gateway],
+    ["orbit-hub", gateway],
     ["orbit-agent", agent],
   ])
     incus(
@@ -152,7 +152,7 @@ ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/gateway
     "--mode",
     "0755",
   );
-  const pub = exec(w, "gateway", ["cat", "/etc/orbit/ssh/gateway.pub"]);
+  const pub = exec(w, "gateway", ["cat", "/etc/orbit/ssh/hub.pub"]);
   for (const node of appNodes(w)) {
     script(w, node, "install -d -m700 /root/.ssh; ssh-keygen -A; systemctl enable --now ssh");
     exec(w, node, ["tee", "/root/.ssh/authorized_keys"], pub + "\n");
@@ -162,10 +162,10 @@ ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/gateway
     "gateway",
     `
 umask 077
-cat >/etc/orbit/gateway.env <<ENV
+cat >/etc/orbit/hub.env <<ENV
 APP_KEY=base64:$(openssl rand -base64 32)
 ORBIT_NATS_SEED=base64:$(openssl rand -base64 32)
-ORBIT_DB=/var/lib/orbit/gateway.db
+ORBIT_DB=/var/lib/orbit/hub.db
 ORBIT_DOMAIN_SUFFIX=test
 ORBIT_LISTEN=0.0.0.0:8080
 ${managed ? "ORBIT_GITHUB_API_URL=http://127.0.0.1:1" : ""}
@@ -179,13 +179,13 @@ ORBIT_REALTIME_URL=wss://${ip}:8443
 ORBIT_NATS_WS_PEM=/etc/nats/ws.pem
 ENV
 set -a
-source /etc/orbit/gateway.env
+source /etc/orbit/hub.env
 set +a
 echo 'listen: 0.0.0.0:4222
 jetstream { store_dir: "/var/lib/nats" }
 ${managed ? "http: 127.0.0.1:8222" : ""}
 include "nats-auth.conf"' >/etc/nats/nats.conf
-${gateway}/orbit-gateway nats-config >/etc/nats/nats-auth.conf
+${gateway}/orbit-hub nats-config >/etc/nats/nats-auth.conf
 ${managed ? `echo 'max_connections: 43210' >>/etc/nats/nats-auth.conf` : ""}
 chown root:nats /etc/nats/{nats.conf,nats-auth.conf,ws.pem}
 chmod 0640 /etc/nats/{nats.conf,nats-auth.conf,ws.pem}
@@ -193,14 +193,14 @@ umask 022
 sed -e 's|{{binary}}|${runtime}/nats-server|' -e 's|{{config}}|/etc/nats/nats.conf|' >/etc/systemd/system/nats-server.service <<'UNIT'
 ${unit}
 UNIT
-cat >/etc/systemd/system/orbit-gateway.service <<UNIT
+cat >/etc/systemd/system/orbit-hub.service <<UNIT
 [Unit]
 After=nats-server.service
 Requires=nats-server.service
 [Service]
-EnvironmentFile=/etc/orbit/gateway.env
-${managed ? "EnvironmentFile=-/opt/orbit-gateway/current/proof.env" : ""}
-ExecStart=${gateway}/orbit-gateway
+EnvironmentFile=/etc/orbit/hub.env
+${managed ? "EnvironmentFile=-/opt/orbit-hub/current/proof.env" : ""}
+ExecStart=${gateway}/orbit-hub
 Restart=on-failure
 RestartSec=2
 [Install]
@@ -214,7 +214,7 @@ ExecStart=/usr/bin/socat TCP4-LISTEN:8444,reuseaddr,fork TCP4:${ip}:8443
 [Install]
 WantedBy=multi-user.target
 UNIT
-systemctl enable --now nats-server orbit-gateway events
+systemctl enable --now nats-server orbit-hub events
 `,
     120,
   );

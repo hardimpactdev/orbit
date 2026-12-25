@@ -10,7 +10,7 @@ export const hash = (file: string) => command(["sha256sum", file]).split(" ")[0]
 
 function binaryHashes(dir: string) {
   return {
-    "orbit-gateway": hash(dir + "/orbit-gateway"),
+    "orbit-hub": hash(dir + "/orbit-hub"),
     "orbit-agent": hash(dir + "/orbit-agent"),
   };
 }
@@ -29,13 +29,13 @@ function artifacts(dir: string, cargoOutput: string, names: string[]) {
 }
 
 export function builtCandidates(dir: string, cargoOutput: string) {
-  artifacts(dir, cargoOutput, ["orbit-gateway", "orbit-agent"]);
+  artifacts(dir, cargoOutput, ["orbit-hub", "orbit-agent"]);
   return binaryHashes(dir);
 }
 
 export function builtGateway(dir: string, cargoOutput: string) {
-  artifacts(dir, cargoOutput, ["orbit-gateway"]);
-  return hash(dir + "/orbit-gateway");
+  artifacts(dir, cargoOutput, ["orbit-hub"]);
+  return hash(dir + "/orbit-hub");
 }
 
 export function testStamp(head: string) {
@@ -53,14 +53,14 @@ export function checkRelease(
   },
 ) {
   const { build_sha, candidates, release } = build;
-  const gateway = dir + "/orbit-gateway";
+  const gateway = dir + "/orbit-hub";
   if (
     release?.commit !== testStamp(build_sha) ||
-    release.sha256 === candidates["orbit-gateway"] ||
+    release.sha256 === candidates["orbit-hub"] ||
     hash(gateway + "-b") !== release.sha256 ||
-    hash(gateway) !== candidates["orbit-gateway"] ||
-    command([gateway, "--version"]) !== "orbit-gateway " + build_sha ||
-    command([gateway + "-b", "--version"]) !== "orbit-gateway " + release.commit
+    hash(gateway) !== candidates["orbit-hub"] ||
+    command([gateway, "--version"]) !== "orbit-hub " + build_sha ||
+    command([gateway + "-b", "--version"]) !== "orbit-hub " + release.commit
   )
     throw Error("invalid Gateway release pair");
   return release;
@@ -83,7 +83,7 @@ export function verifiedBuild(dir = bin, managed = false) {
       candidates: actual,
       release: checkRelease(dir, { build_sha, candidates, release }),
     };
-  if (command([dir + "/orbit-gateway", "--version"]) !== "orbit-gateway " + build_sha)
+  if (command([dir + "/orbit-hub", "--version"]) !== "orbit-hub " + build_sha)
     throw Error("Gateway version does not match HEAD");
   return { build_sha, candidates: actual };
 }

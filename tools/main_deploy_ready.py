@@ -19,8 +19,8 @@ import publishing
 DEPTH = 200
 KEYED_LOOKUPS = 5
 # Each binary this checkout publishes, with every name its assets and planner tokens may carry, preferred
-# first. The Gateway moves to orbit-hub, so its pair counts under either name.
-BINARIES = {"orbit-gateway": ("orbit-hub", "orbit-gateway"), "orbit-agent": ("orbit-agent",)}
+# first. A Hub build from before its rename has only its orbit-gateway pair.
+BINARIES = {"orbit-hub": ("orbit-hub", "orbit-gateway"), "orbit-agent": ("orbit-agent",)}
 SUPPLEMENT_BINARIES = {**BINARIES, "orbit-dns": ("orbit-dns",)}
 
 
@@ -194,7 +194,7 @@ def supplement_plan(chain, assets, plan_releases, plan_packages,
     packages = dict(plan_packages)
     for binary in ordered:
         packages.setdefault(binary, plan.RELEASE_PACKAGES[binary])
-    new_gateway = gateway_changed or ("orbit-gateway" in missing)
+    new_gateway = gateway_changed or ("orbit-hub" in missing)
     new_agent = agent_changed or ("orbit-agent" in missing)
     new_dns = dns_changed or ("orbit-dns" in missing)
     supplement_agent_base = ""
@@ -253,7 +253,7 @@ def wait_for_builds(chain):
         time.sleep(min(15, remaining))
         time_left(deadline, waiting)
         missing = missing_pairs(chain, published_assets(), deadline)
-    print("builds-main has compatible Linux pairs for orbit-gateway and orbit-agent")
+    print("builds-main has compatible Linux pairs for orbit-hub and orbit-agent")
 
 
 def emit_supplement_plan():

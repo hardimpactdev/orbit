@@ -1704,7 +1704,7 @@ mod tests {
             "orbit-agent websocket-apps"
         ));
         assert!(!is_main_agent_connection("beast", "orbit-agent-switch"));
-        assert!(!is_main_agent_connection("beast", "orbit-gateway"));
+        assert!(!is_main_agent_connection("beast", "orbit-hub"));
         assert!(!is_main_agent_connection("beast", ""));
 
         // Multiple overlapping main connections keep the node online until the last one closes.

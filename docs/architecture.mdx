@@ -35,7 +35,7 @@ Four NATS message patterns connect the Gateway and every agent:
 
 ## Gateway
 
-The Gateway (`orbit-gateway`) runs on the `gateway` node on `laravel-rust` and is the single source of truth for fleet state.
+The Gateway (`orbit-hub`) runs on the `gateway` node on `laravel-rust` and is the single source of truth for fleet state.
 
 - **HTTP API and MCP.** Serves the versioned HTTP API under `/api/v1`, an unauthenticated `GET /health` endpoint, and a stateless JSON-RPC MCP server at `POST /mcp` backed by the same handlers. Every `/api/v1` and `/mcp` request identifies the caller by its WireGuard peer address, checks node access grants, and rejects cross-origin browser requests; live-event WebSocket clients mint a 15-minute peer-bound grant through [`realtime:auth`](/api/realtime/auth). See [Using the API](/api/overview) and [`mcp:tools`](/api/mcp/tools).
 - **Data layer and encrypted secrets.** Runs on `laravel-rust`'s database layer (SQLite in WAL mode via `sqlx`), applying pending schema files automatically at startup. Every stored secret—database connection passwords, database user passwords, WebSocket app secrets, Instance `.env` values, and Process and Project process specs—is encrypted at rest with the Gateway's `APP_KEY` using `laravel-rust` `Encrypted<T>` columns. Key rotation uses `APP_PREVIOUS_KEYS`, and the Gateway re-encrypts older rows under the current key at startup. The Gateway refuses to start without a valid `APP_KEY`.

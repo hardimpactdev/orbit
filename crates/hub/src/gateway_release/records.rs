@@ -127,6 +127,16 @@ pub(crate) async fn active() -> Result<bool> {
     )
 }
 
+/// The one release that is queued or running (`gateway_release_active`).
+pub(super) async fn unfinished() -> Result<Option<Record>> {
+    sql(format!("{SELECT} WHERE outcome IN ('queued', 'running')"))?
+        .select_one()
+        .await?
+        .as_ref()
+        .map(row)
+        .transpose()
+}
+
 pub(super) async fn failed_commits() -> Result<HashSet<String>> {
     db::sql("SELECT sha FROM gateway_releases WHERE id IN (SELECT MAX(id) FROM gateway_releases GROUP BY sha)
         AND outcome IN ('failed', 'switched_back')")?

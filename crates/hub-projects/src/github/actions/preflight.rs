@@ -6,7 +6,7 @@
 //! It first checks that it talks to the expected installation and repository and refuses otherwise. It dispatches
 //! nothing, stores nothing and changes no App setting. Its report holds only IDs, counts, status names, the numbers of
 //! GitHub's rate-limit headers and the installation's permission names; never a token, a signature, a delivery body or a
-//! job log. It is run by hand through `orbit-gateway actions-preflight`, never in CI or at Hub startup.
+//! job log. It is run by hand through `orbit-hub actions-preflight`, never in CI or at Hub startup.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -27,7 +27,8 @@ const WINDOW_HOURS: i64 = 24;
 const DELIVERY_PAGES: usize = 3;
 
 /// How the preflight is called.
-pub const USAGE: &str = "usage: orbit-gateway actions-preflight --installation <id> --repository <id> --name <owner/name>";
+pub const USAGE: &str =
+    "usage: orbit-hub actions-preflight --installation <id> --repository <id> --name <owner/name>";
 
 /// The source the operator expects the preflight to read: installation and repository by ID, and the repository's
 /// name, which GitHub must report for that ID.

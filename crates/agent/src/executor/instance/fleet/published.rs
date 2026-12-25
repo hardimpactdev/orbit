@@ -44,8 +44,9 @@ pub(super) struct BinaryNames {
     pub release_token: &'static str,
     pub executable: &'static str,
     pub asset_stem: &'static str,
-    /// The name a newer planner and publication use for the same binary, in place of `release_token` and `asset_stem`.
-    pub renamed: Option<&'static str>,
+    /// The one name an older planner, publication or checkout uses for the same binary, in place of `release_token`,
+    /// `asset_stem` and `executable`.
+    pub former: Option<&'static str>,
 }
 
 impl Binary {
@@ -56,10 +57,10 @@ impl Binary {
             Self::Gateway => BinaryNames {
                 role: self,
                 cargo_package: "orbit-hub",
-                release_token: "orbit-gateway",
-                executable: "orbit-gateway",
-                asset_stem: "orbit-gateway",
-                renamed: Some("orbit-hub"),
+                release_token: "orbit-hub",
+                executable: "orbit-hub",
+                asset_stem: "orbit-hub",
+                former: Some("orbit-gateway"),
             },
             Self::Agent => BinaryNames {
                 role: self,
@@ -67,7 +68,7 @@ impl Binary {
                 release_token: "orbit-agent",
                 executable: "orbit-agent",
                 asset_stem: "orbit-agent",
-                renamed: None,
+                former: None,
             },
         }
     }
@@ -86,7 +87,7 @@ impl BinaryNames {
 
     /// Whether the release planner's `token` names this binary.
     pub(super) fn released_as(self, token: &str) -> bool {
-        token == self.release_token || Some(token) == self.renamed
+        token == self.release_token || Some(token) == self.former
     }
 
     pub(super) fn asset(self, commit: &str) -> String {
@@ -95,9 +96,9 @@ impl BinaryNames {
 
     /// Every name its asset for `commit` may have on [`TAG`], preferred first.
     fn published_names(self, commit: &str) -> impl Iterator<Item = String> {
-        self.renamed
+        [self.asset_stem]
             .into_iter()
-            .chain([self.asset_stem])
+            .chain(self.former)
             .map(move |stem| self.asset_as(stem, commit))
     }
 
@@ -500,7 +501,7 @@ pub(super) const DIVERGENT: BinaryNames = BinaryNames {
     release_token: "planner-token",
     executable: "installed-bin",
     asset_stem: "published-file",
-    renamed: Some("renamed-file"),
+    former: Some("former-file"),
 };
 
 #[cfg(test)]
@@ -525,7 +526,7 @@ mod tests {
         let c = "a".repeat(40);
         assert_eq!(
             Binary::Gateway.asset(&c),
-            format!("orbit-gateway-{c}-linux-x86_64")
+            format!("orbit-hub-{c}-linux-x86_64")
         );
         assert_eq!(
             Binary::Agent.asset(&c),

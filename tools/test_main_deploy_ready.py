@@ -14,6 +14,7 @@ import main_deploy_ready as gate
 
 HEAD, PARENT, OLD = CHAIN = ["bd01a9e4", "6c4f1016", "91abb4f2"]
 GATEWAY, AGENT = gate.BINARIES
+FORMER = "orbit-gateway"
 
 
 def pair(binary, sha):
@@ -85,28 +86,28 @@ class PlannerTests(unittest.TestCase):
                 if package == "orbit-dns":
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
 
-    def test_hub_assets_and_planner_tokens_count_as_the_gateway(self):
-        hub = pair("orbit-hub", OLD)
+    def test_former_gateway_assets_and_planner_tokens_count_as_the_hub(self):
         old_agent = pair(AGENT, OLD)
-        for tokens, expected in [([], {}), (["orbit-hub"], {GATEWAY: 2}), (["orbit-gateway"], {GATEWAY: 2}),
+        for tokens, expected in [([], {}), ([GATEWAY], {GATEWAY: 2}), ([FORMER], {GATEWAY: 2}),
                                  (["orbit-dns"], {})]:
-            for gateway in (hub, pair(GATEWAY, OLD)):
+            for gateway in (pair(GATEWAY, OLD), pair(FORMER, OLD)):
                 with self.subTest(tokens=tokens, asset=gateway[0]["name"]), fake_git({OLD: planner(tokens)}):
                     gate.releases.cache_clear()
                     self.assertEqual(gate.missing_pairs(CHAIN, gateway + old_agent, self.deadline), expected)
         # The newest pair under either name decides, and a pair never spans two names.
-        with fake_git({OLD: planner(["orbit-hub"])}):
+        with fake_git({OLD: planner([GATEWAY])}):
             gate.releases.cache_clear()
-            newest = pair("orbit-hub", HEAD) + pair(GATEWAY, OLD) + pair(AGENT, HEAD)
+            newest = pair(GATEWAY, HEAD) + pair(FORMER, OLD) + pair(AGENT, HEAD)
             self.assertEqual(gate.missing_pairs(CHAIN, newest, self.deadline), {})
-            mixed = [pair("orbit-hub", HEAD)[0], pair(GATEWAY, HEAD)[1]] + pair(AGENT, HEAD)
+            mixed = [pair(GATEWAY, HEAD)[0], pair(FORMER, HEAD)[1]] + pair(AGENT, HEAD)
             self.assertEqual(gate.missing_pairs(CHAIN, mixed, self.deadline), {GATEWAY: 3})
 
-    def test_supplement_keeps_publishing_the_gateway_under_its_current_name(self):
-        assets = pair("orbit-hub", HEAD) + pair(AGENT, HEAD) + pair("orbit-dns", HEAD)
-        plan = gate.supplement_plan(CHAIN, assets, [], {}, False, False, False, self.deadline)
-        self.assertEqual(plan, ([], {}, False, False, False, ""))
-        plan = gate.supplement_plan(CHAIN, assets[2:], [], {}, False, False, False, self.deadline)
+    def test_supplement_selects_the_hub_only_without_a_pair_under_either_name(self):
+        others = pair(AGENT, HEAD) + pair("orbit-dns", HEAD)
+        for name in (GATEWAY, FORMER):
+            plan = gate.supplement_plan(CHAIN, pair(name, HEAD) + others, [], {}, False, False, False, self.deadline)
+            self.assertEqual(plan, ([], {}, False, False, False, ""))
+        plan = gate.supplement_plan(CHAIN, others, [], {}, False, False, False, self.deadline)
         self.assertEqual(plan, ([GATEWAY], {GATEWAY: "orbit-hub"}, True, False, False, ""))
 
     def test_layout_checked_before_accepting_empty_or_dns_only_plans(self):
@@ -280,7 +281,7 @@ class DeploymentTests(unittest.TestCase):
             {"head_sha": "side", "status": "in_progress"},
         ]
         self.sha_runs = {PARENT: [{"head_sha": PARENT, "status": "completed", "conclusion": "failure"}]}
-        with self.assertRaisesRegex(SystemExit, f"orbit-gateway.*{PARENT}.*{OLD}"):
+        with self.assertRaisesRegex(SystemExit, f"orbit-hub.*{PARENT}.*{OLD}"):
             gate.wait_for_builds(CHAIN)
         self.sleep.assert_not_called()
 
@@ -303,7 +304,7 @@ class DeploymentTests(unittest.TestCase):
 
         self.assets.side_effect = assets
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
-        with self.assertRaisesRegex(SystemExit, "timed out.*orbit-gateway"):
+        with self.assertRaisesRegex(SystemExit, "timed out.*orbit-hub"):
             gate.wait_for_builds(CHAIN)
         self.sleep.assert_called_once_with(1)
 
@@ -319,7 +320,7 @@ class DeploymentTests(unittest.TestCase):
 
         self.plan.side_effect = evaluate
         with fake_git({PARENT: planner([])}) as run:
-            with self.assertRaisesRegex(SystemExit, "timed out.*orbit-gateway"):
+            with self.assertRaisesRegex(SystemExit, "timed out.*orbit-hub"):
                 gate.wait_for_builds(CHAIN)
         self.plan.assert_called_once_with(PARENT, 900)
         self.assertEqual(run.call_args.kwargs["timeout"], 2)

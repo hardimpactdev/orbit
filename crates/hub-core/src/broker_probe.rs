@@ -1,5 +1,5 @@
 //! The installed NATS broker probe: a strictly read-only look at the broker the Hub would adopt (`3D-5`) or relocate
-//! (`3J-4`), before anything changes. `orbit-gateway broker-probe` runs it.
+//! (`3J-4`), before anything changes. `orbit-hub broker-probe` runs it.
 //!
 //! The probe passes only when all five checks pass:
 //!
@@ -65,8 +65,8 @@ pub enum Target {
 
 impl Target {
     pub const USAGE: &str =
-        "usage: orbit-gateway broker-probe --node <name> [--owner hub|external] [--ca <root.pem>]
-       orbit-gateway broker-probe --legacy-colocated [--ca <root.pem>]";
+        "usage: orbit-hub broker-probe --node <name> [--owner hub|external] [--ca <root.pem>]
+       orbit-hub broker-probe --legacy-colocated [--ca <root.pem>]";
 
     /// Parses `--node <name> [--owner hub|external]` or `--legacy-colocated`.
     ///
@@ -775,7 +775,7 @@ pub fn check_jetstream(inspection: &BrokerInspection, js: &Result<JetStream, Str
 /// The bounded, read-only client: the Gateway's nkey, at most [`CONNECT_TIMEOUT`] to connect and one reconnect.
 async fn connect(inputs: &Inputs, url: &str) -> Result<(async_nats::Client, Endpoint), String> {
     let mut options = async_nats::ConnectOptions::with_nkey(inputs.keys.gateway_seed())
-        .name("orbit-gateway-broker-probe")
+        .name("orbit-hub-broker-probe")
         .connection_timeout(CONNECT_TIMEOUT)
         .request_timeout(Some(REQUEST_TIMEOUT))
         .max_reconnects(1);
@@ -995,7 +995,7 @@ async fn host_checks(
 
 // ---- adoption ---------------------------------------------------------------------------------------------------
 
-/// The broker `orbit-gateway broker-adopt` would record: the node that runs it, how its host is read, and the
+/// The broker `orbit-hub broker-adopt` would record: the node that runs it, how its host is read, and the
 /// settings to record. [`Inputs::broker`] carries the candidate settings' URLs, which the probe checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adoption {

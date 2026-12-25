@@ -9,12 +9,12 @@ Use `PATCH /api/v1/ai-router/models` to change one family's selection. Run these
 
 ## Use the Gateway command
 
-Run `orbit-gateway ai-router-models` with the Gateway origin to inspect the catalog. The command calls GET or PATCH using the same WireGuard peer access as curl. Both interfaces apply changes immediately and return the updated catalog.
+Run `orbit-hub ai-router-models` with the Gateway origin to inspect the catalog. The command calls GET or PATCH using the same WireGuard peer access as curl. Both interfaces apply changes immediately and return the updated catalog.
 
 ```bash
-orbit-gateway ai-router-models "$GATEWAY"
-orbit-gateway ai-router-models "$GATEWAY" pin codex astra gpt-6.3-astra
-orbit-gateway ai-router-models "$GATEWAY" clear codex astra
+orbit-hub ai-router-models "$GATEWAY"
+orbit-hub ai-router-models "$GATEWAY" pin codex astra gpt-6.3-astra
+orbit-hub ai-router-models "$GATEWAY" clear codex astra
 ```
 
 ## Pin a release

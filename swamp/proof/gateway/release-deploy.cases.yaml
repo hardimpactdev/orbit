@@ -86,7 +86,7 @@ cases:
                 test "$(readlink /opt/orbit-gateway/current)" = "${previous}" &&
                 python3 -c 'import sqlite3, sys; conn = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True);
                 assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)'
-                '/opt/orbit-gateway/${previous}/backups/${release_op}/gateway.db'
+                '/opt/orbit-gateway/${previous}/backups/${release_op}/hub.db'
           - api:
               method: GET
               path: gateway/release-automation

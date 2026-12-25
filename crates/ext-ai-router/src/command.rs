@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::catalog::{Catalog, Pin};
 
-const HELP: &str = "usage: orbit-gateway ai-router-models <gateway-url> [pin <provider> <family> <model> | clear <provider> <family>]
+const HELP: &str = "usage: orbit-hub ai-router-models <gateway-url> [pin <provider> <family> <model> | clear <provider> <family>]
 Uses the calling WireGuard peer's Gateway access. Pin and clear take effect immediately.
 ";
 

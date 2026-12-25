@@ -68,7 +68,7 @@ A backup is useless without the keys that decrypt it and the secrets the restore
 
 A restored Hub needs a few checks before it serves normal traffic. The [restore guide](/guides/restore-a-hub#check-the-restored-hub) walks through them:
 
-1. **Serving identity.** The Gateway takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. At start it refuses only when that address belongs to a different node in the database, or when that node exists with a different WireGuard address. A new node name with a new address is not refused: the Gateway adds the new node and leaves the old Hub's node at its old address with its grants. `orbit-gateway hub-restore` rewrites the restored record only when you pass `--serving-node` and `--serving-address`.
+1. **Serving identity.** The Gateway takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. At start it refuses only when that address belongs to a different node in the database, or when that node exists with a different WireGuard address. A new node name with a new address is not refused: the Gateway adds the new node and leaves the old Hub's node at its old address with its grants. `orbit-hub hub-restore` rewrites the restored record only when you pass `--serving-node` and `--serving-address`.
 2. **`APP_KEY`.** A start that fails with `could not decrypt <table>.<column>` means the Gateway does not have the `APP_KEY` the database was written with.
 3. **`gateway.orbit`.** The [VPN hub](/concepts/vpn#private-dns-answers) answers `gateway.orbit` with the serving host's address. Check that it points at the new host.
 4. **NATS.** Check that nodes reconnect and report online.

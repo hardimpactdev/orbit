@@ -1,4 +1,4 @@
-//! The Orbit Gateway binary.
+//! The Orbit Hub binary, `orbit-hub`.
 
 // The MCP input schemas generated from `docs/openapi.json` are `json!` literals; `node:update`'s nests past the default.
 #![recursion_limit = "256"]
@@ -75,7 +75,7 @@ use anyhow::Context;
 
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
-        println!("orbit-gateway {}", gateway_release::VERSION);
+        println!("orbit-hub {}", gateway_release::VERSION);
         return ExitCode::SUCCESS;
     }
     if std::env::args_os().nth(1).as_deref()
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
             None => ExitCode::FAILURE,
         };
     }
-    // `orbit-gateway hub-restore` recreates the Hub database on a new host from an encrypted
+    // `orbit-hub hub-restore` recreates the Hub database on a new host from an encrypted
     // backup. It needs no database, Gateway configuration or NATS, so it runs before all of them.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_restore::COMMAND)) {
         return hub_restore::main(std::env::args_os().skip(2).collect());
@@ -105,12 +105,12 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("orbit-gateway: {error:#}");
+                eprintln!("orbit-hub: {error:#}");
                 ExitCode::FAILURE
             }
         };
     }
-    // `orbit-gateway nats-config` renders NATS authorization and the optional WSS listener.
+    // `orbit-hub nats-config` renders NATS authorization and the optional WSS listener.
     if std::env::args().nth(1).as_deref() == Some("nats-config") {
         return match nats_config::from_env(app::tool, app::offline_tool) {
             Ok(config) => {
@@ -118,22 +118,22 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
+                eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
         };
     }
-    // `orbit-gateway fleet-ca <generate|import|show>` manages the Fleet Root CA in ORBIT_DB.
+    // `orbit-hub fleet-ca <generate|import|show>` manages the Fleet Root CA in ORBIT_DB.
     if std::env::args().nth(1).as_deref() == Some("fleet-ca") {
         return match fleet_ca(std::env::args().skip(2).collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
+                eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
         };
     }
-    // `orbit-gateway actions-preflight` reads the installed GitHub App's Actions and webhook grant once, read-only.
+    // `orbit-hub actions-preflight` reads the installed GitHub App's Actions and webhook grant once, read-only.
     if std::env::args().nth(1).as_deref() == Some("actions-preflight") {
         return match actions_preflight(std::env::args().skip(2).collect()) {
             Ok(report) => {
@@ -145,12 +145,12 @@ fn main() -> ExitCode {
                 }
             }
             Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
+                eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
         };
     }
-    // `orbit-gateway broker-probe` checks an installed NATS broker read-only; it starts no worker and writes nothing.
+    // `orbit-hub broker-probe` checks an installed NATS broker read-only; it starts no worker and writes nothing.
     if std::env::args().nth(1).as_deref() == Some("broker-probe") {
         return match broker_probe(std::env::args().skip(2).collect()) {
             Ok((report, secrets)) => {
@@ -162,12 +162,12 @@ fn main() -> ExitCode {
                 }
             }
             Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
+                eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
         };
     }
-    // `orbit-gateway broker-adopt` records an installed broker the probe verified, in place: it never changes the broker.
+    // `orbit-hub broker-adopt` records an installed broker the probe verified, in place: it never changes the broker.
     if std::env::args().nth(1).as_deref() == Some(broker_adopt::ADOPT) {
         return match broker_adopt::adopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
             Ok(outcome) => {
@@ -179,12 +179,12 @@ fn main() -> ExitCode {
                 }
             }
             Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
+                eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
         };
     }
-    // `orbit-gateway broker-unadopt` undoes that record when nothing changed since; the broker stays as it is.
+    // `orbit-hub broker-unadopt` undoes that record when nothing changed since; the broker stays as it is.
     if std::env::args().nth(1).as_deref() == Some(broker_adopt::UNADOPT) {
         return match broker_adopt::unadopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
             Ok(line) => {
@@ -192,7 +192,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
+                eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
         };
@@ -208,14 +208,14 @@ fn main() -> ExitCode {
     }) {
         Ok(config) => config,
         Err(err) => {
-            eprintln!("orbit-gateway: {err:#}");
+            eprintln!("orbit-hub: {err:#}");
             return ExitCode::FAILURE;
         }
     };
     match app::serve(config, release_source, asset_origin) {
         Ok(app) => app.run(),
         Err(err) => {
-            eprintln!("orbit-gateway: {err}");
+            eprintln!("orbit-hub: {err}");
             ExitCode::FAILURE
         }
     }
@@ -257,9 +257,9 @@ fn import_documents_dispatches_offline_through_the_extension_registry() {
     assert!(!db_path.exists());
 }
 
-const FLEET_CA_USAGE: &str = "usage: orbit-gateway fleet-ca generate [--replace]
-       orbit-gateway fleet-ca import <root.crt> <root.key> [--replace]
-       orbit-gateway fleet-ca show";
+const FLEET_CA_USAGE: &str = "usage: orbit-hub fleet-ca generate [--replace]
+       orbit-hub fleet-ca import <root.crt> <root.key> [--replace]
+       orbit-hub fleet-ca show";
 
 /// `fleet-ca generate`, `fleet-ca import <certificate file> <key file>` (each with `--replace` to replace a stored root)
 /// and `fleet-ca show`. Each prints the root's public facts as one JSON line ([`pki::Summary`]); nothing prints the key.
@@ -305,7 +305,7 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
     };
     match summary {
         Some(summary) => println!("{}", serde_json::to_string(&summary)?),
-        None => anyhow::bail!("no Fleet Root CA yet: `orbit-gateway fleet-ca generate` makes one"),
+        None => anyhow::bail!("no Fleet Root CA yet: `orbit-hub fleet-ca generate` makes one"),
     }
     Ok(())
 }

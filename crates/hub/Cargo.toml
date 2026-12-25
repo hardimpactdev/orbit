@@ -3,11 +3,10 @@ name = "orbit-hub"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-default-run = "orbit-gateway"
+default-run = "orbit-hub"
 
-# The installed service, its paths and the published assets still use this name.
 [[bin]]
-name = "orbit-gateway"
+name = "orbit-hub"
 path = "src/main.rs"
 
 [dependencies]

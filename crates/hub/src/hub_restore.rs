@@ -1,4 +1,4 @@
-//! `orbit-gateway hub-restore`: recreates the Hub's SQLite database on a new host from one encrypted
+//! `orbit-hub hub-restore`: recreates the Hub's SQLite database on a new host from one encrypted
 //! Hub backup in private S3.
 //!
 //! It runs before `Config::from_env`, so it needs no database, no running Gateway and no NATS, and
@@ -51,7 +51,7 @@ pub(crate) const ACCESS_KEY_ID_ENV: &str = "ORBIT_HUB_BACKUP_S3_ACCESS_KEY_ID";
 /// The read-only recovery secret access key.
 pub(crate) const SECRET_ACCESS_KEY_ENV: &str = "ORBIT_HUB_BACKUP_S3_SECRET_ACCESS_KEY";
 
-const USAGE: &str = "usage: orbit-gateway hub-restore --generation <latest|previous|<id>> --database <path> [--serving-node <id> --serving-address <ip>]
+const USAGE: &str = "usage: orbit-hub hub-restore --generation <latest|previous|<id>> --database <path> [--serving-node <id> --serving-address <ip>]
 
 Restores the Hub database from one encrypted Hub backup onto this host. It reads
 ORBIT_HUB_BACKUP_KEY and the read-only recovery credentials ORBIT_HUB_BACKUP_S3_ENDPOINT,
@@ -78,7 +78,7 @@ pub(crate) fn main(args: Vec<OsString>) -> ExitCode {
         }
         Err(err) => {
             let message = hub_backup_sanitize(&format!("{err:#}"));
-            eprintln!("orbit-gateway hub-restore: {message}");
+            eprintln!("orbit-hub hub-restore: {message}");
             ExitCode::FAILURE
         }
     }
@@ -426,7 +426,7 @@ pub(crate) async fn restore_with(
     let mut report = String::new();
     let _ = writeln!(
         report,
-        "restored backup {} taken {} by orbit-gateway {} to {}",
+        "restored backup {} taken {} by orbit-hub {} to {}",
         manifest.generation,
         manifest.created_at.to_rfc3339(),
         manifest.gateway_version,

@@ -11,7 +11,8 @@ use sha2::{Digest as _, Sha256};
 /// Prefixes the release folders and units, so a second Hub can share a host.
 pub(super) const PREFIX_ENV: &str = "ORBIT_NAME_PREFIX";
 
-/// Only these complete triples may be used for a release. The first is the legacy default.
+/// Only these complete triples may be used for a release: the Hub's own `<prefix>-hub`, which is the default, then the
+/// `<prefix>-gateway` a host keeps until `scripts/migrate-hub-host.py` moves it, and for its retained releases after.
 pub(super) static LAYOUTS: std::sync::LazyLock<[Layout; 2]> = std::sync::LazyLock::new(|| {
     let prefix =
         std::env::var(PREFIX_ENV).unwrap_or_else(|_| orbit_proto::DEFAULT_NAME_PREFIX.to_owned());
@@ -43,11 +44,16 @@ impl Layout {
 
 /// The prefix names the folder and the unit. The binary keeps its published name, as the Agent's does.
 pub(super) fn layouts(base: &Path, prefix: &str) -> [Layout; 2] {
-    ["gateway", "hub"].map(|name| Layout {
+    ["hub", "gateway"].map(|name| Layout {
         root: base.join(format!("{prefix}-{name}")),
         binary: format!("bin/orbit-{name}"),
         service: format!("{prefix}-{name}.service"),
     })
+}
+
+/// The `<prefix>-gateway` layout. A swap plan that names no layout was written for it.
+pub(super) fn legacy(layouts: &[Layout; 2]) -> &Layout {
+    &layouts[1]
 }
 
 /// The layout whose `<version>/<binary>` is the running `exe`. A Hub that runs outside both roots
@@ -120,7 +126,7 @@ pub(super) fn read_version(layout: &Layout, version: &str) -> Result<Version> {
     );
     ensure!(
         dir.join(&layout.binary).symlink_metadata()?.is_file(),
-        "missing Gateway binary"
+        "missing Hub binary"
     );
     Ok(manifest)
 }
@@ -143,7 +149,7 @@ fn digest(file: &Path) -> Result<String> {
 pub(super) fn verify(file: &Path, expected: &str) -> Result<()> {
     ensure!(
         is_hex(expected, 64) && digest(file)? == expected,
-        "Gateway binary SHA-256 does not match the release checksum"
+        "Hub binary SHA-256 does not match the release checksum"
     );
     Ok(())
 }
@@ -307,7 +313,7 @@ mod tests {
     fn artifact(root: &Path, commit: &str, data: &[u8]) {
         let path = root.join("artifacts").join(commit);
         fs::create_dir_all(&path).unwrap();
-        fs::write(path.join("orbit-gateway"), data).unwrap();
+        fs::write(path.join("orbit-hub"), data).unwrap();
         fs::write(path.join("sha256"), format!("{SHA256_ABC}\n")).unwrap();
     }
 
@@ -352,7 +358,7 @@ mod tests {
         let base = dir.path().canonicalize().unwrap();
         for prefix in ["orbit", "orbit-alt"] {
             let layouts = layouts(&base, prefix);
-            for (layout, name) in layouts.iter().zip(["gateway", "hub"]) {
+            for (layout, name) in layouts.iter().zip(["hub", "gateway"]) {
                 assert_eq!(layout.root, base.join(format!("{prefix}-{name}")));
                 assert_eq!(layout.service, format!("{prefix}-{name}.service"));
                 assert_eq!(layout.unit(), format!("{prefix}-{name}"));
@@ -361,6 +367,7 @@ mod tests {
                 assert_eq!(exe.file_name().unwrap(), &*format!("orbit-{name}"));
                 assert_eq!(running(&layouts, &exe), layout);
             }
+            assert_eq!(legacy(&layouts).unit(), format!("{prefix}-gateway"));
             for other in ["runtime/current/bin/orbit-hub", "orbit-hub/bin/orbit-hub"] {
                 assert_eq!(running(&layouts, &base.join(other)), &layouts[0]);
             }

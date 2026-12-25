@@ -118,7 +118,7 @@ test("diff requires exactly one --chart family/command before reading proof stat
 test("binding checks the expected chart independently of the world, build and process identities", () => {
   const build = {
     build_sha: "b".repeat(40),
-    candidates: { "orbit-gateway": "c".repeat(64), "orbit-agent": "d".repeat(64) },
+    candidates: { "orbit-hub": "c".repeat(64), "orbit-agent": "d".repeat(64) },
   };
   const w = {
     id: "op123456789abc",
@@ -131,10 +131,10 @@ test("binding checks the expected chart independently of the world, build and pr
   const processes = [
     {
       guest: "gateway" as const,
-      service: "orbit-gateway" as const,
+      service: "orbit-hub" as const,
       pid: 18,
-      sha256: build.candidates["orbit-gateway"],
-      staged: build.candidates["orbit-gateway"],
+      sha256: build.candidates["orbit-hub"],
+      staged: build.candidates["orbit-hub"],
     },
   ];
   w.attestation_digest = identityDigest(w, processes);

@@ -88,7 +88,7 @@ fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
     }
 }
 
-/// Reads the Hub setting `ORBIT_HUB_<name>`, else `ORBIT_GATEWAY_<name>`, which installed Hubs still set.
+/// Reads the Hub setting `ORBIT_HUB_<name>`, else `ORBIT_GATEWAY_<name>`, which a Hub installed before the rename still sets.
 ///
 /// # Errors
 /// As [`std::env::var`]. A set `ORBIT_HUB_<name>` always wins, also when it is not UTF-8.
@@ -108,7 +108,7 @@ pub(crate) fn hub_var_from(
     }
 }
 
-/// The names the Hub's database file may have: today's and the one it moves to.
+/// The names the Hub's database file may have: `hub.db`, and `gateway.db` on a host that has not moved to it.
 pub const DATABASE_NAMES: [&str; 2] = ["gateway.db", "hub.db"];
 
 /// Refuses `db_path` when its folder would then hold the Hub's database under both
@@ -530,7 +530,7 @@ impl AppState {
         let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?;
         let nats_connection = Arc::new(tokio::sync::watch::Sender::new((0_u64, false)));
         let mut options = async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed())
-            .name("orbit-gateway")
+            .name("orbit-hub")
             .event_callback({
                 let nats_connection = Arc::clone(&nats_connection);
                 move |event| {
@@ -562,7 +562,9 @@ impl AppState {
         let ssh = bootstrap::SshBootstrap::new(config.bootstrap.clone())
             .await
             .map_err(anyhow::Error::msg)
-            .context("load the Gateway's SSH key (<ORBIT_SSH_KEY_DIR>/gateway)")?;
+            .context(
+                "load the Hub's SSH key (<ORBIT_SSH_KEY_DIR>/hub or <ORBIT_SSH_KEY_DIR>/gateway)",
+            )?;
         Ok(Self {
             hooks: Hooks::default(),
             replica_cleanup: Arc::default(),
@@ -917,6 +919,8 @@ mod hub_rename_tests {
 
             std::os::unix::fs::symlink(&other, &db).unwrap();
             refuse_competing_database(&db).unwrap();
+            // `scripts/migrate-hub-host.py` leaves `gateway.db` as a link to `hub.db`, and either name may be configured.
+            refuse_competing_database(&other).unwrap();
             std::fs::remove_file(&other).unwrap();
             refuse_competing_database(&db).unwrap_err();
         }

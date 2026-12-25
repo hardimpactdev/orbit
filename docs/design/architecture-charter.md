@@ -86,7 +86,7 @@ Locked in with Nick on 2026-12-08 after the dedicated slice-readiness audit:
 - Dev containers use an **on-demand `git` credential helper** (plus a thin `gh` wrapper setting `GH_TOKEN`) calling local `orbit-agent` → Core NATS Request/Reply → Gateway (which caches installation tokens in RAM for 45 minutes). Zero polling, zero idle write tokens on container disks, always fresh on wake.
 
 ### 11. Native Rust Gateway Self-Updater — Zero Swamp in Operations (Slice 5)
-- `gateway:release:deploy` and `gateway:release:rollback` use a **native Rust transient-systemd-unit self-updater** (SHA-256 verify, SQLite `VACUUM INTO` backup, atomic `/opt/orbit-gateway/current` symlink swap, `/up` health probe, automatic rollback on failure — matching `orbit-agent`'s `tool.release`). **Swamp is completely eliminated from production operations.**
+- `gateway:release:deploy` and `gateway:release:rollback` use a **native Rust transient-systemd-unit self-updater** (SHA-256 verify, SQLite `VACUUM INTO` backup, atomic `/opt/orbit-hub/current` symlink swap, `/up` health probe, automatic rollback on failure — matching `orbit-agent`'s `tool.release`). **Swamp is completely eliminated from production operations.**
 
 ### 12. Production Ingress Cutover Without `caddy.adopt` (Slice 6)
 - Cut over `ingress` (Node 1841) and `services` (Node 17) via a **one-time Let's Encrypt cert directory copy** into Omega's managed `<prefix>-caddy` storage dir, verifying routes on coexistence `:8480/:8443` via `admin.sock`, followed by one atomic `:80/:443` swap. Zero permanent `caddy.adopt` code anywhere.

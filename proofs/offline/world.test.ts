@@ -157,14 +157,14 @@ test("a stale world cannot reset a replacement peer", () => {
 
 function stageCandidates(dir: string) {
   const build_sha = command(["git", "rev-parse", "HEAD"]);
-  const gateway = "#!/bin/sh\necho orbit-gateway " + build_sha + "\n";
-  writeFileSync(dir + "/orbit-gateway", gateway, { mode: 0o755 });
+  const gateway = "#!/bin/sh\necho orbit-hub " + build_sha + "\n";
+  writeFileSync(dir + "/orbit-hub", gateway, { mode: 0o755 });
   writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
   const output = (name: string) =>
     JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
-  const candidates = builtCandidates(dir, output("orbit-gateway") + "\n" + output("orbit-agent"));
+  const candidates = builtCandidates(dir, output("orbit-hub") + "\n" + output("orbit-agent"));
   writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates }));
-  return { build_sha, candidates, gatewayOnly: output("orbit-gateway") };
+  return { build_sha, candidates, gatewayOnly: output("orbit-hub") };
 }
 
 function up(dir: string, incus: string) {

@@ -1649,10 +1649,19 @@ async fn integrated_single_job_proof_succeeds_end_to_end_with_v050_protocol_seal
         assert!(proof_row.hub_cleanup_verified);
         assert!(proof_row.technician_cleanup_verified);
         assert!(sdb::active_or_quarantined().await.unwrap().is_none());
+        assert_eq!(
+            proof_row.owner_name,
+            format!("orbit-hub-{}", proof_row.run_id)
+        );
 
         // Verify official v0.5.0 auth & protocol invariants.
         {
             let st = gh.state.lock().unwrap();
+            assert!(
+                st.sessions
+                    .values()
+                    .all(|session| session.owner_name == proof_row.owner_name)
+            );
             assert_eq!(st.org_token_requests.len(), 2);
             assert_eq!(
                 st.org_token_requests[0],
@@ -5958,7 +5967,7 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
             let s = state(&app).await;
             seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
             seed_incident_quarantined_proof(incident_id, "proof-lock-idem", 1, &session_id).await;
-            // A Hub that already names its sessions `orbit-hub-<run_id>` recorded this proof.
+            // A proof this Hub admitted itself names its session `orbit-hub-<run_id>`; the seeded one is older.
             db::sql("UPDATE ci_scaleset_proofs SET owner_name = 'orbit-hub-proof-lock-idem' WHERE operation_id = ?1")
                 .unwrap()
                 .bind(incident_id.to_string())

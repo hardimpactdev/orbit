@@ -395,7 +395,7 @@ class WorkflowTests(unittest.TestCase):
         job = self.jobs["release-binaries"]
         step = next(s for s in job["steps"] if s.get("id") == "build")
         self.assertEqual(step["env"]["ORBIT_DNS_BUILD_COMMIT"], "${{ github.sha }}")
-        self.assertEqual(step["env"]["ORBIT_GATEWAY_BUILD_COMMIT"], "${{ github.sha }}")
+        self.assertEqual(step["env"]["ORBIT_HUB_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertIn('./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"', step["run"])
         self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.release_plan.outputs.dns_changed }}")
         for name in ("release-binaries", "publish"):
@@ -412,13 +412,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (tmp / "assets").iterdir()), [asset, f"{asset}.sha256"])
         self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{asset}.sha256"],
                                         cwd=tmp / "assets", capture_output=True).returncode, 0)
-        # The Gateway and orbit-dns in one build: one asset and checksum each.
-        run, tmp, sha = self.run_linux_release_build(["orbit-gateway", "orbit-dns"])
+        # The Hub and orbit-dns in one build: the Hub's one binary under both of its names, each with its checksum.
+        run, tmp, sha = self.run_linux_release_build(["orbit-hub", "orbit-dns"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((tmp / "cargo.log").read_text(),
-                         "build --locked --release -p orbit-hub --bin orbit-gateway -p orbit-dns --bin orbit-dns\n")
-        self.assertEqual(len(list((tmp / "assets").iterdir())), 4)
-        self.assertTrue((tmp / "assets" / f"orbit-gateway-{sha}-linux-x86_64").is_file())
+                         "build --locked --release -p orbit-hub --bin orbit-hub -p orbit-dns --bin orbit-dns\n")
+        hub, former = (f"{name}-{sha}-linux-x86_64" for name in ("orbit-hub", "orbit-gateway"))
+        self.assertEqual({p.name for p in (tmp / "assets").iterdir()},
+                         {name + ext for name in (hub, former, asset) for ext in ("", ".sha256")})
+        self.assertEqual((tmp / "assets" / hub).read_bytes(), (tmp / "assets" / former).read_bytes())
+        self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{hub}.sha256", f"{former}.sha256"],
+                                        cwd=tmp / "assets", capture_output=True).returncode, 0)
+        run, _, _ = self.run_linux_release_build(["orbit-hub"], embed=False)
+        self.assertNotEqual(run.returncode, 0)
         # A binary without the commit embedded fails the smoke check.
         run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
         self.assertNotEqual(run.returncode, 0)
@@ -4879,7 +4885,7 @@ class StationWorkflowTests(unittest.TestCase):
         ci = load("ci.yml")["jobs"]
         self.assertEqual({job for job in ci if "station" in job or "conn-server-linux" in job}, set())
         from test_publishing import simulate_ci, required
-        out = {"selected": json.dumps(["rust", "tooling"]), "releases": '["orbit-gateway","orbit-agent"]',
+        out = {"selected": json.dumps(["rust", "tooling"]), "releases": '["orbit-hub","orbit-agent"]',
                "gateway_changed": True, "agent_changed": True, "publish": True}
         needs = simulate_ci(out)
         self.assertEqual({job for job in gate.RELEASE_JOBS if needs[job]["result"] == "success"}, set(gate.RELEASE_JOBS))

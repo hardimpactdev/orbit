@@ -100,9 +100,12 @@ TRUSTED_EXCLUDED = _trusted_excluded()
 TRUSTED_EXCLUDED_TEST_PREFIXES = _trusted_excluded_test_prefixes()
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v3"
-# Only Linux publishes a Gateway (orbit-gateway, or orbit-hub once its binary is renamed) or orbit-dns. The agent also builds for Apple silicon Macs, whose pre-signing
+# Only Linux publishes a Hub or orbit-dns. The Hub's one build is published under both HUB_NAMES: `orbit-hub`, which
+# Hubs and Agents resolve first, and `orbit-gateway`, which those from before the rename still need.
+# The agent also builds for Apple silicon Macs, whose pre-signing
 # `Orbit Agent.app` ZIP is validated as a release input and consumed by apple-signing-inputs.yml
 # rather than uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
+HUB_NAMES = ("orbit-hub", "orbit-gateway")
 ASSET = re.compile(
     r"(?!orbit-(?:hub|gateway|dns)-[0-9a-f]{40}-darwin)"
     r"(?P<binary>orbit-hub|orbit-gateway|orbit-agent|orbit-dns)-(?P<commit>[0-9a-f]{40})"
@@ -532,7 +535,10 @@ def asset_created_at(asset):
 
 def prunable_builds(rows, published_commit, *, now=None):
     """Keep the newest complete binary and checksum pairs for each package and platform,
-    and prune stale orphaned `starter` assets for other commits."""
+    and prune stale orphaned `starter` assets for other commits.
+
+    HUB_NAMES are one build: a commit in the window of either name keeps its pair under both, also
+    when an interrupted publish left one name a pair ahead."""
     if now is None:
         now = time.time()
     builds = defaultdict(dict)
@@ -546,7 +552,9 @@ def prunable_builds(rows, published_commit, *, now=None):
             pair[asset["name"]] = asset
         elif match["commit"] != published_commit and stale_starter(asset, now):
             stale_starters.append(asset)
-    for commits in builds.values():
+    pairs, windows = [], defaultdict(set)
+    for (binary, platform), commits in builds.items():
+        window = windows["orbit-hub" if binary in HUB_NAMES else binary, platform]
         complete = []
         for commit, pair in commits.items():
             binaries = [name for name in pair if not name.endswith(".sha256")]
@@ -556,14 +564,16 @@ def prunable_builds(rows, published_commit, *, now=None):
             key=lambda build: (max(asset["created_at"] for asset in build[1]), build[0]),
             reverse=True,
         )
-        for commit, pair in complete[KEEP_BUILDS:]:
-            if commit != published_commit:
-                yield pair
+        window.update(commit for commit, _ in complete[:KEEP_BUILDS])
+        pairs.extend((window, commit, pair) for commit, pair in complete)
+    for window, commit, pair in pairs:
+        if commit not in window and commit != published_commit:
+            yield pair
     for asset in stale_starters:
         yield [asset]
 
 
-NOTES = ("Commit-keyed Orbit Gateway, agent and DNS builds, and Linux Conn Server archives, from main. "
+NOTES = ("Commit-keyed Orbit Hub, agent and DNS builds, and Linux Conn Server archives, from main. "
          "Not versioned releases.")
 REHEARSAL_NOTES = ("Rehearsal builds only, isolated from builds-main. Nothing in production discovers, "
                    "pins or deploys these assets. Not versioned releases.")
@@ -635,6 +645,29 @@ def upload(repo, file, old, channel=MAIN):
     gh("release", "upload", channel.tag, "--repo", repo, str(file))
 
 
+def published_hub_bytes(repo, files, existing, channel):
+    """Give both of the Hub's staged assets the bytes `channel` already holds under either name.
+
+    A retry may produce different bytes, and an earlier attempt may have stopped between the two names.
+    Published bytes are immutable, so the missing name takes them from the published one."""
+    published = [existing[file.name] for file in files
+                 if file.name in existing and existing[file.name]["state"] == "uploaded"]
+    if len(published) == 2 and published[0].get("digest") != published[1].get("digest"):
+        raise ValueError(f"published Hub assets hold different bytes: {', '.join(file.name for file in files)}")
+    if len(published) != 1 or published[0].get("digest") == f"sha256:{file_sha256(files[0])}":
+        return
+    name = published[0]["name"]
+    with tempfile.TemporaryDirectory() as folder:
+        gh("release", "download", channel.tag, "--repo", repo, "--pattern", name, "--dir", folder)
+        download = Path(folder, name)
+        digest = file_sha256(download)
+        if published[0].get("digest") != f"sha256:{digest}":
+            raise ValueError(f"the download's SHA-256 is not the published one: {name}")
+        for file in files:
+            shutil.copyfile(download, file)
+            file.with_name(f"{file.name}.sha256").write_text(f"{digest}  {file.name}\n")
+
+
 def publish(directory, sha, packages, *, channel=MAIN):
     # Reviewed opt-in before any write (publishing.py): refuses while this channel's own switch is
     # off (builds-main for production, builds-rehearsal for a rehearsal).
@@ -650,6 +683,8 @@ def publish(directory, sha, packages, *, channel=MAIN):
                 f"{package}-{sha}-linux-x86_64.tar.gz",
                 f"{package}-{sha}-darwin-arm64.zip",
             }
+        elif package == "orbit-hub":
+            expected |= {f"{name}-{sha}-linux-x86_64" for name in HUB_NAMES}
         else:
             expected.add(f"{package}-{sha}-linux-x86_64")
     if (not binaries or binaries != expected or len(names) != len(files)
@@ -661,8 +696,12 @@ def publish(directory, sha, packages, *, channel=MAIN):
     for binary in sorted(binaries):
         checksum = next(file for file in files if file.name == f"{binary}.sha256")
         subprocess.run(["sha256sum", "--check", "--strict", checksum.name], cwd=checksum.parent, check=True)
+    hub_files = [next(file for file in files if file.name == f"{name}-{sha}-linux-x86_64")
+                 for name in HUB_NAMES if "orbit-hub" in packages]
+    if len({file_sha256(file) for file in hub_files}) > 1:
+        raise ValueError("the Hub's two assets must hold the same bytes")
 
-    # Only Linux Agent/Gateway/DNS binaries and checksums upload publicly to builds-main.
+    # Only Linux Agent/Hub/DNS binaries and checksums upload publicly to builds-main.
     # The pre-signing Darwin Agent archive is validated above and consumed by apple-signing-inputs.yml.
     public_binaries = sorted(
         binary for binary in binaries if ASSET.fullmatch(binary)["platform"] in PUBLIC_PLATFORMS
@@ -672,6 +711,8 @@ def publish(directory, sha, packages, *, channel=MAIN):
 
     release_id = rolling_release(repo, sha, channel=channel)
     existing = {asset["name"]: asset for asset in assets(release_id)}
+    if hub_files:
+        published_hub_bytes(repo, hub_files, existing, channel)
     for binary in public_binaries:
         file = next(file for file in files if file.name == binary)
         checksum = next(file for file in files if file.name == f"{binary}.sha256")
