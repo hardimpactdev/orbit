@@ -8,12 +8,7 @@ import { isChart } from "../lib/evidence";
 const workflow = Bun.YAML.parse(readFileSync(".github/workflows/proofs-spike.yml", "utf8")) as any;
 const { jobs } = workflow;
 
-test("scheduled main sweep and PR proofs share a single hosted build, image and Station pin", () => {
-  const events = workflow.on;
-  expect(events.schedule).toEqual([{ cron: "0 */6 * * *" }]);
-  expect(events).toHaveProperty("workflow_dispatch");
-  expect(events).not.toHaveProperty("push");
-  expect(events).not.toHaveProperty("merge_group");
+test("manual proof runs share a single hosted build, image and Station pin", () => {
   for (const job of Object.values<any>(jobs)) expect(job["runs-on"]).toBe("ubuntu-24.04");
   for (const [name, { needs, steps }] of Object.entries<any>(jobs)) {
     if (name === "build" || name === "image") continue;
@@ -29,7 +24,7 @@ test("scheduled main sweep and PR proofs share a single hosted build, image and 
   }
   const cache = jobs.build.steps.find((s: any) => s.uses?.startsWith("Swatinem/rust-cache@"));
   expect(cache.with["save-if"]).toBe(
-    "${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}",
+    "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}",
   );
 });
 
@@ -75,30 +70,10 @@ test("Station pin resolution validates strict hex tuples and sidecars offline", 
   expect(picked).toEqual({ commit, filename, sha256Url: "https://example.invalid/new.sha256" });
 });
 
-test("pull requests select proof inputs without triggering on unrelated changes", () => {
-  const paths = workflow.on.pull_request.paths.map((path: string) => new Bun.Glob(path));
-  const matches = (file: string) => paths.some((path: Bun.Glob) => path.match(file));
-  for (const file of [
-    "proofs/lib/world.ts",
-    ".github/workflows/proofs-spike.yml",
-    "crates/firewall/src/rules.rs",
-    "crates/hub-nodes/src/operations/firewall.rs",
-    "crates/hub-instances/src/operations/production.rs",
-    "crates/hub-instances/src/operations/transfer.rs",
-    "crates/agent/src/executor/firewall.rs",
-    "crates/agent/src/executor/instance/release/flow.rs",
-    "crates/agent/src/executor/instance/transfer.rs",
-    "crates/hub/src/api/gateway_releases.rs",
-    "crates/hub/src/gateway_release/swap.rs",
-    "dev/fanout/fanout-slots.sh",
-    "docs/flows/firewall-rule/create.mmd",
-    "docs/flows/firewall-rule/destroy.mmd",
-    "docs/flows/gateway/release-deploy.mmd",
-    "docs/flows/instance/deploy-production.mmd",
-    "docs/flows/instance/transfer.mmd",
-  ]) expect(matches(file), file).toBe(true);
-  for (const file of ["crates/ext-tasks/src/lib.rs", "crates/ext-conn/src/lib.rs", "Cargo.toml", "Cargo.lock", "docs/index.mdx"])
-    expect(matches(file), file).toBe(false);
+test("the workflow runs only on manual dispatch", () => {
+  expect(workflow.on).toHaveProperty("workflow_dispatch");
+  for (const event of ["pull_request", "schedule", "push", "merge_group"])
+    expect(workflow.on).not.toHaveProperty(event);
 });
 
 test("every checkout and the candidate build use the workflow commit", () => {
