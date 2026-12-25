@@ -429,6 +429,24 @@ fn a_systemd_unit_names_the_program_account_and_environment() {
 }
 
 #[test]
+fn host_discovery_reads_the_current_and_every_earlier_launchd_label() {
+    for label in [
+        "dev.hardimpact.conn.server",
+        "com.nckrtl.conn-server",
+        "com.t3tools.t3code.service",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [label, "dev.hardimpact.conn.server-reload", "com.example"] {
+            std::fs::write(dir.path().join(format!("{name}.plist")), "").unwrap();
+        }
+        assert_eq!(
+            launchd_plists(dir.path()).collect::<Vec<_>>(),
+            [dir.path().join(format!("{label}.plist"))]
+        );
+    }
+}
+
+#[test]
 fn a_launchd_job_names_the_program_and_environment() {
     let job = json!({
         "Label": "com.nckrtl.conn-server",

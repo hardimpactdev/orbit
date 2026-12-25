@@ -138,7 +138,7 @@ the release workflow itself (it has not run), and the server under Orbit's real
 
 ### macOS app bundle (2026-11-23)
 
-On a Mac the server runs as `Conn Server.app` (`com.nckrtl.conn-server`, `LSUIElement`), not
+On a Mac the server runs as `Conn Server.app` (`dev.hardimpact.conn.server`, `LSUIElement`), not
 as a bare executable. `tools/macos-app.sh --from <folder with conn-server and sdk-host/> --out
 <dir>` builds it: the binary in `Contents/MacOS`, `sdk-host/` and Conn's icon in
 `Contents/Resources`, signed with Developer ID and the hardened runtime.
@@ -163,7 +163,7 @@ macOS charged those children to the launchd process.
 **Not yet proven.** Two things are open until a test with real prompts passes:
 
 - *Attribution:* that a child's Screen Recording or Accessibility request is charged to the
-  bundle (`com.nckrtl.conn-server`, its name and icon) when launchd runs the bundle's Mach-O
+  bundle (`dev.hardimpact.conn.server`, its name and icon) when launchd runs the bundle's Mach-O
   directly, not through LaunchServices.
 - *Persistence:* that TCC keys that grant by bundle id and team, and keeps it when the bundle is
   replaced by a rebuild with the same designated requirement.
@@ -175,8 +175,9 @@ serve-sim stream; claim those only after a test of each.
 
 **Install.** Keep the bundle at one path (`~/Applications/Conn Server.app`) and replace it in
 place on updates. The launchd job runs `Contents/MacOS/conn-server` and sets
-`AssociatedBundleIdentifiers` to `com.nckrtl.conn-server`, which Apple documents for Login Items
-attribution; whether it changes TCC attribution is part of the test above. On macOS only, the
+`AssociatedBundleIdentifiers` to `dev.hardimpact.conn.server`, which Apple documents for Login Items
+attribution; whether it changes TCC attribution is part of the test above. The bundle id was
+`com.nckrtl.conn-server` before; macOS asks again for grants given to that id. On macOS only, the
 server finds the SDK host in `Contents/Resources` inside a `.app`, after the folder beside the
 binary. `CFBundleVersion` must be a build number that `CFBundleGetVersionNumber` can parse; the
 packager checks that before signing. The git commit goes in `ConnServerCommit`. The bundle is

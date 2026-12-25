@@ -2,7 +2,7 @@
 # Wraps a macOS release folder (conn-server + sdk-host/) in a signed app bundle:
 #
 #   Conn Server.app/Contents/
-#   ├── Info.plist          com.nckrtl.conn-server, LSUIElement (no Dock icon)
+#   ├── Info.plist          dev.hardimpact.conn.server, LSUIElement (no Dock icon)
 #   ├── MacOS/conn-server
 #   └── Resources/          AppIcon.icns (Conn's macOS icon), sdk-host/
 #
@@ -22,7 +22,7 @@
 # Prints the bundle path. Install it at ONE fixed path and replace it in place on updates.
 set -euo pipefail
 
-BUNDLE_ID="com.nckrtl.conn-server"
+BUNDLE_ID="dev.hardimpact.conn.server"
 NAME="Conn Server"
 IDENTITY="${CONN_SIGN_IDENTITY:-Developer ID Application: Nick Retel (9SVJ4SYB9B)}"
 here="$(cd "$(dirname "$0")/.." && pwd)"

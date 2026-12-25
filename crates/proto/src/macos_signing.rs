@@ -670,7 +670,7 @@ pub const COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBundle {
-    /// Station (`Conn Server.app`, `com.nckrtl.conn-server`) — operable `.app` signing target.
+    /// Station (`Conn Server.app`, `dev.hardimpact.conn.server`) — operable `.app` signing target.
     Station,
     /// Standalone Orbit Remote Control service.
     RemoteControl,
@@ -1120,6 +1120,8 @@ impl BundleIdentity {
 
 /// Identifier of the desktop app before it shipped as `Conn.app`, retained for rollback.
 const RETAINED_COMMANDER_IDENTIFIER: &str = "com.nckrtl.conn";
+/// Earlier identifier of `Conn Server.app`, retained for rollback and earlier receipts.
+const RETAINED_STATION_IDENTIFIER: &str = "com.nckrtl.conn-server";
 
 impl ApprovedBundle {
     /// All legacy built-in bundles.
@@ -1164,14 +1166,14 @@ impl ApprovedBundle {
                 BundleIdentity {
                     bundle: Self::Station,
                     names: &["Conn Server.app"],
-                    identifier: "com.nckrtl.conn-server",
+                    identifier: "dev.hardimpact.conn.server",
                     executable: "conn-server",
                     executable_path: "Contents/MacOS/conn-server",
                 },
                 BundleIdentity {
                     bundle: Self::Station,
                     names: &["Conn Server.app"],
-                    identifier: "dev.hardimpact.conn.server",
+                    identifier: RETAINED_STATION_IDENTIFIER,
                     executable: "conn-server",
                     executable_path: "Contents/MacOS/conn-server",
                 },
@@ -1290,11 +1292,13 @@ impl ApprovedBundle {
     }
 
     /// The identifier of a release whose published manifest does not record one. Such manifests
-    /// predate the rename to `Conn.app`, so for the desktop app this is not the primary identity.
+    /// predate the current identifiers of the desktop app and Station, so for those this is not the
+    /// primary identity.
     #[must_use]
     pub const fn unrecorded_bundle_id(self) -> &'static str {
         match self {
             Self::ConnGpui => RETAINED_COMMANDER_IDENTIFIER,
+            Self::Station => RETAINED_STATION_IDENTIFIER,
             _ => self.bundle_id(),
         }
     }
@@ -3017,7 +3021,7 @@ mod tests {
         AppSignOrder {
             bundle: ApprovedBundle::Station.into(),
             helpers: vec![],
-            expected_bundle_id: "com.nckrtl.conn-server".into(),
+            expected_bundle_id: "dev.hardimpact.conn.server".into(),
             release_version: "1.2.3".into(),
             source_commit: SAMPLE_COMMIT.into(),
             signed_cef_runtime: None,
@@ -3252,7 +3256,7 @@ mod tests {
     fn station_and_commander_packaging_inventory_match_contract() {
         assert_eq!(
             ApprovedBundle::Station.designated_requirement(TEST_TEAM_ID),
-            r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
+            r#"anchor apple generic and identifier "dev.hardimpact.conn.server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
         assert_eq!(
             ApprovedBundle::Station.source_commit_plist_key(),
@@ -3314,12 +3318,23 @@ mod tests {
         assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("Conn Dev.app"));
         assert!(ApprovedBundle::ConnGpui.accepts_bundle_name("Conn.app"));
         assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("commander.app"));
+        // Station kept its name, but a manifest without an identifier predates its current one.
+        assert_eq!(
+            ApprovedBundle::Station.bundle_id(),
+            "dev.hardimpact.conn.server"
+        );
+        assert_eq!(
+            ApprovedBundle::Station.unrecorded_bundle_id(),
+            "com.nckrtl.conn-server"
+        );
+        for other in [ApprovedBundle::OrbitAgent, ApprovedBundle::Orbit] {
+            assert_eq!(other.unrecorded_bundle_id(), other.bundle_id());
+        }
         for other in [
             ApprovedBundle::Station,
             ApprovedBundle::OrbitAgent,
             ApprovedBundle::Orbit,
         ] {
-            assert_eq!(other.unrecorded_bundle_id(), other.bundle_id());
             assert!(other.accepts_bundle_name(other.bundle_name()));
             assert!(!other.accepts_bundle_name("Conn GPUI.app"));
             assert!(!other.accepts_bundle_name("Commander.app"));
@@ -4002,7 +4017,7 @@ mod tests {
 
         let unknown_field = json!({
             "bundle": "station",
-            "expected_bundle_id": "com.nckrtl.conn-server",
+            "expected_bundle_id": "dev.hardimpact.conn.server",
             "release_version": "1.2.3",
             "source_commit": SAMPLE_COMMIT,
             "input": {
@@ -4017,7 +4032,7 @@ mod tests {
 
         let missing_metadata = json!({
             "bundle": "station",
-            "expected_bundle_id": "com.nckrtl.conn-server",
+            "expected_bundle_id": "dev.hardimpact.conn.server",
             "input": {
                 "object": "sign-in-00000001",
                 "sha256": SAMPLE_SHA,
@@ -4047,7 +4062,7 @@ mod tests {
         let order = station_order();
         let receipt = AppSignReceipt {
             bundle: ApprovedBundle::Station.into(),
-            bundle_id: "com.nckrtl.conn-server".into(),
+            bundle_id: "dev.hardimpact.conn.server".into(),
             team_id: TEST_TEAM_ID.into(),
             signed_helpers: vec![],
             signed_cef_runtime: None,
@@ -4380,7 +4395,7 @@ mod tests {
     #[test]
     fn rejects_invalid_binary_and_chromium_orders_mixed_orders_and_out_of_scope_targets() {
         let mut wrong_id = darwin_technician_order();
-        wrong_id.expected_identifier = "com.nckrtl.conn-server".into();
+        wrong_id.expected_identifier = "dev.hardimpact.conn.server".into();
         assert!(wrong_id.validate().is_err());
 
         for bad_commit in [

@@ -221,7 +221,20 @@ test("gate CLI: prints outputs, exits 1 on refusal, reads the workspace version"
 
 // ---- archives -------------------------------------------------------------------------------
 
-test("linux tarball: the expected layout passes, read from GNU tar's own output", () => {
+/**
+ * Packs the release folder in `stage` into `out` with GNU tar and release-tarball.mjs's flags. macOS has only
+ * bsdtar, without --sort, --mtime and --mode: there it writes the same GNU format, owner and modes.
+ */
+function packTar(stage, out) {
+  const gnu = /GNU tar/.test(NodeChildProcess.spawnSync("tar", ["--version"], { encoding: "utf8" }).stdout ?? "");
+  const script = gnu
+    ? 'tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"'
+    : 'chmod -R u+rwX,go+rX,go-w "$1/$2" && COPYFILE_DISABLE=1 tar --format gnutar --uid 0 --gid 0 --numeric-owner -C "$1" -cf - "$2" | gzip -n -9 > "$3"';
+  const tar = NodeChildProcess.spawnSync("sh", ["-c", script, "sh", stage, N.linuxFolder, out], { encoding: "utf8" });
+  NodeAssert.equal(tar.status, 0, tar.stderr);
+}
+
+test("linux tarball: the expected layout passes, read from a real tar's output", () => {
   const dir = tmp();
   const stage = NodePath.join(dir, "stage");
   for (const m of linux()) {
@@ -229,12 +242,11 @@ test("linux tarball: the expected layout passes, read from GNU tar's own output"
     if (m.type === "dir") NodeFS.mkdirSync(path, { recursive: true });
     else { NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true }); NodeFS.writeFileSync(path, m.data); NodeFS.chmodSync(path, m.mode ?? 0o644); }
   }
-  // Long names take GNU's 'L' records; the same flags as tools/release-tarball.mjs.
+  // Long names take GNU's 'L' records.
   const deep = NodePath.join(stage, N.linuxFolder, "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk", "x".repeat(120));
   NodeFS.writeFileSync(deep, "long");
   const out = NodePath.join(dir, N.linuxTarball);
-  const tar = NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", stage, N.linuxFolder, out]);
-  NodeAssert.equal(tar.status, 0, String(tar.stderr));
+  packTar(stage, out);
   const members = R.archiveMembers(out);
   NodeAssert.ok(members.some((m) => m.path.endsWith("x".repeat(120))));
   NodeAssert.deepEqual(problems(members, "linux"), []);
@@ -421,7 +433,7 @@ test("signed comparison: only _CodeSignature and the executable's signature may 
 
 test("signature details: Developer ID, team, runtime and timestamp are required", () => {
   const good = `Executable=/x/Conn Server.app/Contents/MacOS/conn-server
-Identifier=com.nckrtl.conn-server
+Identifier=dev.hardimpact.conn.server
 Format=app bundle with Mach-O thin (arm64)
 CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded
 Signature size=9000
@@ -442,7 +454,7 @@ TeamIdentifier=9SVJ4SYB9B
   NodeAssert.ok(R.signatureProblems(good.replace("Apple Root CA", "Example Root CA"), want).some((p) => /chain/.test(p)));
   NodeAssert.ok(R.signatureProblems(good.replace("(9SVJ4SYB9B)\nAuthority=Developer", "(OTHERTEAM1)\nAuthority=Developer"), want).some((p) => /chain/.test(p)));
   NodeAssert.ok(R.signatureProblems(good.replace("Authority=Apple Root CA\n", "Authority=Apple Root CA\nAuthority=Extra\n"), want).some((p) => /chain/.test(p)));
-  const adhoc = `Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 size=1 flags=0x10002(adhoc,runtime) hashes=1\nSignature=adhoc\nTeamIdentifier=not set\n`;
+  const adhoc = `Identifier=dev.hardimpact.conn.server\nCodeDirectory v=20500 size=1 flags=0x10002(adhoc,runtime) hashes=1\nSignature=adhoc\nTeamIdentifier=not set\n`;
   NodeAssert.deepEqual(R.signatureProblems(adhoc, { identifier: R.BUNDLE_ID, adhoc: true }), []);
   // An ad-hoc signature never passes as a release signature.
   NodeAssert.ok(R.signatureProblems(adhoc, want).length >= 2);
@@ -451,19 +463,19 @@ TeamIdentifier=9SVJ4SYB9B
 test("designated requirement: Apple anchor, Developer ID intermediate and leaf OIDs, team and identifier", () => {
   NodeAssert.equal(
     R.designatedRequirement(),
-    'anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B"',
+    'anchor apple generic and identifier "dev.hardimpact.conn.server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B"',
   );
   NodeAssert.equal(cli(["requirement"]).stdout.trim(), R.designatedRequirement());
   // As `codesign -d -r-` prints it: `exists` as a comment.
   const printed = `Executable=/x/Conn Server.app/Contents/MacOS/conn-server
-designated => anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B"
+designated => anchor apple generic and identifier "dev.hardimpact.conn.server" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B"
 `;
   NodeAssert.deepEqual(R.requirementProblems(printed), []);
   // codesign's default Developer ID requirement also accepts a Mac App Store leaf: not ours.
-  const appleDefault = 'designated => anchor apple generic and identifier "com.nckrtl.conn-server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")';
+  const appleDefault = 'designated => anchor apple generic and identifier "dev.hardimpact.conn.server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")';
   NodeAssert.equal(R.requirementProblems(appleDefault).length, 1);
   NodeAssert.equal(R.requirementProblems(printed.replace("9SVJ4SYB9B", "OTHERTEAM1")).length, 1);
-  NodeAssert.equal(R.requirementProblems(printed.replace("com.nckrtl.conn-server", "com.example.other")).length, 1);
+  NodeAssert.equal(R.requirementProblems(printed.replace("dev.hardimpact.conn.server", "com.example.other")).length, 1);
   NodeAssert.equal(R.requirementProblems(printed.replace("anchor apple generic", "anchor trusted")).length, 1);
   NodeAssert.equal(R.requirementProblems(printed.replace("6.2.6", "6.2.1")).length, 1);
   NodeAssert.equal(R.requirementProblems('designated => cdhash H"0123"').length, 1);
@@ -662,7 +674,7 @@ function stationMembers({ exe = elf(), drop = [], extra = [] } = {}) {
   ].filter((m) => !drop.some((rel) => m.path === `${t}/${rel}`));
 }
 
-/** A folder with the archive (GNU tar, as release-tarball.mjs packs it) and its sidecar. */
+/** A folder with the archive and its sidecar. */
 function stationPair(options = {}, { sidecar } = {}) {
   const dir = tmp();
   const stage = NodePath.join(dir, "stage");
@@ -674,8 +686,7 @@ function stationPair(options = {}, { sidecar } = {}) {
   const out = NodePath.join(dir, "out");
   NodeFS.mkdirSync(out);
   const archive = NodePath.join(out, SN.archive);
-  const tar = NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", stage, N.linuxFolder, archive]);
-  NodeAssert.equal(tar.status, 0, String(tar.stderr));
+  packTar(stage, archive);
   const digest = R.sha256(NodeFS.readFileSync(archive));
   NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), sidecar ?? R.stationSidecar(digest, SN.archive));
   return { out, archive, digest };
@@ -865,7 +876,7 @@ test("conn-server-verify.sh: runs the extracted executable and SDK host after th
   const work = tmp();
   NodeChildProcess.spawnSync("tar", ["-xzf", host.archive, "-C", work]);
   NodeFS.writeFileSync(NodePath.join(work, N.linuxFolder, "sdk-host/index.mjs"), "process.exit(0);\n");
-  NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", work, N.linuxFolder, host.archive]);
+  packTar(work, host.archive);
   NodeFS.writeFileSync(NodePath.join(host.out, SN.sidecar), R.stationSidecar(R.sha256(NodeFS.readFileSync(host.archive)), SN.archive));
   NodeAssert.match(verify(host.out).stderr, /did not start/);
   // The read-only checks still refuse first: a corrupted archive never runs.

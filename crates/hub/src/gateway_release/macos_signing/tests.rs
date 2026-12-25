@@ -283,7 +283,7 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
     assert_eq!(spec.operator_node, None);
     assert_eq!(spec.target, ReleaseTarget::AgentStation);
     assert_eq!(spec.target.policy().bundle_name(), "Conn Server.app");
-    assert_eq!(spec.target.policy().bundle_id(), "com.nckrtl.conn-server");
+    assert_eq!(spec.bundle_id, "com.nckrtl.conn-server");
     assert_eq!(spec.target.policy().helper_layouts, &[&[][..]]);
     assert_eq!(spec.repository, "hardimpactdev/orbit");
     assert_eq!(spec.version, "0.7.7");

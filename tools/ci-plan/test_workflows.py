@@ -3649,7 +3649,7 @@ class WorkflowTests(unittest.TestCase):
                 zip_name = f"conn-server-{version}-macos-arm64-unsigned.zip"
                 manifest_name = f"conn-server-{version}-macos-arm64-unsigned.json"
                 plist_bytes = plistlib.dumps({
-                    "CFBundleIdentifier": "com.nckrtl.conn-server",
+                    "CFBundleIdentifier": "dev.hardimpact.conn.server",
                     "CFBundleShortVersionString": version,
                     "ConnServerCommit": sha,
                 })

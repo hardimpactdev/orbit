@@ -6719,7 +6719,7 @@ mod tests {
     }
 
     fn station_zip() -> Vec<u8> {
-        station_zip_with_plist(&station_plist("com.nckrtl.conn-server"))
+        station_zip_with_plist(&station_plist("dev.hardimpact.conn.server"))
     }
 
     fn conn_gpui_zip(include_db_helper: bool) -> Vec<u8> {
@@ -7368,7 +7368,7 @@ mod tests {
                                 fs::write(
                                     target.join("Contents/Info.plist"),
                                     station_plist_with_meta(
-                                        "com.nckrtl.conn-server",
+                                        "dev.hardimpact.conn.server",
                                         SAMPLE_VERSION,
                                         Some("ffffffffffffffffffffffffffffffffffffffff"),
                                     ),
@@ -7589,7 +7589,7 @@ mod tests {
                 false,
             ),
             (
-                outer.replace(bundle.bundle_id(), "com.nckrtl.conn-server"),
+                outer.replace(bundle.bundle_id(), "dev.hardimpact.conn.server"),
                 inner.clone(),
                 service_agent,
                 helper_agent,
@@ -7735,7 +7735,7 @@ mod tests {
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
 
         assert_eq!(receipt.bundle, ApprovedBundle::Station);
-        assert_eq!(receipt.bundle_id, "com.nckrtl.conn-server");
+        assert_eq!(receipt.bundle_id, "dev.hardimpact.conn.server");
         assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert!(receipt.signed_helpers.is_empty());
         assert!(receipt.signed_cef_runtime.is_none());
@@ -7743,7 +7743,7 @@ mod tests {
         assert_eq!(receipt.output.object.as_str(), "sign-out-0000001");
         assert_eq!(
             *runner.signed_order.borrow(),
-            vec![signed("Conn Server.app", "com.nckrtl.conn-server")]
+            vec![signed("Conn Server.app", "dev.hardimpact.conn.server")]
         );
         assert_eq!(
             runner.signed_entitlements.borrow().get("Conn Server.app"),
@@ -8275,7 +8275,7 @@ mod tests {
         }
 
         // Station also refuses unexpected Orbit*/CEF/bootstrap keys.
-        let station_with_orbit_key = station_plist("com.nckrtl.conn-server").replace(
+        let station_with_orbit_key = station_plist("dev.hardimpact.conn.server").replace(
             "<key>LSUIElement</key><true/>",
             "<key>OrbitCefVersion</key><string>156.0.26</string>\n  <key>LSUIElement</key><true/>",
         );
@@ -9163,17 +9163,17 @@ mod tests {
     #[test]
     fn rejects_mismatched_release_version_and_source_commit_pre_and_post_sign() {
         let wrong_version_zip = station_zip_with_plist(&station_plist_with_meta(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             "9.9.9",
             Some(SAMPLE_COMMIT),
         ));
         let wrong_commit_zip = station_zip_with_plist(&station_plist_with_meta(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             SAMPLE_VERSION,
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         ));
         let missing_commit_zip = station_zip_with_plist(&station_plist_with_meta(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             SAMPLE_VERSION,
             None,
         ));
@@ -9269,7 +9269,7 @@ mod tests {
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::with_faults(Faults {
             override_details: Some(
-                "Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Secret Person (OTHER12345)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=9SVJ4SYB9B\n"
+                "Identifier=dev.hardimpact.conn.server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Secret Person (OTHER12345)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=9SVJ4SYB9B\n"
                     .to_owned(),
             ),
             ..Faults::default()
@@ -9508,7 +9508,7 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_zip_containment_before_extraction() {
-        let plist = station_plist("com.nckrtl.conn-server");
+        let plist = station_plist("dev.hardimpact.conn.server");
         let exe = fake_macho(b"bin");
         let bad_zips: Vec<(&str, Vec<u8>)> = vec![
             (
@@ -9615,7 +9615,7 @@ mod tests {
 
     #[test]
     fn rejects_extra_executables_nested_bundles_and_plist_mismatch() {
-        let good_plist = station_plist("com.nckrtl.conn-server");
+        let good_plist = station_plist("dev.hardimpact.conn.server");
         let wrong_plist = station_plist("com.example.spoof");
         let exe = fake_macho(b"main");
         let sneaky = fake_macho(b"sneaky");
@@ -9749,7 +9749,7 @@ mod tests {
         let zip = station_zip();
         let params = order_json(ApprovedBundle::Station, vec![], &zip);
 
-        let apple_default_req = r#"designated => anchor apple generic and identifier "com.nckrtl.conn-server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")"#;
+        let apple_default_req = r#"designated => anchor apple generic and identifier "dev.hardimpact.conn.server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")"#;
 
         let cases = [
             (
@@ -9771,7 +9771,7 @@ mod tests {
             (
                 "adhoc signature",
                 Faults {
-                    override_details: Some("Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x10002(adhoc,runtime)\nSignature=adhoc\nTeamIdentifier=not set\n".into()),
+                    override_details: Some("Identifier=dev.hardimpact.conn.server\nCodeDirectory v=20500 flags=0x10002(adhoc,runtime)\nSignature=adhoc\nTeamIdentifier=not set\n".into()),
                     ..Faults::default()
                 },
                 error_code::VERIFY_FAILED,
@@ -9779,7 +9779,7 @@ mod tests {
             (
                 "missing hardened runtime",
                 Faults {
-                    override_details: Some("Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x0(none)\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=9SVJ4SYB9B\n".into()),
+                    override_details: Some("Identifier=dev.hardimpact.conn.server\nCodeDirectory v=20500 flags=0x0(none)\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=9SVJ4SYB9B\n".into()),
                     ..Faults::default()
                 },
                 error_code::VERIFY_FAILED,
@@ -9787,7 +9787,7 @@ mod tests {
             (
                 "missing secure timestamp",
                 Faults {
-                    override_details: Some("Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=9SVJ4SYB9B\n".into()),
+                    override_details: Some("Identifier=dev.hardimpact.conn.server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=9SVJ4SYB9B\n".into()),
                     ..Faults::default()
                 },
                 error_code::VERIFY_FAILED,
@@ -9795,7 +9795,7 @@ mod tests {
             (
                 "wrong team",
                 Faults {
-                    override_details: Some("Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Other (OTHER12345)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=OTHER12345\n".into()),
+                    override_details: Some("Identifier=dev.hardimpact.conn.server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Other (OTHER12345)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=OTHER12345\n".into()),
                     ..Faults::default()
                 },
                 error_code::VERIFY_FAILED,
@@ -10845,7 +10845,7 @@ mod tests {
     #[test]
     fn enforces_bundle_icon_plist_and_icns_file_for_station_and_commander() {
         // 1. Station accepts `AppIcon.icns` suffix in CFBundleIconFile.
-        let station_suffix_plist = station_plist("com.nckrtl.conn-server").replace(
+        let station_suffix_plist = station_plist("dev.hardimpact.conn.server").replace(
             "<key>CFBundleIconFile</key><string>AppIcon</string>",
             "<key>CFBundleIconFile</key><string>AppIcon.icns</string>",
         );
@@ -10861,17 +10861,17 @@ mod tests {
 
         // 2. Station rejects missing or wrong CFBundleIconFile and missing/empty AppIcon.icns.
         let station_missing_key =
-            station_zip_with_plist(&station_plist("com.nckrtl.conn-server").replace(
+            station_zip_with_plist(&station_plist("dev.hardimpact.conn.server").replace(
                 "\n  <key>CFBundleIconFile</key><string>AppIcon</string>",
                 "",
             ));
         let station_wrong_key =
-            station_zip_with_plist(&station_plist("com.nckrtl.conn-server").replace(
+            station_zip_with_plist(&station_plist("dev.hardimpact.conn.server").replace(
                 "<key>CFBundleIconFile</key><string>AppIcon</string>",
                 "<key>CFBundleIconFile</key><string>Conn</string>",
             ));
         let station_exe = fake_macho(b"conn-server-bin");
-        let good_station_plist = station_plist("com.nckrtl.conn-server");
+        let good_station_plist = station_plist("dev.hardimpact.conn.server");
         let station_missing_icns = build_zip(&[
             ZipFixtureEntry {
                 path: "Conn Server.app/Contents/Info.plist",
@@ -11318,7 +11318,7 @@ mod tests {
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
 
         // 3. OrbitAppCommit is still rejected on Station (its commit key is ConnServerCommit).
-        let station_with_orbit_app_commit = station_plist("com.nckrtl.conn-server").replace(
+        let station_with_orbit_app_commit = station_plist("dev.hardimpact.conn.server").replace(
             "<key>LSUIElement</key><true/>",
             &format!(
                 "<key>OrbitAppCommit</key><string>{SAMPLE_COMMIT}</string>\n  <key>LSUIElement</key><true/>"
