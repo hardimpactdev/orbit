@@ -6,7 +6,9 @@
 //! - `macos/station/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/technician/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/chromium/<cef_version>/<platform>/<filename>` (+ `.sha256`, `manifest.json`)
-//! - `linux/station/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `linux/conn-server/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `linux/station/<commit_40hex>/<filename>`: Linux Conn Server releases mirrored before
+//!   `linux/conn-server`. Read, presigned, protected and pruned, never written.
 //! - `static/<artifact_id>/<version_or_sha>/<filename>` (+ `.sha256`, `manifest.json`)
 //!
 //! `hub-backups/` belongs to [`crate::hub_backup`] and is never an artifact key: the pruner
@@ -194,7 +196,23 @@ impl ArtifactKey {
         }
     }
 
-    /// Built-in helper constructor for `linux/station`.
+    /// Built-in helper constructor for `linux/conn-server`, where new Linux Conn Server releases go.
+    #[must_use]
+    pub fn linux_conn_server() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Linux,
+            slug: "conn-server".to_owned(),
+        }
+    }
+
+    /// Every key that can hold a Linux Conn Server release a node runs: [`Self::linux_conn_server`],
+    /// then the older [`Self::linux_station`].
+    #[must_use]
+    pub fn linux_conn_server_keys() -> [Self; 2] {
+        [Self::linux_conn_server(), Self::linux_station()]
+    }
+
+    /// Built-in helper constructor for `linux/station`, the Linux Conn Server's older key.
     #[must_use]
     pub fn linux_station() -> Self {
         Self {
@@ -204,7 +222,7 @@ impl ArtifactKey {
     }
 
     /// Parses a canonical `artifact_key` string (`<namespace>/<slug>`, e.g. `macos/acme-app`,
-    /// `linux/station`, `static/docs-bundle`), unconditionally refusing `hub-backups`.
+    /// `linux/conn-server`, `static/docs-bundle`), unconditionally refusing `hub-backups`.
     pub fn parse(raw: &str) -> Result<Self, String> {
         if raw == "hub-backups" || raw.starts_with("hub-backups/") {
             return Err(format!("refusing reserved hub-backups key {raw:?}"));
@@ -239,10 +257,11 @@ impl ArtifactKey {
         self.namespace == ArtifactNamespace::Macos && self.slug == "chromium"
     }
 
-    /// Returns whether this key is `linux/station`.
+    /// Returns whether this key holds Linux Conn Server releases ([`Self::linux_conn_server_keys`]).
     #[must_use]
-    pub fn is_linux_station(&self) -> bool {
-        self.namespace == ArtifactNamespace::Linux && self.slug == "station"
+    pub fn holds_linux_conn_server(&self) -> bool {
+        self.namespace == ArtifactNamespace::Linux
+            && matches!(self.slug.as_str(), "conn-server" | "station")
     }
 
     /// Canonical string form used as the S3 prefix root and `release_publications.artifact_key`.

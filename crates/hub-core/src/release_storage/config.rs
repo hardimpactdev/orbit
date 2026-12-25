@@ -738,17 +738,27 @@ pub async fn latest_active_publication(
     row.as_ref().map(parse_publication_row).transpose()
 }
 
-/// Returns the active verified S3-published Linux Station release when S3 storage is configured
-/// and at least one valid unpruned `linux/station` publication exists.
-pub async fn active_linux_station() -> Result<Option<PublicationRecord>, ConfigError> {
-    if !is_configured().await? {
-        return Ok(None);
+/// Returns the newest unpruned Linux Conn Server publication under any of
+/// [`super::ArtifactKey::linux_conn_server_keys`], ordered by `(published_at DESC, id DESC)`.
+pub async fn latest_active_linux_conn_server() -> Result<Option<PublicationRecord>, LedgerError> {
+    let mut newest: Option<PublicationRecord> = None;
+    for key in super::ArtifactKey::linux_conn_server_keys() {
+        newest = newest
+            .into_iter()
+            .chain(latest_active_publication(&key.as_str()).await?)
+            .max_by_key(|record| (record.published_at, record.id));
     }
-    let key = super::ArtifactKey::linux_station().as_str();
-    let record = latest_active_publication(&key)
-        .await
-        .map_err(|e| ConfigError::Database(e.to_string()))?;
-    Ok(record.filter(|r| r.station_identity().is_some()))
+    Ok(newest)
+}
+
+/// Lists every unpruned Linux Conn Server publication under
+/// [`super::ArtifactKey::linux_conn_server_keys`].
+pub async fn list_active_linux_conn_server() -> Result<Vec<PublicationRecord>, LedgerError> {
+    let mut records = Vec::new();
+    for key in super::ArtifactKey::linux_conn_server_keys() {
+        records.extend(list_active_publications(&key.as_str()).await?);
+    }
+    Ok(records)
 }
 
 /// Lists all unpruned (`pruned_at IS NULL`) publications for `artifact_key` ordered newest-first

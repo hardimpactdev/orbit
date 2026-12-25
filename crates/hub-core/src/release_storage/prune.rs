@@ -56,7 +56,7 @@ pub struct PruneOptions<'a> {
     /// Reference UTC clock (defaults to `Utc::now()`; injectable for deterministic tests).
     pub now: DateTime<Utc>,
     /// Optional live node-state store used to trace reported `NodeState.station` digests back to
-    /// `release_publications` rows so max-`N` S3 pruning never deletes a Linux Station revision
+    /// `release_publications` rows so max-`N` S3 pruning never deletes a Linux Conn Server revision
     /// still active on any known host.
     pub node_states: Option<&'a crate::converge::NodeStates>,
 }
@@ -243,11 +243,11 @@ pub async fn run_prune_with_config(
             }
         };
 
-        // Any active publication whose archive_sha256 or Linux Station identity digest is
+        // Any active publication whose archive_sha256 or Linux Conn Server identity digest is
         // referenced by a node/tool enters P.
         for row in &active_rows {
             if pins.archive_sha256s.contains(&row.archive_sha256)
-                || (key.is_linux_station()
+                || (key.holds_linux_conn_server()
                     && (pins.station_releases.contains(&row.archive_sha256)
                         || pins.station_releases.contains(&row.revision)
                         || pins.station_releases.iter().any(|id| {
@@ -280,11 +280,12 @@ pub async fn run_prune_with_config(
         };
 
         if let (Some(cfg), Some(client)) = (storage_config, http) {
-            if key.is_linux_station() && (options.node_states.is_none() || pins.station_unresolved)
+            if key.holds_linux_conn_server()
+                && (options.node_states.is_none() || pins.station_unresolved)
             {
                 tracing::warn!(
                     artifact_key = %key_str,
-                    "skipping S3 deletion for linux/station because host release protection is incomplete"
+                    "skipping S3 deletion of Linux Conn Server releases because host release protection is incomplete"
                 );
             } else {
                 let s3 = cfg.s3(client);
@@ -609,8 +610,8 @@ pub(crate) async fn collect_protected_pins(
     }
 
     // Node-reported Station digests (`NodeState.station`) and the host releases nodes actually run
-    // (`NodeState.station_observation`), traced back to `linux/station` publications during
-    // pruning so no revision active on any known host is ever deleted.
+    // (`NodeState.station_observation`), traced back to `linux/conn-server` and `linux/station`
+    // publications during pruning so no revision active on any known host is ever deleted.
     if let Some(node_states) = options.node_states {
         pins.station_digests
             .extend(node_states.reported_station_digests());
@@ -809,16 +810,16 @@ pub(crate) async fn collect_protected_pins(
         Err(err) => errors.push(format!("prepare orbit app tools prune query: {err}")),
     }
 
-    // 7. Currently active verified Linux Station publication (`linux/station`).
-    let linux_station_key = ArtifactKey::linux_station().as_str();
-    match config::latest_active_publication(&linux_station_key).await {
-        Ok(Some(active)) => {
-            pins.insert_scoped(&linux_station_key, active.revision);
+    // 7. The newest active Linux Conn Server publication under each of its keys.
+    for key in ArtifactKey::linux_conn_server_keys() {
+        let key = key.as_str();
+        match config::latest_active_publication(&key).await {
+            Ok(Some(active)) => pins.insert_scoped(&key, active.revision),
+            Ok(None) => {}
+            Err(err) => errors.push(format!(
+                "read active {key} publication for prune pins: {err}"
+            )),
         }
-        Ok(None) => {}
-        Err(err) => errors.push(format!(
-            "read active linux/station publication for prune pins: {err}"
-        )),
     }
 
     if !errors.is_empty() {

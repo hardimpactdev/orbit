@@ -573,6 +573,58 @@ cases:
             test "$(php /srv/workspace/public/bridge-test.php)" = "321M off"
             test "$(curl --retry 5 --retry-connrefused --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = "321M 0.3.1"
 
+  - id: remove-t3-leftovers-from-an-idle-instance
+    batch: service-fleet
+    exclusive: true
+    covers: [converge, conn-server, t3-leftovers]
+    timeout: 1200
+    summary: >-
+      A converge removes the T3 unit and state an idle running Instance still holds and keeps
+      its Conn Server running on its own state folder. The node's legacy station.json moves to
+      conn-server.json with the same identity.
+    setup:
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            systemctl is-active --quiet conn-server.service
+            printf '%s\n' '[Service]' 'ExecStart=/bin/sleep infinity' '[Install]' 'WantedBy=multi-user.target' > /etc/systemd/system/t3.service
+            systemctl daemon-reload
+            systemctl enable --now t3.service
+            mkdir -p /home/agent/.t3/userdata /home/agent/.config/t3
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            cd /var/lib/orbit/agent && sha256sum < conn-server.json &&
+            mv conn-server.json station.json
+          save_stdout: identity
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev], full: true}
+          operation_seconds: 600
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            for path in /home/agent/.t3 /home/agent/.config/t3 /etc/systemd/system/t3.service /etc/systemd/system/multi-user.target.wants/t3.service; do
+              test ! -e "$path" && test ! -L "$path"
+            done
+            ! systemctl is-active --quiet t3.service
+            systemctl is-active --quiet conn-server.service
+            ls -d /home/agent/.conn/instance-*
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            cd /var/lib/orbit/agent && test ! -e station.json &&
+            test "$(stat -c %a conn-server.json)" = 600 &&
+            test "$(sha256sum < conn-server.json)" = "${identity}"
+
   - id: deferred-maintenance-survives-restart
     batch: service-fleet
     exclusive: true
@@ -654,7 +706,7 @@ cases:
             test ! -e /opt/conn-server
             test ! -e /etc/systemd/system/conn-server.service.d
             test "$(systemctl show -p LoadState --value conn-server.service)" = not-found
-            test -s /var/lib/orbit/agent/station.json
+            test -s /var/lib/orbit/agent/conn-server.json
             home=/var/lib/station-proof
             useradd --system --user-group --shell /bin/bash --create-home --home-dir "$home" station-proof
             cd "$home"

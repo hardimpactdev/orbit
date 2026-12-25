@@ -4668,6 +4668,27 @@ mod tests {
         assert!(!prof.devices[RUNTIME_DEVICE].contains_key("security.shifted"));
     }
 
+    /// The build scrubs nothing T3 left behind because no step of it may write any.
+    #[test]
+    fn no_image_carries_a_t3_artifact() {
+        let s = settings("orbit");
+        for flavor in [Flavor::Development, Flavor::Production] {
+            let text = recipe_text(&recipe(&s, flavor)).to_ascii_lowercase();
+            for artifact in ["/.t3", "/.config/t3", "t3.service", "t3code"] {
+                assert!(
+                    !text.contains(artifact),
+                    "{flavor:?} writes {artifact}: {text}"
+                );
+            }
+            let names = text.split(|c: char| !c.is_ascii_alphanumeric());
+            assert_eq!(
+                names.filter(|word| *word == "t3").count(),
+                0,
+                "{flavor:?}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn the_recipe_never_writes_the_machine_id() {
         let p = recipe_text(&recipe(&settings("orbit"), Flavor::Development));

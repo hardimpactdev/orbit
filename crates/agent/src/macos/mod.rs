@@ -999,7 +999,7 @@ async fn serve(
         let wg = wg.clone();
         register::run(register::Daemon {
             state_path: register::state_path(Path::new(&state_dir)),
-            host: register::MacStations {
+            host: register::MacConnServers {
                 host: orbit_agent::conn_guest::host::LiveHost {
                     user: ctx.primary_user.clone(),
                 },

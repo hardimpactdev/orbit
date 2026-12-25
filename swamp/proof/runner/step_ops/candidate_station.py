@@ -3,12 +3,12 @@
 A task copy gets its Station from the Gateway's promoted release manifest: Hub pins the approved
 `station-linux-x86_64` entry to the proof node (`app-dev`), and the agent downloads it, checks its sha256 and size,
 installs it under `/opt/orbit-runtime/conn-server/<sha256>/` and records that identity in
-`/var/lib/orbit/agent/station.json`. `conn-server.service` in each Instance runs
+`/var/lib/orbit/agent/conn-server.json`. `conn-server.service` in each Instance runs
 `/opt/orbit-runtime/conn-server/current/conn-server` from the host's read-only runtime mount. The approved build is a
 published release, so it lacks what the checkout's Station adds. This step proves the checkout's Station without
 touching the promotion, the manifest, the node's release cache or the agent's install code:
 
-1. It reads the proof node's manifest-backed Station identity (`station.json`: commit, sha256 and size). Without one
+1. It reads the proof node's manifest-backed Station identity (`conn-server.json`: commit, sha256 and size). Without one
    the step fails closed: there is no embedded Station to fall back to, so the Gateway needs a promoted release.
 2. It reads the candidate release tarball that the pre-step `tools/release-tarball.mjs` built from
    `conn/apps/server` in the clone (`conn-server` plus its `sdk-host`), checks its sha256 against the sidecar file,
@@ -38,7 +38,7 @@ import registry
 import steps
 
 # Where the proof node's agent records the Station it installed from the Gateway's promoted release manifest.
-STATION_IDENTITY = '/var/lib/orbit/agent/station.json'
+STATION_IDENTITY = '/var/lib/orbit/agent/conn-server.json'
 RUNTIME_STATIONS = '/opt/orbit-runtime/conn-server'
 TARBALL_DIR = fleet.CHECKOUT / 'conn' / 'apps' / 'server' / 'target' / 'release-tarball'
 TARBALL_ENV = 'ORBIT_PROOF_STATION_TARBALL'
@@ -100,7 +100,7 @@ incus --project "$1" profile device add default orbit-proof-station disk \
 
 
 def approved(text):
-    """The manifest-backed Station identity `{'commit', 'sha256', 'bytes'}` from the proof node's `station.json`.
+    """The manifest-backed Station identity `{'commit', 'sha256', 'bytes'}` from the proof node's `conn-server.json`.
 
     The agent writes that file only after it downloaded, checksummed and activated the Gateway's approved
     `station-linux-x86_64` entry, so it is the proof identity. Anything missing or malformed fails closed.
@@ -121,7 +121,7 @@ def approved(text):
 
 
 def node_station(run, node):
-    """The approved Station the proof node's agent installed, read from its `station.json`."""
+    """The approved Station the proof node's agent installed, read from its `conn-server.json`."""
     done = run.fleet.sh(node, shlex.join(['cat', '--', STATION_IDENTITY]), timeout=30, read=True)
     return approved(done.stdout if done.returncode == 0 else '')
 

@@ -103,8 +103,8 @@ sequenceDiagram
     %%> - every role is applied again when the node's role settings or certificates differ from what the node reports; only the app roles (`app-dev`, `app-prod`) are applied again when its PHP and Bun runtime set differs
     %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
-    %%> - Hub compares the running standalone Conn Server and the app-dev runtime independently against one verified Linux Station pin. An online Linux node with a running host service can receive a host-only order with no roles. Missing or unknown service state never requests installation.
-    %%> - Hub retains the last confirmed host release through unreadable reports until a replacement or removal is observed. If a Hub restart leaves the running release unknown, suspend Linux Station archive deletion until the host is identified or removed. Retention never authorizes a restart.
+    %%> - Hub compares the running standalone Conn Server and the app-dev runtime independently against one verified Linux Station pin, the newest release Hub mirrored to `linux/conn-server` or, earlier, `linux/station`. An online Linux node with a running host service can receive a host-only order with no roles. Missing or unknown service state never requests installation.
+    %%> - Hub retains the last confirmed host release through unreadable reports until a replacement or removal is observed. If a Hub restart leaves the running release unknown, suspend Linux Station archive deletion under both keys until the host is identified or removed. Retention never authorizes a restart.
     %%> - When an online node first reports an actionable host or a change that needs attention, Hub stores the report and wakes Station reconciliation. Each automatic admission schedules a follow-up even in webhook mode. Hub retries deferred or failed work with backoff. Identical healthy reports stay quiet.
     %%> - An identified host with pending provider work can receive a provider repair order while its health is unknown. A failed systemd reload stays pending. Only a fresh healthy observation can authorize host adoption.
     %%> - Automatic agent fleet orders and their retries leave standalone adoption to Station reconciliation. Provider problems remain visible in the receipt and do not hold agent Tool delivery. A failed Station restart fails the Station operation even after verified recovery.
@@ -187,6 +187,7 @@ sequenceDiagram
       opt app-dev converged or was already in sync
         Note over N: Reconcile Conn before reporting Node state
         %%> - Skip busy Instances without waiting. Queue Station work and include deferred Conn work in the role's problems and persistent drift.
+        %%> - An idle, up-to-date Instance loses what a T3 server left in it: `t3.service` is stopped, disabled and removed, then `/home/agent/.t3` and `/home/agent/.config/t3` go. This needs an active `conn-server.service` on the Instance's own `/home/agent/.conn/instance-<id>`. A busy or unprobed Instance keeps them until a later converge.
       end
       opt The running host Conn Server needs the Linux Station pin
         Note over N: Verify and stage the host release independently

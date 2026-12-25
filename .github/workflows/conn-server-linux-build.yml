@@ -102,7 +102,7 @@ jobs:
           node tools/release/release.mjs check-archive "$RUNNER_TEMP/build-a/$n_linuxTarball" --kind linux --version "$VERSION" \
             --sha256-file "$RUNNER_TEMP/build-a/$n_linuxTarball.sha256"
           (cd "$RUNNER_TEMP/build-a" && sha256sum --check --strict "$n_linuxTarball.sha256")
-          archive="orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
+          archive="conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"
           mkdir "$RUNNER_TEMP/station"
           cp "$RUNNER_TEMP/build-a/$n_linuxTarball" "$RUNNER_TEMP/station/$archive"
           digest="$(sha256sum "$RUNNER_TEMP/station/$archive" | cut -d ' ' -f 1)"

@@ -1,7 +1,8 @@
 name: Linux Conn Server
 
 # Publishes the Linux Conn Server for each main push that changes it, as
-# orbit-station-<sha>-linux-x86_64.tar.gz and its .sha256 on Orbit's rolling builds-main release
+# conn-server-<sha>-linux-x86_64.tar.gz and its .sha256 on Orbit's rolling builds-main release, and
+# the same bytes as orbit-station-<sha>-linux-x86_64.tar.gz for Hubs and nodes from before the rename
 # (the cross-product verification guide, "Linux Conn Server on builds-main"). No version bump,
 # tag or second release channel.
 #
@@ -14,11 +15,11 @@ name: Linux Conn Server
 # - Build: conn-server-linux-build.yml builds and verifies the Linux Conn Server tarball once, overlapping
 #   with `checks`, while `publish` waits for both `checks` and `build` to succeed.
 # - Publish: the only job with contents: write. It takes this run attempt's artifact only and
-#   uploads through github.py station-publish, which refuses before any write while builds-main is
+#   uploads it under both names through github.py station-publish, which refuses before any write while builds-main is
 #   off in tools/ci-plan/publishing.json. Verified bytes are immutable.
-# - Verify Linux Conn Server archive: a clean read-only job downloads the pair anonymously and checks
-#   it (tools/release/conn-server-verify.sh). Only this job's success makes the commit consumable.
-# - Prune: after that verification only, keep the newest 20 complete Conn Server pairs by main history.
+# - Verify Linux Conn Server archive: a clean read-only job downloads both pairs anonymously, checks
+#   the conn-server one (tools/release/conn-server-verify.sh) and that the other holds the same bytes. Only this job's success makes the commit consumable.
+# - Prune: after that verification only, keep both pairs of the newest 20 published commits by main history.
 #
 # Each job's summary names the commit and its failing stage. This workflow is separate from ci.yml:
 # no ci.yml job needs it, so a red Conn Server build never blocks, skips or cancels an Orbit build,
@@ -217,12 +218,17 @@ jobs:
       - name: Download the published pair anonymously
         run: |
           set -euo pipefail
-          archive="orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
-          mkdir "$RUNNER_TEMP/download"
-          for name in "$archive" "$archive.sha256"; do
-            curl --fail --silent --show-error --location --retry 5 --retry-all-errors --proto '=https' \
-              -o "$RUNNER_TEMP/download/$name" \
-              "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/$name"
+          for product in conn-server orbit-station; do
+            archive="$product-$GITHUB_SHA-linux-x86_64.tar.gz"
+            # The verifier takes a folder that holds exactly the conn-server pair.
+            folder="$RUNNER_TEMP/download"
+            [[ "$product" == conn-server ]] || folder="$RUNNER_TEMP/download-$product"
+            mkdir "$folder"
+            for name in "$archive" "$archive.sha256"; do
+              curl --fail --silent --show-error --location --retry 5 --retry-all-errors --proto '=https' \
+                -o "$folder/$name" \
+                "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/$name"
+            done
           done
       - name: Verify the downloaded pair
         env:
@@ -236,9 +242,19 @@ jobs:
           tools/release/conn-server-verify.sh "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"
           {
             echo "### Linux Conn Server verified for \`$GITHUB_SHA\`"
-            echo "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
+            echo "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"
             echo "conn-server $VERSION, sha256 $SHA256"
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the co-published orbit-station pair
+        env:
+          SHA256: ${{ needs.publish.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          archive="orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
+          cd "$RUNNER_TEMP/download-orbit-station"
+          printf '%s  %s\n' "$SHA256" "$archive" | cmp - "$archive.sha256" \
+            || { echo "::error::$archive.sha256 is not the verified build's line"; exit 1; }
+          sha256sum --check --strict "$archive.sha256"
       - name: Report the failed stage
         if: failure()
         working-directory: .

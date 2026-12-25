@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use orbit_proto::station::{StationInstall, StationObservation};
 
-use crate::executor::roles::runtime::ActiveStation;
+use crate::executor::roles::runtime::ActiveConnServer;
 use crate::executor::roles::{self, Settings, check};
 use crate::executor::{
     firewall,
@@ -332,7 +332,7 @@ fn broker_target(url: &str) -> Option<String> {
     (!servers.is_empty()).then(|| servers.join(","))
 }
 
-/// Truthfully reports the active Station identity digest only when `<state>/station.json` holds
+/// Truthfully reports the active Station identity digest only when `<state>/conn-server.json` holds
 /// a valid identity AND `<runtime_root>/conn-server/current` resolves to that identity's archive digest
 /// folder on disk with all required Station files present.
 #[cfg(test)]
@@ -351,11 +351,11 @@ fn observe_station_at(
     station: Option<&orbit_proto::station::StationIdentity>,
 ) -> (Option<String>, StationObservation) {
     let verified = station.filter(|identity| identity.validate().is_ok());
-    let (install, active) = match roles::runtime::inspect_active_station(runtime_root) {
-        ActiveStation::Missing => (StationInstall::Missing, None),
-        ActiveStation::Corrupt => (StationInstall::Corrupt, None),
-        ActiveStation::Unavailable => (StationInstall::Unavailable, None),
-        ActiveStation::Active { id, .. } => {
+    let (install, active) = match roles::runtime::inspect_active_conn_server(runtime_root) {
+        ActiveConnServer::Missing => (StationInstall::Missing, None),
+        ActiveConnServer::Corrupt => (StationInstall::Corrupt, None),
+        ActiveConnServer::Unavailable => (StationInstall::Unavailable, None),
+        ActiveConnServer::Active { id, .. } => {
             let install = if verified.is_some_and(|identity| identity.sha256 == id) {
                 StationInstall::Current
             } else {
@@ -383,14 +383,14 @@ fn observe_station_at(
 /// to `state`'s Station observation. Only outcomes from a container run that is still current are reported.
 pub(crate) fn with_instance_stations(
     state: NodeState,
-    stations: &orbit_agent::conn_guest::DeferredStationSet,
+    stations: &orbit_agent::conn_guest::DeferredConnServerSet,
 ) -> NodeState {
     with_instance_stations_using(state, stations, crate::executor::instance::running_since)
 }
 
 pub(crate) fn with_instance_stations_using(
     mut state: NodeState,
-    stations: &orbit_agent::conn_guest::DeferredStationSet,
+    stations: &orbit_agent::conn_guest::DeferredConnServerSet,
     running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
 ) -> NodeState {
     if let Some(observation) = state.station_observation.as_mut() {
@@ -574,7 +574,7 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         format!(
             "{}/{}/current",
             roles::runtime::root(s),
-            roles::runtime::station::DIR_NAME
+            roles::runtime::conn_server::DIR_NAME
         ),
         "/etc/chrony/chrony.conf".to_owned(),
         "/etc/chrony/conf.d".to_owned(),
@@ -657,7 +657,7 @@ pub async fn run(
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
     running: crate::executor::bus::Running,
-    stations: Arc<orbit_agent::conn_guest::DeferredStationSet>,
+    stations: Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
     broker: Broker,
     facts: super::Facts,
     mut connection: orbit_ai_forwarder::Connection,
@@ -1010,7 +1010,7 @@ mod tests {
             (observation.install, observation.active)
         };
 
-        // Nothing installed on disk -> None even if station.json has an identity.
+        // Nothing installed on disk -> None even if conn-server.json has an identity.
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
         assert_eq!(install(Some(&identity)), (StationInstall::Missing, None));
         assert_eq!(install(None), (StationInstall::Missing, None));
@@ -1058,7 +1058,7 @@ mod tests {
             (StationInstall::Current, Some(digest.clone()))
         );
 
-        // If `station.json` names a different archive than `current`, report None (drift!), and the release that
+        // If `conn-server.json` names a different archive than `current`, report None (drift!), and the release that
         // is actually active.
         let other = orbit_proto::station::StationIdentity {
             sha256: "c".repeat(64),
@@ -1094,7 +1094,7 @@ mod tests {
     fn instance_station_outcomes_join_the_observed_station_only_for_their_container_run() {
         use orbit_proto::station::{InstanceStation, InstanceStationState};
 
-        let stations = orbit_agent::conn_guest::DeferredStationSet::default();
+        let stations = orbit_agent::conn_guest::DeferredConnServerSet::default();
         let outcome = |state| {
             Some(InstanceStation {
                 state,

@@ -246,18 +246,18 @@ pub(super) enum RuntimeChange {
     AppDev { cli_changed: bool },
 }
 
-/// After publishing the runtime, sync model files and Station units without waking
-/// frozen or stopped nested guests. Restart idle outdated Stations and refresh
-/// providers on other running guests. Busy Stations wait for the background sweep.
+/// After publishing the runtime, sync model files and Conn Server units without waking
+/// frozen or stopped nested guests. Restart idle outdated Conn Servers and refresh
+/// providers on other running guests. Busy Conn Servers wait for the background sweep.
 /// Return whether to prune after releasing the role lock, plus deferred maintenance.
 pub(super) fn reconcile_conn_after_runtime(
     ctx: &Context,
     s: &Settings,
     change: RuntimeChange,
-    station_changed: bool,
+    conn_server_changed: bool,
 ) -> Result<(bool, Vec<String>), String> {
     let available = super::roles::runtime::installed_agent_drivers(s);
-    let mut prune = station_changed;
+    let mut prune = conn_server_changed;
     let mut problems = Vec::new();
     for project in dev_projects(s) {
         let names = match dev_container_names(&project) {
@@ -307,7 +307,7 @@ pub(super) fn reconcile_project_after_runtime(
         }
     }
     let nested = instances::hosts_nested(s) && project == nested_project(s);
-    let mut any_station_restarted = false;
+    let mut any_conn_server_restarted = false;
     reconcile_dev_containers_with(
         &mut maintenance,
         project,
@@ -330,38 +330,38 @@ pub(super) fn reconcile_project_after_runtime(
                 } else {
                     rebind::sync_running_model_env_changed(ctx, project, name)?
                 };
-                let station_outcome = conn::reconcile_running_station(
+                let conn_server_outcome = conn::reconcile_running_conn_server(
                     s,
                     project,
                     name,
                     id,
                     unit_migrated && !model_restarted,
                 );
-                conn::record_station_outcome(
-                    &ctx.deferred_stations,
+                conn::record_conn_server_outcome(
+                    &ctx.deferred_conn_servers,
                     project,
                     name,
-                    station_outcome.as_ref().map_err(String::as_str),
+                    conn_server_outcome.as_ref().map_err(String::as_str),
                     conn::container_run(project, name),
                 );
-                let outcome = station_outcome?;
-                let station_restarted =
-                    matches!(outcome, conn::StationReconcileOutcome::Restarted { .. });
-                any_station_restarted |= station_restarted;
+                let outcome = conn_server_outcome?;
+                let conn_server_restarted =
+                    matches!(outcome, conn::ConnServerReconcileOutcome::Restarted { .. });
+                any_conn_server_restarted |= conn_server_restarted;
                 let force = change == RuntimeChange::AppDev { cli_changed: true }
                     || unit_migrated
-                    || (adopt_path && station_restarted)
+                    || (adopt_path && conn_server_restarted)
                     || pending.contains_key("discovery")
                     || pending.contains_key(name);
-                if !matches!(outcome, conn::StationReconcileOutcome::NotRunning)
-                    && (force || !(model_restarted || station_restarted))
+                if !matches!(outcome, conn::ConnServerReconcileOutcome::NotRunning)
+                    && (force || !(model_restarted || conn_server_restarted))
                 {
                     conn::refresh_providers_if_needed(s, project, name, id, available, force)?;
                 }
                 Ok(())
             }
             "Stopped" => {
-                ctx.deferred_stations.forget(project, name);
+                ctx.deferred_conn_servers.forget(project, name);
                 rebind::sync_model_env(ctx, project, name)?;
                 let _ = conn::migrate_stopped_unit(s, project, name)?;
                 Ok(())
@@ -371,7 +371,7 @@ pub(super) fn reconcile_project_after_runtime(
         "Instance Conn reconciliation after runtime failed",
     );
     for name in maintenance.busy.keys() {
-        ctx.deferred_stations.insert(project, name);
+        ctx.deferred_conn_servers.insert(project, name);
     }
     for name in &maintenance.skipped {
         maintenance.busy.insert(
@@ -381,7 +381,7 @@ pub(super) fn reconcile_project_after_runtime(
     }
     maintenance.record(&conn_root, project)?;
     Ok((
-        any_station_restarted,
+        any_conn_server_restarted,
         maintenance.busy.into_values().collect(),
     ))
 }
@@ -1675,7 +1675,7 @@ fn forget_development(
     mail::forget(&s.state, id).map_err(|e| format!("remove mail state: {e}"))?;
     transfer::forget_import_state(&s.state, id);
     // The Instance no longer runs a Conn Server to report or sweep.
-    ctx.deferred_stations.forget(project, name);
+    ctx.deferred_conn_servers.forget(project, name);
     Ok(())
 }
 

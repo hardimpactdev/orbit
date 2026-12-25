@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use orbit_agent::{
     conn_guest::{
         self, AdoptionCheck,
-        host::{self, HostStation, HostSystem, RunAs, SYSTEMD_UNIT},
+        host::{self, HostConnServer, HostSystem, RunAs, SYSTEMD_UNIT},
     },
     provider_cli::{self, Pin, Target},
 };
@@ -103,14 +103,14 @@ fn path_first(root: &str, path: &str) -> String {
 }
 
 pub(super) struct Station {
-    station: HostStation,
+    station: HostConnServer,
     user: bool,
     configured_path: Option<String>,
     shell: Option<String>,
 }
 
 impl Station {
-    fn scoped(station: HostStation, scope: RunAs) -> Self {
+    fn scoped(station: HostConnServer, scope: RunAs) -> Self {
         Self {
             station,
             user: matches!(scope, RunAs::Owner(_)),
@@ -481,10 +481,15 @@ fn read_process(
             })
             .transpose()
     };
+    // `CONN_*` first; a Conn Server from before the rename still runs with the `T3CODE_*` names.
+    let either = |name, legacy| match value(name)?.filter(|v| !v.is_empty()) {
+        Some(found) => Ok(Some(found)),
+        None => value(legacy),
+    };
     let listener = Listener::parse(
         &args,
-        value("T3CODE_HOST")?.as_deref(),
-        value("T3CODE_PORT")?.as_deref(),
+        either("CONN_HOST", "T3CODE_HOST")?.as_deref(),
+        either("CONN_PORT", "T3CODE_PORT")?.as_deref(),
     )
     .map_err(|_| Unready::unavailable("listener"))?;
     Ok(Process {
@@ -685,7 +690,10 @@ impl Host<'_> {
 
     // Registration always dials WireGuard, even for a wildcard service.
     // Use the running unit's environment and socket ownership just as for adoption.
-    pub(crate) fn registration_station(&self, ip: Ipv4Addr) -> Result<Option<HostStation>, String> {
+    pub(crate) fn registration_station(
+        &self,
+        ip: Ipv4Addr,
+    ) -> Result<Option<HostConnServer>, String> {
         let Some((station, scope)) = host::discover_with_scope(self.host)? else {
             return Ok(None);
         };

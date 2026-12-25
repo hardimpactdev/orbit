@@ -2712,7 +2712,7 @@ fn runtime_prune_preserves_conn_server_current_and_proc_refs_even_on_app_prod_co
     symlink(&current_sha, root.join("conn-server/current")).unwrap();
 
     // Simulate a running container process whose /proc/<pid>/exe and /proc/<pid>/maps reference
-    // `active_old_sha` (mid-turn Station process still on the previous commit).
+    // `active_old_sha` (mid-turn Conn Server process still on the previous commit).
     let pid_dir = proc_dir.join("4242");
     fs::create_dir_all(&pid_dir).unwrap();
     let old_bin = root.join(format!("conn-server/{active_old_sha}/conn-server"));
@@ -2756,9 +2756,9 @@ fn runtime_prune_preserves_conn_server_current_and_proc_refs_even_on_app_prod_co
     assert!(!root.join(format!("conn-server/{active_old_sha}")).exists());
 }
 
-/// A complete Station install under `<root>/conn-server/<id>`.
-fn complete_station(root: &Path, id: &str) {
-    let dir = root.join(station::DIR_NAME).join(id);
+/// A complete Conn Server install under `<root>/conn-server/<id>`.
+fn complete_conn_server(root: &Path, id: &str) {
+    let dir = root.join(conn_server::DIR_NAME).join(id);
     for (rel, mode) in [
         ("conn-server", 0o755),
         ("chrome.json", 0o644),
@@ -2776,40 +2776,40 @@ fn complete_station(root: &Path, id: &str) {
     }
 }
 
-/// Pruning never deletes the last complete Station serving existing Instances: without a pinned Station (no promoted
+/// Pruning never deletes the last complete Conn Server serving existing Instances: without a pinned Conn Server (no promoted
 /// release) and with `current` broken, or with the pinned build not installed yet, every complete install stays.
-/// Once a complete Station is active or the pinned one is installed, superseded installs are reclaimed as usual.
+/// Once a complete Conn Server is active or the pinned one is installed, superseded installs are reclaimed as usual.
 #[test]
-fn station_prune_preserves_last_usable_installation() {
+fn conn_server_prune_preserves_last_usable_installation() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("opt/orbit-runtime");
     let proc_dir = tmp.path().join("proc");
     let no_incus = tmp.path().join("no-incus");
     let socket = no_incus.join("unix.socket");
     fs::create_dir_all(&proc_dir).unwrap();
-    let stations = root.join(station::DIR_NAME);
+    let conn_servers = root.join(conn_server::DIR_NAME);
     let prune = |keep: &Layout| prune_with(&root, keep, &proc_dir, &socket, &no_incus).unwrap();
 
     let legacy = "0.7.5";
     let digest = "e".repeat(64);
     let partial = "f".repeat(64);
     let pinned = "a".repeat(64);
-    complete_station(&root, legacy);
-    complete_station(&root, &digest);
+    complete_conn_server(&root, legacy);
+    complete_conn_server(&root, &digest);
     dirs(&root, &[&format!("conn-server/{partial}")]);
-    // `current` names a folder that is gone: no complete Station is active.
-    symlink(&partial, stations.join("current")).unwrap();
-    fs::remove_dir_all(stations.join(&partial)).unwrap();
+    // `current` names a folder that is gone: no complete Conn Server is active.
+    symlink(&partial, conn_servers.join("current")).unwrap();
+    fs::remove_dir_all(conn_servers.join(&partial)).unwrap();
     dirs(&root, &[&format!("conn-server/{}", "1".repeat(40))]);
 
-    // No promoted release: the `app-dev` layout names no Station, and both complete installs survive. An incomplete
+    // No promoted release: the `app-dev` layout names no Conn Server, and both complete installs survive. An incomplete
     // folder serves nothing and is reclaimed.
     let no_pin = Layout::of_dev(&settings("orbit").runtimes(), None);
     assert_eq!(no_pin.conn_server, None);
     prune(&no_pin);
-    assert!(station::station_installed(&root, legacy));
-    assert!(station::station_installed(&root, &digest));
-    assert!(!stations.join("1".repeat(40)).exists());
+    assert!(conn_server::conn_server_installed(&root, legacy));
+    assert!(conn_server::conn_server_installed(&root, &digest));
+    assert!(!conn_servers.join("1".repeat(40)).exists());
 
     // A pinned build whose install has not happened yet (its download failed) never costs the usable ones either.
     let identity = orbit_proto::station::StationIdentity {
@@ -2820,23 +2820,23 @@ fn station_prune_preserves_last_usable_installation() {
     let pin_missing = Layout::of_dev(&settings("orbit").runtimes(), Some(&identity));
     assert_eq!(pin_missing.conn_server.as_deref(), Some(pinned.as_str()));
     prune(&pin_missing);
-    assert!(station::station_installed(&root, legacy));
-    assert!(station::station_installed(&root, &digest));
+    assert!(conn_server::conn_server_installed(&root, legacy));
+    assert!(conn_server::conn_server_installed(&root, &digest));
 
-    // With a complete active Station, superseded installs go and the active one stays, pin or no pin.
-    fs::remove_file(stations.join("current")).unwrap();
-    symlink(&digest, stations.join("current")).unwrap();
+    // With a complete active Conn Server, superseded installs go and the active one stays, pin or no pin.
+    fs::remove_file(conn_servers.join("current")).unwrap();
+    symlink(&digest, conn_servers.join("current")).unwrap();
     prune(&no_pin);
-    assert!(station::station_installed(&root, &digest));
-    assert!(!stations.join(legacy).exists());
+    assert!(conn_server::conn_server_installed(&root, &digest));
+    assert!(!conn_servers.join(legacy).exists());
 
     // The pinned build installed and active: the previous one is reclaimed.
-    complete_station(&root, &pinned);
-    fs::remove_file(stations.join("current")).unwrap();
-    symlink(&pinned, stations.join("current")).unwrap();
+    complete_conn_server(&root, &pinned);
+    fs::remove_file(conn_servers.join("current")).unwrap();
+    symlink(&pinned, conn_servers.join("current")).unwrap();
     prune(&pin_missing);
-    assert!(station::station_installed(&root, &pinned));
-    assert!(!stations.join(&digest).exists());
+    assert!(conn_server::conn_server_installed(&root, &pinned));
+    assert!(!conn_servers.join(&digest).exists());
 }
 
 /// `app-dev` fetches the pinned `nats-server` ([`ServerBinary::pinned`]) into the parts cache, unpacks it, then links

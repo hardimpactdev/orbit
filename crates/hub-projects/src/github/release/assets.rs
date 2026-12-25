@@ -28,6 +28,7 @@ pub enum Binary {
 }
 
 impl Binary {
+    /// The build's asset name: the Conn Server's is its current `conn-server-<sha>` one.
     pub fn asset(self, sha: &str) -> String {
         match self {
             Self::Gateway => format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
@@ -37,8 +38,18 @@ impl Binary {
                 Platform::LinuxX86_64.as_str()
             ),
             Self::Agent(platform) => format!("orbit-agent-{sha}-{}.tar.gz", platform.as_str()),
-            Self::Station(platform) => format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()),
+            Self::Station(platform) => format!("conn-server-{sha}-{}.tar.gz", platform.as_str()),
         }
+    }
+
+    /// Every name the build may be published under, preferred first. A Conn Server build from before
+    /// `conn-server-<sha>` was co-published has only its `orbit-station-<sha>` name.
+    fn published_names(self, sha: &str) -> Vec<String> {
+        let mut names = vec![self.asset(sha)];
+        if let Self::Station(platform) = self {
+            names.push(format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()));
+        }
+        names
     }
 }
 
@@ -128,23 +139,35 @@ impl Builds {
         .map_err(|_| GitHubError::Unavailable)
     }
 
-    fn uploaded_pair(&self, binary: Binary, sha: &str) -> Option<(&Asset, &Asset)> {
+    /// The first published name whose own archive and checksum are both uploaded and `accept`ed. A pair
+    /// never takes its archive from one name and its checksum from another.
+    fn find_pair(
+        &self,
+        binary: Binary,
+        sha: &str,
+        accept: impl Fn(&Asset, &Asset) -> bool,
+    ) -> Option<(&Asset, &Asset)> {
         if !valid_sha(sha) {
             return None;
         }
-        let name = binary.asset(sha);
-        let asset = self.assets.get(&name)?;
-        let checksum = self.assets.get(&format!("{name}.sha256"))?;
-        Some((asset, checksum))
+        binary.published_names(sha).into_iter().find_map(|name| {
+            let asset = self.assets.get(&name)?;
+            let checksum = self.assets.get(&format!("{name}.sha256"))?;
+            accept(asset, checksum).then_some((asset, checksum))
+        })
+    }
+
+    fn uploaded_pair(&self, binary: Binary, sha: &str) -> Option<(&Asset, &Asset)> {
+        self.find_pair(binary, sha, |_, _| true)
     }
 
     fn pair(&self, binary: Binary, sha: &str) -> Option<(&Asset, &Asset)> {
-        let (asset, checksum) = self.uploaded_pair(binary, sha)?;
-        (asset.size > 0
-            && asset.size <= MAX_ASSET
-            && checksum.size > 0
-            && checksum.size <= MAX_CHECKSUM)
-            .then_some((asset, checksum))
+        self.find_pair(binary, sha, |asset, checksum| {
+            asset.size > 0
+                && asset.size <= MAX_ASSET
+                && checksum.size > 0
+                && checksum.size <= MAX_CHECKSUM
+        })
     }
 
     pub(super) fn contains(&self, binary: Binary, sha: &str) -> bool {
@@ -381,12 +404,56 @@ mod tests {
         );
         assert_eq!(
             Binary::Station(Platform::LinuxX86_64).asset(&sha),
-            format!("orbit-station-{sha}-linux-x86_64.tar.gz")
+            format!("conn-server-{sha}-linux-x86_64.tar.gz")
         );
         assert_eq!(
             Binary::Dns.asset(&sha),
             format!("orbit-dns-{sha}-linux-x86_64")
         );
+    }
+
+    #[test]
+    fn conn_server_pairs_prefer_the_new_name_and_never_mix_names() {
+        let sha = "a".repeat(40);
+        let new = format!("conn-server-{sha}-linux-x86_64.tar.gz");
+        let old = format!("orbit-station-{sha}-linux-x86_64.tar.gz");
+        let (new_sum, old_sum) = (format!("{new}.sha256"), format!("{old}.sha256"));
+        let found = |assets: &[(&str, u64)]| {
+            let builds = Builds {
+                api: String::new(),
+                repository: String::new(),
+                token: Zeroizing::new(String::new()),
+                client: orbit_http::hardened_client(Duration::from_secs(1), Duration::from_secs(1))
+                    .build()
+                    .unwrap(),
+                assets: assets
+                    .iter()
+                    .map(|&(name, size)| {
+                        let asset = Asset {
+                            id: 1,
+                            name: name.into(),
+                            state: "uploaded".into(),
+                            size,
+                        };
+                        (name.to_owned(), asset)
+                    })
+                    .collect(),
+            };
+            builds
+                .pair(Binary::Station(Platform::LinuxX86_64), &sha)
+                .map(|(asset, checksum)| (asset.name.clone(), checksum.name.clone()))
+        };
+        let new_pair = Some((new.clone(), new_sum.clone()));
+        let old_pair = Some((old.clone(), old_sum.clone()));
+        let both = [(&*new, 9), (&*new_sum, 9), (&*old, 9), (&*old_sum, 9)];
+        assert_eq!(found(&both), new_pair);
+        assert_eq!(found(&both[2..]), old_pair);
+        // An incomplete or unusable new pair falls back to the whole old one.
+        assert_eq!(found(&[both[0], both[2], both[3]]), old_pair);
+        assert_eq!(found(&[(&*new, 0), both[1], both[2], both[3]]), old_pair);
+        // An archive under one name and a checksum under the other is no pair.
+        assert_eq!(found(&[both[0], both[3]]), None);
+        assert_eq!(found(&[both[1], both[2]]), None);
     }
 
     #[test]

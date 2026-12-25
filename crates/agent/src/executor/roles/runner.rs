@@ -278,7 +278,7 @@ impl Run {
                 url,
                 dest,
             } => {
-                let changed = fetch_station(
+                let changed = fetch_conn_server(
                     Path::new(root),
                     id,
                     sha256,
@@ -291,7 +291,7 @@ impl Run {
             }
             Step::RuntimeStation { root, id, archive } => {
                 let changed =
-                    super::runtime::install_station(Path::new(root), id, Path::new(archive))?;
+                    super::runtime::install_conn_server(Path::new(root), id, Path::new(archive))?;
                 self.mark(root, changed);
                 self.mark(archive, changed);
                 Ok(changed)
@@ -1129,7 +1129,7 @@ pub(super) fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String
 /// Skips download if `<root>/conn-server/<id>` is already installed and valid, or if `dest`
 /// already holds the exact verified archive (`len == bytes` and `sha256` matches). Never logs
 /// or echoes `url` (or its query string) in errors.
-pub(in crate::executor) fn fetch_station(
+pub(in crate::executor) fn fetch_conn_server(
     root: &Path,
     id: &str,
     sha256: &str,
@@ -1137,7 +1137,7 @@ pub(in crate::executor) fn fetch_station(
     url: Option<&str>,
     dest: &Path,
 ) -> Result<bool, String> {
-    fetch_station_with(
+    fetch_conn_server_with(
         root,
         id,
         sha256,
@@ -1148,7 +1148,7 @@ pub(in crate::executor) fn fetch_station(
     )
 }
 
-fn fetch_station_with(
+fn fetch_conn_server_with(
     root: &Path,
     id: &str,
     sha256: &str,
@@ -1160,7 +1160,7 @@ fn fetch_station_with(
     use orbit_agent_tools::agent_install::runtime::sha256_file;
     use orbit_host::download::{Download, Transport};
 
-    if super::runtime::station_installed(root, id) {
+    if super::runtime::conn_server_installed(root, id) {
         return Ok(false);
     }
     if fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_file() && meta.len() == bytes)
@@ -2072,7 +2072,8 @@ exit 1
     }
 
     #[test]
-    fn fetch_station_skips_when_installed_or_cached_enforces_bytes_and_sha256_and_redacts_url() {
+    fn fetch_conn_server_skips_when_installed_or_cached_enforces_bytes_and_sha256_and_redacts_url()
+    {
         use sha2::Digest as _;
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -2112,15 +2113,15 @@ exit 1
             format!("http://{addr}/station.tar.gz?X-Amz-Signature=topsecret123")
         };
 
-        // Plaintext HTTP rejected by production HTTPS-only fetch_station, without echoing secret.
+        // Plaintext HTTP rejected by production HTTPS-only fetch_conn_server, without echoing secret.
         let http_url = "http://s3.example.test/station.tar.gz?X-Amz-Signature=topsecret123";
-        let err = fetch_station(&root, &id, &sha256, bytes, Some(http_url), &dest).unwrap_err();
+        let err = fetch_conn_server(&root, &id, &sha256, bytes, Some(http_url), &dest).unwrap_err();
         assert!(!err.contains("topsecret123"), "{err}");
         assert!(!dest.exists());
 
         // Oversized stream rejected by exact byte cap; temp file cleaned up.
         let oversized_url = serve(b"station-archive-payload-EXTRA".to_vec());
-        let err = fetch_station_with(
+        let err = fetch_conn_server_with(
             &root,
             &id,
             &sha256,
@@ -2136,7 +2137,7 @@ exit 1
 
         // Truncated stream rejected by exact size check.
         let short_url = serve(b"short".to_vec());
-        let err = fetch_station_with(
+        let err = fetch_conn_server_with(
             &root,
             &id,
             &sha256,
@@ -2151,7 +2152,7 @@ exit 1
 
         // Wrong checksum rejected.
         let wrong_body_url = serve(b"station-archive-corrupt".to_vec());
-        let err = fetch_station_with(
+        let err = fetch_conn_server_with(
             &root,
             &id,
             &sha256,
@@ -2167,7 +2168,7 @@ exit 1
         // Valid download succeeds and publishes dest.
         let good_url = serve(body.to_vec());
         assert_eq!(
-            fetch_station_with(
+            fetch_conn_server_with(
                 &root,
                 &id,
                 &sha256,
@@ -2182,7 +2183,7 @@ exit 1
 
         // Cached hit skips download even with url=None.
         assert_eq!(
-            fetch_station(&root, &id, &sha256, bytes, None, &dest),
+            fetch_conn_server(&root, &id, &sha256, bytes, None, &dest),
             Ok(false)
         );
 
@@ -2190,7 +2191,7 @@ exit 1
         let outside = dir.path().join("outside-station.tar.gz");
         fs::rename(&dest, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &dest).unwrap();
-        let err = fetch_station(&root, &id, &sha256, bytes, None, &dest).unwrap_err();
+        let err = fetch_conn_server(&root, &id, &sha256, bytes, None, &dest).unwrap_err();
         assert!(err.contains("no download URL"), "{err}");
         fs::remove_file(&dest).unwrap();
 
@@ -2214,7 +2215,7 @@ exit 1
             }
         }
         assert_eq!(
-            fetch_station(&root, &id, &sha256, bytes, None, &dest),
+            fetch_conn_server(&root, &id, &sha256, bytes, None, &dest),
             Ok(false)
         );
     }

@@ -36,7 +36,7 @@ use crate::journal::Journal;
 use crate::orders::{
     ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
 };
-use orbit_agent::conn_guest::host::{HostSystem, LiveHost, StationCli};
+use orbit_agent::conn_guest::host::{ConnServerCli, HostSystem, LiveHost};
 use orbit_agent::conn_guest::{GuestInstances, IssueParams};
 use orbit_agent::conn_relay::{Access, Relay, Session};
 
@@ -360,7 +360,7 @@ pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<std::net::Ipv4Addr> 
 /// find on this Mac. It needs no Instance facts.
 fn host_annotation_session(
     system: &dyn HostSystem,
-    run: StationCli<'_>,
+    run: ConnServerCli<'_>,
     holds_address: impl Fn(std::net::Ipv4Addr) -> Result<bool, String>,
     environment: &str,
 ) -> Result<Session, String> {

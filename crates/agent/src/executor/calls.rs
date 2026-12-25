@@ -152,7 +152,7 @@ fn doctor_report(
 ) -> orbit_proto::state::NodeState {
     crate::observer::state::with_instance_stations_using(
         crate::observer::state::observe(&ctx.roles, &ctx.node, &ctx.session_key),
-        &ctx.deferred_stations,
+        &ctx.deferred_conn_servers,
         running_since,
     )
 }
@@ -235,7 +235,7 @@ mod tests {
         use orbit_proto::station::{InstanceStation, InstanceStationState};
 
         let ctx = crate::executor::tests::ctx();
-        ctx.deferred_stations.observe(
+        ctx.deferred_conn_servers.observe(
             "p",
             "instance-4",
             Some(InstanceStation {

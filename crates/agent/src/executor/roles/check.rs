@@ -673,7 +673,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
             archive,
         } => orbit_agent::provider_cli::installed(Path::new(root), *cli, version, &archive.sha256),
         Step::RuntimeStation { root, id, .. } => {
-            super::runtime::station_installed(Path::new(root), id)
+            super::runtime::conn_server_installed(Path::new(root), id)
         }
         // The plan digest covers the config and binary; the broker must still run.
         Step::NatsBroker(_) => facts

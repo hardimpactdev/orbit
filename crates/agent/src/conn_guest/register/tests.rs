@@ -21,8 +21,8 @@ struct FakeHost {
     environments: BTreeMap<PathBuf, String>,
 }
 
-impl StationSource for FakeHost {
-    fn station(&self, _: Ipv4Addr) -> Result<Option<HostStation>, String> {
+impl ConnServerSource for FakeHost {
+    fn conn_server(&self, _: Ipv4Addr) -> Result<Option<HostConnServer>, String> {
         host::discover(self)
     }
 }
@@ -42,7 +42,7 @@ impl HostSystem for FakeHost {
     }
 }
 
-fn station_host(args: &[&str]) -> FakeHost {
+fn conn_server_host(args: &[&str]) -> FakeHost {
     let mut program = vec![BIN.to_owned()];
     program.extend(args.iter().map(|a| (*a).to_owned()));
     FakeHost {
@@ -61,7 +61,7 @@ fn station_host(args: &[&str]) -> FakeHost {
     }
 }
 
-/// The Station's environment document, served wherever it is asked for; records the addresses asked.
+/// The Conn Server's environment document, served wherever it is asked for; records the addresses asked.
 struct Documents {
     asked: RefCell<Vec<SocketAddrV4>>,
     id: String,
@@ -86,7 +86,7 @@ impl Documents {
     }
 }
 
-/// Records the Station CLI calls and answers like `conn-server`.
+/// Records the Conn Server CLI calls and answers like `conn-server`.
 #[derive(Default)]
 struct Script {
     calls: RefCell<Vec<Vec<String>>>,
@@ -94,8 +94,12 @@ struct Script {
 }
 
 impl Script {
-    fn run(&self, station: &HostStation, args: &[&str]) -> Result<Zeroizing<String>, String> {
-        assert_eq!(station.state_dir, Path::new(STATE));
+    fn run(
+        &self,
+        conn_server: &HostConnServer,
+        args: &[&str],
+    ) -> Result<Zeroizing<String>, String> {
+        assert_eq!(conn_server.state_dir, Path::new(STATE));
         self.calls
             .borrow_mut()
             .push(args.iter().map(|a| (*a).to_owned()).collect());
@@ -235,9 +239,9 @@ async fn run(
 }
 
 #[tokio::test]
-async fn a_registration_posts_the_station_and_records_when_its_session_ends() {
+async fn a_registration_posts_the_conn_server_and_records_when_its_session_ends() {
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
-    let host = station_host(&["serve", "--port", "4100"]);
+    let host = conn_server_host(&["serve", "--port", "4100"]);
     let script = Script::default();
     let documents = Documents::new(ENV, Some("nick"));
     let outcome = run(&host, &script, &documents, &hub_client(&fake.base), None)
@@ -257,7 +261,7 @@ async fn a_registration_posts_the_station_and_records_when_its_session_ends() {
         registered_at: now(),
     };
     assert_eq!(outcome, Outcome::Registered(expected));
-    // The document is read at the WireGuard address and the Station's own port, never loopback.
+    // The document is read at the WireGuard address and the Conn Server's own port, never loopback.
     assert_eq!(*documents.asked.borrow(), [SocketAddrV4::new(WG, 4100)]);
     assert_eq!(
         *script.calls.borrow(),
@@ -290,14 +294,14 @@ async fn a_registration_posts_the_station_and_records_when_its_session_ends() {
 }
 
 #[tokio::test]
-async fn a_mac_registers_the_address_its_station_listens_on() {
+async fn a_mac_registers_the_address_its_conn_server_listens_on() {
     const HOST: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
-    let mac = |args: &[&str]| MacStations {
-        host: station_host(args),
+    let mac = |args: &[&str]| MacConnServers {
+        host: conn_server_host(args),
         holds_address: |ip| Ok(ip == HOST || ip == WG),
     };
     let documents = Documents::new(ENV, Some("nick"));
-    // The Station answers on the address it is bound to only.
+    // The Conn Server answers on the address it is bound to only.
     let fetch = |bound: Option<Ipv4Addr>| {
         let documents = &documents;
         move |at: SocketAddrV4| match bound {
@@ -314,7 +318,7 @@ async fn a_mac_registers_the_address_its_station_listens_on() {
         let script = Script::default();
         let (mac, hub) = (mac(args), hub_client(&fake.base));
         let tick = async |last: Option<&Registration>| {
-            let run: StationCli<'_> = &|s, a| script.run(s, a);
+            let run: ConnServerCli<'_> = &|s, a| script.run(s, a);
             register(&mac, run, &fetch(bound), &hub, WG, last, now()).await
         };
         let Outcome::Registered(saved) = tick(None).await.unwrap() else {
@@ -338,7 +342,7 @@ async fn a_mac_registers_the_address_its_station_listens_on() {
         (&["serve"][..], Some(Ipv4Addr::LOCALHOST)),
         (&["serve", "--host=192.0.2.8"], None),
     ] {
-        let run: StationCli<'_> = &|s, a| script.run(s, a);
+        let run: ConnServerCli<'_> = &|s, a| script.run(s, a);
         let hub = hub_client(&fake.base);
         let error = register(&mac(args), run, &fetch(bound), &hub, WG, None, now())
             .await
@@ -351,7 +355,7 @@ async fn a_mac_registers_the_address_its_station_listens_on() {
 }
 
 #[tokio::test]
-async fn an_absent_host_station_is_skipped_without_any_call() {
+async fn an_absent_host_conn_server_is_skipped_without_any_call() {
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
     let script = Script::default();
     let documents = Documents::new(ENV, Some("nick"));
@@ -377,7 +381,7 @@ async fn a_hub_refusal_of_the_url_revokes_the_new_session() {
             .to_string(),
     ))
     .await;
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script::default();
     let documents = Documents::new(ENV, Some("nick"));
     let error = run(&host, &script, &documents, &hub_client(&fake.base), None)
@@ -399,7 +403,7 @@ async fn a_conflict_with_an_instance_environment_revokes_the_new_session() {
         json!({"error": {"code": "conn.environment_conflict"}}).to_string(),
     ))
     .await;
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script::default();
     let documents = Documents::new(ENV, Some("nick"));
     let error = run(&host, &script, &documents, &hub_client(&fake.base), None)
@@ -412,7 +416,7 @@ async fn a_conflict_with_an_instance_environment_revokes_the_new_session() {
 #[tokio::test]
 async fn a_failed_revoke_is_reported_without_the_token() {
     let fake = fake_hub(Reply::Answer(403, "{}".into())).await;
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script {
         fail_revoke: true,
         ..Script::default()
@@ -432,7 +436,7 @@ async fn a_failed_revoke_is_reported_without_the_token() {
 async fn a_hub_server_error_keeps_the_new_session() {
     for status in [500, 502, 503] {
         let fake = fake_hub(Reply::Answer(status, format!(r#"{{"echo":"{TOKEN}"}}"#))).await;
-        let host = station_host(&["serve"]);
+        let host = conn_server_host(&["serve"]);
         let script = Script::default();
         let documents = Documents::new(ENV, Some("nick"));
         let error = run(&host, &script, &documents, &hub_client(&fake.base), None)
@@ -449,7 +453,7 @@ async fn a_hub_server_error_keeps_the_new_session() {
 async fn a_hub_timeout_keeps_the_new_session() {
     // The fake Hub never answers, so the outcome is the same however slow the host is.
     let fake = fake_hub(Reply::Hang).await;
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script::default();
     let documents = Documents::new(ENV, Some("nick"));
     let hub = hub_client_within(&fake.base, Duration::from_millis(200));
@@ -466,7 +470,7 @@ async fn an_unreachable_hub_keeps_the_new_session() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script::default();
     let documents = Documents::new(ENV, Some("nick"));
     let error = run(&host, &script, &documents, &hub_client(&base), None)
@@ -479,7 +483,7 @@ async fn an_unreachable_hub_keeps_the_new_session() {
 #[tokio::test]
 async fn a_loopback_address_is_refused_before_any_session_is_issued() {
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script::default();
     let documents = Documents::new(ENV, Some("nick"));
     for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
@@ -503,7 +507,7 @@ async fn a_loopback_address_is_refused_before_any_session_is_issued() {
 #[tokio::test]
 async fn a_server_serving_another_environment_is_never_registered() {
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script::default();
     let documents = Documents::new("11111111-2222-4333-8444-555555555555", Some("vm"));
     let error = run(&host, &script, &documents, &hub_client(&fake.base), None)
@@ -517,7 +521,7 @@ async fn a_server_serving_another_environment_is_never_registered() {
 #[tokio::test]
 async fn a_document_without_a_label_is_refused_before_any_session_is_issued() {
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script::default();
     let documents = Documents::new(ENV, None);
     let error = run(&host, &script, &documents, &hub_client(&fake.base), None)
@@ -562,7 +566,7 @@ fn renewal_is_due_in_the_last_quarter_or_the_last_day() {
 #[tokio::test]
 async fn a_current_registration_skips_issuing_a_session() {
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let script = Script::default();
     let documents = Documents::new(ENV, Some("nick"));
     let current = last(Some("2027-01-18T12:00:00Z"), "2026-12-19T00:00:00Z");
@@ -582,7 +586,7 @@ async fn a_current_registration_skips_issuing_a_session() {
 #[tokio::test]
 async fn model_family_relay_host_registers_on_new_release_and_recovery_only_once() {
     let dir = tempfile::tempdir().unwrap();
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
     let mut registrar = Registrar::new(state_path(dir.path()), WG, hub_client(&fake.base));
     let script = Script::default();
@@ -613,8 +617,8 @@ async fn model_family_relay_host_registers_on_new_release_and_recovery_only_once
 }
 
 #[tokio::test]
-async fn a_changed_station_or_a_due_session_registers_again() {
-    let host = station_host(&["serve"]);
+async fn a_changed_conn_server_or_a_due_session_registers_again() {
+    let host = conn_server_host(&["serve"]);
     let due = last(Some("2026-12-20T00:00:00Z"), "2026-11-20T00:00:00Z");
     let relabeled = Registration {
         label: "old".into(),
@@ -650,7 +654,7 @@ async fn a_changed_station_or_a_due_session_registers_again() {
 async fn the_registrar_records_no_secret_and_backs_off_on_failure() {
     let dir = tempfile::tempdir().unwrap();
     let path = state_path(dir.path());
-    let host = station_host(&["serve"]);
+    let host = conn_server_host(&["serve"]);
     let documents = Documents::new(ENV, Some("nick"));
 
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;

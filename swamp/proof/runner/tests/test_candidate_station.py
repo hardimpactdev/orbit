@@ -23,13 +23,13 @@ COMMIT = 'c' * 40
 
 
 def identity(sha256=PINNED_SHA, commit=COMMIT, size=42_000_000):
-    """The `station.json` the proof node's agent writes after installing the approved manifest entry."""
+    """The `conn-server.json` the proof node's agent writes after installing the approved manifest entry."""
     return json.dumps({'commit': commit, 'sha256': sha256, 'bytes': size})
 
 
 class Fleet:
     """Records the node commands and the file copies; `have` says whether the node already holds the tarball, and
-    `station` is the node's `station.json` text (None when the node holds no approved Station)."""
+    `station` is the node's `conn-server.json` text (None when the node holds no approved Station)."""
 
     def __init__(self, have=False, fail=None, station=None):
         self.nodes = {'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'}}
@@ -163,7 +163,7 @@ class StepTest(unittest.TestCase):
                 fleet, {'as': 'station', 'provider_instances': {'codex-work': {'driver': 'codex'}}}, folder)
             self.assertEqual(failures, [])
             self.assertEqual(run.names['station.sha256'], digest)
-            self.assertEqual(fleet.reads, [('app-dev', '/var/lib/orbit/agent/station.json', True)])
+            self.assertEqual(fleet.reads, [('app-dev', '/var/lib/orbit/agent/conn-server.json', True)])
             self.assertEqual([(node, remote) for node, _, remote in fleet.puts],
                              [('app-dev', f'/opt/orbit-proof-station/{digest}.tar.gz')])
             install = [call for call in fleet.calls if shlex.split(call[1])[3:4] == ['install']]

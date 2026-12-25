@@ -5,7 +5,7 @@
 
 use std::{path::Path, process::ExitCode};
 
-use orbit_agent::{conn_guest::host::HostStation, provider_cli};
+use orbit_agent::{conn_guest::host::HostConnServer, provider_cli};
 use orbit_command::BoundedCommand;
 use orbit_proto::provider_cli::ApprovedSet;
 
@@ -80,7 +80,7 @@ fn run(phase: ProviderPhase) -> Step<bool> {
         .flatten()
         .ok_or(ConnServer)?;
     let job = Job::guest(
-        HostStation {
+        HostConnServer {
             source,
             binary,
             account,

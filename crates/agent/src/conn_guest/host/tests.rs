@@ -73,7 +73,7 @@ fn mac_host() -> FakeHost {
     }
 }
 
-/// Records the CLI calls made against the located Station and answers like `conn-server`.
+/// Records the CLI calls made against the located Conn Server and answers like `conn-server`.
 struct Script {
     calls: RefCell<Vec<(PathBuf, Vec<String>)>>,
     listed: String,
@@ -87,9 +87,13 @@ impl Script {
         }
     }
 
-    fn run(&self, station: &HostStation, args: &[&str]) -> Result<Zeroizing<String>, String> {
+    fn run(
+        &self,
+        conn_server: &HostConnServer,
+        args: &[&str],
+    ) -> Result<Zeroizing<String>, String> {
         self.calls.borrow_mut().push((
-            station.state_dir.clone(),
+            conn_server.state_dir.clone(),
             args.iter().map(|a| (*a).to_owned()).collect(),
         ));
         Ok(Zeroizing::new(match args[..3] {
@@ -112,7 +116,7 @@ fn params(seal: &orbit_proto::seal::SealKey, environment: &str) -> HostIssuePara
 }
 
 #[test]
-fn host_issue_seals_an_until_revoked_session_of_the_station_serving_the_environment() {
+fn host_issue_seals_an_until_revoked_session_of_the_conn_server_serving_the_environment() {
     let host = mac_host();
     let listed = format!(r#"[{{"subject":"{SUBJECT}","sessionId":"{SID}"}}]"#);
     let script = Script::new(&listed);
@@ -120,7 +124,7 @@ fn host_issue_seals_an_until_revoked_session_of_the_station_serving_the_environm
     let answer = session_issue(&host, &|s, a| script.run(s, a), &params(&seal, ENV)).unwrap();
 
     let calls = script.calls.borrow();
-    // Every call targets the located Station's state folder; an earlier session under the subject goes first.
+    // Every call targets the located Conn Server's state folder; an earlier session under the subject goes first.
     assert!(
         calls
             .iter()
@@ -169,7 +173,7 @@ fn host_issue_seals_an_until_revoked_session_of_the_station_serving_the_environm
 }
 
 #[test]
-fn host_issue_refuses_a_station_serving_another_environment_before_any_cli_call() {
+fn host_issue_refuses_a_conn_server_serving_another_environment_before_any_cli_call() {
     let host = mac_host();
     let script = Script::new("[]");
     let seal = orbit_proto::seal::SealKey::generate();
@@ -182,7 +186,7 @@ fn host_issue_refuses_a_station_serving_another_environment_before_any_cli_call(
 }
 
 #[test]
-fn host_issue_refuses_when_no_host_station_is_installed_or_usable() {
+fn host_issue_refuses_when_no_host_conn_server_is_installed_or_usable() {
     let script = Script::new("[]");
     let seal = orbit_proto::seal::SealKey::generate();
     let none = FakeHost::default();
@@ -208,7 +212,7 @@ fn host_issue_refuses_when_no_host_station_is_installed_or_usable() {
 }
 
 #[test]
-fn host_issue_refuses_two_stations_serving_one_environment() {
+fn host_issue_refuses_two_conn_servers_serving_one_environment() {
     let mut host = mac_host();
     host.descriptors.push(Ok(launch_agent(
         &["/Applications/Conn Server.app/Contents/MacOS/conn-server"],
@@ -251,13 +255,13 @@ fn host_issue_params_refuse_a_non_held_subject_and_unknown_fields() {
 fn issued_tokens_stay_in_zeroizing_buffers() {
     // `issue` hands the token back as `Zeroizing<String>`, so it is wiped when dropped; `Issued` has no `Debug`.
     let script = Script::new("[]");
-    let station = locate(&mac_host(), ENV).unwrap();
-    let cli: Cli<'_> = &|a| script.run(&station, a);
+    let conn_server = locate(&mac_host(), ENV).unwrap();
+    let cli: Cli<'_> = &|a| script.run(&conn_server, a);
     let issued = super::super::issue(cli, &["--subject", SUBJECT]).unwrap();
     let token: &Zeroizing<String> = &issued.token;
     assert_eq!(token.as_str(), "host-secret-token");
     // A failed issue never carries the CLI's answer into its error.
-    let leaky = |_: &HostStation, _: &[&str]| {
+    let leaky = |_: &HostConnServer, _: &[&str]| {
         Ok(Zeroizing::new(
             r#"{"token":"host-secret-token"}"#.to_owned(),
         ))
@@ -287,43 +291,70 @@ fn the_state_folder_follows_the_servers_own_precedence() {
         };
         (
             program.map(str::to_owned),
-            state_dir(args, &env, Path::new("/Users/nick")),
+            state_dirs(args, &env, Path::new("/Users/nick")),
         )
     };
     let bin = "/opt/conn-server";
+    let one = |dir: &str| Some(vec![PathBuf::from(dir)]);
+    // Nothing names a folder: the Conn default, then the T3 one a Conn Server from before the rename runs on.
     assert_eq!(
         host(&[bin, "serve"], &[]).1,
-        Some("/Users/nick/.t3/userdata".into())
-    );
-    assert_eq!(
-        host(
-            &[bin, "serve", "--state-dir", "/srv/s/../state"],
-            &[("T3CODE_HOME", "/x")]
-        )
-        .1,
-        Some("/srv/state".into())
-    );
-    assert_eq!(
-        host(&[bin, "--base-dir=~/t3"], &[("T3CODE_HOME", "/x")]).1,
-        Some("/Users/nick/t3/userdata".into())
-    );
-    assert_eq!(
-        host(&[bin], &[("T3CODE_HOME", "/x")]).1,
-        Some("/x/userdata".into())
-    );
-    assert_eq!(
-        host(&[bin], &[("CONN_SERVER_HOME", "/c")]).1,
-        Some("/c".into())
+        Some(vec![
+            "/Users/nick/.conn/userdata".into(),
+            "/Users/nick/.t3/userdata".into()
+        ])
     );
     assert_eq!(
         host(&[bin], &[("HOME", "/h")]).1,
-        Some("/h/.t3/userdata".into())
+        Some(vec!["/h/.conn/userdata".into(), "/h/.t3/userdata".into()])
     );
+    for (args, env, expected) in [
+        (
+            &["serve", "--state-dir", "/srv/s/../state"][..],
+            &[("CONN_HOME", "/x")][..],
+            "/srv/state",
+        ),
+        (
+            &["--base-dir=~/t3"],
+            &[("CONN_HOME", "/x")],
+            "/Users/nick/t3/userdata",
+        ),
+        (&[], &[("T3CODE_HOME", "/x")], "/x/userdata"),
+        (
+            &[],
+            &[("CONN_HOME", "/c"), ("T3CODE_HOME", "/x")],
+            "/c/userdata",
+        ),
+        // The spike's variable no longer names a folder.
+        (
+            &[],
+            &[("CONN_SERVER_HOME", "/s"), ("CONN_HOME", "~/c")],
+            "/Users/nick/c/userdata",
+        ),
+    ] {
+        let program: Vec<&str> = std::iter::once(bin).chain(args.iter().copied()).collect();
+        assert_eq!(host(&program, env).1, one(expected), "{args:?} {env:?}");
+    }
     assert_eq!(host(&[bin, "--state-dir", "relative"], &[]).1, None);
     // An `env` wrapper's assignments count and its program is the binary.
-    let (program, dir) = host(&["/usr/bin/env", "T3CODE_HOME=/w", bin, "serve"], &[]);
+    let (program, dir) = host(&["/usr/bin/env", "CONN_HOME=/w", bin, "serve"], &[]);
     assert_eq!(program.as_deref(), Some(bin));
-    assert_eq!(dir, Some("/w/userdata".into()));
+    assert_eq!(dir, one("/w/userdata"));
+}
+
+#[test]
+fn a_service_without_a_named_folder_prefers_the_conn_default_over_the_t3_one() {
+    let mut host = mac_host();
+    let found = |host: &FakeHost| discover(host).unwrap().unwrap();
+    assert_eq!(
+        found(&host).state_dir,
+        Path::new("/Users/nick/.t3/userdata")
+    );
+    host.environments
+        .insert("/Users/nick/.conn/userdata".into(), OTHER_ENV.to_owned());
+    let server = found(&host);
+    assert_eq!(server.state_dir, Path::new("/Users/nick/.conn/userdata"));
+    assert_eq!(server.environment_id, OTHER_ENV);
 }
 
 #[test]
@@ -392,9 +423,9 @@ fn a_systemd_unit_names_the_program_account_and_environment() {
         executables: vec!["/usr/local/bin/conn-server".into()],
         environments: [("/home/agent/.t3/userdata".into(), ENV.to_owned())].into(),
     };
-    let station = locate(&host, ENV).unwrap();
-    assert_eq!(station.account.name, "agent");
-    assert_eq!(station.binary, Path::new("/usr/local/bin/conn-server"));
+    let conn_server = locate(&host, ENV).unwrap();
+    assert_eq!(conn_server.account.name, "agent");
+    assert_eq!(conn_server.binary, Path::new("/usr/local/bin/conn-server"));
 }
 
 #[test]
@@ -451,7 +482,7 @@ fn the_live_host_reads_an_environment_id_and_runs_the_cli_as_its_own_account() {
     let uid = unsafe { libc::geteuid() };
     let me = account_by_uid(uid).unwrap();
     assert_eq!(account_by_name(&me.name).unwrap(), me);
-    let station = HostStation {
+    let conn_server = HostConnServer {
         source: dir.path().join("unit"),
         binary: bin.clone(),
         account: Account {
@@ -463,7 +494,9 @@ fn the_live_host_reads_an_environment_id_and_runs_the_cli_as_its_own_account() {
         port: 3773,
         listen_host: None,
     };
-    let out = station.cli(&["auth", "session", "list", "--json"]).unwrap();
+    let out = conn_server
+        .cli(&["auth", "session", "list", "--json"])
+        .unwrap();
     assert_eq!(
         out.trim(),
         format!(
@@ -473,12 +506,12 @@ fn the_live_host_reads_an_environment_id_and_runs_the_cli_as_its_own_account() {
         )
     );
     if uid != 0 {
-        let other = HostStation {
+        let other = HostConnServer {
             account: Account {
                 uid: uid + 1,
-                ..station.account.clone()
+                ..conn_server.account.clone()
             },
-            ..station
+            ..conn_server
         };
         let error = other.cli(&["auth"]).unwrap_err();
         assert!(
@@ -509,7 +542,14 @@ fn the_listening_port_follows_the_servers_own_precedence() {
         Some(4100)
     );
     assert_eq!(
-        port(&[bin, "--port", "4200"], &[("T3CODE_PORT", "4100")]),
+        port(
+            &[bin, "serve"],
+            &[("CONN_PORT", "4150"), ("T3CODE_PORT", "4100")]
+        ),
+        Some(4150)
+    );
+    assert_eq!(
+        port(&[bin, "--port", "4200"], &[("CONN_PORT", "4100")]),
         Some(4200)
     );
     assert_eq!(
@@ -527,8 +567,8 @@ fn the_dialled_address_is_the_one_the_service_listens_on() {
         let mut program = vec!["/Applications/Conn Server.app/Contents/MacOS/conn-server"];
         program.extend(args);
         host.descriptors = vec![Ok(launch_agent(&program, env))];
-        let station = discover(&host).unwrap().unwrap();
-        station.address().map(|at| at.to_string())
+        let conn_server = discover(&host).unwrap().unwrap();
+        conn_server.address().map(|at| at.to_string())
     };
     let env = [("T3CODE_HOST", "192.0.2.4")];
     for (args, env, expected) in [
@@ -540,6 +580,11 @@ fn the_dialled_address_is_the_one_the_service_listens_on() {
             Some("192.0.2.7:4200"),
         ),
         (&["serve"], &env, Some("192.0.2.4:3773")),
+        (
+            &["serve"],
+            &[("CONN_HOST", "192.0.2.5"), ("T3CODE_HOST", "192.0.2.4")],
+            Some("192.0.2.5:3773"),
+        ),
         (
             &["serve", "--listen=192.0.2.9:4300", "--host=192.0.2.7"],
             &env,
@@ -561,20 +606,20 @@ fn the_dialled_address_is_the_one_the_service_listens_on() {
 }
 
 #[test]
-fn discovery_finds_the_one_host_station_whatever_it_serves() {
-    let station = discover(&mac_host()).unwrap().unwrap();
-    assert_eq!(station.environment_id, ENV);
-    assert_eq!(station.port, 3773);
-    assert_eq!(station.state_dir, Path::new("/Users/nick/.t3/userdata"));
+fn discovery_finds_the_one_host_conn_server_whatever_it_serves() {
+    let conn_server = discover(&mac_host()).unwrap().unwrap();
+    assert_eq!(conn_server.environment_id, ENV);
+    assert_eq!(conn_server.port, 3773);
+    assert_eq!(conn_server.state_dir, Path::new("/Users/nick/.t3/userdata"));
 }
 
 #[test]
-fn discovery_answers_none_when_no_host_station_is_installed() {
+fn discovery_answers_none_when_no_host_conn_server_is_installed() {
     assert_eq!(discover(&FakeHost::default()), Ok(None));
 }
 
 #[test]
-fn discovery_refuses_unusable_or_ambiguous_stations() {
+fn discovery_refuses_unusable_or_ambiguous_conn_servers() {
     let mut broken = mac_host();
     broken.environments.clear();
     let error = discover(&broken).unwrap_err();

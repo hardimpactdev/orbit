@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use orbit_agent::conn_guest::host::{Account, Descriptor, HostStation, HostSystem, RunAs};
+use orbit_agent::conn_guest::host::{Account, Descriptor, HostConnServer, HostSystem, RunAs};
 use orbit_agent::conn_guest::{GuestInstances, relay_args};
 use orbit_agent::conn_relay::{Access, Relay};
 use orbit_proto::rpc::AnnotationDeliver;
@@ -195,7 +195,7 @@ fn host_prompt(
     cli_runs: Arc<AtomicUsize>,
 ) -> impl FnOnce(&str) -> Result<orbit_agent::conn_relay::Session, String> + Send + 'static {
     move |environment| {
-        let run = |station: &HostStation, args: &[&str]| {
+        let run = |station: &HostConnServer, args: &[&str]| {
             cli_runs.fetch_add(1, Ordering::SeqCst);
             assert_eq!(station.port, port);
             assert!(args.contains(&"orchestration:operate"));
@@ -277,7 +277,7 @@ async fn annotation_deliver_mac_environment_mismatch_refused() {
 #[test]
 fn annotation_deliver_mac_host_station_uses_its_own_listen_address_only() {
     let runs = AtomicUsize::new(0);
-    let run = |_: &HostStation, _: &[&str]| {
+    let run = |_: &HostConnServer, _: &[&str]| {
         runs.fetch_add(1, Ordering::SeqCst);
         Ok(Zeroizing::new(session_json()))
     };

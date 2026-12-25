@@ -13,7 +13,7 @@ fn verified(process: &Process, id: &str) -> bool {
         || process
             .executable
             .parent()
-            .is_some_and(|dir| runtime::station::managed(dir, id))
+            .is_some_and(|dir| runtime::conn_server::managed(dir, id))
 }
 
 fn reports_health(at: SocketAddrV4) -> bool {
@@ -55,9 +55,9 @@ impl Host<'_> {
             return None;
         }
         let id = dir.file_name()?.to_str()?;
-        let valid = runtime::station::is_station_id(id)
+        let valid = runtime::conn_server::is_conn_server_id(id)
             || id.split_once("-station-").is_some_and(|(version, sha)| {
-                runtime::station::is_semver_release(version)
+                runtime::conn_server::is_semver_release(version)
                     && (12..=40).contains(&sha.len())
                     && sha.bytes().all(|c| c.is_ascii_hexdigit())
             });
@@ -192,7 +192,7 @@ impl Host<'_> {
             };
         }
         let archive = Path::new(&self.cache).join(id);
-        roles::runner::fetch_station(
+        roles::runner::fetch_conn_server(
             &self.opt,
             id,
             id,
@@ -201,7 +201,7 @@ impl Host<'_> {
             &archive,
         )
         .map_err(|_| "conn.host_station_download_failed")?;
-        runtime::station::install_standalone(&self.opt, id, &archive)
+        runtime::conn_server::install_standalone(&self.opt, id, &archive)
             .map_err(|_| "conn.host_station_stage_failed")?;
 
         // Take the idle snapshot after potentially slow staging. No catalog RPC
@@ -211,7 +211,7 @@ impl Host<'_> {
         }
         self.idle(&service, &before, at)?;
         let expected = self.restart_expectations(&service, before)?;
-        if !runtime::station::managed(&root.join(id), id) {
+        if !runtime::conn_server::managed(&root.join(id), id) {
             return Err(UNVERIFIED);
         }
         if fs::read_link(&current).as_ref().ok() != Some(&previous) {
@@ -245,7 +245,7 @@ impl Host<'_> {
                     && !live
                         .iter()
                         .any(|path| Path::new(path).starts_with(entry.path()))
-                    && runtime::station::managed(&entry.path(), name)
+                    && runtime::conn_server::managed(&entry.path(), name)
                 {
                     fs::remove_dir_all(entry.path())
                         .map_err(|_| "conn.host_station_prune_failed")?;
