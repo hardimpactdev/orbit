@@ -68,7 +68,7 @@ description: "Assign a role to a node, or retry a failed role."
 | `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds this node (`"Another Operation owns this target."`). |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.role_add` request. |
 | `422` | `operation.kind_unavailable` | The node is not a managed Linux node (macOS or iPadOS). Role work runs only on managed Linux nodes. |
-| `422` | `validation.failed` | `"The request data is invalid."` — the role name is unknown, is protected (`vpn` or `nats`: `"Role [<role>] is protected from generic mutation."`), is a singleton (`gateway`, `vpn`, `websocket`, `nats`) already assigned to another node, conflicts with an assigned role on the node, `settings` is invalid, `Idempotency-Key` is invalid, or the JSON body is invalid (per-field messages in `error.details`). |
+| `422` | `validation.failed` | `"The request data is invalid."` — the role name is unknown, is protected (`vpn` or `nats`: `"Role [<role>] is protected from generic mutation."`), is a singleton (`hub`, `vpn`, `websocket`, `nats`) already assigned to another node, conflicts with an assigned role on the node, `settings` is invalid, `Idempotency-Key` is invalid, or the JSON body is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
 ### Role execution errors

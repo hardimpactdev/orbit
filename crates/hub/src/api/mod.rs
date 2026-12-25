@@ -107,13 +107,13 @@ pub fn routes(route: &mut Router) {
     crate::model_forwarder::routes(route);
     let mut operations = Vec::new();
     let mut api = Api::new(route, &mut operations, "");
-    api.get("gateway:health", "/health", async || {
+    api.get("hub:health", "/health", async || {
         Json(crate::gateway_release::Health {
             status: "ok".into(),
             version: crate::gateway_release::VERSION.into(),
         })
     });
-    api.http_only("gateway:health");
+    api.http_only("hub:health");
     // These routes authenticate independently of the peer API. None accepts an Instance caller.
     route.middleware(refuse_instance_caller).group(|route| {
         crate::gateway_release::macos_signing::routes(route);
@@ -129,11 +129,11 @@ pub fn routes(route: &mut Router) {
         .group(|route| {
             let api = &mut Api::new(route, &mut operations, PREFIX);
             api.get(
-                "gateway:agent-asset:download",
+                "hub:agent-asset:download",
                 orbit_hub_core::release_assets::DOWNLOAD_ROUTE,
                 crate::gateway_release::agent_assets::download,
             );
-            api.http_only("gateway:agent-asset:download");
+            api.http_only("hub:agent-asset:download");
             github_oauth::callback_routes(api);
         });
     route

@@ -805,7 +805,7 @@ async fn apply(
             }
             if params.get("station").is_none() {
                 return Err(JobError::coded(
-                    "conn.station_release_missing",
+                    "conn.conn_server_release_missing",
                     "no verified host Station pin at dispatch",
                 ));
             }

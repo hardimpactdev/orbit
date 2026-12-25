@@ -427,7 +427,7 @@ fn trusted_proxy_strictness_serializes_as_an_integer_on_both_listeners() {
     let sites = state(&[json!({
         "id": 8, "domain": "protected.orbit", "publication": "private",
         "upstream": "http://127.0.0.1:13000",
-        "authorization": {"gateway": "10.44.0.7:8080", "path": "/api/v1/example/authorize"}
+        "authorization": {"hub": "10.44.0.7:8080", "path": "/api/v1/example/authorize"}
     })]);
     let behind_front = json_of(&config(&base(8480, 8443), &sites));
     let servers = &behind_front["apps"]["http"]["servers"];
@@ -546,7 +546,7 @@ fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
     let sites = state(&[json!({
         "id": 8, "domain": "protected.orbit", "publication": "private",
         "upstream": "http://127.0.0.1:13000",
-        "authorization": {"gateway": "10.44.0.7:8080", "path": "/api/v1/example/authorize"}
+        "authorization": {"hub": "10.44.0.7:8080", "path": "/api/v1/example/authorize"}
     })]);
     let config = json_of(&config(&base(80, 443), &sites));
     let routes = &config["apps"]["http"]["servers"]["orbit"]["routes"][0]["handle"][0]["routes"];

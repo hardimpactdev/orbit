@@ -247,7 +247,7 @@ async fn gateway_address(state: &AppState) -> ApiResult<IpAddr> {
         return Ok(address);
     }
     Err(ApiError::conflict(
-        "github.gateway_unavailable",
+        "github.hub_unavailable",
         "The active gateway node needs a WireGuard address.",
     ))
 }

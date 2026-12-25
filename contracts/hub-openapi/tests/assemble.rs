@@ -185,11 +185,11 @@ fn references_resolve_and_bodies_are_derived() {
     doc["components"]["responses"]
         .as_object_mut()
         .expect("responses")
-        .shift_remove("GatewayReleaseAutomation");
+        .shift_remove("HubReleaseAutomation");
     assert_eq!(
         assemble_value(&doc).expect_err("dangling"),
         ExportError::Component(
-            "$ref #/components/responses/GatewayReleaseAutomation does not resolve".into()
+            "$ref #/components/responses/HubReleaseAutomation does not resolve".into()
         )
     );
     // An owned operation's shared answer must exist.

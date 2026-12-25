@@ -123,7 +123,7 @@ pub struct ProofRecord {
     pub order_id: Option<String>,
     pub phase: Phase,
     pub hub_cleanup_verified: bool,
-    pub technician_cleanup_verified: bool,
+    pub agent_cleanup_verified: bool,
     pub quarantine_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -186,7 +186,7 @@ fn decode_row(r: &Row) -> Result<ProofRecord> {
         order_id: r.try_get(18)?,
         phase,
         hub_cleanup_verified: r.try_get::<i64>(20)? != 0,
-        technician_cleanup_verified: r.try_get::<i64>(21)? != 0,
+        agent_cleanup_verified: r.try_get::<i64>(21)? != 0,
         quarantine_reason: r.try_get(22)?,
         created_at: time(r, 23)?,
         updated_at: time(r, 24)?,
@@ -358,7 +358,7 @@ pub async fn record_dispatching_order(
 }
 
 /// Records that Technician container cleanup has been verified (or that no container was created).
-pub async fn mark_technician_cleanup_verified(
+pub async fn mark_agent_cleanup_verified(
     operation_id: Uuid,
     next_phase: Option<Phase>,
     now: DateTime<Utc>,
@@ -417,7 +417,7 @@ pub async fn release_quarantined_pre_jit(
     };
     if expected.phase != Phase::Quarantined
         || expected.hub_cleanup_verified
-        || !expected.technician_cleanup_verified
+        || !expected.agent_cleanup_verified
         || expected.runner_request_id.is_some()
         || expected.runner_name.is_some()
         || expected.container_name.is_some()
@@ -483,7 +483,7 @@ pub async fn release_quarantined_pre_jit(
 pub async fn mark_quarantined(
     operation_id: Uuid,
     hub_cleanup_verified: bool,
-    technician_cleanup_verified: bool,
+    agent_cleanup_verified: bool,
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
@@ -495,7 +495,7 @@ pub async fn mark_quarantined(
     .bind(operation_id.to_string())
     .bind(Phase::Quarantined.as_str())
     .bind(i64::from(hub_cleanup_verified))
-    .bind(i64::from(technician_cleanup_verified))
+    .bind(i64::from(agent_cleanup_verified))
     .bind(&reason)
     .bind(ts(now))
     .update()

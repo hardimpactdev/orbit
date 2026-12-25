@@ -19,7 +19,7 @@ import spec as spec_module  # noqa: E402
 GATEWAY_SHA = 'a' * 64
 AGENT_SHA = 'b' * 64
 STALE_SHA = 'c' * 64
-STATUS_FILE = PROOF_ROOT / 'gateway' / 'status.cases.yaml'
+STATUS_FILE = PROOF_ROOT / 'hub' / 'status.cases.yaml'
 CASE = 'health-unauthenticated'
 
 
@@ -109,7 +109,7 @@ class AttestationTest(unittest.TestCase):
         fleet = GuestFleet()
         fleet.exes[('gateway', 101)] = STALE_SHA
         with tempfile.TemporaryDirectory() as tmp:
-            verdict, _ = runner.run_job('gateway:status', STATUS_FILE, runner.BATCHES, case_filter=[CASE],
+            verdict, _ = runner.run_job('hub:status', STATUS_FILE, runner.BATCHES, case_filter=[CASE],
                                         read_only=True, evidence=tmp, fleet=fleet)
             receipts = list(Path(tmp).rglob('receipt.json'))
             self.assertEqual(len(receipts), 1)
@@ -135,7 +135,7 @@ class AttestationTest(unittest.TestCase):
                 self.assertFalse(placement['ok'])
                 self.assertEqual(placement['failure'], 'running-binary or role-placement evidence unobservable')
                 with tempfile.TemporaryDirectory() as tmp:
-                    verdict, _ = runner.run_job('gateway:status', STATUS_FILE, runner.BATCHES, case_filter=[CASE],
+                    verdict, _ = runner.run_job('hub:status', STATUS_FILE, runner.BATCHES, case_filter=[CASE],
                                                 read_only=True, evidence=tmp, fleet=fleet)
                 self.assertEqual([(c['verdict'], c['cause']) for c in verdict['cases']], [('unrun', 'infrastructure')])
                 self.assertEqual(fleet.case_requests(), [])
@@ -145,7 +145,7 @@ class AttestationTest(unittest.TestCase):
     def test_a_passing_job_records_fixture_digest_binaries_roles_and_identity(self):
         fleet = GuestFleet()
         with tempfile.TemporaryDirectory() as tmp:
-            verdict, _ = runner.run_job('gateway:status', STATUS_FILE, runner.BATCHES, case_filter=[CASE],
+            verdict, _ = runner.run_job('hub:status', STATUS_FILE, runner.BATCHES, case_filter=[CASE],
                                         read_only=True, evidence=tmp, fleet=fleet)
             receipt = json.loads(next(Path(tmp).rglob('receipt.json')).read_text())
         self.assertTrue(verdict['ok'], verdict)

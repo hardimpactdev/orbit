@@ -12,8 +12,7 @@ database/update.cases.yaml
 database/write.cases.yaml
 document/entries.cases.yaml
 document/storage.cases.yaml
-factory/ci-runners.cases.yaml
-gateway/trust-and-openapi.cases.yaml
+hub/trust-and-openapi.cases.yaml
 instance/analytics-disable.cases.yaml
 instance/mailpit-setup.cases.yaml
 instance/node-service-attach.cases.yaml
@@ -23,6 +22,7 @@ node/credentials.cases.yaml
 node/pool-expand.cases.yaml
 node/whoami.cases.yaml
 operation/cancel.cases.yaml
+task/ci-runners.cases.yaml
 task/model-price.cases.yaml
 vault/manage.cases.yaml
 websocket/sync.cases.yaml

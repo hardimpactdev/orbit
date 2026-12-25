@@ -12,7 +12,7 @@ use orbit_extension::{
     live::{self, Audience, LiveEvent, RecordId},
 };
 use orbit_hub_operations::task::{
-    HubTaskState, TaskAction, TaskObjective, TaskPower, TaskSetup, TaskStation,
+    HubTaskState, TaskAction, TaskConnServer, TaskObjective, TaskPower, TaskSetup,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -431,15 +431,16 @@ fn hub_state(
             _ => TaskSetup::Unknown,
         };
         if hub.power != TaskPower::Awake || hub.setup != TaskSetup::Ready {
-            hub.station = TaskStation::Unavailable;
+            hub.conn_server = TaskConnServer::Unavailable;
         } else if facts
             .and_then(|facts| facts.environments.get(&copy.id))
             .is_some_and(|environment| data.agents_match(environment))
         {
-            hub.station = TaskStation::Usable;
+            hub.conn_server = TaskConnServer::Usable;
         }
+        hub.station = hub.conn_server;
     }
-    // A Station is optional for lifecycle commands, including recovery before the first turn.
+    // A Conn Server is optional for lifecycle commands, including recovery before the first turn.
     let admitted = |admission| {
         instance.is_some()
             || facts

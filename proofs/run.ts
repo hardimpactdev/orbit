@@ -47,9 +47,9 @@ export const lanes: Record<Topology, Proof[]> = {
       seconds: 120,
     },
     {
-      test: "gateway/release-deploy",
-      chart: "gateway/release-deploy",
-      covers: ["gateway/status"],
+      test: "hub/release-deploy",
+      chart: "hub/release-deploy",
+      covers: ["hub/status"],
       seconds: 110,
     },
     { test: "vpn/lifecycle", chart: "vpn/manage", covers: ["node/update"], seconds: 90 },

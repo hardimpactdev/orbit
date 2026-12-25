@@ -186,7 +186,7 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
                  a.caller_node, a.caller_ip, a.target_node, a.target_type, a.target_id, a.operation_id, a.duration_ms,
                  a.exit_code, a.properties, a.created_at
              FROM live.activities a
-             WHERE a.command GLOB 'gateway:auto-release:*'
+             WHERE (a.command GLOB 'hub:auto-release:*' OR a.command GLOB 'gateway:auto-release:*')
                AND NOT EXISTS (
                    SELECT 1 FROM activities b WHERE b.request_id = a.request_id AND b.command = a.command
                );",
@@ -607,11 +607,11 @@ mod tests {
                 crate::gateway_release::automation::change(crate::gateway_release::automation::Change::Enable).await?;
                 records::finish(
                     old_op.id,
-                    &super::super::ResultRecord::failed("gateway.release_prepare_failed", "bad artifact".into()),
+                    &super::super::ResultRecord::failed("hub.release_prepare_failed", "bad artifact".into()),
                     chrono::Utc::now(),
                 )
                 .await?;
-                db::sql("UPDATE operations SET status = 'failed', error_code = 'gateway.release_prepare_failed' WHERE id = ?1")?
+                db::sql("UPDATE operations SET status = 'failed', error_code = 'hub.release_prepare_failed' WHERE id = ?1")?
                     .bind(old_op.id.to_string())
                     .update()
                     .await?;
@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(events, r#"["release"]"#);
         let activity: String = db
             .query_row(
-                "SELECT operation_id FROM activities WHERE command = 'gateway:auto-release:pause'",
+                "SELECT operation_id FROM activities WHERE command = 'hub:auto-release:pause'",
                 [],
                 |row| row.get(0),
             )
@@ -704,7 +704,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(operation_code, "gateway.release_prepare_failed");
+        assert_eq!(operation_code, "hub.release_prepare_failed");
         assert_eq!(release_code, operation_code);
         db.close().unwrap();
 

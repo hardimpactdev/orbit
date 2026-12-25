@@ -1903,11 +1903,11 @@ async fn converge_locked(
                         .iter()
                         .find_map(|extension| extension.private_route_authorization(label))
                 {
-                    let gateway = state.node_http_address.ok_or(
-                        "private Route authorization needs the Gateway's WireGuard listener",
-                    )?;
+                    let hub = state
+                        .node_http_address
+                        .ok_or("private Route authorization needs the Hub's WireGuard listener")?;
                     site["authorization"] = json!(orbit_proto::ingress::Authorization {
-                        gateway,
+                        hub,
                         path: format!("{}{path}", super::PREFIX)
                     });
                 }

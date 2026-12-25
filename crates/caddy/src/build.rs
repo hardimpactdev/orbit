@@ -789,7 +789,7 @@ fn edge_cache_varnish_proxy(base: &Base, site: &Site) -> Handler {
 
 /// Caddy's forward_auth expansion. Only a successful check continues to the application proxy.
 fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
-    let dial = Dial::http(auth.gateway.to_string());
+    let dial = Dial::http(auth.hub.to_string());
     let mut transport = transport(dial.tls, false);
     transport.response_header_timeout = Some(3_000_000_000);
     Handler::ReverseProxy(Box::new(ReverseProxy {
@@ -798,7 +798,7 @@ fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
         headers: Some(ProxyHeaders {
             request: HeaderOperations {
                 set: BTreeMap::from([
-                    ("Host".into(), vec![auth.gateway.to_string()]),
+                    ("Host".into(), vec![auth.hub.to_string()]),
                     (
                         orbit_proto::ingress::FORWARDED_PEER_HEADER.into(),
                         vec![CLIENT_IP.into()],

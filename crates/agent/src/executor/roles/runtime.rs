@@ -593,7 +593,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         ]);
         // Keyed by the verified archive digest: two builds that share a version never share a folder. Without a
         // verified Hub release nothing is planned: an existing Instance keeps its active install, and a new Instance
-        // fails with `conn.station_release_missing` ([`conn_server::require_verified_conn_server`]).
+        // fails with `conn.conn_server_release_missing` ([`conn_server::require_verified_conn_server`]).
         if let Some(identity) = &s.station {
             let archive = format!("{cache_dir}/{}", identity.sha256);
             steps.push(Step::FetchStation {

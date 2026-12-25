@@ -1324,7 +1324,10 @@ mod tests {
         s.prefix = "orbit-station-fails-closed".into();
         for purpose in [ConnServerUse::NewInstance, ConnServerUse::ExistingInstance] {
             let err = roles::runtime::ensure_host_conn_server(&s, purpose).unwrap_err();
-            assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+            assert!(
+                err.starts_with("conn.conn_server_release_missing:"),
+                "{err}"
+            );
         }
         assert!(
             !std::path::Path::new(&roles::runtime::root(&s))

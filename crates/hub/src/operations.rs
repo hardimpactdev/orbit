@@ -149,8 +149,8 @@ mod resume_tests {
         let commit = "b".repeat(40);
         let previous = "a".repeat(40);
         for (outcome, code) in [
-            (Outcome::Failed, "gateway.release_prepare_failed"),
-            (Outcome::SwitchedBack, "gateway.release_switched_back"),
+            (Outcome::Failed, "hub.release_prepare_failed"),
+            (Outcome::SwitchedBack, "hub.release_switched_back"),
         ] {
             let (mut op, _) = records::admit(
                 "gateway",

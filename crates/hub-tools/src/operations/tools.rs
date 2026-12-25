@@ -336,7 +336,7 @@ pub(crate) async fn verify_darwin_pin(
     let origin = AssetOrigin::configured().ok_or_else(|| {
         crate::api::ApiError::new(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "gateway.agent_assets_disabled",
+            "hub.agent_assets_disabled",
             "The Gateway has no HTTPS release origin.",
         )
     })?;

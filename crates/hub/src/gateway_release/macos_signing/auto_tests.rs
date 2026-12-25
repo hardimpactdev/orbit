@@ -559,7 +559,7 @@ async fn register_mini(
     if let Some(sha) = tool_sha {
         let release = tools::Release {
             url: format!(
-                "https://gateway.orbit/api/v1/gateway/agent-assets/{sha}/download?platform=darwin-arm64"
+                "https://gateway.orbit/api/v1/hub/agent-assets/{sha}/download?platform=darwin-arm64"
             ),
             sha256: "a".repeat(64),
             source: "orbit-agent".into(),
@@ -614,7 +614,7 @@ async fn register_mini_baseline(gateway: &AppState) {
         .expect("mini tool registered");
     let release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
         ),
         sha256: TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
         source: "orbit-agent".into(),
@@ -1257,7 +1257,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         .unwrap();
     let release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
         ),
         sha256: TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
         source: "orbit-agent".into(),
@@ -2984,7 +2984,7 @@ async fn seed_published_cef_runtime(
         request_id: Uuid::new_v4().to_string(),
         command: chromium::AUDIT_COMMAND.into(),
         method: "SYSTEM".into(),
-        path: "/api/v1/gateway/release-automation".into(),
+        path: "/api/v1/hub/release-automation".into(),
         status: "succeeded",
         http_status: Some(200),
         error_code: None,
@@ -4162,7 +4162,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         .unwrap();
     let release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_3}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{COMMIT_3}/download?platform=darwin-arm64"
         ),
         sha256: "b".repeat(64),
         source: "orbit-agent".into(),
@@ -4398,7 +4398,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         .unwrap();
     let pre_release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{AGENT_PRE_ACTIVATION}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{AGENT_PRE_ACTIVATION}/download?platform=darwin-arm64"
         ),
         sha256: "c".repeat(64),
         source: "orbit-agent".into(),
@@ -4470,7 +4470,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
     //     heartbeat claiming `AGENT_COMPATIBLE`) MUST defer until Tool is converged:
     let compat_release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{AGENT_COMPATIBLE}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{AGENT_COMPATIBLE}/download?platform=darwin-arm64"
         ),
         sha256: "d".repeat(64),
         source: "orbit-agent".into(),
@@ -5001,7 +5001,7 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
         request_id: Uuid::new_v4().to_string(),
         command: chromium::AUDIT_COMMAND.into(),
         method: "SYSTEM".into(),
-        path: "/api/v1/gateway/release-automation".into(),
+        path: "/api/v1/hub/release-automation".into(),
         status: "succeeded",
         http_status: Some(200),
         error_code: None,
@@ -5233,7 +5233,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         .unwrap();
     let bad_baseline_release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
         ),
         sha256: "f".repeat(64),
         source: "orbit-agent".into(),
@@ -5419,7 +5419,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
     // 5. Post-migration signed COMMIT_1 reporting tarball digest instead of executable digest -> REFUSED.
     let signed_release_1 = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_1}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{COMMIT_1}/download?platform=darwin-arm64"
         ),
         sha256: retained_1.archive_sha256().as_str().to_owned(),
         source: orbit_hub_core::release_assets::DARWIN_APP_BUNDLE_SOURCE.into(),
@@ -5527,7 +5527,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
     // Establish confirmed 13e0444d baseline intent first.
     let baseline_release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{TRUSTED_BASELINE_SIGNER_COMMIT}/download?platform=darwin-arm64"
         ),
         sha256: TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
         source: "orbit-agent".into(),
@@ -5557,7 +5557,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
     // and status becomes "failed", while confirmed_intent & live heartbeat stay on 13e0444d.
     let failed_n_release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_1}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{COMMIT_1}/download?platform=darwin-arm64"
         ),
         sha256: "b".repeat(64),
         source: "orbit-agent".into(),
@@ -5778,7 +5778,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
     // 4b. Confirmed tarball digest mismatch -> REFUSED.
     let bad_tarball_release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_2}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{COMMIT_2}/download?platform=darwin-arm64"
         ),
         sha256: "e".repeat(64),
         source: orbit_hub_core::release_assets::DARWIN_APP_BUNDLE_SOURCE.into(),
@@ -5896,7 +5896,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
     .unwrap();
     let failed_3_release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_3}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{COMMIT_3}/download?platform=darwin-arm64"
         ),
         sha256: "d".repeat(64),
         source: "orbit-agent".into(),
@@ -6564,7 +6564,7 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
                 .unwrap();
             let release = tools::Release {
                 url: format!(
-                    "https://gateway.orbit/api/v1/gateway/agent-assets/{sha}/download?platform=darwin-arm64"
+                    "https://gateway.orbit/api/v1/hub/agent-assets/{sha}/download?platform=darwin-arm64"
                 ),
                 sha256: "b".repeat(64),
                 source: "orbit-agent".into(),
@@ -7620,4 +7620,53 @@ fn generic_app_and_binary_outer_zip_validate_optional_sha256_sidecar_and_fail_cl
     )
     .unwrap_err();
     assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+}
+
+/// The Hub's audit commands began with `gateway:` before the rename. A migration it recorded then still counts, or the
+/// retired baseline signer would be admitted again.
+#[laravel::test(app = crate::app::testing)]
+async fn a_migration_recorded_under_the_former_audit_command_still_closes_the_baseline(
+    _app: Application,
+) {
+    assert!(
+        !mini_has_migrated_to_signed_worker(SIGNING_HOST)
+            .await
+            .unwrap()
+    );
+    let mut update = crate::operations::record(
+        SIGNING_HOST,
+        crate::operations::tools::UPDATE,
+        json!({"desired_version": COMMIT_1}),
+    )
+    .await
+    .unwrap();
+    update.status = Status::Succeeded;
+    update.finished_at = Some(Utc::now());
+    db::finish_operation(&update).await.unwrap();
+    activities::insert(&activities::NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: "gateway:auto-release:macos-fixed-path".into(),
+        method: "SYSTEM".into(),
+        path: "/api/v1/gateway/release-automation".into(),
+        status: "succeeded",
+        http_status: Some(200),
+        error_code: None,
+        message: None,
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_agent_migration".into()),
+        target_id: Some(format!("{SIGNING_HOST}:{COMMIT_1}")),
+        operation_id: Some(update.id.to_string()),
+        duration_ms: 0,
+        properties: json!({"outcome": "migrated"}),
+        created_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        mini_has_migrated_to_signed_worker(SIGNING_HOST)
+            .await
+            .unwrap()
+    );
 }

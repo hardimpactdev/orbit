@@ -8,13 +8,16 @@ use sha2::Sha256;
 
 use crate::db::tools::Release;
 
-pub const DOWNLOAD_ROUTE: &str = "/gateway/agent-assets/{commit}/download";
+pub const DOWNLOAD_ROUTE: &str = "/hub/agent-assets/{commit}/download";
 /// Error code returned when a verified retained signed Darwin agent asset is not ready
 /// (missing, not retained, or failed integrity verification).
-pub const DARWIN_ASSET_NOT_READY: &str = "gateway.agent_asset_not_ready";
+pub const DARWIN_ASSET_NOT_READY: &str = "hub.agent_asset_not_ready";
 /// Release `source` path for a signed `Orbit Agent.app` `.zip` archive delivered to macOS nodes.
 pub const DARWIN_APP_BUNDLE_SOURCE: &str = "Orbit Agent.app/Contents/MacOS/orbit-agent";
-const PATH: &str = "/api/v1/gateway/agent-assets/";
+const PATH: &str = "/api/v1/hub/agent-assets/";
+/// The path of a pin stored before the Hub's routes moved to `/api/v1/hub`. Such a pin is still this origin's own; every URL
+/// the Hub hands out is at [`PATH`].
+const FORMER_PATH: &str = "/api/v1/gateway/agent-assets/";
 // Agent installations run last in tool.converge, which allows up to 30 minutes.
 const TTL_SECS: i64 = 35 * 60;
 
@@ -242,8 +245,8 @@ impl AssetOrigin {
         Some((commit.to_owned(), platform))
     }
 
-    /// `release` as this origin pins it now: one of its own pins stored under the Hub's other private name gets this
-    /// origin's URL. Any other release stays as it is.
+    /// `release` as this origin pins it now: one of its own pins stored under the Hub's other private name or former path
+    /// gets this origin's URL. Any other release stays as it is.
     #[must_use]
     pub fn current_pin(&self, release: &Release) -> Release {
         let mut current = release.clone();
@@ -305,7 +308,11 @@ impl AssetOrigin {
 
 /// The commit a Gateway agent-asset download URL names.
 fn download_commit(url: &Url) -> Option<&str> {
-    let sha = url.path().strip_prefix(PATH)?.strip_suffix("/download")?;
+    let path = url.path();
+    let sha = path
+        .strip_prefix(PATH)
+        .or_else(|| path.strip_prefix(FORMER_PATH))?
+        .strip_suffix("/download")?;
     hex(sha, 40).then_some(sha)
 }
 
@@ -609,7 +616,7 @@ mod tests {
     fn dns_urls_are_never_agent_pins() {
         let origin = AssetOrigin::parse("https://gateway.orbit/").unwrap();
         let url = format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{}/download?binary=orbit-dns",
+            "https://gateway.orbit/api/v1/hub/agent-assets/{}/download?binary=orbit-dns",
             commit()
         );
         assert!(origin.pin_target(&url).is_none());
@@ -660,13 +667,13 @@ mod tests {
         let linux = origin.pin(&commit, Platform::LinuxX86_64, "b".repeat(64));
         assert_eq!(
             linux.url,
-            format!("https://gateway.orbit/api/v1/gateway/agent-assets/{commit}/download")
+            format!("https://gateway.orbit/api/v1/hub/agent-assets/{commit}/download")
         );
         let darwin = origin.pin(&commit, Platform::DarwinArm64, "b".repeat(64));
         assert_eq!(
             darwin.url,
             format!(
-                "https://gateway.orbit/api/v1/gateway/agent-assets/{commit}/download?platform=darwin-arm64"
+                "https://gateway.orbit/api/v1/hub/agent-assets/{commit}/download?platform=darwin-arm64"
             )
         );
         let parsed = Url::parse(&darwin.url).unwrap();
@@ -687,7 +694,7 @@ mod tests {
     fn pin_urls_carry_at_most_a_known_platform_and_name_the_origin() {
         let origin = AssetOrigin::parse("https://gateway.orbit").unwrap();
         let base = format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{}/download",
+            "https://gateway.orbit/api/v1/hub/agent-assets/{}/download",
             commit()
         );
         assert!(origin.owns_pin(&base));
@@ -715,8 +722,22 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_stored_at_the_former_path_stays_owned_and_moves_to_the_current_one() {
+        let origin = AssetOrigin::parse("https://hub.orbit").unwrap();
+        let current = origin.pin(&commit(), Platform::DarwinArm64, "b".repeat(64));
+        let mut stored = current.clone();
+        stored.url = format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{}/download?platform=darwin-arm64",
+            commit()
+        );
+        assert!(origin.owns_pin(&stored.url));
+        assert_eq!(origin.current_pin(&stored), current);
+        assert!(!origin.owns_pin(&stored.url.replace("gateway.orbit", "evil.example")));
+    }
+
+    #[test]
     fn pins_stay_owned_when_the_hub_changes_between_its_private_names() {
-        let path = format!("/api/v1/gateway/agent-assets/{}/download", commit());
+        let path = format!("/api/v1/hub/agent-assets/{}/download", commit());
         for (origin, other) in [
             ("https://hub.orbit", "https://gateway.orbit"),
             ("https://gateway.orbit", "https://hub.orbit"),

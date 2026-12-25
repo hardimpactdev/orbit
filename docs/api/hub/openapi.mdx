@@ -1,0 +1,23 @@
+---
+title: "hub:openapi"
+sidebarTitle: "hub:openapi"
+openapi: "/openapi.json GET /api/v1/openapi.json"
+description: "Download the Hub's embedded OpenAPI 3.1 document."
+---
+
+Return the Hub's embedded OpenAPI document matching its registered HTTP routes and MCP tool schemas.
+
+```bash
+curl -s "$GATEWAY/api/v1/openapi.json"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `hub-openapi`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |

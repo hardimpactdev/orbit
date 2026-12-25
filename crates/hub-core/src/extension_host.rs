@@ -1482,7 +1482,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {
-                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                    Refusal::conflict("hub.not_adopted", "The Gateway has no serving node.")
                 })?;
             let op = crate::operations::record(&node, kind, input)
                 .await
@@ -1506,7 +1506,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {
-                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                    Refusal::conflict("hub.not_adopted", "The Gateway has no serving node.")
                 })?;
             let op = crate::operations::record(&node, kind, input)
                 .await
@@ -1551,7 +1551,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {
-                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                    Refusal::conflict("hub.not_adopted", "The Gateway has no serving node.")
                 })?;
             let op = crate::operations::record(&node, kind, input)
                 .await
@@ -1575,7 +1575,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {
-                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                    Refusal::conflict("hub.not_adopted", "The Gateway has no serving node.")
                 })?;
             // One transaction records the Operation, a keyed request's Idempotency-Key receipt and the work `admit`
             // writes for it; the job is dispatched only after that commit. When `admit` refuses, all of it rolls back:
@@ -1622,7 +1622,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                             .await?
                             .ok_or_else(|| {
                                 Refusal::conflict(
-                                    "gateway.not_adopted",
+                                    "hub.not_adopted",
                                     "The Gateway has no serving node.",
                                 )
                             })?;

@@ -160,7 +160,7 @@ pub struct ProofCleanupOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_delete_lookup: Option<ScaleSetLookupOutcome>,
     pub hub_cleanup_verified: bool,
-    pub technician_cleanup_verified: bool,
+    pub agent_cleanup_verified: bool,
     pub quarantine_released: bool,
 }
 
@@ -175,7 +175,7 @@ struct OwnedResources {
     runner_name: Option<String>,
     runner_id: Option<i64>,
     order_dispatched: bool,
-    technician_cleanup_verified: bool,
+    agent_cleanup_verified: bool,
 }
 
 fn db_job_err(err: impl std::fmt::Display) -> JobError {
@@ -203,7 +203,7 @@ pub async fn run_proof(
         runner_name: None,
         runner_id: None,
         order_dispatched: false,
-        technician_cleanup_verified: true,
+        agent_cleanup_verified: true,
     };
 
     let setup = prepare_client(api, &cfg.approved_job).await;
@@ -265,7 +265,7 @@ pub async fn run_proof(
     };
 
     let hub_clean = hub_teardown.is_ok();
-    let tech_clean = owned.technician_cleanup_verified;
+    let tech_clean = owned.agent_cleanup_verified;
     let now = Utc::now();
 
     if hub_clean && tech_clean {
@@ -348,7 +348,7 @@ pub async fn resume_interrupted_proof(
     }
 
     // Technician side: only clean if already verified OR Hub never reached order dispatch.
-    let tech_clean = record.technician_cleanup_verified
+    let tech_clean = record.agent_cleanup_verified
         || (!record.phase.may_have_dispatched_order() && record.order_id.is_none());
 
     let durable_target = match resolve_durable_target(&record) {
@@ -418,7 +418,7 @@ pub async fn resume_interrupted_proof(
                         runner_id: record.runner_id,
                         order_dispatched: record.phase.may_have_dispatched_order()
                             || record.order_id.is_some(),
-                        technician_cleanup_verified: tech_clean,
+                        agent_cleanup_verified: tech_clean,
                     };
                     match tokio::time::timeout(
                         RECOVERY_TEARDOWN_TIMEOUT,
@@ -479,7 +479,7 @@ pub async fn resume_interrupted_proof(
 /// Enforces every private Sabre pin across both the original Operation's stored input and durable
 /// proof record, matching `owner_name` (`orbit-hub-<run_id>` or `orbit-gateway-<run_id>`), persisted positive
 /// `scale_set_id` and valid non-nil UUID `session_id`, zero acquisition/JIT/order intent,
-/// `technician_cleanup_verified == true`, `hub_cleanup_verified == false`, and non-empty
+/// `agent_cleanup_verified == true`, `hub_cleanup_verified == false`, and non-empty
 /// `quarantine_reason`. Returns [`ScaleSetError::AlreadyCleaned`] when an otherwise-eligible
 /// failed private pre-JIT proof is already verified clean.
 pub fn validate_cleanup_target(
@@ -624,15 +624,15 @@ pub fn validate_cleanup_target(
                 .into(),
         ));
     }
-    if !record.technician_cleanup_verified {
+    if !record.agent_cleanup_verified {
         return Err(ScaleSetError::CleanupIneligible(
-            "guarded cleanup requires technician_cleanup_verified=1".into(),
+            "guarded cleanup requires agent_cleanup_verified=1".into(),
         ));
     }
 
     if record.phase == Phase::Cleaned
         && record.hub_cleanup_verified
-        && record.technician_cleanup_verified
+        && record.agent_cleanup_verified
     {
         return Err(ScaleSetError::AlreadyCleaned(format!(
             "CI Scale Set proof {} ({}) is already verified clean",
@@ -728,7 +728,7 @@ pub async fn run_proof_cleanup(
         runner_name: None,
         runner_id: None,
         order_dispatched: false,
-        technician_cleanup_verified: true,
+        agent_cleanup_verified: true,
     };
 
     // Run bounded ownership-verified Hub teardown inside `cancel::settling`. Any timeout,
@@ -801,7 +801,7 @@ pub async fn run_proof_cleanup(
         scale_set_delete_attempted: report.scale_set_delete_attempted,
         post_delete_lookup: report.post_delete_lookup,
         hub_cleanup_verified: true,
-        technician_cleanup_verified: true,
+        agent_cleanup_verified: true,
         quarantine_released: true,
     })
 }
@@ -1125,7 +1125,7 @@ async fn execute_with_owned(
         .await
         .map_err(db_job_err)?;
     owned.order_dispatched = true;
-    owned.technician_cleanup_verified = false;
+    owned.agent_cleanup_verified = false;
 
     let raw_params = std::mem::take(&mut order_params.0);
     drop(order_params);
@@ -1133,7 +1133,7 @@ async fn execute_with_owned(
     // Receive the complete ActionResult receipt so verified-cleanup evidence bound to this exact
     // assignment survives execution failures/cancellations without ever inferring absence from
     // error codes alone. Transport errors, timeouts, or lost replies return `Err` and leave
-    // `owned.technician_cleanup_verified == false` (quarantined).
+    // `owned.agent_cleanup_verified == false` (quarantined).
     let receipt = operations::send_order_receipt(
         state,
         &cfg.node,
@@ -1156,11 +1156,11 @@ async fn execute_with_owned(
                 )
             });
         if verified_cleanup
-            && sdb::mark_technician_cleanup_verified(operation_id, None, Utc::now())
+            && sdb::mark_agent_cleanup_verified(operation_id, None, Utc::now())
                 .await
                 .is_ok()
         {
-            owned.technician_cleanup_verified = true;
+            owned.agent_cleanup_verified = true;
         }
         return Err(match receipt.into_result() {
             Err(err) => err,
@@ -1191,14 +1191,10 @@ async fn execute_with_owned(
     }
 
     if runner_result.cleanup_verified {
-        sdb::mark_technician_cleanup_verified(
-            operation_id,
-            Some(Phase::WaitingCompletion),
-            Utc::now(),
-        )
-        .await
-        .map_err(db_job_err)?;
-        owned.technician_cleanup_verified = true;
+        sdb::mark_agent_cleanup_verified(operation_id, Some(Phase::WaitingCompletion), Utc::now())
+            .await
+            .map_err(db_job_err)?;
+        owned.agent_cleanup_verified = true;
     } else {
         return Err(JobError::coded(
             "ci.runner_cleanup_failed",

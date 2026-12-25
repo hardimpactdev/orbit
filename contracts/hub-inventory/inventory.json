@@ -3,15 +3,15 @@
   "about": "Facts about Gateway operations that no other file owns. Never a method or a path of a served route: contracts/hub_inventory.py reads those from docs/openapi.json and the router catalogue, and checks every entry here against them.",
   "open_admission": {
     "ci-runner-lease": "GitHub Actions OIDC RS256 JWT; the handler verifies the token against GitHub's JWKS",
-    "gateway-health": "the health probe answers before any peer is known",
-    "gateway-agent-asset-download": "the query string carries a short-lived download grant that the handler checks",
+    "hub-health": "the health probe answers before any peer is known",
+    "hub-agent-asset-download": "the query string carries a short-lived download grant that the handler checks",
     "github-app-callback": "GitHub's browser redirect; the handler verifies its own state",
     "github-app-register": "GitHub's manifest redirect; the handler verifies its own state",
     "github-oauth-callback": "GitHub's user OAuth browser redirect over WireGuard; identify_caller binds caller node and the handler verifies single-use PKCE state",
     "github-webhook": "GitHub's webhook; the handler verifies the signature"
   },
   "non_api": {
-    "gateway-health": "the health probe at /health, outside /api/v1",
+    "hub-health": "the health probe at /health, outside /api/v1",
     "mcp-tools": "the MCP endpoint at /mcp, outside /api/v1; its tools are the API operations"
   },
   "test_probes": {

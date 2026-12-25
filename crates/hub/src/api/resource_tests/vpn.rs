@@ -71,7 +71,7 @@ static SSH: LazyLock<Arc<FakeBootstrap>> = LazyLock::new(|| {
 });
 
 const AGENT_COMMIT: &str = "1111111111111111111111111111111111111111";
-const AGENT_RELEASE: &str = "https://gateway.orbit/api/v1/gateway/agent-assets/1111111111111111111111111111111111111111/download";
+const AGENT_RELEASE: &str = "https://gateway.orbit/api/v1/hub/agent-assets/1111111111111111111111111111111111111111/download";
 
 fn vpn_bootstrap() -> Application {
     crate::app::testing_with(|state| {

@@ -68,10 +68,14 @@ use crate::github::release::{
 };
 
 /// Audit command recorded in `activities` for every automatic macOS signing reconciliation outcome.
-pub(crate) const AUDIT_COMMAND: &str = "gateway:auto-signing:reconcile";
+///
+/// The Hub decides from these records (settled watermarks, the closed baseline re-admission, retry budgets), and the
+/// ones from before the rename start with `gateway:`. Until a migration renames the rows, every query for a `hub:` audit
+/// command also matches its former name: `command IN (?1, 'gateway:' || substr(?1, 5))`.
+pub(crate) const AUDIT_COMMAND: &str = "hub:auto-signing:reconcile";
 
 /// Audit command recorded in `activities` for durable macOS fixed-path migration outcomes.
-pub(crate) const MACOS_FIXED_PATH_AUDIT_COMMAND: &str = "gateway:auto-release:macos-fixed-path";
+pub(crate) const MACOS_FIXED_PATH_AUDIT_COMMAND: &str = "hub:auto-release:macos-fixed-path";
 
 /// Approved live `mini` Technician baseline commit (`13e0444d`) permitted solely for the initial
 /// transition to signed fixed-path Darwin Technician builds. Never re-admitted after `mini` has
@@ -101,7 +105,7 @@ pub(crate) const DARWIN_APP_BUNDLE_CAPABLE_COMMIT: &str =
     "858c68838f4bf2175925e2e641bcad634fed10cd";
 
 /// Audit path recorded alongside [`AUDIT_COMMAND`].
-const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+const AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 
 /// Leaf directory name for retained signed outputs adjacent to `ORBIT_DB`.
 const RETAINED_DIR_NAME: &str = "macos-signing-retained";
@@ -333,7 +337,7 @@ async fn latest_settled_watermark_for_id(
                 error_code,
                 coalesce(json_extract(properties, '$.recovery_exhausted'), 0)
          FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND json_extract(properties, '$.product') = ?2
            AND json_extract(properties, '$.outcome') IN ('signed', 'replayed', 'conflict', 'failed')
@@ -3546,7 +3550,7 @@ pub(crate) async fn mini_has_migrated_to_signed_worker(signing_node: &str) -> db
         "SELECT 1
          FROM activities a
          JOIN operations o ON o.id = a.operation_id
-         WHERE a.command = ?1
+         WHERE a.command IN (?1, 'gateway:' || substr(?1, 5))
            AND a.target_type = 'macos_agent_migration'
            AND a.target_node = ?2
            AND json_extract(a.properties, '$.outcome') = 'migrated'
@@ -3613,7 +3617,7 @@ async fn has_verified_main_signing_audit(
     let found: Option<i64> = db::sql(
         "SELECT 1
          FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND json_extract(properties, '$.product') = ?2
            AND json_extract(properties, '$.source_commit') = ?3
@@ -5107,7 +5111,7 @@ async fn pending_pre_admission_retry_cooldown(
     let next_retry_raw: Option<String> = db::sql(
         "SELECT json_extract(properties, '$.next_retry_at')
          FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND json_extract(properties, '$.run_id') = ?3
@@ -5181,7 +5185,7 @@ async fn handle_pre_admission_retryable(
     let prior_attempts: i64 = db::sql(
         "SELECT count(*)
          FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND json_extract(properties, '$.run_id') = ?3
@@ -5322,7 +5326,7 @@ async fn already_handled_exact_artifact(
                 error_code,
                 coalesce(json_extract(properties, '$.recovery_exhausted'), 0)
          FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND json_extract(properties, '$.run_id') = ?3
@@ -5398,7 +5402,7 @@ async fn record_rejection_if_new_id(
     );
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND error_code = ?3
@@ -5565,7 +5569,7 @@ async fn record_recoverable_if_new(
     let op_str = operation_id.to_string();
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND operation_id = ?3
@@ -5767,7 +5771,7 @@ async fn record_audit_if_new(
     );
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND coalesce(error_code, '') = ?3

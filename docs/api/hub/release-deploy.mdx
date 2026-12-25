@@ -1,0 +1,34 @@
+---
+title: "hub:release:deploy"
+sidebarTitle: "hub:release:deploy"
+openapi: "/openapi.json POST /api/v1/hub/releases"
+description: "Deploy a Hub build by its full commit SHA and keep the previous version for rollback."
+---
+
+Pass the full 40-character lowercase commit SHA of a Hub build. The Hub uses a locally staged binary and checksum, a retained version, or the matching uploads on `builds-main`.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/hub/releases" \
+  -H "Content-Type: application/json" \
+  -d '{ "commit": "0123456789abcdef0123456789abcdef01234567" }'
+```
+
+## Behavior
+
+The request requires [Hub access](/api/overview#authentication). You can also use [MCP](/api/mcp/tools) with `hub-release-deploy`.
+
+A `202 Accepted` response includes the queued release and its Operation ID in `data.phases.run.operation_id`. The Hub verifies SHA-256, backs up SQLite and switches binaries. An unhealthy release switches back automatically.
+
+If either upload is missing, the Hub returns `409` with `error.details.retryable` set to `true`. Retry after both appear. A refusal creates no Operation or release record and leaves [release automation](/concepts/fleet-releases) unchanged. An admitted release that fails verification pauses automation. A manual deploy also pauses automation if the target is older or the Hub cannot confirm its ordering. A fleet converge that fails only because a replica transfer kept an agent swap from starting does not pause. Automation retries it, as described in [busy agent swaps](/concepts/fleet-releases#busy-agent-swaps).
+
+<div className="flow-at" data-chart="hub/release-deploy"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
+| `409` | `hub.release_not_ready` | The binary or checksum is missing. Retry once both are published for this commit. |
+| `409` | `hub.release_in_progress`, `hub.release_not_adopted`, `hub.release_already_current` | A release is active, the Hub is unmanaged, or the requested commit is current. |
+| `422` | `hub.release_commit_invalid`, `validation.failed` | Invalid commit or request body. |
+| `503` | `hub.release_source_unavailable` | The Hub could not check publication. Retry when GitHub App access is available. |

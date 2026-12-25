@@ -521,7 +521,7 @@ async fn gateway_read_tools_return_the_certificate_and_openapi_document(app: App
     let (status, reply) = rpc(
         &app,
         "tools/call",
-        json!({"name": "gateway-trust", "arguments": {}}),
+        json!({"name": "hub-trust", "arguments": {}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -531,7 +531,7 @@ async fn gateway_read_tools_return_the_certificate_and_openapi_document(app: App
     let (status, reply) = rpc(
         &app,
         "tools/call",
-        json!({"name": "gateway-openapi", "arguments": {}}),
+        json!({"name": "hub-openapi", "arguments": {}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -890,7 +890,7 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert!(listed.contains("gateway-status"), "{listed:?}");
+    assert!(listed.contains("hub-status"), "{listed:?}");
     // Polling a started Operation, `conn.session_hold` included, stays a tool.
     assert!(listed.contains("operation-show"), "{listed:?}");
     // Secret-bearing answers (session bearers, tokens, credentials) never reach a model.
@@ -1091,7 +1091,7 @@ async fn a_large_refused_tool_call_keeps_activity_without_arguments(app: Applica
 async fn tool_calls_keep_the_http_activity_policy_and_request_id(app: Application) {
     record_serving().await;
     let request_id = "4e4b9545-f4ab-4deb-bd64-08556108067d";
-    let args = json!({"name": "worker", "owner": "example", "gateway_url": "an-internal-url"});
+    let args = json!({"name": "worker", "owner": "example", "hub_url": "an-internal-url"});
     let response = app
         .post("/mcp")
         .header("x-orbit-request-id", request_id)
@@ -1135,7 +1135,7 @@ async fn gateway_auto_release_tools_use_the_http_controls(app: Application) {
     let (_, reply) = rpc(
         &app,
         "tools/call",
-        json!({"name": "gateway-auto-release-enable", "arguments": {}}),
+        json!({"name": "hub-auto-release-enable", "arguments": {}}),
     )
     .await;
     assert_eq!(reply["result"]["isError"], false, "{reply}");
@@ -1143,7 +1143,7 @@ async fn gateway_auto_release_tools_use_the_http_controls(app: Application) {
     let (_, reply) = rpc(
         &app,
         "tools/call",
-        json!({"name": "gateway-auto-release-status", "arguments": {}}),
+        json!({"name": "hub-auto-release-status", "arguments": {}}),
     )
     .await;
     assert_eq!(reply["result"]["isError"], false, "{reply}");

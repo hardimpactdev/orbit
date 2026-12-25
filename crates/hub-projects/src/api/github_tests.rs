@@ -92,7 +92,7 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
         Method::POST,
         "/api/v1/github/app/install",
         Some(
-            json!({"name": "Orbit Acme", "owner": "acme", "gateway_url": "https://gw.example/",
+            json!({"name": "Orbit Acme", "owner": "acme", "hub_url": "https://gw.example/",
             "webhook_url": "https://hooks.example/api/v1/github/webhook"}),
         ),
     )
@@ -227,7 +227,7 @@ async fn a_failed_exchange_or_an_expired_registration_stores_no_app(app: Applica
         &s,
         Method::POST,
         "/api/v1/github/app/install",
-        Some(json!({"gateway_url": "http://10.0.0.1:8080"})),
+        Some(json!({"hub_url": "http://10.0.0.1:8080"})),
     )
     .await;
     let given = state_of(body["data"]["url"].as_str().unwrap());
@@ -282,8 +282,8 @@ async fn install_checks_its_input(app: Application) {
         json!({"name": "-bad"}),
         json!({"name": "a".repeat(35)}),
         json!({"owner": "ac me"}),
-        json!({"gateway_url": "ftp://x"}),
-        json!({"gateway_url": "https://u:p@gw"}),
+        json!({"hub_url": "ftp://x"}),
+        json!({"hub_url": "https://u:p@gw"}),
         json!({"webhook_url": "http://hooks.example"}),
         json!({"other": 1}),
     ] {
@@ -447,7 +447,7 @@ async fn destroy_with_no_app_answers_404_and_keeps_a_pending_registration(app: A
         &s,
         Method::POST,
         "/api/v1/github/app/install",
-        Some(json!({"name": "Orbit Acme", "owner": "acme", "gateway_url": "https://gw.example"})),
+        Some(json!({"name": "Orbit Acme", "owner": "acme", "hub_url": "https://gw.example"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");

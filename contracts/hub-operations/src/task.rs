@@ -43,10 +43,13 @@ pub struct HubTaskState {
     pub power: TaskPower,
     /// Whether Instance creation finished successfully.
     pub setup: TaskSetup,
-    /// A current Station binding for the task's persisted agent conversations.
-    pub station: TaskStation,
+    /// A current Conn Server binding for the task's persisted agent conversations.
+    pub conn_server: TaskConnServer,
+    /// Deprecated: read `conn_server` instead, which has the same value. Conn apps installed before the rename open a
+    /// task's threads by this field.
+    pub station: TaskConnServer,
     /// The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power,
-    /// setup and Station: `waking` is a task wake only, never another Operation that holds the task instance.
+    /// setup and Conn Server: `waking` is a task wake only, never another Operation that holds the task instance.
     pub instance_state: TaskInstanceState,
     /// The ID of the verified task instance that `instance_state` describes, otherwise null: unassigned, missing or
     /// unknown, and a copy still being created or that failed before the task recorded it. Send it with task:wake, which
@@ -90,11 +93,11 @@ pub enum TaskSetup {
     NotReady,
 }
 
-/// Station availability according to Gateway records. No session is acquired.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Conn Server availability according to Hub records. No session is acquired.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
-pub enum TaskStation {
+pub enum TaskConnServer {
     /// Missing, stale or mismatched evidence.
     #[default]
     Unknown,

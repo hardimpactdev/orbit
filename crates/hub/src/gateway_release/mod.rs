@@ -33,7 +33,7 @@ use install::{LAYOUTS, Layout};
 pub(crate) use install::{Version, is_hex, release_id};
 
 pub use orbit_hub_core::operations::kinds::GATEWAY_RELEASE as KIND;
-pub(crate) const FAILED: &str = "gateway.release_failed";
+pub(crate) const FAILED: &str = "hub.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
 pub(crate) use swap::{main as run_helper, running_unit, serving_unit, systemctl};
 
@@ -271,18 +271,18 @@ async fn release(service: &Service, api: &str, rec: &records::Record) -> ResultR
         Ok(None) => match prepare(service, api, rec).await {
             Ok(plan) => plan,
             Err(err) => {
-                return ResultRecord::failed("gateway.release_prepare_failed", format!("{err:#}"));
+                return ResultRecord::failed("hub.release_prepare_failed", format!("{err:#}"));
             }
         },
         Err(err) => {
-            return ResultRecord::failed("gateway.release_journal_invalid", format!("{err:#}"));
+            return ResultRecord::failed("hub.release_journal_invalid", format!("{err:#}"));
         }
     };
     let result = match swap::dispatch(&plan).await {
         Ok(result) => result,
         Err(err) => ResultRecord::error(
             Outcome::Failed,
-            "gateway.release_swap_failed",
+            "hub.release_swap_failed",
             format!("{err:#}"),
             Some(plan.snapshot.clone()),
         ),

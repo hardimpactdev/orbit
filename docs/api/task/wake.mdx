@@ -58,7 +58,7 @@ Every accepted request returns `202 Accepted` with a `tasks.wake` Operation, the
 
 A successful Operation's result names `task_id`, `instance_id` and `outcome`. Poll [`operation:show`](/api/operation/show) with its ID until it ends. A wake is ready when the task instance is awake and its Conn Server answers.
 
-An awake task instance can still be waiting for setup or for Station. `hub.setup` and `hub.station` on [`task:show`](/api/task/show) report those separately.
+An awake task instance can still be waiting for setup or for Conn Server. `hub.setup` and `hub.conn_server` on [`task:show`](/api/task/show) report those separately.
 
 ## What the wake never does
 

@@ -965,7 +965,7 @@ async fn nested_fleet_is_set_validated_and_held_by_nested_instances(app: Applica
     let (status, body) = patch(&s, "orbit", json!({"nested_fleet": fleet})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["nested_fleet"]["nodes"], fleet["nodes"]);
-    assert_eq!(body["data"]["nested_fleet"]["gateway"], "gateway");
+    assert_eq!(body["data"]["nested_fleet"]["hub"], "gateway");
     assert_eq!(
         db::nested_fleets::instance(plain).await.unwrap(),
         None,
@@ -988,11 +988,13 @@ async fn nested_fleet_is_set_validated_and_held_by_nested_instances(app: Applica
     let (status, body) = patch(&s, "orbit", json!({"nested_fleet": null})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(code(&body), "project.nested_fleet_in_use");
-    let changed = json!({"api": "http://10.232.2.11:8080", "nodes": ["app-dev"]});
-    let (status, _) = patch(&s, "orbit", json!({"nested_fleet": changed})).await;
+    let changed =
+        json!({"api": "http://10.232.2.11:8080", "hub": "inner-hub", "nodes": ["app-dev"]});
+    let (status, body) = patch(&s, "orbit", json!({"nested_fleet": changed})).await;
     assert_eq!(
         status,
         StatusCode::OK,
         "a change applies at the next fleet phase"
     );
+    assert_eq!(body["data"]["nested_fleet"], changed);
 }

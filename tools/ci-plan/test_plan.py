@@ -269,7 +269,7 @@ class PlannerTests(unittest.TestCase):
         result = plan(self.workspace, None, {"dev/fanout/proof.sh"})
         self.assertTrue(result.proof)
         self.assertEqual(result.packages, [PROOF])
-        result = plan(self.workspace, None, {"swamp/proof/gateway/status.cases.yaml"})
+        result = plan(self.workspace, None, {"swamp/proof/hub/status.cases.yaml"})
         self.assertTrue(result.swamp)
         self.assertEqual(result.packages, [])
         self.assertEqual(result.releases, [])

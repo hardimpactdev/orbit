@@ -1,0 +1,262 @@
+# Factory delivery insights (GET /api/v1/task-insights) and Project/Instance dependency
+# inventories (GET /api/v1/projects/{project}/dependencies, GET /api/v1/instances/{instance}/dependencies).
+command: task:insights
+commands:
+  - project:dependencies:show
+  - instance:dependencies:show
+chart: task/insights
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: task-insights-and-dependency-guards
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/task-insights answers the delivery report object (period, current, previous, weekly, daily, hourly, breakdowns.model, projects) for valid period filters (1h, 3h, 6h, 12h, 24h, 7d, 30d)"
+      - "The 1h, 3h, 6h and 12h periods answer 12, 12, 24 and 24 intervals in hourly, the first aligned to its UTC boundary, and an empty daily"
+      - "GET /api/v1/task-insights refuses invalid period or non-positive project_id with 422 validation_failed"
+      - "GET /api/v1/projects/{project}/dependencies returns 404 project.not_found for an unknown Project"
+      - "GET /api/v1/instances/{instance}/dependencies returns 404 instance.not_found for an unknown Instance"
+    summary: Query Factory task insights, verify query validation, and verify dependency 404 boundaries.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
+    act:
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 7d}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 7d}
+              - {path: data.current, type: object}
+              - {path: data.previous, type: object}
+              - {path: data.current.delivery_time_ms, is_null: true}
+              - {path: data.weekly, type: array}
+              - {path: data.daily, type: array}
+              - {path: data.hourly, type: array}
+              - {path: data.breakdowns.model, type: array}
+              - {path: data.projects, type: array}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 24h}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 24h}
+              - {path: data.daily, equals: []}
+              - {path: data.hourly, type: array}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 1h}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 1h}
+              - {path: data.daily, equals: []}
+              - {path: data.hourly, len: 12}
+              - {path: data.hourly.0.hour, matches: '^\d{4}-\d{2}-\d{2}T\d{2}:[0-5][05]:00Z$'}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 3h}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 3h}
+              - {path: data.daily, equals: []}
+              - {path: data.hourly, len: 12}
+              - {path: data.hourly.0.hour, matches: '^\d{4}-\d{2}-\d{2}T\d{2}:(00|15|30|45):00Z$'}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 6h}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 6h}
+              - {path: data.daily, equals: []}
+              - {path: data.hourly, len: 24}
+              - {path: data.hourly.0.hour, matches: '^\d{4}-\d{2}-\d{2}T\d{2}:(00|15|30|45):00Z$'}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 12h}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 12h}
+              - {path: data.daily, equals: []}
+              - {path: data.hourly, len: 24}
+              - {path: data.hourly.0.hour, matches: '^\d{4}-\d{2}-\d{2}T\d{2}:(00|30):00Z$'}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 30d}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 30d}
+              - {path: data.daily, type: array}
+              - {path: data.hourly, equals: []}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 2h}
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 99d}
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+      - api:
+          method: GET
+          path: task-insights
+          query: {project_id: 0}
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+      - api:
+          method: GET
+          path: projects/no-such-project/dependencies
+          expect:
+            status: 404
+            code: project.not_found
+            request: none
+      - api:
+          method: GET
+          path: instances/999999/dependencies
+          expect:
+            status: 404
+            code: instance.not_found
+            request: none
+    expect: []
+
+  - id: task-insights-settled-deploys-and-maintenance
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "Failed and rolled-back merges count against settled merges, with zero for a verified-only window"
+      - "A finished dependency round and a shared base CI repair count once per task against all reported tasks"
+      - "An empty bucket has zero counts and null shares"
+    summary: Check both shares for one Project with four current tasks and a previous verified merge.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
+      - project_fixture: {as: sample, type: generic}
+      # Seed only the disposable Project on the proof clone. No real release or repository is needed.
+      - node_sh:
+          on: gateway
+          cmd: python3 - "${sample.id}"
+          stdin: |
+            import json, sqlite3, sys
+            project = int(sys.argv[1])
+            with sqlite3.connect('/var/lib/orbit/hub.db', timeout=30) as db:
+                ids = []
+                for outcome, age in [('failed', 2), ('rolled_back', 2), ('verified', 2), (None, 2), ('verified', 30)]:
+                    at = db.execute("SELECT datetime('now', ?)", (f'-{age} hours',)).fetchone()[0]
+                    ids.append(db.execute("""
+                        INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, ended_at,
+                                           merged_at, deploy_outcome, deployed_at)
+                        VALUES (?, ?, 'Example', 'Example', 'completed', ?, ?, ?, ?, ?, ?)
+                    """, (project, len(ids) + 1, at, at, at, at if outcome else None, outcome,
+                          at if outcome == 'verified' else None)).lastrowid)
+                db.execute('INSERT INTO task_number_counters (project_id, last_number) VALUES (?, ?)',
+                           (project, len(ids)))
+                db.execute("""
+                    INSERT INTO factory_maintenance_rounds (project_id, week, task_ids, finished_at)
+                    VALUES (?, '2026-W01', ?, CURRENT_TIMESTAMP)
+                """, (project, json.dumps([ids[0]])))
+                db.execute("""
+                    INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+                    VALUES (?, 'main', 'base', 'build', ?, CURRENT_TIMESTAMP),
+                           (?, 'main', 'base', 'test', ?, CURRENT_TIMESTAMP)
+                """, (project, ids[0], project, ids[3]))
+    act:
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 24h, project_id: "${sample.id}"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.current.tasks, equals: 4}
+              - {path: data.current.failed_deploys, equals: 2}
+              - {path: data.current.settled_deploys, equals: 3}
+              - {path: data.current.failed_deploy_share, equals: 0.6666666666666666}
+              - {path: data.current.maintenance_tasks, equals: 2}
+              - {path: data.current.maintenance_share, equals: 0.5}
+              - {path: data.previous.tasks, equals: 1}
+              - {path: data.previous.failed_deploys, equals: 0}
+              - {path: data.previous.settled_deploys, equals: 1}
+              - {path: data.previous.maintenance_tasks, equals: 0}
+              - {path: data.previous.failed_deploy_share, equals: 0}
+              - {path: data.previous.maintenance_share, equals: 0}
+              - {path: data.hourly.0.failed_deploys, equals: 0}
+              - {path: data.hourly.0.settled_deploys, equals: 0}
+              - {path: data.hourly.0.failed_deploy_share, is_null: true}
+              - {path: data.hourly.0.maintenance_tasks, equals: 0}
+              - {path: data.hourly.0.maintenance_share, is_null: true}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 7d, project_id: "${sample.id}"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.current.failed_deploy_share, equals: 0.5}
+              - {path: data.current.maintenance_share, equals: 0.4}
+              - {path: data.daily.0.failed_deploy_share, is_null: true}
+              - {path: data.daily.0.maintenance_share, is_null: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: instance-dependencies-reads-active-dev-instance
+    batch: prod-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/instances/{instance}/dependencies inspects lockfiles in an active Instance and returns source, lockfiles, and packages"
+    summary: Read dependency inventory from a live development Instance.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
+      - project_fixture: {as: proj, slug: proof-deps}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: deps-dev}
+    act:
+      - api:
+          method: GET
+          path: "instances/${inst.id}/dependencies"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.source.type, equals: instance}
+              - {path: data.source.instance_id, equals: "${inst.id}"}
+              - {path: data.lockfiles, type: array}
+              - {path: data.packages, type: array}
+    expect: []

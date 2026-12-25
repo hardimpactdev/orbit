@@ -188,7 +188,7 @@ cases:
                   - {path: data.link, contains: "(orbit://task/${task_id})"}
                   - {path: data.last_activity_at, type: string, min_len: 1}
                   - {path: data.todo_readiness.ready, equals: false}
-                  - {path: data.hub.station, equals: unknown}
+                  - {path: data.hub.conn_server, equals: unknown}
                   - {path: data.hub.instance_state, equals: unassigned}
                   - {path: data.hub.instance_id, is_null: true}
                   - {path: data.hub.available_actions, equals: [cancel]}

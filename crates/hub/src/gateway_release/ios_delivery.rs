@@ -77,10 +77,10 @@ use crate::github::release::{
 };
 
 /// Audit command recorded in `activities` for automated iOS device delivery events.
-pub(crate) const AUDIT_COMMAND: &str = "gateway:auto-ios-delivery:reconcile";
+pub(crate) const AUDIT_COMMAND: &str = "hub:auto-ios-delivery:reconcile";
 
 /// Audit path recorded alongside [`AUDIT_COMMAND`].
-const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+const AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 
 /// Bounded retry delay when GitHub CI inspection fails transiently under webhook-driven release
 /// automation.
@@ -4175,7 +4175,7 @@ async fn record_operation_transient(
 ) -> db::Result<()> {
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'ios_delivery'
            AND target_id = ?2
            AND operation_id = ?3
@@ -4239,7 +4239,7 @@ async fn record_rejection_if_new(
     );
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'ios_delivery'
            AND target_id = ?2
            AND error_code = ?3
@@ -4324,7 +4324,7 @@ async fn record_audit_if_new(
     let target_id = format!("{}-{}", ios_cfg.target_id, candidate.source_commit);
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'ios_delivery'
            AND target_id = ?2
            AND coalesce(error_code, '') = ?3

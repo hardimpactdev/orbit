@@ -256,7 +256,7 @@ async fn gateway_status_counts_nodes(app: Application) {
             .expect("node.add settles before the fixture heartbeat");
     }
     heartbeat("a").await;
-    let (status, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
+    let (status, body) = call(&state, Method::GET, "/api/v1/hub/status", None).await;
     assert_eq!(status, StatusCode::OK);
     let d = &body["data"];
     assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
@@ -829,7 +829,7 @@ async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
             "DELETE FROM database_servers",
         ),
         (
-            "node.gateway_removal_forbidden",
+            "node.hub_removal_forbidden",
             "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'gateway', 'active', '2026-12-07 00:00:00+00:00')",
             "DELETE FROM node_roles",
         ),
@@ -1517,7 +1517,7 @@ async fn node_liveness_comes_from_the_presence_view(app: Application) {
     assert_eq!(body["data"]["online"], false);
     assert_eq!(body["data"]["health"], "offline");
     assert_eq!(body["data"]["agent"]["state"], "not_seen");
-    let (_, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
+    let (_, body) = call(&state, Method::GET, "/api/v1/hub/status", None).await;
     assert_eq!(body["data"]["nodes"], json!({"total": 3, "online": 1}));
     assert!(body["data"].get("heartbeat_subscriber").is_none(), "{body}");
 
@@ -1530,7 +1530,7 @@ async fn node_liveness_comes_from_the_presence_view(app: Application) {
         body["data"]["agent"],
         json!({"state": "offline", "since": last})
     );
-    let (_, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
+    let (_, body) = call(&state, Method::GET, "/api/v1/hub/status", None).await;
     assert_eq!(body["data"]["nodes"], json!({"total": 3, "online": 0}));
 
     // A node that checked in before this Gateway started, and has no presence now, is offline.
@@ -3016,7 +3016,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
 
 /// Finding 1 scenario (b): while `node.remove` runs on a node, `POST /nodes/{node}/roles`
 /// (including `gateway`) is refused with `409 operation.target_busy` so it cannot slip in and
-/// bypass `node.gateway_removal_forbidden`.
+/// bypass `node.hub_removal_forbidden`.
 #[test]
 fn role_add_gateway_is_refused_during_node_remove() {
     use laravel::crypt::{Cipher, Encrypter};
@@ -3609,7 +3609,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
-        assert_eq!(res["error"]["code"], "node.gateway_removal_forbidden");
+        assert_eq!(res["error"]["code"], "node.hub_removal_forbidden");
 
         let (status, res) = call(
             &state,

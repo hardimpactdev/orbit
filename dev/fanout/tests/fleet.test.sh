@@ -214,7 +214,7 @@ class FleetRemoveTest(unittest.TestCase):
             (409, "node.has_routes", "The Node is still referenced by Routes.", "remove those records"),
             (409, "node.has_firewall_rules", "The Node still owns firewall rules.", "remove those records"),
             (409, "node.has_processes", "The Node still owns Processes.", "remove those records"),
-            (409, "node.gateway_removal_forbidden", "The gateway Node cannot be removed.", "HTTP 409"),
+            (409, "node.hub_removal_forbidden", "The gateway Node cannot be removed.", "HTTP 409"),
             (422, "node.confirmation_required", "Offline or role-shedding removal requires explicit force confirmation.", "HTTP 422"),
             (409, "node.busy", "node app-dev is already being removed", "HTTP 409"),
         ]

@@ -71,10 +71,10 @@ use crate::github::release::{
 };
 
 /// Audit command recorded in `activities` for every automatic Chromium runtime reconciliation event.
-pub(crate) const AUDIT_COMMAND: &str = "gateway:auto-chromium:reconcile";
+pub(crate) const AUDIT_COMMAND: &str = "hub:auto-chromium:reconcile";
 
 /// Audit path recorded alongside [`AUDIT_COMMAND`].
-const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+const AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 
 /// Schema version for the private trusted Chromium metadata JSON written under retained storage.
 const METADATA_SCHEMA_VERSION: u32 = 1;
@@ -1932,7 +1932,7 @@ pub(crate) async fn resolve_verified_published_cef_binding(
                 json_extract(properties, '$.signed_sha256'),
                 json_extract(properties, '$.signed_bytes')
          FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND json_extract(properties, '$.outcome') = 'published'
@@ -2174,7 +2174,7 @@ async fn is_pin_published_and_verified(
                 json_extract(properties, '$.signed_sha256'),
                 json_extract(properties, '$.signed_bytes')
          FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND json_extract(properties, '$.outcome') = 'published'
@@ -2243,7 +2243,7 @@ async fn has_terminal_publish_failure(policy: &ChromiumPinPolicy) -> db::Result<
     let pin_key = policy.idempotency_key();
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND json_extract(properties, '$.outcome') = 'failed'
@@ -2400,7 +2400,7 @@ async fn record_rejection_if_new(
     let target_id = policy.idempotency_key();
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND error_code = ?3
@@ -2470,7 +2470,7 @@ async fn record_recoverable_if_new(
     let op_str = operation_id.to_string();
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND operation_id = ?3
@@ -2533,7 +2533,7 @@ async fn record_recovery_exhausted(
     let op_str = operation_id.to_string();
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND operation_id = ?3
@@ -2602,7 +2602,7 @@ async fn record_audit_if_new(
     let target_id = policy.idempotency_key();
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_signing'
            AND target_id = ?2
            AND coalesce(error_code, '') = ?3

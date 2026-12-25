@@ -1,6 +1,6 @@
 ---
 title: "Factory"
-description: "Gateway extension for the auto_merge policy, dependency scanning, maintenance rounds, Docker Process CI runners, and task delivery insights."
+description: "Hub extension for the auto_merge policy, dependency scanning, maintenance rounds, Docker Process CI runners, and task delivery insights."
 ---
 
 **Factory** (`factory`) is an Orbit [extension](/concepts/extensions) (depending on [`tasks`](/concepts/tasks) and [`ai-router`](/concepts/ai-router)) that closes the autonomous delivery loop on top of Tasks.
@@ -33,20 +33,20 @@ If GitHub refuses a direct merge, Hub holds that head until you push a new commi
 
 ## Dependency scanning and maintenance rounds
 
-- **Dependency inspection:** Inspect locked dependencies on a Project or Instance with [`project:dependencies:show`](/api/factory/project-dependencies-show) and [`instance:dependencies:show`](/api/factory/instance-dependencies-show).
+- **Dependency inspection:** Inspect locked dependencies on a Project or Instance with [`project:dependencies:show`](/api/task/project-dependencies-show) and [`instance:dependencies:show`](/api/task/instance-dependencies-show).
 - **Maintenance rounds:** When `maintenance` is enabled, Factory observes outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically. A round creates at most one task per ecosystem, with at most ten packages, those with an advisory first; the rest wait for a later round. Each maintenance task is created in `todo`, so it starts at once (see [`task:start`](/api/task/start#behavior)).
 
 ## Docker Process CI runners
 
-Factory CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`), never as a core node role. Inspect runner places with [`ci:runners`](/api/factory/ci-runners) and reconcile runner capacity on a node with [`ci:runners:reconcile`](/api/factory/ci-runners-reconcile).
+Factory CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`), never as a core node role. Inspect runner places with [`ci:runners`](/api/task/ci-runners) and reconcile runner capacity on a node with [`ci:runners:reconcile`](/api/task/ci-runners-reconcile).
 
 ## Task delivery insights
 
-Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/factory/task-insights) or scrape Prometheus metrics from [`metrics:task-insights`](/api/factory/metrics-task-insights).
+Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/task/task-insights) or scrape Prometheus metrics from [`metrics:task-insights`](/api/task/metrics-task-insights).
 
-## Gateway-internal Operations
+## Hub-internal Operations
 
-Factory drives deterministic Git, merge, and maintenance steps through five Gateway-internal Operations:
+Factory drives deterministic Git, merge, and maintenance steps through five Hub-internal Operations:
 
 - `tasks.pr_merge`: queues a verified Orbit-authored task pull request for merge.
 - `tasks.dependency_merge`: merges a verified dependency-update pull request.
@@ -58,9 +58,9 @@ Factory drives deterministic Git, merge, and maintenance steps through five Gate
 
 | Endpoint | MCP tool | Purpose |
 | --- | --- | --- |
-| [`task:insights`](/api/factory/task-insights) | `task-insights` | Show task delivery insights. |
-| [`ci:runners`](/api/factory/ci-runners) | `ci-runners` | List Factory CI runners and places. |
-| [`ci:runners:reconcile`](/api/factory/ci-runners-reconcile) | `ci-runners-reconcile` | Reconcile Factory CI runner places on a node. |
-| [`project:dependencies:show`](/api/factory/project-dependencies-show) | `project-dependencies-show` | Show a Project's locked dependencies. |
-| [`instance:dependencies:show`](/api/factory/instance-dependencies-show) | `instance-dependencies-show` | Show an Instance's locked dependencies. |
-| [`metrics:task-insights`](/api/factory/metrics-task-insights) | `metrics-task-insights` | Scrape task delivery metrics. |
+| [`task:insights`](/api/task/task-insights) | `task-insights` | Show task delivery insights. |
+| [`ci:runners`](/api/task/ci-runners) | `ci-runners` | List Factory CI runners and places. |
+| [`ci:runners:reconcile`](/api/task/ci-runners-reconcile) | `ci-runners-reconcile` | Reconcile Factory CI runner places on a node. |
+| [`project:dependencies:show`](/api/task/project-dependencies-show) | `project-dependencies-show` | Show a Project's locked dependencies. |
+| [`instance:dependencies:show`](/api/task/instance-dependencies-show) | `instance-dependencies-show` | Show an Instance's locked dependencies. |
+| [`metrics:task-insights`](/api/task/metrics-task-insights) | `metrics-task-insights` | Scrape task delivery metrics. |

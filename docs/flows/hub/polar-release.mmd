@@ -1,0 +1,92 @@
+sequenceDiagram
+  %% kind: macos.polar_release
+  autonumber
+  %% lane O icon=workflow pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane H icon=database pill=checks tone=green
+  %% lane N icon=server pill=worker tone=amber
+  participant O as Hub release automation<br/>Adopted, enabled, unpaused loop
+  participant G as Hub<br/>orbit-gateway · SQLite · lock map
+  participant H as GitHub CI provenance<br/>hardimpactdev/orbit · ci.yml
+  participant N as Physical macOS host<br/>nick · orbit-agent · Polar ledger
+  O->>G: Reconcile Polar iOS release or resume durable Operation after restart
+  %%> Entry and boundary:
+  %%> - Invoked strictly inside adopted, enabled, unpaused Hub release automation when no Hub self-update or fleet rollout is active, or resumed on Hub startup via `operations::resume`
+  %%> - Internal Hub Rust only (`gateway_release::polar` and `github::release::polar`); no public HTTP endpoint, MCP tool, or CI command is exposed, and failures never block or pause Hub or fleet release automation
+  G->>H: Inspect current first-parent refs/heads/main on hardimpactdev/orbit<br/>Read-only GitHub App tokens (contents + checks, actions)
+  %%> Provenance verification:
+  %%> - Requires a completed, successful latest run and latest attempt of `.github/workflows/ci.yml` triggered by a `push` to `refs/heads/main` on `hardimpactdev/orbit`
+  %%> - Verifies hosted `Checks verdict` and hosted `Required checks` in the same `(run_id, run_attempt)`, with unique successful `'Authorize verified Polar build'` strictly after unique successful `'Verify every stage'`
+  %%> - Commits without a completed non-skipped marker (queued/in-progress runs, unfinished steps with `conclusion: null`, absent, or `skipped`) are ignored without error; malformed or invalid provenance is audited and skipped without pausing automation
+  alt No affected commit, invalid provenance, or already superseded
+    G-->>O: Idle or audited skip<br/>No Operation admitted · older open Polar release settles polar.superseded if a strictly newer commit exists
+  else Verified Polar commit on first-parent main
+    Note over G: Resolve durable Idempotency-Key auto:commander-ios-arm64:<commit><br/>One durable macos.polar_release Operation per logical commit · canonical CI metadata only
+    alt Already settled or running for this commit
+      G-->>O: Reuse existing logical release<br/>Never re-admits a settled commit or runs two releases for the same commit
+    else Fresh commit or resumed running Operation
+      opt Phase 1: prepare (skipped on resume if step `prepared` is recorded)
+        loop Until `prepared` recorded, cancelled, or permanent failure
+          G->>H: Revalidate automation gate, canonical main CI run/attempt, and non-supersession
+          alt Automation paused/disabled or GitHub transiently unreachable
+            Note over G: Back off (30 s..15 m) with no nick locks held<br/>Wake on timer, nick presence/update, or automation wake
+          else Superseded or permanently ineligible
+            G--xO: Settle failed<br/>polar.superseded or provenance rejection code
+          else Eligible for prepare
+            Note over G: Check nick readiness (online macOS, seal key, deployed agent, no node.* op)<br/>Atomically claim MacosSigning:nick + Node:nick and recheck node.* ops
+            alt nick offline, outdated, or busy (fleet update or another Polar phase)
+              Note over G: Release any claim and back off (30 s..15 m)<br/>Unrelated fleet work and mini signing proceed unimpeded
+            else nick ready and claimed
+              G->>N: Sealed PolarOrder::Prepare (123 m 30 s budget)<br/>Step <operation>.macos.polar-release.prepare-<n> · release_id, source_commit, ci_run_id, ci_run_attempt
+              Note over N: Verify physical host nick and active primary_user Aqua session<br/>Allocate build > max(Polar, 144, ledger) · build unsigned Conn.app in disposable nick-vm clone · delete clone · verify bundle + assemble evidence.json · retain privately on nick
+              N-->>G: Typed PolarReceipt::Prepared or coded ActionError
+              Note over G: Drop MacosSigning:nick and Node:nick immediately before backoff or next phase
+              alt Valid PolarReceipt::Prepared
+                Note over G: Validate receipt against order and persist `prepared` step in operation_steps
+              else Settled transient error or agent operation.interrupted
+                Note over G: Record prepare-settled-transient-<n> · advance to prepare-<n+1> (max 288)<br/>polar.unavailable · polar.busy · polar.session_unavailable · operation.interrupted · bounded backoff
+              else Uncertain timeout or transport failure
+                Note over G: Keep exact prepare-<n> order ID (max 16 uncertain replays)<br/>nick at_most_once journal answers without duplicate work
+              else Permanent failure or bad receipt
+                G--xO: Settle failed and audit<br/>polar.host_refused · polar.policy_violation · polar.evidence_invalid · polar.prepare_failed · polar.bad_receipt
+              end
+            end
+          end
+        end
+      end
+      loop Phase 2: deliver until `delivered` recorded, cancelled, or permanent failure
+        G->>H: Revalidate automation gate, canonical main CI run/attempt, and non-supersession before deliver
+        alt Automation paused/disabled or GitHub transiently unreachable
+          Note over G: Back off (30 s..15 m) with no nick locks held<br/>Wake on timer, nick presence/update, or automation wake
+        else Superseded or permanently ineligible
+          G--xO: Settle failed<br/>polar.superseded or provenance rejection code
+        else Eligible for deliver
+          Note over G: Check nick readiness and atomically claim MacosSigning:nick + Node:nick<br/>Prevents fleet tool.update from restarting nick mid-deliver
+          alt nick offline, outdated, or busy
+            Note over G: Release any claim and back off (30 s..15 m)<br/>mini signing and Linux fleet rollouts proceed unimpeded
+          else nick ready and claimed
+            G->>N: Sealed PolarOrder::Deliver (18 m 30 s budget)<br/>Step <operation>.macos.polar-release.deliver-<n> · CI fields + build_number + unsigned_sha256 + evidence_sha256
+            Note over N: Revalidate retained artifact and evidence SHA-256 against Polar worker ledger<br/>Completed -> replay installed or already_installed as already_installed with signed_sha256 · replay skipped_equal without signed_sha256 · reject inconsistent records with polar.deliver_failed<br/>InProgress -> read-only Polar status or fail closed polar.deliver_failed · NotStarted -> embedded ios_release.py (Conn-Release.xcent, strictly newer build, app_launched: false)
+            N-->>G: Typed PolarReceipt::Delivered or coded ActionError
+            Note over G: Drop MacosSigning:nick and Node:nick immediately before backoff or settlement
+            alt Valid PolarReceipt::Delivered (installed, already_installed, or skipped_equal; app_launched: false)
+              Note over G: Verify receipt matches `prepared` metadata · record `delivered` step and audit<br/>Settle Operation succeeded with redacted receipt only
+              G-->>O: Succeeded<br/>Delivered receipt persisted in SQLite · artifact bytes stay private on nick
+            else Settled transient error
+              Note over G: Record deliver-settled-transient-<n> · advance to deliver-<n+1> (max 288)<br/>polar.unavailable · polar.busy · polar.session_unavailable · bounded backoff
+            else Agent operation.interrupted
+              alt First interrupted deliver (no `deliver-interrupted-recovery` step yet)
+                Note over G: Record `deliver-interrupted-recovery` + deliver-settled-transient-<n><br/>Allow at most ONE bounded recovery step deliver-<n+1> through nick worker ledger (never blindly re-sign)
+              else Interrupted again during recovery
+                G--xO: Settle failed permanently<br/>polar.deliver_failed (refuses further automatic retries)
+              end
+            else Uncertain timeout or transport failure
+              Note over G: Keep exact deliver-<n> order ID (max 16 uncertain replays)<br/>nick journal replays or fails closed without silent re-signing
+            else Permanent failure or bad receipt
+              G--xO: Settle failed permanently and audit<br/>polar.deliver_failed · polar.policy_violation · polar.evidence_invalid · polar.host_refused · polar.bad_receipt
+            end
+          end
+        end
+      end
+    end
+  end

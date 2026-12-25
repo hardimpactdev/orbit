@@ -15,7 +15,7 @@ fn pin() -> DnsBinaryPin {
     DnsBinaryPin {
         commit: "a".repeat(40),
         sha256: "b".repeat(64),
-        url: "https://gateway.orbit/api/v1/gateway/agent-assets/x/download?binary=orbit-dns".into(),
+        url: "https://gateway.orbit/api/v1/hub/agent-assets/x/download?binary=orbit-dns".into(),
     }
 }
 

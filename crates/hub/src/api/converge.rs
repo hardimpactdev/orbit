@@ -1179,7 +1179,7 @@ mod tests {
         let url = new["dns"]["url"].as_str().unwrap();
         assert!(
             url.starts_with(&format!(
-                "https://gateway.orbit/api/v1/gateway/agent-assets/{DNS_COMMIT}/download?binary=orbit-dns&node=hub&"
+                "https://gateway.orbit/api/v1/hub/agent-assets/{DNS_COMMIT}/download?binary=orbit-dns&node=hub&"
             )),
             "{url}"
         );

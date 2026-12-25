@@ -12,7 +12,7 @@
 //!    pending publish of the commit is completed, or the runtime is published with the fan-out tooling the fleet carries
 //!    ([`RUNTIME_REFRESH`]) from the recorded binaries, verified `builds-main` binaries and the local build of the rest;
 //!    a published runtime must then name the commit and the guest must hold and run exactly what was handed over.
-//! 3. The inner Gateway answers `/api/v1/gateway/status` with its database and NATS up.
+//! 3. The inner Gateway answers `/api/v1/hub/status` with its database and NATS up.
 //! 4. **Agents:** every node runs the Gateway's agent (the SHA-256 of its running process's executable is that of
 //!    `/opt/orbit-agent/current/bin/orbit-agent` in the Gateway's guest). The agent puts it on every node that does not
 //!    at once ([`SWITCH`], the tooling's own folder layout), and waits until each runs it and the Gateway heard from it
@@ -578,7 +578,7 @@ impl Budget {
 
 /// The inner Gateway's own status: it answers, and its database and NATS are up.
 fn gateway_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
-    let status = api_get(sh, fleet, "/gateway/status")?;
+    let status = api_get(sh, fleet, "/hub/status")?;
     let data = &status["data"];
     if data["database_ok"] == true && data["nats_connected"] == true {
         Ok(())
@@ -1660,7 +1660,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     Ok(format!("system running\nstate active\nrunning {digest}\n"))
                 }
                 ["curl", .., url] => {
-                    if url.ends_with("/gateway/status") {
+                    if url.ends_with("/hub/status") {
                         let nats = !self.nats_down;
                         return Ok(
                             json!({"data": {"database_ok": true, "nats_connected": nats}})
@@ -2086,7 +2086,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 );
             }
         }
-        assert!(proof.next().unwrap().ends_with("/gateway/status"));
+        assert!(proof.next().unwrap().ends_with("/hub/status"));
         assert!(proof.next().unwrap().ends_with(runtime::IDENTITY));
     }
 
@@ -2120,10 +2120,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(sh.clock, Duration::from_secs(60));
         assert_eq!(sh.pauses, 16);
         assert_eq!(
-            sh.ran
-                .iter()
-                .filter(|r| r.ends_with("/gateway/status"))
-                .count(),
+            sh.ran.iter().filter(|r| r.ends_with("/hub/status")).count(),
             17
         );
     }

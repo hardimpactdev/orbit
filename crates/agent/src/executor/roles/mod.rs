@@ -122,7 +122,7 @@ pub struct Settings {
     pub runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
     /// The dynamic Conn Server ("Station") identity persisted under `<state>/conn-server.json` after a
     /// successful install, or staged in memory during `app-dev` converge. `None` installs no Station:
-    /// there is no embedded fallback, so a new Instance fails with `conn.station_release_missing`.
+    /// there is no embedded fallback, so a new Instance fails with `conn.conn_server_release_missing`.
     pub station: Option<orbit_proto::station::StationIdentity>,
     /// Ephemeral presigned HTTPS download URL for [`Self::station`]. Held in memory only, never
     /// persisted to disk, and redacted in `Debug`.

@@ -24,37 +24,37 @@ use crate::{
 
 pub(super) fn routes(route: &mut super::Api<'_>) {
     route.get(
-        "gateway:agent-asset:pin",
-        "/gateway/agent-assets/{commit}",
+        "hub:agent-asset:pin",
+        "/hub/agent-assets/{commit}",
         release::agent_assets::pin,
     );
-    route.http_only("gateway:agent-asset:pin");
-    route.get("gateway:release:list", "/gateway/releases", list);
-    route.get("gateway:release:show", "/gateway/releases/{release}", show);
-    route.post("gateway:release:deploy", "/gateway/releases", deploy);
+    route.http_only("hub:agent-asset:pin");
+    route.get("hub:release:list", "/hub/releases", list);
+    route.get("hub:release:show", "/hub/releases/{release}", show);
+    route.post("hub:release:deploy", "/hub/releases", deploy);
     route.post(
-        "gateway:release:rollback",
-        "/gateway/releases/{release}/rollback",
+        "hub:release:rollback",
+        "/hub/releases/{release}/rollback",
         rollback,
     );
     route.get(
-        "gateway:auto-release:status",
-        "/gateway/release-automation",
+        "hub:auto-release:status",
+        "/hub/release-automation",
         automation_status,
     );
     route.post(
-        "gateway:auto-release:enable",
-        "/gateway/release-automation/enable",
+        "hub:auto-release:enable",
+        "/hub/release-automation/enable",
         enable,
     );
     route.post(
-        "gateway:auto-release:disable",
-        "/gateway/release-automation/disable",
+        "hub:auto-release:disable",
+        "/hub/release-automation/disable",
         disable,
     );
     route.post(
-        "gateway:auto-release:resume",
-        "/gateway/release-automation/resume",
+        "hub:auto-release:resume",
+        "/hub/release-automation/resume",
         resume,
     );
 }
@@ -116,7 +116,7 @@ async fn change_automation(request_id: &RequestId, change: Change) -> ApiResult<
         .await?
         .ok_or_else(|| {
             ApiError::conflict(
-                "gateway.release_not_paused",
+                "hub.release_not_paused",
                 "Automatic Gateway releases are not paused.",
             )
         })?
@@ -173,7 +173,7 @@ async fn show(
     let rec = rec.ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
-            "gateway.release_not_found",
+            "hub.release_not_found",
             "No release record matches the selector.",
         )
     })?;
@@ -198,7 +198,7 @@ async fn deploy(
     if !is_hex(&body.commit, 40) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "gateway.release_commit_invalid",
+            "hub.release_commit_invalid",
             "The commit must be a full 40-character lowercase Git SHA.",
         ));
     }
@@ -263,7 +263,7 @@ async fn admit(
     let guard = async || {
         if records::active().await? {
             return Err(ApiError::conflict(
-                "gateway.release_in_progress",
+                "hub.release_in_progress",
                 "Another Gateway release is queued or running.",
             ));
         }
@@ -287,13 +287,13 @@ async fn admit(
             else {
                 return Err(ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "gateway.release_source_unavailable",
+                    "hub.release_source_unavailable",
                     "Could not check Gateway publication. Retry when GitHub is available.",
                 ));
             };
             if !published {
                 return Err(ApiError::conflict(
-                    "gateway.release_not_ready",
+                    "hub.release_not_ready",
                     "The Gateway binary or checksum is missing. Retry once both are published for this commit.",
                 ).with_details(json!({"retryable": true})));
             }
@@ -360,28 +360,28 @@ impl Admitted {
 fn invalid_id(message: &'static str) -> ApiError {
     ApiError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
-        "gateway.release_id_invalid",
+        "hub.release_id_invalid",
         message,
     )
 }
 
 fn not_adopted() -> ApiError {
     ApiError::conflict(
-        "gateway.release_not_adopted",
+        "hub.release_not_adopted",
         "The Gateway is not running from a managed release.",
     )
 }
 
 fn not_prepared() -> ApiError {
     ApiError::conflict(
-        "gateway.release_not_prepared",
+        "hub.release_not_prepared",
         "The requested release is not the previous kept release, or its requested backup is unavailable.",
     )
 }
 
 fn already_current() -> ApiError {
     ApiError::conflict(
-        "gateway.release_already_current",
+        "hub.release_already_current",
         "The release is already current.",
     )
 }
@@ -393,7 +393,7 @@ mod tests {
     use super::*;
     use crate::api::tests::{GatewayRequests, SERVING_NODE, record_serving};
 
-    const PATH: &str = "/api/v1/gateway/releases";
+    const PATH: &str = "/api/v1/hub/releases";
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const PREVIOUS: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
@@ -455,12 +455,12 @@ mod tests {
         };
         let unavailable = deploy().await.err().unwrap();
         assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(unavailable.code, "gateway.release_source_unavailable");
+        assert_eq!(unavailable.code, "hub.release_source_unavailable");
         for phase in [1, 2] {
             upload.store(phase, Ordering::Relaxed);
             let missing = deploy().await.err().unwrap();
             assert_eq!(missing.status(), StatusCode::CONFLICT);
-            assert_eq!(missing.code, "gateway.release_not_ready");
+            assert_eq!(missing.code, "hub.release_not_ready");
             assert_eq!(missing.body()["error"]["details"]["retryable"], true);
         }
         assert!(records::list().await.unwrap().is_empty());
@@ -472,7 +472,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        app.get("/api/v1/gateway/release-automation")
+        app.get("/api/v1/hub/release-automation")
             .await
             .assert_json_path("data.paused", false);
 
@@ -497,17 +497,14 @@ mod tests {
             crate::github::GitHubError::Invalid("release asset checksum")
         );
         let failure =
-            release::ResultRecord::failed("gateway.release_prepare_failed", error.to_string());
+            release::ResultRecord::failed("hub.release_prepare_failed", error.to_string());
         release::finish_gateway_release(&mut op, Ok(json!(failure)))
             .await
             .unwrap();
         upload.store(1, Ordering::Relaxed);
-        assert_eq!(
-            deploy().await.err().unwrap().code,
-            "gateway.release_not_ready"
-        );
+        assert_eq!(deploy().await.err().unwrap().code, "hub.release_not_ready");
         assert_eq!(records::list().await.unwrap().len(), 1);
-        app.get("/api/v1/gateway/release-automation")
+        app.get("/api/v1/hub/release-automation")
             .await
             .assert_json_path("data.pause.reason", "release_failed")
             .assert_json_path("data.pause.record", record.id);
@@ -515,7 +512,7 @@ mod tests {
 
     #[laravel::test(app = crate::app::testing)]
     async fn rollback_pause_survives_enable_and_disable_until_resume(app: laravel::Application) {
-        const AUTOMATION: &str = "/api/v1/gateway/release-automation";
+        const AUTOMATION: &str = "/api/v1/hub/release-automation";
         record_serving().await;
         app.get(AUTOMATION)
             .await
@@ -564,10 +561,10 @@ mod tests {
         app.post(format!("{AUTOMATION}/resume"))
             .await
             .assert_status(StatusCode::CONFLICT)
-            .assert_json_path("error.code", "gateway.release_not_paused");
+            .assert_json_path("error.code", "hub.release_not_paused");
         let activity = crate::db::activities::list(
             &crate::db::activities::Filter {
-                command: Some("gateway:auto-release:resume"),
+                command: Some("hub:auto-release:resume"),
                 ..Default::default()
             },
             3,
@@ -586,15 +583,15 @@ mod tests {
             .json(json!({"commit": "short"}))
             .await
             .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
-            .assert_json_path("error.code", "gateway.release_commit_invalid");
+            .assert_json_path("error.code", "hub.release_commit_invalid");
         app.get(format!("{PATH}/invalid"))
             .await
             .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
-            .assert_json_path("error.code", "gateway.release_id_invalid");
+            .assert_json_path("error.code", "hub.release_id_invalid");
         app.get(format!("{PATH}/1"))
             .await
             .assert_not_found()
-            .assert_json_path("error.code", "gateway.release_not_found");
+            .assert_json_path("error.code", "hub.release_not_found");
 
         let (op, record) = records::admit(
             SERVING_NODE,
@@ -611,12 +608,12 @@ mod tests {
             .json(json!({"commit": SHA}))
             .await
             .assert_status(StatusCode::CONFLICT)
-            .assert_json_path("error.code", "gateway.release_in_progress");
+            .assert_json_path("error.code", "hub.release_in_progress");
         app.post(format!("{PATH}/{}/rollback", release_id(PREVIOUS)))
             .json(json!({}))
             .await
             .assert_status(StatusCode::CONFLICT)
-            .assert_json_path("error.code", "gateway.release_in_progress");
+            .assert_json_path("error.code", "hub.release_in_progress");
 
         for selector in [record.id.to_string(), "0123456".into()] {
             let response = app.get(format!("{PATH}/{selector}")).await;

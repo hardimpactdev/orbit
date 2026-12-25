@@ -19,7 +19,7 @@ sequenceDiagram
   %%> - WireGuard peer identity and node access (`403`) and the node exists (`404 not_found`)
   %%> - `tool_ids` is not empty and names Tools of this node (`422 validation_failed`)
   %%> - no named Tool is there only for Simulators that are off (`422 tool.scope_invalid`)
-  %%> - a named agent Tool has a pinned version (`422 tool.release_invalid`); on macOS a selected `agent` Tool must match a verified retained signed `darwin-arm64` pin (`422 tool.release_invalid`, `409 gateway.agent_asset_not_ready`, `502 gateway.agent_asset_unavailable`, `503 gateway.agent_assets_disabled`)
+  %%> - a named agent Tool has a pinned version (`422 tool.release_invalid`); on macOS a selected `agent` Tool must match a verified retained signed `darwin-arm64` pin (`422 tool.release_invalid`, `409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, `503 hub.agent_assets_disabled`)
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500 · 502 · 503

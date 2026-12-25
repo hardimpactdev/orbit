@@ -213,8 +213,8 @@ impl Site {
         if let Some(auth) = &self.authorization
             && (self.publication != Publication::Private
                 || self.instance().is_some()
-                || auth.gateway.ip().is_unspecified()
-                || auth.gateway.port() == 0
+                || auth.hub.ip().is_unspecified()
+                || auth.hub.port() == 0
                 || !auth.path.starts_with("/api/v1/")
                 || !auth
                     .path

@@ -32,9 +32,9 @@ You can connect a GitHub App to a Gateway in two ways: register a new App throug
 
 ### Register a new App
 
-1. Call [`github:app:install`](/api/github/app-install) (HTTP or MCP `github-app-install`) with an optional `name` (default `orbit`), optional organization `owner`, `gateway_url` (defaults to the request `Host` + `X-Forwarded-Proto`; required over MCP), and optional HTTPS `webhook_url`.
+1. Call [`github:app:install`](/api/github/app-install) (HTTP or MCP `github-app-install`) with an optional `name` (default `orbit`), optional organization `owner`, `hub_url` (defaults to the request `Host` + `X-Forwarded-Proto`; required over MCP), and optional HTTPS `webhook_url`.
 2. The Gateway generates a 64-character random `state`, stores only its SHA-256 digest with a 1-hour expiry, and returns `step: "register"` with a link to [`github:app:register`](/api/github/app-register).
-3. Open that URL in a browser that can reach `gateway_url`. The page renders an auto-submitting form (`Cache-Control: no-store`, `Referrer-Policy: no-referrer`) that posts the App manifest to GitHub.
+3. Open that URL in a browser that can reach `hub_url`. The page renders an auto-submitting form (`Cache-Control: no-store`, `Referrer-Policy: no-referrer`) that posts the App manifest to GitHub.
 4. After you confirm on GitHub, GitHub redirects your browser to [`github:app:callback`](/api/github/app-callback) with `state` and a one-time `code`. The Gateway consumes the pending registration once, exchanges `code` directly with GitHub, encrypts the private key and optional webhook secret, and returns the registered App's public state.
 5. Call [`github:app:install`](/api/github/app-install) again. Because the Gateway now owns an App, it returns `step: "install"` with the App's GitHub installation page (`https://github.com/apps/{slug}/installations/new`) and any previously observed accounts. Choose the accounts and repositories in your browser, then run [`github:app:sync`](/api/github/app-sync) (or rely on the webhook).
 

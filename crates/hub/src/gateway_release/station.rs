@@ -60,8 +60,8 @@ pub(crate) const STATION_FLOOR_COMMIT: &str = "a89625ca6d5dfee7b1d223e574b3644ee
 /// Presigned GET URL validity window minted at `node.converge` dispatch time (35 minutes).
 pub(crate) const STATION_PRESIGN_TTL_SECS: u64 = 35 * 60;
 
-const AUDIT_COMMAND: &str = "gateway:station-delivery:sync";
-const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+const AUDIT_COMMAND: &str = "hub:station-delivery:sync";
+const AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 
 /// Upper bound on tar entries inspected during Hub sanity verification.
 const MAX_ARCHIVE_INSPECT_ENTRIES: usize = 100_000;
@@ -254,7 +254,7 @@ async fn station_meets_floor(
 
 fn below_floor_message(commit: &str) -> String {
     format!(
-        "station.below_floor: refusing to pin or roll back to Linux Station {commit}: it is not {STATION_FLOOR_COMMIT} \
+        "conn_server.below_floor: refusing to pin or roll back to Linux Station {commit}: it is not {STATION_FLOOR_COMMIT} \
          (the reader-capable Station floor) or a descendant of it on main"
     )
 }
@@ -389,19 +389,19 @@ impl StationPinError {
     /// Stable machine-readable code for this outcome.
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::StorageUnconfigured => "station.storage_unconfigured",
-            Self::NotPublished => "station.not_published",
-            Self::InvalidPublication(_) => "station.invalid_publication",
-            Self::BelowFloor(_) => "station.below_floor",
-            Self::FloorUnverified(_) => "station.floor_unverified",
-            Self::Failed(_) => "station.pin_failed",
+            Self::StorageUnconfigured => "conn_server.storage_unconfigured",
+            Self::NotPublished => "conn_server.not_published",
+            Self::InvalidPublication(_) => "conn_server.invalid_publication",
+            Self::BelowFloor(_) => "conn_server.below_floor",
+            Self::FloorUnverified(_) => "conn_server.floor_unverified",
+            Self::Failed(_) => "conn_server.pin_failed",
         }
     }
 
     /// Whether Gateway simply has no verified, floor-satisfying Linux Station release to offer, as
     /// opposed to a fault reading or signing one. The converge then carries no `station`: existing
     /// Instances keep their installed Station and a new Instance fails with
-    /// `conn.station_release_missing`.
+    /// `conn.conn_server_release_missing`.
     pub(crate) fn is_unavailable(&self) -> bool {
         matches!(
             self,
@@ -417,22 +417,22 @@ impl std::fmt::Display for StationPinError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::StorageUnconfigured => f.write_str(
-                "station.storage_unconfigured: UpCloud S3 release artifact storage is not configured, so Gateway has no verified Linux Station release",
+                "conn_server.storage_unconfigured: UpCloud S3 release artifact storage is not configured, so Gateway has no verified Linux Station release",
             ),
             Self::NotPublished => f.write_str(
-                "station.not_published: no Linux Station release has been published to S3 yet",
+                "conn_server.not_published: no Linux Station release has been published to S3 yet",
             ),
             Self::InvalidPublication(revision) => write!(
                 f,
-                "station.invalid_publication: active Linux Station publication {revision} is invalid"
+                "conn_server.invalid_publication: active Linux Station publication {revision} is invalid"
             ),
             Self::BelowFloor(commit) => f.write_str(&below_floor_message(commit)),
             Self::FloorUnverified(commit) => write!(
                 f,
-                "station.floor_unverified: Linux Station {commit} is not yet verified to be at or above the \
+                "conn_server.floor_unverified: Linux Station {commit} is not yet verified to be at or above the \
                  reader-capable Station floor {STATION_FLOOR_COMMIT}"
             ),
-            Self::Failed(message) => write!(f, "station.pin_failed: {message}"),
+            Self::Failed(message) => write!(f, "conn_server.pin_failed: {message}"),
         }
     }
 }
@@ -1032,7 +1032,7 @@ async fn publish_and_prune_linux_station(
 /// `meets_floor` answers whether a commit is [`STATION_FLOOR_COMMIT`] or descends from it on
 /// `main`. A discovered candidate below the floor is never mirrored, and an active publication
 /// below the floor (a rollback past it) is never promoted: both are refused with
-/// `station.below_floor`.
+/// `conn_server.below_floor`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reconcile_with<F1, F2, F3, F4, F5, Fut1, Fut2, Fut3, Fut4, Fut5>(
     gateway: &AppState,
@@ -1082,7 +1082,7 @@ where
                     record_sync_audit(
                         &commit,
                         "failed",
-                        Some("station.below_floor"),
+                        Some("conn_server.below_floor"),
                         Some(&message),
                         json!({"stage": "mirror", "floor": STATION_FLOOR_COMMIT}),
                     )
@@ -1092,7 +1092,7 @@ where
                 }
                 Err(err) => {
                     report.errors.push(format!(
-                        "station.floor_unverified: check Linux Station {commit} against floor {STATION_FLOOR_COMMIT}: {err}"
+                        "conn_server.floor_unverified: check Linux Station {commit} against floor {STATION_FLOOR_COMMIT}: {err}"
                     ));
                     merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
                     None
@@ -1124,7 +1124,7 @@ where
                 record_sync_audit(
                     &commit,
                     "failed",
-                    Some("station.sync_failed"),
+                    Some("conn_server.sync_failed"),
                     Some(&err),
                     json!({"stage": "mirror"}),
                 )
@@ -1157,7 +1157,7 @@ where
             record_sync_audit(
                 &identity.commit,
                 "failed",
-                Some("station.below_floor"),
+                Some("conn_server.below_floor"),
                 Some(&message),
                 json!({"stage": "promote", "floor": STATION_FLOOR_COMMIT}),
             )
@@ -1168,7 +1168,7 @@ where
         }
         Err(err) => {
             report.errors.push(format!(
-                "station.floor_unverified: refusing to promote Linux Station {} until it is verified against floor {STATION_FLOOR_COMMIT}: {err}",
+                "conn_server.floor_unverified: refusing to promote Linux Station {} until it is verified against floor {STATION_FLOOR_COMMIT}: {err}",
                 identity.commit
             ));
             report.promotion_refused = true;
@@ -1199,14 +1199,14 @@ where
     }
     if !unfetchable.is_empty() {
         let message = format!(
-            "station.retention_unverified: refusing to promote Linux Station {}: {}",
+            "conn_server.retention_unverified: refusing to promote Linux Station {}: {}",
             identity.commit,
             unfetchable.join("; ")
         );
         record_sync_audit(
             &identity.commit,
             "failed",
-            Some("station.retention_unverified"),
+            Some("conn_server.retention_unverified"),
             Some(&message),
             json!({"stage": "promote", "unfetchable": unfetchable.len()}),
         )
@@ -1940,7 +1940,7 @@ pub(super) mod tests {
                     "roles": {
                         "app-dev": {
                             "status": "failed",
-                            "error_code": "station.download_failed",
+                            "error_code": "conn_server.download_failed",
                             "error": "simulated station fetch error",
                         }
                     }
@@ -3028,7 +3028,7 @@ pub(super) mod tests {
             .await
             .expect_err("unconfigured S3 storage must not mint a pin");
         assert_eq!(err, StationPinError::StorageUnconfigured);
-        assert_eq!(err.code(), "station.storage_unconfigured");
+        assert_eq!(err.code(), "conn_server.storage_unconfigured");
         assert!(err.is_unavailable());
         assert!(
             err.to_string().contains("not configured"),
@@ -3043,7 +3043,7 @@ pub(super) mod tests {
             .await
             .expect_err("no publication must not mint a pin");
         assert_eq!(err, StationPinError::NotPublished);
-        assert_eq!(err.code(), "station.not_published");
+        assert_eq!(err.code(), "conn_server.not_published");
         assert!(err.is_unavailable());
     }
 
@@ -3151,7 +3151,7 @@ pub(super) mod tests {
             report
                 .errors
                 .iter()
-                .any(|e| e.starts_with("station.retention_unverified") && e.contains(&carried)),
+                .any(|e| e.starts_with("conn_server.retention_unverified") && e.contains(&carried)),
             "{:?}",
             report.errors
         );
@@ -3172,7 +3172,7 @@ pub(super) mod tests {
 
         // The refusal is audited with a named code.
         let audited = db::sql(
-            "SELECT COUNT(*) FROM activities WHERE error_code = 'station.retention_unverified'",
+            "SELECT COUNT(*) FROM activities WHERE error_code = 'conn_server.retention_unverified'",
         )
         .unwrap()
         .select_one()
@@ -3234,11 +3234,11 @@ pub(super) mod tests {
         for (err, code) in [
             (
                 StationPinError::BelowFloor(below.clone()),
-                "station.below_floor",
+                "conn_server.below_floor",
             ),
             (
                 StationPinError::FloorUnverified(unknown.clone()),
-                "station.floor_unverified",
+                "conn_server.floor_unverified",
             ),
         ] {
             assert_eq!(err.code(), code);
@@ -3273,7 +3273,7 @@ pub(super) mod tests {
         .await
         .expect_err("a Station below the floor must not be pinned");
         assert_eq!(err, StationPinError::BelowFloor(below.clone()));
-        assert_eq!(err.code(), "station.below_floor");
+        assert_eq!(err.code(), "conn_server.below_floor");
 
         // A release at or above the floor is pinned.
         let above = commit_sha(0x63);
@@ -3335,10 +3335,9 @@ pub(super) mod tests {
         assert!(report.admitted_operations.is_empty(), "{report:?}");
         for commit in [&candidate, &rollback] {
             assert!(
-                report
-                    .errors
-                    .iter()
-                    .any(|e| e.starts_with("station.below_floor") && e.contains(commit.as_str())),
+                report.errors.iter().any(
+                    |e| e.starts_with("conn_server.below_floor") && e.contains(commit.as_str())
+                ),
                 "{:?}",
                 report.errors
             );
@@ -3348,7 +3347,7 @@ pub(super) mod tests {
             "no converge may roll a node back below the floor"
         );
         let audited =
-            db::sql("SELECT COUNT(*) FROM activities WHERE error_code = 'station.below_floor'")
+            db::sql("SELECT COUNT(*) FROM activities WHERE error_code = 'conn_server.below_floor'")
                 .unwrap()
                 .select_one()
                 .await
@@ -3387,7 +3386,7 @@ pub(super) mod tests {
             report
                 .errors
                 .iter()
-                .any(|e| e.starts_with("station.floor_unverified") && e.contains(&unverified)),
+                .any(|e| e.starts_with("conn_server.floor_unverified") && e.contains(&unverified)),
             "{:?}",
             report.errors
         );

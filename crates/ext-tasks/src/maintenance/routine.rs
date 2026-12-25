@@ -138,7 +138,7 @@ fn drafts(
             if line.len() > MAX_FINDINGS_BYTES {
                 return Err(Refusal::new(
                     422,
-                    "factory.finding_too_large",
+                    "task.finding_too_large",
                     "An observed dependency finding exceeds the maintenance brief limit.",
                 ));
             }
@@ -337,7 +337,7 @@ mod tests {
         let huge = update(Ecosystem::Cargo, &"x".repeat(MAX_FINDINGS_BYTES));
         let refusal = super::drafts(COMMIT, vec![huge], Vec::new()).unwrap_err();
         assert_eq!(refusal.status, 422);
-        assert_eq!(refusal.code, "factory.finding_too_large");
+        assert_eq!(refusal.code, "task.finding_too_large");
 
         // An oversized finding after one that fits is refused too, never dropped from the round.
         let fits = update(Ecosystem::Cargo, "a-small");
@@ -347,6 +347,6 @@ mod tests {
         );
         let refusal = super::drafts(COMMIT, vec![fits, huge], Vec::new()).unwrap_err();
         assert_eq!(refusal.status, 422);
-        assert_eq!(refusal.code, "factory.finding_too_large");
+        assert_eq!(refusal.code, "task.finding_too_large");
     }
 }

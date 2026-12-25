@@ -46,7 +46,7 @@ A top-level task’s read adds `delivery_revisions`, each revision Orbit publish
 
 ## Task instance state
 
-A top-level task's `hub` reports four facts that change independently: the task's lifecycle `status`, the task instance's `power` (`awake`, `asleep` or `unknown`), its `setup` (`ready`, `not_ready` or `unknown`), and `station` (`usable`, `unavailable` or `unknown`). `hub.instance_state` adds one value that tells the task instance's situation apart, including a wake in progress:
+A top-level task's `hub` reports four facts that change independently: the task's lifecycle `status`, the task instance's `power` (`awake`, `asleep` or `unknown`), its `setup` (`ready`, `not_ready` or `unknown`), and `conn_server` (`usable`, `unavailable` or `unknown`). `station` is deprecated: it repeats `conn_server` for Conn apps installed before the rename. `hub.instance_state` adds one value that tells the task instance's situation apart, including a wake in progress:
 
 | `instance_state` | Meaning |
 | --- | --- |
@@ -54,7 +54,7 @@ A top-level task's `hub` reports four facts that change independently: the task'
 | `creating` | The task reserved its task instance, and creation has not finished. This also covers the short time after the restricted copy exists in the Project under the task's reserved name and before the Gateway records it on the task. |
 | `asleep` | The task instance is active and asleep, and no wake is requested or running. |
 | `waking` | A wake of the task instance is requested or running, whether a step that needs it or [`task:wake`](/api/task/wake) asked for it. |
-| `awake` | The task instance is active and awake. It can still be waiting for setup or Station. |
+| `awake` | The task instance is active and awake. It can still be waiting for setup or Conn Server. |
 | `failed` | Creating the task instance failed. |
 | `removing` | The task instance is being destroyed. |
 | `missing` | The task's binding names an Instance that no longer exists. |
@@ -66,7 +66,7 @@ A top-level task's `hub` reports four facts that change independently: the task'
 
 `hub.instance_id` names the verified task instance that `hub.instance_state` describes: the Instance the task holds, checked against the task's binding (same Project, node and name, a restricted copy, not a production Instance). Send it as `instance_id` to [`task:wake`](/api/task/wake).
 
-`hub.instance_id` is `null` when no task instance is verified: for `unassigned`, `missing` and `unknown`, and when the caller lacks Gateway access. It is also `null` while a restricted copy exists under the task's reserved name but the Gateway has not recorded it on the task yet. That copy reports `creating` (or `failed` or `removing`, as its own status says) and grants nothing: `power`, `setup` and `station` stay `unknown`, no `wake` action is offered, and `task:wake` refuses it with `409 tasks.instance_unavailable`. Reading it still sends nothing to the node and opens no session.
+`hub.instance_id` is `null` when no task instance is verified: for `unassigned`, `missing` and `unknown`, and when the caller lacks Gateway access. It is also `null` while a restricted copy exists under the task's reserved name but the Gateway has not recorded it on the task yet. That copy reports `creating` (or `failed` or `removing`, as its own status says) and grants nothing: `power`, `setup` and `conn_server` stay `unknown`, no `wake` action is offered, and `task:wake` refuses it with `409 tasks.instance_unavailable`. Reading it still sends nothing to the node and opens no session.
 
 ## Delivery revisions
 

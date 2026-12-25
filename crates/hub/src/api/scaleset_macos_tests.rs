@@ -2747,7 +2747,7 @@ async fn independent_cancellation_fenced_prestart_clears_slot_while_timeout_quar
             AssignmentPhase::Cleaned,
             "proven CancelOrderReply::Fenced pre-start must clean slot without quarantine"
         );
-        assert!(rec_a_after.technician_cleanup_verified);
+        assert!(rec_a_after.agent_cleanup_verified);
         assert!(rec_a_after.hub_cleanup_verified);
 
         // Waiting C immediately claims A's freed slot while sibling B stays unaffected!
@@ -2806,7 +2806,7 @@ async fn independent_cancellation_fenced_prestart_clears_slot_while_timeout_quar
             AssignmentPhase::Quarantined,
             "lost/timed-out order reply must NEVER be treated as FencedPreStart"
         );
-        assert!(!rec_c_after.technician_cleanup_verified);
+        assert!(!rec_c_after.agent_cleanup_verified);
         assert_operations_hold_none_of(&all_canaries()).await;
     })
     .await;
@@ -3460,7 +3460,7 @@ async fn lost_reply_and_mismatched_cleanup_evidence_quarantine_only_affected_slo
             .unwrap();
         assert_eq!(rec_a_after.phase, AssignmentPhase::Quarantined);
         assert!(rec_a_after.hub_cleanup_verified);
-        assert!(!rec_a_after.technician_cleanup_verified);
+        assert!(!rec_a_after.agent_cleanup_verified);
 
         // Concurrent sibling B finishes cleanly on slot 1!
         {
@@ -3532,7 +3532,7 @@ async fn lost_reply_and_mismatched_cleanup_evidence_quarantine_only_affected_slo
             .unwrap()
             .unwrap();
         assert_eq!(rec_c_after.phase, AssignmentPhase::Quarantined);
-        assert!(!rec_c_after.technician_cleanup_verified);
+        assert!(!rec_c_after.agent_cleanup_verified);
         let occ_end = mdb::host_slot_occupancy(MACOS_NATIVE_NODE).await.unwrap();
         assert_eq!(occ_end.quarantined_slots, 2);
         assert_eq!(occ_end.free_slot, None);
@@ -3838,7 +3838,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
         let rec_b = mdb::get_assignment(op_b_id).await.unwrap().unwrap();
         assert_eq!(rec_b.phase, AssignmentPhase::Quarantined);
         assert!(!rec_b.hub_cleanup_verified);
-        assert!(!rec_b.technician_cleanup_verified);
+        assert!(!rec_b.agent_cleanup_verified);
         assert_eq!(
             mdb::get_set(set_b_uuid).await.unwrap().unwrap().phase,
             SetPhase::Quarantined
@@ -3925,7 +3925,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["error"]["code"], "ci.scaleset_quarantined");
             let blocked = mdb::get_assignment(op_b_id).await.unwrap().unwrap();
-            assert!(!blocked.technician_cleanup_verified);
+            assert!(!blocked.agent_cleanup_verified);
             assert_eq!(blocked.phase, AssignmentPhase::Quarantined);
         }
         agent.restore_receipt(
@@ -3988,7 +3988,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
         );
         assert!(agent.resent().contains(&order_b));
         let cleaned = mdb::get_assignment(op_b_id).await.unwrap().unwrap();
-        assert!(cleaned.technician_cleanup_verified && cleaned.hub_cleanup_verified);
+        assert!(cleaned.agent_cleanup_verified && cleaned.hub_cleanup_verified);
         let original = finished_within(&s, &op_b_id.to_string(), Duration::from_secs(10)).await;
         assert_eq!(original["error_code"], "scaleset.quarantined");
         {

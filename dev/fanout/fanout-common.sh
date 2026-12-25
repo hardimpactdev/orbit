@@ -348,7 +348,7 @@ GATEWAY_HEALTH_SH='set -e; url=$1
 h=$(curl -sS --noproxy "*" -m 5 -o /dev/null -w "%{http_code}" "$url/health") || h=none
 [ "$h" = 200 ] || { echo "health $h"; exit 1; }
 [ "$2" != boot ] || { echo "health 200"; exit 0; }
-s=$(curl -fsS --noproxy "*" -m 5 "$url/api/v1/gateway/status") || { echo "status unreachable"; exit 1; }
+s=$(curl -fsS --noproxy "*" -m 5 "$url/api/v1/hub/status") || { echo "status unreachable"; exit 1; }
 printf "%s" "$s" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"data\"]; ok=d.get(\"database_ok\") and d.get(\"nats_connected\"); print(\"health 200, database_ok %s, nats_connected %s, version %s\" % (d.get(\"database_ok\"), d.get(\"nats_connected\"), d.get(\"version\"))); sys.exit(0 if ok else 1)"'
 gateway_health() { ig "$1" "$INNER_GATEWAY" bash -c "$GATEWAY_HEALTH_SH" health "$GATEWAY_URL" "${2:-ready}"; }
 

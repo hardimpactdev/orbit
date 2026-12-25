@@ -197,7 +197,7 @@ cases:
   - id: project-nested-fleet-validate-set-and-clear
     batch: fresh-fleet
     covers: [nested-fleet, validation]
-    summary: PATCH /projects/{project} takes nested_fleet as null or {api, nodes, gateway, inner_size, memory, swap}, refuses anything else with 422 validation.failed, shows it on the Project, and clears it with null while the Project has no Instances, with no Operation.
+    summary: PATCH /projects/{project} takes nested_fleet as null or {api, nodes, hub, inner_size, memory, swap}, refuses anything else with 422 validation.failed, shows it on the Project, and clears it with null while the Project has no Instances, with no Operation.
     act:
       - api:
           method: POST
@@ -244,7 +244,7 @@ cases:
             request: none
             json:
               - {path: data.nested_fleet.nodes, equals: [app-dev, app-prod]}
-              - {path: data.nested_fleet.gateway, equals: gateway}
+              - {path: data.nested_fleet.hub, equals: gateway}
               - {path: data.nested_fleet.memory, equals: 32GiB}
       - api:
           method: PATCH

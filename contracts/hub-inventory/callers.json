@@ -220,7 +220,7 @@
     {"consumer": "Orbit macOS app (OrbitCore)", "file": "apps/macos/Sources/OrbitCore/AgentClient.swift", "site": {"kind": "literal", "method": "POST", "shape": "/api/v1/nodes/whoami/enroll"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "Orbit macOS app (OrbitCore)", "file": "apps/macos/Sources/Orbit/OnboardingView.swift", "site": {"kind": "literal", "method": "?", "shape": "/api/v1/nodes/whoami", "count": 1}, "status": "not-a-call", "owner": "Orbit macOS app", "note": "an onboarding message"},
     {"consumer": "orbit-agent nested fleet (inner Gateway)", "file": "crates/agent/src/executor/instance/fleet.rs", "site": {"kind": "literal", "method": "?", "shape": "/api/v1/{}", "count": 1}, "status": "transport", "owner": "orbit-agent", "scope": "local", "note": "api_get joins a path to the nested fleet's inner Gateway"},
-    {"consumer": "orbit-agent nested fleet (inner Gateway)", "file": "crates/agent/src/executor/instance/fleet.rs", "site": {"kind": "relative", "method": "GET", "shape": "/api/v1/gateway/status"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)", "scope": "local"},
+    {"consumer": "orbit-agent nested fleet (inner Gateway)", "file": "crates/agent/src/executor/instance/fleet.rs", "site": {"kind": "relative", "method": "GET", "shape": "/api/v1/hub/status"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)", "scope": "local"},
     {"consumer": "orbit-agent nested fleet (inner Gateway)", "file": "crates/agent/src/executor/instance/fleet.rs", "site": {"kind": "relative", "method": "GET", "shape": "/api/v1/nodes/{}", "count": 2}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)", "scope": "local"}
   ],
   "unsupported": [

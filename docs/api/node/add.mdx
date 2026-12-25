@@ -88,7 +88,7 @@ Managed Linux node example:
 | `409` | `node.wireguard_ip_taken` | Another node uses the WireGuard address. |
 | `409` | `operation.target_busy` | Another node lifecycle, role, or converge Operation already holds this node. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.add` request. |
-| `422` | `node.role_conflict` | Two requested roles cannot share a node (`Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`, `nats`) is already assigned to another node (`Role [<role>] is already assigned to node [<holder>].`). |
+| `422` | `node.role_conflict` | Two requested roles cannot share a node (`Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`hub`, `vpn`, `websocket`, `nats`) is already assigned to another node (`Role [<role>] is already assigned to node [<holder>].`). |
 | `422` | `validation.failed` | `"The request data is invalid."` — `name`, `host`, `ssh_host_fingerprint`, SSH/port/login options, `instance_proxy`, `settings`, a role name, `Idempotency-Key`, unknown fields, or the JSON body is invalid (per-field messages in `error.details`). |
 | `502` | `node_access.revoke_failed` | Orbit could not revoke the previous identity while re-enrolling the node. Repeat the request to finish. |
 | `500` | `internal` | Internal database error. |

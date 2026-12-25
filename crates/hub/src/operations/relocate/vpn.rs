@@ -494,7 +494,7 @@ fn check_version(target: &db::Node, node: &db::Node) -> ApiResult<()> {
     match (&target.version, &node.version) {
         (Some(want), Some(have)) if want == have => Ok(()),
         _ => Err(refused(
-            "vpn.technician_incompatible",
+            "vpn.agent_incompatible",
             format!(
                 "Node {} runs Technician {} and the target {}; update them to one version first.",
                 node.name,

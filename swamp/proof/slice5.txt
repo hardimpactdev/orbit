@@ -5,8 +5,8 @@ database/server-create.cases.yaml
 firewall-rule/create.cases.yaml
 firewall-rule/destroy.cases.yaml
 firewall-rule/list.cases.yaml
-gateway/release-automation.cases.yaml
-gateway/release-deploy.cases.yaml
+hub/release-automation.cases.yaml
+hub/release-deploy.cases.yaml
 instance/mailpit-setup.cases.yaml
 node/converge.cases.yaml
 node/role-relocate.cases.yaml

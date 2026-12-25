@@ -37,7 +37,7 @@ sequenceDiagram
   %%> - `external_domains` holds at most 100 exact hostnames and `app_bundle_ids` at most 100 reverse-DNS bundle IDs, as `project:create` says; a wildcard, suffix rule, scheme, credentials, port, path, query or malformed value is refused under `<field>.<index>` (`422 validation.failed`), and another Project may declare the same value
   %%> - `egress_allow_domains` replaces the Project list with up to 256 lowercase hostnames of at most 253 characters each, optionally starting with `*.`. Keep first occurrences in order. An empty array clears it. Invalid input returns `422 validation.failed`.
   %%> - an invalid Tasks setting is refused: `task_check` and `task_runner` with `422 validation.failed`; a refusal saves nothing
-  %%> - `nested_fleet` is `null` or an object with `api` (the inner Gateway's `http://<private IPv4>:<port>`), `nodes` (1 to 15 inner node guests), optional `gateway` (its guest, default `gateway`), and optional `inner_size`, `memory` and `swap` (sizes such as `64GiB`), and nothing else (`422 validation.failed`); it names no command
+  %%> - `nested_fleet` is `null` or an object with `api` (the inner Gateway's `http://<private IPv4>:<port>`), `nodes` (1 to 15 inner node guests), optional `hub` (its guest, default `gateway`), and optional `inner_size`, `memory` and `swap` (sizes such as `64GiB`), and nothing else (`422 validation.failed`); it names no command
   %%> - `root` `.` (the checkout root) is allowed for a package type or `monorepo`; changing to another type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
   alt valid and unique
     %% not built yet: remote default-branch read on source change (type, source_access, slug, repository_url, default_branch, or root)

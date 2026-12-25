@@ -295,7 +295,7 @@ def main() -> int:
 
     # github:app:install -> register page -> callback.
     st, body, _, _ = gw.call("POST", "github/app/install", {"name": "Orbit Fixture", "owner": "acme",
-                                                            "gateway_url": args.api,
+                                                            "hub_url": args.api,
                                                             "webhook_url": "https://hooks.example/api/v1/github/webhook"})
     check("install starts a registration", st == 200 and body["data"]["step"] == "register", str(body))
     state = body["data"]["url"].split("state=", 1)[1]

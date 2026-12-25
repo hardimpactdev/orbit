@@ -21,7 +21,7 @@ sequenceDiagram
   %%> - `state` query parameter is non-empty and no App is stored yet
   %%> - compares `SHA-256(state)` in constant time against the pending registration and verifies it has not expired (1 hour)
   alt valid pending registration
-    G->>D: Read pending registration<br/>name · owner · gateway_url · webhook_url
+    G->>D: Read pending registration<br/>name · owner · hub_url · webhook_url
     %%> What it does:
     %%> - builds the App manifest JSON with seven permissions, `redirect_url`, and optional `hook_attributes` when `webhook_url` was set
     %%> - targets `https://github.com/settings/apps/new?state=…` or `https://github.com/organizations/{owner}/settings/apps/new?state=…`

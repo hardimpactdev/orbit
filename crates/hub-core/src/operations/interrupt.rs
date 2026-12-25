@@ -299,7 +299,7 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 db::scaleset::mark_quarantined(
                     op.id,
                     record.hub_cleanup_verified,
-                    record.technician_cleanup_verified,
+                    record.agent_cleanup_verified,
                     "Scale Set proof interrupted without verified cleanup (database restore or unresumable restart)",
                     now,
                 )
@@ -314,7 +314,7 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 db::scaleset_macos::mark_assignment_quarantined(
                     op.id,
                     record.hub_cleanup_verified,
-                    record.technician_cleanup_verified,
+                    record.agent_cleanup_verified,
                     reason,
                     now,
                 )

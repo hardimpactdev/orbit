@@ -96,7 +96,7 @@ cases:
     expect:
       - api:
           method: GET
-          path: gateway/status
+          path: hub/status
           expect:
             status: 200
             json:

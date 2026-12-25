@@ -135,18 +135,18 @@
             ]
           },
           {
-            "group": "Gateway",
+            "group": "Hub",
             "pages": [
-              "api/gateway/status",
-              "api/gateway/openapi",
-              "api/gateway/release-list",
-              "api/gateway/release-deploy",
-              "api/gateway/release-show",
-              "api/gateway/release-rollback",
-              "api/gateway/auto-release-status",
-              "api/gateway/auto-release-enable",
-              "api/gateway/auto-release-disable",
-              "api/gateway/auto-release-resume"
+              "api/hub/status",
+              "api/hub/openapi",
+              "api/hub/release-list",
+              "api/hub/release-deploy",
+              "api/hub/release-show",
+              "api/hub/release-rollback",
+              "api/hub/auto-release-status",
+              "api/hub/auto-release-enable",
+              "api/hub/auto-release-disable",
+              "api/hub/auto-release-resume"
             ]
           },
           {
@@ -503,18 +503,13 @@
               "api/task/wake",
               "api/task/agent-list",
               "api/model-price/list",
-              "api/model-price/create"
-            ]
-          },
-          {
-            "group": "Factory",
-            "pages": [
-              "api/factory/task-insights",
-              "api/factory/ci-runners",
-              "api/factory/ci-runners-reconcile",
-              "api/factory/project-dependencies-show",
-              "api/factory/instance-dependencies-show",
-              "api/factory/metrics-task-insights"
+              "api/model-price/create",
+              "api/task/task-insights",
+              "api/task/ci-runners",
+              "api/task/ci-runners-reconcile",
+              "api/task/project-dependencies-show",
+              "api/task/instance-dependencies-show",
+              "api/task/metrics-task-insights"
             ]
           },
           {

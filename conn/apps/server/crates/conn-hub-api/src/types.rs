@@ -297,18 +297,18 @@ pub struct ErrorResponseError {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct NestedFleet {
-    ///The inner Gateway's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.
+    ///The inner Hub's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.
     pub api: ::std::string::String,
-    ///The inner Gateway's guest.
-    #[serde(default = "defaults::nested_fleet_gateway")]
-    pub gateway: ::std::string::String,
+    ///The inner Hub's guest.
+    #[serde(default = "defaults::nested_fleet_hub")]
+    pub hub: ::std::string::String,
     ///The inner volume's size where the pool needs one (ZFS).
     #[serde(default = "defaults::nested_fleet_inner_size")]
     pub inner_size: ::std::string::String,
     ///Requested RAM. The node's applied nested_memory_cap_gib can lower the limit for feature copies.
     #[serde(default = "defaults::nested_fleet_memory")]
     pub memory: ::std::string::String,
-    ///The inner app nodes, each a guest the inner Gateway manages as a node of that name.
+    ///The inner app nodes, each a guest the inner Hub manages as a node of that name.
     pub nodes: ::std::vec::Vec<::std::string::String>,
     #[serde(default = "defaults::nested_fleet_swap")]
     pub swap: ::std::string::String,
@@ -1590,7 +1590,7 @@ impl<'de> ::serde::Deserialize<'de> for TaskRunnerVmTemplate {
 }
 /// Generation of default values for serde.
 pub mod defaults {
-    pub(super) fn nested_fleet_gateway() -> ::std::string::String {
+    pub(super) fn nested_fleet_hub() -> ::std::string::String {
         "gateway".to_string()
     }
     pub(super) fn nested_fleet_inner_size() -> ::std::string::String {

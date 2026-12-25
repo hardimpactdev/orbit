@@ -15,7 +15,7 @@ Errors are `{"error": {"code", "message", "details?"}}` (`validation.failed` inc
 | `GET /api/v1/processes`, `GET /api/v1/processes/{id}` | none (every Process), `node`, or `target_type` + `target_id` (one owner); `limit`, `cursor` | `id`, `node`, `instance_id`, `name`, `runtime`, `desired_state`, `status`, `runtime_status` (environment values show as `[REDACTED]`) |
 | `GET /api/v1/operations`, `GET /api/v1/operations/{uuid}` | `node`, `kind`, `status`, `limit`, `cursor` | `id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`; show adds `progress[] {phase, state, seconds}` |
 | `GET /api/v1/activities`, `GET /api/v1/activities/{id}` | `since`, `target_type` + `target_id`, `caller_node`, `command`, `status`, `request_id`, `include_reads`, `limit` (1–200, default 25), `cursor` | list: `id`, `command`, `status`, `error_code`, `message`, `caller_node`, `target_node`, `target_type`, `target_id`, `operation_id`, `duration_ms`, `created_at`; show adds `request_id`, `caller_ip`, `exit_code`, `properties` |
-| `GET /api/v1/gateway/status` | | `version`, `nats_connected`, `nodes {total, online}` |
+| `GET /api/v1/hub/status` | | `version`, `nats_connected`, `nodes {total, online}` |
 
 Node status: `online` is true from a presence put until 15 s after it; `health` adds drift.
 MCP (`POST /mcp`) has the tools `activity-list` (the same filters as arguments) and `activity-show` (`{"activity": <id>}`).

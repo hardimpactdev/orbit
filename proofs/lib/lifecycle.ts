@@ -122,7 +122,7 @@ export async function restartHub(w: World) {
   const pid = () => exec(w, "gateway", ["systemctl", "show", "orbit-hub", "-p", "MainPID", "--value"]);
   const before = pid();
   script(w, "gateway", "systemctl restart orbit-hub", 60);
-  await until("Gateway restart", 60, () => api(w, "/gateway/status").data?.nats_connected === true, true);
+  await until("Gateway restart", 60, () => api(w, "/hub/status").data?.nats_connected === true, true);
   const after = pid();
   if (before === after || !/^[1-9]\d*$/.test(after)) throw Error("the Gateway did not restart");
   return { before: Number(before), after: Number(after) };

@@ -422,7 +422,7 @@ pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> 
     Ok(nodes)
 }
 
-/// The name of every recorded node, so `/gateway/status` counts online nodes through the single liveness rule.
+/// The name of every recorded node, so `/hub/status` counts online nodes through the single liveness rule.
 pub async fn node_names() -> Result<Vec<String>> {
     let rows = sql("SELECT name FROM nodes")?.select().await?;
     rows.iter().map(|r| r.try_get(0)).collect()
