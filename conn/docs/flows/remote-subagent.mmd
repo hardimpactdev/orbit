@@ -45,6 +45,7 @@ sequenceDiagram
     Local->>Local: Complete task & wake parent<br/>delegated_task.remote.complete
     %%> Parent wake-up:
     %%> - Records the terminal result in SQLite and delivers a completion message directly into the parent thread, starting a new parent turn automatically
+    %%> - A settled parent keeps the result on its task and is not woken, for the result or for a question the remote child asks
     Local-->>Parent: Deliver child result<br/>delegated-completion message
   else Parent cancelled or stopped
     Local->>Remote: Cancel remote run<br/>task_cancel / conn_thread_interrupt

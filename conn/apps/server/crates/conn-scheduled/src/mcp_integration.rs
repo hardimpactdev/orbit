@@ -426,6 +426,113 @@ async fn a_bound_schedule_never_sends_to_an_archived_thread() {
     rig.app.shutdown().await;
 }
 
+/// A settled destination takes no scheduled prompt: a schedule still enabled there records the
+/// refusal once per occurrence, and sends again once the thread is unsettled.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bound_schedule_records_one_refusal_from_a_settled_thread() {
+    let rig = boot_rig(
+        "schedule-settled",
+        Arc::new(FakeProvider::new("claudeAgent")),
+    )
+    .await;
+    let mut operator = Client::open(&rig.service, client(true)).await;
+    let thread = launch_thread(&mut operator, "Destination", "baseline", "auto", "default").await;
+    operator
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": thread, "timeoutMs": 5000}),
+        )
+        .await;
+    let clock = TestClock::new(1_800_000_000_000);
+    let service = ScheduledTasks::start(Config {
+        app: rig.app.clone(),
+        state_dir: rig.dir.clone(),
+        clock: Arc::new(clock.clone()),
+        zone: jiff::tz::TimeZone::UTC,
+        runner: Arc::new(EngineRunner::new(rig.engine.clone())),
+        secret_requests: None,
+        start_timer: true,
+    })
+    .await
+    .expect("start scheduled tasks");
+    let task = |id: &str, thread: Option<&str>| {
+        serde_json::from_value(json!({
+            "id": id, "title": id, "prompt": id, "enabled": true,
+            "schedule": {"type": "interval", "everyMs": if thread.is_some() { 60_000 } else { 86_400_000 }},
+            "projectId": project_id(), "threadId": thread, "workspaceStrategy": {"type": "root"},
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+            "runtimeMode": "auto", "interactionMode": "default",
+        }))
+        .unwrap()
+    };
+    service.upsert(task("timed", Some(&thread))).await.unwrap();
+    dispatch(
+        &rig.engine,
+        json!({"type": "thread.settle", "commandId": "settle-destination", "threadId": thread}),
+    )
+    .await;
+    let sent = |p: &Value| {
+        p["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["scheduledTaskId"] == "timed")
+            .count()
+    };
+    let mut updates = service.subscribe();
+    let mut timed = async |status: ScheduledTaskRunStatus| loop {
+        let list = updates.recv().await.unwrap();
+        if let Some(timed) = list
+            .tasks
+            .into_iter()
+            .flatten()
+            .find(|t| t.id == "timed" && t.last_run_status == status)
+        {
+            break timed;
+        }
+    };
+
+    // The task is due, and a change wakes the timer's pass.
+    clock.set(1_800_000_061_000);
+    service.upsert(task("wake", None)).await.unwrap();
+    let refused = timed(ScheduledTaskRunStatus::Failed).await;
+    assert_eq!(
+        refused.last_run_error,
+        Some(format!(
+            "Thread {thread} is settled and only receives messages from its user."
+        ))
+    );
+    assert_eq!(refused.run_count, 1);
+    assert!(refused.enabled);
+    // The test clock ticks as it is read, so the end of the run is a few ms past its start.
+    let next = refused
+        .next_run_at
+        .as_deref()
+        .and_then(conn_support::time::millis_from_iso)
+        .unwrap();
+    assert!(
+        (1_800_000_121_000..1_800_000_122_000).contains(&next),
+        "the next try is the next occurrence: {next}"
+    );
+    let projection = projection_of(&rig.engine, &thread).await;
+    assert_eq!(sent(&projection), 0);
+    assert_eq!(projection["runs"].as_array().unwrap().len(), 1, "no turn");
+
+    dispatch(
+        &rig.engine,
+        json!({"type": "thread.unsettle", "commandId": "unsettle-destination",
+               "threadId": thread, "reason": "user"}),
+    )
+    .await;
+    clock.set(1_800_000_122_000);
+    service.upsert(task("wake", None)).await.unwrap();
+    let accepted = timed(ScheduledTaskRunStatus::Succeeded).await;
+    assert_eq!(accepted.run_count, 2, "no retry ran in between");
+    assert_eq!(sent(&projection_of(&rig.engine, &thread).await), 1);
+    rig.engine.shutdown().await;
+    rig.app.shutdown().await;
+}
+
 /// Archives `thread` just before a `message.dispatch` reaches the engine: the archive lands
 /// after the caller's read and before its dispatch.
 struct ArchiveBeforeDispatch {
