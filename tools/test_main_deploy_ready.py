@@ -85,6 +85,30 @@ class PlannerTests(unittest.TestCase):
                 if package == "orbit-dns":
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
 
+    def test_hub_assets_and_planner_tokens_count_as_the_gateway(self):
+        hub = pair("orbit-hub", OLD)
+        old_agent = pair(AGENT, OLD)
+        for tokens, expected in [([], {}), (["orbit-hub"], {GATEWAY: 2}), (["orbit-gateway"], {GATEWAY: 2}),
+                                 (["orbit-dns"], {})]:
+            for gateway in (hub, pair(GATEWAY, OLD)):
+                with self.subTest(tokens=tokens, asset=gateway[0]["name"]), fake_git({OLD: planner(tokens)}):
+                    gate.releases.cache_clear()
+                    self.assertEqual(gate.missing_pairs(CHAIN, gateway + old_agent, self.deadline), expected)
+        # The newest pair under either name decides, and a pair never spans two names.
+        with fake_git({OLD: planner(["orbit-hub"])}):
+            gate.releases.cache_clear()
+            newest = pair("orbit-hub", HEAD) + pair(GATEWAY, OLD) + pair(AGENT, HEAD)
+            self.assertEqual(gate.missing_pairs(CHAIN, newest, self.deadline), {})
+            mixed = [pair("orbit-hub", HEAD)[0], pair(GATEWAY, HEAD)[1]] + pair(AGENT, HEAD)
+            self.assertEqual(gate.missing_pairs(CHAIN, mixed, self.deadline), {GATEWAY: 3})
+
+    def test_supplement_keeps_publishing_the_gateway_under_its_current_name(self):
+        assets = pair("orbit-hub", HEAD) + pair(AGENT, HEAD) + pair("orbit-dns", HEAD)
+        plan = gate.supplement_plan(CHAIN, assets, [], {}, False, False, False, self.deadline)
+        self.assertEqual(plan, ([], {}, False, False, False, ""))
+        plan = gate.supplement_plan(CHAIN, assets[2:], [], {}, False, False, False, self.deadline)
+        self.assertEqual(plan, ([GATEWAY], {GATEWAY: "orbit-hub"}, True, False, False, ""))
+
     def test_layout_checked_before_accepting_empty_or_dns_only_plans(self):
         bumped = b"PLANNER_LAYOUT_VERSION = 1\n"
         for base, target, compatible in [

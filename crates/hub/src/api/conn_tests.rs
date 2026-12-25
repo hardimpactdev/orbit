@@ -1002,7 +1002,8 @@ fn a_failed_issue_leaves_nothing_held() {
 struct FakeHostConnState {
     environment_id: String,
     admin_tokens: std::collections::HashMap<String, String>, // token -> session_id
-    prior_gateway_sessions: Vec<String>,
+    /// Sessions the Gateway neither registered with nor holds.
+    other_sessions: Vec<HostSession>,
     held_sessions: Vec<HostSession>,
     revoked_session_ids: Vec<String>,
     logged_out_tokens: Vec<String>,
@@ -1026,6 +1027,37 @@ struct HostSession {
     subject: String,
     token: String,
 }
+
+impl HostSession {
+    /// A session the server's CLI issued without a subject, as a Technician registers the Gateway.
+    fn cli(id: &str, label: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            subject: CLI_SUBJECT.to_owned(),
+            token: String::new(),
+        }
+    }
+
+    /// Its row in `GET /api/auth/clients`, as Conn Server answers it.
+    fn row(&self, current: bool) -> Value {
+        json!({
+            "sessionId": self.id,
+            "subject": self.subject,
+            "scopes": ["access:read", "access:write"],
+            "method": "bearer-access-token",
+            "client": { "label": self.label, "deviceType": "bot" },
+            "issuedAt": "2026-12-25T00:00:00.000Z",
+            "expiresAt": "2027-01-24T00:00:00.000Z",
+            "lastConnectedAt": null,
+            "connected": false,
+            "current": current,
+        })
+    }
+}
+
+/// Conn Server's subject of a CLI session. Its `access_routes_list_extend_and_revoke_clients` pins it.
+const CLI_SUBJECT: &str = "cli-issued-session";
 
 type HostConn = Arc<std::sync::Mutex<FakeHostConnState>>;
 /// The fake host Conn Servers of one test, by environment id: what each node's Technician finds installed.
@@ -1133,7 +1165,9 @@ async fn start_fake_host_conn(
         .admin_tokens
         .insert(admin_token.to_owned(), "admin-current".to_owned());
     if let Some(prior) = prior_gateway_id {
-        initial.prior_gateway_sessions.push(prior.to_owned());
+        initial
+            .other_sessions
+            .push(HostSession::cli(prior, "Orbit Gateway"));
     }
     let state = Arc::new(std::sync::Mutex::new(initial));
     hosts
@@ -1175,31 +1209,16 @@ async fn start_fake_host_conn(
                         .and_then(|v| v.strip_prefix("Bearer "))
                         .unwrap_or_default();
                     let guard = st.lock().unwrap();
-                    let Some(current_id) = guard.admin_tokens.get(token) else {
+                    if !guard.admin_tokens.contains_key(token) {
                         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
-                    };
-                    let mut rows = vec![json!({
-                        "sessionId": current_id,
-                        "subject": "cli-session",
-                        "current": true,
-                        "client": { "label": "Orbit Gateway" }
-                    })];
-                    for prior in &guard.prior_gateway_sessions {
-                        rows.push(json!({
-                            "sessionId": prior,
-                            "subject": "cli-session",
-                            "current": false,
-                            "client": { "label": "Orbit Gateway" }
-                        }));
                     }
-                    for held in &guard.held_sessions {
-                        rows.push(json!({
-                            "sessionId": held.id,
-                            "subject": held.subject,
-                            "current": false,
-                            "client": { "label": held.label }
-                        }));
-                    }
+                    let rows = guard
+                        .admin_tokens
+                        .iter()
+                        .map(|(t, id)| HostSession::cli(id, "Orbit Gateway").row(t == token))
+                        .chain(guard.other_sessions.iter().map(|other| other.row(false)))
+                        .chain(guard.held_sessions.iter().map(|held| held.row(false)))
+                        .collect();
                     (StatusCode::OK, Json(Value::Array(rows)))
                 },
             ),
@@ -1227,7 +1246,8 @@ async fn start_fake_host_conn(
                     }
                     let sid = body["sessionId"].as_str().unwrap_or_default().to_owned();
                     guard.revoked_session_ids.push(sid.clone());
-                    guard.prior_gateway_sessions.retain(|id| id != &sid);
+                    guard.admin_tokens.retain(|_, id| *id != sid);
+                    guard.other_sessions.retain(|other| other.id != sid);
                     guard.held_sessions.retain(|held| held.id != sid);
                     (StatusCode::OK, Json(json!({ "revoked": true })))
                 },
@@ -1624,6 +1644,62 @@ async fn hold_on(s: &TestState, ip: IpAddr, environment: &str) -> String {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"]["access_token"].as_str().unwrap().to_owned()
+}
+
+/// Sets `ORBIT_HUB_LABEL` for this test process. The built-in labels count beside it, so no other test notices.
+fn ensure_custom_registration_label() -> &'static str {
+    const LABEL: &str = "Fleet Hub";
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // SAFETY: set once, to one value, before the test that depends on it registers a server.
+        unsafe { std::env::set_var("ORBIT_HUB_LABEL", LABEL) };
+    });
+    LABEL
+}
+
+/// A Technician renews the registration of the same environment with a new admin session: the superseded one stops
+/// working, whatever label it was issued under, and every other session stays.
+#[test]
+fn a_renewed_registration_revokes_the_superseded_admin_sessions_only() {
+    let custom = ensure_custom_registration_label();
+    with_hosts(answer, async |s, agent, hosts| {
+        let (url, fake) = start_fake_host_conn(&hosts, "env-nick", "admin-1", None).await;
+        host_node(&agent, "nick", NICK).await;
+        let (status, body) = register_as(&s, NICK, "env-nick", &url, "admin-1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(fake.lock().unwrap().revoked_session_ids.is_empty());
+
+        {
+            let mut fake = fake.lock().unwrap();
+            fake.admin_tokens
+                .insert("admin-2".to_owned(), "admin-renewed".to_owned());
+            let paired = HostSession {
+                subject: "one-time-token".to_owned(),
+                ..HostSession::cli("paired", "Orbit Gateway")
+            };
+            fake.other_sessions = vec![
+                HostSession::cli("prior-hub", "Orbit Hub"),
+                HostSession::cli("prior-custom", custom),
+                HostSession::cli("phone", "Phone"),
+                paired,
+            ];
+        }
+        let (status, body) = register_as(&s, NICK, "env-nick", &url, "admin-2").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut fake = fake.lock().unwrap();
+        fake.revoked_session_ids.sort();
+        assert_eq!(
+            fake.revoked_session_ids,
+            ["admin-current", "prior-custom", "prior-hub"]
+        );
+        assert_eq!(
+            fake.admin_tokens.keys().collect::<Vec<_>>(),
+            ["admin-2"],
+            "only the renewed bearer still works"
+        );
+        let kept: Vec<_> = fake.other_sessions.iter().map(|other| &*other.id).collect();
+        assert_eq!(kept, ["phone", "paired"]);
+    });
 }
 
 #[test]

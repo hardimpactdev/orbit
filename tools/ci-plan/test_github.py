@@ -891,6 +891,8 @@ class GitHubTests(unittest.TestCase):
         for name, platform in [
             (f"orbit-gateway-{sha}-linux-x86_64", "linux-x86_64"),
             (f"orbit-gateway-{sha}-linux-x86_64.sha256", "linux-x86_64"),
+            (f"orbit-hub-{sha}-linux-x86_64", "linux-x86_64"),
+            (f"orbit-hub-{sha}-linux-x86_64.sha256", "linux-x86_64"),
             (f"orbit-agent-{sha}-linux-x86_64.tar.gz", "linux-x86_64"),
             (f"orbit-agent-{sha}-darwin-arm64.tar.gz", "darwin-arm64"),
             (f"orbit-agent-{sha}-darwin-arm64.tar.gz.sha256", "darwin-arm64"),
@@ -904,6 +906,8 @@ class GitHubTests(unittest.TestCase):
         for name in [
             f"orbit-gateway-{sha}-darwin-arm64",
             f"orbit-gateway-{sha}-darwin-arm64.sha256",
+            f"orbit-hub-{sha}-darwin-arm64",
+            f"orbit-hub-{sha}-darwin-arm64.sha256",
             f"orbit-agent-{sha}-darwin-x86_64.tar.gz",
             f"orbit-dns-{sha}-darwin-arm64",
             f"orbit-dns-{sha}-darwin-arm64.sha256",
@@ -1038,6 +1042,26 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual([call.args[1].name for call in upload.call_args_list], [dns, f"{dns}.sha256"])
             self.assertEqual([call.args[3] for call in gh.call_args_list], [
                 "repos/example/orbit/releases/assets/101", "repos/example/orbit/releases/assets/100"])
+
+    def test_a_hub_publish_uploads_its_pair_and_never_prunes_gateway_builds(self):
+        sha = "a" * 40
+        hub = f"orbit-hub-{sha}-linux-x86_64"
+        gateways = [{"id": i * 2 + extra, "name": f"orbit-gateway-{i:040x}-linux-x86_64{ext}",
+                     "created_at": f"2026-11-{i + 1:02}", "state": "uploaded"}
+                    for i in range(github.KEEP_BUILDS) for extra, ext in enumerate(("", ".sha256"))]
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            self.publish_directory(directory, sha, [hub])
+            published = [{"id": 900 + i, "name": name, "created_at": "2026-12-01", "state": "uploaded"}
+                         for i, name in enumerate((hub, f"{hub}.sha256"))]
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "rolling_release", return_value=1),
+                  patch.object(github, "assets", side_effect=[gateways, gateways + published]),
+                  patch.object(github, "upload") as upload,
+                  patch.object(github, "gh") as gh):
+                github.publish(directory, sha, ["orbit-hub"])
+            self.assertEqual([call.args[1].name for call in upload.call_args_list], [hub, f"{hub}.sha256"])
+            gh.assert_not_called()
 
     def test_a_dns_publish_refuses_darwin_extra_missing_or_mismatched_assets(self):
         sha = "a" * 40

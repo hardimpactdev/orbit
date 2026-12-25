@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 use crate::ssh::{self, Endpoint, Identity, Payload};
 
@@ -124,16 +125,41 @@ pub fn valid_key_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// The names of the Gateway's own key in the key folder, and in a request's `ssh_key`: both name the same key.
+const HUB_KEYS: [&str; 2] = ["hub", "gateway"];
+
+/// `<key_dir>/hub`, else `<key_dir>/gateway`. Two different keys are refused: nodes trust only one of them.
+async fn hub_key(key_dir: &Path) -> Result<PathBuf, String> {
+    let [hub, gateway] = HUB_KEYS.map(|name| key_dir.join(name));
+    match (key_bytes(&hub).await?, key_bytes(&gateway).await?) {
+        (Some(new), Some(old)) if *new != *old => Err(format!(
+            "{} and {} hold different SSH keys; keep the one the nodes trust",
+            hub.display(),
+            gateway.display()
+        )),
+        (Some(_), _) => Ok(hub),
+        (None, _) => Ok(gateway),
+    }
+}
+
+async fn key_bytes(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read SSH key {}: {e}", path.display())),
+    }
+}
+
 /// The Gateway's own SSH bootstrap.
 pub struct SshBootstrap {
     settings: Settings,
-    /// The Gateway's key (`<key_dir>/gateway`); the login user gets its public half.
+    /// The Gateway's key (one of [`HUB_KEYS`] in `key_dir`); the login user gets its public half.
     gateway: Identity,
 }
 
 impl SshBootstrap {
     pub async fn new(settings: Settings) -> Result<Self, String> {
-        let gateway = Identity::load(&settings.key_dir.join("gateway")).await?;
+        let gateway = Identity::load(&hub_key(&settings.key_dir).await?).await?;
         Ok(Self { settings, gateway })
     }
 
@@ -146,7 +172,7 @@ impl SshBootstrap {
     ) -> Result<Value, String> {
         let deadline = Instant::now() + BUDGET;
         let endpoint = Endpoint::new(&target.host, target.ssh_port, &target.ssh_user)?;
-        let identity = if target.ssh_key == "gateway" {
+        let identity = if HUB_KEYS.contains(&target.ssh_key.as_str()) {
             self.gateway.clone()
         } else {
             Identity::load(&self.settings.key_dir.join(&target.ssh_key)).await?
@@ -787,6 +813,23 @@ mod tests {
             wireguard_len: None,
             gateway_epoch: 1_765_800_000,
         })
+    }
+
+    #[tokio::test]
+    async fn the_hub_key_falls_back_to_the_gateway_key_and_refuses_two_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let [hub, gateway] = HUB_KEYS.map(|name| dir.path().join(name));
+        assert_eq!(hub_key(dir.path()).await.unwrap(), gateway);
+        std::fs::write(&gateway, "synthetic-key-a").unwrap();
+        assert_eq!(hub_key(dir.path()).await.unwrap(), gateway);
+        std::fs::write(&hub, "synthetic-key-b").unwrap();
+        let error = hub_key(dir.path()).await.unwrap_err();
+        assert!(error.contains("different SSH keys"), "{error}");
+        assert!(!error.contains("synthetic-key"), "{error}");
+        std::fs::write(&hub, "synthetic-key-a").unwrap();
+        assert_eq!(hub_key(dir.path()).await.unwrap(), hub);
+        std::fs::remove_file(&gateway).unwrap();
+        assert_eq!(hub_key(dir.path()).await.unwrap(), hub);
     }
 
     #[test]

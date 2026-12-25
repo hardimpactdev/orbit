@@ -31,7 +31,9 @@ use crate::{
 };
 
 pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.orbit";
-/// Overrides the Gateway address.
+/// Overrides the Gateway address, ahead of [`GATEWAY_VAR`].
+pub const HUB_VAR: &str = "ORBIT_HUB_URL";
+/// The older name of [`HUB_VAR`], still read.
 pub const GATEWAY_VAR: &str = "ORBIT_GATEWAY_URL";
 /// The state file that holds the Gateway address an earlier link saved. Nothing writes it
 /// now; a file already there is still read and never rewritten or deleted.
@@ -545,10 +547,10 @@ fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
 #[derive(Debug)]
 pub struct OrbitAccess {
     pub(crate) gateway: Gateway,
-    /// Orbit is known to serve this server from the start: `ORBIT_GATEWAY_URL`, the Gateway
-    /// address an earlier link saved in the state folder, or a test.
-    /// Otherwise Orbit counts once it has registered this server (a live "Orbit Gateway"
-    /// session).
+    /// Orbit is known to serve this server from the start: `ORBIT_HUB_URL` or
+    /// `ORBIT_GATEWAY_URL`, the Gateway address an earlier link saved in the state folder, or a
+    /// test. Otherwise Orbit counts once it has registered this server
+    /// ([`crate::auth::AuthStore::orbit_registered`]).
     pub(crate) configured: bool,
 }
 
@@ -583,19 +585,18 @@ fn url_of(value: Option<&str>) -> Option<String> {
     (value.starts_with("https://") || value.starts_with("http://")).then(|| value.to_owned())
 }
 
-/// The Gateway address the override or the saved state file names, the override first.
-fn pick_configured(from_env: Option<&str>, from_file: Option<&str>) -> Option<String> {
-    url_of(from_env).or_else(|| url_of(from_file))
+/// The first of `candidates` that is an address: [`HUB_VAR`], [`GATEWAY_VAR`], then the saved
+/// state file.
+fn pick_configured(candidates: [Option<&str>; 3]) -> Option<String> {
+    candidates.into_iter().find_map(url_of)
 }
 
-/// The Gateway address set for this server, by [`GATEWAY_VAR`] or [`GATEWAY_FILE`]; `None`
-/// when neither names one. Blocking: it reads a state file.
+/// The Gateway address set for this server, by [`HUB_VAR`], [`GATEWAY_VAR`] or
+/// [`GATEWAY_FILE`]; `None` when none names one. Blocking: it reads a state file.
 pub(crate) fn configured_gateway(state_dir: &Path) -> Option<String> {
     let from_file = std::fs::read_to_string(state_dir.join(GATEWAY_FILE)).ok();
-    pick_configured(
-        std::env::var(GATEWAY_VAR).ok().as_deref(),
-        from_file.as_deref(),
-    )
+    let [hub, gateway] = [HUB_VAR, GATEWAY_VAR].map(|name| std::env::var(name).ok());
+    pick_configured([hub.as_deref(), gateway.as_deref(), from_file.as_deref()])
 }
 
 /// One Hub request with an optional JSON body or binary upload and `Idempotency-Key`: a
@@ -1831,9 +1832,15 @@ mod tests {
         ];
         for (env, file, want) in cases {
             assert_eq!(
-                pick_configured(env, file).as_deref(),
+                pick_configured([None, env, file]).as_deref(),
                 want,
                 "env {env:?}, file {file:?}"
+            );
+            // The Hub's name takes the same values and wins over both.
+            assert_eq!(pick_configured([env, None, file]).as_deref(), want);
+            assert_eq!(
+                pick_configured([Some("https://hub.orbit/"), env, file]).as_deref(),
+                Some("https://hub.orbit")
             );
         }
     }
@@ -1847,10 +1854,13 @@ mod tests {
         std::fs::write(dir.join(GATEWAY_FILE), "https://saved.orbit/\n").unwrap();
         let saved = std::fs::read_to_string(dir.join(GATEWAY_FILE)).unwrap();
         assert_eq!(
-            pick_configured(None, Some(&saved)).as_deref(),
+            pick_configured([None, None, Some(&saved)]).as_deref(),
             Some("https://saved.orbit")
         );
-        if std::env::var_os(GATEWAY_VAR).is_none() {
+        if [HUB_VAR, GATEWAY_VAR]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+        {
             assert_eq!(
                 configured_gateway(&dir).as_deref(),
                 Some("https://saved.orbit")

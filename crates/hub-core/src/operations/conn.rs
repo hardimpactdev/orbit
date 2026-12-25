@@ -43,8 +43,13 @@ const HOST_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a Conn Server answer may hold. Its descriptor, session and client list are small JSON documents.
 const HOST_BODY_LIMIT: usize = 1024 * 1024;
-const ORBIT_GATEWAY_LABEL: &str = "Orbit Gateway";
-const SUBJECT_CLI_SESSION: &str = "cli-session";
+/// The built-in labels of the admin session a Technician issues for the Hub: today's and the one it moves to.
+const REGISTRATION_LABELS: [&str; 2] = ["Orbit Gateway", "Orbit Hub"];
+/// Names the label of a deployment that registers under its own, else `ORBIT_GATEWAY_LABEL` does.
+const HUB_LABEL_VAR: &str = "ORBIT_HUB_LABEL";
+/// The subject Conn Server gives a session its CLI issues without `--subject`, as a Technician issues the Hub's
+/// (`SUBJECT_CLI_SESSION` in Conn Server's `auth.rs`).
+const SUBJECT_CLI_SESSION: &str = "cli-issued-session";
 
 /// Lock key serializing held-session issuance and revocation for one `(serving, consumer)` host node edge.
 pub fn node_session_key(serving: &str, consumer: &str) -> Key {
@@ -79,7 +84,7 @@ pub struct VerifiedHostRegistration {
 }
 
 /// Verifies that `url` serves `expected_environment_id` and that `admin_session` is an active admin bearer
-/// able to manage client sessions. Also returns earlier `"Orbit Gateway"` CLI session IDs to revoke after commit.
+/// able to manage client sessions. Also returns the CLI session IDs of earlier registrations to revoke after commit.
 pub async fn verify_host_registration(
     url: &str,
     expected_environment_id: &str,
@@ -196,13 +201,10 @@ pub async fn verify_host_registration(
                 format!("invalid /api/auth/clients JSON from {url}: {e}"),
             )
         })?;
+    let configured = crate::state::hub_var(HUB_LABEL_VAR).ok();
     let prior_gateway_session_ids = clients
         .iter()
-        .filter(|entry| {
-            entry["current"].as_bool() != Some(true)
-                && entry["subject"].as_str() == Some(SUBJECT_CLI_SESSION)
-                && entry["client"]["label"].as_str() == Some(ORBIT_GATEWAY_LABEL)
-        })
+        .filter(|entry| is_prior_registration(entry, configured.as_deref()))
         .filter_map(|entry| entry["sessionId"].as_str().map(str::to_owned))
         .collect();
 
@@ -212,7 +214,17 @@ pub async fn verify_host_registration(
     })
 }
 
-/// Revokes earlier `"Orbit Gateway"` sessions on a host Conn Server after a fresh registration succeeds.
+/// Whether a listed session is an earlier registration of the Hub, not the one that asks: a CLI session under the
+/// `configured` label or a built-in one.
+fn is_prior_registration(entry: &Value, configured: Option<&str>) -> bool {
+    entry["current"].as_bool() != Some(true)
+        && entry["subject"].as_str() == Some(SUBJECT_CLI_SESSION)
+        && entry["client"]["label"].as_str().is_some_and(|label| {
+            REGISTRATION_LABELS.contains(&label) || (!label.is_empty() && configured == Some(label))
+        })
+}
+
+/// Revokes earlier registration sessions on a host Conn Server after a fresh registration succeeds.
 pub async fn revoke_prior_gateway_sessions(url: &str, admin_session: &str, session_ids: &[String]) {
     if session_ids.is_empty() {
         return;
@@ -1116,5 +1128,62 @@ impl AccessRemovalHook for AccessRemoval {
                 Err(failures)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_registrations_count_under_the_configured_and_built_in_labels() {
+        let configured = |set: &[(&str, &str)]| {
+            crate::state::hub_var_from(HUB_LABEL_VAR, |name| {
+                set.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+                    .ok_or(std::env::VarError::NotPresent)
+            })
+            .ok()
+        };
+        let hub = ("ORBIT_HUB_LABEL", "Fleet Hub");
+        let gateway = ("ORBIT_GATEWAY_LABEL", "Fleet Gateway");
+        for (set, label) in [
+            (&[][..], None),
+            (&[gateway][..], Some("Fleet Gateway")),
+            (&[gateway, hub][..], Some("Fleet Hub")),
+        ] {
+            let configured = configured(set);
+            assert_eq!(configured.as_deref(), label);
+            let counts = |label: &str, subject: &str, current: bool| {
+                let entry =
+                    json!({"subject": subject, "current": current, "client": {"label": label}});
+                is_prior_registration(&entry, configured.as_deref())
+            };
+            for other in [
+                "Orbit Gateway",
+                "Orbit Hub",
+                "Fleet Gateway",
+                "Fleet Hub",
+                "Phone",
+                "",
+            ] {
+                let expected = other.starts_with("Orbit ") || label == Some(other);
+                assert_eq!(
+                    counts(other, "cli-issued-session", false),
+                    expected,
+                    "{other:?} under {label:?}"
+                );
+                assert!(
+                    !counts(other, "cli-issued-session", true),
+                    "the session that asks"
+                );
+                for subject in ["one-time-token", "orbit-held-session", "orbit-held-1a2b"] {
+                    assert!(!counts(other, subject, false), "{subject}");
+                }
+            }
+        }
+        let unlabeled = json!({"subject": "cli-issued-session", "client": {"label": ""}});
+        assert!(!is_prior_registration(&unlabeled, Some("")));
     }
 }

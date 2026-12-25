@@ -59,7 +59,7 @@ fixtures:
               body: {authenticated: true, expiresAt: "2099-01-01T00:00:00Z"}
             "GET /api/auth/clients":
               status: 200
-              body: [{sessionId: admin-current, subject: cli-session, current: true, client: {label: Orbit Gateway}}]
+              body: [{sessionId: admin-current, subject: cli-issued-session, current: true, client: {label: Orbit Gateway}}]
             "*": {status: 200, body: {ok: true}}
       - api:
           method: POST

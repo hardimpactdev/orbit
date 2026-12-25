@@ -15,7 +15,8 @@ import type {
   WebMcpTool,
 } from "@/types";
 
-export const ORBIT_GATEWAY_URL = "https://gateway.orbit";
+/** The Hub a panel uses when its host names none (`ConnPanelBridgeConfig.hubUrl`). */
+export const DEFAULT_ORBIT_HUB_URL = "https://gateway.orbit";
 
 export interface SseEvent {
   event: string;
@@ -92,6 +93,7 @@ export function bridgeConfigsEqual(
     a !== null &&
     a.url === b.url &&
     a.token === b.token &&
+    a.hubUrl === b.hubUrl &&
     (a.transport ?? "loopback") === (b.transport ?? "loopback")
   );
 }
@@ -207,11 +209,24 @@ function isLoopbackHost(hostname: string): boolean {
   return lower === "127.0.0.1" || lower === "localhost" || lower === "::1" || lower === "[::1]";
 }
 
+/** The origin of an http(s) Hub address without credentials, else `null`. */
+function hubOrigin(candidate: unknown): string | null {
+  if (typeof candidate !== "string") return null;
+  try {
+    const parsed = new URL(candidate.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeTrustedBridgeConfig(
   candidate: unknown,
 ): ConnPanelBridgeConfig | null {
   if (!candidate || typeof candidate !== "object") return null;
-  const obj = candidate as { url?: unknown; token?: unknown };
+  const obj = candidate as { url?: unknown; token?: unknown; hubUrl?: unknown };
   if (typeof obj.url !== "string" || !obj.url.trim()) return null;
   try {
     const parsed = new URL(obj.url.trim());
@@ -225,9 +240,11 @@ export function normalizeTrustedBridgeConfig(
       parsed.origin === window.location.origin;
     if (!isLoopbackHost(parsed.hostname) && !sameOrigin) return null;
     const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+    const hubUrl = hubOrigin(obj.hubUrl);
     return {
       url: `${parsed.origin}${normalizedPath}`,
       token: typeof obj.token === "string" ? obj.token : "",
+      ...(hubUrl ? { hubUrl } : {}),
     };
   } catch {
     return null;
@@ -410,7 +427,7 @@ export async function orbitGatewayRequest<T = unknown>(
   path: string,
   body?: unknown,
 ): Promise<T> {
-  const url = `${ORBIT_GATEWAY_URL}${path}`;
+  const url = `${bridge.hubUrl ?? DEFAULT_ORBIT_HUB_URL}${path}`;
   const encodedBody = body !== undefined ? JSON.stringify(body) : null;
 
   if (isWebKitBridge(bridge)) {
@@ -761,7 +778,11 @@ export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): () => voi
   const bridgeUrl = params.get("bridge");
   const bridgeToken = params.get("token");
   const queryBridge = bridgeUrl
-    ? normalizeTrustedBridgeConfig({ url: bridgeUrl, token: bridgeToken ?? "" })
+    ? normalizeTrustedBridgeConfig({
+        url: bridgeUrl,
+        token: bridgeToken ?? "",
+        hubUrl: params.get("bridge_hub"),
+      })
     : null;
   if (queryBridge) {
     callbacks.onBridge(queryBridge);

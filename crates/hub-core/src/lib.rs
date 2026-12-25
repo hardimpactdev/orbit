@@ -11,11 +11,17 @@
     )
 )]
 
+/// The commit a release build is stamped with: `ORBIT_HUB_BUILD_COMMIT`, else `ORBIT_GATEWAY_BUILD_COMMIT`.
+pub const BUILD_COMMIT: Option<&str> = match option_env!("ORBIT_HUB_BUILD_COMMIT") {
+    Some(commit) => Some(commit),
+    None => option_env!("ORBIT_GATEWAY_BUILD_COMMIT"),
+};
+
 // Cargo unifies features across selected packages. A stamped Gateway must never
 // ship the loopback-only provider client from a test dependency.
 #[cfg(feature = "test-fixtures")]
 const _: () = assert!(
-    option_env!("ORBIT_GATEWAY_BUILD_COMMIT").is_none(),
+    BUILD_COMMIT.is_none(),
     "build the Gateway release without test-fixtures"
 );
 

@@ -18,8 +18,15 @@ import publishing
 
 DEPTH = 200
 KEYED_LOOKUPS = 5
-BINARIES = ("orbit-gateway", "orbit-agent")
-SUPPLEMENT_BINARIES = ("orbit-gateway", "orbit-agent", "orbit-dns")
+# Each binary this checkout publishes, with every name its assets and planner tokens may carry, preferred
+# first. The Gateway moves to orbit-hub, so its pair counts under either name.
+BINARIES = {"orbit-gateway": ("orbit-hub", "orbit-gateway"), "orbit-agent": ("orbit-agent",)}
+SUPPLEMENT_BINARIES = {**BINARIES, "orbit-dns": ("orbit-dns",)}
+
+
+def released(tokens, binaries):
+    """The `binaries` a planner's release tokens name, in `binaries` order."""
+    return [binary for binary, names in binaries.items() if not set(names).isdisjoint(tokens)]
 
 
 def time_left(deadline, subject):
@@ -85,7 +92,7 @@ def releases(base, deadline):
                 raise ValueError(f"{base}: invalid releases list")
             # As runtime.rs, ignore unrelated packages so a DNS-only release
             # cannot invalidate both runtime builds until both are republished.
-            return [name for name in changed if name in BINARIES]
+            return released(changed, BINARIES)
     raise ValueError(f"{base}: planner returned no releases")
 
 
@@ -103,7 +110,7 @@ def all_releases(base, deadline):
         if line.startswith("releases="):
             changed = json.loads(line.removeprefix("releases="))
             if isinstance(changed, list) and all(isinstance(name, str) for name in changed):
-                return [name for name in changed if name in SUPPLEMENT_BINARIES]
+                return released(changed, SUPPLEMENT_BINARIES)
     return list(SUPPLEMENT_BINARIES)
 
 
@@ -164,9 +171,9 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     for binary in binaries:
         suffix = ".tar.gz" if binary == "orbit-agent" else ""
         for index, sha in enumerate(chain):
-            name = f"{binary}-{sha}-linux-x86_64{suffix}"
-            if (0 < sizes.get(name, 0) <= 256 * 1024 * 1024
-                    and 0 < sizes.get(name + ".sha256", 0) <= 512):
+            names = [f"{name}-{sha}-linux-x86_64{suffix}" for name in SUPPLEMENT_BINARIES[binary]]
+            if any(0 < sizes.get(name, 0) <= 256 * 1024 * 1024
+                   and 0 < sizes.get(name + ".sha256", 0) <= 512 for name in names):
                 # The runtime stops at the newest complete pair, even on a revert.
                 if index:
                     changed = releases(sha, deadline) if binary in BINARIES else all_releases(sha, deadline)

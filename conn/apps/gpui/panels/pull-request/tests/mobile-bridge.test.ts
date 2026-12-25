@@ -443,6 +443,52 @@ describe("desktop loopback transport is unchanged", () => {
     );
   });
 
+  // The host resolves the settings (`hub_origin_from` in conn-orbit, `ORBIT_HUB_URL` first) and
+  // names the result with the bridge, in the page's address and in `setBridge`.
+  test.each([
+    ["both settings", "https://hub.example.com"],
+    ["only the legacy setting", "http://10.44.0.1:8080"],
+    ["neither setting", undefined],
+  ])("reads and writes are relayed to the Hub of %s", async (_, hubUrl) => {
+    const expected = hubUrl ?? "https://gateway.orbit";
+    const query = new URLSearchParams({ bridge: LOOPBACK.url, token: LOOPBACK.token });
+    if (hubUrl) query.set("bridge_hub", hubUrl);
+    installWebKit(`?${query}`);
+    const bridges: ConnPanelBridgeConfig[] = [];
+    bootstrapConnPanel({ onBridge: (b) => bridges.push(b), onContext: () => {}, tools: () => [] })();
+    const page = g.window as { __connPanel: { setBridge(bridge: ConnPanelBridgeConfig): void } };
+    page.__connPanel.setBridge({ ...LOOPBACK, ...(hubUrl ? { hubUrl } : {}) });
+    expect(bridges).toHaveLength(2);
+    expect(bridgeConfigsEqual(bridges[0], bridges[1])).toBe(true);
+
+    g.fetch = ((url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, init });
+      return Promise.resolve(new Response(JSON.stringify({ status: 200, body: '{"data":{}}' })));
+    }) as unknown as typeof fetch;
+    for (const bridge of bridges) {
+      await orbitGatewayRequest(bridge, "GET", "/api/v1/pull-requests?state=open");
+      await orbitGatewayRequest(bridge, "POST", "/api/v1/pull-requests/refresh", {});
+    }
+    expect(fetchCalls.map((c) => c.url)).toEqual(Array(4).fill("http://127.0.0.1:4100/api/send"));
+    expect(fetchCalls.map((c) => JSON.parse(String(c.init?.body)).url)).toEqual(
+      bridges.flatMap(() => [
+        `${expected}/api/v1/pull-requests?state=open`,
+        `${expected}/api/v1/pull-requests/refresh`,
+      ]),
+    );
+  });
+
+  test("a malformed Hub address is dropped and a changed one is a new bridge", () => {
+    const bridges: ConnPanelBridgeConfig[] = [];
+    bootstrapConnPanel({ onBridge: (b) => bridges.push(b), onContext: () => {}, tools: () => [] })();
+    const page = g.window as { __connPanel: { setBridge(bridge: ConnPanelBridgeConfig): void } };
+    for (const hubUrl of ["javascript:alert(1)", "https://user:pw@hub.example.com", "hub"]) {
+      page.__connPanel.setBridge({ ...LOOPBACK, hubUrl });
+      expect(bridges.at(-1)).toEqual(LOOPBACK);
+    }
+    expect(bridgeConfigsEqual(LOOPBACK, { ...LOOPBACK, hubUrl: "https://hub.example.com" })).toBe(false);
+  });
+
   test("Station RPC and host actions still reach /conn/rpc and /conn/host-action", async () => {
     g.fetch = ((url: string, init?: RequestInit) => {
       fetchCalls.push({ url, init });

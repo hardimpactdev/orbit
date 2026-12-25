@@ -501,6 +501,29 @@ fn build_panel_url_with_bridge(base_url: &str, bridge: Option<(&str, &str)>) -> 
     parsed.into()
 }
 
+/// What a page receives in `setBridge`. `hubUrl` is there only when the environment names a Hub: a
+/// page sends its Hub requests to the default one otherwise.
+fn bridge_payload(url: &str, token: &str, hub_url: Option<&str>) -> Value {
+    let mut payload = json!({ "url": url, "token": token });
+    if let Some(hub_url) = hub_url {
+        payload["hubUrl"] = json!(hub_url);
+    }
+    payload
+}
+
+/// A loopback panel's address with the configured Hub beside its bridge credentials, so its first
+/// request, sent before `setBridge`, goes there too. Any other address stays as it is.
+fn with_hub_param(target_url: String, hub_url: Option<&str>) -> String {
+    let (Some(hub_url), true) = (hub_url, super::addons::is_loopback_url(&target_url)) else {
+        return target_url;
+    };
+    let Ok(mut parsed) = url::Url::parse(&target_url) else {
+        return target_url;
+    };
+    parsed.query_pairs_mut().append_pair(HUB_URL_PARAM, hub_url);
+    parsed.into()
+}
+
 fn escape_js_json(raw: String) -> String {
     raw.replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
@@ -568,10 +591,7 @@ fn build_document_start_bridge_js(origin: &str, plan: &ViewPlan) -> Option<Strin
     }
     let url = plan.bridge_url.as_deref()?;
     let token = plan.bridge_token.as_deref()?;
-    let payload = json!({
-        "url": url,
-        "token": token,
-    });
+    let payload = bridge_payload(url, token, plan.hub_url.as_deref());
     let call = build_panel_call_js("bridge", "setBridge", &payload)?;
     let origin_json = serde_json::to_string(origin).ok()?;
     Some(format!(
@@ -1075,8 +1095,11 @@ const HIDDEN_PAGE_BOUNDS: conn_web::Rect = conn_web::Rect {
     height: 700.0,
 };
 
-/// The query parameters that carry a loopback panel's bridge credentials in its address.
-pub const BRIDGE_URL_PARAMS: [&str; 2] = ["bridge", "token"];
+/// The query parameters that carry a loopback panel's bridge in its address.
+pub const BRIDGE_URL_PARAMS: [&str; 3] = ["bridge", "token", HUB_URL_PARAM];
+
+/// The one of [`BRIDGE_URL_PARAMS`] that names a configured Hub.
+const HUB_URL_PARAM: &str = "bridge_hub";
 
 /// [`BRIDGE_URL_PARAMS`] as the preview policy's private parameters, which the preview host
 /// cuts from every answer a panel tab gives.
@@ -1379,6 +1402,8 @@ struct ViewPlan {
     bridge_origin: Option<String>,
     bridge_url: Option<String>,
     bridge_token: Option<String>,
+    /// The Hub the environment names, for the page's own Hub requests.
+    hub_url: Option<String>,
 }
 
 impl WebPanelHost {
@@ -1493,6 +1518,7 @@ impl WebPanelHost {
             bridge_origin: None,
             bridge_url: None,
             bridge_token: None,
+            hub_url: None,
         });
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1583,12 +1609,19 @@ impl WebPanelHost {
             .zip(bridge_url.as_deref())
             .map(|(session, url)| (url, session.bearer_token.as_str()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(parts);
+        let hub_url = conn_desktop::orbit::gateway::configured_hub_origin();
+        let target_url = if attach_bridge_credentials {
+            with_hub_param(target_url, hub_url.as_deref())
+        } else {
+            target_url
+        };
         ViewPlan {
             target_url,
             attach_bridge_credentials,
             bridge_origin: config.credential_origin(bridge_url.as_deref()),
             bridge_url,
             bridge_token: session.map(|session| session.bearer_token.clone()),
+            hub_url,
         }
     }
 
@@ -3587,10 +3620,11 @@ impl WebPanelHost {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let payload = json!({
-            "url": session.base_url(),
-            "token": session.bearer_token,
-        });
+        let payload = bridge_payload(
+            &session.base_url(),
+            &session.bearer_token,
+            conn_desktop::orbit::gateway::configured_hub_origin().as_deref(),
+        );
         if let Some(code) =
             build_bridge_delivery_js(self.bridge_origin.as_deref(), loaded_url, &payload)
         {
@@ -5074,6 +5108,29 @@ mc.registerTool({{
     }
 
     #[test]
+    fn a_page_learns_the_configured_hub_with_its_bridge() {
+        let hub = Some("https://hub.example.com");
+        assert_eq!(
+            bridge_payload("http://127.0.0.1:1", "tok", hub),
+            json!({"url": "http://127.0.0.1:1", "token": "tok", "hubUrl": "https://hub.example.com"})
+        );
+        assert_eq!(
+            bridge_payload("http://127.0.0.1:1", "tok", None),
+            json!({"url": "http://127.0.0.1:1", "token": "tok"})
+        );
+        let local = "http://127.0.0.1:1/p?bridge=b&token=tok";
+        let with_hub = with_hub_param(local.to_owned(), hub);
+        assert_eq!(
+            with_hub,
+            format!("{local}&bridge_hub=https%3A%2F%2Fhub.example.com")
+        );
+        assert_eq!(public_panel_url(&with_hub), "http://127.0.0.1:1/p");
+        assert_eq!(with_hub_param(local.to_owned(), None), local);
+        let remote = "https://orbit-panel.test/";
+        assert_eq!(with_hub_param(remote.to_owned(), hub), remote);
+    }
+
+    #[test]
     fn remote_bridge_credentials_reach_only_the_authorized_origin() {
         let payload = json!({ "url": "http://127.0.0.1:1", "token": "tok" });
         let origin = Some("https://orbit-panel.test");
@@ -5092,6 +5149,7 @@ mc.registerTool({{
             bridge_origin: Some("https://orbit-panel.test".to_owned()),
             bridge_url: Some("http://127.0.0.1:1".to_owned()),
             bridge_token: Some("tok".to_owned()),
+            hub_url: Some("https://hub.example.com".to_owned()),
         };
         let Some(doc_start_js) =
             build_document_start_bridge_js("https://orbit-panel.test", &authorized_plan)
@@ -5102,6 +5160,7 @@ mc.registerTool({{
             "if(window===window.top&&location.origin===\"https://orbit-panel.test\")"
         ));
         assert!(doc_start_js.contains("__connPanelPending"));
+        assert!(doc_start_js.contains(r#""hubUrl":"https://hub.example.com""#));
         assert!(
             build_document_start_bridge_js("https://evil.example", &authorized_plan).is_none(),
             "cross-origin document must never receive document-start bridge credentials"
@@ -5455,7 +5514,7 @@ mc.registerTool({{
                 !policy.scripts,
                 "{why}: a bridged panel runs no agent scripts"
             );
-            assert_eq!(policy.private_params, ["bridge", "token"]);
+            assert_eq!(policy.private_params, ["bridge", "token", "bridge_hub"]);
         }
         let older = make_addon(
             "older",

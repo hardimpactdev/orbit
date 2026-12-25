@@ -197,7 +197,7 @@ impl Drop for QuicTestServer {
     }
 }
 
-/// A CLI session (subject `cli-session`) with the standard scopes. It may enter incoming routes,
+/// A CLI session (subject `cli-issued-session`) with the standard scopes. It may enter incoming routes,
 /// unlike a session an ordinary pairing code grants (plan 227).
 fn cli_session(auth: &AuthStore) -> conn_server::auth::IssuedSession {
     auth.issue_session(conn_server::auth::SessionRequest {

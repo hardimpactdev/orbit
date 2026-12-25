@@ -30,7 +30,7 @@ Managed Linux node example:
   - `ssh_host_fingerprint` (`string`, required for agent nodes): `SHA256:<base64>` (32-byte digest in unpadded base64, as `ssh-keygen -l` prints it).
   - `ssh_port` (`integer`, optional, default `22`): `1` to `65535`.
   - `ssh_user` (`string`, optional, default `"root"`): 1 to 64 ASCII letters, digits, `_`, or `-`, starting with an ASCII letter or `_`.
-  - `ssh_key` (`string`, optional, default `"gateway"`): name of an SSH key file in the Gateway's key folder (never a raw private key); 1 to 64 ASCII letters, digits, `_`, `-`, or `.`, not starting with `.`.
+  - `ssh_key` (`string`, optional, default `"gateway"`): name of an SSH key file in the Gateway's key folder (never a raw private key), where `gateway` and `hub` both name the Gateway's own key; 1 to 64 ASCII letters, digits, `_`, `-`, or `.`, not starting with `.`.
   - `login_user` (`string`, optional, default `"orbit"`): Linux user name other than `root`; 1 to 32 lowercase ASCII letters, digits, `_`, or `-`, starting with a lowercase letter or `_`.
   - `http_port` (`integer`, optional, default `80`): `1` to `65535`; must differ from `https_port` and match `settings.caddy_http_port` when both are provided. Any non-default value is stored in `settings.caddy_http_port`.
   - `https_port` (`integer`, optional, default `443`): `1` to `65535`; must differ from `http_port` and match `settings.caddy_https_port` when both are provided. Any non-default value is stored in `settings.caddy_https_port`.

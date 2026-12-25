@@ -311,13 +311,11 @@ impl PeerLinks {
         let orbit = self.orbit.as_ref()?;
         if !self.orbit_on.load(Ordering::Relaxed) {
             let auth = self.environment.auth.clone();
-            let registered = tokio::task::spawn_blocking(move || {
-                auth.has_session_labeled(crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false);
+            let registered = tokio::task::spawn_blocking(move || auth.orbit_registered())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
             if !registered {
                 return None;
             }
@@ -2587,25 +2585,34 @@ mod tests {
                 .await
                 .is_some()
         );
-        let later = links_with_orbit(
-            "on-later",
-            Some(OrbitAccess {
-                gateway: Gateway::new(unused()),
-                configured: false,
-            }),
-        );
-        assert!(later.orbit_gateway().await.is_none());
-        later
-            .environment
-            .auth
-            .issue_session(crate::auth::SessionRequest {
-                scopes: vec!["orchestration:read".into()],
-                label: Some(crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL.into()),
-                subject: None,
-                ttl_ms: 60_000,
-            })
-            .unwrap();
-        assert!(later.orbit_gateway().await.is_some());
+        for (name, label) in [
+            ("on-later", crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL),
+            ("on-hub", crate::auth::ORBIT_HUB_REGISTRATION_LABEL),
+        ] {
+            let later = links_with_orbit(
+                name,
+                Some(OrbitAccess {
+                    gateway: Gateway::new(unused()),
+                    configured: false,
+                }),
+            );
+            let issue = |label: &str| {
+                later
+                    .environment
+                    .auth
+                    .issue_session(crate::auth::SessionRequest {
+                        scopes: vec!["orchestration:read".into()],
+                        label: Some(label.into()),
+                        subject: None,
+                        ttl_ms: 60_000,
+                    })
+                    .unwrap()
+            };
+            issue("Phone");
+            assert!(later.orbit_gateway().await.is_none());
+            issue(label);
+            assert!(later.orbit_gateway().await.is_some(), "{label}");
+        }
     }
 
     /// A transport that answers each path with `answer(path, n)`, `n` counting the reads of

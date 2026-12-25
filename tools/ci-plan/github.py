@@ -100,12 +100,12 @@ TRUSTED_EXCLUDED = _trusted_excluded()
 TRUSTED_EXCLUDED_TEST_PREFIXES = _trusted_excluded_test_prefixes()
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v3"
-# Only Linux publishes a Gateway or orbit-dns. The agent also builds for Apple silicon Macs, whose pre-signing
+# Only Linux publishes a Gateway (orbit-gateway, or orbit-hub once its binary is renamed) or orbit-dns. The agent also builds for Apple silicon Macs, whose pre-signing
 # `Orbit Agent.app` ZIP is validated as a release input and consumed by apple-signing-inputs.yml
 # rather than uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
 ASSET = re.compile(
-    r"(?!orbit-(?:gateway|dns)-[0-9a-f]{40}-darwin)"
-    r"(?P<binary>orbit-gateway|orbit-agent|orbit-dns)-(?P<commit>[0-9a-f]{40})"
+    r"(?!orbit-(?:hub|gateway|dns)-[0-9a-f]{40}-darwin)"
+    r"(?P<binary>orbit-hub|orbit-gateway|orbit-agent|orbit-dns)-(?P<commit>[0-9a-f]{40})"
     r"-(?P<platform>linux-x86_64|darwin-arm64)(?:\.tar\.gz|\.zip)?(?:\.sha256)?"
 )
 PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})

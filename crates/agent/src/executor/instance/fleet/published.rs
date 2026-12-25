@@ -1,5 +1,5 @@
-//! Orbit's published main builds: the commit-keyed `orbit-gateway` and `orbit-agent` assets and their `.sha256`
-//! checksums on the repository's `builds-main` release, as CI's `tools/ci-plan/github.py publish` uploads them. Main's
+//! Orbit's published main builds: the commit-keyed `orbit-hub` (or `orbit-gateway`) and `orbit-agent` assets and
+//! their `.sha256` checksums on the repository's `builds-main` release, as CI's `tools/ci-plan/github.py publish` uploads them. Main's
 //! CI publishes a binary only for a push that changed its release inputs, so a commit holds either binary, both or
 //! neither.
 //!
@@ -44,6 +44,8 @@ pub(super) struct BinaryNames {
     pub release_token: &'static str,
     pub executable: &'static str,
     pub asset_stem: &'static str,
+    /// The name a newer planner and publication use for the same binary, in place of `release_token` and `asset_stem`.
+    pub renamed: Option<&'static str>,
 }
 
 impl Binary {
@@ -57,6 +59,7 @@ impl Binary {
                 release_token: "orbit-gateway",
                 executable: "orbit-gateway",
                 asset_stem: "orbit-gateway",
+                renamed: Some("orbit-hub"),
             },
             Self::Agent => BinaryNames {
                 role: self,
@@ -64,6 +67,7 @@ impl Binary {
                 release_token: "orbit-agent",
                 executable: "orbit-agent",
                 asset_stem: "orbit-agent",
+                renamed: None,
             },
         }
     }
@@ -77,15 +81,32 @@ impl Binary {
 
 impl BinaryNames {
     pub(super) fn changed_in(self, releases: &[String]) -> bool {
-        releases.iter().any(|token| token == self.release_token)
+        releases.iter().any(|token| self.released_as(token))
+    }
+
+    /// Whether the release planner's `token` names this binary.
+    pub(super) fn released_as(self, token: &str) -> bool {
+        token == self.release_token || Some(token) == self.renamed
     }
 
     pub(super) fn asset(self, commit: &str) -> String {
+        self.asset_as(self.asset_stem, commit)
+    }
+
+    /// Every name its asset for `commit` may have on [`TAG`], preferred first.
+    fn published_names(self, commit: &str) -> impl Iterator<Item = String> {
+        self.renamed
+            .into_iter()
+            .chain([self.asset_stem])
+            .map(move |stem| self.asset_as(stem, commit))
+    }
+
+    fn asset_as(self, stem: &str, commit: &str) -> String {
         let suffix = match self.role {
             Binary::Gateway => "",
             Binary::Agent => ".tar.gz",
         };
-        format!("{}-{commit}-linux-{ARCH}{suffix}", self.asset_stem)
+        format!("{stem}-{commit}-linux-{ARCH}{suffix}")
     }
 }
 
@@ -252,9 +273,8 @@ impl GitHub {
     }
 
     fn pair(&mut self, binary: Binary, commit: &str) -> Result<Option<(Asset, Asset)>, String> {
-        let name = binary.asset(commit);
         let assets = self.assets()?;
-        Ok(complete_pair(assets, &name))
+        Ok(published_pair(assets, binary, commit))
     }
 
     async fn download(
@@ -356,6 +376,19 @@ impl Releases for GitHub {
         })
         .unwrap_or_else(|e| requests.iter().map(|_| Err(e.clone())).collect())
     }
+}
+
+/// The first complete pair of `binary` at `commit`. A pair never takes its asset from one name and its checksum from
+/// another.
+fn published_pair(
+    assets: &HashMap<String, Asset>,
+    binary: Binary,
+    commit: &str,
+) -> Option<(Asset, Asset)> {
+    binary
+        .names()
+        .published_names(commit)
+        .find_map(|name| complete_pair(assets, &name))
 }
 
 /// The asset `name` and its checksum when both are uploaded and within their bounds.
@@ -467,6 +500,7 @@ pub(super) const DIVERGENT: BinaryNames = BinaryNames {
     release_token: "planner-token",
     executable: "installed-bin",
     asset_stem: "published-file",
+    renamed: Some("renamed-file"),
 };
 
 #[cfg(test)]
@@ -537,6 +571,25 @@ mod tests {
         ]
         .into();
         assert!(complete_pair(&oversized, &gateway).is_none());
+    }
+
+    #[test]
+    fn a_gateway_pair_counts_under_either_name_but_never_across_names() {
+        let c = "a".repeat(40);
+        let [hub, gateway] =
+            ["orbit-hub", "orbit-gateway"].map(|n| format!("{n}-{c}-linux-x86_64"));
+        let [hub_sum, gateway_sum] = [&hub, &gateway].map(|n| format!("{n}.sha256"));
+        let found = |names: &[&String]| {
+            let assets = names.iter().map(|name| asset(name, 10)).collect();
+            published_pair(&assets, Binary::Gateway, &c).map(|(file, sum)| (file.name, sum.name))
+        };
+        let hub_pair = Some((hub.clone(), hub_sum.clone()));
+        let gateway_pair = Some((gateway.clone(), gateway_sum.clone()));
+        assert_eq!(found(&[&hub, &hub_sum]), hub_pair);
+        assert_eq!(found(&[&gateway, &gateway_sum]), gateway_pair);
+        assert_eq!(found(&[&gateway, &gateway_sum, &hub, &hub_sum]), hub_pair);
+        assert_eq!(found(&[&gateway, &gateway_sum, &hub]), gateway_pair);
+        assert_eq!(found(&[&hub, &gateway_sum]), None);
     }
 
     #[test]

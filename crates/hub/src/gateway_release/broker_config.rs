@@ -1,6 +1,6 @@
 //! Updates the Hub host's own NATS broker auth config during a Gateway release.
 //!
-//! Runs inside the transient `release-swap` systemd unit (as root, outside `orbit-gateway.service`'s
+//! Runs inside the transient `release-swap` systemd unit (as root, outside the Hub unit's
 //! cgroup and mount sandbox) using the new release binary's `nats-config` renderer, before the
 //! Gateway symlink flips or the new Hub starts.
 //!
@@ -17,6 +17,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
+use orbit_hub_core::db::broker::BrokerOwner;
+use orbit_hub_core::{EffectiveBroker, nats_auth};
 use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -63,26 +65,120 @@ pub(super) trait BrokerHost {
     async fn reload(&mut self) -> Result<()>;
 }
 
+/// What makes a local broker the launching Hub's own. A host may also run another fleet's broker
+/// under a stock unit name, and this Hub's rendered config would lock that fleet out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HubIdentity {
+    owner: BrokerOwner,
+    /// The public keys this Hub's broker admits, from `ORBIT_NATS_SEED`.
+    keys: orbit_proto::nats::Authorization,
+}
+
+impl HubIdentity {
+    /// Reads the broker the running Hub uses (its stored record, else its environment) and its keys.
+    /// Blocking: it opens the database, and dials the old broker of a pending relocation.
+    fn read(env: &[(OsString, OsString)], database: &Path) -> Result<Self> {
+        let value = |name| {
+            env_value(env, name)
+                .map(|value| value.to_str().map(str::to_owned))
+                .map(|value| value.with_context(|| format!("{name} must be UTF-8")))
+                .transpose()
+        };
+        let broker = EffectiveBroker::resolve(
+            database,
+            value("ORBIT_NATS_URL")?,
+            value("ORBIT_AGENT_NATS_URL")?,
+        )?;
+        let seed = zeroize::Zeroizing::new(
+            value("ORBIT_NATS_SEED")?.context("the running Gateway has no ORBIT_NATS_SEED")?,
+        );
+        Ok(Self {
+            owner: broker.owner(),
+            keys: nats_auth::Keys::from_seed(&seed)?.authorization(),
+        })
+    }
+
+    /// Whether a live auth config already admits this Hub: its keys are both named outside comments.
+    /// An environment-only Hub counts as its broker's owner wherever that broker runs, so ownership
+    /// alone never proves that a local one is its own.
+    fn admitted_by(&self, auth: &str) -> bool {
+        [&self.keys.issuer, &self.keys.gateway]
+            .into_iter()
+            .all(|key| {
+                auth.lines().map(strip_comment).any(|line| {
+                    line.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|word| word == key)
+                })
+            })
+    }
+}
+
+/// The one of `brokers` that serves this Hub. None for an external broker, and none when no local
+/// broker's live config admits this Hub. A broker that cannot be inspected fails the release only
+/// when this Hub's own is not found: it may be the one.
+fn own_broker(hub: &HubIdentity, brokers: Vec<Result<LocalBroker>>) -> Result<Option<LocalBroker>> {
+    if hub.owner == BrokerOwner::External {
+        return Ok(None);
+    }
+    let mut unread = None;
+    for broker in brokers {
+        let read = broker.and_then(|broker| match fs::read_to_string(&broker.auth_config) {
+            Ok(auth) => Ok(hub.admitted_by(&auth).then_some(broker)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("read {}", broker.auth_config.display())),
+        });
+        match read {
+            Ok(Some(own)) => return Ok(Some(own)),
+            Ok(None) => {}
+            Err(err) => unread = unread.or(Some(err)),
+        }
+    }
+    unread.map_or(Ok(None), Err)
+}
+
 /// Renders the Hub host's broker config with `new_binary` (using the running Gateway's
 /// environment), validates any change with the running broker's `nats-server -t -c`, writes the
 /// included `nats-auth.conf` atomically preserving owner and mode, and reloads the broker.
 ///
-/// Returns `Ok(None)` when the Hub host does not run a local include-based NATS broker (for
-/// example, when the broker lives on a dedicated `nats`-role node).
+/// Returns `Ok(None)` when the Hub host does not run this Hub's own include-based NATS broker (for
+/// example, when the broker lives on a dedicated `nats`-role node, or the local one serves another
+/// fleet). Nothing is rendered, written or reloaded then.
 pub(super) async fn apply_on_host(
     new_binary: &Path,
     gateway_pid: u32,
     database: &Path,
 ) -> Result<Option<Outcome>> {
-    let Some(broker) = discover_local_broker().await? else {
+    let bytes = fs::read(format!("/proc/{gateway_pid}/environ"))
+        .with_context(|| format!("read environment of running Gateway process {gateway_pid}"))?;
+    let env = parse_proc_environ(&bytes);
+    let hub = tokio::task::spawn_blocking({
+        let (env, database) = (env.clone(), database.to_path_buf());
+        move || HubIdentity::read(&env, &database)
+    })
+    .await?
+    .context("identify the running Gateway's NATS broker")?;
+    if hub.owner == BrokerOwner::External {
+        return Ok(None);
+    }
+    let brokers = discover_local_brokers().await;
+    apply_to_own(&hub, brokers, |broker| SystemBroker {
+        new_binary: new_binary.to_path_buf(),
+        env,
+        database: database.to_path_buf(),
+        broker,
+    })
+    .await
+}
+
+async fn apply_to_own<H: BrokerHost>(
+    hub: &HubIdentity,
+    brokers: Vec<Result<LocalBroker>>,
+    host: impl FnOnce(LocalBroker) -> H,
+) -> Result<Option<Outcome>> {
+    let Some(broker) = own_broker(hub, brokers)? else {
         return Ok(None);
     };
-    let mut host = SystemBroker {
-        new_binary: new_binary.to_path_buf(),
-        gateway_pid,
-        database: database.to_path_buf(),
-        broker: broker.clone(),
-    };
+    let mut host = host(broker.clone());
     let outcome = apply(
         &broker.main_config,
         &broker.auth_config,
@@ -210,17 +306,18 @@ fn stage_validation_config(
     Ok(staged_main)
 }
 
-async fn discover_local_broker() -> Result<Option<LocalBroker>> {
-    let mut active = None;
+/// Every running stock broker unit with an auth include. Two fleets can each run one on the host.
+async fn discover_local_brokers() -> Vec<Result<LocalBroker>> {
+    let mut brokers = Vec::new();
     for unit in BROKER_UNITS {
         if let Some(pid) = unit_main_pid(unit).await {
-            active = Some((unit, pid));
-            break;
+            brokers.extend(inspect_broker(unit, pid).transpose());
         }
     }
-    let Some((unit, pid)) = active else {
-        return Ok(None);
-    };
+    brokers
+}
+
+fn inspect_broker(unit: &str, pid: u32) -> Result<Option<LocalBroker>> {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
         .with_context(|| format!("read /proc/{pid}/cmdline for {unit}"))?;
     let binary = running_binary(pid, &cmdline)
@@ -372,7 +469,8 @@ async fn systemctl(args: &[&str]) -> Result<Vec<u8>> {
 
 struct SystemBroker {
     new_binary: PathBuf,
-    gateway_pid: u32,
+    /// The running Gateway's environment.
+    env: Vec<(OsString, OsString)>,
     database: PathBuf,
     broker: LocalBroker,
 }
@@ -388,24 +486,22 @@ fn file_sha256_if_present(path: &Path) -> Result<Option<[u8; 32]>> {
     Ok(Some(hasher.finalize().into()))
 }
 
-fn env_pem_path(env: &[(OsString, OsString)]) -> Option<PathBuf> {
+fn env_value<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr> {
     env.iter()
         .rev()
-        .find(|(key, _)| key == OsStr::new("ORBIT_NATS_WS_PEM"))
-        .filter(|(_, val)| !val.is_empty())
-        .map(|(_, val)| PathBuf::from(val))
+        .find(|(key, _)| key == OsStr::new(name))
+        .map(|(_, val)| val.as_os_str())
+}
+
+fn env_pem_path(env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    env_value(env, "ORBIT_NATS_WS_PEM")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
 }
 
 impl BrokerHost for SystemBroker {
     async fn render(&mut self) -> Result<Rendered> {
-        let bytes = fs::read(format!("/proc/{}/environ", self.gateway_pid)).with_context(|| {
-            format!(
-                "read environment of running Gateway process {}",
-                self.gateway_pid
-            )
-        })?;
-        let env = parse_proc_environ(&bytes);
-        let pem_path = env_pem_path(&env);
+        let pem_path = env_pem_path(&self.env);
         let pem_before = pem_path
             .as_deref()
             .map(file_sha256_if_present)
@@ -415,7 +511,7 @@ impl BrokerHost for SystemBroker {
         command
             .arg("nats-config")
             .env_clear()
-            .envs(env)
+            .envs(self.env.iter().map(|(key, val)| (key, val)))
             .env("ORBIT_DB", &self.database)
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -668,6 +764,112 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&auth).unwrap(), live);
         assert_eq!(fs::read(&pem).unwrap(), b"renewed-leaf-pem");
+    }
+
+    /// A Hub's environment with a synthetic seed of `byte`s.
+    fn hub_env(byte: u8, nats_url: &str) -> Vec<(OsString, OsString)> {
+        use base64::Engine as _;
+        let seed = base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+        [
+            ("ORBIT_NATS_SEED", format!("base64:{seed}")),
+            ("ORBIT_NATS_URL", nats_url.to_owned()),
+        ]
+        .map(|(key, val)| (key.into(), val.into()))
+        .to_vec()
+    }
+
+    fn broker_in(dir: &Path, unit: &str, hub: &HubIdentity) -> LocalBroker {
+        fs::create_dir(dir).unwrap();
+        let live = orbit_proto::nats::authorization(&hub.keys);
+        let (main_config, auth_config) = setup_files(dir, &live);
+        LocalBroker {
+            unit: unit.into(),
+            binary: "/usr/bin/nats-server".into(),
+            main_config,
+            auth_config,
+            auth_include: "nats-auth.conf".into(),
+        }
+    }
+
+    /// `orbit` serves the stock broker unit on a host where `orbit-alt` runs a second Hub.
+    #[tokio::test]
+    async fn a_coexisting_hub_never_writes_or_reloads_the_other_fleets_broker() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("orbit-alt.db");
+        let orbit = HubIdentity::read(&hub_env(1, "nats://127.0.0.1:4222"), &database).unwrap();
+        let stock = broker_in(&dir.path().join("orbit"), "orbit-nats.service", &orbit);
+        let live = fs::read(&stock.auth_config).unwrap();
+        let inode = fs::metadata(&stock.auth_config).unwrap().ino();
+        let untouched = || {
+            assert_eq!(fs::read(&stock.auth_config).unwrap(), live);
+            assert_eq!(fs::metadata(&stock.auth_config).unwrap().ino(), inode);
+        };
+
+        // The external broker is named only in the environment, so the owner reads `Hub`.
+        let env = hub_env(2, "nats://10.44.0.9:4222");
+        let alt = HubIdentity::read(&env, &database).unwrap();
+        assert_eq!(alt.owner, BrokerOwner::Hub);
+        let result = apply_to_own(&alt, vec![Ok(stock.clone())], |_| -> FakeBroker {
+            panic!("the other fleet's broker must not be rendered for")
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+        untouched();
+
+        // The external broker is recorded, as after an adoption or a relocation.
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute_batch(orbit_hub_core::db::broker::CREATE_TABLE)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO hub_broker_settings (id, owner, hub_url, agent_url, updated_at)
+             VALUES (1, 'external', 'nats://10.44.0.9:4222', 'nats://10.44.0.9:4222', 't')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let recorded = HubIdentity::read(&env, &database).unwrap();
+        assert_eq!(recorded.owner, BrokerOwner::External);
+        // Not even a broker that admits this Hub's keys is touched then.
+        let old = broker_in(&dir.path().join("old"), "nats-server.service", &alt);
+        assert_eq!(
+            own_broker(&recorded, vec![Ok(stock.clone()), Ok(old)]).unwrap(),
+            None
+        );
+        untouched();
+    }
+
+    #[tokio::test]
+    async fn a_hub_updates_its_own_broker_beside_another_fleets() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("missing.db");
+        let read =
+            |byte| HubIdentity::read(&hub_env(byte, "nats://127.0.0.1:4222"), &database).unwrap();
+        let (orbit, alt) = (read(1), read(2));
+        let stock = broker_in(&dir.path().join("orbit"), "orbit-nats.service", &orbit);
+        let own = broker_in(&dir.path().join("alt"), "nats-server.service", &alt);
+        let live = fs::read(&stock.auth_config).unwrap();
+        // One broker that cannot be inspected does not hide this Hub's own.
+        let brokers = || vec![Err(anyhow::anyhow!("no -c argument")), Ok(stock.clone())];
+        let found = brokers().into_iter().chain([Ok(own.clone())]).collect();
+        let result = apply_to_own(&alt, found, |broker| {
+            assert_eq!(broker, own);
+            FakeBroker::new("ping_max: 2\n")
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Some(Outcome::Updated));
+        assert_eq!(fs::read(&own.auth_config).unwrap(), b"ping_max: 2\n");
+        assert_eq!(fs::read(&stock.auth_config).unwrap(), live);
+
+        assert!(own_broker(&alt, brokers()).is_err(), "it may be this Hub's");
+
+        // A key that only a comment names admits nobody.
+        let commented: String = orbit_proto::nats::authorization(&alt.keys)
+            .lines()
+            .map(|line| format!("# {line}\n"))
+            .collect();
+        assert!(!alt.admitted_by(&commented));
     }
 
     #[test]

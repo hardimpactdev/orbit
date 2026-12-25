@@ -5958,6 +5958,13 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
             let s = state(&app).await;
             seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
             seed_incident_quarantined_proof(incident_id, "proof-lock-idem", 1, &session_id).await;
+            // A Hub that already names its sessions `orbit-hub-<run_id>` recorded this proof.
+            db::sql("UPDATE ci_scaleset_proofs SET owner_name = 'orbit-hub-proof-lock-idem' WHERE operation_id = ?1")
+                .unwrap()
+                .bind(incident_id.to_string())
+                .update()
+                .await
+                .unwrap();
 
             let res1 = s
                 .app

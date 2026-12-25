@@ -35,9 +35,9 @@ pub(crate) use install::{Version, is_hex, release_id};
 pub use orbit_hub_core::operations::kinds::GATEWAY_RELEASE as KIND;
 pub(crate) const FAILED: &str = "gateway.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
-pub(crate) use swap::main as run_helper;
+pub(crate) use swap::{main as run_helper, serving_unit};
 
-pub(crate) const VERSION: &str = match option_env!("ORBIT_GATEWAY_BUILD_COMMIT") {
+pub(crate) const VERSION: &str = match orbit_hub_core::BUILD_COMMIT {
     Some(commit) => commit,
     None => env!("CARGO_PKG_VERSION"),
 };
@@ -66,7 +66,7 @@ impl Settings {
             _ => host,
         };
         Ok(Self {
-            layout: &LAYOUTS[0],
+            layout: install::running(&LAYOUTS, &std::env::current_exe()?),
             database: std::path::absolute(db)?,
             health_url: format!("http://{host}:{port}/health"),
             keep,
@@ -321,12 +321,12 @@ pub(crate) async fn service() -> db::Result<laravel::container::Inject<Service>>
 
 pub(crate) fn source_from_env() -> Result<crate::github::release::Settings> {
     use crate::github::release::{DEFAULT_CHECK, DEFAULT_REPOSITORY, Settings};
+    use orbit_hub_core::state::hub_var;
     Settings::new(
-        &std::env::var("ORBIT_GATEWAY_RELEASE_REPOSITORY")
-            .unwrap_or_else(|_| DEFAULT_REPOSITORY.into()),
-        std::env::var("ORBIT_GATEWAY_RELEASE_CHECK").unwrap_or_else(|_| DEFAULT_CHECK.into()),
+        &hub_var("ORBIT_HUB_RELEASE_REPOSITORY").unwrap_or_else(|_| DEFAULT_REPOSITORY.into()),
+        hub_var("ORBIT_HUB_RELEASE_CHECK").unwrap_or_else(|_| DEFAULT_CHECK.into()),
     )
-    .context("invalid ORBIT_GATEWAY_RELEASE_REPOSITORY or ORBIT_GATEWAY_RELEASE_CHECK")
+    .context("invalid ORBIT_HUB_RELEASE_REPOSITORY or ORBIT_HUB_RELEASE_CHECK (or their ORBIT_GATEWAY_* names)")
 }
 
 pub(crate) fn start(state: &AppState, operation: db::Operation) {

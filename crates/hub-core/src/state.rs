@@ -14,7 +14,7 @@ pub struct Config {
     pub listen: String,
     pub wireguard_network: access::WireGuardNetwork,
     pub trusted_proxies: access::TrustedProxies,
-    /// The DNS names a request's `Host` may carry (`ORBIT_GATEWAY_HOSTS` adds to the built-in ones).
+    /// The DNS names a request's `Host` may carry (`ORBIT_HUB_HOSTS` adds to the built-in ones).
     pub gateway_hosts: access::GatewayHosts,
     /// Gateway and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::GatewayPorts,
@@ -88,6 +88,71 @@ fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
     }
 }
 
+/// Reads the Hub setting `ORBIT_HUB_<name>`, else `ORBIT_GATEWAY_<name>`, which installed Hubs still set.
+///
+/// # Errors
+/// As [`std::env::var`]. A set `ORBIT_HUB_<name>` always wins, also when it is not UTF-8.
+pub fn hub_var(name: &str) -> Result<String, std::env::VarError> {
+    hub_var_from(name, |name| std::env::var(name))
+}
+
+pub(crate) fn hub_var_from(
+    name: &str,
+    read: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<String, std::env::VarError> {
+    match read(name) {
+        Err(std::env::VarError::NotPresent) => {
+            read(&name.replacen("ORBIT_HUB_", "ORBIT_GATEWAY_", 1))
+        }
+        found => found,
+    }
+}
+
+/// The names the Hub's database file may have: today's and the one it moves to.
+pub const DATABASE_NAMES: [&str; 2] = ["gateway.db", "hub.db"];
+
+/// Refuses `db_path` when its folder would then hold the Hub's database under both
+/// [`DATABASE_NAMES`]. That covers a configured name that does not exist yet beside the other one:
+/// opening it would silently start a blank Hub, as would opening a link whose target is gone. One
+/// name that links to the other is one database.
+///
+/// # Errors
+/// When two databases compete, or the folder cannot be read.
+pub fn refuse_competing_database(db_path: &std::path::Path) -> anyhow::Result<()> {
+    let folder = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let [gateway, hub] = DATABASE_NAMES.map(|name| folder.join(name));
+    anyhow::ensure!(
+        !db_path.is_symlink() || db_path.try_exists()?,
+        "refusing {}: it links to a file that does not exist. Point it at the Hub's database",
+        db_path.display()
+    );
+    for path in [&gateway, &hub] {
+        if path.file_name() == db_path.file_name() {
+            continue;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err).context(format!("check {}", path.display())),
+        }
+    }
+    let one_file = matches!(
+        (gateway.canonicalize(), hub.canonicalize()),
+        (Ok(gateway), Ok(hub)) if gateway == hub
+    );
+    anyhow::ensure!(
+        one_file,
+        "refusing {}: {} and {} compete as the Hub's database. Keep the one that holds the Hub's data and move the other away",
+        db_path.display(),
+        gateway.display(),
+        hub.display()
+    );
+    Ok(())
+}
+
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let var =
@@ -108,6 +173,7 @@ impl Config {
             .filter(|v| !v.is_empty());
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
         let db_path = var("ORBIT_DB", "orbit.db");
+        refuse_competing_database(std::path::Path::new(&db_path))?;
         let broker = EffectiveBroker::resolve(
             std::path::Path::new(&db_path),
             std::env::var("ORBIT_NATS_URL").ok(),
@@ -127,11 +193,14 @@ impl Config {
             realtime_url.as_deref(),
             wireguard_port,
         )?;
-        let release_keep = var("ORBIT_GATEWAY_RELEASE_KEEP", "3")
+        let release_keep = hub_var("ORBIT_HUB_RELEASE_KEEP")
+            .unwrap_or_else(|_| "3".into())
             .parse::<usize>()
             .ok()
             .filter(|&keep| keep >= 2)
-            .context("ORBIT_GATEWAY_RELEASE_KEEP must be an integer of at least 2")?;
+            .context(
+                "ORBIT_HUB_RELEASE_KEEP (or ORBIT_GATEWAY_RELEASE_KEEP) must be an integer of at least 2",
+            )?;
         Ok(Self {
             bootstrap: bootstrap::Settings {
                 agent_nats_url: broker.agent_url().to_owned(),
@@ -798,6 +867,60 @@ pub async fn refresh_vpn_after_commit() -> db::Result<()> {
         Ok(())
     })
     .await
+}
+
+#[cfg(test)]
+mod hub_rename_tests {
+    use super::*;
+    use std::env::VarError;
+
+    #[test]
+    fn a_hub_setting_wins_over_its_gateway_name() {
+        let read = |set: &[(&str, &str)]| {
+            hub_var_from("ORBIT_HUB_RELEASE_KEEP", |name| {
+                set.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+                    .ok_or(VarError::NotPresent)
+            })
+        };
+        let gateway = ("ORBIT_GATEWAY_RELEASE_KEEP", "4");
+        let hub = ("ORBIT_HUB_RELEASE_KEEP", "5");
+        assert_eq!(read(&[]), Err(VarError::NotPresent));
+        assert_eq!(read(&[gateway]).as_deref(), Ok("4"));
+        assert_eq!(read(&[gateway, hub]).as_deref(), Ok("5"));
+        let unreadable = hub_var_from("ORBIT_HUB_HOSTS", |name| match name {
+            "ORBIT_HUB_HOSTS" => Err(VarError::NotUnicode("x".into())),
+            _ => Ok("gw.example.com".into()),
+        });
+        assert!(matches!(unreadable, Err(VarError::NotUnicode(_))));
+    }
+
+    #[test]
+    fn competing_hub_databases_are_refused_before_one_is_created() {
+        for [configured, other] in [["gateway.db", "hub.db"], ["hub.db", "gateway.db"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let [db, other] = [configured, other].map(|name| dir.path().join(name));
+            refuse_competing_database(&db).unwrap();
+            std::fs::write(&db, "live").unwrap();
+            refuse_competing_database(&db).unwrap();
+            std::fs::write(&other, "live").unwrap();
+            let both = refuse_competing_database(&db).unwrap_err().to_string();
+            assert!(both.contains("compete"), "{both}");
+            assert!(refuse_competing_database(&dir.path().join("orbit.db")).is_err());
+
+            // The configured name does not exist: a start would create a blank database.
+            std::fs::remove_file(&db).unwrap();
+            refuse_competing_database(&db).unwrap_err();
+            assert!(!db.exists());
+            refuse_competing_database(&dir.path().join("orbit.db")).unwrap();
+
+            std::os::unix::fs::symlink(&other, &db).unwrap();
+            refuse_competing_database(&db).unwrap();
+            std::fs::remove_file(&other).unwrap();
+            refuse_competing_database(&db).unwrap_err();
+        }
+    }
 }
 
 #[cfg(test)]

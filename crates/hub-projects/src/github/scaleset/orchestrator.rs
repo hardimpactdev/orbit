@@ -477,7 +477,7 @@ pub async fn resume_interrupted_proof(
 /// terminal failed, quarantined private Sabre pre-JIT Scale Set proof.
 ///
 /// Enforces every private Sabre pin across both the original Operation's stored input and durable
-/// proof record, matching `owner_name == orbit-gateway-<run_id>`, persisted positive
+/// proof record, matching `owner_name` (`orbit-hub-<run_id>` or `orbit-gateway-<run_id>`), persisted positive
 /// `scale_set_id` and valid non-nil UUID `session_id`, zero acquisition/JIT/order intent,
 /// `technician_cleanup_verified == true`, `hub_cleanup_verified == false`, and non-empty
 /// `quarantine_reason`. Returns [`ScaleSetError::AlreadyCleaned`] when an otherwise-eligible
@@ -553,10 +553,12 @@ pub fn validate_cleanup_target(
             "durable proof run_id is empty".into(),
         ));
     }
-    let expected_owner = format!("orbit-gateway-{}", record.run_id);
-    if record.owner_name != expected_owner {
+    let owned = ["orbit-hub", "orbit-gateway"]
+        .iter()
+        .any(|hub| record.owner_name == format!("{hub}-{}", record.run_id));
+    if !owned {
         return Err(ScaleSetError::CleanupIneligible(
-            "durable proof owner_name does not match expected orbit-gateway-<run_id> identity"
+            "durable proof owner_name does not match expected orbit-hub-<run_id> or orbit-gateway-<run_id> identity"
                 .into(),
         ));
     }

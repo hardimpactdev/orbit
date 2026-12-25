@@ -114,9 +114,11 @@ impl Plan {
     fn command(&self, recovery: bool) -> Command {
         let mut command = Command::new("systemd-run");
         let suffix = if recovery { "-recover" } else { "" };
+        let launching = self.previous_layout();
         command
             .arg(format!(
-                "--unit=orbit-gateway-release-{}{suffix}",
+                "--unit={}-release-{}{suffix}",
+                launching.unit(),
                 self.operation
             ))
             .args([
@@ -126,9 +128,19 @@ impl Plan {
                 "--wait",
                 "--property=Type=exec",
                 "--property=RuntimeMaxSec=450",
-                "--",
-            ])
-            .arg(install::binary(self.previous_layout(), &self.previous))
+            ]);
+        // A transient unit starts without the Hub's environment, and the helper validates the plan
+        // against its own layouts.
+        if launching.prefix() != orbit_proto::DEFAULT_NAME_PREFIX {
+            command.arg(format!(
+                "--setenv={}={}",
+                install::PREFIX_ENV,
+                launching.prefix()
+            ));
+        }
+        command
+            .arg("--")
+            .arg(install::binary(launching, &self.previous))
             .arg(ARG)
             .arg(plan_path(&self.root, self.operation));
         command
@@ -453,6 +465,29 @@ async fn service_pid(layout: &Layout) -> Option<u32> {
         .filter(|&pid| pid != 0)
 }
 
+/// The unit whose main process is this Hub: `<prefix>-gateway.service` or `<prefix>-hub.service`.
+pub(crate) async fn serving_unit() -> Result<&'static str> {
+    let main_pids = [
+        service_pid(&LAYOUTS[0]).await,
+        service_pid(&LAYOUTS[1]).await,
+    ];
+    unit_of(&LAYOUTS, main_pids, std::process::id())
+}
+
+fn unit_of(layouts: &[Layout; 2], main_pids: [Option<u32>; 2], pid: u32) -> Result<&str> {
+    layouts
+        .iter()
+        .zip(main_pids)
+        .find(|(_, main)| *main == Some(pid))
+        .map(|(layout, _)| layout.service.as_str())
+        .with_context(|| {
+            format!(
+                "neither {} nor {} runs this Hub",
+                layouts[0].service, layouts[1].service
+            )
+        })
+}
+
 fn runs_binary(pid: u32, binary: &Path) -> bool {
     let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
     exe.is_ok_and(|exe| binary.canonicalize().is_ok_and(|path| path == exe))
@@ -656,10 +691,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_hub_restarts_only_the_prefixed_unit_that_runs_it() {
+        let layouts = install::layouts(Path::new("/opt"), "orbit-alt");
+        let unit = |main_pids| unit_of(&layouts, main_pids, 42);
+        assert_eq!(unit([Some(42), None]).unwrap(), "orbit-alt-gateway.service");
+        assert_eq!(unit([Some(7), Some(42)]).unwrap(), "orbit-alt-hub.service");
+        assert!(unit([Some(7), None]).is_err());
+    }
+
+    /// The helper's unit has no Hub environment, so a coexisting Hub hands it the prefix.
+    #[test]
+    fn a_prefixed_hub_launches_a_helper_that_accepts_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let layouts = install::layouts(dir.path(), "orbit-alt");
+        for rollback in [false, true] {
+            let plan = bridge(&layouts, rollback);
+            let command = plan.command(true);
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            let name = if rollback { "hub" } else { "gateway" };
+            assert_eq!(
+                args[0],
+                format!("--unit=orbit-alt-{name}-release-{}-recover", plan.operation)
+            );
+            let setenv = args
+                .iter()
+                .position(|arg| *arg == "--setenv=ORBIT_NAME_PREFIX=orbit-alt")
+                .unwrap();
+            assert_eq!(args[setenv + 1], "--");
+            plan.validate_in(&layouts).unwrap();
+            plan.validate_in(&install::layouts(dir.path(), "orbit"))
+                .unwrap_err();
+        }
+    }
+
     #[tokio::test]
     async fn worker_rejects_corrupt_and_invalid_plans_before_locking_or_calling_systemd() {
         let dir = tempfile::tempdir().unwrap();
-        let layouts = install::layouts(dir.path());
+        let layouts = install::layouts(dir.path(), "orbit");
         let root = &layouts[0].root;
         let plan = plan(root);
         let path = plan_path(root, plan.operation);
@@ -884,7 +957,7 @@ mod tests {
     #[tokio::test]
     async fn missing_target_refuses_before_swap_intent_or_stopping_the_previous_service() {
         let dir = tempfile::tempdir().unwrap();
-        let plan = bridge(&install::layouts(dir.path()), false);
+        let plan = bridge(&install::layouts(dir.path(), "orbit"), false);
         let mut host = Fake {
             missing_unit: Some(plan.target_layout().service.clone()),
             ..Fake::default()
@@ -903,7 +976,7 @@ mod tests {
     async fn failed_target_restart_and_stop_still_recover_the_previous_service() {
         for interrupted in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let plan = bridge(&install::layouts(dir.path()), false);
+            let plan = bridge(&install::layouts(dir.path(), "orbit"), false);
             let mut host = Fake {
                 missing_unit: Some(plan.target_layout().service.clone()),
                 flip_links: true,
@@ -939,7 +1012,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_never_replaces_sqlite_while_the_target_is_running() {
         let dir = tempfile::tempdir().unwrap();
-        let mut plan = bridge(&install::layouts(dir.path()), true);
+        let mut plan = bridge(&install::layouts(dir.path(), "orbit"), true);
         plan.restore_from = Some(dir.path().join("backup"));
         let mut host = Fake {
             stop_failure: Some(plan.target_layout().service.clone()),
@@ -957,7 +1030,7 @@ mod tests {
     #[tokio::test]
     async fn cross_layout_deploy_and_rollback_keep_the_launchers_journal() {
         let dir = tempfile::tempdir().unwrap();
-        let layouts = install::layouts(dir.path());
+        let layouts = install::layouts(dir.path(), "orbit");
         for rollback in [false, true] {
             let plan = bridge(&layouts, rollback);
             let previous = plan.previous_layout();
@@ -966,7 +1039,20 @@ mod tests {
             for recovery in [false, true] {
                 let cmd = plan.command(recovery);
                 let args: Vec<_> = cmd.as_std().get_args().collect();
-                assert_eq!(args[0].to_str().unwrap().ends_with("-recover"), recovery);
+                let suffix = if recovery { "-recover" } else { "" };
+                assert_eq!(
+                    args[0].to_str().unwrap(),
+                    format!(
+                        "--unit={}-release-{}{suffix}",
+                        previous.unit(),
+                        plan.operation
+                    )
+                );
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| arg.to_str().unwrap().starts_with("--setenv"))
+                );
                 assert_eq!(
                     args[args.len() - 3],
                     install::binary(previous, &plan.previous)
@@ -1006,7 +1092,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
         for interrupted in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let layouts = install::layouts(dir.path());
+            let layouts = install::layouts(dir.path(), "orbit");
             let mut plan = bridge(&layouts, true);
             let source = dir.path().join("backup");
             std::fs::create_dir(&source).unwrap();

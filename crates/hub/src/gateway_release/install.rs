@@ -8,9 +8,15 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 
+/// Prefixes the release folders and units, so a second Hub can share a host.
+pub(super) const PREFIX_ENV: &str = "ORBIT_NAME_PREFIX";
+
 /// Only these complete triples may be used for a release. The first is the legacy default.
-pub(super) static LAYOUTS: std::sync::LazyLock<[Layout; 2]> =
-    std::sync::LazyLock::new(|| layouts(Path::new("/opt")));
+pub(super) static LAYOUTS: std::sync::LazyLock<[Layout; 2]> = std::sync::LazyLock::new(|| {
+    let prefix =
+        std::env::var(PREFIX_ENV).unwrap_or_else(|_| orbit_proto::DEFAULT_NAME_PREFIX.to_owned());
+    layouts(Path::new("/opt"), &prefix)
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,12 +26,44 @@ pub(super) struct Layout {
     pub service: String,
 }
 
-pub(super) fn layouts(base: &Path) -> [Layout; 2] {
-    ["orbit-gateway", "orbit-hub"].map(|name| Layout {
-        root: base.join(name),
-        binary: format!("bin/{name}"),
-        service: format!("{name}.service"),
+impl Layout {
+    /// The unit's name without `.service`: `<prefix>-gateway` or `<prefix>-hub`.
+    pub fn unit(&self) -> &str {
+        self.service
+            .strip_suffix(".service")
+            .unwrap_or(&self.service)
+    }
+
+    pub fn prefix(&self) -> &str {
+        self.unit()
+            .rsplit_once('-')
+            .map_or(self.unit(), |(prefix, _)| prefix)
+    }
+}
+
+/// The prefix names the folder and the unit. The binary keeps its published name, as the Agent's does.
+pub(super) fn layouts(base: &Path, prefix: &str) -> [Layout; 2] {
+    ["gateway", "hub"].map(|name| Layout {
+        root: base.join(format!("{prefix}-{name}")),
+        binary: format!("bin/orbit-{name}"),
+        service: format!("{prefix}-{name}.service"),
     })
+}
+
+/// The layout whose `<version>/<binary>` is the running `exe`. A Hub that runs outside both roots
+/// (a development runtime) gets the default, which [`super::Settings::current`] refuses to release from.
+pub(super) fn running<'a>(layouts: &'a [Layout; 2], exe: &Path) -> &'a Layout {
+    layouts
+        .iter()
+        .find(|layout| {
+            let root = layout.root.canonicalize();
+            let Ok(path) = exe.strip_prefix(root.as_ref().unwrap_or(&layout.root)) else {
+                return false;
+            };
+            let mut path = path.components();
+            path.next().is_some() && path.as_path() == Path::new(&layout.binary)
+        })
+        .unwrap_or(&layouts[0])
 }
 
 const MANIFEST: &str = "release.json";
@@ -276,7 +314,7 @@ mod tests {
     #[test]
     fn only_a_matching_sha256_installs_an_immutable_version() {
         let dir = tempfile::tempdir().unwrap();
-        let [layout, _] = layouts(dir.path());
+        let [layout, _] = layouts(dir.path(), "orbit");
         let root = &layout.root;
         let needs_download = |commit| {
             select(std::slice::from_ref(&layout), commit)
@@ -309,9 +347,30 @@ mod tests {
     }
 
     #[test]
+    fn the_running_binary_selects_its_prefixed_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        for prefix in ["orbit", "orbit-alt"] {
+            let layouts = layouts(&base, prefix);
+            for (layout, name) in layouts.iter().zip(["gateway", "hub"]) {
+                assert_eq!(layout.root, base.join(format!("{prefix}-{name}")));
+                assert_eq!(layout.service, format!("{prefix}-{name}.service"));
+                assert_eq!(layout.unit(), format!("{prefix}-{name}"));
+                assert_eq!(layout.prefix(), prefix);
+                let exe = binary(layout, &"a".repeat(40));
+                assert_eq!(exe.file_name().unwrap(), &*format!("orbit-{name}"));
+                assert_eq!(running(&layouts, &exe), layout);
+            }
+            for other in ["runtime/current/bin/orbit-hub", "orbit-hub/bin/orbit-hub"] {
+                assert_eq!(running(&layouts, &base.join(other)), &layouts[0]);
+            }
+        }
+    }
+
+    #[test]
     fn retention_protects_the_current_and_previous_releases_and_counts_only_kept_versions() {
         let dir = tempfile::tempdir().unwrap();
-        let [layout, _] = layouts(dir.path());
+        let [layout, _] = layouts(dir.path(), "orbit");
         let root = &layout.root;
         let [a, b, c, d] = ['a', 'b', 'c', 'd'].map(|c| c.to_string().repeat(40));
         for commit in [&a, &b, &c, &d] {

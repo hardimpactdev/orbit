@@ -19,6 +19,8 @@ use url::Url;
 
 /// The Gateway every call goes to.
 pub const DEFAULT_ORBIT_GATEWAY_URL: &str = "https://gateway.orbit";
+/// The settings that name another Hub, in the order they are read.
+pub const HUB_URL_VARS: [&str; 2] = ["ORBIT_HUB_URL", "ORBIT_GATEWAY_URL"];
 const CONN_PREFIX: &str = "/api/v1/conn";
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(15_000);
 const MAX_BODY_LEN: usize = 2_000_000;
@@ -619,6 +621,23 @@ pub fn has_unsafe_segment(path: &str) -> bool {
                 decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\')
             }
         })
+}
+
+/// The origin of the Hub this process's environment names ([`HUB_URL_VARS`]); `None` means
+/// [`DEFAULT_ORBIT_GATEWAY_URL`]. A page can't read the environment, so the panel host passes this
+/// on with the bridge.
+#[must_use]
+pub fn configured_hub_origin() -> Option<String> {
+    hub_origin_from(|name| std::env::var(name).ok())
+}
+
+/// [`configured_hub_origin`] with `read` in place of the environment. As the Conn Server does, a
+/// value that is no http(s) address counts as unset.
+pub fn hub_origin_from(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    HUB_URL_VARS.iter().find_map(|name| {
+        let url = parse_gateway_base_url(&read(name)?).ok()?;
+        Some(url.origin().ascii_serialization())
+    })
 }
 
 fn gateway_base() -> Option<Url> {
@@ -1617,6 +1636,30 @@ mod tests {
                 operation.name
             );
         }
+    }
+
+    #[test]
+    fn the_hub_setting_wins_over_the_gateway_setting() {
+        let origin = |set: &[(&str, &str)]| {
+            hub_origin_from(|name| {
+                set.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
+        let hub = ("ORBIT_HUB_URL", "https://Hub.example.com/");
+        let gateway = ("ORBIT_GATEWAY_URL", " http://10.44.0.1:8080/x?y ");
+        assert_eq!(origin(&[]), None);
+        assert_eq!(
+            origin(&[gateway, hub]).as_deref(),
+            Some("https://hub.example.com")
+        );
+        assert_eq!(origin(&[gateway]).as_deref(), Some("http://10.44.0.1:8080"));
+        assert_eq!(
+            origin(&[("ORBIT_HUB_URL", "ftp://x"), gateway]).as_deref(),
+            Some("http://10.44.0.1:8080")
+        );
+        assert_eq!(origin(&[("ORBIT_HUB_URL", " ")]), None);
     }
 
     #[test]

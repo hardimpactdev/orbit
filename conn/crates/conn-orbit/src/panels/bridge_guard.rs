@@ -20,8 +20,8 @@
 //!   cannot bounce a request into or out of a Hub endpoint.
 //!
 //! The Hub's names and addresses come from the client's Hub configuration
-//! ([`crate::gateway::DEFAULT_ORBIT_GATEWAY_URL`] unless the client targets another Gateway) and
-//! what those names resolve to.
+//! ([`crate::gateway::DEFAULT_ORBIT_GATEWAY_URL`] and the Hub the environment names) and what those
+//! names resolve to.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -178,14 +178,25 @@ impl fmt::Debug for HubIdentity {
 }
 
 impl Default for HubIdentity {
-    /// The default Gateway ([`crate::gateway::DEFAULT_ORBIT_GATEWAY_URL`]), resolving its name on
-    /// every screened request.
+    /// The Hub this process is configured for ([`crate::gateway::configured_hub_origin`]) and the
+    /// default Gateway, resolving their names on every screened request.
     fn default() -> Self {
-        Self::resolving(&[crate::gateway::DEFAULT_ORBIT_GATEWAY_URL])
+        Self::configured(crate::gateway::configured_hub_origin().as_deref())
     }
 }
 
 impl HubIdentity {
+    /// The Hub at `origin`, when one is configured, and always the default Gateway: a panel may
+    /// address either, and this device may be a node of both.
+    #[must_use]
+    pub fn configured(origin: Option<&str>) -> Self {
+        let urls: Vec<&str> = origin
+            .into_iter()
+            .chain([crate::gateway::DEFAULT_ORBIT_GATEWAY_URL])
+            .collect();
+        Self::resolving(&urls)
+    }
+
     /// A Hub known by the hosts of `urls`, resolving its names on every screened request.
     #[must_use]
     pub fn resolving(urls: &[&str]) -> Self {
