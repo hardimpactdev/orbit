@@ -4224,8 +4224,8 @@ mod tests {
             "radius matches Conn default"
         );
 
-        let Some(light_theme) = conn_theme::theme_by_id("t3-code-light") else {
-            panic!("t3-code-light built-in theme must exist");
+        let Some(light_theme) = conn_theme::theme_by_id("conn-light") else {
+            panic!("conn-light built-in theme must exist");
         };
         let light_payload = theme_payload(&Tokens::derive(&light_theme));
         assert_eq!(

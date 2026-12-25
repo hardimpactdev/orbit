@@ -11,6 +11,42 @@ use super::search::{
 };
 use super::*;
 
+/// A write that reads first waits for another connection's write (a dropped engine's last one)
+/// instead of failing at once.
+#[test]
+fn a_transaction_that_reads_first_waits_for_another_writer() {
+    let path = std::env::temp_dir().join(format!(
+        "conn-store-tx-wait-{}.sqlite",
+        conn_support::uuid_v4()
+    ));
+    let mut store = Store::open(&path).unwrap();
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        other
+            .execute_batch("INSERT INTO meta (key, value) VALUES ('other', 1); COMMIT")
+            .unwrap();
+    });
+    let tx = store.tx().unwrap();
+    let seen: i64 = tx
+        .tx
+        .query_row("SELECT COUNT(*) FROM meta WHERE key = 'other'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(seen, 1, "the transaction started after the other write");
+    tx.tx
+        .execute("INSERT INTO meta (key, value) VALUES ('ours', 1)", [])
+        .unwrap();
+    tx.rollback();
+    writer.join().unwrap();
+    drop(store);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
 /// T3's `sortMessagesByTurnItemOrder`: item ordinal first, so a queued message stamped
 /// before the first answer still follows it; no item sorts last; then time, then id.
 #[test]

@@ -2562,7 +2562,7 @@ mod tests {
             ("c", "Old login", None),
         ];
         let long = "Vault could not answer. Open or update Vault and try again.";
-        for (theme_id, look) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+        for (theme_id, look) in [("dark-ocean", "dark"), ("conn-light", "light")] {
             let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
             let tokens = Tokens::derive(&theme);
             let ok = VaultLoginsStatus::Ok;

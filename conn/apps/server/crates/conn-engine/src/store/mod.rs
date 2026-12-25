@@ -394,7 +394,12 @@ impl Store {
             providers: &self.providers,
             starts: &mut self.starts,
             starts_changed: None,
-            tx: self.conn.transaction().map_err(err)?,
+            // The write lock comes first, so SQLite's busy wait applies: a transaction that has
+            // read cannot wait for it, and fails at once when another connection is writing.
+            tx: self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?,
             store_seq: &mut self.next_seq,
             next_seq: start,
             start,

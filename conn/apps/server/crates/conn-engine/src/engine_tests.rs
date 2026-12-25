@@ -158,8 +158,12 @@ async fn command_events(engine: &SqliteEngine, id: &'static str) -> Vec<Value> {
         .unwrap()
 }
 
+/// How long a test waits for a stream item. It only bounds a hang: a busy runner can stall a
+/// healthy engine for several seconds.
+const STREAM_ITEM_LIMIT: Duration = Duration::from_secs(30);
+
 async fn next<T: serde::Serialize, E: serde::Serialize>(stream: &mut Subscription<T, E>) -> Value {
-    next_within(stream, Duration::from_secs(5)).await
+    next_within(stream, STREAM_ITEM_LIMIT).await
 }
 
 /// [`next`] with its own limit, for an item whose write has a lot of work to do.
@@ -181,7 +185,7 @@ async fn next_within<T: serde::Serialize, E: serde::Serialize>(
 async fn until_run_ends<E: serde::Serialize>(
     stream: &mut Subscription<conn_contract::ThreadStreamItem, E>,
 ) -> Vec<(String, Value)> {
-    until_run_ends_within(stream, Duration::from_secs(5)).await
+    until_run_ends_within(stream, STREAM_ITEM_LIMIT).await
 }
 
 /// [`until_run_ends`] with its own limit for each event.

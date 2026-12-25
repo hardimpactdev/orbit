@@ -224,18 +224,18 @@ impl ProfileThemeSlot {
     #[must_use]
     pub fn stock() -> Self {
         Self::Reference {
-            id: "t3-code".to_owned(),
+            id: "conn".to_owned(),
             source: ThemeSlotSource::Stock,
         }
     }
 
-    /// Resolves this slot to the Conn theme id (`t3-code-light` / `t3-code-dark` for stock, or
+    /// Resolves this slot to the Conn theme id (`conn-light` / `conn-dark` for stock, or
     /// the slot's own id for built-in / custom / published themes), matching desktop and mobile.
     #[must_use]
     pub fn normalized_theme_id(&self, appearance: ProfileThemeAppearance) -> String {
         let stock_id = match appearance {
-            ProfileThemeAppearance::Light => "t3-code-light",
-            ProfileThemeAppearance::Dark => "t3-code-dark",
+            ProfileThemeAppearance::Light => "conn-light",
+            ProfileThemeAppearance::Dark => "conn-dark",
         };
         match self {
             Self::Reference {
@@ -244,7 +244,7 @@ impl ProfileThemeSlot {
             } => stock_id.to_owned(),
             other => {
                 let id = other.id();
-                if id == "t3-code" {
+                if id == "conn" {
                     stock_id.to_owned()
                 } else {
                     id.to_owned()
@@ -1440,7 +1440,7 @@ mod tests {
             "mode": "dark",
             "contrast": 50,
             "themes": {
-                "light": { "id": "t3-code-light", "source": "builtin" },
+                "light": { "id": "conn-light", "source": "builtin" },
                 "dark": { "id": "dark-mono", "source": "builtin" }
             },
             "customThemes": [
@@ -1452,7 +1452,7 @@ mod tests {
             "mode": "dark",
             "contrast": 50,
             "themes": {
-                "light": { "id": "t3-code-light", "source": "builtin" },
+                "light": { "id": "conn-light", "source": "builtin" },
                 "dark": { "id": "dark-ocean", "source": "builtin" }
             },
             "customThemes": [
@@ -1715,7 +1715,7 @@ mod tests {
             "mode": "dark",
             "contrast": 50,
             "themes": {
-                "light": { "id": "t3-code-light", "source": "builtin" },
+                "light": { "id": "conn-light", "source": "builtin" },
                 "dark": { "id": "dark-mono", "source": "builtin" }
             },
             "customThemes": []
@@ -1725,7 +1725,7 @@ mod tests {
             "mode": "dark",
             "contrast": 50,
             "themes": {
-                "light": { "id": "t3-code-light", "source": "builtin" },
+                "light": { "id": "conn-light", "source": "builtin" },
                 "dark": { "id": "dark-ocean", "source": "builtin" }
             },
             "customThemes": []

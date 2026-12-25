@@ -5,7 +5,7 @@
 //! ones) under `refs/t3/orchestration-v2/checkpoints/<scope key>/ordinal/<n>` in the workspace's
 //! own repository. The commit's first parent is `HEAD` (none on an unborn branch), its author
 //! and committer are "T3 Code", its message is `t3 checkpoint ref=<ref>`. It is built in a
-//! scratch index next to the repository's (`<common dir>/t3-checkpoint-index-<uuid>`), so the
+//! scratch index next to the repository's (`<common dir>/conn-checkpoint-index-<uuid>`), so the
 //! user's index and working tree are never touched. Git stores the objects; an unchanged tree
 //! reuses every blob and tree, and costs one commit object.
 //!
@@ -354,7 +354,7 @@ pub async fn capture(cwd: &Path, reference: &str) -> VcsResult<Captured> {
     }
     let temp = repo
         .common_dir
-        .join(format!("t3-checkpoint-index-{}", conn_support::uuid_v4()));
+        .join(format!("conn-checkpoint-index-{}", conn_support::uuid_v4()));
     let mut lock = temp.clone().into_os_string();
     lock.push(".lock");
     let cleanup = vec![temp.clone(), PathBuf::from(lock)];

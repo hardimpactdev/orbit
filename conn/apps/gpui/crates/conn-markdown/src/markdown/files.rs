@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn the_syntax_palette_is_the_source_views() {
         let dark = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("a theme"));
-        let light = Tokens::derive(&conn_theme::theme_by_id("t3-code-light").expect("a theme"));
+        let light = Tokens::derive(&conn_theme::theme_by_id("conn-light").expect("a theme"));
         assert_eq!(
             syntax_style(SyntaxRole::Keyword, &dark).color,
             Some(hex(0xc792dc))

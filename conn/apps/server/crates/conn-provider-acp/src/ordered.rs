@@ -113,12 +113,12 @@ mod tests {
     fn keeps_insertion_order() {
         let frame = obj()
             .with("protocolVersion", 2)
-            .with("info", obj().with("name", "t3-code"))
+            .with("info", obj().with("name", "conn"))
             .with("capabilities", obj())
             .with_opt("missing", None::<J>);
         assert_eq!(
             frame.to_line(),
-            r#"{"protocolVersion":2,"info":{"name":"t3-code"},"capabilities":{}}"#
+            r#"{"protocolVersion":2,"info":{"name":"conn"},"capabilities":{}}"#
         );
     }
 }

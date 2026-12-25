@@ -1,9 +1,8 @@
 // Conn maintains this file by hand. Cover changes with a regression test.
 
-/// The `version` of `apps/server/package.json` at the pinned Conn commit: the T3 server
-/// version this server stands in for. Clients compare it with their own version; the Codex
-/// provider sends it as its client version, as the T3 server does.
-pub const T3_SERVER_VERSION: &str = "0.1.10";
+/// The server version the contract follows. Clients compare it with their own version; the Codex
+/// provider sends it as its client version.
+pub const CONTRACT_SERVER_VERSION: &str = "0.1.10";
 
 /// `PROVIDER_SEND_TURN_MAX_FILE_BYTES` (packages/contracts/src/chatAttachment.ts).
 pub const PROVIDER_SEND_TURN_MAX_FILE_BYTES: u64 = 52428800;

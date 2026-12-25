@@ -121,7 +121,7 @@ pub struct FillSpec<'a> {
     pub target: &'a CredentialTarget,
     /// The credential. Never log it.
     pub value: &'a CredentialSecret,
-    /// Make the page's `__t3codeCredentialLocked` a fixed `true` before writing.
+    /// Make the page's `__connCredentialLocked` a fixed `true` before writing.
     pub lock: bool,
 }
 

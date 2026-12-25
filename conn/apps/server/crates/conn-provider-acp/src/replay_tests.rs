@@ -1203,13 +1203,13 @@ async fn antigravity_update_steps_fills_the_task_list() {
     );
 }
 
-/// The session names itself T3 Code to every `agy` and refuses no version itself.
+/// The session names itself `conn` to every `agy` and refuses no version itself.
 #[tokio::test]
-async fn antigravity_identifies_as_t3_code_to_every_version() {
+async fn antigravity_identifies_as_conn_to_every_version() {
     for version in ["1.5.0", "1.5.11"] {
         let mut fixture = antigravity_turn_with_thinking_level();
         let script = fixture["transcripts"][0].as_array_mut().unwrap();
-        let client = json!({"name": "t3-code", "version": "<any>"});
+        let client = json!({"name": "conn", "version": "<any>"});
         script[0]["frame"]["params"] = json!({"protocolVersion": 2, "info": client,
             "capabilities": "<any>", "clientCapabilities": "<any>", "clientInfo": client});
         script[1]["frame"]["result"]["agentInfo"]["version"] = json!(version);

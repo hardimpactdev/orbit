@@ -2,7 +2,7 @@ import type { CSSProperties } from "react";
 import ocean from "../../../../crates/conn-theme/themes/dark-ocean.json";
 import mono from "../../../../crates/conn-theme/themes/dark-mono.json";
 import {
-  T3_CODE_LIGHT_THEME_COLORS,
+  CONN_LIGHT_THEME_COLORS,
   type ThemeColors,
 } from "../../lab-shared/themePalettes";
 export type PhoneTheme = "dark-ocean" | "dark-mono" | "light";
@@ -10,7 +10,7 @@ export type PhoneTheme = "dark-ocean" | "dark-mono" | "light";
 export function nativeTheme(choice: PhoneTheme): CSSProperties {
   const c =
     choice === "light"
-      ? T3_CODE_LIGHT_THEME_COLORS
+      ? CONN_LIGHT_THEME_COLORS
       : choice === "dark-mono"
         ? mono.colors
         : ocean.colors;

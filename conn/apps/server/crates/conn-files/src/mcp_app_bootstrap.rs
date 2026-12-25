@@ -2,7 +2,7 @@
 pub(crate) const BOOTSTRAP: &str = r###"<script>(function(){try{void document.cookie;}catch(error){if(error&&error.name==="SecurityError"){Object.defineProperty(document,"cookie",{configurable:true,get:function(){return "";},set:function(){}});}}})();</script><script>
 (() => {
   try {
-    const initial = new URLSearchParams(location.search).get("t3-color-scheme");
+    const initial = new URLSearchParams(location.search).get("conn-color-scheme");
     if (initial === "light" || initial === "dark") {
       // A meta tag, unlike an inline style, survives the app's own <html style> attribute.
       const meta = document.createElement("meta");

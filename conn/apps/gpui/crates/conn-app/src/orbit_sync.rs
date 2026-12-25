@@ -645,7 +645,7 @@ impl Default for OrbitSyncState {
         let workspaces = snapshot.workspaces.clone();
         let profile_panels = snapshot.panels.clone();
         let mut custom_themes = Vec::new();
-        let mut light_theme_id = "t3-code-light".to_owned();
+        let mut light_theme_id = "conn-light".to_owned();
         let mut dark_theme_id = "dark-mono".to_owned();
         if let Some(base) = &snapshot.appearance_base
             && let Some(parsed) = parse_profile_appearance(&Value::Object(base.clone()))
@@ -1254,15 +1254,15 @@ fn normalize_slot_theme_id(slot: &ProfileThemeSlot, appearance: Appearance) -> S
             source: ThemeSlotSource::Stock,
             ..
         } => match appearance {
-            Appearance::Light => "t3-code-light".to_owned(),
-            Appearance::Dark => "t3-code-dark".to_owned(),
+            Appearance::Light => "conn-light".to_owned(),
+            Appearance::Dark => "conn-dark".to_owned(),
         },
         other => {
             let id = other.id();
-            if id == "t3-code" {
+            if id == "conn" {
                 match appearance {
-                    Appearance::Light => "t3-code-light".to_owned(),
-                    Appearance::Dark => "t3-code-dark".to_owned(),
+                    Appearance::Light => "conn-light".to_owned(),
+                    Appearance::Dark => "conn-dark".to_owned(),
                 }
             } else {
                 id.to_owned()
@@ -1276,7 +1276,7 @@ fn theme_slot_for_id(
     appearance: Appearance,
     custom_themes: &[ThemeDefinition],
 ) -> ProfileThemeSlot {
-    if theme_id == "t3-code-light" || theme_id == "t3-code-dark" || theme_id == "t3-code" {
+    if theme_id == "conn-light" || theme_id == "conn-dark" || theme_id == "conn" {
         return ProfileThemeSlot::stock();
     }
     if conn_theme::theme_by_id(theme_id).is_some() {

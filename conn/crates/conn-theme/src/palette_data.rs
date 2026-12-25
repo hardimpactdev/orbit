@@ -1,7 +1,7 @@
 //! Built-in palette role tables mirrored verbatim from
 //! `packages/shared/src/themePalettes.ts`.
 
-pub(crate) const T3_CODE_LIGHT_ROLES: &[(&str, &str)] = &[
+pub(crate) const CONN_LIGHT_ROLES: &[(&str, &str)] = &[
     ("searchMatchBackground", "#ffde8b"),
     ("searchMatchForeground", "#21180a"),
     ("searchMatchActiveBackground", "#eea52b"),
@@ -65,7 +65,7 @@ pub(crate) const T3_CODE_LIGHT_ROLES: &[(&str, &str)] = &[
     ("terminalScrollbarHover", "#bdbdbd"),
 ];
 
-pub(crate) const T3_CODE_DARK_ROLES: &[(&str, &str)] = &[
+pub(crate) const CONN_DARK_ROLES: &[(&str, &str)] = &[
     ("searchMatchBackground", "#8c6c1f"),
     ("searchMatchForeground", "#f5f5f5"),
     ("searchMatchActiveBackground", "#eea52b"),

@@ -6,10 +6,10 @@
 use conn_contract::TerminalAttachStreamEvent as Event;
 
 /// Random per-run tokens keep script output from spoofing completion.
-const SENTINEL_PREFIX: &str = "__T3_SETUP_DONE__";
+const SENTINEL_PREFIX: &str = "__CONN_SETUP_DONE__";
 /// Canonical TTY input (before a line editor reads) caps a line below 1 KiB on Linux.
 const POSIX_MAX_LINE_BYTES: usize = 1_023;
-const POSIX_APPEND: &str = "__t3_command=\"$__t3_command\"";
+const POSIX_APPEND: &str = "__conn_command=\"$__conn_command\"";
 /// Newline-free output is bounded; the sentinel has its own line.
 const PARTIAL_LINE_MAX_LENGTH: usize = 4_096;
 /// A shell with an empty prompt never prints one; the wait for its redraw ends here.
@@ -69,7 +69,7 @@ fn wrap_posix(command: &str, sentinel: &str) -> String {
     let normalized = command.replace("\r\n", "\n");
     let evaluate = |payload: &str| {
         format!(
-            "( __t3_command=$(printf '%b_' {payload}); eval \"${{__t3_command%_}}\" ); printf '\\n{sentinel}%s\\n' \"$?\""
+            "( __conn_command=$(printf '%b_' {payload}); eval \"${{__conn_command%_}}\" ); printf '\\n{sentinel}%s\\n' \"$?\""
         )
     };
     let inline = evaluate(&format!("'{}'", encode_posix(&normalized)));
@@ -78,7 +78,7 @@ fn wrap_posix(command: &str, sentinel: &str) -> String {
     }
     let max_chunk_bytes = POSIX_MAX_LINE_BYTES - format!(" {POSIX_APPEND}''\r").len();
     let mut lines = Vec::new();
-    let mut prefix = "__t3_command=";
+    let mut prefix = "__conn_command=";
     let mut chunk = String::new();
     for character in normalized.chars() {
         let encoded = encode_posix(character.encode_utf8(&mut [0; 4]));
@@ -91,8 +91,8 @@ fn wrap_posix(command: &str, sentinel: &str) -> String {
     }
     lines.push(format!("{prefix}'{chunk}'"));
     lines.push(format!(
-        "{}; unset __t3_command",
-        evaluate("\"$__t3_command\"")
+        "{}; unset __conn_command",
+        evaluate("\"$__conn_command\"")
     ));
     // The leading space gives every line the history suppression a short command gets.
     lines.join("\r ")
@@ -103,7 +103,7 @@ pub(crate) fn wrap(command: &str, shell: CompletionShell, sentinel: &str) -> Str
     let body = command.replace("\r\n", "\r").replace('\n', "\r");
     match shell {
         CompletionShell::PowerShell => format!(
-            "$global:LASTEXITCODE = $null; & {{\r{body}\r}}; if ($null -ne $LASTEXITCODE) {{ $__t3c = $LASTEXITCODE }} elseif ($?) {{ $__t3c = 0 }} else {{ $__t3c = 1 }}; Write-Host \"{sentinel}$__t3c\""
+            "$global:LASTEXITCODE = $null; & {{\r{body}\r}}; if ($null -ne $LASTEXITCODE) {{ $__conn_code = $LASTEXITCODE }} elseif ($?) {{ $__conn_code = 0 }} else {{ $__conn_code = 1 }}; Write-Host \"{sentinel}$__conn_code\""
         ),
         CompletionShell::Fish => {
             format!("begin\r{body}\rend; printf '\\n{sentinel}%s\\n' $status")
@@ -125,11 +125,11 @@ pub(crate) fn wrap(command: &str, shell: CompletionShell, sentinel: &str) -> Str
             // Nu resolves imports before running cd; source a file rooted in the worktree.
             [
                 "$env.LAST_EXIT_CODE = 0".to_owned(),
-                "let __t3f = try { mktemp --tmpdir-path $env.T3CODE_WORKTREE_PATH --suffix .nu .t3-setup-XXXXXXXX } catch {|e| print -e $e.msg; null }".to_owned(),
-                format!("if $__t3f == null {{ $env.LAST_EXIT_CODE = 1 }} else {{ try {{ [$\"rm --permanent ($__t3f | to nuon)\" \"{escaped}\"] | str join (char newline) | save --force --raw $__t3f; ^$nu.current-exe --login --commands $\"cd $env.T3CODE_WORKTREE_PATH; source ($__t3f | to nuon)\" }} catch {{|e| if $e != null and $e.exit_code? == null {{ print -e $e.msg }}; if $env.LAST_EXIT_CODE == 0 {{ $env.LAST_EXIT_CODE = 1 }} }} }}"),
-                "let __t3c = $env.LAST_EXIT_CODE".to_owned(),
-                "try { if $__t3f != null and ($__t3f | path exists) { rm --permanent $__t3f } } catch {|e| print -e $e.msg }".to_owned(),
-                format!("print $\"\\n{sentinel}($__t3c)\""),
+                "let __conn_file = try { mktemp --tmpdir-path $env.T3CODE_WORKTREE_PATH --suffix .nu .conn-setup-XXXXXXXX } catch {|e| print -e $e.msg; null }".to_owned(),
+                format!("if $__conn_file == null {{ $env.LAST_EXIT_CODE = 1 }} else {{ try {{ [$\"rm --permanent ($__conn_file | to nuon)\" \"{escaped}\"] | str join (char newline) | save --force --raw $__conn_file; ^$nu.current-exe --login --commands $\"cd $env.T3CODE_WORKTREE_PATH; source ($__conn_file | to nuon)\" }} catch {{|e| if $e != null and $e.exit_code? == null {{ print -e $e.msg }}; if $env.LAST_EXIT_CODE == 0 {{ $env.LAST_EXIT_CODE = 1 }} }} }}"),
+                "let __conn_code = $env.LAST_EXIT_CODE".to_owned(),
+                "try { if $__conn_file != null and ($__conn_file | path exists) { rm --permanent $__conn_file } } catch {|e| print -e $e.msg }".to_owned(),
+                format!("print $\"\\n{sentinel}($__conn_code)\""),
             ]
             .join("; ")
         }

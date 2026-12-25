@@ -1074,8 +1074,8 @@ mod worked_label_tests {
             "Read /tmp/a.jpg"
         );
         assert_eq!(
-            tool_ax_label("dynamic_tool", "mcp__t3-code__delegate_task", Failed),
-            "Tool: mcp__t3-code__delegate_task (failed)"
+            tool_ax_label("dynamic_tool", "mcp__conn__delegate_task", Failed),
+            "Tool: mcp__conn__delegate_task (failed)"
         );
         assert_eq!(ax_snippet(&"é".repeat(130)).chars().count(), 121);
     }

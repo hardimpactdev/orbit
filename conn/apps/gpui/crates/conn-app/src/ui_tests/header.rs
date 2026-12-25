@@ -126,7 +126,7 @@ fn header_details_card_and_overlays_open_render_and_dismiss(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     let _ = cx.update_window(window, |_, window, cx| {
-        window.input("T3 Code Light", cx);
+        window.input("Conn Light", cx);
         window.render_frame(cx);
     });
     cx.run_until_parked();
@@ -143,8 +143,8 @@ fn header_details_card_and_overlays_open_render_and_dismiss(cx: &mut TestAppCont
     });
     assert_eq!(
         cx.read(|cx| app.read(cx).theme_id_for_test().to_owned()),
-        "t3-code-light",
-        "Cmd+K theme selection must switch active theme to t3-code-light"
+        "conn-light",
+        "Cmd+K theme selection must switch active theme to conn-light"
     );
 
     // 3. Open Cmd+, Settings modal, render, and dismiss with Escape.

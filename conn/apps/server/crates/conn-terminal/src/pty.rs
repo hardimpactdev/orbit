@@ -460,6 +460,7 @@ mod tests {
         assert_eq!(env["CODEX_HOME"], format!("{home}/codex"));
         assert_eq!(env["COLORTERM"], "");
         assert_eq!(env["TERM"], "xterm-256color");
+        assert_eq!(env["TERM_PROGRAM"], "t3code");
         assert_eq!(env["TERM_PROGRAM_VERSION"], "1.2.3");
         assert!(env["fish_features"].contains("no-query-term"));
         assert!(!env.keys().any(|k| k.starts_with("T3CODE_") || k == "TMUX"));

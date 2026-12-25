@@ -36,7 +36,7 @@ fn publish_inlines_images_injects_theme_and_clamps_reference() {
     let body = fs::read_to_string(&attachment.path).unwrap();
     assert!(body.contains("data:image/png;base64,iVBORw0KGgo="));
     assert!(!body.contains(png.to_str().unwrap()));
-    assert!(body.find("t3-theme").unwrap() < body.find("<title>").unwrap());
+    assert!(body.find("conn-theme").unwrap() < body.find("<title>").unwrap());
     let headers = conn_files::assets::response_headers(
         &attachment.path,
         conn_files::assets::Disposition::Inline,

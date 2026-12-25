@@ -350,11 +350,11 @@ fn kitchen_sink_shell_renders_all_sidebar_and_timeline_states_without_panic(
     };
     assert!(dark_ok > 0, "expected observed elements in dark-ocean");
 
-    // Switch to T3 Code Light and re-render the full kitchen-sink shell.
+    // Switch to Conn Light and re-render the full kitchen-sink shell.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            let ok = app.set_theme("t3-code-light", cx);
-            assert!(ok, "t3-code-light must be a built-in theme");
+            let ok = app.set_theme("conn-light", cx);
+            assert!(ok, "conn-light must be a built-in theme");
         });
     });
     let light_count = match cx.update_window(window, |_, window, cx| {
@@ -362,7 +362,7 @@ fn kitchen_sink_shell_renders_all_sidebar_and_timeline_states_without_panic(
         window.elements().len()
     }) {
         Ok(count) => count,
-        Err(err) => panic!("failed to render t3-code-light frame: {err}"),
+        Err(err) => panic!("failed to render conn-light frame: {err}"),
     };
     assert!(
         light_count > 0,

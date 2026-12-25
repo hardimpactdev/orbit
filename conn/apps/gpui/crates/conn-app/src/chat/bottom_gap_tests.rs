@@ -255,7 +255,7 @@ fn running_gap(ctx: &mut HeadlessAppContext, theme: &str) -> f32 {
 #[test]
 fn idle_message_gap_matches_the_running_gap() {
     let mut ctx = headless();
-    for theme in ["dark-ocean", "t3-code-light"] {
+    for theme in ["dark-ocean", "conn-light"] {
         let running = running_gap(&mut ctx, theme);
         let (window, _app) = open(&mut ctx, theme, idle_thread());
         let idle = gap_below(&mut ctx, window, "assistant-actions-answer-1");
@@ -681,7 +681,7 @@ fn render_ui_polish_screenshots() {
     let dir = std::path::Path::new(&dir);
     std::fs::create_dir_all(dir).unwrap_or_else(|error| panic!("no output folder: {error}"));
     let mut ctx = headless();
-    for (theme_id, theme_label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, theme_label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let (window, app) = open(&mut ctx, theme_id, idle_thread());
         // 1. Streaming short reply on newly sent turn (reserved 180px tail + hidden Working).
         let mut t = idle_thread();

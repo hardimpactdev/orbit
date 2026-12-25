@@ -12,7 +12,7 @@
 //! - [`ids`] holds branded string ids. Effect 4 brands exist only in TypeScript types, so the
 //!   generated fields are plain `String`; convert with `ThreadId::from(s)` / `String::from(id)`.
 //! - [`support`] holds the hand-written pieces the generated code uses.
-//! - [`T3_SERVER_VERSION`] is the T3 server version the contract follows (`src/upstream.rs`).
+//! - [`CONTRACT_SERVER_VERSION`] is the server version the contract follows (`src/upstream.rs`).
 //!
 //! Each type encodes to the JSON the TypeScript server sends (`Schema.toCodecJson`), and decodes
 //! what it accepts. Checks such as `maxLength` or `pattern` are not enforced.
@@ -36,9 +36,9 @@ pub use generated::*;
 pub use ids::*;
 pub use outline::{ThreadOutline, ThreadOutlineMarker};
 pub use upstream::{
-    DATABASE_MIGRATION_PROGRESS_MESSAGE, DATABASE_MIGRATIONS_FINISHED_MESSAGE,
-    DATABASE_MIGRATIONS_STARTED_MESSAGE, DOMAIN_EVENT_TYPES, PAYLOAD_UPDATED_AT_EVENTS,
-    PROVIDER_SEND_TURN_MAX_FILE_BYTES, T3_SERVER_VERSION, THREAD_TRANSCRIPT_HEADER_PARTS,
+    CONTRACT_SERVER_VERSION, DATABASE_MIGRATION_PROGRESS_MESSAGE,
+    DATABASE_MIGRATIONS_FINISHED_MESSAGE, DATABASE_MIGRATIONS_STARTED_MESSAGE, DOMAIN_EVENT_TYPES,
+    PAYLOAD_UPDATED_AT_EVENTS, PROVIDER_SEND_TURN_MAX_FILE_BYTES, THREAD_TRANSCRIPT_HEADER_PARTS,
 };
 
 /// `ORCHESTRATION_PROTOCOL_VERSION` in `packages/contracts/src/environment.ts`. `/ws` answers

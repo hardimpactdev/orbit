@@ -41,9 +41,9 @@ const TERMINAL_RUN_STATUSES: [&str; 5] = [
 
 /// `issueMcpClientSession` with `access: "full-access"`: the scopes, subject, runtime ceiling
 /// and label the T3 CLI's own session carries. Revoked when the command ends.
-const SESSION_LABEL: &str = "t3 thread cli";
+const SESSION_LABEL: &str = "conn thread cli";
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
-const CLIENT_NAME: &str = "t3-thread-cli";
+const CLIENT_NAME: &str = "conn-thread-cli";
 
 /// How long one HTTP exchange with the local server may take. A wait slice is 15 s.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -535,7 +535,7 @@ pub fn acp_mcp_call(args: &[String]) -> i32 {
     let mut client = McpClient::new(origin, "");
     client.authorization = authorization;
     let result = client
-        .initialize("t3-code-acp-cli")
+        .initialize("conn-acp-cli")
         .and_then(|()| client.request("tools/call", json!({"name":tool, "arguments":arguments})));
     client.terminate();
     let Some(token) = client.authorization.split_ascii_whitespace().nth(1) else {

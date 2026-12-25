@@ -277,7 +277,7 @@ async fn codex_direct_listing_over_http() {
             .token,
     );
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
-    let direct = ("t3-direct-tools", "1".to_owned());
+    let direct = ("conn-direct-tools", "1".to_owned());
     for (token, is_agent, subagent) in [
         (&main, true, false),
         (&child, true, true),
@@ -312,7 +312,7 @@ async fn codex_direct_listing_over_http() {
         let marked = names(only).await;
         let ordinary = names(&[]).await;
         assert!(ordinary.iter().any(|name| name == "conn_environment_read"));
-        assert_eq!(names(&[("t3-direct-tools", "0".into())]).await, ordinary);
+        assert_eq!(names(&[("conn-direct-tools", "0".into())]).await, ordinary);
         if !is_agent {
             assert_eq!(marked, ordinary);
             continue;
@@ -320,7 +320,7 @@ async fn codex_direct_listing_over_http() {
         assert_eq!(marked, ["conn_thread_wait", "delegate_task"]);
         assert_eq!(ordinary.iter().any(|name| name == "device_list"), !subagent);
         assert_eq!(
-            names(&[direct.clone(), ("t3-tool-exposure", "deferred".into())]).await,
+            names(&[direct.clone(), ("conn-tool-exposure", "deferred".into())]).await,
             ["delegate_task"]
         );
         let call = |name: &str| {

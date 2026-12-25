@@ -118,14 +118,10 @@ impl Helper {
             let flavor = &crate::ANTIGRAVITY;
             let (name, version) = flavor
                 .client_info
-                .map_or_else(|| ("t3-code".into(), "0.0.0".into()), |info| info());
+                .map_or_else(|| ("conn".into(), "0.0.0".into()), |info| info());
             (flavor, name, version)
         } else {
-            (
-                &crate::GROK,
-                "t3-code-git-text".to_owned(),
-                "0.0.0".to_owned(),
-            )
+            (&crate::GROK, "conn-git-text".to_owned(), "0.0.0".to_owned())
         };
         let mut peer = Peer { conn, rx, agy };
         let init = peer

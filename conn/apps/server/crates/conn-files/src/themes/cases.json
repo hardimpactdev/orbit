@@ -65,7 +65,7 @@
 {"kind":"id","id":"system","valid":false,"unpublishable":true},
 {"kind":"id","id":"light","valid":false,"unpublishable":true},
 {"kind":"id","id":"dark","valid":false,"unpublishable":true},
-{"kind":"id","id":"t3-code","valid":true,"unpublishable":true},
+{"kind":"id","id":"conn","valid":true,"unpublishable":true},
 {"kind":"id","id":"t3-chat","valid":true,"unpublishable":true},
 {"kind":"id","id":"grove","valid":true,"unpublishable":true},
 {"kind":"id","id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","valid":true,"unpublishable":false},

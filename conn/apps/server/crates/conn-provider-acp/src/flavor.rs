@@ -92,7 +92,7 @@ pub struct Flavor {
     pub(crate) launch: LaunchFn,
     /// `initializeMeta`.
     pub(crate) initialize_meta: Option<fn() -> J>,
-    /// `clientInfo`; `None`: T3's own name.
+    /// `clientInfo`; `None`: `conn`.
     pub(crate) client_info: Option<ClientInfoFn>,
     /// `clientCapabilities.fs.readTextFile`: the agent may ask us for files
     /// (`fs/read_text_file`), served from the workspace and the attachments folder.

@@ -241,7 +241,7 @@ fn render_card_screenshots() {
         std::sync::Arc::new(crate::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
-    for (theme_id, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let (window, _) = open_scene(&mut ctx, theme_id, WIDTH_PX, HEIGHT_PX);
         let card = bounds_of(&mut ctx, window, AGENT_CARD_LABEL);
         let away = point(px(4.0), px(4.0));
@@ -284,7 +284,7 @@ fn render_subagent_icon_screenshots() {
         std::sync::Arc::new(crate::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
-    for (theme_id, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let thread = subagent_scene(&[
             ("claudeAgent", "claudeAgent", "claude-opus-5-5", None),
             ("codex", "codex", "gpt-5.5", None),

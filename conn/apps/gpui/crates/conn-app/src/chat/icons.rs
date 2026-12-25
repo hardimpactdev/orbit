@@ -198,45 +198,43 @@ mod tests {
     #[test]
     fn conn_mcp_tools_pick_web_icons() {
         let cases: &[(&str, &str)] = &[
-            // Claude: mcp__<server>__<tool>, legacy and renamed server and tool prefixes.
-            ("mcp__t3-code__t3_thread_send", CONN_MARK),
-            ("mcp__t3-code__delegate_task", CONN_MARK),
-            ("mcp__t3-code__create_threads", CONN_MARK),
+            // Claude: mcp__<server>__<tool>, in any case.
+            ("mcp__conn__delegate_task", CONN_MARK),
+            ("mcp__conn__create_threads", CONN_MARK),
             ("mcp__conn__conn_thread_send", CONN_MARK),
             ("mcp__conn__conn_thread_launch", CONN_MARK),
             ("mcp__CONN__conn_queue", CONN_MARK),
-            ("mcp__t3-code__html_render", CONN_MARK),
-            ("mcp__t3-code__request_secret", CONN_MARK),
+            ("mcp__conn__html_render", CONN_MARK),
+            ("mcp__conn__request_secret", CONN_MARK),
             // A Conn tool the table does not know yet still gets the Conn mark.
             ("mcp__conn__conn_brand_new_tool", CONN_MARK),
             // Pull requests and CI.
-            ("mcp__t3-code__pull_request_create", PULL_REQUEST),
+            ("mcp__conn__pull_request_create", PULL_REQUEST),
             ("mcp__conn__link_pull_request", PULL_REQUEST),
-            ("mcp__t3-code__watch_pull_request", PULL_REQUEST),
-            ("mcp__t3-code__ci_logs", PULL_REQUEST),
+            ("mcp__conn__watch_pull_request", PULL_REQUEST),
+            ("mcp__conn__ci_logs", PULL_REQUEST),
             // Browser, annotations, devices, credentials.
-            ("mcp__t3-code__preview_open", GLOBE),
-            ("mcp__t3-code__preview_act", GLOBE),
-            ("mcp__t3-code__t3_preview_list", GLOBE),
+            ("mcp__conn__preview_open", GLOBE),
+            ("mcp__conn__preview_act", GLOBE),
+            ("mcp__conn__conn_preview_list", GLOBE),
             ("mcp__conn__conn_preview_close", GLOBE),
-            ("mcp__t3-code__annotations_claim", GLOBE),
-            ("mcp__t3-code__device_open", DEVICE),
-            ("mcp__t3-code__device_screenshot", DEVICE),
-            ("mcp__t3-code__fill_credential", KEY),
-            ("mcp__t3-code__save_test_login", KEY),
+            ("mcp__conn__annotations_claim", GLOBE),
+            ("mcp__conn__device_open", DEVICE),
+            ("mcp__conn__device_screenshot", DEVICE),
+            ("mcp__conn__fill_credential", KEY),
+            ("mcp__conn__save_test_login", KEY),
             // Other providers' spellings.
-            ("t3-code.t3_thread_send", CONN_MARK),
+            ("conn.conn_thread_send", CONN_MARK),
             ("conn.conn_thread_read", CONN_MARK),
             ("conn-direct.pull_request_merge", PULL_REQUEST),
-            ("t3-code:device_list", DEVICE),
-            ("t3-code · t3_thread_list", CONN_MARK),
-            ("t3_thread_send", CONN_MARK),
+            ("conn:device_list", DEVICE),
+            ("conn · conn_thread_list", CONN_MARK),
             ("conn_thread_send", CONN_MARK),
             ("pull_request_read", PULL_REQUEST),
             ("conn-my_thread_conn_thread_send", CONN_MARK),
-            ("t3-code-abc_preview_open", GLOBE),
-            ("mcp__t3-code__t3_thread_send completed", CONN_MARK),
-            ("mcp__t3-code__pull_request_create complete", PULL_REQUEST),
+            ("conn-abc_preview_open", GLOBE),
+            ("mcp__conn__conn_thread_send completed", CONN_MARK),
+            ("mcp__conn__pull_request_create complete", PULL_REQUEST),
         ];
         for (title, expected) in cases {
             assert_eq!(
@@ -251,7 +249,7 @@ mod tests {
     fn other_tools_keep_their_icons() {
         let cases: &[(&str, &str, &str)] = &[
             ("dynamic_tool", "mcp__github__create_issue", BUILD),
-            ("dynamic_tool", "mcp__other__t3_thread_send", BUILD),
+            ("dynamic_tool", "mcp__other__conn_thread_send", BUILD),
             ("dynamic_tool", "Tool call", BUILD),
             ("dynamic_tool", "Read src/main.rs", EYE),
             ("mcp", "mcp__other__lookup", TOOL),
@@ -283,7 +281,7 @@ mod tests {
             ),
             (
                 "dynamic_tool",
-                "mcp__t3-code__t3_thread_list",
+                "mcp__conn__conn_thread_list",
                 "List Conn threads",
             ),
             ("dynamic_tool", "conn.conn_queue", "Manage queued messages"),

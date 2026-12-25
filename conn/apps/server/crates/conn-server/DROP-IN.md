@@ -47,7 +47,7 @@ server with its own `t3` and found no difference (30 steps).
 How the `thread` commands reach the server, in both CLIs: read `userdata/server-runtime.json`
 (the origin, and a live `pid`), issue a session straight into the auth store (T3: an MCP client
 session, 30 days, scopes `orchestration:read`, `orchestration:operate`, `settings:write`,
-`source-control:write`, label `t3 thread cli`), call `/mcp` with it, revoke it when the command
+`source-control:write`, label `conn thread cli`), call `/mcp` with it, revoke it when the command
 ends. No token from outside is needed; whoever may write the auth store may run them.
 
 ### Release tarball for Orbit (2026-11-15)

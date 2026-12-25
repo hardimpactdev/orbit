@@ -54,7 +54,6 @@ const FORCE_KILL_AFTER: Duration = Duration::from_secs(2);
 /// Model list pages one probe follows; a CLI that keeps sending a cursor stops there.
 const MAX_MODEL_PAGES: usize = 32;
 const DISPLAY_NAME: &str = "Codex";
-const CLIENT_NAME: &str = "T3 Code";
 const DEFAULT_SERVICE_TIER: &str = "default";
 
 /// What the probe reads from the instance's `providerInstances` entry beyond the launch
@@ -145,7 +144,10 @@ fn process_environment(
 ) -> Vec<(String, String)> {
     let mut env = resolved.to_vec();
     if get(&env, launch::ORIGINATOR_ENV).is_none() {
-        env.push((launch::ORIGINATOR_ENV.to_owned(), CLIENT_NAME.to_owned()));
+        env.push((
+            launch::ORIGINATOR_ENV.to_owned(),
+            launch::ORIGINATOR.to_owned(),
+        ));
     }
     if let Some(home) = &config.home_path {
         set(&mut env, "CODEX_HOME", &home.to_string_lossy());
@@ -1121,7 +1123,7 @@ async fn probe_app_server(
     let init = client
         .request(
             "initialize",
-            json!({"clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": launch::CLIENT_VERSION},
+            json!({"clientInfo": {"name": launch::CLIENT_NAME, "title": launch::CLIENT_NAME, "version": launch::CLIENT_VERSION},
                 "capabilities": {"experimentalApi": true}}),
         )
         .await?;

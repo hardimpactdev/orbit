@@ -772,7 +772,7 @@ impl PeerLinks {
                     token,
                     &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
                         "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                        "clientInfo": {"name": "t3code-peer", "version": "1"},
+                        "clientInfo": {"name": "conn-peer", "version": "1"},
                     }}),
                     std::slice::from_ref(limit),
                 )
@@ -826,59 +826,27 @@ impl PeerLinks {
         })
     }
 
+    /// One `tools/call` of `call` on its peer. A 401 drops the MCP sessions; Orbit is read once
+    /// more, and a session other than the refused one gets one more try. A second 401, or Orbit
+    /// handing out the refused session again, ends the call.
     async fn call_once(self: &Arc<Self>, call: &PeerCall) -> Result<Value, Answered> {
-        // One way in and one fresh session per call, whichever name the tool goes by.
-        let mut resolved = self
-            .resolve(&call.environment_id)
-            .await
-            .map_err(unresolved)?;
-        let mut refreshed = false;
-        let answer = self
-            .call_as(call, &call.tool, &mut resolved, &mut refreshed)
-            .await;
-        // A peer from before the `conn_*` rename knows its tools only by their `t3_*` names.
-        if let Err(Answered::Refused(refused)) = &answer
-            && let Some(rest) = call.tool.strip_prefix("conn_")
-            && refused.message == format!("Tool '{}' not found", call.tool)
-        {
-            return self
-                .call_as(call, &format!("t3_{rest}"), &mut resolved, &mut refreshed)
-                .await;
-        }
-        answer
-    }
-
-    /// One `tools/call` of `call` on the peer at `resolved`, under the tool name `tool`. A 401
-    /// drops the MCP sessions; Orbit is read once more, once per call (`refreshed`), and a
-    /// session other than the refused one gets one more try and replaces `resolved`. A second
-    /// 401, or Orbit handing out the refused session again, ends the call.
-    async fn call_as(
-        self: &Arc<Self>,
-        call: &PeerCall,
-        tool: &str,
-        resolved: &mut Resolved,
-        refreshed: &mut bool,
-    ) -> Result<Value, Answered> {
         let id = call.environment_id.as_str();
-        match self.call_at(call, tool, resolved).await {
+        let mut resolved = self.resolve(id).await.map_err(unresolved)?;
+        match self.call_at(call, &resolved).await {
             Err(Attempt::Unauthorized) => {}
-            other => return settled(resolved, other),
+            other => return settled(&resolved, other),
         }
         self.forget_sessions(id);
-        if *refreshed {
-            return Err(refused_too(id));
-        }
-        *refreshed = true;
-        *resolved = self
+        resolved = self
             .orbit_session(id, Some(&resolved.token))
             .await
             .map_err(unresolved)?;
-        match self.call_at(call, tool, resolved).await {
+        match self.call_at(call, &resolved).await {
             Err(Attempt::Unauthorized) => {
                 self.forget_sessions(id);
                 Err(refused_too(id))
             }
-            other => settled(resolved, other),
+            other => settled(&resolved, other),
         }
     }
 
@@ -887,7 +855,6 @@ impl PeerLinks {
     async fn call_at(
         self: &Arc<Self>,
         call: &PeerCall,
-        tool: &str,
         resolved: &Resolved,
     ) -> Result<Value, Attempt> {
         if !resolved.live() {
@@ -931,7 +898,7 @@ impl PeerLinks {
             }
         };
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": tool, "arguments": Value::Object(call.arguments.clone())}});
+            "params": {"name": call.tool, "arguments": Value::Object(call.arguments.clone())}});
         let send = |session: String| {
             let mut headers = headers.clone();
             headers.push(("mcp-session-id", session));
@@ -1546,53 +1513,24 @@ mod tests {
         );
     }
 
-    /// A peer from before the `conn_*` rename answers "not found" for a `conn_*` name; the
-    /// call is sent once more under its `t3_*` name. A tool unknown under both names stays
-    /// refused.
+    /// A peer that does not know a tool is asked once, under the tool's own name.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_peer_before_the_rename_gets_the_t3_name() {
+    async fn a_tool_the_peer_does_not_know_is_asked_once() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = asked.clone();
         let (url, _) = fake_peer_with(
             vec![(200, good_descriptor().to_string())],
             Arc::new(move |name| {
                 seen.lock().unwrap().push(name.to_owned());
-                if name == "t3_thread_read" {
-                    // The old peer runs the tool: its own refusal comes back.
-                    json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
-                        "content": [{"type": "text", "text": json!({"code": "invalid_request",
-                            "message": "Thread 'thread_x' was not found."}).to_string()}]}})
-                } else {
-                    json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602,
-                        "message": format!("Tool '{name}' not found")}})
-                }
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602,
+                    "message": format!("Tool '{name}' not found")}})
             }),
         )
         .await;
-        let peers = links_with_orbit("legacy", Some(held_at(&url)));
-        let call = |tool: &str| PeerCall {
-            environment_id: "environment:peer".into(),
-            tool: tool.into(),
-            arguments: Map::new(),
-            limits: conn_mcp::PeerLimits {
-                runtime_mode: "full-access".into(),
-                interaction_mode: "default".into(),
-            },
-            sender: None,
-        };
-        let read = peers.call(call("conn_thread_read")).await.unwrap_err();
-        assert_eq!(read.message, "Thread 'thread_x' was not found.");
-        let refused = peers.call(call("conn_thread_send")).await.unwrap_err();
-        assert_eq!(refused.message, "Tool 't3_thread_send' not found");
-        assert_eq!(
-            *asked.lock().unwrap(),
-            [
-                "conn_thread_read",
-                "t3_thread_read",
-                "conn_thread_send",
-                "t3_thread_send"
-            ]
-        );
+        let peers = links_with_orbit("unknown-tool", Some(held_at(&url)));
+        let refused = peers.call(workflow_stop()).await.unwrap_err();
+        assert_eq!(refused.message, "Tool 'conn_workflow_stop' not found");
+        assert_eq!(*asked.lock().unwrap(), ["conn_workflow_stop"]);
     }
 
     /// A forwarded result is decoded with the tool's success shape (`PeerMcpClient`): a peer
@@ -2906,53 +2844,6 @@ mod tests {
         assert!(!file.contains("sekrit"), "{file}");
     }
 
-    /// The `t3_*` name a pre-rename peer needs does not buy a second fresh session: one per
-    /// call, whichever name the tool goes by.
-    #[tokio::test(flavor = "current_thread")]
-    async fn one_fresh_session_per_call_across_tool_names() {
-        let accepted = accepting(&["held-2"]);
-        let taken = accepted.clone();
-        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-        let recorded = sent.clone();
-        let (url, _) = fake_peer_auth(
-            vec![(200, good_descriptor().to_string())],
-            Arc::new(move |name| {
-                // The peer knows only `t3_*` names, and stops taking the session right after.
-                taken.lock().unwrap().clear();
-                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602,
-                    "message": format!("Tool '{name}' not found")}})
-            }),
-            Arc::new(move |bearer| {
-                recorded.lock().unwrap().push(bearer.to_owned());
-                accepted.lock().unwrap().contains(bearer)
-            }),
-        )
-        .await;
-        let asked: Asked = Arc::default();
-        let transport = counting_gateway(
-            asked.clone(),
-            |_| Duration::ZERO,
-            move |_, n| Ok((200, held_json(&url, &format!("held-{}", n + 1)))),
-        );
-        let peers = links_with_orbit("orbit-budget", Some(OrbitAccess::with_transport(transport)));
-        let refused = peers.call(workflow_stop()).await.unwrap_err();
-        assert_eq!(refused.code, "capability_denied");
-        assert!(
-            refused.message.contains("fresh session"),
-            "{}",
-            refused.message
-        );
-        assert_eq!(session_reads(&asked), 2, "one read, one refresh, no more");
-    }
-
-    /// A held session expiring at `expires_at_ms`, for `environment:peer` at `url`.
-    fn held_json_ending(url: &str, token: &str, expires_at_ms: u64) -> String {
-        json!({"data": {"environment_id": PEER, "url": url, "pairing_id": 1,
-            "token_type": "Bearer", "access_token": token,
-            "expires_at": iso_from_ms(expires_at_ms)}, "meta": {}})
-        .to_string()
-    }
-
     /// A token that has ended is never put on the wire: not by a call, not when a waiter gets
     /// it late from a shared Gateway read.
     #[tokio::test(flavor = "current_thread")]
@@ -2968,9 +2859,7 @@ mod tests {
             expires_at_ms: now_ms() - 1,
         };
         // A call with it sends nothing.
-        let outcome = peers
-            .call_at(&workflow_stop(), "conn_workflow_stop", &ended.resolved())
-            .await;
+        let outcome = peers.call_at(&workflow_stop(), &ended.resolved()).await;
         assert!(matches!(outcome, Err(Attempt::Unauthorized)));
         // A waiter that gets it from a read that already ended refuses it.
         let (sender, receiver) = tokio::sync::watch::channel(Some(ReadEnd {
@@ -3082,32 +2971,6 @@ mod tests {
         assert!(!failed.message.contains("sekrit"), "{}", failed.message);
         let file = String::from_utf8(stored(&peers)).unwrap();
         assert!(!file.contains("sekrit"), "{file}");
-    }
-
-    /// The `t3_*` name a pre-rename peer needs reuses the call's way in: a held session with
-    /// less than a minute left is not read again from Orbit.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_t3_name_reuses_the_calls_session() {
-        let (url, _) = fake_peer_with(
-            vec![(200, good_descriptor().to_string())],
-            Arc::new(|name| {
-                if name == "t3_workflow_stop" {
-                    json!({"jsonrpc": "2.0", "id": 1, "result": {
-                        "content": [{"type": "text", "text": "{}"}]}})
-                } else {
-                    json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602,
-                        "message": format!("Tool '{name}' not found")}})
-                }
-            }),
-        )
-        .await;
-        let asked: Asked = Arc::default();
-        let transport = fake_gateway(asked.clone(), Duration::ZERO, move |_| {
-            Ok((200, held_json_ending(&url, "held-1", now_ms() + 30_000)))
-        });
-        let peers = links_with_orbit("orbit-short", Some(OrbitAccess::with_transport(transport)));
-        assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
-        assert_eq!(session_reads(&asked), 1);
     }
 
     /// A stored link without its token is no way in: when Orbit's listing fails or leaves the

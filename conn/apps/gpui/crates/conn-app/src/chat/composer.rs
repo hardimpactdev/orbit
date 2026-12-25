@@ -1240,7 +1240,7 @@ mod tests {
 
     #[test]
     fn the_composer_card_has_a_soft_outer_shadow_in_dark_and_light() {
-        for id in ["dark-ocean", "t3-code-light"] {
+        for id in ["dark-ocean", "conn-light"] {
             let theme = conn_theme::theme_by_id(id).expect("a built-in theme");
             let shadow = composer_card_shadow(&Tokens::derive(&theme));
             assert!(!shadow.inset, "{id}: an outer shadow");
@@ -1259,7 +1259,7 @@ mod tests {
             let theme = conn_theme::theme_by_id(id).expect("a built-in theme");
             composer_card_shadow(&Tokens::derive(&theme)).color.a
         };
-        assert!(alpha("dark-ocean") > alpha("t3-code-light"));
+        assert!(alpha("dark-ocean") > alpha("conn-light"));
     }
 
     #[test]
@@ -1269,7 +1269,7 @@ mod tests {
             let theme = conn_theme::theme_by_id(id).expect("a built-in theme");
             composer_card_shadow(&Tokens::derive(&theme))
         };
-        for (id, alpha) in [("dark-ocean", 0.22), ("t3-code-light", 0.08)] {
+        for (id, alpha) in [("dark-ocean", 0.22), ("conn-light", 0.08)] {
             let s = shadow(id);
             assert!(
                 (s.color.a - alpha).abs() < 1e-6,

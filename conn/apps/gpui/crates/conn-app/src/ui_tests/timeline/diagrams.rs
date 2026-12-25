@@ -489,7 +489,7 @@ fn the_viewer_draws_its_canvas_again_in_a_new_theme(cx: &mut TestAppContext) {
     let (appearance, before) = cx.read(|cx| viewer.read(cx).canvas_for_test());
     assert_eq!(appearance, conn_theme::Appearance::Dark);
     let light = conn_theme::Tokens::derive(
-        &conn_theme::theme_by_id("t3-code-light").expect("built-in light theme"),
+        &conn_theme::theme_by_id("conn-light").expect("built-in light theme"),
     );
     cx.update(|cx| app.update(cx, |app, cx| app.set_tokens(light, cx)));
     settle_timeline(cx, window);

@@ -485,7 +485,7 @@ pub fn capabilities() -> Value {
 /// Codex's catalog cache for this client: `$CODEX_HOME/models_cache.json`. Codex 0.174 also
 /// writes `models_cache.<originator>.json` for the CCA originators (`codex_work_cca`,
 /// `orbit_cca_desktop` and the like, `ModelCatalogOriginator`). Those catalogs belong to other
-/// clients: the originator Conn sends (`CLIENT_NAME`) is not partitioned, so its catalog stays
+/// clients: the originator Conn sends (`ORIGINATOR`) is not partitioned, so its catalog stays
 /// in the default file. T3 reads only this file too (`readCodexModelsCacheFetchedAt`; its
 /// #45450 keeps the partitions out of shadow homes, which Conn does not build).
 pub fn models_cache_path(codex_home: &std::path::Path) -> std::path::PathBuf {

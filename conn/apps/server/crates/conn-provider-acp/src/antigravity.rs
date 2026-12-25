@@ -33,7 +33,7 @@ const INVALID_AUTH_URL: &str = "Antigravity returned an invalid Google sign-in U
 /// `maxAuthorizationUrlLength`.
 const MAX_AUTH_URL: usize = 16_384;
 /// `ANTIGRAVITY_AUTH_BROWSER_MARKER`: what our browser helper writes to stderr.
-pub const AUTH_BROWSER_MARKER: &str = "__T3_ANTIGRAVITY_AUTH_URL__";
+pub const AUTH_BROWSER_MARKER: &str = "__CONN_ANTIGRAVITY_AUTH_URL__";
 /// The subcommand of this server that stands in for a browser (`BROWSER`).
 pub const BROWSER_SUBCOMMAND: &str = "antigravity-browser";
 
@@ -954,9 +954,9 @@ pub(crate) fn cli_version(stdout: &str) -> Option<String> {
     version_triple(Some(line)).map(|_| line.to_owned())
 }
 
-/// The client name for `initialize`: always T3 Code, as T3's `makeAntigravityAcpRuntime`.
+/// The client name for `initialize`: always `conn`.
 fn client_info() -> (String, String) {
-    ("t3-code".into(), conn_contract::T3_SERVER_VERSION.into())
+    ("conn".into(), conn_contract::CONTRACT_SERVER_VERSION.into())
 }
 
 /// `antigravityAppendsSystemPrompt`.
@@ -2980,8 +2980,8 @@ mod tests {
     }
 
     #[test]
-    fn the_client_is_always_t3_code() {
-        assert_eq!(client_info().0, "t3-code");
+    fn the_client_is_always_conn() {
+        assert_eq!(client_info().0, "conn");
     }
 
     #[test]

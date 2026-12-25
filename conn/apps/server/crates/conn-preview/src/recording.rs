@@ -129,7 +129,7 @@ impl Recording {
                 &self.browser,
                 &self.encoder,
                 &format!(
-                    "globalThis.__t3Recorder.frame({},{})",
+                    "globalThis.__connRecorder.frame({},{})",
                     json!(data),
                     self.css_width
                 ),
@@ -155,7 +155,7 @@ impl Recording {
         let info = eval(
             &self.browser,
             &self.encoder,
-            "globalThis.__t3Recorder.stop()",
+            "globalThis.__connRecorder.stop()",
         )
         .await?;
         let bytes = info.get("bytes").and_then(Value::as_u64).unwrap_or(0);
@@ -203,7 +203,7 @@ impl Recording {
                 let chunk = eval(
                     &self.browser,
                     &self.encoder,
-                    &format!("globalThis.__t3Recorder.chunk({index})"),
+                    &format!("globalThis.__connRecorder.chunk({index})"),
                 )
                 .await?;
                 let text = chunk
@@ -312,7 +312,7 @@ async fn start_in(
     eval(
         &browser,
         &encoder,
-        &format!("globalThis.__t3Recorder.frame({},{width})", json!(data)),
+        &format!("globalThis.__connRecorder.frame({},{width})", json!(data)),
     )
     .await?;
     let (mut frames, cdp, encoding, source) = (
@@ -335,11 +335,11 @@ async fn start_in(
         loop {
             tokio::select! {
                 _=&mut stopped=>break,
-                ()=&mut deadline=>{let _=cdp.send("Page.stopScreencast",json!({}),Some(&source)).await;let _=eval(&cdp,&encoding,"globalThis.__t3Recorder.stop()").await;break;},
+                ()=&mut deadline=>{let _=cdp.send("Page.stopScreencast",json!({}),Some(&source)).await;let _=eval(&cdp,&encoding,"globalThis.__connRecorder.stop()").await;break;},
                 frame=frames.recv()=>{
                     let Some(frame)=frame else {break;};
                     let _=cdp.send("Page.screencastFrameAck", json!({"sessionId":frame.pointer("/params/sessionId")}), Some(&source)).await;
-                    if let Some(data)=frame.pointer("/params/data").and_then(Value::as_str){let accepted=eval(&cdp,&encoding,&format!("globalThis.__t3Recorder.frame({},{width})",json!(data))).await;if accepted.as_ref().ok().and_then(Value::as_bool)==Some(false){let _=cdp.send("Page.stopScreencast",json!({}),Some(&source)).await;break;}}
+                    if let Some(data)=frame.pointer("/params/data").and_then(Value::as_str){let accepted=eval(&cdp,&encoding,&format!("globalThis.__connRecorder.frame({},{width})",json!(data))).await;if accepted.as_ref().ok().and_then(Value::as_bool)==Some(false){let _=cdp.send("Page.stopScreencast",json!({}),Some(&source)).await;break;}}
                 }
             }
         }

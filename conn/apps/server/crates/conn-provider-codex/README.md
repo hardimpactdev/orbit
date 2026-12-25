@@ -59,7 +59,7 @@ dies, open turns end as failed, and the next call starts a new process and resum
   or instance value wins, as in TS), the instance's own entries, and `CODEX_HOME` when a home
   path is set.
 - **`initialize`:** `clientInfo.version` is the pinned `apps/server` version
-  (`conn_contract::T3_SERVER_VERSION`, generated; the server descriptor reports the same).
+  (`conn_contract::CONTRACT_SERVER_VERSION`, generated; the server descriptor reports the same).
 - **Orbit MCP wait:** before the first spawn, up to `T3CODE_CODEX_MCP_WAIT_SECONDS` (120 s)
   for enabled `*.orbit` MCP hosts in `$CODEX_HOME/config.toml` to accept TCP. Nothing is removed, so in
   an Orbit container the variables and `config.toml` that point Codex at the AI router pass
@@ -122,7 +122,7 @@ model_reasoning_effort="<e>" [--config service_tier="<t>"] --output-schema <file
 SIGKILL after 1 s). The model is the requested one when the catalog lists it, else one of
 its family, else the catalog's first (then the effort is `low` and no service tier goes).
 The environment is the server's, the instance's, and `CODEX_HOME`; no originator. The schema
-and output files sit in `<tmp>/t3code-codex-{schema,output}-<pid>-XXXXXX/<12 hex>`, removed
+and output files sit in `<tmp>/conn-codex-{schema,output}-<pid>-XXXXXX/<12 hex>`, removed
 after. Errors carry T3's texts ("Codex CLI request timed out.", "Codex CLI command failed:
 …", "Codex returned invalid structured output.").
 
@@ -172,7 +172,7 @@ An async question in an agent message becomes a user-input request.
 | Step | Request | Limit | When it fails |
 | --- | --- | --- | --- |
 | spawn | `<binary> app-server -c thread_unload_delay_secs=0 <launch args>`, the session's environment plus `MISE_OFFLINE=1`, in the server's folder | | `installed: false`, "Could not start Codex CLI (`<binary>`) …" |
-| 1 | `initialize` `{clientInfo: {name, title: "T3 Code", version}, capabilities: {experimentalApi: true}}`, then `initialized` | the whole probe: 20 s (`T3CODE_CODEX_PROBE_TIMEOUT_MS` only lengthens it) | "Codex app-server provider probe failed: <error>.", then `codex --version` (4 s) for the version |
+| 1 | `initialize` `{clientInfo: {name, title: "Conn", version}, capabilities: {experimentalApi: true}}`, then `initialized` | the whole probe: 20 s (`T3CODE_CODEX_PROBE_TIMEOUT_MS` only lengthens it) | "Codex app-server provider probe failed: <error>.", then `codex --version` (4 s) for the version |
 | 2 | `account/read` `{}` | | as 1. No account and `requiresOpenaiAuth`: `error`, unauthenticated, "Codex CLI is not authenticated. Run `codex login` …" (with `CODEX_HOME` named when a home is set); nothing more is asked |
 | 3, together | `skills/list` `{cwds: [<folder>]}`; `model/list` `{}` then `{cursor}` per page (a ChatGPT account: again once `models_cache.json` has a `fetched_at` after the spawn, polled every 100 ms for up to 3 s); `config/read` `{includeLayers: false}` (3 s) | 250 ms before the probe's limit | skills or models fail: as 1. Models late: `warning`, "Codex did not return its model catalog in time." Config fails: no config |
 | 4 | `account/rateLimits/read` `null`, only when the config routes to OpenAI itself and the account is not an API key | as 3 | `usageLimits` unavailable, `probeFailed`, with T3's text |

@@ -1184,7 +1184,7 @@ mod tests {
     fn the_highlight_uses_the_theme_selection_token_in_dark_and_light(cx: &mut TestAppContext) {
         for id in [
             "dark-ocean",
-            "t3-code-light",
+            "conn-light",
             "dark-mono",
             "ember",
             "iris-dark",

@@ -1114,7 +1114,7 @@ fn plain_failed(operation: &'static str, error: &CallError) -> ProviderError {
 
 /// The `initialize` params of `AcpSessionRuntime.initializeOnce` and effect-acp's negotiating
 /// request: the v2 fields, then the v1 ones. The provider probe sends the same with its own
-/// client name (`t3-code-provider-probe`) and no elicitation handler, so without the
+/// client name (`conn-provider-probe`) and no elicitation handler, so without the
 /// elicitation capability.
 pub(crate) fn initialize_params(
     flavor: &Flavor,
@@ -1372,7 +1372,7 @@ impl AcpSession {
                 plan_mode: serde_json::to_value(input.runtime_policy.interaction_mode)
                     .ok()
                     .is_some_and(|v| v == "plan"),
-                has_t3_mcp: inner.has_t3_mcp(),
+                has_conn_mcp: inner.has_conn_mcp(),
                 has_device_tools: inner
                     .config
                     .mcp_servers
@@ -2847,7 +2847,7 @@ impl Inner {
         let flavor = self.config.flavor;
         let (name, version) = match flavor.client_info {
             Some(info) => info(),
-            None => ("t3-code".to_owned(), self.config.client_version.clone()),
+            None => ("conn".to_owned(), self.config.client_version.clone()),
         };
         let params = initialize_params(flavor, &name, &version, true);
         connection
@@ -3188,7 +3188,7 @@ impl Inner {
         Ok(blocks)
     }
 
-    fn has_t3_mcp(&self) -> bool {
+    fn has_conn_mcp(&self) -> bool {
         self.config.mcp_servers.iter().any(|s| s.name == "conn")
     }
 
@@ -7018,7 +7018,7 @@ mod spawn_tests {
         cfg.instance_id = "antigravity".into();
         cfg.profile = Some(profile.clone());
         cfg.app_data = Some(profile.join("antigravity-acp"));
-        cfg.mcp_servers = vec![server("t3-code"), server("echoes"), server("other")];
+        cfg.mcp_servers = vec![server("conn"), server("echoes"), server("other")];
         let (tx, _events) = mpsc::channel(64);
         let (session, _) =
             AcpSession::open_with(cfg, spawner, system_env(), tx, OpenControl::default())
@@ -7034,7 +7034,7 @@ mod spawn_tests {
                 .iter()
                 .map(|s| s["name"].as_str().unwrap())
                 .collect();
-            assert_eq!(names, vec!["t3-code", "other"]);
+            assert_eq!(names, vec!["conn", "other"]);
         }
         session.close().await;
         std::fs::remove_dir_all(&profile).unwrap();

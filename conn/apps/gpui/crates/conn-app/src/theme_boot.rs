@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_custom_theme_is_restored_without_its_orbit_profile() {
-        let mut custom = builtin("t3-code-light");
+        let mut custom = builtin("conn-light");
         custom.id = "custom-orbit-theme".to_owned();
         custom.name = "Mine".to_owned();
         custom
@@ -211,13 +211,13 @@ mod tests {
 
     #[test]
     fn follow_system_picks_the_slot_for_the_macos_appearance() {
-        let light = builtin("t3-code-light");
+        let light = builtin("conn-light");
         let dark = builtin("dark-ocean");
         let mut boot = BootTheme::default();
         boot.record(&dark, Some((&light, &dark)));
         assert_eq!(
             startup_theme(&boot, None, Some(Appearance::Light)).0.id,
-            "t3-code-light"
+            "conn-light"
         );
         assert_eq!(
             startup_theme(&boot, None, Some(Appearance::Dark)).0.id,
@@ -259,8 +259,8 @@ mod tests {
         let mut boot = BootTheme::default();
         boot.record(&builtin("dark-ocean"), None);
         assert_eq!(
-            startup_theme(&boot, Some("t3-code-light"), None).0.id,
-            "t3-code-light"
+            startup_theme(&boot, Some("conn-light"), None).0.id,
+            "conn-light"
         );
     }
 

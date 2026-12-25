@@ -69,14 +69,14 @@ fn theme_changes(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> u64 {
 
 #[gpui_kit::test]
 fn the_saved_theme_paints_the_first_frame(cx: &mut TestAppContext) {
-    let saved = builtin("t3-code-light");
+    let saved = builtin("conn-light");
     let mut boot = BootTheme::default();
     boot.record(&saved, None);
     let (window, app) = mount_with_boot(cx, boot, Some(Appearance::Dark));
 
     let (id, tokens, kit_background) = first_frame(cx, window, &app);
     let expected = Tokens::derive(&saved);
-    assert_eq!(id, "t3-code-light");
+    assert_eq!(id, "conn-light");
     assert_eq!(tokens, expected);
     assert_eq!(kit_background, hsla(expected.background));
     assert_eq!(theme_changes(cx, &app), 0);
@@ -84,31 +84,31 @@ fn the_saved_theme_paints_the_first_frame(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_follow_system_choice_paints_the_slot_for_the_macos_appearance(cx: &mut TestAppContext) {
-    let light = builtin("t3-code-light");
+    let light = builtin("conn-light");
     let dark = builtin("dark-ocean");
     let mut boot = BootTheme::default();
     boot.record(&dark, Some((&light, &dark)));
     let (window, app) = mount_with_boot(cx, boot, Some(Appearance::Light));
 
     let (id, tokens, _) = first_frame(cx, window, &app);
-    assert_eq!(id, "t3-code-light");
+    assert_eq!(id, "conn-light");
     assert_eq!(tokens, Tokens::derive(&light));
 }
 
 #[gpui_kit::test]
 fn the_same_theme_from_orbit_changes_nothing(cx: &mut TestAppContext) {
     let mut boot = BootTheme::default();
-    boot.record(&builtin("t3-code-light"), None);
+    boot.record(&builtin("conn-light"), None);
     let (window, app) = mount_with_boot(cx, boot, None);
     let (_, before, _) = first_frame(cx, window, &app);
 
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            assert!(app.adopt_synced_theme("t3-code-light", false, cx));
+            assert!(app.adopt_synced_theme("conn-light", false, cx));
         });
     });
     let (id, after, _) = first_frame(cx, window, &app);
-    assert_eq!(id, "t3-code-light");
+    assert_eq!(id, "conn-light");
     assert_eq!(after, before);
     assert_eq!(theme_changes(cx, &app), 0);
 }
@@ -116,7 +116,7 @@ fn the_same_theme_from_orbit_changes_nothing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_different_theme_from_orbit_switches_once(cx: &mut TestAppContext) {
     let mut boot = BootTheme::default();
-    boot.record(&builtin("t3-code-light"), None);
+    boot.record(&builtin("conn-light"), None);
     let (window, app) = mount_with_boot(cx, boot, None);
     let _ = first_frame(cx, window, &app);
 

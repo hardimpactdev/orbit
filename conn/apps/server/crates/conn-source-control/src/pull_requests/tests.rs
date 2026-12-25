@@ -616,7 +616,7 @@ async fn generated_read_documents_and_identity_use_the_official_cli_credential()
                 .iter()
                 .find(|(n, _)| n == "user-agent")
                 .map(|(_, v)| v.as_str()),
-            Some("t3code"),
+            Some("conn"),
             "user agent"
         );
     }

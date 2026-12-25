@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 pub(super) const MCP_APP_PROTOCOL_VERSION: &str = "2026-01-26";
 /// Frame URL query parameter carrying the host's color scheme before `ui/initialize`.
-pub(super) const MCP_APP_COLOR_SCHEME_PARAM: &str = "t3-color-scheme";
+pub(super) const MCP_APP_COLOR_SCHEME_PARAM: &str = "conn-color-scheme";
 pub(super) const MCP_APP_DEFAULT_HEIGHT: f32 = 320.0;
 const MCP_APP_MIN_HEIGHT: f32 = 80.0;
 pub(super) const MCP_APP_MAX_HEIGHT: f32 = 2000.0;
@@ -463,7 +463,7 @@ pub(super) fn html_document_src(url: &url::Url, theme: &DocumentTheme) -> String
     let mut url = url.clone();
     url.set_fragment(None);
     format!(
-        "{url}#t3-theme={}&t3-contain-scroll",
+        "{url}#conn-theme={}&conn-contain-scroll",
         encode_uri_component(&theme.to_json().to_string())
     )
 }
@@ -1808,13 +1808,13 @@ mod tests {
         assert!(
             mcp.contains("sig=abc")
                 && mcp.contains("exp=1")
-                && mcp.contains("t3-color-scheme=dark"),
+                && mcp.contains("conn-color-scheme=dark"),
             "the query keeps its parameters: {mcp}",
         );
         let html = html_document_src(&url, &theme);
         assert!(
-            html.starts_with("http://h/doc?sig=abc&exp=1#t3-theme=%7B")
-                && html.ends_with("&t3-contain-scroll"),
+            html.starts_with("http://h/doc?sig=abc&exp=1#conn-theme=%7B")
+                && html.ends_with("&conn-contain-scroll"),
             "the fragment replaces the old one: {html}",
         );
     }

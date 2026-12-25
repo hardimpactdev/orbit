@@ -110,7 +110,7 @@ fn page_script(
                 // Other utility-world work: the sensitive-values read.
                 return Ok(json!({"result": {"value": []}}));
             }
-            if expression.contains("__t3codeCredentialLocked") {
+            if expression.contains("__connCredentialLocked") {
                 return Ok(json!({"result": {"value": false}}));
             }
             if expression == "document.title" {
@@ -437,7 +437,7 @@ async fn a_click_the_page_never_finishes_handling_says_it_was_sent() {
     let response = runner(&page)
         .respond(request(
             PreviewAutomationOperation::Click,
-            json!({"locator": "aria-ref=t3-g-e1"}),
+            json!({"locator": "aria-ref=conn-g-e1"}),
         ))
         .await;
     let error = response.error.expect("failed");
@@ -457,7 +457,7 @@ async fn a_click_on_a_target_that_never_gets_ready_says_it_was_not_sent() {
     let response = runner(&page)
         .respond(request(
             PreviewAutomationOperation::Click,
-            json!({"locator": "aria-ref=t3-g-e1"}),
+            json!({"locator": "aria-ref=conn-g-e1"}),
         ))
         .await;
     let error = response.error.expect("failed");
@@ -529,7 +529,7 @@ async fn evaluate_is_blocked_while_saved_credentials_lock_the_document() {
         if method == "Runtime.evaluate"
             && params["expression"]
                 .as_str()
-                .is_some_and(|e| e.contains("__t3codeCredentialLocked"))
+                .is_some_and(|e| e.contains("__connCredentialLocked"))
         {
             return Ok(json!({"result": {"value": true}}));
         }
@@ -1185,20 +1185,20 @@ fn page_errors_map_to_t3s_error_tags() {
 #[tokio::test]
 async fn snapshot_compact_filters_accessibility_tree_and_omits_visible_text() {
     let raw_tree = "\
-- banner [ref=t3-g-e1]:
-  - link \"Home\" [ref=t3-g-e2] [cursor=pointer]:
+- banner [ref=conn-g-e1]:
+  - link \"Home\" [ref=conn-g-e2] [cursor=pointer]:
     - /url: /
-    - img \"Brand Logo\" [ref=t3-g-e3]
-  - search [ref=t3-g-e4]:
-    - searchbox \"Search products\" [ref=t3-g-e5]
-    - button \"Go\" [ref=t3-g-e6]
-- main [ref=t3-g-e7]:
-  - heading \"Featured Espresso Machines\" [level=1] [ref=t3-g-e8]
-  - generic [ref=t3-g-e9]:
-    - img \"Product photo\" [ref=t3-g-e10]
-    - paragraph [ref=t3-g-e11]: Very long non-interactive marketing copy describing espresso extraction pressure and stainless steel finish.
+    - img \"Brand Logo\" [ref=conn-g-e3]
+  - search [ref=conn-g-e4]:
+    - searchbox \"Search products\" [ref=conn-g-e5]
+    - button \"Go\" [ref=conn-g-e6]
+- main [ref=conn-g-e7]:
+  - heading \"Featured Espresso Machines\" [level=1] [ref=conn-g-e8]
+  - generic [ref=conn-g-e9]:
+    - img \"Product photo\" [ref=conn-g-e10]
+    - paragraph [ref=conn-g-e11]: Very long non-interactive marketing copy describing espresso extraction pressure and stainless steel finish.
     - text: In stock, ships tomorrow
-    - button \"Add to Cart\" [ref=t3-g-e12] [cursor=pointer]";
+    - button \"Add to Cart\" [ref=conn-g-e12] [cursor=pointer]";
     let tree_for_script = raw_tree.to_owned();
     let page = FakePage::new(move |method, params| {
         if method == "Page.captureScreenshot" {
@@ -1245,14 +1245,14 @@ async fn snapshot_compact_filters_accessibility_tree_and_omits_visible_text() {
     assert_eq!(compact["visibleText"], "");
     let compact_tree = compact["accessibilityTree"].as_str().unwrap();
     for kept in [
-        "banner [ref=t3-g-e1]:",
-        "link \"Home\" [ref=t3-g-e2] [cursor=pointer]",
-        "search [ref=t3-g-e4]:",
-        "searchbox \"Search products\" [ref=t3-g-e5]",
-        "button \"Go\" [ref=t3-g-e6]",
-        "main [ref=t3-g-e7]:",
-        "heading \"Featured Espresso Machines\" [level=1] [ref=t3-g-e8]",
-        "button \"Add to Cart\" [ref=t3-g-e12] [cursor=pointer]",
+        "banner [ref=conn-g-e1]:",
+        "link \"Home\" [ref=conn-g-e2] [cursor=pointer]",
+        "search [ref=conn-g-e4]:",
+        "searchbox \"Search products\" [ref=conn-g-e5]",
+        "button \"Go\" [ref=conn-g-e6]",
+        "main [ref=conn-g-e7]:",
+        "heading \"Featured Espresso Machines\" [level=1] [ref=conn-g-e8]",
+        "button \"Add to Cart\" [ref=conn-g-e12] [cursor=pointer]",
     ] {
         assert!(
             compact_tree.contains(kept),
@@ -1265,7 +1265,7 @@ async fn snapshot_compact_filters_accessibility_tree_and_omits_visible_text() {
         "Product photo",
         "marketing copy",
         "In stock",
-        "generic [ref=t3-g-e9]",
+        "generic [ref=conn-g-e9]",
     ] {
         assert!(
             !compact_tree.contains(pruned),
@@ -1295,7 +1295,7 @@ async fn type_with_submit_presses_enter_after_typing() {
     let response = runner(&page)
         .respond(request(
             PreviewAutomationOperation::Type,
-            json!({"locator": "aria-ref=t3-g-e5", "text": "espresso"}),
+            json!({"locator": "aria-ref=conn-g-e5", "text": "espresso"}),
         ))
         .await;
     assert!(response.ok, "{:?}", response.error);
@@ -1317,7 +1317,7 @@ async fn type_with_submit_presses_enter_after_typing() {
     let response = runner(&page)
         .respond(request(
             PreviewAutomationOperation::Type,
-            json!({"locator": "aria-ref=t3-g-e5", "text": "espresso", "submit": true}),
+            json!({"locator": "aria-ref=conn-g-e5", "text": "espresso", "submit": true}),
         ))
         .await;
     assert!(response.ok, "{:?}", response.error);
@@ -1361,7 +1361,7 @@ async fn a_page_with_frames_is_snapshot_with_a_note() {
                 "url": "http://console.test/",
                 "title": "Console",
                 "visibleText": "Create client",
-                "accessibilityTree": "- button \"Create\" [ref=t3-g-e1]",
+                "accessibilityTree": "- button \"Create\" [ref=conn-g-e1]",
             }}}));
         }
         page_script(|_, _| Ok(json!({})))(method, params)
@@ -1371,7 +1371,7 @@ async fn a_page_with_frames_is_snapshot_with_a_note() {
         .await;
     assert_eq!(
         result(&response)["accessibilityTree"],
-        "# The page embeds 3 frames (iframe); a frame's content is not in this snapshot.\n- button \"Create\" [ref=t3-g-e1]"
+        "# The page embeds 3 frames (iframe); a frame's content is not in this snapshot.\n- button \"Create\" [ref=conn-g-e1]"
     );
 }
 
@@ -1390,11 +1390,11 @@ async fn a_compact_snapshot_keeps_what_a_sideways_scroll_reaches() {
                 "title": "Users",
                 "visibleText": "Ada Edit",
                 "accessibilityTree": "\
-- navigation \"Menu\" [ref=t3-g-e1] [box=-320,0,300,900]:
-  - link \"Settings\" [ref=t3-g-e2] [box=-310,10,200,20]
-- main [ref=t3-g-e3] [box=0,0,1280,900]:
-  - button \"Edit\" [ref=t3-g-e4] [box=1710,145,80,30]",
-                "scrollReach": ["t3-g-e4"],
+- navigation \"Menu\" [ref=conn-g-e1] [box=-320,0,300,900]:
+  - link \"Settings\" [ref=conn-g-e2] [box=-310,10,200,20]
+- main [ref=conn-g-e3] [box=0,0,1280,900]:
+  - button \"Edit\" [ref=conn-g-e4] [box=1710,145,80,30]",
+                "scrollReach": ["conn-g-e4"],
             }}}));
         }
         page_script(|_, _| Ok(json!({})))(method, params)
@@ -1408,7 +1408,7 @@ async fn a_compact_snapshot_keeps_what_a_sideways_scroll_reaches() {
     let result = result(&response);
     assert_eq!(
         result["accessibilityTree"],
-        "# Left out: 1 control beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them.\n- main [ref=t3-g-e3] [box=0,0,1280,900]:\n  - button \"Edit\" [ref=t3-g-e4] [box=1710,145,80,30]"
+        "# Left out: 1 control beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them.\n- main [ref=conn-g-e3] [box=0,0,1280,900]:\n  - button \"Edit\" [ref=conn-g-e4] [box=1710,145,80,30]"
     );
     assert!(result.get("scrollReach").is_none());
 }
@@ -1419,7 +1419,7 @@ async fn a_short_click_on_a_responsive_page_runs() {
     let page = FakePage::new(click_script(|| Ok(json!({})), true));
     let mut click = request(
         PreviewAutomationOperation::Click,
-        json!({"locator": "aria-ref=t3-g-e1"}),
+        json!({"locator": "aria-ref=conn-g-e1"}),
     );
     click.timeout_ms = 500;
     let response = runner(&page).respond(click).await;

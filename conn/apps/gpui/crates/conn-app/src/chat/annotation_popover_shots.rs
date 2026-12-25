@@ -9,7 +9,7 @@ use super::picker_settings_shots::headless_context;
 
 const WIDTH_PX: f32 = 1300.0;
 const HEIGHT_PX: f32 = 760.0;
-const THEMES: [(&str, &str); 2] = [("dark-ocean", "dark"), ("t3-code-light", "light")];
+const THEMES: [(&str, &str); 2] = [("dark-ocean", "dark"), ("conn-light", "light")];
 
 fn record(
     id: &str,

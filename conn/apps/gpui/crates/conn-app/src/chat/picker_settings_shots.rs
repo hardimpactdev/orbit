@@ -105,7 +105,7 @@ pub(super) fn open_picker(
 fn render_pngs(dir: &Path, prefix: &str, instance: &str, driver: &str, model: &str) {
     std::fs::create_dir_all(dir).expect("an output folder");
     let mut ctx = headless_context();
-    for (theme_id, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let window = open_picker(&mut ctx, theme_id, instance, driver, model);
         let image = ctx.capture_screenshot(window).expect("a screenshot");
         image

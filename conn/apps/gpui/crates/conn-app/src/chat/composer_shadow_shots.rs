@@ -15,7 +15,7 @@ use super::picker_settings_shots::headless_context;
 
 const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 720.0;
-const THEMES: [(&str, &str); 2] = [("dark-ocean", "dark"), ("t3-code-light", "light")];
+const THEMES: [(&str, &str); 2] = [("dark-ocean", "dark"), ("conn-light", "light")];
 /// How far out from the card edge the falloff is sampled, in points: up to the sidebar border
 /// in the 1100pt test window.
 const FALLOFF_PT: f32 = 46.0;

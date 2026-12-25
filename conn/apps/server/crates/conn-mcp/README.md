@@ -39,9 +39,6 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
   a JSON-RPC batch 400, an unknown `mcp-protocol-version` 400 (`-32022`).
 - Methods: `initialize`, `ping`, `tools/list`, `tools/call`, `logging/setLevel`; others `-32601`.
   `tools/list` is not paged. A deferred client lists four direct tools plus its search results.
-- **Old names.** The server is `conn` and its tools are `conn_*` (they were `t3-code` and
-  `t3_*`). Until the next release, `tools/call` still takes a `t3_*` name and runs its `conn_*`
-  tool (`legacy_tool_name` in `transport.rs`); `tools/list` and `tool_search` show only the new names.
 - `tools/call`: success is `{content: [text JSON], structuredContent, isError: false}`; a tool
   failure is `{content: [text OrchestratorMcpFailure JSON], isError: true}`; an unknown tool,
   an undeclared argument, a missing key, or a wrong type is JSON-RPC `-32602`
@@ -90,7 +87,7 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 ## Tools
 
 The T3 server registers 87 tools. Context filters: `tool_search` is listed
-only to clients that send `t3-tool-exposure: deferred`; `conn_environment_links` is
+only to clients that send `conn-tool-exposure: deferred`; `conn_environment_links` is
 hidden while linked environments are off; `watch_pull_request`/`unwatch_pull_request` are hidden
 from delegated children. Only main threads can discover or call Desktop tools. They can
 still discover browser tools when Agent browser access is off. The server checks the

@@ -50,7 +50,7 @@ const NOT_CONNECTED: &str = "The server is not connected.";
 /// How the panel names itself to servers, and the environment stdio servers start from.
 #[derive(Debug, Clone)]
 pub struct McpOptions {
-    /// `clientInfo.name`; Conn sends `t3code-mcp-panel`.
+    /// `clientInfo.name`; Conn sends `conn-mcp-panel`.
     pub client_name: String,
     /// `clientInfo.version`: the app's version.
     pub client_version: String,
@@ -63,7 +63,7 @@ pub struct McpOptions {
 impl Default for McpOptions {
     fn default() -> Self {
         Self {
-            client_name: "t3code-mcp-panel".into(),
+            client_name: "conn-mcp-panel".into(),
             client_version: env!("CARGO_PKG_VERSION").into(),
             environment: None,
             event_capacity: 1_024,

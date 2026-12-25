@@ -164,7 +164,7 @@ async fn capture_keeps_the_user_index_and_records_untracked_files() {
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("t3-checkpoint-index-")
+                .starts_with("conn-checkpoint-index-")
         })
         .collect();
     assert!(leftovers.is_empty(), "the scratch index is removed");

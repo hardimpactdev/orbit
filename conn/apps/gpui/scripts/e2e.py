@@ -78,8 +78,8 @@ def reset_ui(client: AutomationClient) -> None:
 def flow_command_palette_theme_switch(client: AutomationClient) -> None:
     initial = client.call({"cmd": "dump"})
     original_theme = initial["theme"]
-    target_theme = "dark-ocean" if original_theme != "dark-ocean" else "t3-code-light"
-    target_query = "Dark Ocean" if target_theme == "dark-ocean" else "T3 Code Light"
+    target_theme = "dark-ocean" if original_theme != "dark-ocean" else "conn-light"
+    target_query = "Dark Ocean" if target_theme == "dark-ocean" else "Conn Light"
 
     client.call({"cmd": "press", "key": "cmd-k"})
     client.call({"cmd": "wait", "axId": "palette.modal", "timeoutMs": 3000})

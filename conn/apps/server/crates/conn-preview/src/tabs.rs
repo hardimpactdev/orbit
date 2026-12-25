@@ -2041,11 +2041,11 @@ async fn install_title_watch(browser: &Browser, session: &str) -> Result<(), Err
     browser
         .send(
             "Runtime.addBinding",
-            json!({"name":"__connPreviewTitle","executionContextName":"t3-preview-title"}),
+            json!({"name":"__connPreviewTitle","executionContextName":"conn-preview-title"}),
             Some(session),
         )
         .await?;
-    browser.send("Page.addScriptToEvaluateOnNewDocument",json!({"worldName":"t3-preview-title","source":"(()=>{let previous=null;const report=()=>{let title=document.title;let end=512;if(title.charCodeAt(end-1)>=0xd800&&title.charCodeAt(end-1)<=0xdbff)end--;title=title.slice(0,end);if(title!==previous){previous=title;globalThis.__connPreviewTitle(title);}};const watch=()=>{report();if(document.head)new MutationObserver(report).observe(document.head,{subtree:true,childList:true,characterData:true});};if(document.readyState==='loading')addEventListener('DOMContentLoaded',watch,{once:true});else watch();})()"}),Some(session)).await?;
+    browser.send("Page.addScriptToEvaluateOnNewDocument",json!({"worldName":"conn-preview-title","source":"(()=>{let previous=null;const report=()=>{let title=document.title;let end=512;if(title.charCodeAt(end-1)>=0xd800&&title.charCodeAt(end-1)<=0xdbff)end--;title=title.slice(0,end);if(title!==previous){previous=title;globalThis.__connPreviewTitle(title);}};const watch=()=>{report();if(document.head)new MutationObserver(report).observe(document.head,{subtree:true,childList:true,characterData:true});};if(document.readyState==='loading')addEventListener('DOMContentLoaded',watch,{once:true});else watch();})()"}),Some(session)).await?;
     Ok(())
 }
 struct ActionTrace {

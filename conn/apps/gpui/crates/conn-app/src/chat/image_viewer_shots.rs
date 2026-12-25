@@ -95,7 +95,7 @@ fn render_image_viewer_screenshots() {
         gpui_kit::platform::current_headless_renderer,
     );
     for (count, opened, name) in [(1_usize, 0_usize, "single"), (3, 1, "gallery")] {
-        for (theme_id, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+        for (theme_id, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
             let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
             let tokens = Tokens::derive(&theme);
             let (window, app) = ctx.update(|cx| {

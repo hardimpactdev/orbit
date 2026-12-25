@@ -19,8 +19,8 @@ async fn app_server_receives_the_declared_client_and_capabilities_before_thread_
         frames[0]["params"],
         json!({
             "clientInfo": {
-                "name": crate::launch::CLIENT_NAME,
-                "title": crate::launch::CLIENT_NAME,
+                "name": "Conn",
+                "title": "Conn",
                 "version": crate::launch::CLIENT_VERSION,
             },
             "capabilities": {

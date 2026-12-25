@@ -387,7 +387,7 @@ mod mcp_app_asset_tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.find("Content-Security-Policy").unwrap() < body.find("<script>").unwrap());
         assert!(body.contains("document.cookie"));
-        assert!(body.contains("t3-color-scheme"));
+        assert!(body.contains("conn-color-scheme"));
         let head = serve_mcp_app_html(&path, None, Some("text/html"), true)
             .await
             .unwrap();

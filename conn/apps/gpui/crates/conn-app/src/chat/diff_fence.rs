@@ -408,7 +408,7 @@ mod tests {
         let tokens = |id: &str| {
             Tokens::derive(&conn_theme::theme_by_id(id).unwrap_or_else(|| panic!("{id}")))
         };
-        let (dark, light) = (tokens("dark-ocean"), tokens("t3-code-light"));
+        let (dark, light) = (tokens("dark-ocean"), tokens("conn-light"));
         let a = prepared.highlights(&dark);
         assert!(Rc::ptr_eq(&a, &prepared.highlights(&dark)));
         let b = prepared.highlights(&light);

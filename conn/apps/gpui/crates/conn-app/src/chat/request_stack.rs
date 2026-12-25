@@ -907,7 +907,7 @@ mod tests {
 
     #[test]
     fn a_disabled_accept_pill_keeps_a_muted_primary_fill() {
-        for theme_id in ["dark-ocean", "t3-code-light"] {
+        for theme_id in ["dark-ocean", "conn-light"] {
             let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
             let tokens = Tokens::derive(&theme);
             let (on_bg, on_text) = request_pill_colors(&tokens, "accept", true);

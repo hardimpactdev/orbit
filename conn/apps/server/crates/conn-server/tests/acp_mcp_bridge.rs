@@ -255,7 +255,7 @@ fn one_shot_prefers_the_thread_credential_and_ends_its_session() {
                 .filter(|line| line.starts_with("authorization:"));
             assert!(auth.next() == Some(header.as_str()) && auth.next().is_none());
         }
-        assert!(seen[0].contains("t3-code-acp-cli"));
+        assert!(seen[0].contains("conn-acp-cli"));
         assert!(seen[2].contains(r#""arguments":{"thread":"one"}"#));
         assert!(seen[3].starts_with("DELETE /mcp"));
     }

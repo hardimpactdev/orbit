@@ -89,7 +89,7 @@ impl HtmlPreview {
         let spec = spec()?;
         let width = width.unwrap_or(spec.html.default_width).clamp(240, 1600);
         let directory =
-            std::env::temp_dir().join(format!("t3-html-preview-{}", conn_support::uuid_v4()));
+            std::env::temp_dir().join(format!("conn-html-preview-{}", conn_support::uuid_v4()));
         tokio::fs::create_dir(&directory)
             .await
             .map_err(crate::err)?;
@@ -251,14 +251,14 @@ async fn render(
                     .get("requestId")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let command = if url == "http://t3-page.localhost/page.html" {
+                let command = if url == "http://conn-page.localhost/page.html" {
                     (
                         "Fetch.fulfillRequest",
                         json!({"requestId":request,"responseCode":200,"responseHeaders":[{"name":"Content-Type","value":"text/html; charset=utf-8"}],"body":body}),
                     )
                 } else if params.get("resourceType").and_then(Value::as_str) == Some("Document")
                     && params.get("frameId").and_then(Value::as_str) != Some(&target)
-                    && !url.starts_with("http://t3-page.localhost/")
+                    && !url.starts_with("http://conn-page.localhost/")
                 {
                     ("Fetch.continueRequest", json!({"requestId":request}))
                 } else {
@@ -296,7 +296,7 @@ async fn render(
     )
     .await?;
     send("Page.addScriptToEvaluateOnNewDocument",json!({"source":"delete window.RTCPeerConnection; delete window.webkitRTCPeerConnection;","runImmediately":true})).await?;
-    send("Fetch.enable",json!({"patterns":[{"urlPattern":"http://t3-page.localhost/*"},{"urlPattern":"*","resourceType":"Document"}]})).await?;
+    send("Fetch.enable",json!({"patterns":[{"urlPattern":"http://conn-page.localhost/*"},{"urlPattern":"*","resourceType":"Document"}]})).await?;
     send(
         "Emulation.setDeviceMetricsOverride",
         json!({"width":width,"height":800,"deviceScaleFactor":1,"mobile":false}),
@@ -304,7 +304,7 @@ async fn render(
     .await?;
     let navigation = send(
         "Page.navigate",
-        json!({"url":format!("http://t3-page.localhost/page.html{fragment}")}),
+        json!({"url":format!("http://conn-page.localhost/page.html{fragment}")}),
     )
     .await?;
     if navigation.get("errorText").is_some() {
@@ -399,7 +399,7 @@ pub(crate) fn console_message(method: &str, params: &Value) -> Option<Value> {
         }
         _ => return None,
     };
-    let text = text.replace("http://t3-page.localhost/page.html", "page.html");
+    let text = text.replace("http://conn-page.localhost/page.html", "page.html");
     let prefix = conn_support::text::utf16_prefix(&text, 500);
     let clipped = if prefix.len() < text.len() {
         format!("{prefix}…")

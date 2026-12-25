@@ -713,7 +713,7 @@ fn files_markdown_diagram_pages_live_only_near_the_view(cx: &mut TestAppContext)
     // A theme change draws every held page again.
     let (made, held_now) = inline_pages_for_test();
     let light = conn_theme::Tokens::derive(
-        &conn_theme::theme_by_id("t3-code-light").expect("built-in light theme"),
+        &conn_theme::theme_by_id("conn-light").expect("built-in light theme"),
     );
     cx.update(|cx| app.update(cx, |app, cx| app.set_tokens(light, cx)));
     requested_frames(cx, window);

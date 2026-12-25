@@ -126,7 +126,7 @@ fn pixel(image: &image::RgbaImage, scale: f32, x: f32, y: f32) -> [u8; 4] {
 #[test]
 fn only_the_inner_card_takes_the_hover() {
     let mut ctx = headless();
-    for theme_id in ["dark-ocean", "t3-code-light"] {
+    for theme_id in ["dark-ocean", "conn-light"] {
         let width = 1100.0;
         let (window, _) = open_scene(&mut ctx, theme_id, width, 560.0);
         let frame = bounds_of(&mut ctx, window, AGENT_CARD_LABEL);

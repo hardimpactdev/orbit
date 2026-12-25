@@ -374,7 +374,7 @@ fn render_details_agents_screenshots() {
     let dir = std::path::Path::new(&dir);
     std::fs::create_dir_all(dir).expect("an output folder");
     let mut ctx = headless_shot_context();
-    for (theme_id, theme_label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, theme_label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
         let tokens = conn_theme::Tokens::derive(&theme);
         let (window, app) = ctx.update(|cx| {
