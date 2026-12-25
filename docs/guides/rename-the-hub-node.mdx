@@ -54,7 +54,7 @@ systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/orbit/hub.env \
   <Step title="Check the fleet" titleSize="h2">
     Converge the node `hub` so its Agent records the role under its new name. Then check that [`node:list`](/api/node/list) shows every node online and that `hub.orbit` answers.
 
-    Until you confirm, `hub-rename rollback` returns the node, its role and the NATS user to what they were. It keeps everything the Hub recorded since, and refuses while an Operation that involves the node is open. No other node can take the name `gateway` in the meantime (`409 node.name_reserved`). Do not deploy or roll back a Hub release in between.
+    Until you confirm, `hub-rename rollback` returns the node, its role and the NATS user to what they were. It keeps everything the Hub recorded since, and refuses while an Operation that involves the node is open or its Agent works on an order. When only the cleanup afterwards fails, run it again: the Hub and the Agent keep running. No other node can take the name `gateway` in the meantime (`409 node.name_reserved`). Do not deploy or roll back a Hub release in between.
   </Step>
 
   <Step title="Confirm" titleSize="h2">

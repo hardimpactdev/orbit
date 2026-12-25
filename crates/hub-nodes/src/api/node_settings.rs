@@ -725,6 +725,13 @@ async fn update_node(
                 format!("The name [{new}] is already registered."),
             ));
         }
+        // The trigger refuses it too, but only after this node's sessions are revoked for its new identity.
+        if db::hub_rename::reserves(new).await? {
+            return Err(ApiError::conflict(
+                db::hub_rename::NAME_RESERVED,
+                db::hub_rename::NAME_RESERVED_MESSAGE,
+            ));
+        }
         // Renaming moves even Operations that do not take a Node lock.
         if sdb::has_running_operation(node).await? {
             return Err(ApiError::conflict(

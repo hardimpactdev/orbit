@@ -55,7 +55,7 @@ sequenceDiagram
     C-->>C: Started, both identities verified
   else any step failed, or rollback before confirm
     %%> Refuses, and leaves the Hub serving as hub, when:
-    %%> - an Operation that involves the node is open or the Agent works on an order, checked before and after the Hub stops
+    %%> - an Operation that involves the node is open or the Agent works on an order, under the name the node has by then, checked before and after the Hub stops
     %%> - the node became the WireGuard hub, or a record names gateway
     C->>H: Stop
     C->>D: Give the node and role their former names<br/>and select orbit-nats-user:gateway
@@ -64,7 +64,10 @@ sequenceDiagram
     %%> - never restores the copy, so nothing the Hub recorded since is lost
     C->>H: Start and wait for /health
     C->>A: Restart and wait until it is connected as gateway
+    %%> An Agent that is still connected as gateway may be at work and is not restarted
+    C->>D: Admit Operations again
     C->>B: Forget hub and free the name
+    %%> When only this fails, the next rollback repeats it alone: the Hub and the Agent keep running
   end
   opt confirm
     C->>B: Check that no connection uses<br/>orbit-nats-user:gateway

@@ -173,6 +173,9 @@ enum Stage {
     Started,
     /// The way back began and did not finish.
     RollingBack,
+    /// The Hub serves under its former identities again, both verified. Only what the broker keeps under the new name is
+    /// left to delete.
+    Restored,
     RolledBack,
     /// `confirm` began: the former NATS user is being retired.
     Confirming,
@@ -228,6 +231,8 @@ trait Host {
     async fn hub_unit(&mut self) -> Result<String>;
     /// The one environment file of `unit` that names the serving node.
     async fn hub_env(&mut self, unit: &str) -> Result<PathBuf>;
+    /// Whether `unit` runs, so that stopping it would interrupt the Hub.
+    async fn hub_runs(&mut self, unit: &str) -> Result<bool>;
     async fn stop_hub(&mut self, unit: &str) -> Result<()>;
     /// Starts the Hub and waits until it serves.
     async fn start_hub(&mut self, unit: &str) -> Result<()>;
@@ -245,6 +250,8 @@ trait Host {
     async fn add_node(&mut self, node: &str) -> Result<()>;
     /// Deletes what the broker keeps under the name `node`.
     async fn forget_node(&mut self, node: &str) -> Result<()>;
+    /// Whether the Agent with `nats_key` is connected as `node` at the moment.
+    async fn agent_connected(&mut self, node: &str, nats_key: &str) -> Result<bool>;
     /// Waits until the Agent with `nats_key` is connected as `node`.
     async fn await_agent(&mut self, node: &str, nats_key: &str) -> Result<()>;
     /// The live connections of the former NATS user.
@@ -320,7 +327,7 @@ impl<H: Host> Rename<H> {
     fn refuse_open(&self) -> Result<()> {
         match self.journal()?.map(|journal| journal.stage) {
             None | Some(Stage::RolledBack) => Ok(()),
-            Some(Stage::Starting | Stage::RollingBack) => {
+            Some(Stage::Starting | Stage::RollingBack | Stage::Restored) => {
                 bail!("hub_rename.interrupted: an earlier run was cut off; run rollback first")
             }
             Some(Stage::Started) => bail!(
@@ -598,22 +605,27 @@ impl<H: Host> Rename<H> {
         self.host.drop_orders(node).await
     }
 
+    /// Brings the Agent back as `node`. One that is connected under that name never left it and may be at work, so it is
+    /// not restarted.
     async fn reconnect_agent(&mut self, journal: &Journal, node: &str) -> Result<()> {
         let Some(agent) = &journal.agent else {
             return Ok(());
         };
+        let nats_key = self.agent_key(node).await?;
+        if self.host.agent_connected(node, &nats_key).await? {
+            return Ok(());
+        }
         self.host.restart_agent(&agent.unit).await?;
-        self.await_agent(node).await
+        self.host.await_agent(node, &nats_key).await
     }
 
-    async fn await_agent(&mut self, node: &str) -> Result<()> {
+    /// The public nkey the Agent of `node` connects with.
+    async fn agent_key(&self, node: &str) -> Result<String> {
         let name = node.to_owned();
-        let nats_key = self
-            .db(async move || records::serving(&name).await)
+        self.db(async move || records::serving(&name).await)
             .await?
             .and_then(|serving| serving.nats_key)
-            .with_context(|| format!("node {node}'s Agent has no NATS key"))?;
-        self.host.await_agent(node, &nats_key).await
+            .with_context(|| format!("node {node}'s Agent has no NATS key"))
     }
 
     /// The name the serving node has now, which is one of the journal's two.
@@ -634,9 +646,22 @@ impl<H: Host> Rename<H> {
         }
     }
 
-    /// Everything that forbids to take the new name away again: open work, and records the way back would touch or meet.
-    async fn refuse_reverse(&mut self, journal: &Journal) -> Result<()> {
-        self.refuse_operations(&journal.to).await?;
+    /// Refuses while work is open under the name `current`, which the serving node has now.
+    async fn refuse_open_work(&mut self, journal: &Journal, current: &str) -> Result<()> {
+        self.refuse_operations(current).await?;
+        if journal.agent.is_some() {
+            let (_, taken) = self.host.unfinished_orders(current).await?;
+            ensure!(
+                taken == 0,
+                "hub_rename.orders_open: the Agent of {current} works on {taken} order(s); try again once they are \
+                 finished"
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuses to take the new name away from records that the way back would touch or meet.
+    async fn refuse_reverse(&self, journal: &Journal) -> Result<()> {
         let (from, to) = (journal.from.clone(), journal.to.clone());
         let (vpn_hub, left) = self
             .db(async move || {
@@ -653,51 +678,83 @@ impl<H: Host> Rename<H> {
             journal.from,
             left.join(", ")
         );
-        if journal.agent.is_some() {
-            let (_, taken) = self.host.unfinished_orders(&journal.to).await?;
-            ensure!(
-                taken == 0,
-                "hub_rename.orders_open: the Agent of {} works on {taken} order(s); try again once they are finished",
-                journal.to
-            );
-        }
         Ok(())
     }
 
     /// Brings every identity back to the ones the journal recorded, from wherever the move stopped. The broker keeps
     /// admitting both users, so the Hub's former one works at once and the next `start` needs no other `prepare`.
     ///
-    /// Taking the new name away is refused while work is open under it: first with the Hub serving, and again with the
-    /// Hub stopped, which then serves again as it did.
+    /// It interrupts a serving Hub, or takes a name away, only while no work is open under the name the node has now,
+    /// whichever of the two that is. It checks with the Hub serving, and again with the Hub stopped, which then serves
+    /// again as it did. Once both identities are back ([`Stage::Restored`]), a repeat only cleans up.
     async fn put_back(&mut self, journal: &mut Journal) -> Result<()> {
-        let reverses = journal.renames() && self.current_name(journal).await? == journal.to;
+        if journal.stage == Stage::Restored {
+            return self.finish_rollback(journal).await;
+        }
+        let current = if journal.renames() {
+            self.current_name(journal).await?
+        } else {
+            journal.from.clone()
+        };
+        let reverses = current != journal.from;
+        let serves = self.host.hub_runs(&journal.unit).await?;
+        if serves && self.untouched(journal, reverses).await? {
+            return self.record(journal, Stage::RolledBack);
+        }
+        if serves || reverses {
+            self.refuse_open_work(journal, &current).await?;
+        }
         if reverses {
             self.refuse_reverse(journal).await?;
         }
-        self.host.stop_hub(&journal.unit).await?;
-        if reverses {
-            let stage = journal.stage;
-            let reversed = async {
-                self.refuse_reverse(journal).await?;
-                self.refuse_taken_orders(journal, &journal.to).await?;
-                self.record(journal, Stage::RollingBack)?;
-                self.shift(journal, records::Way::Back).await
-            };
-            if let Err(err) = reversed.await {
-                self.record(journal, stage)?;
-                self.host
-                    .start_hub(&journal.unit)
-                    .await
-                    .with_context(|| format!("start the Hub again after a refusal ({err:#})"))?;
-                return Err(err);
+        if serves {
+            self.host.stop_hub(&journal.unit).await?;
+        }
+        let stage = journal.stage;
+        let restored = async {
+            if serves || reverses {
+                self.refuse_open_work(journal, &current).await?;
             }
-        } else {
+            if reverses {
+                self.refuse_reverse(journal).await?;
+                if journal.agent.is_some() {
+                    self.host.drop_orders(&current).await?;
+                }
+            }
             self.record(journal, Stage::RollingBack)?;
-            self.set_phase(Phase::Admitted).await?;
+            if reverses {
+                self.shift(journal, records::Way::Back).await
+            } else {
+                self.set_phase(Phase::Admitted).await
+            }
+        };
+        if let Err(err) = restored.await {
+            self.record(journal, stage)?;
+            self.host
+                .start_hub(&journal.unit)
+                .await
+                .with_context(|| format!("start the Hub again after a refusal ({err:#})"))?;
+            return Err(err);
         }
         set_names(journal, &journal.from)?;
         self.host.start_hub(&journal.unit).await?;
         self.reconnect_agent(journal, &journal.from).await?;
+        self.record(journal, Stage::Restored)?;
+        self.finish_rollback(journal).await
+    }
+
+    /// Whether the run was cut off before it changed anything: the Hub still runs as it did, and nothing is reserved.
+    async fn untouched(&self, journal: &Journal, reverses: bool) -> Result<bool> {
+        Ok(journal.stage == Stage::Starting
+            && !reverses
+            && nats_user::read_stored(&self.database)? == Phase::Admitted
+            && self.db(records::reserved).await?.is_none())
+    }
+
+    /// What is left once the Hub serves under its former identities: admits Operations on the node again, and deletes
+    /// what the broker keeps under the new name. It touches neither the Hub nor the Agent, which may be at work by now.
+    async fn finish_rollback(&mut self, journal: &mut Journal) -> Result<()> {
+        self.db(records::resume).await?;
         self.forget(&journal.to).await?;
         self.record(journal, Stage::RolledBack)
     }
@@ -717,7 +774,7 @@ impl<H: Host> Rename<H> {
             Some(journal)
                 if matches!(
                     journal.stage,
-                    Stage::Starting | Stage::Started | Stage::RollingBack
+                    Stage::Starting | Stage::Started | Stage::RollingBack | Stage::Restored
                 ) =>
             {
                 journal
@@ -742,6 +799,9 @@ impl<H: Host> Rename<H> {
             Some(journal) if journal.stage == Stage::Confirmed => {
                 return Ok("the move is already confirmed".into());
             }
+            Some(journal) if journal.stage != Stage::RolledBack => {
+                bail!("hub_rename.interrupted: an earlier run was cut off; run rollback first")
+            }
             _ => bail!("hub_rename.not_started: run start first"),
         };
         if journal.renames() {
@@ -754,7 +814,8 @@ impl<H: Host> Rename<H> {
         if journal.stage == Stage::Started {
             self.host.hub_unit().await?;
             if journal.agent.is_some() {
-                self.await_agent(&journal.to).await?;
+                let nats_key = self.agent_key(&journal.to).await?;
+                self.host.await_agent(&journal.to, &nats_key).await?;
             }
             let former = self.host.legacy_connections().await?;
             ensure!(
@@ -1029,6 +1090,12 @@ impl Host for System {
         Ok(naming.remove(0))
     }
 
+    async fn hub_runs(&mut self, unit: &str) -> Result<bool> {
+        // A unit that is starting counts: it may resume work already.
+        let state = self.property(unit, "ActiveState").await?;
+        Ok(!["inactive", "failed"].contains(&state.as_str()))
+    }
+
     async fn stop_hub(&mut self, unit: &str) -> Result<()> {
         gateway_release::systemctl(&["stop", unit]).await?;
         Ok(())
@@ -1116,6 +1183,11 @@ impl Host for System {
         bus.forget_node(&client, node)
             .await
             .map_err(anyhow::Error::msg)
+    }
+
+    async fn agent_connected(&mut self, node: &str, nats_key: &str) -> Result<bool> {
+        let client = self.connect(Phase::Active).await?;
+        presence::agent_connected(&client, node, nats_key).await
     }
 
     async fn await_agent(&mut self, node: &str, nats_key: &str) -> Result<()> {

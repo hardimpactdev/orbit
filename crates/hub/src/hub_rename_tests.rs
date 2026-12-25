@@ -16,8 +16,14 @@ struct Fake {
     /// The phase whose users the broker's config names, and the one the running broker read.
     config: Phase,
     running: Phase,
+    hub_down: bool,
+    agent_env: PathBuf,
+    /// The name the running Agent connected with.
+    agent_as: String,
     /// The orders the Agent took and has not finished.
     taken: u64,
+    /// Orders it takes just before the Hub stops.
+    taken_late: u64,
     /// Whether the Hub admitted an Operation on the node while the Agent was awaited.
     admitted: Vec<bool>,
     fail: Option<&'static str>,
@@ -45,15 +51,29 @@ impl Host for Fake {
     async fn hub_env(&mut self, _: &str) -> Result<PathBuf> {
         Ok(self.hub_env.clone())
     }
+    async fn hub_runs(&mut self, _: &str) -> Result<bool> {
+        Ok(!self.hub_down)
+    }
     async fn stop_hub(&mut self, _: &str) -> Result<()> {
-        self.call("stop", "")
+        self.call("stop", "")?;
+        self.hub_down = true;
+        self.taken += std::mem::take(&mut self.taken_late);
+        Ok(())
     }
     async fn start_hub(&mut self, _: &str) -> Result<()> {
         let node = env_value(&self.hub_env, SERVING_NODE)?.unwrap();
-        self.call("serve", &node)
+        self.call("serve", &node)?;
+        self.hub_down = false;
+        Ok(())
     }
     async fn restart_agent(&mut self, _: &str) -> Result<()> {
-        self.call("agent", "")
+        self.call("agent", "")?;
+        self.agent_as = env_value(&self.agent_env, AGENT_NODE)?.unwrap();
+        Ok(())
+    }
+    async fn agent_connected(&mut self, node: &str, nats_key: &str) -> Result<bool> {
+        assert_eq!(nats_key, AGENT_KEY);
+        Ok(self.agent_as == node)
     }
     async fn converge_broker(&mut self, restart: bool) -> Result<bool> {
         self.call("broker", if restart { "restart" } else { "" })?;
@@ -177,11 +197,13 @@ impl Fixture {
         let rename = Rename {
             database: database.clone(),
             address: ADDRESS.into(),
-            agent_env,
+            agent_env: agent_env.clone(),
             agent_unit: "orbit-agent.service".into(),
             host: Fake {
                 hub_env,
                 database,
+                agent_env,
+                agent_as: "gateway".into(),
                 ..Fake::default()
             },
         };
@@ -271,6 +293,10 @@ fn refused(result: Result<String>, code: &str) {
 const NODE_GATEWAY: &str = "INSERT INTO nodes (name, host, platform, agent, created_at)
      VALUES ('gateway', 'h', 'linux', 1, '2026-12-18 00:00:00+00:00')";
 
+/// An Operation the fleet admits on the node under its former name.
+const OPEN_WORK: &str = "INSERT INTO operations (id, node, kind, params, status, created_at)
+     VALUES ('work', 'gateway', 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')";
+
 #[test]
 fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     let mut f = Fixture::new();
@@ -356,9 +382,15 @@ fn a_failure_at_any_step_puts_everything_back() {
         assert_eq!(f.records(), before, "{step}");
         assert_eq!(f.phase(), Phase::Admitted, "{step}");
         assert_eq!(f.names(), ("gateway".into(), "gateway".into()), "{step}");
-        let end = ["serve gateway", "agent", "connected gateway", "forget hub"];
+        // An Agent that never left its name may be at work, so only one that did is restarted.
+        let end: &[&str] = if step == "connected" {
+            &["serve gateway", "agent", "connected gateway", "forget hub"]
+        } else {
+            &["serve gateway", "forget hub"]
+        };
+        let end: Vec<String> = end.iter().map(|call| (*call).to_owned()).collect();
         assert!(
-            f.rename.host.calls.ends_with(&end.map(String::from)),
+            f.rename.host.calls.ends_with(&end),
             "{step}: {:?}",
             f.rename.host.calls
         );
@@ -606,7 +638,72 @@ fn work_is_never_renamed_away_under() {
     f.rename.host.orders = 1;
     run(f.rename.rollback()).unwrap();
     assert!(f.rename.host.calls.contains(&"drop hub".to_owned()));
-    assert_eq!(f.rename.host.admitted, [false, true]);
+    assert_eq!(
+        f.rename.host.admitted,
+        [false, false],
+        "paused on the way back too"
+    );
+    f.exec(OPEN_WORK);
+}
+
+/// The broker does not answer the cleanup, and the fleet goes on under the former name. The retry deletes what is left
+/// and touches neither the Hub nor the Agent.
+#[test]
+fn a_retried_cleanup_interrupts_no_work() {
+    let mut f = Fixture::prepared();
+    let before = f.records();
+    run(f.rename.start()).unwrap();
+    f.rename.host.fail = Some("forget");
+    refused(run(f.rename.rollback()), "forget failed");
+    assert_eq!(f.names(), ("gateway".into(), "gateway".into()));
+    refused(run(f.rename.start()), "hub_rename.interrupted");
+    refused(run(f.rename.confirm()), "hub_rename.interrupted");
+
+    f.exec(OPEN_WORK);
+    f.rename.host.taken = 1;
+    f.rename.host.calls.clear();
+    f.rename.host.fail = Some("forget");
+    refused(run(f.rename.rollback()), "forget failed");
+    run(f.rename.rollback()).unwrap();
+    assert_eq!(f.rename.host.calls, ["forget hub", "forget hub"]);
+    f.exec("DELETE FROM operations WHERE id = 'work'");
+    assert_eq!(f.records(), before);
+}
+
+/// A way back that has to stop the Hub once more checks the name the node has by then, not the one it had.
+#[test]
+fn a_retried_way_back_waits_for_work_under_the_former_name() {
+    let mut f = Fixture::prepared();
+    run(f.rename.start()).unwrap();
+    f.rename.host.fail = Some("connected");
+    refused(run(f.rename.rollback()), "connected failed");
+    let paused = rusqlite::Connection::open(&f.rename.database)
+        .unwrap()
+        .execute_batch(OPEN_WORK)
+        .unwrap_err();
+    assert!(paused.to_string().contains("hub_rename.in_progress"));
+
+    f.rename.host.calls.clear();
+    f.rename.host.taken = 1;
+    refused(run(f.rename.rollback()), "hub_rename.orders_open");
+    f.rename.host.taken = 0;
+    f.exec("UPDATE hub_rename SET paused = 0");
+    f.exec(OPEN_WORK);
+    refused(run(f.rename.rollback()), "hub_rename.operations_open");
+    assert!(f.rename.host.calls.is_empty(), "{:?}", f.rename.host.calls);
+    f.exec("DELETE FROM operations WHERE id = 'work'");
+    run(f.rename.rollback()).unwrap();
+}
+
+/// An order the Agent takes just before the Hub stops ends the move, and the Agent goes on with it.
+#[test]
+fn a_move_that_meets_late_work_leaves_the_agent_at_it() {
+    let mut f = Fixture::prepared();
+    let before = f.records();
+    f.rename.host.taken_late = 1;
+    refused(run(f.rename.start()), "hub_rename.orders_open");
+    assert_eq!(f.rename.host.calls, ["stop", "serve gateway", "forget hub"]);
+    assert_eq!(f.records(), before);
 }
 
 /// The WireGuard hub's records name their node, so neither way renames a node that has become it.
@@ -653,6 +750,14 @@ fn a_serving_node_of_another_name_keeps_it_and_only_the_user_rotates() {
     assert_eq!(f.records(), before);
     assert_eq!(f.rename.host.calls, ["stop", "serve beast"]);
     assert_eq!(f.phase(), Phase::Active);
+
+    // Going back to the former user stops the Hub too, so it waits for work on the node as well.
+    f.exec(&OPEN_WORK.replace("gateway", "beast"));
+    refused(run(f.rename.rollback()), "hub_rename.operations_open");
+    f.exec("DELETE FROM operations WHERE id = 'work'");
+    run(f.rename.rollback()).unwrap();
+    assert_eq!(f.phase(), Phase::Admitted);
+    run(f.rename.start()).unwrap();
     run(f.rename.confirm()).unwrap();
     assert_eq!(f.phase(), Phase::Retired);
 }

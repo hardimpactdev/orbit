@@ -387,7 +387,7 @@ impl From<laravel::Error> for ApiError {
         for (code, message) in [
             (
                 crate::db::hub_rename::NAME_RESERVED,
-                "This name is reserved while the Hub's own node changes its name.",
+                crate::db::hub_rename::NAME_RESERVED_MESSAGE,
             ),
             (
                 crate::db::hub_rename::IN_PROGRESS,

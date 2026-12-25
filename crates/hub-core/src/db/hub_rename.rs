@@ -23,6 +23,9 @@ use crate::vpn_zone::HUB_NAMES;
 
 /// The code of a refused node name, as the trigger raises it.
 pub const NAME_RESERVED: &str = "node.name_reserved";
+/// What a refused node name is answered with.
+pub const NAME_RESERVED_MESSAGE: &str =
+    "This name is reserved while the Hub's own node changes its name.";
 /// The code of an Operation that has to wait for the rename, as the trigger raises it.
 pub const IN_PROGRESS: &str = "hub_rename.in_progress";
 
@@ -217,6 +220,18 @@ pub async fn reserved() -> Result<Option<String>> {
         .await
 }
 
+/// Whether `name` is reserved for the serving node, as the triggers compare it. Ask before a change with effects that a
+/// refusal by the trigger cannot undo.
+pub async fn reserves(name: &str) -> Result<bool> {
+    Ok(
+        sql("SELECT EXISTS (SELECT 1 FROM hub_rename WHERE lower(reserved_name) = lower(?1))")?
+            .bind(name)
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false),
+    )
+}
+
 /// Ends the reservation: nothing needs the name any more, and the broker keeps nothing under it.
 pub async fn finish() -> Result<()> {
     crate::db::transaction(async |_| {
@@ -236,7 +251,8 @@ pub enum Way {
 }
 
 /// Gives the serving node `from`, at `address`, the name `to`, its Hub role the name `role`, and the Hub its NATS user,
-/// in one transaction that keeps the other name reserved. [`Way::Back`] leaves the history of a former node of the name
+/// in one transaction that keeps the other name reserved and Operations on the node waiting, until its agent is back
+/// and [`resume`] admits them. [`Way::Back`] leaves the history of a former node of the name
 /// `from` under that name.
 pub async fn apply(
     way: Way,
@@ -285,7 +301,7 @@ pub async fn apply(
         // The reservation gives way to the node it was made for, and turns to the name the node leaves.
         sql("DELETE FROM hub_rename")?.statement().await?;
         node_settings::rename(from, to).await?;
-        hold(to, from, way == Way::Forth).await?;
+        hold(to, from, true).await?;
         if way == Way::Back {
             node_settings::restore_history(from).await?;
         }

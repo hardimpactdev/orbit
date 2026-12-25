@@ -831,15 +831,11 @@ pub async fn await_agent(
     nats_key: &str,
     within: Duration,
 ) -> anyhow::Result<()> {
-    let user = format!("node-{node}");
     let wait = async {
         let mut connects = nats.subscribe(nats_proto::CONNECT_ADVISORY).await?;
         nats.flush().await?;
         loop {
-            // The callout names an admitted agent after the node its nkey belongs to.
-            if fetch_connz(nats).await?.iter().any(|(_, admitted, name)| {
-                (*admitted == user || admitted == nats_key) && is_main_agent_connection(node, name)
-            }) {
+            if agent_connected(nats, node, nats_key).await? {
                 return Ok(());
             }
             anyhow::ensure!(
@@ -854,6 +850,22 @@ pub async fn await_agent(
             within.as_secs()
         )
     })?
+}
+
+/// Whether the main agent connection of `node`, whose nkey is `nats_key`, is live under that name at the moment.
+///
+/// # Errors
+/// Fails when the broker does not answer.
+pub async fn agent_connected(
+    nats: &async_nats::Client,
+    node: &str,
+    nats_key: &str,
+) -> anyhow::Result<bool> {
+    // The callout names an admitted agent after the node its nkey belongs to.
+    let user = format!("node-{node}");
+    Ok(fetch_connz(nats).await?.iter().any(|(_, admitted, name)| {
+        (*admitted == user || admitted == nats_key) && is_main_agent_connection(node, name)
+    }))
 }
 
 /// The client names of the live connections admitted as the user `nkey`, `(unnamed)` for a client that gave none.
