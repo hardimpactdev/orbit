@@ -221,7 +221,20 @@ test("gate CLI: prints outputs, exits 1 on refusal, reads the workspace version"
 
 // ---- archives -------------------------------------------------------------------------------
 
-test("linux tarball: the expected layout passes, read from GNU tar's own output", () => {
+/**
+ * Packs the release folder in `stage` into `out` with GNU tar and release-tarball.mjs's flags. macOS has only
+ * bsdtar, without --sort, --mtime and --mode: there it writes the same GNU format, owner and modes.
+ */
+function packTar(stage, out) {
+  const gnu = /GNU tar/.test(NodeChildProcess.spawnSync("tar", ["--version"], { encoding: "utf8" }).stdout ?? "");
+  const script = gnu
+    ? 'tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"'
+    : 'chmod -R u+rwX,go+rX,go-w "$1/$2" && COPYFILE_DISABLE=1 tar --format gnutar --uid 0 --gid 0 --numeric-owner -C "$1" -cf - "$2" | gzip -n -9 > "$3"';
+  const tar = NodeChildProcess.spawnSync("sh", ["-c", script, "sh", stage, N.linuxFolder, out], { encoding: "utf8" });
+  NodeAssert.equal(tar.status, 0, tar.stderr);
+}
+
+test("linux tarball: the expected layout passes, read from a real tar's output", () => {
   const dir = tmp();
   const stage = NodePath.join(dir, "stage");
   for (const m of linux()) {
@@ -229,12 +242,11 @@ test("linux tarball: the expected layout passes, read from GNU tar's own output"
     if (m.type === "dir") NodeFS.mkdirSync(path, { recursive: true });
     else { NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true }); NodeFS.writeFileSync(path, m.data); NodeFS.chmodSync(path, m.mode ?? 0o644); }
   }
-  // Long names take GNU's 'L' records; the same flags as tools/release-tarball.mjs.
+  // Long names take GNU's 'L' records.
   const deep = NodePath.join(stage, N.linuxFolder, "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk", "x".repeat(120));
   NodeFS.writeFileSync(deep, "long");
   const out = NodePath.join(dir, N.linuxTarball);
-  const tar = NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", stage, N.linuxFolder, out]);
-  NodeAssert.equal(tar.status, 0, String(tar.stderr));
+  packTar(stage, out);
   const members = R.archiveMembers(out);
   NodeAssert.ok(members.some((m) => m.path.endsWith("x".repeat(120))));
   NodeAssert.deepEqual(problems(members, "linux"), []);
@@ -662,7 +674,7 @@ function stationMembers({ exe = elf(), drop = [], extra = [] } = {}) {
   ].filter((m) => !drop.some((rel) => m.path === `${t}/${rel}`));
 }
 
-/** A folder with the archive (GNU tar, as release-tarball.mjs packs it) and its sidecar. */
+/** A folder with the archive and its sidecar. */
 function stationPair(options = {}, { sidecar } = {}) {
   const dir = tmp();
   const stage = NodePath.join(dir, "stage");
@@ -674,8 +686,7 @@ function stationPair(options = {}, { sidecar } = {}) {
   const out = NodePath.join(dir, "out");
   NodeFS.mkdirSync(out);
   const archive = NodePath.join(out, SN.archive);
-  const tar = NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", stage, N.linuxFolder, archive]);
-  NodeAssert.equal(tar.status, 0, String(tar.stderr));
+  packTar(stage, archive);
   const digest = R.sha256(NodeFS.readFileSync(archive));
   NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), sidecar ?? R.stationSidecar(digest, SN.archive));
   return { out, archive, digest };
@@ -865,7 +876,7 @@ test("conn-server-verify.sh: runs the extracted executable and SDK host after th
   const work = tmp();
   NodeChildProcess.spawnSync("tar", ["-xzf", host.archive, "-C", work]);
   NodeFS.writeFileSync(NodePath.join(work, N.linuxFolder, "sdk-host/index.mjs"), "process.exit(0);\n");
-  NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", work, N.linuxFolder, host.archive]);
+  packTar(work, host.archive);
   NodeFS.writeFileSync(NodePath.join(host.out, SN.sidecar), R.stationSidecar(R.sha256(NodeFS.readFileSync(host.archive)), SN.archive));
   NodeAssert.match(verify(host.out).stderr, /did not start/);
   // The read-only checks still refuse first: a corrupted archive never runs.

@@ -469,7 +469,8 @@ test("signed intake stages the app only when both Linux files match the build", 
       NodeFS.writeFileSync(NodePath.join(dir, "built", name), "built");
       NodeFS.writeFileSync(NodePath.join(dir, "draft", name), mismatch === name ? "changed" : "built");
     }
-    const result = spawnSync("bash", ["-e", "-o", "pipefail", "-c", tail[1]], { cwd: dir, env: { PATH: "/usr/bin:/bin", linux, app }, encoding: "utf8" });
+    // /sbin holds macOS's sha256sum.
+    const result = spawnSync("bash", ["-e", "-o", "pipefail", "-c", tail[1]], { cwd: dir, env: { PATH: "/usr/bin:/bin:/sbin", linux, app }, encoding: "utf8" });
     NodeAssert.equal(result.status, mismatch ? 1 : 0, result.stderr);
     for (const name of [app, app + ".sha256"]) NodeAssert.equal(NodeFS.existsSync(NodePath.join(dir, "signed", name)), !mismatch);
   }

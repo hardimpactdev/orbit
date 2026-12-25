@@ -212,7 +212,8 @@ esac
  * of the current body); `setup(paths)` changes anything else first.
  */
 function sign(args, { fake = {}, env = {}, artifact: tamper, setup, preflight } = {}) {
-  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-sign-test-"));
+  // The signer walks its real path up to TRUST_STOP; macOS's temp folder is behind the /var symlink.
+  const root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-sign-test-")));
   const paths = install(root);
   const home = NodePath.join(root, "home");
   NodeFS.mkdirSync(home);

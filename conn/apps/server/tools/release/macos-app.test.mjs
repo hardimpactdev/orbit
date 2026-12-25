@@ -1,6 +1,6 @@
 // Offline tests of tools/macos-app.sh unsigned release staging and normal signed mode:
 //   node --test tools/release/macos-app.test.mjs
-// Runs on Linux with stand-in macOS tools (uname, ditto, plutil, codesign, security) and a
+// Runs on Linux with stand-in macOS tools (uname, mktemp, ditto, plutil, codesign, security) and a
 // temporary copy of macos-app.sh that replaces only the macOS-only CoreFoundation ctypes call.
 // All validation, mode normalization, real-executable rejection, and manifest/zip consistency
 // checks execute the real script code verbatim.
@@ -52,7 +52,7 @@ function writeFile(file, body, mode = 0o644) {
  * - `<root>/conn/apps/server/tools/macos-app.sh` (only the macOS CoreFoundation CDLL block replaced)
  * - `<root>/conn/apps/gpui/icons/Conn.icns`
  * - `<root>/from` (a realistic `release-tarball.mjs --platform macos-arm64` output folder)
- * - `<root>/stubs` (stand-in uname, ditto, plutil, codesign, security)
+ * - `<root>/stubs` (stand-in uname, mktemp, ditto, plutil, codesign, security)
  */
 function setupFixture(t, {
   versionLine = `conn-server ${V} (T3 server 0.0.1 contract, contract digest 0123456789ab)`,
@@ -115,6 +115,8 @@ function setupFixture(t, {
 
   // Stand-in macOS tools.
   writeFile(NodePath.join(stubsDir, "uname"), "#!/bin/bash\necho Darwin\n", 0o755);
+  // macOS's own `mktemp -d` ignores TMPDIR; stage inside this fixture everywhere.
+  writeFile(NodePath.join(stubsDir, "mktemp"), '#!/bin/bash\n[ "$*" = "-d" ] || exit 98\nexec /usr/bin/mktemp -d "$TMPDIR/tmp.XXXXXXXXXX"\n', 0o755);
   writeFile(NodePath.join(stubsDir, "security"), `#!/bin/bash\necho "security $*" >> ${JSON.stringify(logFile)}\nexit 0\n`, 0o755);
   writeFile(
     NodePath.join(stubsDir, "codesign"),
@@ -442,8 +444,13 @@ test("macos-app.sh --unsigned: refuses unsafe resource types, bad metadata, and 
     [".DS_Store file", ({ sdk }) => writeFile(NodePath.join(sdk, ".DS_Store"), "x", 0o644), /disallowed metadata/],
     ["nested .framework", ({ pkg }) => writeFile(NodePath.join(pkg, "Evil.framework/data"), "x", 0o644), /nested bundle directory/],
     ["nested .app", ({ pkg }) => writeFile(NodePath.join(pkg, "Helper.app/data"), "x", 0o644), /nested bundle directory/],
-    ["case-colliding files", ({ sdk }) => writeFile(NodePath.join(sdk, "INDEX.MJS"), "// dup\n", 0o644), /case-colliding/],
   ];
+  // The default macOS volume cannot hold two names that differ only in case.
+  const probe = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-macos-app-case-"));
+  t.after(() => NodeFS.rmSync(probe, { recursive: true, force: true }));
+  writeFile(NodePath.join(probe, "case"), "", 0o644);
+  if (NodeFS.existsSync(NodePath.join(probe, "CASE"))) t.diagnostic("case-insensitive volume: no case-colliding files to refuse");
+  else resourceCases.push(["case-colliding files", ({ sdk }) => writeFile(NodePath.join(sdk, "INDEX.MJS"), "// dup\n", 0o644), /case-colliding/]);
   for (const [label, mutate, pattern] of resourceCases) {
     const fx = setupFixture(t, { sdkMutate: mutate });
     const res = fx.run(["--commit", SHA, "--unsigned"]);
