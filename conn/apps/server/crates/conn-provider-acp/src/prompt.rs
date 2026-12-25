@@ -63,8 +63,8 @@ const GUARD: char = '\u{200B}';
 /// anywhere in a prompt, so a delegated result that only mentions `/goal` would start a goal.
 ///
 /// As `agy` does, it takes a `/name` between white space, or the text's ends, for a command.
-/// `agy` also looks inside code. There only `/goal`, which would change how the turn ends, is
-/// hidden, so that a quoted shell command keeps its paths intact.
+/// Code spans and fences stay as they are, so quoted commands and paths can be copied, although
+/// `agy` looks for a command inside them too.
 pub(crate) fn neutralize_slash_tokens(text: &str) -> String {
     let mut code = code_ranges(text).into_iter().peekable();
     let mut out = String::with_capacity(text.len() + 16);
@@ -76,10 +76,11 @@ pub(crate) fn neutralize_slash_tokens(text: &str) -> String {
             let rest = text.get(at + 1..).unwrap_or_default();
             let name = rest.split(char::is_whitespace).next().unwrap_or_default();
             let command = !name.is_empty()
+                && !name.ends_with(':')
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'));
-            if command && (!in_code || name == "goal") {
+            if command && !in_code {
                 out.push(GUARD);
             }
         }
@@ -94,32 +95,74 @@ pub(crate) fn restore_slash_tokens(text: &str) -> String {
     text.replace("\u{200B}/", "/")
 }
 
-/// The code spans and fences of `text`: from a run of backticks to the next run as long.
+/// The code spans and fences of `text`, as Markdown pairs them: a fence ends at a line of at
+/// least as many backticks, a span at the next run as long in the same paragraph. An opener
+/// without a partner starts no code.
 fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, _) in text.match_indices('`') {
-        match runs.last_mut() {
-            Some((start, len)) if *start + *len == at => *len += 1,
-            _ => runs.push((at, 1)),
+    struct Run {
+        start: usize,
+        len: usize,
+        starts_line: bool,
+        ends_line: bool,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut blank_lines = Vec::new();
+    let mut line_start = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            blank_lines.push(line_start);
+        }
+        let first = runs.len();
+        for (at, _) in line.match_indices('`') {
+            match runs.get_mut(first..).and_then(<[Run]>::last_mut) {
+                Some(run) if run.start + run.len == line_start + at => run.len += 1,
+                _ => runs.push(Run {
+                    start: line_start + at,
+                    len: 1,
+                    starts_line: line.get(..at).is_some_and(|s| s.trim().is_empty()),
+                    ends_line: false,
+                }),
+            }
+        }
+        if let Some(run) = runs.get_mut(first..).and_then(<[Run]>::last_mut) {
+            let end = run.start + run.len - line_start;
+            run.ends_line = line.get(end..).is_some_and(|s| s.trim().is_empty());
+        }
+        line_start += line.len();
+    }
+    // The longest fence end at or after each run, so an open fence costs no search.
+    let mut fence_ends = vec![0; runs.len() + 1];
+    for (n, run) in runs.iter().enumerate().rev() {
+        let own = if run.starts_line && run.ends_line {
+            run.len
+        } else {
+            0
+        };
+        let later = fence_ends.get(n + 1).copied().unwrap_or(0);
+        if let Some(longest) = fence_ends.get_mut(n) {
+            *longest = own.max(later);
         }
     }
-    // The last run of each length: a run at or after it has no partner, without a search.
-    let last: std::collections::HashMap<usize, usize> = runs
-        .iter()
-        .enumerate()
-        .map(|(n, (_, len))| (*len, n))
-        .collect();
     let mut ranges = Vec::new();
     let mut open = 0;
-    while let Some(&(start, len)) = runs.get(open) {
-        if last.get(&len).is_some_and(|n| *n > open)
-            && let Some((n, (end, _))) = runs
-                .iter()
-                .enumerate()
-                .skip(open + 1)
-                .find(|(_, (_, other))| *other == len)
-        {
-            ranges.push(start..end + len);
+    while let Some(run) = runs.get(open) {
+        let mut rest = runs.iter().enumerate().skip(open + 1);
+        let close = if run.starts_line && run.len >= 3 {
+            if fence_ends.get(open + 1).is_some_and(|l| *l >= run.len) {
+                rest.find(|(_, r)| r.starts_line && r.ends_line && r.len >= run.len)
+            } else {
+                None
+            }
+        } else {
+            let paragraph = blank_lines
+                .get(blank_lines.partition_point(|blank| *blank <= run.start))
+                .copied()
+                .unwrap_or(text.len());
+            rest.take_while(|(_, r)| r.start < paragraph)
+                .find(|(_, r)| r.len == run.len)
+        };
+        if let Some((n, end)) = close {
+            ranges.push(run.start..end.start + end.len);
             open = n;
         }
         open += 1;
@@ -127,15 +170,23 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-/// A message's text as `agy` gets it: only the sender's own words can hold a slash command.
+/// A message's text as `agy` gets it: only what the sender typed can hold a slash command.
 pub(crate) fn antigravity_text(message: &conn_provider::TurnMessage) -> String {
     let (before, own, after) = message.parts();
-    [
-        neutralize_slash_tokens(before).as_str(),
-        own,
-        neutralize_slash_tokens(after).as_str(),
-    ]
-    .concat()
+    let mut out = neutralize_slash_tokens(before);
+    let mut typed_from = 0;
+    for label in &message.injected.labels {
+        if let (Some(typed), Some(text)) =
+            (own.get(typed_from..label.start), own.get(label.clone()))
+        {
+            out.push_str(typed);
+            out.push_str(&neutralize_slash_tokens(text));
+            typed_from = label.end;
+        }
+    }
+    out.push_str(own.get(typed_from..).unwrap_or_default());
+    out.push_str(&neutralize_slash_tokens(after));
+    out
 }
 
 #[cfg(test)]
@@ -229,9 +280,21 @@ mod tests {
             ("`a` /goal `b`", "`a` \u{200B}/goal `b`"),
             ("`unclosed /plan", "`unclosed \u{200B}/plan"),
             ("``a ` b`` /plan", "``a ` b`` \u{200B}/plan"),
-            // `agy` starts a goal from inside code too.
-            ("`run /goal now`", "`run \u{200B}/goal now`"),
-            ("```\n/goal\n```", "```\n\u{200B}/goal\n```"),
+            // Prose next to code.
+            (
+                "Use /goal: `run /goal now` or /goal it",
+                "Use /goal: `run /goal now` or \u{200B}/goal it",
+            ),
+            (
+                "/goal a\n```sh\n/goal b\n\ncd /srv\n```\n/goal c",
+                "\u{200B}/goal a\n```sh\n/goal b\n\ncd /srv\n```\n\u{200B}/goal c",
+            ),
+            // Stray backticks in two paragraphs are no code span, nor is an open fence.
+            (
+                "a ` b\n\n/goal c\n\nd ` e",
+                "a ` b\n\n\u{200B}/goal c\n\nd ` e",
+            ),
+            ("```\ncut off\n\n/goal c", "```\ncut off\n\n\u{200B}/goal c"),
         ] {
             assert_eq!(neutralize_slash_tokens(text), hidden);
             assert_eq!(neutralize_slash_tokens(hidden), hidden, "twice");
@@ -241,6 +304,10 @@ mod tests {
             "`/goal`",
             "``/goal``",
             "`ls /tmp`",
+            "`run /goal now`",
+            "a span ``over\ntwo ` /goal lines``",
+            "```\n/goal\n```",
+            "  ````md\n```\n/goal x\n```\n\n/plan y\n````",
             "```\ncd /srv && ls\n```",
             "src/goal/x",
             "see /tmp/plan and /goal/x",
@@ -281,10 +348,26 @@ mod tests {
         message.injected = conn_provider::InjectedText {
             before: "Earlier: /goal a\n\nUser message:\n".len(),
             after: "\n\n<t3_context>/goal c </t3_context> /goal d".len(),
+            labels: vec![],
         };
         assert_eq!(
             antigravity_text(&message),
             "Earlier: \u{200B}/goal a\n\nUser message:\n/goal b\n\n<t3_context>/goal c </t3_context> \u{200B}/goal d"
+        );
+        // A chip's label sits among the words around it.
+        let label = "[Thread: Fix /goal now; ref=x]";
+        message.text = format!("/goal b {label} /plan c {label}");
+        message.injected = conn_provider::InjectedText {
+            labels: message
+                .text
+                .match_indices(label)
+                .map(|(at, _)| at..at + label.len())
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            antigravity_text(&message),
+            "/goal b [Thread: Fix \u{200B}/goal now; ref=x] /plan c [Thread: Fix \u{200B}/goal now; ref=x]"
         );
         message.injected = Default::default();
         message.text = "/goal b and /goal c".into();
@@ -300,6 +383,7 @@ mod tests {
         message.injected = conn_provider::InjectedText {
             before: 9999,
             after: 1,
+            labels: vec![5..9999, 0..9999],
         };
         assert_eq!(antigravity_text(&message), message.text);
     }

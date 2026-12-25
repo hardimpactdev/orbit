@@ -199,6 +199,11 @@ pub(crate) enum CatalogUpdate<'a> {
     AvailableCommands(&'a Value),
 }
 
+/// Whether `agy` refused a prompt because it still works on another.
+fn busy_error(result: &Result<Value, CallError>) -> bool {
+    matches!(result, Err(CallError::Rpc(error)) if error.message.starts_with("Agent is already processing"))
+}
+
 /// Receives [`CatalogUpdate`]s, in the order the agent sent them.
 pub(crate) type Observer = Arc<dyn Fn(CatalogUpdate<'_>) + Send + Sync>;
 
@@ -271,6 +276,8 @@ struct State<E: Env> {
     prompt_settling: Option<Arc<tokio::sync::Notify>>,
     /// Antigravity can ask us to retry an overlapping prompt once its current work is idle.
     retry_prompt: Option<J>,
+    /// The request that carries the running turn's own message, not a steer or a recovery.
+    turn_prompt: Option<i64>,
     /// The running agy process's own log, until its first prompt has waited for the profile's
     /// `mcp_config.json` servers (`waitForAntigravityProfileMcpServers`). Stays when Stop ends
     /// the wait, so the next turn on the same process waits again (T3's `profileMcpChecked`).
@@ -1523,6 +1530,7 @@ impl AcpSession {
             // the turn before any reply arrives.
             state.retry_prompt = (flavor.driver == "antigravity").then(|| params.clone());
             state.prompt_request = connection.send("session/prompt", params).await;
+            state.turn_prompt = state.prompt_request;
             if let Some(request_id) = state.prompt_request {
                 state.set_delivery(request_id, pending_delivery);
             }
@@ -1534,10 +1542,11 @@ impl AcpSession {
                 state.retry_prompt = None;
                 state.initial_prompt.clear();
                 state.restart_required = true;
-                let outs = state.mapper.prompt_settled(PromptOutcome::Failed {
+                let mut outs = state.mapper.prompt_rejected();
+                outs.extend(state.mapper.prompt_settled(PromptOutcome::Failed {
                     message: "The ACP agent closed before accepting this prompt.".to_owned(),
                     code: None,
-                });
+                }));
                 inner.deliver_and_unlock(state, outs).await;
                 return Err(ProviderError::SessionStopped);
             }
@@ -1612,6 +1621,7 @@ impl AcpSession {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
+                turn_prompt: None,
                 profile_mcp_log: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
@@ -2705,11 +2715,13 @@ impl Inner {
                     .filter_map(|c| c["name"].as_str().map(str::to_owned))
                     .collect()
             });
-            state.mapper.native_goals = self.config.flavor.driver == crate::antigravity::DRIVER
+            let native_goals = self.config.flavor.driver == crate::antigravity::DRIVER
                 && state
                     .commands
                     .as_ref()
                     .is_some_and(|c| c.iter().any(|n| n == "goal"));
+            let outs = state.mapper.set_native_goals(native_goals);
+            let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
             self.command_updates.notify_waiters();
             self.observe(state, HeldUpdate::AvailableCommands(commands.clone()));
         }
@@ -2735,11 +2747,12 @@ impl Inner {
             }
             return;
         }
-        let (outs, turn_execution) = state.mapper.session_update_with_activity(params);
+        let (mut outs, turn_execution) = state.mapper.session_update_with_activity(params);
         if kind == "compaction_update" || turn_execution {
             state.retry_prompt = None;
         }
         if turn_execution {
+            outs.extend(state.mapper.show_goal());
             if state.initial_prompt.is_awaiting_evidence() {
                 state.initial_prompt.mark_ready();
             } else if state.steer_evidence(kind != "tool_call_update")
@@ -4148,6 +4161,13 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     let _ = waiter.send(result);
                     continue;
                 }
+                if busy_error(&result) {
+                    let mut state = inner.state.lock().await;
+                    if state.generation == generation && state.turn_prompt == Some(id) {
+                        let outs = state.mapper.prompt_rejected();
+                        inner.deliver_and_unlock(state, outs).await;
+                    }
+                }
                 let (id, result, busy_retry, settling) = {
                     let mut state = inner.state.lock().await;
                     if state.generation != generation {
@@ -4380,7 +4400,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     };
                     let busy_retry = inner.config.flavor.driver == "antigravity"
                         && state.retry_prompt.is_some()
-                        && matches!(&result, Err(CallError::Rpc(error)) if error.message.starts_with("Agent is already processing"));
+                        && busy_error(&result);
                     if busy_retry {
                         state.initial_prompt.mark_retrying();
                     }
@@ -4427,6 +4447,8 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                 .await;
                             state.prompt_request = new_request;
                             if let Some(new_id) = new_request {
+                                state.turn_prompt = new_request;
+                                state.mapper.prompt_resent();
                                 state.rekey_delivery(id, new_id);
                                 state.echo_state.reset();
                                 state.echo_message_id = None;
@@ -7398,6 +7420,7 @@ mod drain_tests {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
+                turn_prompt: None,
                 profile_mcp_log: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,

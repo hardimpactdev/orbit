@@ -917,13 +917,15 @@ pub struct TurnMessage {
     pub injected: InjectedText,
 }
 
-/// How many bytes of a [`TurnMessage`]'s text Conn put around the sender's own words.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The parts of a [`TurnMessage`]'s text that Conn wrote, in bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InjectedText {
-    /// Handed-over history, before them.
+    /// How much handed-over history precedes the sender's words.
     pub before: usize,
-    /// The contents of the message's context chips, after them.
+    /// How much follows them: quoted assistant replies and the contents of context chips.
     pub after: usize,
+    /// The chips' own labels, such as a thread's title, as ranges of the sender's words.
+    pub labels: Vec<std::ops::Range<usize>>,
 }
 
 impl TurnMessage {

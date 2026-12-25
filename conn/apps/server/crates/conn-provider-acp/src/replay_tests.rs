@@ -2751,6 +2751,8 @@ struct MockAgyHarness {
     events: Arc<Mutex<Vec<Value>>>,
     session_id: String,
     provider_thread: conn_contract::ProviderThread,
+    /// Closes the agent's stdin, as a dying process does before its exit is seen.
+    close_stdin: Arc<tokio::sync::Notify>,
     #[expect(
         dead_code,
         reason = "retained on MockAgyHarness for stop-kind assertions"
@@ -2774,10 +2776,15 @@ impl MockAgyHarness {
         let session_id = "agy-steer-session".to_owned();
         let sid_for_task = session_id.clone();
 
+        let close_stdin = Arc::new(tokio::sync::Notify::new());
+        let stdin_closed = close_stdin.clone();
         tokio::spawn(async move {
             let mut initialized = false;
             let mut created = false;
-            while let Some(raw) = stdin_rx.recv().await {
+            while let Some(raw) = tokio::select! {
+                raw = stdin_rx.recv() => raw,
+                () = stdin_closed.notified() => None,
+            } {
                 let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
                     continue;
                 };
@@ -2925,6 +2932,7 @@ impl MockAgyHarness {
             events,
             session_id,
             provider_thread,
+            close_stdin,
             stops,
         }
     }
@@ -5575,6 +5583,206 @@ async fn antigravity_runs_no_slash_command_from_text_conn_wrote() {
         ["/goal Ship it"],
         "a person's command goes out as typed"
     );
+}
+
+impl MockAgyHarness {
+    /// The thread's row as the engine stores it.
+    fn stored_thread(&self) -> Value {
+        crate::lock(&self.events)
+            .iter()
+            .rfind(|e| e["type"] == "provider_thread.updated")
+            .map(|e| e["providerThread"].clone())
+            .expect("a provider thread row")
+    }
+
+    /// Starts turn `ordinal` on the stored row, as the engine does; returns its prompt.
+    async fn prompt(&mut self, ordinal: u32, text: &str) -> Value {
+        if ordinal > 1 {
+            self.provider_thread = from_json(self.stored_thread()).unwrap();
+        }
+        let input = self.turn_input_with_ordinal(ordinal, text, Vec::new());
+        self.session.start_turn(input).await.expect("start turn");
+        self.next_outbound().await
+    }
+
+    async fn update(&self, update: Value) {
+        self.emit(json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": self.session_id, "update": update}}))
+            .await;
+        self.drain().await;
+    }
+
+    async fn list_goal(&self) {
+        self.update(json!({"sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": "goal", "description": "Run a goal"}]}))
+            .await;
+    }
+
+    async fn reply(&self, prompt: &Value, text: &str, stop: &str) {
+        self.update(json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text}}))
+            .await;
+        self.emit(json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": stop}}))
+            .await;
+        self.drain().await;
+        self.settled().await;
+    }
+
+    async fn refuse(&self, prompt: &Value) {
+        self.emit(json!({"jsonrpc": "2.0", "id": prompt["id"],
+            "error": {"code": -32603, "message": "Agent is already processing another prompt"}}))
+            .await;
+        self.drain().await;
+    }
+
+    async fn settled(&self) {
+        for _ in 0..200 {
+            if !self.session.has_turn().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the turn did not end");
+    }
+
+    async fn stop(&mut self) {
+        let turn = crate::lock(&self.events)
+            .iter()
+            .rfind(|e| e["type"] == "provider_turn.updated")
+            .and_then(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+            .expect("a provider turn");
+        self.session
+            .interrupt_turn(conn_provider::InterruptInput {
+                provider_thread: self.provider_thread.clone(),
+                provider_turn_id: turn.into(),
+            })
+            .await
+            .expect("interrupt_turn");
+    }
+}
+
+/// `agy` lists its commands only after the first prompt went out, as in the recorded exchange.
+/// The goal of that prompt still shows, and lasts over a wake.
+#[tokio::test(start_paused = true)]
+async fn antigravity_shows_a_first_goal_that_precedes_the_command_list() {
+    let recording = read_golden("antigravity", "turns");
+    let entries = recording["entries"].as_array().unwrap();
+    let at = |found: &dyn Fn(&Value) -> bool| entries.iter().position(found).unwrap();
+    let first_prompt =
+        at(&|e| e["type"] == "expect_outbound" && e["frame"]["method"] == "session/prompt");
+    let listed =
+        at(&|e| e["frame"]["params"]["update"]["sessionUpdate"] == "available_commands_update");
+    assert!(first_prompt < listed, "the recorded order");
+    let list = entries[listed]["frame"]["params"]["update"].clone();
+
+    let active = json!({"objective": "Ship it", "status": "active"});
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    let prompt = harness.prompt(1, "/goal Ship it").await;
+    assert_eq!(harness.stored_thread()["goal"], Value::Null);
+    harness.update(list).await;
+    assert_eq!(harness.stored_thread()["goal"], active);
+    harness.reply(&prompt, "Delegated.", "end_turn").await;
+    assert_eq!(harness.stored_thread()["goal"], active);
+
+    let wake = harness.prompt(2, "The child finished.").await;
+    harness
+        .reply(&wake, "Waiting for another.", "end_turn")
+        .await;
+    assert_eq!(harness.stored_thread()["goal"], active);
+    let wake = harness.prompt(3, "The other finished.").await;
+    harness
+        .reply(&wake, "Done. <!-- GOAL_COMPLETE -->", "end_turn")
+        .await;
+    assert_eq!(harness.stored_thread()["goal"], Value::Null);
+}
+
+/// Stop while a refused `/goal` waits to be sent again: `agy` never got it, so the goal it has
+/// stays. Stop on a `/goal` that `agy` took keeps the new goal, which stays armed there.
+#[tokio::test(start_paused = true)]
+async fn antigravity_keeps_the_goal_agy_has_when_a_goal_turn_is_stopped() {
+    for (message, taken) in [
+        ("/goal New", json!({"objective": "New", "status": "active"})),
+        ("/goal clear", Value::Null),
+    ] {
+        let old = json!({"objective": "Old", "status": "active"});
+        let mut harness = MockAgyHarness::open("1.6.4").await;
+        harness.list_goal().await;
+        let prompt = harness.prompt(1, "/goal Old").await;
+        harness.reply(&prompt, "Waiting.", "end_turn").await;
+
+        let prompt = harness.prompt(2, message).await;
+        harness.refuse(&prompt).await;
+        assert_eq!(harness.stored_thread()["goal"], old, "{message}");
+        harness.stop().await;
+        harness.settled().await;
+        assert_eq!(harness.stored_thread()["goal"], old, "{message}");
+        while let Ok(frame) = harness.outbound.try_recv() {
+            assert_ne!(frame["method"], "session/prompt", "sent after Stop");
+        }
+
+        // Refused once, then taken and stopped.
+        let prompt = harness.prompt(3, message).await;
+        harness.refuse(&prompt).await;
+        let prompt = harness.next_outbound().await;
+        assert_eq!(block_texts(&prompt)[0], message);
+        harness
+            .update(json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "On it."}}))
+            .await;
+        assert_eq!(harness.stored_thread()["goal"], taken, "{message}");
+        let id = prompt["id"].clone();
+        let inbound = harness.inbound.clone();
+        let cancelled = async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "cancelled"}});
+            inbound
+                .send(conn_provider_support::process::ProcEvent::Line(
+                    conn_provider_support::lines::Line::Text(reply.to_string()),
+                ))
+                .await
+                .unwrap();
+        };
+        tokio::join!(harness.stop(), cancelled);
+        harness.settled().await;
+        assert_eq!(harness.stored_thread()["goal"], taken, "{message}");
+    }
+}
+
+/// `agy` ended before it could take a `/goal`.
+#[tokio::test(start_paused = true)]
+async fn antigravity_keeps_the_old_goal_when_the_agent_is_gone() {
+    let old = json!({"objective": "Old", "status": "active"});
+    for refused_first in [false, true] {
+        let mut harness = MockAgyHarness::open("1.6.4").await;
+        harness.list_goal().await;
+        let prompt = harness.prompt(1, "/goal Old").await;
+        harness.reply(&prompt, "Waiting.", "end_turn").await;
+        if refused_first {
+            let prompt = harness.prompt(2, "/goal New").await;
+            harness.refuse(&prompt).await;
+            harness
+                .inbound
+                .send(conn_provider_support::process::ProcEvent::Exited(
+                    conn_provider_support::process::ExitInfo {
+                        code: Some(1),
+                        signal: None,
+                        stderr_tail: String::new(),
+                    },
+                ))
+                .await
+                .unwrap();
+            harness.settled().await;
+        } else {
+            harness.provider_thread = from_json(harness.stored_thread()).unwrap();
+            harness.close_stdin.notify_one();
+            tokio::task::yield_now().await;
+            let input = harness.turn_input_with_ordinal(2, "/goal New", Vec::new());
+            let error = harness.session.start_turn(input).await.unwrap_err();
+            assert_eq!(error, conn_provider::ProviderError::SessionStopped);
+            wait_for_condition("the failed turn", || harness.terminals().len() == 2).await;
+        }
+        assert_eq!(harness.stored_thread()["goal"], old, "{refused_first}");
+    }
 }
 
 /// The server's own `/compact` is a command, not text that mentions one.

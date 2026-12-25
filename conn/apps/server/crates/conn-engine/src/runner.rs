@@ -275,9 +275,9 @@ impl LiveThread {
 }
 
 /// A stored user message as every provider reads it: chips expanded into a context envelope,
-/// citations expanded (`ProviderTurnStartService`, `ProviderTurnControlService.steer`), and how
-/// many bytes at its end are that envelope.
-fn provider_text(message: &Value) -> (String, usize) {
+/// citations expanded (`ProviderTurnStartService`, `ProviderTurnControlService.steer`), and
+/// which parts of it the user did not type.
+fn provider_text(message: &Value) -> (String, conn_provider::InjectedText) {
     let records = message["context"]["records"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -2166,7 +2166,7 @@ impl Inner {
             return Err(StartError::ShuttingDown);
         }
         let app_thread = from_json(context.thread.clone()).map_err(|e| e.to_string())?;
-        let (user_text, chips) = provider_text(&context.message);
+        let (user_text, injected) = provider_text(&context.message);
         let delivery = self
             .deliver_handoffs(
                 &live,
@@ -2225,7 +2225,7 @@ impl Inner {
                     .map(str::to_owned),
                 injected: conn_provider::InjectedText {
                     before: text.len().saturating_sub(user_text.len()),
-                    after: chips,
+                    ..injected
                 },
                 message_id: context.run["userMessageId"]
                     .as_str()
@@ -4195,7 +4195,7 @@ impl Inner {
         });
         let delivered = match (live, target) {
             (Some(live), Some((provider_thread, provider_turn_id))) => {
-                let (text, chips) = provider_text(&message);
+                let (text, injected) = provider_text(&message);
                 let input = SteerInput {
                     thread_id: thread_id.as_str().into(),
                     run_id: run_id.as_str().into(),
@@ -4210,10 +4210,7 @@ impl Inner {
                         sender_thread_id: message["senderThreadId"].as_str().map(str::to_owned),
                         message_id: message_id.as_str().into(),
                         text,
-                        injected: conn_provider::InjectedText {
-                            before: 0,
-                            after: chips,
-                        },
+                        injected,
                         attachments: from_json(message["attachments"].clone()).unwrap_or_default(),
                     },
                     model_selection: model_selection
