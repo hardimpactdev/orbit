@@ -103,32 +103,54 @@ fn closes_fence_after(prefix: &str) -> bool {
         .all(|c| c.is_whitespace() || c.is_ascii_digit() || matches!(c, '>' | '|'))
 }
 
+/// A character of the quote, list and line-number marks a line can begin with.
+fn is_line_mark(c: char) -> bool {
+    c.is_whitespace() || c.is_ascii_digit() || matches!(c, '>' | '|' | '-' | '*' | '+' | '.' | ')')
+}
+
 /// Whether one can open there: also in a list item, or after a label such as `comment: `.
 fn opens_fence_after(prefix: &str) -> bool {
-    prefix.trim_end().ends_with(':')
-        || prefix.chars().all(|c| {
-            closes_fence_after(c.encode_utf8(&mut [0; 4]))
-                || matches!(c, '-' | '*' | '+' | '.' | ')')
-        })
+    prefix.trim_end().ends_with(':') || prefix.chars().all(is_line_mark)
 }
 
 /// The code spans and fences of `text`, as Markdown pairs them: a fence ends at a line of at
-/// least as many backticks, a span at the next run as long in the same paragraph. An opener
-/// without a partner starts no code.
+/// least as many backticks in the same quote, a span at the next run as long in the same
+/// paragraph. An opener without a partner starts no code.
 fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     struct Run {
         start: usize,
         len: usize,
         opens_fence: bool,
         closes_fence: bool,
+        /// The innermost quote (or numbered block) of its line; 0 outside any.
+        quote: usize,
     }
     let mut runs: Vec<Run> = Vec::new();
     let mut blank_lines = Vec::new();
+    // The quotes the current line is in, outermost first. A quote keeps its number until a
+    // line without its mark.
+    let mut quotes: Vec<(char, usize)> = Vec::new();
+    let mut next_quote = 1;
     let mut line_start = 0;
     for line in text.split_inclusive('\n') {
         if line.trim().is_empty() {
             blank_lines.push(line_start);
         }
+        let mut depth = 0;
+        for mark in line
+            .chars()
+            .take_while(|c| is_line_mark(*c))
+            .filter(|c| matches!(c, '>' | '|'))
+        {
+            if quotes.get(depth).is_none_or(|(open, _)| *open != mark) {
+                quotes.truncate(depth);
+                quotes.push((mark, next_quote));
+                next_quote += 1;
+            }
+            depth += 1;
+        }
+        quotes.truncate(depth);
+        let quote = quotes.last().map_or(0, |(_, id)| *id);
         let first = runs.len();
         for (at, _) in line.match_indices('`') {
             match runs.get_mut(first..).and_then(<[Run]>::last_mut) {
@@ -138,6 +160,7 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
                     len: 1,
                     opens_fence: false,
                     closes_fence: false,
+                    quote,
                 }),
             }
         }
@@ -153,34 +176,43 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
         }
         line_start += line.len();
     }
-    // The longest fence end at or after each run, so an open fence costs no search.
-    let mut fence_ends = vec![0; runs.len() + 1];
+    // Where each fence would end, from the last run back. Of the ends still ahead in a quote,
+    // the nearest is on top; one hides those behind it that are no longer.
+    let mut fence_ends = vec![None; runs.len()];
+    let mut ahead: std::collections::HashMap<usize, Vec<(usize, usize)>> = Default::default();
     for (n, run) in runs.iter().enumerate().rev() {
-        let own = if run.closes_fence { run.len } else { 0 };
-        let later = fence_ends.get(n + 1).copied().unwrap_or(0);
-        if let Some(longest) = fence_ends.get_mut(n) {
-            *longest = own.max(later);
+        let ends = ahead.entry(run.quote).or_default();
+        if run.opens_fence
+            && let Some(end) = fence_ends.get_mut(n)
+        {
+            *end = ends
+                .iter()
+                .rfind(|(len, _)| *len >= run.len)
+                .map(|(_, at)| *at);
+        }
+        if run.closes_fence {
+            while ends.pop_if(|(len, _)| *len <= run.len).is_some() {}
+            ends.push((run.len, n));
         }
     }
     let mut ranges = Vec::new();
     let mut open = 0;
     while let Some(run) = runs.get(open) {
-        let mut rest = runs.iter().enumerate().skip(open + 1);
         let close = if run.opens_fence {
-            if fence_ends.get(open + 1).is_some_and(|l| *l >= run.len) {
-                rest.find(|(_, r)| r.closes_fence && r.len >= run.len)
-            } else {
-                None
-            }
+            fence_ends.get(open).copied().flatten()
         } else {
             let paragraph = blank_lines
                 .get(blank_lines.partition_point(|blank| *blank <= run.start))
                 .copied()
                 .unwrap_or(text.len());
-            rest.take_while(|(_, r)| r.start < paragraph)
+            runs.iter()
+                .enumerate()
+                .skip(open + 1)
+                .take_while(|(_, r)| r.start < paragraph)
                 .find(|(_, r)| r.len == run.len)
+                .map(|(n, _)| n)
         };
-        if let Some((n, end)) = close {
+        if let Some((n, end)) = close.and_then(|n| Some((n, runs.get(n)?))) {
             ranges.push(run.start..end.start + end.len);
             open = n;
         }
@@ -314,16 +346,30 @@ mod tests {
                 "- ```sh\n  /plan a\n\n  b\n  ```\n- Use \u{200B}/goal next\n- ```\n  c\n  ```",
             ),
             (
-                "> ```\n> /plan a\n\n> ```\n> /goal b\n> ```\n> c\n> ```",
-                "> ```\n> /plan a\n\n> ```\n> \u{200B}/goal b\n> ```\n> c\n> ```",
+                "> ```\n> /plan a\n>\n> ```\n> /goal b\n> ```\n> c\n> ```",
+                "> ```\n> /plan a\n>\n> ```\n> \u{200B}/goal b\n> ```\n> c\n> ```",
+            ),
+            // A quoted fence is text inside a plain one, and a plain one inside a quoted one.
+            (
+                "```\n> ```\n> /plan a\n> ```\n/plan b\n```\n/goal c\n```\nd\n```",
+                "```\n> ```\n> /plan a\n> ```\n/plan b\n```\n\u{200B}/goal c\n```\nd\n```",
+            ),
+            (
+                "> ```\n> > ```\n> /plan a\n> ```\n> /goal b\n> ```\n> c\n> ```",
+                "> ```\n> > ```\n> /plan a\n> ```\n> \u{200B}/goal b\n> ```\n> c\n> ```",
+            ),
+            // An open fence ends with its quote and does not reach the next one.
+            (
+                "> ```sh\n> cut off\n\n/goal a\n\n> ```sh\n> /plan b\n> ```",
+                "> ```sh\n> cut off\n\n\u{200B}/goal a\n\n> ```sh\n> /plan b\n> ```",
             ),
             (
                 "comment: ```sh\n/plan a\n\nb\n```\n/goal c\n```\nd\n```",
                 "comment: ```sh\n/plan a\n\nb\n```\n\u{200B}/goal c\n```\nd\n```",
             ),
             (
-                "1 | ```\n2 | /plan a\n\n3 | ```\n4 | /goal b",
-                "1 | ```\n2 | /plan a\n\n3 | ```\n4 | \u{200B}/goal b",
+                "9 | ```\n10 | /plan a\n11 | \n12 | ```\n13 | /goal b",
+                "9 | ```\n10 | /plan a\n11 | \n12 | ```\n13 | \u{200B}/goal b",
             ),
             // A span of three backticks on one line opens no fence.
             (

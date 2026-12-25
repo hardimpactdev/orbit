@@ -5829,6 +5829,24 @@ async fn antigravity_reads_the_fences_of_an_apps_context_without_its_tags() {
     }
 }
 
+/// A delegated result that shows Markdown with a quoted code block, mentions `/goal`, then
+/// gives another example: both examples stay as they are and the mention starts no goal.
+#[tokio::test(start_paused = true)]
+async fn antigravity_keeps_a_quoted_fence_inside_a_delegated_results_example() {
+    let result = |goal: &str| {
+        format!(
+            "Delegated task task-1 (Review docs) [completed]:\n```md\n> ```sh\n> echo hello\n> ```\n```\nUse {goal} next\n```sh\npwd\n```"
+        )
+    };
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    let mut input = harness.turn_input(&result("/goal"), Vec::new());
+    input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Server;
+    harness.session.start_turn(input).await.expect("start turn");
+    let sent = block_texts(&harness.next_outbound().await).remove(0);
+    assert!(sent.contains(&result("\u{200B}/goal")), "{sent}");
+}
+
 /// The server's own `/compact` is a command, not text that mentions one.
 #[tokio::test(start_paused = true)]
 async fn antigravity_still_runs_the_servers_own_compaction() {
