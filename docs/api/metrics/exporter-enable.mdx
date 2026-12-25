@@ -26,7 +26,7 @@ curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/mini" \
 | `mode` | string | `host` (default) manages the native service, with optional cAdvisor on Linux. `external` registers an existing exporter. `docker` manages Linux `node_exporter` and cAdvisor Processes on ports `19100` and `19102`. |
 | `port` | integer | Defaults to `9100` for `host` and `external`. Host mode reserves `19100`, `19101`, and `19102` for other Metrics listeners. Docker mode uses its fixed ports. |
 
-The Gateway probes `/metrics` before saving a host or external selection. For a host exporter, it retries briefly while the service starts. It requires HTTP `200` with `text/plain` or `application/openmetrics-text`. A failed probe reports `metrics.exporter_not_running`.
+The Gateway probes `/metrics` before saving a host or external selection. For a host exporter, it retries briefly while the service starts. It requires HTTP `200` with `text/plain` or `application/openmetrics-text`, and reads the response to its end, up to 16 MiB. A failed probe reports `metrics.exporter_not_running`.
 
 Switching a Docker selection to host mode removes the Docker `node_exporter` after the native service converges. In `host` and `docker` modes, `metrics:exporter:enable` creates or repairs a missing, stopped, or failed cAdvisor Process with a private WireGuard `/healthz` Docker health check, keeps an already active running cAdvisor whose spec matches, and updates a running cAdvisor in place when its stored spec differs. Automatic node convergence leaves an already active running cAdvisor Process unchanged. An older agent reports `metrics.agent_upgrade_required` and the existing selection stays active.
 

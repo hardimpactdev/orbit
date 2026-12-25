@@ -462,6 +462,7 @@ cases:
     timeout: 900
     covers:
       - "PUT /api/v1/metrics/exporters/{node} configures cAdvisor with a private WireGuard /healthz Docker HEALTHCHECK that reports healthy while loopback refuses connections"
+      - "PUT /api/v1/metrics/exporters/{node} runs cAdvisor with --docker_only=true, so its metrics cover only the root cgroup and Docker containers"
       - "PATCH /api/v1/processes/{process} refuses public updates to extension-managed cAdvisor with 409 process.extension_managed"
       - "Re-enabling an existing active host or docker exporter is idempotent and keeps the healthy cAdvisor container ID unchanged"
       - "Switching between host and docker modes preserves the healthy cAdvisor container and leaves other nodes untouched"
@@ -506,7 +507,9 @@ cases:
             docker inspect "$cid" | python3 -c 'import json,sys; c=json.load(sys.stdin)[0];
             want=["CMD","wget","-q","-O","/dev/null","http://${dev_ip}:19102/healthz"];
             got=c["Config"].get("Healthcheck",{}).get("Test");
-            assert got==want, f"healthcheck mismatch: got={got!r} want={want!r}"';
+            assert got==want, f"healthcheck mismatch: got={got!r} want={want!r}";
+            want_cmd=["--listen_ip=${dev_ip}","--port=19102","--enable_metrics=cpu,memory","--store_container_labels=false","--docker_only=true"];
+            assert c["Config"]["Cmd"]==want_cmd, "command mismatch: %r" % c["Config"]["Cmd"]';
             status="";
             for _ in $(seq 1 45); do
               status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid");
@@ -515,6 +518,10 @@ cases:
             done;
             test "$status" = "healthy";
             curl --noproxy '*' -fsS --max-time 5 http://${dev_ip}:19102/healthz >/dev/null;
+            curl --noproxy '*' -fsS --max-time 10 http://${dev_ip}:19102/metrics | python3 -c 'import re,sys;
+            ids=set(re.findall(r"[{,]id=\"([^\"]*)\"", sys.stdin.read()));
+            other=sorted(i for i in ids if i!="/" and not re.search(r"docker[-/][0-9a-f]{64}(\.scope)?$", i));
+            assert "/" in ids and len(ids)>1 and not other, f"expected root and Docker cgroups only: ids={len(ids)} other={other[:5]}"';
             if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:19102/healthz >/dev/null 2>&1; then exit 1; fi;
             docker inspect --format '{{.Id}}' "$cid"
       - node_sh:
@@ -658,10 +665,10 @@ cases:
     exclusive: true
     timeout: 900
     covers:
-      - "Explicit PUT /api/v1/metrics/exporters/{node} reconciles an existing legacy cAdvisor Process missing startup.healthcheck_command via in-place process.update"
-      - "In-place cAdvisor replacement preserves the Process ID, creates a new healthy container with the private WireGuard /healthz CMD, and removes any parked container"
+      - "Explicit PUT /api/v1/metrics/exporters/{node} reconciles an existing legacy cAdvisor Process missing --docker_only=true and startup.healthcheck_command via in-place process.update"
+      - "In-place cAdvisor replacement preserves the Process ID, creates a new healthy container with --docker_only=true and the private WireGuard /healthz CMD, and removes any parked container"
       - "Repeating explicit PUT /api/v1/metrics/exporters/{node} after reconciliation keeps the replaced cAdvisor container unchanged without running another process.update"
-    summary: Precondition a legacy cAdvisor deployment missing startup.healthcheck_command and new spec hash, then verify explicit re-enable replaces it in place via process.update and stays idempotent on repeat.
+    summary: Precondition a legacy cAdvisor deployment missing --docker_only=true, startup.healthcheck_command and new spec hash, then verify explicit re-enable replaces it in place via process.update and stays idempotent on repeat.
     setup:
       - api: {method: POST, path: extensions/metrics/enable, expect: {status: 200}}
       - api:
@@ -714,8 +721,8 @@ cases:
             cid=$(docker ps -q --filter name=metrics-cadvisor-);
             test -n "$cid";
             docker inspect --format '{{index .Config.Labels "orbit.process.spec"}}' "$cid"
-      # Test-only preconditioning inside the disposable inner gateway: strip startup.healthcheck_command
-      # from the stored Process spec so it matches a pre-override cAdvisor deployment.
+      # Test-only preconditioning inside the disposable inner gateway: strip --docker_only=true and
+      # startup.healthcheck_command from the stored Process spec so it matches a pre-override cAdvisor deployment.
       - node_sh:
           on: gateway
           cmd: python3 - "${cadvisor_process_id}"
@@ -751,6 +758,8 @@ cases:
                 startup = spec.get('startup')
                 assert isinstance(startup, dict) and 'healthcheck_command' in startup, 'expected startup.healthcheck_command'
                 del startup['healthcheck_command']
+                assert '--docker_only=true' in startup['command'], 'expected --docker_only=true'
+                startup['command'].remove('--docker_only=true')
 
                 pt = json.dumps(spec, separators=(',', ':')).encode('utf-8')
                 padder = padding.PKCS7(128).padder()
@@ -775,7 +784,8 @@ cases:
               - {path: data.status, equals: active}
               - {path: data.runtime, equals: docker}
       # Test-only preconditioning inside the disposable app-dev guest: replace the running container
-      # with an equivalent legacy container carrying a pre-override spec hash and image-inherited HEALTHCHECK.
+      # with an equivalent legacy container carrying a pre-override spec hash, no --docker_only=true and the
+      # image-inherited HEALTHCHECK.
       - node_sh:
           on: app-dev
           save_stdout: legacy_cadvisor_container_id
@@ -825,7 +835,7 @@ cases:
             hc = cur['HostConfig']
             create_body = {
                 'Image': cur['Config']['Image'],
-                'Cmd': cur['Config'].get('Cmd'),
+                'Cmd': [arg for arg in cur['Config']['Cmd'] if arg != '--docker_only=true'],
                 'Labels': labels,
                 'HostConfig': {
                     'Mounts': hc.get('Mounts'),
@@ -844,6 +854,7 @@ cases:
             assert st == 200 and check['State']['Status'] == 'running'
             assert check['Config']['Labels'].get('orbit.process.id') == proc_id
             assert check['Config']['Labels'].get('orbit.process.spec') == legacy_hash
+            assert '--docker_only=true' not in check['Config']['Cmd']
             private_cmd = ['CMD', 'wget', '-q', '-O', '/dev/null', f'http://{dev_ip}:19102/healthz']
             assert check['Config'].get('Healthcheck', {}).get('Test') != private_cmd
             print(legacy_id)
@@ -874,6 +885,8 @@ cases:
             want=["CMD","wget","-q","-O","/dev/null","http://${dev_ip}:19102/healthz"];
             got=c["Config"].get("Healthcheck",{}).get("Test");
             assert got==want, f"healthcheck mismatch: got={got!r} want={want!r}";
+            want_cmd=["--listen_ip=${dev_ip}","--port=19102","--enable_metrics=cpu,memory","--store_container_labels=false","--docker_only=true"];
+            assert c["Config"]["Cmd"]==want_cmd, "command mismatch: %r" % c["Config"]["Cmd"];
             health=(c["State"].get("Health") or {}).get("Status");
             assert health=="healthy", f"expected healthy container immediately after process.update, got={health!r}"';
             curl --noproxy '*' -fsS --max-time 5 http://${dev_ip}:19102/healthz >/dev/null;

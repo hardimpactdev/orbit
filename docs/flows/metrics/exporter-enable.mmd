@@ -24,6 +24,7 @@ sequenceDiagram
     N-->>G: Journaled receipt · Docker and Caddy availability
     G->>N: Probe HTTP /metrics on WireGuard with a short startup retry window
     N-->>G: Prometheus or OpenMetrics text
+    %%> The probe reads the response to its end, up to 16 MiB, so the exporter finishes writing before the connection closes. A response that breaks off early fails the probe.
     Note over G: Record the host exporter selection
     opt Docker is reachable
       G->>N: Remove Docker node_exporter Process if present
@@ -32,7 +33,7 @@ sequenceDiagram
         Note over G: Skip cAdvisor update · desired spec and WireGuard /healthz probe already match
       else Active running cAdvisor spec differs
         G->>N: In-place sealed process.update order for existing cAdvisor Process
-        %%> Triggered only by explicit `metrics:exporter:enable` calls when the stored active cAdvisor spec differs from the desired spec, such as adding the private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`. Automatic post-converge hooks (`node:add`, `node:converge`) leave an already active running cAdvisor Process and its stored spec unchanged.
+        %%> Triggered only by explicit `metrics:exporter:enable` calls when the stored active cAdvisor spec differs from the desired spec, such as a missing `--docker_only=true` argument or private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`. Automatic post-converge hooks (`node:add`, `node:converge`) leave an already active running cAdvisor Process and its stored spec unchanged.
         N->>D: Park current container, start replacement with WireGuard /healthz HEALTHCHECK, verify stability and Docker health
         %%> After the 5-second stability check, the replacement candidate uses a bounded 75-second Docker health window because it carries Orbit's `startup.healthcheck_command` with no explicit Process `health_check`, allowing inherited 30-second Docker probe intervals (t35/t65) to finish while succeeding immediately once `healthy`. Rollback verification keeps the standard 30-second Docker health deadline.
         alt Candidate passes stability and Docker health check
@@ -48,6 +49,7 @@ sequenceDiagram
       else Missing, stopped, or failed cAdvisor
         G->>N: Destroy non-running cAdvisor Process if present, then sealed process.create order
         N->>D: Create and start cAdvisor on port 19102 with WireGuard /healthz HEALTHCHECK
+        %%> cAdvisor runs with `--docker_only=true`: it reports the node's Docker containers and the root totals, and skips Incus containers and systemd units.
       end
     end
   else external
@@ -57,6 +59,6 @@ sequenceDiagram
     G->>N: Converge node_exporter (port 19100) and cAdvisor (port 19102) Processes on Linux
     N->>D: Keep active running node_exporter or recreate if missing, stopped, or failed
     N->>D: Reconcile cAdvisor using the same spec check, in-place process.update, rollback, or create flow
-    %%> Explicit `metrics:exporter:enable` in Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as explicit host mode: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
+    %%> Explicit `metrics:exporter:enable` in Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as explicit host mode: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing `--docker_only=true` argument or private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
   end
   Note over G: Settle the Operation

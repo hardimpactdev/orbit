@@ -489,7 +489,7 @@ pub(super) async fn status(host: Inject<dyn Host>) -> HostResult<Json<StatusResp
     let probe_client = selected
         .iter()
         .any(|row| row.enabled && row.mode != ExporterMode::Docker)
-        .then(|| exporters::probe_client(Duration::from_secs(2)))
+        .then(|| exporters::probe_client(Duration::from_secs(2), Duration::from_secs(5)))
         .transpose()?;
     let exporters = try_join_all(
         selected

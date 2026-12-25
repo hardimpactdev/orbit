@@ -26,6 +26,8 @@ use crate::{
 
 const DOCKER_PORT: u16 = 19100;
 const CADVISOR_PORT: u16 = 19102;
+/// The most of a `/metrics` body a probe reads before it hangs up.
+const PROBE_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) enum Exporter {
@@ -88,6 +90,8 @@ impl Exporter {
                     format!("--port={}", address.port()),
                     "--enable_metrics=cpu,memory".into(),
                     "--store_container_labels=false".into(),
+                    // Host cgroups include every nested Incus container and its systemd units.
+                    "--docker_only=true".into(),
                 ],
                 HostInspection::Cgroups,
                 ["/sys", "/var/run/docker.sock", "/var/lib/docker"]
@@ -296,7 +300,8 @@ async fn select_external(
             format!("External node_exporter at {endpoint} did not answer /metrics on {node}."),
         )
     };
-    let client = probe_client(Duration::from_secs(5)).map_err(|_| unavailable())?;
+    let client =
+        probe_client(Duration::from_secs(5), Duration::from_secs(5)).map_err(|_| unavailable())?;
     if !matches!(probe(&client, endpoint).await, Runtime::Running) {
         return Err(unavailable());
     }
@@ -604,7 +609,7 @@ impl Runtime {
 
 async fn verify_native_exporter(node: &str, endpoint: SocketAddrV4) -> HostResult<()> {
     let startup_window = Duration::from_secs(3);
-    let client = probe_client(startup_window)?;
+    let client = probe_client(startup_window, startup_window)?;
     // The service manager can acknowledge startup before the listener is ready.
     tokio::time::timeout(startup_window, async {
         let mut retries = tokio::time::interval(Duration::from_millis(250));
@@ -625,9 +630,10 @@ async fn verify_native_exporter(node: &str, endpoint: SocketAddrV4) -> HostResul
     })
 }
 
-pub(super) fn probe_client(timeout: Duration) -> HostResult<Client> {
-    orbit_http::hardened_client(timeout, timeout)
-        .timeout(timeout)
+/// `idle` bounds the connection and each read, `total` the whole probe including its body.
+pub(super) fn probe_client(idle: Duration, total: Duration) -> HostResult<Client> {
+    orbit_http::hardened_client(idle, idle)
+        .timeout(total)
         .build()
         .map_err(|_| {
             Refusal::new(
@@ -657,7 +663,7 @@ pub(super) async fn probe(client: &Client, endpoint: SocketAddrV4) -> Runtime {
                         || media_type.eq_ignore_ascii_case("application/openmetrics-text")
                 })
             {
-                Runtime::Running
+                drain(response).await
             } else {
                 Runtime::Stopped
             }
@@ -677,6 +683,20 @@ pub(super) async fn probe(client: &Client, endpoint: SocketAddrV4) -> Runtime {
         }
         Err(_) => Runtime::Unknown,
     }
+}
+
+/// Reads a metrics body to its end without keeping it. Hanging up earlier makes `node_exporter` log a broken pipe
+/// for every metric it still has to write.
+async fn drain(mut response: reqwest::Response) -> Runtime {
+    let mut read = 0;
+    while read < PROBE_BODY_LIMIT {
+        match response.chunk().await {
+            Ok(Some(chunk)) => read += chunk.len(),
+            Ok(None) => break,
+            Err(_) => return Runtime::Unknown,
+        }
+    }
+    Runtime::Running
 }
 
 pub(super) async fn runtime(
@@ -717,14 +737,110 @@ pub(super) async fn is_registered(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{
+        io::{self, Read as _, Write as _},
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
 
     use orbit_extension::HostInspection;
 
     use super::{
         CADVISOR_PORT, DOCKER_PORT, EnableBody, Exporter, ExporterMode, Exporters,
-        NODE_EXPORTER_PORT,
+        NODE_EXPORTER_PORT, PROBE_BODY_LIMIT, Runtime, probe, probe_client,
     };
+
+    const CHUNK: [u8; 16 * 1024] = [b'#'; 16 * 1024];
+
+    /// Answers one request with `head`, then lets `body` write the rest.
+    fn serve_once<T: Send + 'static>(
+        head: &'static str,
+        body: impl FnOnce(TcpStream) -> T + Send + 'static,
+    ) -> (SocketAddrV4, JoinHandle<T>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            unreachable!("bound to IPv4")
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /metrics "));
+            write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n").unwrap();
+            body(stream)
+        });
+        (address, server)
+    }
+
+    async fn probe_once(endpoint: SocketAddrV4) -> Runtime {
+        let timeout = Duration::from_secs(30);
+        probe(&probe_client(timeout, timeout).unwrap(), endpoint).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_reads_the_metrics_body_to_its_end() {
+        let (endpoint, server) = serve_once(
+            "200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nTransfer-Encoding: chunked",
+            |mut stream| -> io::Result<usize> {
+                for _ in 0..64 {
+                    write!(stream, "{:x}\r\n", CHUNK.len())?;
+                    stream.write_all(&CHUNK)?;
+                    stream.write_all(b"\r\n")?;
+                    // A client that hangs up after the headers is gone before the next chunk.
+                    thread::sleep(Duration::from_millis(1));
+                }
+                stream.write_all(b"0\r\n\r\n")?;
+                // A clean close reads as zero bytes; one with unread data resets the connection.
+                stream.read(&mut [0])
+            },
+        );
+        assert!(matches!(probe_once(endpoint).await, Runtime::Running));
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_stops_reading_an_oversized_body_at_the_limit() {
+        let (endpoint, server) = serve_once("200 OK\r\nContent-Type: text/plain", |mut stream| {
+            let mut written = 0;
+            while written < 8 * PROBE_BODY_LIMIT && stream.write_all(&CHUNK).is_ok() {
+                written += CHUNK.len();
+            }
+            written
+        });
+        assert!(matches!(probe_once(endpoint).await, Runtime::Running));
+        let written = server.join().unwrap();
+        assert!(
+            (PROBE_BODY_LIMIT..8 * PROBE_BODY_LIMIT).contains(&written),
+            "{written}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_refuses_other_responses_and_truncated_metrics() {
+        for head in [
+            "200 OK\r\nContent-Type: text/html\r\nContent-Length: 0",
+            "200 OK\r\nContent-Length: 0",
+            "503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 0",
+        ] {
+            let (endpoint, server) = serve_once(head, drop);
+            assert!(
+                matches!(probe_once(endpoint).await, Runtime::Stopped),
+                "{head}"
+            );
+            server.join().unwrap();
+        }
+        let (endpoint, server) = serve_once(
+            "200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100",
+            |mut stream| stream.write_all(b"up 1\n").unwrap(),
+        );
+        assert!(matches!(probe_once(endpoint).await, Runtime::Unknown));
+        server.join().unwrap();
+    }
 
     #[test]
     fn enable_body_defaults_to_host_and_accepts_explicit_legacy_modes() {
@@ -783,6 +899,7 @@ mod tests {
                     format!("--port={CADVISOR_PORT}"),
                     "--enable_metrics=cpu,memory".to_owned(),
                     "--store_container_labels=false".to_owned(),
+                    "--docker_only=true".to_owned(),
                 ]
                 .as_slice()
             )

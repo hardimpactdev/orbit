@@ -20,7 +20,7 @@ When the Metrics stack is ready, a self-enrolled macOS node joins host-mode disc
 
 ## Scrape paths
 
-Prometheus scrapes host exporters over WireGuard, including on enabled `app-dev` nodes. Node exporter and cAdvisor enrollment follows the node's exporter mode and Docker availability. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake, routed Instance with `metrics` enabled at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
+Prometheus scrapes host exporters over WireGuard, including on enabled `app-dev` nodes. Node exporter and cAdvisor enrollment follows the node's exporter mode and Docker availability. cAdvisor reports the node's Docker containers and root totals, not Incus containers or systemd units. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake, routed Instance with `metrics` enabled at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
 
 FrankenPHP scraping defaults to on for production Instances and off for development Instances, including existing Instances. Use [`instance:update`](/api/instance/update) to set `metrics` to `true` or `false`, or pass `null` to restore the default. Prometheus refreshes discovery every 30 seconds. An Instance needs the guest metrics listener on port `19180` for scraping to succeed.
 
