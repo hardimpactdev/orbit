@@ -1701,6 +1701,8 @@ pub(super) async fn wait_for_run(
     }
 }
 
+/// `conn_thread_wait`. An agent never blocks on its own running delegate: the completion wakes
+/// it, so the call only looks and says so in `next`. A caller with no thread just waits.
 pub(super) async fn wait(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = thread_id(args);
     // `loadTargetThread` and `threadNotFound`: T3's text for this tool, with a hint when the
@@ -1729,7 +1731,11 @@ pub(super) async fn wait(cx: &Cx<'_>, args: &Args) -> ToolResult {
     } else {
         Until::Ended
     };
-    let (run, timed_out, result_run) = wait_for_run(
+    let wakes = super::tasks::waking_task(cx, |row| row["childThreadId"] == id)
+        .await?
+        .is_some();
+    let timeout = if wakes { 0 } else { timeout };
+    let (run, unfinished, result_run) = wait_for_run(
         cx,
         id,
         str_arg(args, "runId"),
@@ -1741,8 +1747,15 @@ pub(super) async fn wait(cx: &Cx<'_>, args: &Args) -> ToolResult {
         "threadId": id,
         "runId": run.as_ref().map_or(Value::Null, |r| r["id"].clone()),
         "status": run.as_ref().map_or(json!("idle"), |r| r["status"].clone()),
-        "timedOut": timed_out,
+        "timedOut": unfinished && !wakes,
     });
+    if unfinished && matches!(cx.caller, Caller::Thread(_)) {
+        out["next"] = json!(if wakes {
+            super::tasks::RUNNING_TASK_NEXT
+        } else {
+            super::tasks::TIMED_OUT_WAIT_NEXT
+        });
+    }
     if let Some(result) = result_run {
         out["resultRun"] = json!({"runId": result["id"], "status": result["status"]});
     }

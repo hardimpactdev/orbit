@@ -907,37 +907,33 @@ pub(crate) fn delegated_task_will_wake(tx: &Tx<'_>, tid: &str) -> StoreResult<bo
     let Some(thread) = tx.thread(tid)? else {
         return Ok(false);
     };
-    if !thread["archivedAt"].is_null()
-        || !thread["deletedAt"].is_null()
-        || crate::is_settled(&thread)
-    {
-        return Ok(false);
-    }
     for task in tx.entities(tid, "subagents")? {
-        if task["origin"] != "app_owned"
-            || !matches!(
-                task["status"].as_str(),
-                Some("running" | "waiting" | "pending")
-            )
-            || matches!(
-                task["completionDelivery"]["state"].as_str(),
-                Some("disposed" | "delivered" | "acknowledged")
-            )
-        {
-            continue;
-        }
         if let Some(id) = task["runId"].as_str()
-            && tx.entity(tid, "runs", id)?.is_some_and(|run| {
-                run["delegatedCompletion"]["disposition"]
-                    .as_str()
-                    .unwrap_or("open")
-                    == "open"
-            })
+            && let Some(run) = tx.entity(tid, "runs", id)?
+            && task_will_wake(&thread, &task, &run)
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether the end of `task`, a row of `thread` that its run `run` owns, will wake `thread`:
+/// the task is still at work and owes its completion to a thread that takes wakes.
+pub fn task_will_wake(thread: &Value, task: &Value, run: &Value) -> bool {
+    thread["archivedAt"].is_null()
+        && thread["deletedAt"].is_null()
+        && !crate::is_settled(thread)
+        && task["origin"] == "app_owned"
+        && work_active(task)
+        && !matches!(
+            task["completionDelivery"]["state"].as_str(),
+            Some("disposed" | "delivered" | "acknowledged")
+        )
+        && run["delegatedCompletion"]["disposition"]
+            .as_str()
+            .unwrap_or("open")
+            == "open"
 }
 
 /// Wakes `thread_id` with one message naming every finished task still `pending`. A task

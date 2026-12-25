@@ -32,6 +32,8 @@ sequenceDiagram
   Local-->>Parent: Return taskId & childThreadId<br/>next: end turn, completion wakes you
   %%> Reactive contract:
   %%> - Parent ends its turn without polling (`task_status` or `sleep` loops are unnecessary)
+  %%> - `delegate_task` and `task_status` carry the same `next` as a local task while the child runs, and none once it ended or waits on an answer
+  %%> - The parent's own `conn_thread_wait` on the running child returns that `next` at once and never blocks
   loop Follower waits in 45 s steps until terminal
     Local->>Remote: Wait on remote run<br/>conn_thread_wait (45s cap)
     %%> Resilient following:

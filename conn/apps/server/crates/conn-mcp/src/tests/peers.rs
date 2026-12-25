@@ -115,6 +115,15 @@ impl Peers for StandIn {
                 "conn_thread_read" | "conn_thread_accept_attachment" => {
                     Ok(read.unwrap_or_else(|| remote_read("first")))
                 }
+                crate::remote_tasks::DELEGATE_LAUNCH if read.is_some() => Ok(json!({
+                    "threadId": "thread-4225", "runId": "first", "status": "starting",
+                    "projectId": "p",
+                    "modelSelection": {"instanceId": "peer-codex", "model": "gpt-6-astra"},
+                })),
+                // A thread there whose run outlasts every wait.
+                "conn_thread_wait" if call.arguments["threadId"] == "busy" => Ok(json!({
+                    "threadId": "busy", "runId": "long", "status": "running", "timedOut": true,
+                })),
                 "conn_thread_wait" if read.is_some() => {
                     self.waiting.notify_one();
                     self.release.notified().await;
@@ -1990,6 +1999,7 @@ async fn a_remote_childs_question_or_approval_wakes_its_parent_once() {
                 assert!(status["pendingApproval"].is_null(), "{status}");
             } else {
                 assert_eq!(status["hasPendingQuestion"], false, "{status}");
+                assert!(status.get("next").is_none(), "it needs an answer: {status}");
                 assert_eq!(
                     status["pendingApproval"],
                     json!({"requestId": "request-1", "kind": kind, "runId": "first"})
@@ -2173,4 +2183,74 @@ async fn model_family_remote_delegate_leaves_resolution_to_destination() {
     operator
         .ok("conn_thread_interrupt", json!({"threadId":parent}))
         .await;
+}
+
+/// A remote task answers as a local one: its `next` while it runs, none once it ended. The
+/// agent's own wait on it returns at once from the task here; the follower's waits still block
+/// there in 45 s steps.
+#[tokio::test(flavor = "current_thread")]
+async fn a_running_remote_task_tells_its_parent_to_end_its_turn() {
+    use crate::tools::tasks::{RUNNING_TASK_NEXT, TIMED_OUT_WAIT_NEXT};
+    for adopted in [false, true] {
+        let (f, peers, parent) =
+            attachment_fixture(&format!("remote-next-{adopted}"), remote_read("first")).await;
+        let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+        let task = if adopted {
+            let args = json!({"environmentId": "env-peer", "threadId": "thread-4225"});
+            agent.ok("attach_subagent", args).await
+        } else {
+            let target = json!({"environmentId": "env-peer", "projectId": "p"});
+            agent
+                .ok("delegate_task", json!({"task": "there", "target": target}))
+                .await
+        };
+        let id = task["taskId"].as_str().unwrap();
+        assert_eq!(task["status"], "running", "{task}");
+        assert_eq!(task["next"], RUNNING_TASK_NEXT, "{task}");
+        let status = agent.ok("task_status", json!({"taskId": id})).await;
+        assert_eq!(status["next"], RUNNING_TASK_NEXT, "{status}");
+
+        for run in [Value::Null, json!("first")] {
+            let args = json!({"environmentId": "env-peer", "threadId": "thread-4225",
+                "runId": run, "timeoutMs": 45_000});
+            let waited =
+                tokio::time::timeout(Duration::from_secs(5), agent.ok("conn_thread_wait", args))
+                    .await
+                    .expect("the wait must not block");
+            assert_eq!(
+                waited,
+                json!({"threadId": "thread-4225", "runId": "first", "status": "running",
+                    "timedOut": false, "next": RUNNING_TASK_NEXT})
+            );
+        }
+        finish_attachment(&f, &peers, &parent, id).await;
+        let waits: Vec<Value> = crate::lock(&peers.calls)
+            .iter()
+            .filter(|call| call.tool == "conn_thread_wait")
+            .map(|call| Value::Object(call.arguments.clone()))
+            .collect();
+        assert_eq!(
+            waits,
+            [
+                json!({"threadId": "thread-4225", "runId": "first", "timeoutMs": 45_000,
+                "untilDelegatedWorkSettled": true})
+            ],
+            "only the follower waited there"
+        );
+        let status = agent.ok("task_status", json!({"taskId": id})).await;
+        assert_eq!(status["status"], "completed", "{status}");
+        assert!(status.get("next").is_none(), "{status}");
+
+        // A thread there that is no task of the caller: the timeout says how to be woken. A
+        // caller with no thread gets the peer's answer as it is.
+        let args = json!({"environmentId": "env-peer", "threadId": "busy"});
+        let waited = agent.ok("conn_thread_wait", args.clone()).await;
+        assert_eq!(waited["timedOut"], true, "{waited}");
+        assert_eq!(waited["next"], TIMED_OUT_WAIT_NEXT, "{waited}");
+        let mut outside = Client::open(&f.service, client(true)).await;
+        let waited = outside.ok("conn_thread_wait", args).await;
+        assert_eq!(waited["timedOut"], true, "{waited}");
+        assert!(waited.get("next").is_none(), "{waited}");
+        f.service.stop_remote_tasks().await;
+    }
 }

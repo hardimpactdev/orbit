@@ -3167,7 +3167,7 @@
       {
         "name": "conn_thread_wait",
         "title": "Wait for a Conn thread",
-        "description": "Wait for a thread's run to finish. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
+        "description": "Wait for a thread's run to finish. No `runId`: latest. Idle: at once. With `next`: do as it says and end your turn; don't call again.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -4082,7 +4082,7 @@
       },
       {
         "name": "conn_thread_launch",
-        "description": "Create one new top-level thread, bound to its workspace before the agent starts. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. After an error or lost reply, retry with the same `clientRequestId`. Follow it with `conn_thread_read` or `conn_thread_wait`. Mention it with its `link`.",
+        "description": "Create one new top-level thread, bound to its workspace before the agent starts. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. After an error or lost reply, retry with the same `clientRequestId`. To follow it, adopt it with `attach_subagent` and end your turn: its completion wakes you. Don't poll it. Mention it with its `link`.",
         "inputSchema": {
           "type": "object",
           "properties": {

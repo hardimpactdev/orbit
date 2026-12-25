@@ -1039,11 +1039,12 @@ async fn an_agent_delegates_a_task_and_is_woken() {
             json!({"threadId": child, "message": "async work", "mode": "steer"}),
         )
         .await;
-    c.ok(
-        "conn_thread_wait",
-        json!({"threadId": child, "timeoutMs": 10_000}),
-    )
-    .await;
+    swamp
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": child, "timeoutMs": 10_000}),
+        )
+        .await;
     let status = c.ok("task_status", json!({"taskId": task_id})).await;
     assert_eq!(
         (status["status"].as_str(), status["workState"].as_str()),
@@ -1381,7 +1382,7 @@ async fn writes_need_a_live_caller_within_the_target_limits() {
         "cancel_requested"
     );
     // T3 refuses to archive a thread with running delegated tasks: the stop ends first.
-    agent
+    swamp
         .ok(
             "conn_thread_wait",
             json!({"threadId": task["childThreadId"], "timeoutMs": 10_000}),
@@ -2626,6 +2627,7 @@ fn agent_texts() -> Vec<&'static str> {
         crate::AGENT_INSTRUCTIONS,
         crate::CLAUDE_INSTRUCTIONS,
         include_str!("running-task-next.txt"),
+        include_str!("timed-out-wait-next.txt"),
         include_str!("../../conn-provider-codex/src/instructions.rs"),
         include_str!("../../conn-provider-claude/src/launch.rs"),
         include_str!("../../conn-provider-acp/src/instructions.rs"),
@@ -3437,6 +3439,7 @@ mod peers;
 mod task_selection;
 mod thread_read;
 mod thread_send;
+mod thread_wait;
 mod threads_handoff;
 
 #[tokio::test(flavor = "current_thread")]

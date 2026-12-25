@@ -101,7 +101,7 @@ pub use engine::{
     CleanupThreads, CommandOutputTap, DEFAULT_IDLE_SESSION, EngineConfig, IdleTimeout,
     ProjectConfig, RuntimePolicyOverride, STORE_IN_USE, SqliteEngine,
 };
-pub use families::{delegated_task_result, held_runs_hold_task, monitor_runs};
+pub use families::{delegated_task_result, held_runs_hold_task, monitor_runs, task_will_wake};
 pub use fold::{SearchField, field_holds_words, fold, fold_field, fold_search_query, match_fields};
 pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
