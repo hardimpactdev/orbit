@@ -479,6 +479,8 @@ register_url_schemes
 if [[ "$RUN" == "1" ]]; then
   # The binary's real path, never a link. `exec` makes this process the app: its exit is the
   # app's exit and its stderr reaches the caller's log.
-  exec "$DEST/Contents/MacOS/conn"
+  # While Conn.app or another of the app's bundles runs, it waits for it to quit: they share the
+  # same drafts and session, and a supervisor would otherwise build and start this over and over.
+  exec "$DEST/Contents/MacOS/conn" --wait-for-state
 fi
 echo "$DEST"

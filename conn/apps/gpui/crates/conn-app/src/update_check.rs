@@ -152,26 +152,37 @@ pub(crate) fn app_bundle_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
     Some(bundle_dir.to_path_buf())
 }
 
-/// The bundle ID the app this process runs as had before the rename: `None` outside the release
-/// and the daily bundle.
+/// Every bundle ID the app has or had: each keeps its state in the same files. The two from before
+/// the rename belong to apps that know of no other.
+pub(crate) const BUNDLE_IDS: [&str; 4] = [
+    CONN_BUNDLE.1,
+    DAILY_BUNDLE_ID,
+    COMMANDER_BUNDLE.1,
+    OLD_DAILY_BUNDLE_ID,
+];
+
+/// Whether `bundle_id` belongs to an app from before the rename.
 #[must_use]
-pub(crate) fn id_before_the_rename() -> Option<&'static str> {
-    let bundle = app_bundle_root_from_exe(&std::env::current_exe().ok()?)?;
-    id_before_the_rename_of(&bundle)
+pub(crate) fn is_from_before_the_rename(bundle_id: &str) -> bool {
+    bundle_id == COMMANDER_BUNDLE.1 || bundle_id == OLD_DAILY_BUNDLE_ID
 }
 
-/// [`id_before_the_rename`] of the bundle at `bundle_dir`.
-fn id_before_the_rename_of(bundle_dir: &Path) -> Option<&'static str> {
-    let info = plist::Value::from_file(bundle_dir.join("Contents").join("Info.plist")).ok()?;
-    let id = info
-        .as_dictionary()?
-        .get(PLIST_KEY_BUNDLE_IDENTIFIER)?
-        .as_string()?;
-    if id == CONN_BUNDLE.1 {
-        Some(COMMANDER_BUNDLE.1)
-    } else {
-        (id == DAILY_BUNDLE_ID).then_some(OLD_DAILY_BUNDLE_ID)
-    }
+/// Whether this process runs from a bundle with one of [`BUNDLE_IDS`]: not `cargo run`, say.
+#[must_use]
+pub(crate) fn runs_from_the_app() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| app_bundle_root_from_exe(&exe))
+        .is_some_and(|bundle| is_the_app(&bundle))
+}
+
+/// Whether the bundle at `bundle_dir` has one of [`BUNDLE_IDS`].
+fn is_the_app(bundle_dir: &Path) -> bool {
+    plist::Value::from_file(bundle_dir.join("Contents").join("Info.plist")).is_ok_and(|info| {
+        info.as_dictionary()
+            .and_then(|dict| dict.get(PLIST_KEY_BUNDLE_IDENTIFIER)?.as_string())
+            .is_some_and(|id| BUNDLE_IDS.contains(&id))
+    })
 }
 
 /// Whether this process runs from a bundle that answers `conn-dev://` links and not `conn://`: the
@@ -619,13 +630,14 @@ mod tests {
     }
 
     #[test]
-    fn release_and_daily_bundles_name_their_id_before_the_rename() {
+    fn the_app_is_known_by_each_of_its_bundle_ids() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for (id, before) in [
-            ("dev.hardimpact.conn", Some("com.nckrtl.conn")),
-            ("dev.hardimpact.conn.dev", Some("com.nckrtl.conn.dev")),
-            ("com.nckrtl.conn", None),
-            ("com.example.conn", None),
+        for (id, known) in [
+            ("dev.hardimpact.conn", true),
+            ("dev.hardimpact.conn.dev", true),
+            ("com.nckrtl.conn", true),
+            ("com.nckrtl.conn.dev", true),
+            ("com.example.conn", false),
         ] {
             let app = dir.path().join(format!("{id}.app"));
             write_test_bundle(
@@ -635,9 +647,9 @@ mod tests {
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"#
                 ),
             );
-            assert_eq!(id_before_the_rename_of(&app), before, "{id}");
+            assert_eq!(is_the_app(&app), known, "{id}");
         }
-        assert_eq!(id_before_the_rename_of(&dir.path().join("Gone.app")), None);
+        assert!(!is_the_app(&dir.path().join("Gone.app")));
     }
 
     #[test]

@@ -54,10 +54,14 @@ the script in a scratch tree.
 
 `dev-hot.sh` and `dev-daily.sh` both own `/Applications/Conn Dev.app`, so run one at a time.
 Both used to install at `/Applications/Conn.app`. Orbit refuses to install the release app over such
-a leftover development bundle: quit it and move it away once. It also writes the same drafts and
-session files. Opening `Conn Dev.app` (or `dev-daily.sh --run`) while it runs brings it to the front
-and ends, so one app keeps the files; the old app has no such check, so do not open it beside
-`Conn Dev.app`.
+a leftover development bundle: quit it and move it away once. Unlike the current apps it does not
+check for others (below), so do not open it beside `Conn Dev.app`.
+
+`Conn.app` and `Conn Dev.app` keep drafts and session in the same files, so only one of them runs at
+a time. Opening one while the other runs, `dev-hot.sh` included, brings the running app to the front,
+passes on the `conn://` or `orbit://` link it was opened with, and ends. `dev-daily.sh --run` waits
+instead and opens the app once the other one has quit. To run two side by side, give one its own
+files with `CONN_GPUI_CONFIG_DIR`.
 `dev-hot.sh` builds into the installed bundle through its link and replaces the daily build in
 place. Run `dev-daily.sh` again afterwards to put the daily build back.
 

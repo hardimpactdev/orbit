@@ -317,14 +317,17 @@ impl Incoming {
     }
 }
 
-/// The new copy's command line: `prior` without any earlier handover flags or the Commander this
-/// process replaced, then this launch's.
+/// The new copy's command line: `prior` without any earlier handover flags or those that say how
+/// this process came to own the state, then this launch's.
 pub(crate) fn arguments(prior: impl IntoIterator<Item = String>, launch: &Launch) -> Vec<String> {
     let mut args = Vec::new();
     let mut prior = prior.into_iter();
     while let Some(arg) = prior.next() {
         if arg == crate::commander_transition::UPDATE_FROM_FLAG {
             prior.next();
+            continue;
+        }
+        if arg == crate::commander_transition::WAIT_FLAG {
             continue;
         }
         if arg.starts_with(FLAG_PREFIX) {
@@ -1007,6 +1010,19 @@ pub(crate) fn identity_of(pid: u32) -> Option<Started> {
     process_start_time(pid).map(|start_time| Started { pid, start_time })
 }
 
+/// The bundle the app `pid` was launched from.
+pub(crate) fn bundle_path(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::bundle_path(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Asks the app `pid` to quit, as the system's own Quit does: it saves and shuts down cleanly.
 pub(crate) fn quit_app(pid: u32) {
     #[cfg(target_os = "macos")]
@@ -1098,6 +1114,8 @@ fn current_uid() -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::path::PathBuf;
+
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1393,6 +1411,17 @@ mod mac {
         }
     }
 
+    pub(super) fn bundle_path(pid: u32) -> Option<PathBuf> {
+        let app = running_app(pid)?;
+        // SAFETY: `-[NSRunningApplication bundleURL]` returns an `NSURL` or nil, whose `path` is an
+        // `NSString` or nil.
+        let path: Option<Retained<objc2_foundation::NSString>> = unsafe {
+            let url: Option<Retained<AnyObject>> = objc2::msg_send![&*app, bundleURL];
+            objc2::msg_send![&*url?, path]
+        };
+        Some(PathBuf::from(path?.to_string()))
+    }
+
     pub(super) fn quit_app(pid: u32) {
         if let Some(app) = running_app(pid) {
             // SAFETY: `-[NSRunningApplication terminate]` takes nothing and returns a `BOOL`.
@@ -1649,6 +1678,7 @@ mod tests {
             "--keep",
             "--update-from",
             "9",
+            "--wait-for-state",
             "--handover-from",
             "1",
             "--handover-nonce=aa",
