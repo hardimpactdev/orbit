@@ -224,8 +224,8 @@ fn list_tools(service: &McpService, caller: &Caller, headers: &HeaderMap, forge:
         if conn_provider::task_review(&thread.thread_id) {
             return tools::review::catalog().to_string();
         }
-        let direct = header(headers, "t3-direct-tools").map(str::trim) == Some("1");
-        let deferred = header(headers, "t3-tool-exposure") == Some("deferred");
+        let direct = header(headers, "conn-direct-tools").map(str::trim) == Some("1");
+        let deferred = header(headers, "conn-tool-exposure") == Some("deferred");
         if direct || deferred {
             let exposure = deferred.then(|| crate::lock(&service.exposure));
             return catalog::list_filtered(|name| {
@@ -238,14 +238,6 @@ fn list_tools(service: &McpService, caller: &Caller, headers: &HeaderMap, forge:
         }
     }
     catalog::list_for(caller, links, forge)
-}
-
-/// The tools were `t3_*` before the rename to `conn_*`. Callers that still use the old name
-/// (an older linked environment, a saved script) reach the new tool; `tools/list` never shows
-/// the old names. Remove after one release.
-fn legacy_tool_name(name: &str) -> Option<String> {
-    let current = format!("conn_{}", name.strip_prefix("t3_")?);
-    catalog::tool(&current).is_some().then_some(current)
 }
 
 async fn call(
@@ -275,8 +267,6 @@ async fn call(
         }
         _ => false,
     };
-    let renamed = legacy_tool_name(name);
-    let name = renamed.as_deref().unwrap_or(name);
     let capture = if private {
         None
     } else {

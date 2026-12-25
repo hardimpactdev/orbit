@@ -62,7 +62,7 @@ impl Cdp for Page {
             "Runtime.evaluate" => Ok(json!({"result": {"value": match expression.as_str() {
                 "document.title" => json!("App"),
                 "6*7" => json!(42),
-                e if e.contains("__t3codeCredentialLocked") => json!(false),
+                e if e.contains("__connCredentialLocked") => json!(false),
                 other => json!(format!("ran {other}")),
             }}})),
             _ => Ok(json!({})),
@@ -82,7 +82,7 @@ fn utility_value(expression: &str) -> Value {
         json!({
             "url": "http://app.test/", "title": "App",
             "visibleText": "Hello from the desktop tab",
-            "accessibilityTree": "- heading \"Hello\" [ref=t3-g-e1]",
+            "accessibilityTree": "- heading \"Hello\" [ref=conn-g-e1]",
         })
     } else {
         // The dotted-input read and the sensitive-values read: none on this page.

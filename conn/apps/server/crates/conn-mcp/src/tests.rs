@@ -694,14 +694,19 @@ async fn transport_answers_as_the_typescript_server() {
     assert_eq!(code, "capability_denied");
     c.ok("conn_project_list", json!({"environmentId": "env-test"}))
         .await;
-    // The pre-rename name still reaches the tool, and only the new name is listed.
-    c.ok("t3_project_list", json!({"environmentId": "env-test"}))
-        .await;
+    // The retired `t3_*` names reach no tool.
     assert!(!names.iter().any(|name| name.starts_with("t3_")));
-    let unknown = c
-        .request("tools/call", json!({"name": "t3_nope", "arguments": {}}))
+    let retired = c
+        .request(
+            "tools/call",
+            json!({"name": "t3_project_list", "arguments": {"environmentId": "env-test"}}),
+        )
         .await;
-    assert_eq!(unknown["error"]["message"], "Tool 't3_nope' not found");
+    assert_eq!(retired["error"]["code"], -32602);
+    assert_eq!(
+        retired["error"]["message"],
+        "Tool 't3_project_list' not found"
+    );
 
     // A session answers only the credential that opened it.
     let other = Client {
@@ -3492,7 +3497,7 @@ async fn deferred_clients_load_tools_by_provider_session_and_receive_list_change
     let mut pairs = POST.to_vec();
     pairs.extend([
         ("mcp-session-id", session),
-        ("t3-tool-exposure", "deferred"),
+        ("conn-tool-exposure", "deferred"),
     ]);
     let names = |value: &Value| {
         value["result"]["tools"]
@@ -8704,14 +8709,14 @@ async fn preview_snapshot_compact_and_preview_act_type_submit_validate_and_forwa
     let reply = agent
         .request(
             "tools/call",
-            json!({"name":"preview_act","arguments":{"action":"type","locator":"aria-ref=t3-g-e1","text":"espresso","submit":true}}),
+            json!({"name":"preview_act","arguments":{"action":"type","locator":"aria-ref=conn-g-e1","text":"espresso","submit":true}}),
         )
         .await;
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     {
         let log = rig.log.lock().unwrap();
         assert_eq!(log[before].1, "type", "{log:?}");
-        assert_eq!(log[before].3["locator"], "aria-ref=t3-g-e1", "{log:?}");
+        assert_eq!(log[before].3["locator"], "aria-ref=conn-g-e1", "{log:?}");
         assert_eq!(log[before].3["text"], "espresso", "{log:?}");
         assert_eq!(log[before].3["submit"], true, "{log:?}");
         assert!(

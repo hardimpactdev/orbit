@@ -148,7 +148,7 @@ fn read_head_fingerprint(workspace: &Path) -> Option<Vec<u8>> {
 ///   refreshes from `git status` or staging do not alter the checkpoint tree.
 fn is_internal_checkpoint_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    s.contains("t3-checkpoint-index-")
+    s.contains("conn-checkpoint-index-")
         || s.contains("/.git/refs/t3")
         || s.contains("\\.git\\refs\\t3")
         || s.contains("/.git/logs/refs/t3")
@@ -559,7 +559,7 @@ mod tests {
             "/repo/.git/refs/t3/orchestration-v2/checkpoints/abc/ordinal/1"
         )));
         assert!(is_internal_checkpoint_path(Path::new(
-            "/repo/.git/t3-checkpoint-index-1234"
+            "/repo/.git/conn-checkpoint-index-1234"
         )));
         assert!(is_internal_checkpoint_path(Path::new(
             "/repo/.git/objects/ab/cdef0123456789"

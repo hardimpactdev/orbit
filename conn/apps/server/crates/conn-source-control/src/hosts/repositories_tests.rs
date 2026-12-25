@@ -135,7 +135,7 @@ async fn github_reads_and_creates_repositories_over_rest() {
         Some("application/vnd.github+json")
     );
     assert_eq!(header(&first, "x-github-api-version"), Some("2022-11-28"));
-    assert_eq!(header(&first, "user-agent"), Some("t3code"));
+    assert_eq!(header(&first, "user-agent"), Some("conn"));
 }
 
 #[test]

@@ -15,10 +15,12 @@ use conn_provider_support::{attachments, process::LaunchSpec};
 use crate::context::{ToolAvailability, additional_context};
 use serde_json::{Value, json};
 
-/// `CODEX_CLIENT_NAME` in `CodexProvider.ts`. The backend tailors the model catalog to it.
-pub const CLIENT_NAME: &str = "T3 Code";
+/// `clientInfo.name` and `clientInfo.title` in `initialize`.
+pub const CLIENT_NAME: &str = "Conn";
 /// Tells the Codex backend which client this is; it tailors the model catalog to it.
 pub const ORIGINATOR_ENV: &str = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE";
+/// [`ORIGINATOR_ENV`]'s value. OpenAI keys the model catalog on it, so it is not Conn's to rename.
+pub const ORIGINATOR: &str = "T3 Code";
 /// Launch args from the environment win over the instance setting (`resolveCodexLaunchArgs`).
 pub const LAUNCH_ARGS_ENV: &str = "T3CODE_CODEX_LAUNCH_ARGS";
 /// `PortScanner.AGENT_THREAD_ENV`, set per thread through shell config, not the process env.
@@ -256,7 +258,7 @@ pub(crate) fn instance_env(
     // environment can override it.
     let mut env_set = Vec::new();
     if !host_has_originator {
-        env_set.push((ORIGINATOR_ENV.to_owned(), CLIENT_NAME.to_owned()));
+        env_set.push((ORIGINATOR_ENV.to_owned(), ORIGINATOR.to_owned()));
     }
     env_set.extend(config.instance_env.iter().cloned());
     if let Some(home) = &config.home_path {
@@ -416,7 +418,7 @@ fn mcp_server_config(server: &McpServer) -> Vec<(String, Value)> {
         "enabled_tools": DIRECT_ONLY_TOOLS,
         "omit_tools_from": ["code_mode", "deferred"],
     }));
-    direct["http_headers"]["t3-direct-tools"] = json!("1");
+    direct["http_headers"]["conn-direct-tools"] = json!("1");
     vec![
         (
             format!("mcp_servers.{name}"),
@@ -653,7 +655,7 @@ pub fn thread_load_selection(selection: &ModelSelection) -> ModelSelection {
 }
 
 /// `turn/start` params (`buildCodexTurnStartParams`), without Cyber Access and app context.
-/// `t3_tools` is set when the thread has T3's MCP server: the turn then carries T3's
+/// `conn_tools` is set when the thread has Conn's MCP server: the turn then carries Conn's
 /// `additionalContext`. `catalog` is the live model catalog, for the default effort.
 /// `codexLoadPermissions`: a run's permissions as `thread/resume` takes them. Codex continues an
 /// active goal on load with the thread's last permissions, before the run's turn can set them. A
@@ -695,7 +697,7 @@ pub fn turn_start_params(
     selection: &ModelSelection,
     catalog: &Value,
     configured_summary: Option<&str>,
-    t3_tools: Option<ToolAvailability>,
+    conn_tools: Option<ToolAvailability>,
     app_context: &[conn_provider::AppContextEntry],
 ) -> Value {
     let runtime_mode = to_json(&policy.runtime_mode);
@@ -727,7 +729,7 @@ pub fn turn_start_params(
         "collaborationMode": {"mode": interaction_mode, "settings": settings},
     });
     // T3's context, then MCP app context as quoted user input (`kind: untrusted`).
-    let mut context = t3_tools
+    let mut context = conn_tools
         .map(|tools| additional_context(&model, effort.as_deref(), tools))
         .and_then(|c| c.as_object().cloned())
         .unwrap_or_default();
@@ -1165,7 +1167,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         assert!(config.get("mcp_servers.other-direct").is_none());
         assert_eq!(
             direct["http_headers"],
-            json!({"Authorization":"Bearer abc", "t3-direct-tools":"1"})
+            json!({"Authorization":"Bearer abc", "conn-direct-tools":"1"})
         );
         assert_eq!(direct["omit_tools_from"], json!(["code_mode", "deferred"]));
         assert_eq!(direct["url"], main["url"]);

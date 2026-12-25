@@ -554,9 +554,9 @@ fn remote_errors_read_as_t3_reports_them() {
     );
     assert_eq!(
         message(
-            json!({"_tag":"PreviewAutomationTimeoutError","message":"","detail":{"reason":"The click was not sent: \"aria-ref=t3-a-e1\" never became clickable."}})
+            json!({"_tag":"PreviewAutomationTimeoutError","message":"","detail":{"reason":"The click was not sent: \"aria-ref=conn-a-e1\" never became clickable."}})
         ),
-        "Preview automation type timed out after 15000ms. The click was not sent: \"aria-ref=t3-a-e1\" never became clickable."
+        "Preview automation type timed out after 15000ms. The click was not sent: \"aria-ref=conn-a-e1\" never became clickable."
     );
     // A desktop names what failed; one that predates `reason` still reads as before.
     assert_eq!(

@@ -310,7 +310,7 @@ try {
   }
   ok(`interrupt refused as Orbit's script refuses an approval: ${stop.out.error}`);
   const leftover = JSON.parse(cli("auth", "session", "list", "--json")).filter((s) =>
-    ["t3 thread cli", "orbit copy turn"].includes(s.client?.label),
+    ["conn thread cli", "orbit copy turn"].includes(s.client?.label),
   );
   if (leftover.length > 0) fail(`sessions left: ${JSON.stringify(leftover)}`);
   ok("no thread-CLI or copy-turn session is left");

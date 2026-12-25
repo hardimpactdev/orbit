@@ -331,7 +331,7 @@ pub async fn generate(
                 .filter(char::is_ascii_alphanumeric)
                 .take(6)
                 .collect();
-            let dir = std::env::temp_dir().join(format!("t3code-claude-title-{suffix}"));
+            let dir = std::env::temp_dir().join(format!("conn-claude-title-{suffix}"));
             std::fs::create_dir(&dir).map(|()| dir)
         })
         .await

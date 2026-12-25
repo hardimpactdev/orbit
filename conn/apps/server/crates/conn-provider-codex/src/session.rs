@@ -434,7 +434,7 @@ impl CodexSession {
                 .await?;
         }
         inner.check_open()?;
-        let t3_tools = inner
+        let conn_tools = inner
             .lock()
             .mcp_servers
             .iter()
@@ -512,7 +512,7 @@ impl CodexSession {
             &input.model_selection,
             &catalog,
             summary,
-            t3_tools,
+            conn_tools,
             &input.app_context,
         );
         let reported = crate::lock(&inner.catalog).clone();

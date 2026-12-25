@@ -430,7 +430,7 @@ exec '/@@NODE@@' '/@@LAUNCHER@@' "$@"
 "#;
 
 /// `DEFAULT_DISPLAY_SCREENSHOT` (`DeviceHubOperations.ts`).
-pub const DEFAULT_DISPLAY_SCREENSHOT: &str = r#"f=$(mktemp -t t3-screenshot) || exit 1
+pub const DEFAULT_DISPLAY_SCREENSHOT: &str = r#"f=$(mktemp -t conn-screenshot) || exit 1
 trap 'rm -f "$f"' 0
 xcrun simctl io "$1" screenshot --type=png "$f" >/dev/null && base64 -i "$f""#;
 

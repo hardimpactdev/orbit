@@ -87,7 +87,7 @@ fn shell_env_from(
     }
     let had_colorterm = env.contains_key(&OsString::from("COLORTERM"));
     env.insert("TERM".into(), "xterm-256color".into());
-    env.insert("TERM_PROGRAM".into(), "t3code".into());
+    env.insert("TERM_PROGRAM".into(), "Conn".into());
     env.insert("TERM_PROGRAM_VERSION".into(), version.into());
     let home = std::env::var("HOME").ok();
     for (key, value) in runtime {
@@ -460,6 +460,7 @@ mod tests {
         assert_eq!(env["CODEX_HOME"], format!("{home}/codex"));
         assert_eq!(env["COLORTERM"], "");
         assert_eq!(env["TERM"], "xterm-256color");
+        assert_eq!(env["TERM_PROGRAM"], "Conn");
         assert_eq!(env["TERM_PROGRAM_VERSION"], "1.2.3");
         assert!(env["fish_features"].contains("no-query-term"));
         assert!(!env.keys().any(|k| k.starts_with("T3CODE_") || k == "TMUX"));

@@ -993,9 +993,9 @@ const add = (id, type, hint, parent) => {
     window.__events.push(e.type + ':' + id + ':' + (e.inputType || ''));
     console.log('console-saw:' + input.value);
     if (id === 'user') { return; }
-    const d = Object.getOwnPropertyDescriptor(window, '__t3codeCredentialLocked');
+    const d = Object.getOwnPropertyDescriptor(window, '__connCredentialLocked');
     sessionStorage.setItem('cred', JSON.stringify({
-      id, value: input.value, mark: input[Symbol.for('t3code.credentialFilled')] === true,
+      id, value: input.value, mark: input[Symbol.for('conn.credentialFilled')] === true,
       locked: !!d && d.value === true && d.writable === false && d.configurable === false,
       events: window.__events.slice(),
     }));
@@ -3796,7 +3796,7 @@ fn credential_fills_release_only_before_exposure_and_never_overlap(session: &mut
                 document,
                 &origin,
                 &main_world(),
-                "[typeof window.__t3codeCredentialLocked, window.__events.length]"
+                "[typeof window.__connCredentialLocked, window.__events.length]"
             ),
             json!(["undefined", 0]),
             "{query}: no lock flag and no event"
@@ -3918,8 +3918,8 @@ fn credential_fills_find_their_field_and_the_lock_follows_the_document(session: 
             &page,
             document,
             "const u = document.getElementById('user'); \
-             [u.value, u[Symbol.for('t3code.credentialFilled')] === true, \
-              typeof window.__t3codeCredentialLocked, window.__events, \
+             [u.value, u[Symbol.for('conn.credentialFilled')] === true, \
+              typeof window.__connCredentialLocked, window.__events, \
               document.activeElement === u]"
         ),
         json!([

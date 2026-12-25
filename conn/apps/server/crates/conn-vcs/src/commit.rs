@@ -376,7 +376,7 @@ pub async fn prepare_context(
         .collect::<Vec<_>>()
         .join(":");
     let temporary =
-        std::env::temp_dir().join(format!("t3code-commit-index-{}", conn_support::uuid_v4()));
+        std::env::temp_dir().join(format!("conn-commit-index-{}", conn_support::uuid_v4()));
     let _cleanup = Scratch(temporary.clone());
     let original = std::path::PathBuf::from(index.trim());
     let scratch = temporary.clone();

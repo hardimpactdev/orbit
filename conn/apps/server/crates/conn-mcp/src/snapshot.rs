@@ -204,14 +204,14 @@ mod tests {
     use super::*;
     #[test]
     fn bounds_multibyte_text_and_diagnostics_before_shedding_locator_refs() {
-        let metadata = json!({"url":"http://localhost/","title":"Fixture","visibleText":"😀".repeat(20_000),"accessibilityTree":"- button [ref=t3-test-e1]".repeat(1000),"interactiveElements":[],"consoleEntries":(0..200).map(|i|json!({"level":"log","text":format!("{i} {}","x".repeat(1000)),"timestamp":"now"})).collect::<Vec<_>>(),"networkEntries":[],"actionTimeline":[]});
+        let metadata = json!({"url":"http://localhost/","title":"Fixture","visibleText":"😀".repeat(20_000),"accessibilityTree":"- button [ref=conn-test-e1]".repeat(1000),"interactiveElements":[],"consoleEntries":(0..200).map(|i|json!({"level":"log","text":format!("{i} {}","x".repeat(1000)),"timestamp":"now"})).collect::<Vec<_>>(),"networkEntries":[],"actionTimeline":[]});
         let (value, text, omitted) = bound_metadata(metadata);
         assert!(text.len() <= 20_000);
         assert!(
             value["accessibilityTree"]
                 .as_str()
                 .unwrap()
-                .contains("ref=t3-test-e1")
+                .contains("ref=conn-test-e1")
         );
         assert!(omitted.iter().any(|s| s == "160 older console entries"));
         assert!(serde_json::from_str::<Value>(&text).is_ok());

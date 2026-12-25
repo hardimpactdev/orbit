@@ -29,7 +29,7 @@ pub const KIND: &str = "github";
 const INSTALL_HINT: &str = "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).";
 /// `REQUEST_HEADERS` in `GitHubRequestPolicy.ts`.
 pub const API_VERSION: &str = "2022-11-28";
-pub const USER_AGENT: &str = "t3code";
+pub const USER_AGENT: &str = "conn";
 
 fn spec() -> CliSpec {
     CliSpec {
@@ -1137,7 +1137,7 @@ mod tests {
                         "{name}"
                     );
                     assert_eq!(header("x-github-api-version"), Some("2022-11-28"), "{name}");
-                    assert_eq!(header("user-agent"), Some("t3code"), "{name}");
+                    assert_eq!(header("user-agent"), Some("conn"), "{name}");
                     assert_eq!(header("authorization"), Some(authorization), "{name}");
                 }
                 None => {

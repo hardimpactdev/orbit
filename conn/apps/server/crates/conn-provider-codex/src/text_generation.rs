@@ -485,8 +485,8 @@ pub async fn generate(
     let schema = request.output_schema.clone();
     let pid = std::process::id();
     let files = tokio::task::spawn_blocking(move || {
-        let schema_path = temp_file(&format!("t3code-codex-schema-{pid}-"), &schema)?;
-        match temp_file(&format!("t3code-codex-output-{pid}-"), "") {
+        let schema_path = temp_file(&format!("conn-codex-schema-{pid}-"), &schema)?;
+        match temp_file(&format!("conn-codex-output-{pid}-"), "") {
             Ok(output_path) => Ok((schema_path, output_path)),
             Err(e) => {
                 remove_temp_dir(&schema_path);

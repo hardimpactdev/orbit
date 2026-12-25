@@ -32,11 +32,7 @@ pub fn resolve_conn_mcp_tool_id(name: &str) -> Option<&str> {
             suffix.eq_ignore_ascii_case("complete") || suffix.eq_ignore_ascii_case("completed")
         })
         .map_or(name, |(head, _)| head.trim_end_matches(js_whitespace));
-    // A known tool by its current name; threads recorded before the rename call the conn_ tools t3_.
     let current = |tool: &str| -> Option<&'static str> {
-        let tool = tool
-            .strip_prefix("t3_")
-            .map_or_else(|| tool.to_owned(), |rest| format!("conn_{rest}"));
         TOOL_NAMES.iter().copied().find(|known| *known == tool)
     };
     let lower = name.to_ascii_lowercase();
@@ -95,12 +91,7 @@ pub fn resolve_conn_mcp_tool_id(name: &str) -> Option<&str> {
     TOOL_NAMES
         .iter()
         .copied()
-        .filter(|tool| {
-            ends_with(tool)
-                || tool
-                    .strip_prefix("conn_")
-                    .is_some_and(|rest| ends_with(&format!("t3_{rest}")))
-        })
+        .filter(|tool| ends_with(tool))
         .max_by_key(|tool| tool.len())
 }
 
@@ -1000,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn the_retired_server_names_do_not_resolve() {
+    fn the_retired_names_do_not_resolve() {
         for name in [
             "mcp__conn__html_render",
             "conn.html_render",
@@ -1020,6 +1011,10 @@ mod tests {
             "t3code:html_render",
             "mcp_t3_code_html_render",
             "t3-code-thread_1_html_render",
+            "t3_thread_send",
+            "mcp__conn__t3_thread_send",
+            "conn.t3_thread_send",
+            "conn-thread_1_t3_thread_send",
         ] {
             assert_eq!(resolve_conn_mcp_tool_id(name), None, "{name}");
         }

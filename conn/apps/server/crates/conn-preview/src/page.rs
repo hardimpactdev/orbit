@@ -16,7 +16,7 @@ pub(crate) async fn utility(browser: &Browser, session: &str, body: &str) -> Res
     let world = browser
         .send(
             "Page.createIsolatedWorld",
-            json!({"frameId":frame,"worldName":"t3-preview"}),
+            json!({"frameId":frame,"worldName":"conn-preview"}),
             Some(session),
         )
         .await?;
@@ -144,7 +144,7 @@ pub(crate) async fn snapshot(
     let frames = child_frames(&tree);
     let dotted_script = &spec()?.scripts.dotted;
     let before = dotted_values(browser, session, &tree, dotted_script).await?;
-    let mut page=utility(browser,session,&format!("globalThis.__connRefGeneration={};const result={};const tree=injected.ariaSnapshot(document.body,{{mode:'ai',boxes:true}});const MASKED_VALUE='••••••••';const ServerBrowserOperationError=Error;{}const dotted=dottedPattern({});result.url=withoutDataPayload(result.url);const safeTree=withoutTreeDataPayloads(tree);result.visibleText=dotted?result.visibleText.replace(dotted,MASKED_VALUE):result.visibleText;result.accessibilityTree=(dotted?maskTree(safeTree,dotted):safeTree).replace(/\\[ref=((?:f\\d+)?e\\d+)\\]/g,(_,ref)=>'[ref=t3-'+globalThis.__connRefGeneration+'-'+ref+']');{}return result;",json!(generation),spec()?.scripts.snapshot,spec()?.scripts.mask,before,SCROLL_REACH_JS)).await?;
+    let mut page=utility(browser,session,&format!("globalThis.__connRefGeneration={};const result={};const tree=injected.ariaSnapshot(document.body,{{mode:'ai',boxes:true}});const MASKED_VALUE='••••••••';const ServerBrowserOperationError=Error;{}const dotted=dottedPattern({});result.url=withoutDataPayload(result.url);const safeTree=withoutTreeDataPayloads(tree);result.visibleText=dotted?result.visibleText.replace(dotted,MASKED_VALUE):result.visibleText;result.accessibilityTree=(dotted?maskTree(safeTree,dotted):safeTree).replace(/\\[ref=((?:f\\d+)?e\\d+)\\]/g,(_,ref)=>'[ref=conn-'+globalThis.__connRefGeneration+'-'+ref+']');{}return result;",json!(generation),spec()?.scripts.snapshot,spec()?.scripts.mask,before,SCROLL_REACH_JS)).await?;
     let metrics = browser
         .send("Page.getLayoutMetrics", json!({}), Some(session))
         .await?;
@@ -230,7 +230,7 @@ async fn dotted_values(
         let Ok(world) = browser
             .send(
                 "Page.createIsolatedWorld",
-                json!({"frameId": frame, "worldName": "t3-preview"}),
+                json!({"frameId": frame, "worldName": "conn-preview"}),
                 Some(session),
             )
             .await
@@ -290,7 +290,7 @@ fn frames_note(frames: usize) -> String {
 /// has room to scroll that way. A compact tree keeps those nodes (a wide table's Edit column, a
 /// kanban board's further columns). Nodes in a fixed layer, such as a closed drawer, are not
 /// listed. Runs right after `ariaSnapshot`, whose ref map it reads.
-const SCROLL_REACH_JS: &str = r#"const scrollReach=(()=>{const out=[];const map=injected._lastAriaSnapshotForQuery?.elements;if(!map)return out;const html=document.documentElement;const body=document.body;const W=visualViewport?.width??html.clientWidth;const style=e=>getComputedStyle(e);const up=e=>e.parentElement??(e.parentNode instanceof ShadowRoot?e.parentNode.host:null);const side=e=>{const r=e.getBoundingClientRect();const x=Math.round(r.x);return x+Math.round(r.width)<1?1:x>=W-1?2:0;};const room=(e,left)=>{const max=e.scrollWidth-e.clientWidth;if(max<1)return false;const at=Math.abs(e.scrollLeft);return left!==(style(e).direction==='rtl')?at>=1:at<=max-1;};const pageRoom=left=>{const o=style(html).overflowX!=='visible'?style(html).overflowX:body?style(body).overflowX:'visible';return !/hidden|clip/.test(o)&&room(document.scrollingElement??html,left);};const memo=new Map();const reach=el=>{const d=side(el);if(!d)return true;if(memo.has(el))return memo.get(el);memo.set(el,false);const r=el.getBoundingClientRect();let v=false;for(let e=el;;){if(style(e).position==='fixed')break;const a=up(e);if(!a||a===body||a===html){v=pageRoom(d===1);break;}const s=style(a);if(s.overflowX!=='visible'){const b=a.getBoundingClientRect();const dir=r.right<=b.left+0.5?1:r.left>=b.right-0.5?2:0;if(dir){v=/^(auto|scroll|overlay)$/.test(s.overflowX)&&room(a,dir===1)&&reach(a);break;}}e=a;}memo.set(el,v);return v;};for(const [ref,el] of map){if(el.isConnected&&side(el)&&reach(el))out.push('t3-'+globalThis.__connRefGeneration+'-'+ref);}return out;})();result.scrollReach=scrollReach;"#;
+const SCROLL_REACH_JS: &str = r#"const scrollReach=(()=>{const out=[];const map=injected._lastAriaSnapshotForQuery?.elements;if(!map)return out;const html=document.documentElement;const body=document.body;const W=visualViewport?.width??html.clientWidth;const style=e=>getComputedStyle(e);const up=e=>e.parentElement??(e.parentNode instanceof ShadowRoot?e.parentNode.host:null);const side=e=>{const r=e.getBoundingClientRect();const x=Math.round(r.x);return x+Math.round(r.width)<1?1:x>=W-1?2:0;};const room=(e,left)=>{const max=e.scrollWidth-e.clientWidth;if(max<1)return false;const at=Math.abs(e.scrollLeft);return left!==(style(e).direction==='rtl')?at>=1:at<=max-1;};const pageRoom=left=>{const o=style(html).overflowX!=='visible'?style(html).overflowX:body?style(body).overflowX:'visible';return !/hidden|clip/.test(o)&&room(document.scrollingElement??html,left);};const memo=new Map();const reach=el=>{const d=side(el);if(!d)return true;if(memo.has(el))return memo.get(el);memo.set(el,false);const r=el.getBoundingClientRect();let v=false;for(let e=el;;){if(style(e).position==='fixed')break;const a=up(e);if(!a||a===body||a===html){v=pageRoom(d===1);break;}const s=style(a);if(s.overflowX!=='visible'){const b=a.getBoundingClientRect();const dir=r.right<=b.left+0.5?1:r.left>=b.right-0.5?2:0;if(dir){v=/^(auto|scroll|overlay)$/.test(s.overflowX)&&room(a,dir===1)&&reach(a);break;}}e=a;}memo.set(el,v);return v;};for(const [ref,el] of map){if(el.isConnected&&side(el)&&reach(el))out.push('conn-'+globalThis.__connRefGeneration+'-'+ref);}return out;})();result.scrollReach=scrollReach;"#;
 
 #[derive(Debug)]
 struct AriaNode<'a> {
@@ -560,7 +560,7 @@ pub(crate) fn compact_accessibility_tree(tree: &str, view: &Viewport<'_>) -> Str
     out
 }
 
-const LOCATOR_JS: &str = r#"const raw=input.locator??input.selector;let selector=raw;if(selector?.startsWith('aria-ref=')){const match=/^aria-ref=t3-(\S+?)-((?:f\d+)?e\d+)$/.exec(selector);if(!match||match[1]!==globalThis.__connRefGeneration)throw Error('__conn_stale_ref');selector='aria-ref='+match[2];}const parsed=selector===undefined?null:injected.parseSelector(selector);const element=parsed===null?document.activeElement:injected.querySelector(parsed,document,true);"#;
+const LOCATOR_JS: &str = r#"const raw=input.locator??input.selector;let selector=raw;if(selector?.startsWith('aria-ref=')){const match=/^aria-ref=conn-(\S+?)-((?:f\d+)?e\d+)$/.exec(selector);if(!match||match[1]!==globalThis.__connRefGeneration)throw Error('__conn_stale_ref');selector='aria-ref='+match[2];}const parsed=selector===undefined?null:injected.parseSelector(selector);const element=parsed===null?document.activeElement:injected.querySelector(parsed,document,true);"#;
 
 pub(crate) fn upload_paths(input: &Value) -> Result<&Vec<Value>, Error> {
     let paths = input
@@ -847,7 +847,7 @@ pub(crate) async fn target_timeout(browser: &Browser, session: &str, input: &Val
 async fn cursor(browser: &Browser, encoder: Option<&str>, point: &Value, click: bool) {
     if let Some(encoder) = encoder {
         let expression = format!(
-            "globalThis.__t3Recorder.cursor({},{},{click})",
+            "globalThis.__connRecorder.cursor({},{},{click})",
             point.get("x").unwrap_or(&Value::Null),
             point.get("y").unwrap_or(&Value::Null)
         );
@@ -870,7 +870,7 @@ pub(crate) async fn fill_credential(
     input: &Value,
     remember: impl Fn(&str),
 ) -> Result<Value, Error> {
-    const GROUP: &str = "t3code-credential-fill";
+    const GROUP: &str = "conn-credential-fill";
     let status = |status: &str| Ok(json!({ "status": status }));
     let send = |method: &'static str, params: Value| browser.send(method, params, Some(session));
     let expected = input
@@ -976,8 +976,8 @@ pub(crate) async fn fill_credential(
 pub fn credential_field_expression(field: &str, selector: Option<&str>) -> Result<String, Error> {
     let template = &spec()?.scripts.credential_field;
     Ok(template
-        .replacen("\"__T3_FIELD__\"", &json!(field).to_string(), 1)
-        .replacen("\"__T3_SELECTOR__\"", &json!(selector).to_string(), 1))
+        .replacen("\"__CONN_FIELD__\"", &json!(field).to_string(), 1)
+        .replacen("\"__CONN_SELECTOR__\"", &json!(selector).to_string(), 1))
 }
 
 #[cfg(test)]
@@ -1004,46 +1004,46 @@ mod tests {
     #[test]
     fn compacts_accessibility_tree_to_headings_landmarks_and_interactive_controls() {
         let tree = "\
-- banner [ref=t3-g-e1]:
-  - img \"Hero Banner\" [ref=t3-g-e2]
-- navigation \"Top\" [ref=t3-g-e3]:
-  - list [ref=t3-g-e4]:
-    - listitem [ref=t3-g-e5]:
-      - 'link \"Deals: 50% off\" [ref=t3-g-e6] [cursor=pointer]':
+- banner [ref=conn-g-e1]:
+  - img \"Hero Banner\" [ref=conn-g-e2]
+- navigation \"Top\" [ref=conn-g-e3]:
+  - list [ref=conn-g-e4]:
+    - listitem [ref=conn-g-e5]:
+      - 'link \"Deals: 50% off\" [ref=conn-g-e6] [cursor=pointer]':
         - /url: /deals?utm_source=very-long-tracking-query
-        - img \"Promo\" [ref=t3-g-e7]
-- main [ref=t3-g-e8]:
-  - heading \"Catalog\" [level=1] [ref=t3-g-e9]
-  - search [ref=t3-g-e10]:
-    - searchbox \"Find\" [ref=t3-g-e11]:
+        - img \"Promo\" [ref=conn-g-e7]
+- main [ref=conn-g-e8]:
+  - heading \"Catalog\" [level=1] [ref=conn-g-e9]
+  - search [ref=conn-g-e10]:
+    - searchbox \"Find\" [ref=conn-g-e11]:
       - /placeholder: Search items...
-    - button \"Search\" [ref=t3-g-e12]
-  - generic [ref=t3-g-e13]:
-    - paragraph [ref=t3-g-e14]: Long non-interactive marketing copy that should be pruned.
-    - textbox \"Email\" [ref=t3-g-e15]: user@example.com
-    - checkbox \"Subscribe\" [checked] [ref=t3-g-e16]
-    - combobox \"Sort\" [ref=t3-g-e17]:
-      - option \"Featured\" [selected] [ref=t3-g-e18]
-    - alert [ref=t3-g-e19]:
+    - button \"Search\" [ref=conn-g-e12]
+  - generic [ref=conn-g-e13]:
+    - paragraph [ref=conn-g-e14]: Long non-interactive marketing copy that should be pruned.
+    - textbox \"Email\" [ref=conn-g-e15]: user@example.com
+    - checkbox \"Subscribe\" [checked] [ref=conn-g-e16]
+    - combobox \"Sort\" [ref=conn-g-e17]:
+      - option \"Featured\" [selected] [ref=conn-g-e18]
+    - alert [ref=conn-g-e19]:
       - text: Free shipping over $50";
 
         let compacted = compact_accessibility_tree(tree, &view(&[]));
         assert_eq!(
             compacted,
             "\
-- navigation \"Top\" [ref=t3-g-e3]:
-  - 'link \"Deals: 50% off\" [ref=t3-g-e6] [cursor=pointer]'
-- main [ref=t3-g-e8]:
-  - heading \"Catalog\" [level=1] [ref=t3-g-e9]
-  - search [ref=t3-g-e10]:
-    - searchbox \"Find\" [ref=t3-g-e11]:
+- navigation \"Top\" [ref=conn-g-e3]:
+  - 'link \"Deals: 50% off\" [ref=conn-g-e6] [cursor=pointer]'
+- main [ref=conn-g-e8]:
+  - heading \"Catalog\" [level=1] [ref=conn-g-e9]
+  - search [ref=conn-g-e10]:
+    - searchbox \"Find\" [ref=conn-g-e11]:
       - /placeholder: Search items...
-    - button \"Search\" [ref=t3-g-e12]
-  - textbox \"Email\" [ref=t3-g-e15]: user@example.com
-  - checkbox \"Subscribe\" [checked] [ref=t3-g-e16]
-  - combobox \"Sort\" [ref=t3-g-e17]:
-    - option \"Featured\" [selected] [ref=t3-g-e18]
-  - alert [ref=t3-g-e19]:
+    - button \"Search\" [ref=conn-g-e12]
+  - textbox \"Email\" [ref=conn-g-e15]: user@example.com
+  - checkbox \"Subscribe\" [checked] [ref=conn-g-e16]
+  - combobox \"Sort\" [ref=conn-g-e17]:
+    - option \"Featured\" [selected] [ref=conn-g-e18]
+  - alert [ref=conn-g-e19]:
     - text: Free shipping over $50"
         );
     }
@@ -1051,28 +1051,28 @@ mod tests {
     #[test]
     fn compact_tree_drops_nodes_beside_the_viewport_and_lists_dialogs_first() {
         let tree = "\
-- navigation \"Drawer\" [ref=t3-g-e1] [box=-300,0,280,900]:
-  - link \"Hidden\" [ref=t3-g-e2] [box=-290,10,200,20]
-  - textbox \"Filter\" [ref=t3-g-e11] [box=-290,40,200,20]:
+- navigation \"Drawer\" [ref=conn-g-e1] [box=-300,0,280,900]:
+  - link \"Hidden\" [ref=conn-g-e2] [box=-290,10,200,20]
+  - textbox \"Filter\" [ref=conn-g-e11] [box=-290,40,200,20]:
     - /placeholder: Filter by name
-- main [ref=t3-g-e3] [box=0,0,1280,4000]:
-  - button \"Collapsed\" [ref=t3-g-e4] [box=10,10,0,0]
-  - link \"Below the fold\" [ref=t3-g-e5] [box=10,2400,100,20]
-  - button \"Offstage\" [ref=t3-g-e6] [box=1400,10,100,20]
-  - generic [ref=t3-g-e7] [box=200,100,800,600]:
-    - dialog \"Edit DNS record\" [ref=t3-g-e8] [box=300,150,600,400]:
-      - textbox \"Name\" [ref=t3-g-e9] [box=320,200,200,30]
-      - button \"Save\" [ref=t3-g-e10] [box=320,500,80,30]";
+- main [ref=conn-g-e3] [box=0,0,1280,4000]:
+  - button \"Collapsed\" [ref=conn-g-e4] [box=10,10,0,0]
+  - link \"Below the fold\" [ref=conn-g-e5] [box=10,2400,100,20]
+  - button \"Offstage\" [ref=conn-g-e6] [box=1400,10,100,20]
+  - generic [ref=conn-g-e7] [box=200,100,800,600]:
+    - dialog \"Edit DNS record\" [ref=conn-g-e8] [box=300,150,600,400]:
+      - textbox \"Name\" [ref=conn-g-e9] [box=320,200,200,30]
+      - button \"Save\" [ref=conn-g-e10] [box=320,500,80,30]";
         assert_eq!(
             compact_accessibility_tree(tree, &view(&[])),
             "\
 # Left out: 3 controls beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them.
-- dialog \"Edit DNS record\" [ref=t3-g-e8] [box=300,150,600,400]:
-  - textbox \"Name\" [ref=t3-g-e9] [box=320,200,200,30]
-  - button \"Save\" [ref=t3-g-e10] [box=320,500,80,30]
-- main [ref=t3-g-e3] [box=0,0,1280,4000]:
-  - button \"Collapsed\" [ref=t3-g-e4] [box=10,10,0,0]
-  - link \"Below the fold\" [ref=t3-g-e5] [box=10,2400,100,20]"
+- dialog \"Edit DNS record\" [ref=conn-g-e8] [box=300,150,600,400]:
+  - textbox \"Name\" [ref=conn-g-e9] [box=320,200,200,30]
+  - button \"Save\" [ref=conn-g-e10] [box=320,500,80,30]
+- main [ref=conn-g-e3] [box=0,0,1280,4000]:
+  - button \"Collapsed\" [ref=conn-g-e4] [box=10,10,0,0]
+  - link \"Below the fold\" [ref=conn-g-e5] [box=10,2400,100,20]"
         );
     }
 
@@ -1087,19 +1087,19 @@ mod tests {
     #[test]
     fn compact_tree_keeps_a_wide_tables_edit_column_that_a_scroll_reaches() {
         let tree = "\
-- main [ref=t3-g-e1] [box=0,0,1280,900]:
-  - table \"Users\" [ref=t3-g-e2] [box=0,100,2000,300]:
-    - row \"Ada\" [ref=t3-g-e3] [box=0,140,2000,40]:
-      - cell \"Ada\" [ref=t3-g-e4] [box=0,140,300,40]
-      - cell \"Edit Delete\" [ref=t3-g-e5] [box=1700,140,300,40]:
-        - button \"Edit\" [ref=t3-g-e6] [box=1710,145,80,30]
-        - button \"Delete\" [ref=t3-g-e7] [box=1800,145,80,30]";
+- main [ref=conn-g-e1] [box=0,0,1280,900]:
+  - table \"Users\" [ref=conn-g-e2] [box=0,100,2000,300]:
+    - row \"Ada\" [ref=conn-g-e3] [box=0,140,2000,40]:
+      - cell \"Ada\" [ref=conn-g-e4] [box=0,140,300,40]
+      - cell \"Edit Delete\" [ref=conn-g-e5] [box=1700,140,300,40]:
+        - button \"Edit\" [ref=conn-g-e6] [box=1710,145,80,30]
+        - button \"Delete\" [ref=conn-g-e7] [box=1800,145,80,30]";
         assert_eq!(
-            compact_accessibility_tree(tree, &view(&["t3-g-e5", "t3-g-e6", "t3-g-e7"])),
+            compact_accessibility_tree(tree, &view(&["conn-g-e5", "conn-g-e6", "conn-g-e7"])),
             "\
-- main [ref=t3-g-e1] [box=0,0,1280,900]:
-  - button \"Edit\" [ref=t3-g-e6] [box=1710,145,80,30]
-  - button \"Delete\" [ref=t3-g-e7] [box=1800,145,80,30]"
+- main [ref=conn-g-e1] [box=0,0,1280,900]:
+  - button \"Edit\" [ref=conn-g-e6] [box=1710,145,80,30]
+  - button \"Delete\" [ref=conn-g-e7] [box=1800,145,80,30]"
         );
         // Had no scroll reached them, the tree would say what it left out.
         assert_eq!(
@@ -1112,31 +1112,31 @@ mod tests {
     #[test]
     fn compact_tree_keeps_kanban_columns_a_scroll_reaches_and_drops_a_closed_drawer() {
         let tree = "\
-- navigation \"Menu\" [ref=t3-g-e1] [box=-320,0,300,900]:
-  - link \"Settings\" [ref=t3-g-e2] [box=-310,10,200,20]
-- main [ref=t3-g-e3] [box=0,0,1280,900]:
-  - heading \"Board\" [level=1] [ref=t3-g-e4] [box=10,10,200,30]
-  - generic [ref=t3-g-e5] [box=0,60,1280,800]:
-    - region \"To do\" [ref=t3-g-e6] [box=10,60,300,800]:
-      - button \"Add card\" [ref=t3-g-e7] [box=20,70,100,30]
-    - region \"Done\" [ref=t3-g-e8] [box=1450,60,300,800]:
-      - heading \"Done\" [level=2] [ref=t3-g-e9] [box=1460,70,100,30]
-      - button \"Ship it\" [ref=t3-g-e10] [box=1460,110,100,30]
-    - region \"Archive\" [ref=t3-g-e11] [box=1800,60,300,800]:
-      - button \"Restore\" [ref=t3-g-e12] [box=1810,110,100,30]";
+- navigation \"Menu\" [ref=conn-g-e1] [box=-320,0,300,900]:
+  - link \"Settings\" [ref=conn-g-e2] [box=-310,10,200,20]
+- main [ref=conn-g-e3] [box=0,0,1280,900]:
+  - heading \"Board\" [level=1] [ref=conn-g-e4] [box=10,10,200,30]
+  - generic [ref=conn-g-e5] [box=0,60,1280,800]:
+    - region \"To do\" [ref=conn-g-e6] [box=10,60,300,800]:
+      - button \"Add card\" [ref=conn-g-e7] [box=20,70,100,30]
+    - region \"Done\" [ref=conn-g-e8] [box=1450,60,300,800]:
+      - heading \"Done\" [level=2] [ref=conn-g-e9] [box=1460,70,100,30]
+      - button \"Ship it\" [ref=conn-g-e10] [box=1460,110,100,30]
+    - region \"Archive\" [ref=conn-g-e11] [box=1800,60,300,800]:
+      - button \"Restore\" [ref=conn-g-e12] [box=1810,110,100,30]";
         assert_eq!(
             compact_accessibility_tree(
                 tree,
-                &view(&["t3-g-e8", "t3-g-e9", "t3-g-e10", "t3-g-e11", "t3-g-e12"])
+                &view(&["conn-g-e8", "conn-g-e9", "conn-g-e10", "conn-g-e11", "conn-g-e12"])
             ),
             "\
 # Left out: 1 control beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them.
-- main [ref=t3-g-e3] [box=0,0,1280,900]:
-  - heading \"Board\" [level=1] [ref=t3-g-e4] [box=10,10,200,30]
-  - button \"Add card\" [ref=t3-g-e7] [box=20,70,100,30]
-  - heading \"Done\" [level=2] [ref=t3-g-e9] [box=1460,70,100,30]
-  - button \"Ship it\" [ref=t3-g-e10] [box=1460,110,100,30]
-  - button \"Restore\" [ref=t3-g-e12] [box=1810,110,100,30]"
+- main [ref=conn-g-e3] [box=0,0,1280,900]:
+  - heading \"Board\" [level=1] [ref=conn-g-e4] [box=10,10,200,30]
+  - button \"Add card\" [ref=conn-g-e7] [box=20,70,100,30]
+  - heading \"Done\" [level=2] [ref=conn-g-e9] [box=1460,70,100,30]
+  - button \"Ship it\" [ref=conn-g-e10] [box=1460,110,100,30]
+  - button \"Restore\" [ref=conn-g-e12] [box=1810,110,100,30]"
         );
     }
 }

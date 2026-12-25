@@ -301,8 +301,8 @@ pub const CREDENTIAL_FILL_SOURCE: &str = r"(() => {
   const dispatch = EventTarget.prototype.dispatchEvent;
   const InputEventOf = InputEvent;
   const EventOf = Event;
-  const filledMark = Symbol.for('t3code.credentialFilled');
-  const LOCK = '__t3codeCredentialLocked';
+  const filledMark = Symbol.for('conn.credentialFilled');
+  const LOCK = '__connCredentialLocked';
   const MAX_SHADOW_ROOTS = 64;
 
   const isInput = (el) => {
@@ -464,7 +464,7 @@ pub enum BrowserMessage {
         target: FillTarget,
         /// The credential.
         value: RendererSecret,
-        /// Make `window.__t3codeCredentialLocked` a fixed `true` before writing.
+        /// Make `window.__connCredentialLocked` a fixed `true` before writing.
         lock: bool,
     },
 }
@@ -1132,8 +1132,8 @@ mod tests {
             !source.contains(".push("),
             "no page-replaceable Array methods"
         );
-        assert!(source.contains("'__t3codeCredentialLocked'"));
-        assert!(source.contains("Symbol.for('t3code.credentialFilled')"));
+        assert!(source.contains("'__connCredentialLocked'"));
+        assert!(source.contains("Symbol.for('conn.credentialFilled')"));
         for code in [
             "filled",
             "origin_mismatch",

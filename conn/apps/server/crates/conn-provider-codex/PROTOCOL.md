@@ -64,7 +64,7 @@ In a container, Codex reaches models through whatever the inherited environment 
 ## Handshake
 
 1. `initialize` with
-   `{"clientInfo": {"name": "T3 Code", "title": "T3 Code", "version": <server version>},
+   `{"clientInfo": {"name": "Conn", "title": "Conn", "version": <server version>},
    "capabilities": {"experimentalApi": true, "optOutNotificationMethods":
    ["turn/diff/updated"], "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes":
    ["text/html;profile=mcp-app"]}}}}`. The result carries `userAgent`

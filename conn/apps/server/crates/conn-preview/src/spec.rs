@@ -36,7 +36,7 @@ pub(crate) struct Scripts {
     pub credential_prepare: String,
     #[serde(rename = "credentialInsert")]
     pub credential_insert: String,
-    /// `credentialFieldExpression` with `"__T3_FIELD__"` and `"__T3_SELECTOR__"` to fill in.
+    /// `credentialFieldExpression` with `"__CONN_FIELD__"` and `"__CONN_SELECTOR__"` to fill in.
     #[serde(rename = "credentialField")]
     pub credential_field: String,
     pub dotted: String,

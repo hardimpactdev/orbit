@@ -759,7 +759,7 @@ mod unit_tests {
                         json!({"result": {"value": []}})
                     }
                 }
-                "Runtime.evaluate" if expression.contains("__t3codeCredentialLocked") => {
+                "Runtime.evaluate" if expression.contains("__connCredentialLocked") => {
                     json!({"result": {"value": false}})
                 }
                 "Runtime.evaluate" if expression == "document.title" => {
