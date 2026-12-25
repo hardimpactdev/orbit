@@ -1802,7 +1802,7 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
         assert_eq!(shown["data"]["status"], "waiting_for_review", "{shown}");
         assert_eq!(shown["data"]["needs_attention"], json!(false), "{shown}");
         assert_eq!(github.lock().unwrap().ready_calls, 1);
-        assert_eq!(github.lock().unwrap().enqueue_calls, 1);
+        assert_eq!(github.lock().unwrap().enqueues, vec![61]);
     })
     .await;
 }
