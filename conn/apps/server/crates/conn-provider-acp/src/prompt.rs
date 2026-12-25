@@ -85,7 +85,11 @@ mod tests {
                     state(&case["state"]),
                     previous
                 ),
-                case["text"].as_str().unwrap(),
+                // The recording has the fallback's variables under T3's names.
+                case["text"]
+                    .as_str()
+                    .unwrap()
+                    .replace("T3_ACP_MCP_", "CONN_ACP_MCP_"),
                 "prompt {case}"
             );
         }

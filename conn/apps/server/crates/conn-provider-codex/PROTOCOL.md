@@ -28,7 +28,7 @@ with `id` and no `method` is a response.
 
 - **Executable:** `CodexSettings.binaryPath`, default `codex` on PATH, `~` expanded.
 - **argv:** `app-server -c thread_unload_delay_secs=0 <launch args>`. The launch args come from
-  `T3CODE_CODEX_LAUNCH_ARGS` or else `CodexSettings.launchArgs`, split like a shell.
+  `CONN_CODEX_LAUNCH_ARGS` or else `CodexSettings.launchArgs`, split like a shell.
 - **Environment:** the host environment, plus the instance's own entries, then:
   - `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=T3 Code`, so the backend gives the same model catalog
     it gives T3 (the instance env can override it)
@@ -42,18 +42,18 @@ with `id` and no `method` is a response.
 - **Stop:** stdin closed, SIGTERM to the process group, SIGKILL after 2 s. Same here.
 - **Linux agent scope (same here, `conn_provider_support::agent_scope`):** on Linux, with
   `XDG_RUNTIME_DIR` set, `systemd-run` and `systemctl` on PATH, and a probe `systemd-run
-  --user --scope --quiet --collect --slice=app-t3code-agents.slice
+  --user --scope --quiet --collect --slice=app-conn-agents.slice
   --property=TimeoutStopSec=10s --property=Delegate=yes [--property=OOMPolicy=stop] -- true`
   succeeding, the app-server starts as `/bin/sh -c '<raise oom_score_adj to 300>; :
-  "${XDG_RUNTIME_DIR:=$1}"; export XDG_RUNTIME_DIR; shift; exec "$@"' t3-agent <runtime dir>
-  <systemd-run> --user --scope --quiet --slice=app-t3code-agents-<sha256(stateDir)[:12]>.slice
-  --unit=t3code-codex-<8 hex>.scope --property=TimeoutStopSec=10s --property=Delegate=yes
+  "${XDG_RUNTIME_DIR:=$1}"; export XDG_RUNTIME_DIR; shift; exec "$@"' conn-agent <runtime dir>
+  <systemd-run> --user --scope --quiet --slice=app-conn-agents-<sha256(stateDir)[:12]>.slice
+  --unit=conn-codex-<8 hex>.scope --property=TimeoutStopSec=10s --property=Delegate=yes
   --property=OOMPolicy=continue --collect -- <codex> app-server ...` (shared process: it
   keeps running after a tool's OOM kill, and no thread owns its result; `OOMPolicy` is left
   out on systemd before 253). Before the first scope the server stops a populated leftover
-  slice, and sets `MemoryHigh`/`MemoryMax` on `app-t3code-agents.slice` and `CPUWeight=10
-  IOWeight=10 TasksMax=25%` on `app-t3code.slice`. Without systemd it still wraps the command
-  in `/bin/sh -c '<oom score>; exec "$@"' t3-agent <codex> ...`. On macOS it does nothing.
+  slice, and sets `MemoryHigh`/`MemoryMax` on `app-conn-agents.slice` and `CPUWeight=10
+  IOWeight=10 TasksMax=25%` on `app-conn.slice`. Without systemd it still wraps the command
+  in `/bin/sh -c '<oom score>; exec "$@"' conn-agent <codex> ...`. On macOS it does nothing.
   After the app-server exits, the scope is stopped to reap what it left. One difference: T3
   passes the launching thread, so on systemd before 253 a Codex OOM kill fails that thread's
   turn as out of memory; here the shared scope names no thread.
@@ -105,7 +105,7 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
     model, else the model family's own override (`gpt-6-astra` and Bedrock's
     `openai.gpt-6-astra`: `medium`; not variants such as `gpt-6-astra-mini`); left out when none.
     Without it Codex would use config.toml's effort, which the model may reject (T3 #45953)
-  - `shell_environment_policy.set.T3CODE_THREAD_ID: <app thread id>`
+  - `shell_environment_policy.set.CONN_THREAD_ID: <app thread id>`
   - with T3 MCP: `mcp_servers.conn` and `mcp_servers.conn-direct` (URL, bearer header,
     65-minute tool timeout)
 

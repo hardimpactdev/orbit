@@ -4,7 +4,7 @@
 //! It plays the server: it starts the agent scope as `conn-server serve` does, then starts an
 //! "agent" (`/bin/sh`) through `Process::spawn_scoped`, as the providers do. The agent prints
 //! its cgroup and OOM score, then a pipe in it grows to `<MiB>` of memory. Run it in a system
-//! unit with `OOMPolicy=stop`, as `t3.service` runs the server, and a `MemoryMax` below the
+//! unit with `OOMPolicy=stop`, as `conn-server.service` runs the server, and a `MemoryMax` below the
 //! hog:
 //!
 //! ```sh
@@ -13,7 +13,7 @@
 //!   --setenv=AGENT_SLICE_MAX=400M target/debug/examples/agent_scope_live /tmp/state 1500
 //! ```
 //!
-//! With scopes on, the agent runs in `app-t3code-agents-<hash>.slice`, the kernel kills it
+//! With scopes on, the agent runs in `app-conn-agents-<hash>.slice`, the kernel kills it
 //! there, the thread reads as OOM-killed, and the example exits 0. Without
 //! `XDG_RUNTIME_DIR` the agent runs in the unit, its OOM kill stops the whole unit, and this
 //! process dies with it: the bug the scopes fix. `AGENT_SLICE_MAX` lowers the agents slice's
@@ -51,7 +51,7 @@ async fn main() {
                 "--user",
                 "set-property",
                 "--runtime",
-                "app-t3code-agents.slice",
+                "app-conn-agents.slice",
                 &format!("MemoryMax={max}"),
             ])
             .status()

@@ -37,7 +37,7 @@ fn is_skipped_watch_dir(name: &std::ffi::OsStr) -> bool {
                 | "node_modules"
                 | "target"
                 | "vendor"
-                | ".t3"
+                | ".conn"
                 | ".cache"
                 | ".venv"
                 | ".next"

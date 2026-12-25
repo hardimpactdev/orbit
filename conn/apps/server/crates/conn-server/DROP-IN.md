@@ -218,9 +218,8 @@ What the desktop still needs before it can run the Conn Server (not done, not tr
 | `t3 environment link-orbit <gateway-environment-id> [--access --gateway-url]` | Retired in 2B-7: the command is gone and answers as an unknown command (nonzero exit). `src/orbit_link.rs` keeps only the Hub/Gateway client. `link`, `list` and `unlink` not built. Orbit does not call them |
 | `up`, `status`, `connect`, `service`, `update`, `install`, `doctor`, `policy`, `theme`, `trace`, `triage`, `browser`, `app` | Not built; none is used by Orbit or the desktop                                                                                          |
 
-Environment read: `T3CODE_HOME`, `T3CODE_PORT`, `T3CODE_HOST`, `T3CODE_MODE`,
-`T3CODE_BOOTSTRAP_FD`; `CONN_SERVER_HOME` (the spike's) names a state directory when no
-home is given. With no `--host` the Conn Server binds `127.0.0.1` (the T3 server binds every
+Environment read: `CONN_HOME` (default `~/.conn`), `CONN_PORT` and `CONN_HOST`; T3's
+`T3CODE_*` names and `~/.t3` are not read. With no `--host` the Conn Server binds `127.0.0.1` (the T3 server binds every
 interface in web mode); with no `--port` it takes the first free port from 3773, as T3 does.
 
 ## 4. Auth decisions
@@ -245,7 +244,7 @@ interface in web mode); with no `--port` it takes the first free port from 3773,
   `EnvironmentAuthorizationError` with the legacy parent scope. The methods registered before
   this track still check none (the integrator should put the check in the method table).
 
-## 5. State under `T3CODE_HOME`
+## 5. State under `CONN_HOME`
 
 The Conn Server keeps state in `<home>/userdata`, as the T3 server does, so one home serves
 either server, never both at once.

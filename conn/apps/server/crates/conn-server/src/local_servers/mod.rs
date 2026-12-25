@@ -8,10 +8,10 @@
 //!
 //! Listeners: `/proc/net/tcp{,6}` and a bounded fd walk on Linux, else `lsof`. Owners: a
 //! terminal's process tree while it runs a command (T3 registers it from its subprocess poll;
-//! here it is read from the process table at the scan), or `T3CODE_THREAD_ID` in the
+//! here it is read from the process table at the scan), or `CONN_THREAD_ID` in the
 //! listener's launch environment (`/proc/<pid>/environ`, or `ps -E` on macOS). Only owned
 //! listeners are listed without a request; configured URLs get one GET without redirects.
-//! Windows is not served. `T3CODE_PORT_DISCOVERY=0` turns listener discovery off.
+//! Windows is not served. `CONN_PORT_DISCOVERY=0` turns listener discovery off.
 
 pub mod parse;
 
@@ -244,7 +244,7 @@ enum RunError {
 
 impl LocalServers {
     pub fn new(terminals: TerminalShells, foreground: Foreground) -> Self {
-        let discovery = std::env::var("T3CODE_PORT_DISCOVERY").as_deref() != Ok("0");
+        let discovery = std::env::var("CONN_PORT_DISCOVERY").as_deref() != Ok("0");
         Self::build(terminals, foreground, Arc::new(HostSystem), discovery)
     }
 
@@ -1124,7 +1124,7 @@ pub(crate) mod fixture {
         pub listeners: Vec<(u16, String)>,
         /// Socket owners the fd walk can see.
         pub owners: SocketOwners,
-        /// Each pid's launch thread (`T3CODE_THREAD_ID`); a pid not here has none.
+        /// Each pid's launch thread (`CONN_THREAD_ID`); a pid not here has none.
         pub threads: HashMap<i64, String>,
         /// The process table: (pid, ppid).
         pub processes: Vec<(i64, i64)>,

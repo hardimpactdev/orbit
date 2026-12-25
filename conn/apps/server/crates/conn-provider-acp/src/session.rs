@@ -4963,12 +4963,9 @@ pub(crate) fn apply_thread_environment(
         return;
     };
     for (name, value) in [
-        ("T3CODE_THREAD_ID", thread_id),
-        ("T3_ACP_MCP_NODE", command),
-        ("T3_ACP_MCP_ENDPOINT", server.url.as_str()),
-        ("T3_ACP_MCP_AUTHORIZATION", auth),
-        // The stdio bridge prefers this one: a persisted MCP entry from another thread can
-        // still carry its own `T3_ACP_MCP_AUTHORIZATION`, but never this name.
+        ("CONN_THREAD_ID", thread_id),
+        ("CONN_ACP_MCP_NODE", command),
+        ("CONN_ACP_MCP_ENDPOINT", server.url.as_str()),
         ("CONN_ACP_MCP_AUTHORIZATION", auth),
     ] {
         env.retain(|(k, _)| k != name);
@@ -5036,12 +5033,12 @@ fn mcp_entries(
                 // T3 sets it so an Electron executable runs as Node; this server's
                 // binary ignores it. Kept so the agent sees T3's environment list.
                 env("ELECTRON_RUN_AS_NODE", "1".into()),
-                env("T3_ACP_MCP_ENDPOINT", server.url.clone()),
+                env("CONN_ACP_MCP_ENDPOINT", server.url.clone()),
             ];
             // Without it the bridge reads `CONN_ACP_MCP_AUTHORIZATION` from the agent's own
             // environment (`apply_thread_environment`).
             if !flavor.mcp_credential_from_process_env {
-                vars.push(env("T3_ACP_MCP_AUTHORIZATION", authorization));
+                vars.push(env("CONN_ACP_MCP_AUTHORIZATION", authorization));
             }
             obj()
                 .with("name", server.name.clone())
@@ -7071,8 +7068,8 @@ mod mcp_tests {
                 entry,
                 json!({"name": "conn", "command": "/bin/conn-server", "args": ["acp-mcp-bridge"], "env": [
                     {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
-                    {"name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"},
-                    {"name": "T3_ACP_MCP_AUTHORIZATION", "value": "Bearer t"}
+                    {"name": "CONN_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"},
+                    {"name": "CONN_ACP_MCP_AUTHORIZATION", "value": "Bearer t"}
                 ]})
             );
         }
@@ -7111,16 +7108,16 @@ mod mcp_tests {
                 json!({"name": "conn", "command": "/bin/conn-server", "args": ["acp-mcp-bridge"],
                 "env": [
                     {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
-                    {"name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"}
+                    {"name": "CONN_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"}
                 ]})
             );
         }
     }
 
-    /// The agent's process carries the thread's bearer under both names: `acp-mcp-call`
-    /// reads T3's, the stdio bridge prefers Conn's.
+    /// The agent's process carries the thread's own bearer, in place of any inherited one, for
+    /// `acp-mcp-call` and the stdio bridge.
     #[test]
-    fn thread_environment_carries_both_credential_names() {
+    fn thread_environment_carries_the_threads_credential() {
         let server = conn_provider::McpServer {
             desktop: Default::default(),
             device_tools: false,
@@ -7148,9 +7145,8 @@ mod mcp_tests {
                 .collect()
         };
         assert_eq!(get("CONN_ACP_MCP_AUTHORIZATION"), ["Bearer own"]);
-        assert_eq!(get("T3_ACP_MCP_AUTHORIZATION"), ["Bearer own"]);
-        assert_eq!(get("T3_ACP_MCP_ENDPOINT"), ["http://127.0.0.1:1/mcp"]);
-        assert_eq!(get("T3CODE_THREAD_ID"), ["thread-1"]);
+        assert_eq!(get("CONN_ACP_MCP_ENDPOINT"), ["http://127.0.0.1:1/mcp"]);
+        assert_eq!(get("CONN_THREAD_ID"), ["thread-1"]);
         assert_eq!(get("PATH"), ["/bin"]);
     }
 }

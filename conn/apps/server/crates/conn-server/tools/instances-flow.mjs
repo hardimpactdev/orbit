@@ -6,7 +6,7 @@
 //
 //   node crates/conn-server/tools/instances-flow.mjs <conn-server>
 //
-// Sealed: a temp T3CODE_HOME and HOME, only the shell variables node needs (no ANTHROPIC_*,
+// Sealed: a temp CONN_HOME and HOME, only the shell variables node needs (no ANTHROPIC_*,
 // CLAUDE_*, OPENAI_*, CODEX_* reach the server), the Claude status probe off. Needs `npm ci`
 // in helpers/sdk-host (Claude runs through the SDK host). Exit 0 when every check passes.
 import * as NodeChildProcess from "node:child_process";
@@ -38,7 +38,7 @@ const port = await freePort();
 const root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-instances-")));
 const env = {
   ...sealedNodeEnv(root),
-  T3CODE_HOME: NodePath.join(root, ".t3"),
+  CONN_HOME: NodePath.join(root, ".conn"),
   CONN_CLAUDE_STATUS_PROBE: "off",
   // Codex is probed here: the default instance is off, and codexWork's stub answers the probe.
   CONN_CODEX_STATUS_PROBE: "on",
@@ -139,9 +139,9 @@ const codexWork = codexStub("codex-work");
 
 // Files Orbit writes before the first start. The default instances are off, so no real CLI
 // can run; the sensitive value moves to the secret store at start, as in T3.
-NodeFS.mkdirSync(NodePath.join(env.T3CODE_HOME, "userdata"), { recursive: true });
+NodeFS.mkdirSync(NodePath.join(env.CONN_HOME, "userdata"), { recursive: true });
 NodeFS.writeFileSync(
-  NodePath.join(env.T3CODE_HOME, "userdata", "settings.json"),
+  NodePath.join(env.CONN_HOME, "userdata", "settings.json"),
   JSON.stringify({
     providerInstances: {
       claudeAgent: { driver: "claudeAgent", enabled: false },

@@ -45,7 +45,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     stdio: server.name === "conn" && server.command === "/conn-server" &&
       server.args.join(" ") === "acp-mcp-bridge" && !server.type,
     eager: params._meta?.antigravity?.eagerMcpServers,
-    hasBearer: server.env.some(e => e.name === "T3_ACP_MCP_AUTHORIZATION" &&
+    hasBearer: server.env.some(e => e.name === "CONN_ACP_MCP_AUTHORIZATION" &&
       e.value === "Bearer synthetic-thread"),
     leakedThread: agy && line.includes("synthetic-thread"),
     leakedRouter: line.includes("synthetic-router")

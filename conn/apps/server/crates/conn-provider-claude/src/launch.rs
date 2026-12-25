@@ -41,7 +41,7 @@ pub const REMOVED_ENV: &[&str] = &[
 ];
 
 /// `PortScanner.AGENT_THREAD_ENV`: jobs the agent starts inherit the thread id.
-pub const AGENT_THREAD_ENV: &str = "T3CODE_THREAD_ID";
+pub const AGENT_THREAD_ENV: &str = "CONN_THREAD_ID";
 
 /// The Claude instance's settings that shape a query (`ClaudeSettings` in contracts).
 #[derive(Clone, Debug)]
@@ -791,7 +791,7 @@ pub fn query_options(
 }
 
 /// The CLI's environment (`options.env`), from the host's: T3's changes in order, then
-/// `T3CODE_THREAD_ID`. `settings_entrypoint` is `env.CLAUDE_CODE_ENTRYPOINT` from Claude's user
+/// `CONN_THREAD_ID`. `settings_entrypoint` is `env.CLAUDE_CODE_ENTRYPOINT` from Claude's user
 /// or managed settings, which wins over `conn` (`mergeClaudeProcessEnvironment`).
 pub fn query_env(
     config: &ClaudeConfig,
@@ -1082,7 +1082,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(args.len(), 4);
         assert_eq!(args[0], "-c");
-        assert_eq!(args[2], "t3-agent");
+        assert_eq!(args[2], "conn-agent");
         assert_eq!(args[3], "/usr/bin/true");
 
         let mut script = json!({"pathToClaudeCodeExecutable": "/x/cli.mjs", "env": {}});

@@ -151,11 +151,11 @@ pub fn clear() {
 }
 
 fn start_marker(name: &str) -> String {
-    format!("__T3CODE_ENV_{name}_START__")
+    format!("__CONN_ENV_{name}_START__")
 }
 
 fn end_marker(name: &str) -> String {
-    format!("__T3CODE_ENV_{name}_END__")
+    format!("__CONN_ENV_{name}_END__")
 }
 
 /// Shells whose DEBUG trap could echo each command (`DEBUG_TRAP_SHELLS`).
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn extracts_between_the_markers() {
-        let output = "motd line\n__T3CODE_ENV_PATH_START__\n/opt/bin:/usr/bin\n__T3CODE_ENV_PATH_END__\n__T3CODE_ENV___MISE_DIFF_START__\n__T3CODE_ENV___MISE_DIFF_END__\n";
+        let output = "motd line\n__CONN_ENV_PATH_START__\n/opt/bin:/usr/bin\n__CONN_ENV_PATH_END__\n__CONN_ENV___MISE_DIFF_START__\n__CONN_ENV___MISE_DIFF_END__\n";
         assert_eq!(extract(output), [("PATH", "/opt/bin:/usr/bin".to_owned())]);
         assert_eq!(extract("no markers"), []);
     }
@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(
             capture_command("/bin/zsh").as_deref(),
             Some(
-                "printf '%s\\n' '__T3CODE_ENV_PATH_START__'; printenv PATH || true; printf '%s\\n' '__T3CODE_ENV_PATH_END__'; printf '%s\\n' '__T3CODE_ENV___MISE_DIFF_START__'; printenv __MISE_DIFF || true; printf '%s\\n' '__T3CODE_ENV___MISE_DIFF_END__'; printf '%s\\n' '__T3CODE_ENV_JAVA_HOME_START__'; printenv JAVA_HOME || true; printf '%s\\n' '__T3CODE_ENV_JAVA_HOME_END__'"
+                "printf '%s\\n' '__CONN_ENV_PATH_START__'; printenv PATH || true; printf '%s\\n' '__CONN_ENV_PATH_END__'; printf '%s\\n' '__CONN_ENV___MISE_DIFF_START__'; printenv __MISE_DIFF || true; printf '%s\\n' '__CONN_ENV___MISE_DIFF_END__'; printf '%s\\n' '__CONN_ENV_JAVA_HOME_START__'; printenv JAVA_HOME || true; printf '%s\\n' '__CONN_ENV_JAVA_HOME_END__'"
             )
         );
         assert!(

@@ -10,7 +10,6 @@ fn acp_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_conn-server"));
     command
         .env_remove("CONN_ACP_MCP_AUTHORIZATION")
-        .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("CONN_ACP_MCP_UDS")
         .env_remove("CONN_MCP_UDS");
     command
@@ -99,14 +98,12 @@ fn relays_lines_with_t3s_headers_and_stays_small() {
     let mut child = acp_command()
         .arg("acp-mcp-bridge")
         .env_remove("HOME")
-        .env_remove("T3CODE_HOME")
-        .env_remove("CONN_SERVER_HOME")
+        .env_remove("CONN_HOME")
         .env(
-            "T3_ACP_MCP_ENDPOINT",
+            "CONN_ACP_MCP_ENDPOINT",
             format!("http://127.0.0.1:{port}/mcp"),
         )
-        // A persisted entry of another thread can still carry T3's name; the owning
-        // process's own credential wins.
+        // An entry agy persisted before the rename can carry another thread's credential.
         .env("T3_ACP_MCP_AUTHORIZATION", "Bearer foreign")
         .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")
         .stdin(Stdio::piped())
@@ -201,64 +198,47 @@ fn relays_lines_with_t3s_headers_and_stays_small() {
 }
 
 #[test]
-fn one_shot_prefers_the_thread_credential_and_ends_its_session() {
-    let conn = format!("Bearer {}", conn_support::uuid_v4());
-    let legacy = format!("Bearer {}", conn_support::uuid_v4());
-    let conn = conn.as_str();
-    let legacy = legacy.as_str();
-    for (conn, legacy, expected) in [
-        (Some(conn), None, conn),
-        (Some(conn), Some(legacy), conn),
-        (None, Some(legacy), legacy),
-        (Some(""), Some(legacy), legacy),
-        (Some(" \t "), Some(legacy), legacy),
-    ] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        serve(listener, seen.clone());
-        let mut command = acp_command();
-        if let Some(value) = conn {
-            command.env("CONN_ACP_MCP_AUTHORIZATION", value);
-        }
-        if let Some(value) = legacy {
-            command.env("T3_ACP_MCP_AUTHORIZATION", value);
-        }
-        let mut child = command
-            .args(["acp-mcp-call", "fixture", "-"])
-            .env("T3_ACP_MCP_ENDPOINT", endpoint)
-            .stderr(Stdio::piped())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(br#"{"thread":"one"}"#)
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.stderr.is_empty());
-        assert!(out.status.success());
-        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(
-            result["content"],
-            serde_json::json!([{"type":"text","text":"status"}])
-        );
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 4);
-        let header = format!("authorization: {expected}");
-        for msg in seen.iter() {
-            let mut auth = msg
-                .lines()
-                .filter(|line| line.starts_with("authorization:"));
-            assert!(auth.next() == Some(header.as_str()) && auth.next().is_none());
-        }
-        assert!(seen[0].contains("conn-acp-cli"));
-        assert!(seen[2].contains(r#""arguments":{"thread":"one"}"#));
-        assert!(seen[3].starts_with("DELETE /mcp"));
+fn one_shot_uses_the_thread_credential_and_ends_its_session() {
+    let own = format!("Bearer {}", conn_support::uuid_v4());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    serve(listener, seen.clone());
+    let mut child = acp_command()
+        .args(["acp-mcp-call", "fixture", "-"])
+        .env("CONN_ACP_MCP_ENDPOINT", endpoint)
+        .env("CONN_ACP_MCP_AUTHORIZATION", &own)
+        .stderr(Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"thread":"one"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.stderr.is_empty());
+    assert!(out.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result["content"],
+        serde_json::json!([{"type":"text","text":"status"}])
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    let header = format!("authorization: {own}");
+    for msg in seen.iter() {
+        let mut auth = msg
+            .lines()
+            .filter(|line| line.starts_with("authorization:"));
+        assert!(auth.next() == Some(header.as_str()) && auth.next().is_none());
     }
+    assert!(seen[0].contains("conn-acp-cli"));
+    assert!(seen[2].contains(r#""arguments":{"thread":"one"}"#));
+    assert!(seen[3].starts_with("DELETE /mcp"));
 }
 
 #[test]
@@ -269,7 +249,7 @@ fn one_shot_redacts_a_credential_echoed_in_a_tool_error() {
     let secret = conn_support::uuid_v4();
     let out = acp_command()
         .args(["acp-mcp-call", "echo_tool_error", "{}"])
-        .env("T3_ACP_MCP_ENDPOINT", endpoint)
+        .env("CONN_ACP_MCP_ENDPOINT", endpoint)
         .env("CONN_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}"))
         .output()
         .unwrap();
@@ -296,7 +276,7 @@ fn one_shot_redacts_a_credential_echoed_in_an_rpc_error() {
     let secret = conn_support::uuid_v4();
     let out = acp_command()
         .args(["acp-mcp-call", "echo_error", "{}"])
-        .env("T3_ACP_MCP_ENDPOINT", endpoint)
+        .env("CONN_ACP_MCP_ENDPOINT", endpoint)
         .env("CONN_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}"))
         .output()
         .unwrap();
@@ -315,7 +295,7 @@ fn one_shot_refuses_missing_or_malformed_credentials_before_connecting() {
     command
         .args(["acp-mcp-call", "fixture", "{}"])
         .env(
-            "T3_ACP_MCP_ENDPOINT",
+            "CONN_ACP_MCP_ENDPOINT",
             format!("http://{}/mcp", listener.local_addr().unwrap()),
         )
         .stdout(Stdio::piped())
@@ -361,11 +341,15 @@ fn one_shot_refuses_missing_or_malformed_credentials_before_connecting() {
         assert!(!error.contains(&secret) && !error.contains(&foreign));
     };
     refuse(&mut command);
-    command.env("T3_ACP_MCP_AUTHORIZATION", " \t");
+    command.env("CONN_ACP_MCP_AUTHORIZATION", " \t");
     refuse(&mut command);
-    command.env("T3_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}\n"));
+    command.env("CONN_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}\n"));
     refuse(&mut command);
-    command.env("T3_ACP_MCP_AUTHORIZATION", format!("Bearer {foreign}"));
+    // T3's name is not read, alone or beside a malformed credential.
+    command
+        .env_remove("CONN_ACP_MCP_AUTHORIZATION")
+        .env("T3_ACP_MCP_AUTHORIZATION", format!("Bearer {foreign}"));
+    refuse(&mut command);
     for suffix in ["\r\nInjected: value", "\r", "\n", "\u{7f}", "\u{1}"] {
         command.env(
             "CONN_ACP_MCP_AUTHORIZATION",
@@ -481,7 +465,7 @@ fn uds_multiplexed_bridge_concurrent_and_faster_than_http() {
     let mut uds_child = acp_command()
         .arg("acp-mcp-bridge")
         .env(
-            "T3_ACP_MCP_ENDPOINT",
+            "CONN_ACP_MCP_ENDPOINT",
             format!("http://127.0.0.1:{http_port}/mcp"),
         )
         .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")
@@ -567,7 +551,7 @@ fn uds_multiplexed_bridge_concurrent_and_faster_than_http() {
     let mut http_child = acp_command()
         .arg("acp-mcp-bridge")
         .env(
-            "T3_ACP_MCP_ENDPOINT",
+            "CONN_ACP_MCP_ENDPOINT",
             format!("http://127.0.0.1:{http_port}/mcp"),
         )
         .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")
@@ -699,7 +683,7 @@ fn uds_disconnect_after_send_returns_error_without_http_replay() {
     let mut child = acp_command()
         .arg("acp-mcp-bridge")
         .env(
-            "T3_ACP_MCP_ENDPOINT",
+            "CONN_ACP_MCP_ENDPOINT",
             format!("http://127.0.0.1:{http_port}/mcp"),
         )
         .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")

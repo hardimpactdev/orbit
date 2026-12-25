@@ -2,7 +2,7 @@
 //!
 //! Gated on `CONN_SERVER_BIN` (spawns an isolated `conn-server` in a temp directory) or
 //! `CONN_FFI_PAIRING_URL` (connects to an already-running disposable `conn-server` such as one
-//! started via `scripts/dev-server.sh start`). Never touches `~/.t3`.
+//! started via `scripts/dev-server.sh start`). Never touches `~/.conn`.
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;

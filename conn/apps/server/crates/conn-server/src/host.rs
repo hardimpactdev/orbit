@@ -1814,7 +1814,7 @@ mod tests {
             .settings
             .update(
                 script(
-                    "printf '%s\\n' \"$T3CODE_PROJECT_ROOT\" > setup-ran.txt; printf 'INSTALLED-%s\\n' ok",
+                    "printf '%s\\n' \"$CONN_PROJECT_ROOT\" > setup-ran.txt; printf 'INSTALLED-%s\\n' ok",
                     true,
                 ),
                 None,

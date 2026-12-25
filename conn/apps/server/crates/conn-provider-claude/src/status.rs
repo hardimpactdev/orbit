@@ -146,7 +146,7 @@ fn probe_environment(env: &[(String, String)]) -> Vec<(String, String)> {
 /// `resolveProviderProbeTimeoutMs("claude", …)`: an override only lengthens a timeout.
 fn probe_timeout(default: Duration, environment: &[(String, String)]) -> Duration {
     let default_ms = u64::try_from(default.as_millis()).unwrap_or(u64::MAX);
-    get(environment, "T3CODE_CLAUDE_PROBE_TIMEOUT_MS")
+    get(environment, "CONN_CLAUDE_PROBE_TIMEOUT_MS")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|ms| *ms > default_ms && *ms <= 2_147_483_647)
         .map_or(default, Duration::from_millis)

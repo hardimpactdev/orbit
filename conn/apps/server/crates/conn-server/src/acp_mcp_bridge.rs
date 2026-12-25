@@ -2,10 +2,9 @@
 //! tools, relaying each JSON-RPC line to this server's `/mcp` over HTTP, as the T3 server's
 //! `runAcpMcpStdioBridge` (`apps/server/src/mcp/AcpMcpStdioBridge.ts`) does.
 //!
-//! - The endpoint comes from `T3_ACP_MCP_ENDPOINT`. The `Authorization` value comes from
-//!   `CONN_ACP_MCP_AUTHORIZATION`, else `T3_ACP_MCP_AUTHORIZATION`; the credential is never on
-//!   the command line. Conn's name wins because the agent's process sets it for its own thread,
-//!   while an MCP entry that agy persisted for another thread can still carry T3's name.
+//! - The endpoint comes from `CONN_ACP_MCP_ENDPOINT`. The `Authorization` value comes from
+//!   `CONN_ACP_MCP_AUTHORIZATION`; the credential is never on the command line. The agent's
+//!   process sets it for its own thread, and an MCP entry that agy persists never carries it.
 //! - Lines are relayed verbatim. `initialize` and `notifications/initialized` go in order;
 //!   other messages wait for a handshake in flight, then run side by side.
 //! - Each reply body (JSON, or the `data:` lines of an SSE body) is written to stdout as it
@@ -689,45 +688,32 @@ pub async fn run_with_uds(
     Ok(())
 }
 
-/// Both ACP commands use the owning process's credential before any persisted T3 entry.
+/// The credential both ACP commands use.
 pub(crate) fn authorization_from_env() -> Option<String> {
-    authorization(
-        std::env::var_os("CONN_ACP_MCP_AUTHORIZATION"),
-        std::env::var_os("T3_ACP_MCP_AUTHORIZATION"),
-    )
+    authorization(std::env::var_os("CONN_ACP_MCP_AUTHORIZATION")?)
 }
 
-fn authorization(conn: Option<OsString>, t3: Option<OsString>) -> Option<String> {
-    for value in [conn, t3].into_iter().flatten() {
-        let value = value.into_string().ok()?;
-        if value.trim().is_empty() {
-            continue;
-        }
-        // Validate the first nonblank value as an RFC 6750 bearer before either
-        // transport opens. A malformed credential must never select another thread.
-        let (scheme, token) = value.split_once(' ')?;
-        let token = token.trim_start_matches(' ').trim_end_matches('=');
-        if !scheme.eq_ignore_ascii_case("bearer")
-            || token.is_empty()
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-        {
-            return None;
-        }
-        return Some(value);
-    }
-    None
+/// `value` when it is an RFC 6750 bearer, checked before either transport opens.
+fn authorization(value: OsString) -> Option<String> {
+    let value = value.into_string().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim_start_matches(' ').trim_end_matches('=');
+    let valid = scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b));
+    valid.then_some(value)
 }
 
 /// The `acp-mcp-bridge` command: the environment variables, then [`run`] on one thread.
 pub fn main() -> i32 {
     let (Ok(endpoint), Some(authorization)) = (
-        std::env::var("T3_ACP_MCP_ENDPOINT"),
+        std::env::var("CONN_ACP_MCP_ENDPOINT"),
         authorization_from_env(),
     ) else {
         eprintln!(
-            "acp-mcp-bridge requires T3_ACP_MCP_ENDPOINT and CONN_ACP_MCP_AUTHORIZATION or T3_ACP_MCP_AUTHORIZATION."
+            "acp-mcp-bridge requires CONN_ACP_MCP_ENDPOINT and a valid CONN_ACP_MCP_AUTHORIZATION."
         );
         return 2;
     };
@@ -755,15 +741,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefers_conns_credential_over_t3s() {
-        let conn = format!("Bearer {}", conn_support::uuid_v4());
-        let t3 = format!("Bearer {}", conn_support::uuid_v4());
-        let selected = authorization(Some(conn.clone().into()), Some(t3.clone().into()));
-        assert!(selected == Some(conn));
-        for unset in [None, Some("".into()), Some(" \t".into())] {
-            assert!(authorization(unset, Some(t3.clone().into())).as_ref() == Some(&t3));
+    fn accepts_only_a_bearer_credential() {
+        let bearer = format!("Bearer {}", conn_support::uuid_v4());
+        assert!(authorization(bearer.clone().into()) == Some(bearer));
+        for refused in ["", " \t", "Bearer ", "Basic abc", "Bearer a\nb"] {
+            assert!(authorization(refused.into()).is_none());
         }
-        assert!(authorization(None, None).is_none());
     }
 
     #[test]

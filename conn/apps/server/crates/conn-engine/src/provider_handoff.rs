@@ -472,7 +472,7 @@ pub(crate) fn prepare(
         items: &items,
         runs: &runs,
         token_cap: crate::handoff::token_cap(
-            std::env::var("T3CODE_CONTEXT_HANDOFF_TOKEN_CAP")
+            std::env::var("CONN_CONTEXT_HANDOFF_TOKEN_CAP")
                 .ok()
                 .as_deref(),
         ),
@@ -652,7 +652,7 @@ pub(crate) fn prepare_fork(
             items: &items,
             runs: &runs,
             token_cap: crate::handoff::token_cap(
-                std::env::var("T3CODE_CONTEXT_HANDOFF_TOKEN_CAP")
+                std::env::var("CONN_CONTEXT_HANDOFF_TOKEN_CAP")
                     .ok()
                     .as_deref(),
             ),
@@ -748,7 +748,7 @@ pub(crate) fn prepare_recovered_history(
             items: &items,
             runs: &runs,
             token_cap: crate::handoff::token_cap(
-                std::env::var("T3CODE_CONTEXT_HANDOFF_TOKEN_CAP")
+                std::env::var("CONN_CONTEXT_HANDOFF_TOKEN_CAP")
                     .ok()
                     .as_deref(),
             ),

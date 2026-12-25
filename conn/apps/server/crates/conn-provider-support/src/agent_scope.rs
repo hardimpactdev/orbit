@@ -10,7 +10,7 @@
 //!   kernel picks an agent before the server.
 //! - With `XDG_RUNTIME_DIR`, `systemd-run` and `systemctl`, and a user manager that accepts a
 //!   probe scope, the agent runs as `systemd-run --user --scope` in
-//!   `app-t3code-agents-<hash>.slice` (under `app-t3code-agents.slice`, which gets
+//!   `app-conn-agents-<hash>.slice` (under `app-conn-agents.slice`, which gets
 //!   `MemoryHigh`/`MemoryMax` from the host's RAM). Without one of them the agent starts
 //!   without a scope (the OOM score still rises), as in T3.
 //! - One difference: on systemd 254 and later the scope gets `--expand-environment=no`, so an
@@ -64,9 +64,9 @@ const SCOPED_LAUNCH_SCRIPT: &str = concat!(
 
 const DEFAULT_SHELL: &str = "/bin/sh";
 
-const AGENT_SLICE: &str = "app-t3code-agents.slice";
+const AGENT_SLICE: &str = "app-conn-agents.slice";
 /// Owns every agent slice and competes with the server's unit or scope under `app.slice`.
-const AGENTS_PARENT_SLICE: &str = "app-t3code.slice";
+const AGENTS_PARENT_SLICE: &str = "app-conn.slice";
 /// Low weights yield CPU and disk to the server under contention, where the user manager has
 /// those controllers. `TasksMax` keeps agents below logind's 33% per-user task limit.
 const AGENTS_PARENT_PROPERTIES: &[&str] = &["CPUWeight=10", "IOWeight=10", "TasksMax=25%"];
@@ -96,10 +96,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// finds and stops what the previous one left.
 pub fn owned_agent_slice(state_dir: &str) -> String {
     let hash = conn_support::hex::hex(&conn_support::hmac::sha256(state_dir.as_bytes()));
-    format!(
-        "app-t3code-agents-{}.slice",
-        hash.get(..12).unwrap_or(&hash)
-    )
+    format!("app-conn-agents-{}.slice", hash.get(..12).unwrap_or(&hash))
 }
 
 /// `MemoryHigh` (`None` is `infinity`) and `MemoryMax` of the agents slice.
@@ -155,11 +152,11 @@ pub fn agent_scope_command(
     match scope {
         None => {
             argv.push(LAUNCH_SCRIPT.to_owned());
-            argv.push("t3-agent".to_owned());
+            argv.push("conn-agent".to_owned());
         }
         Some(scope) => {
             argv.push(SCOPED_LAUNCH_SCRIPT.to_owned());
-            argv.push("t3-agent".to_owned());
+            argv.push("conn-agent".to_owned());
             argv.push(scope.runtime_dir.clone());
             argv.push(scope.systemd_run.clone());
             argv.extend(["--user", "--scope", "--quiet"].map(str::to_owned));
@@ -181,7 +178,7 @@ pub fn agent_scope_command(
 /// What a launch asks of the scope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScopeTarget {
-    /// Names the unit: `t3code-<name>-<8 hex>.scope`, such as `claude`, `codex`, `acp`.
+    /// Names the unit: `conn-<name>-<8 hex>.scope`, such as `claude`, `codex`, `acp`.
     pub name: &'static str,
     /// The thread whose turn fails as "out of memory" when this scope is OOM-killed.
     pub thread_id: Option<String>,
@@ -636,11 +633,7 @@ impl AgentScope {
         };
         live.apply_memory_limits(systemd).await;
         let id = conn_support::uuid_v4();
-        let unit = format!(
-            "t3code-{}-{}.scope",
-            target.name,
-            id.get(..8).unwrap_or(&id)
-        );
+        let unit = format!("conn-{}-{}.scope", target.name, id.get(..8).unwrap_or(&id));
         // A continuing shared scope cannot attribute a tool's OOM to one thread; clear the
         // launch thread's previous scope instead.
         let continuing = target.shared && systemd.supports_oom_policy;
@@ -777,7 +770,7 @@ impl AgentScope {
     /// Reaps what an exited agent left in its scope (`setsid` daemons outside its process
     /// group). Leaves a scope systemd is about to mark OOM-killed alone.
     pub async fn stop(&self, unit: &str) {
-        if !unit.starts_with("t3code-") || !unit.ends_with(".scope") {
+        if !unit.starts_with("conn-") || !unit.ends_with(".scope") {
             return;
         }
         let Some(live) = &self.live else { return };

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts a disposable conn-server for conn-gpui development. Never touches ~/.t3.
+# Starts a disposable conn-server for conn-gpui development. Never touches ~/.conn.
 #
 #   scripts/dev-server.sh start   # build if needed, start, print pairing url
 #   scripts/dev-server.sh stop    # stop the server this script started (by PID)

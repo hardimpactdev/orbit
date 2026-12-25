@@ -63,11 +63,9 @@ fn command(args: &[&str]) -> Command {
     command
         .args(args)
         // A run never reads another base folder, port or mode from the shell.
-        .env_remove("T3CODE_HOME")
-        .env_remove("T3CODE_PORT")
-        .env_remove("T3CODE_HOST")
-        .env_remove("T3CODE_MODE")
-        .env_remove("T3CODE_BOOTSTRAP_FD")
+        .env_remove("CONN_HOME")
+        .env_remove("CONN_PORT")
+        .env_remove("CONN_HOST")
         // The status probes run no provider CLI.
         .env("CONN_CLAUDE_STATUS_PROBE", "off")
         .env("CONN_CODEX_STATUS_PROBE", "off")
@@ -360,7 +358,7 @@ fn retired_screen_command_cannot_implicitly_serve_a_directory() {
                 .current_dir(&workdir)
                 .arg("--state-dir")
                 .arg(&state)
-                .env("T3CODE_PORT", "0"),
+                .env("CONN_PORT", "0"),
         );
         assert_eq!(output.status.code(), Some(2), "{words:?}");
         let expected = format!("unknown command `{}`", words.join(" "));

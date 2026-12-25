@@ -1063,7 +1063,7 @@ impl Preview {
         .iter()
         .filter_map(|arg| launch_arg(arg, &directory, &spec.user_agents))
         .collect::<Vec<_>>();
-        if std::env::var("T3CODE_SERVER_BROWSER_SANDBOX").as_deref() == Ok("0") {
+        if std::env::var("CONN_SERVER_BROWSER_SANDBOX").as_deref() == Ok("0") {
             args.push("--no-sandbox".into());
         }
         let browser = Browser::launch(Launch {

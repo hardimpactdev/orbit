@@ -388,7 +388,7 @@ pub(crate) fn consume(
         covered: handoff::delta_run_ordinals(&source_runs, &visible),
         items: &visible,
         token_cap: handoff::token_cap(
-            std::env::var("T3CODE_CONTEXT_HANDOFF_TOKEN_CAP")
+            std::env::var("CONN_CONTEXT_HANDOFF_TOKEN_CAP")
                 .ok()
                 .as_deref(),
         ),

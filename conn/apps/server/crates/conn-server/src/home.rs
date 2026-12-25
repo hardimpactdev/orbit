@@ -1,7 +1,6 @@
-//! The T3 home, as `apps/server/src/config.ts` lays it out: `$T3CODE_HOME` (default `~/.t3`)
-//! with server state in `userdata/`. This server claims the state directory with the same
-//! lock the TypeScript server takes (`server-owner.sqlite`), so the two never run on one home,
-//! and publishes `server-runtime.json` so the CLI finds the running server.
+//! The Conn home: `$CONN_HOME` (default `~/.conn`), with server state in `userdata/`. The
+//! server claims the state directory with a lock (`server-owner.sqlite`), so two never run on
+//! one home, and publishes `server-runtime.json` so the CLI finds the running server.
 
 use std::{
     fs, io,
@@ -19,14 +18,13 @@ use conn_support::{
 pub const EXIT_STATE_DIR_OWNED: i32 = 78;
 
 /// Where state lives. `--state-dir` names it directly; otherwise it is `<home>/userdata`, the
-/// home being `--base-dir`, `$T3CODE_HOME`, or `~/.t3`. `$CONN_SERVER_HOME` (the spike's
-/// variable) still names a state directory when nothing else is set.
+/// home being `--base-dir`, `$CONN_HOME`, or `~/.conn`.
 ///
 /// The result is absolute and normalized by name, as T3's `resolveBaseDir` makes it: `~`
 /// from `HOME`, a relative path against the working directory, `.` and `..` resolved, no
 /// trailing slash, symlinks not followed. The ownership lock and the agents slice
 /// (`owned_agent_slice`) both come from this path, so they always name the same folder.
-/// Fails only when nothing names a folder (no flag, no `$T3CODE_HOME` and no `$HOME`), or when
+/// Fails only when nothing names a folder (no flag, no `$CONN_HOME` and no `$HOME`), or when
 /// a relative folder meets an unreadable working directory.
 pub fn resolve_state_dir(
     state_dir: Option<PathBuf>,
@@ -50,14 +48,12 @@ fn resolve_state_dir_with(
     let home = env("HOME");
     let raw = if let Some(dir) = state_dir {
         dir
-    } else if let Some(base) = base_dir.or_else(|| env("T3CODE_HOME")) {
+    } else if let Some(base) = base_dir.or_else(|| env("CONN_HOME")) {
         expand_tilde(base, home.clone()).join("userdata")
-    } else if let Some(dir) = env("CONN_SERVER_HOME") {
-        dir
     } else {
         home.clone()
-            .ok_or("no state folder: set HOME or T3CODE_HOME, or pass --state-dir or --base-dir")?
-            .join(".t3")
+            .ok_or("no state folder: set HOME or CONN_HOME, or pass --state-dir or --base-dir")?
+            .join(".conn")
             .join("userdata")
     };
     let path = expand_tilde(raw, home);
@@ -249,11 +245,11 @@ mod tests {
         let home = |name: &str| (name == "HOME").then(|| "/home/u".into());
         assert_eq!(
             resolve_state_dir_with(None, None, home, None),
-            Ok(PathBuf::from("/home/u/.t3/userdata"))
+            Ok(PathBuf::from("/home/u/.conn/userdata"))
         );
         assert_eq!(
-            resolve_state_dir_with(None, Some("~/t3".into()), home, None),
-            Ok(PathBuf::from("/home/u/t3/userdata"))
+            resolve_state_dir_with(None, Some("~/conn".into()), home, None),
+            Ok(PathBuf::from("/home/u/conn/userdata"))
         );
     }
 
@@ -286,17 +282,12 @@ mod tests {
         assert_eq!(at("~/state", "/srv"), Ok(PathBuf::from("/home/u/state")));
         let env = |name: &str| match name {
             "HOME" => Some("/home/u".into()),
-            "T3CODE_HOME" => Some("t3/../t3home/".into()),
+            "CONN_HOME" => Some("conn/../connhome/".into()),
             _ => None,
         };
         assert_eq!(
             resolve_state_dir_with(None, None, env, Some("/w".into())),
-            Ok(PathBuf::from("/w/t3home/userdata"))
-        );
-        let env = |name: &str| (name == "CONN_SERVER_HOME").then(|| "./spike/".into());
-        assert_eq!(
-            resolve_state_dir_with(None, None, env, Some("/w".into())),
-            Ok(PathBuf::from("/w/spike"))
+            Ok(PathBuf::from("/w/connhome/userdata"))
         );
         // A relative folder needs a working directory.
         assert!(resolve_state_dir_with(Some("state".into()), None, home, None).is_err());
@@ -359,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn the_state_directory_follows_t3_home() {
+    fn the_state_directory_follows_the_conn_home() {
         assert_eq!(
             resolve_state_dir(Some("/s".into()), Some("/b".into())),
             Ok(PathBuf::from("/s"))

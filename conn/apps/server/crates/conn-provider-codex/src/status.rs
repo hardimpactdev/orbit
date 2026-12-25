@@ -8,7 +8,7 @@
 //! `initialize`, `account/read`, then together `skills/list`, `model/list` (every page; for a
 //! ChatGPT account again after Codex refreshed its model cache) and `config/read` (3 s), and
 //! `account/rateLimits/read` when the config routes to OpenAI itself. The whole probe has
-//! 20 s (`T3CODE_CODEX_PROBE_TIMEOUT_MS` can only lengthen it); the optional reads end 250 ms
+//! 20 s (`CONN_CODEX_PROBE_TIMEOUT_MS` can only lengthen it); the optional reads end 250 ms
 //! before that. The process ends after the probe: stdin closed, SIGTERM to its group, SIGKILL
 //! after 2 s. A probe that fails runs `codex --version` (4 s) for the version.
 //!
@@ -158,7 +158,7 @@ fn process_environment(
 /// `resolveProviderProbeTimeoutMs("codex", …)`: an override only lengthens a timeout.
 fn probe_timeout(default: Duration, environment: &[(String, String)]) -> Duration {
     let default_ms = u64::try_from(default.as_millis()).unwrap_or(u64::MAX);
-    get(environment, "T3CODE_CODEX_PROBE_TIMEOUT_MS")
+    get(environment, "CONN_CODEX_PROBE_TIMEOUT_MS")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|ms| *ms > default_ms && *ms <= 2_147_483_647)
         .map_or(default, Duration::from_millis)

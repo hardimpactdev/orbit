@@ -7,7 +7,7 @@
 // (tools/bench/). It pairs with the startup code and uses the recorded Codex app-server fixture.
 // MEM_T3_PIDS=<pid,pid,...> also samples those T3 servers at the same moments (read with
 // `sudo -n cat`, as their smaps are not ours). The server binds 127.0.0.1 on a free port and
-// keeps its state in a temp folder (--state-dir), never ~/.t3. Needs no monorepo.
+// keeps its state in a temp folder (--state-dir), never ~/.conn. Needs no monorepo.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
@@ -44,15 +44,15 @@ const port = await new Promise((resolve) => {
 });
 // `conn-linux-` is the temp prefix the Linux host allows for this work.
 const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-linux-memory-"));
-const home = NodePath.join(root, ".t3");
+const home = NodePath.join(root, ".conn");
 const state = NodePath.join(home, "userdata");
 const workspace = NodePath.join(root, "workspace");
 const origin = `http://127.0.0.1:${port}`;
 // Sealed: a throwaway HOME, a stand-in shell, no variable of the shell beyond what a process
 // needs, and no run of this machine's `claude` for the status (sealedEnv).
-const env = { ...sealedEnv(root), T3CODE_HOME: home, DISABLE_AUTOUPDATER: "1" };
-delete env.T3CODE_PORT;
-delete env.T3CODE_HOST;
+const env = { ...sealedEnv(root), CONN_HOME: home, DISABLE_AUTOUPDATER: "1" };
+delete env.CONN_PORT;
+delete env.CONN_HOST;
 if (recorded) {
   if (turns !== 10 || threadCount !== 10) throw new Error("recorded load needs 10 turns and 10 threads");
   const bin = NodePath.join(root, "bin");

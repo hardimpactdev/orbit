@@ -60,11 +60,11 @@ function worker() {
   const agent = NodeChildProcess.spawn(process.execPath, [config.replayAgent], {
     env: {
       ...process.env,
-      T3_ACP_REPLAY_TRANSCRIPT_PATH: config.transcript,
-      T3_ACP_REPLAY_STATUS_PATH: config.status,
+      CONN_ACP_REPLAY_TRANSCRIPT_PATH: config.transcript,
+      CONN_ACP_REPLAY_STATUS_PATH: config.status,
       // The workspace as the recording's `<workspace>` stands for it: the config's, when the
       // caller knows the path as the server wrote it (a temp folder can differ from its real path).
-      T3_ACP_REPLAY_WORKSPACE: config.workspace ?? process.cwd(),
+      CONN_ACP_REPLAY_WORKSPACE: config.workspace ?? process.cwd(),
       // A mock agent can take extra settings for the requested profile.
       ...(config.agentEnv ?? {}),
     },

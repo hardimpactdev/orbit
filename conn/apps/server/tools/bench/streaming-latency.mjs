@@ -65,7 +65,7 @@ const port = await new Promise((resolve) => {
 });
 
 const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-latency-proof-"));
-const home = NodePath.join(root, ".t3");
+const home = NodePath.join(root, ".conn");
 const state = NodePath.join(home, "userdata");
 const workspace = NodePath.join(root, "workspace");
 const eventsLog = NodePath.join(root, "stub-events.ndjson");
@@ -91,7 +91,7 @@ NodeChildProcess.execFileSync(
 
 const env = {
   ...sealedEnv(root),
-  T3CODE_HOME: home,
+  CONN_HOME: home,
   DISABLE_AUTOUPDATER: "1",
   PATH: `${binDir}:${sealedEnv(root).PATH}`,
   CONN_BENCH_EVENTS_LOG: eventsLog,
@@ -103,8 +103,8 @@ const env = {
     ? { CONN_WARM_POOL: process.env.CONN_WARM_POOL }
     : {}),
 };
-delete env.T3CODE_PORT;
-delete env.T3CODE_HOST;
+delete env.CONN_PORT;
+delete env.CONN_HOST;
 
 const server = NodeChildProcess.spawn(
   binary,

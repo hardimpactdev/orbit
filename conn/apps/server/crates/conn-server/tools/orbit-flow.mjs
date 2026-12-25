@@ -3,7 +3,7 @@
 // `t3_copy_rpc.mjs`) against a Conn Server binary. The turn is one Haiku
 // turn with `conn-server`, and the scripted fake provider with `examples/replay_server`.
 // Usage: node orbit-flow.mjs <conn-server> [port]. The port defaults to a free one. The home is
-// a temporary T3CODE_HOME, never ~/.t3. Needs no monorepo. The server binds 0.0.0.0 as Orbit
+// a temporary CONN_HOME, never ~/.conn. Needs no monorepo. The server binds 0.0.0.0 as Orbit
 // starts it; ORBIT_FLOW_HOST=127.0.0.1 binds loopback only (on a shared host).
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -36,7 +36,7 @@ const freePort = () =>
 const port = process.argv[3] === undefined ? await freePort() : Number(process.argv[3]);
 if (!NodeFS.existsSync(binary)) throw new Error("usage: orbit-flow.mjs <conn-server> [port]");
 const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-orbit-"));
-const home = NodePath.join(root, ".t3");
+const home = NodePath.join(root, ".conn");
 const workspace = NodePath.join(root, "workspace");
 const origin = `http://127.0.0.1:${port}`;
 // CONN_CLAUDE_STATUS_PROBE=off and CONN_CODEX_STATUS_PROBE=off: the server never runs this
@@ -47,13 +47,13 @@ const origin = `http://127.0.0.1:${port}`;
 const live = !NodePath.basename(binary).startsWith("replay_server");
 const env = {
   ...(live ? process.env : sealedEnv(root)),
-  T3CODE_HOME: home,
+  CONN_HOME: home,
   DISABLE_AUTOUPDATER: "1",
   CONN_CLAUDE_STATUS_PROBE: "off",
   CONN_CODEX_STATUS_PROBE: "off",
 };
-delete env.T3CODE_PORT;
-delete env.T3CODE_HOST;
+delete env.CONN_PORT;
+delete env.CONN_HOST;
 
 const step = (text) => console.log(`\n## ${text}`);
 const ok = (text) => console.log(`ok   ${text}`);

@@ -79,22 +79,22 @@ test("extractFastDelta extracts root text_delta and thinking_delta and skips non
 
 test("Linux cgroup v2 path parsing, dedicated scope resolution, and straggler cleanup", async () => {
   assert.equal(
-    parseCgroupV2Path("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code-agents-abc123.slice/t3code-claude-t1.scope\n"),
-    "/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code-agents-abc123.slice/t3code-claude-t1.scope",
+    parseCgroupV2Path("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-conn-agents-abc123.slice/conn-claude-t1.scope\n"),
+    "/user.slice/user-1000.slice/user@1000.service/app.slice/app-conn-agents-abc123.slice/conn-claude-t1.scope",
   );
   assert.equal(parseCgroupV2Path("1:name=systemd:/foo\n"), null);
 
   const fsMap = new Map([
     [
       "/proc/4200/cgroup",
-      "0::/user.slice/app-t3code-agents-abc.slice/t3code-claude-1.scope\n",
+      "0::/user.slice/app-conn-agents-abc.slice/conn-claude-1.scope\n",
     ],
     [
       "/proc/self/cgroup",
       "0::/user.slice/conn-server.service\n",
     ],
     [
-      "/sys/fs/cgroup/user.slice/app-t3code-agents-abc.slice/t3code-claude-1.scope/cgroup.procs",
+      "/sys/fs/cgroup/user.slice/app-conn-agents-abc.slice/conn-claude-1.scope/cgroup.procs",
       "4200\n4201\n4202\n",
     ],
   ]);
@@ -112,7 +112,7 @@ test("Linux cgroup v2 path parsing, dedicated scope resolution, and straggler cl
   });
   assert.equal(
     procsPath,
-    "/sys/fs/cgroup/user.slice/app-t3code-agents-abc.slice/t3code-claude-1.scope/cgroup.procs",
+    "/sys/fs/cgroup/user.slice/app-conn-agents-abc.slice/conn-claude-1.scope/cgroup.procs",
   );
 
   // Disabled via toggle -> null (falls back to ps)

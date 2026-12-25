@@ -2673,7 +2673,7 @@ impl Inner {
             .collect();
         let budget = crate::handoff::budget(
             crate::handoff::token_cap(
-                std::env::var("T3CODE_CONTEXT_HANDOFF_TOKEN_CAP")
+                std::env::var("CONN_CONTEXT_HANDOFF_TOKEN_CAP")
                     .ok()
                     .as_deref(),
             ),

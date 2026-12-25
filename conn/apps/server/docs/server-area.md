@@ -122,7 +122,7 @@ The small leftovers were done instead (see the end).
   one.
 - **`server.restart`**: `S/serverRestart.ts`. T3 acknowledges the request, then exits so its
   supervisor starts it again. This server serves and advertises it only when systemd's
-  `t3.service` owns this process and has `Restart=always` or `Restart=on-failure`.
+  `conn-server.service` owns this process and has `Restart=always` or `Restart=on-failure`.
 
 ## Provider sign-in, sign-out and install (map only)
 

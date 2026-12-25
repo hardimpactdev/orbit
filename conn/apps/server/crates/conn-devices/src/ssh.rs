@@ -1,6 +1,6 @@
 //! A Mac (or Linux machine) reached over SSH: the main path for a server in a Linux container.
 //! Follows `SshDeviceHost.ts`: a Node bootstrap on the host installs and starts the hub and the
-//! agent-device daemon in `~/.t3/device/hosts/<owner>`, and one `ssh -L` forwards both to
+//! agent-device daemon in `~/.conn/device/hosts/<owner>`, and one `ssh -L` forwards both to
 //! loopback here.
 
 use std::{
@@ -390,7 +390,7 @@ pub(crate) async fn run_remote(
         .map(quote)
         .collect();
     let script = format!(
-        "cd \"$HOME/.t3/device/hosts/{owner}\" && exec {}",
+        "cd \"$HOME/.conn/device/hosts/{owner}\" && exec {}",
         words.join(" ")
     );
     match run_ssh(

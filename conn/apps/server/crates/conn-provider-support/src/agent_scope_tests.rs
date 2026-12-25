@@ -277,11 +277,11 @@ fn owned_slice_matches_t3() {
     let hash = conn_support::hex::hex(&conn_support::hmac::sha256(b"/state"));
     assert_eq!(
         owned_agent_slice("/state"),
-        format!("app-t3code-agents-{}.slice", &hash[..12])
+        format!("app-conn-agents-{}.slice", &hash[..12])
     );
     assert_eq!(
         owned_agent_slice("/state").len(),
-        "app-t3code-agents-.slice".len() + 12
+        "app-conn-agents-.slice".len() + 12
     );
 }
 
@@ -347,7 +347,7 @@ fn builds_t3s_launch_commands() {
         [
             "-c",
             "{ echo 300 >/proc/self/oom_score_adj; } 2>/dev/null\nexec \"$@\"",
-            "t3-agent",
+            "conn-agent",
             "/bin/agent",
             "a b"
         ]
@@ -355,7 +355,7 @@ fn builds_t3s_launch_commands() {
     let scope = SystemdScope {
         systemd_run: "/usr/bin/systemd-run".into(),
         slice: "s.slice".into(),
-        unit: "t3code-x-12345678.scope".into(),
+        unit: "conn-x-12345678.scope".into(),
         runtime_dir: "/run/user/1".into(),
         options: vec!["--property=TimeoutStopSec=10s".into()],
     };
@@ -365,14 +365,14 @@ fn builds_t3s_launch_commands() {
         [
             "-c",
             "{ echo 300 >/proc/self/oom_score_adj; } 2>/dev/null\n: \"${XDG_RUNTIME_DIR:=$1}\"\nexport XDG_RUNTIME_DIR\nshift\nexec \"$@\"",
-            "t3-agent",
+            "conn-agent",
             "/run/user/1",
             "/usr/bin/systemd-run",
             "--user",
             "--scope",
             "--quiet",
             "--slice=s.slice",
-            "--unit=t3code-x-12345678.scope",
+            "--unit=conn-x-12345678.scope",
             "--property=TimeoutStopSec=10s",
             "--",
             "/bin/agent",
@@ -456,7 +456,7 @@ async fn without_xdg_runtime_dir_agents_start_unscoped_with_a_raised_score() {
     let scope = scope_on(&fake, None).await;
     let launch = agent(&scope, "a").await;
     assert_eq!(launch.command, "/bin/sh");
-    assert_eq!(&launch.args[..3], ["-c", LAUNCH_SCRIPT, "t3-agent"]);
+    assert_eq!(&launch.args[..3], ["-c", LAUNCH_SCRIPT, "conn-agent"]);
     assert_eq!(&launch.args[3..], ["/fake/bin/agent"]);
     assert_eq!(launch.unit, None);
     assert!(fake.state().calls.is_empty(), "no systemd is asked");
@@ -530,8 +530,8 @@ async fn scopes_an_agent_with_t3s_options() {
         .await;
     let unit = unit_of(&launch);
     assert_eq!(launch.unit.as_deref(), Some(unit.as_str()));
-    assert!(unit.starts_with("t3code-claude-") && unit.ends_with(".scope"));
-    assert_eq!(unit.len(), "t3code-claude-.scope".len() + 8);
+    assert!(unit.starts_with("conn-claude-") && unit.ends_with(".scope"));
+    assert_eq!(unit.len(), "conn-claude-.scope".len() + 8);
     assert_eq!(
         launch.args.get(1).map(String::as_str),
         Some(SCOPED_LAUNCH_SCRIPT)
@@ -569,7 +569,7 @@ async fn scopes_an_agent_with_t3s_options() {
                 "--user",
                 "set-property",
                 "--runtime",
-                "app-t3code.slice",
+                "app-conn.slice",
                 "CPUWeight=10",
                 "IOWeight=10",
                 "TasksMax=25%"
@@ -625,7 +625,7 @@ async fn keeps_shared_codex_scopes_running_without_attributing_their_oom() {
             .contains(&"--property=TimeoutStopSec=10s".to_owned())
     );
     assert!(shared.args.contains(&"--collect".to_owned()));
-    assert!(unit_of(&shared).starts_with("t3code-codex-"));
+    assert!(unit_of(&shared).starts_with("conn-codex-"));
     fake.set_unit(&unit_of(&shared), "failed", "oom-kill");
     assert!(
         !fake
@@ -1211,7 +1211,7 @@ async fn wraps_from_a_blocking_thread() {
     })
     .await
     .unwrap();
-    assert!(launch.unit.is_some_and(|u| u.starts_with("t3code-acp-")));
+    assert!(launch.unit.is_some_and(|u| u.starts_with("conn-acp-")));
     assert_eq!(
         launch.spec.args.last().map(String::as_str),
         Some("/fake/bin/grok")

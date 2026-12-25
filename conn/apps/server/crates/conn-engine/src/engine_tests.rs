@@ -3033,7 +3033,7 @@ async fn a_shutdown_during_bookkeeping_preserves_a_definitive_start_failure() {
 /// server still drains its connections, before [`Engine::shutdown`]. Once shutdown began, that
 /// exit must not end the run: the next start continues it, as after any clean stop. Before
 /// `begin_shutdown` the run was stored `failed` ("The provider session ended during the
-/// turn."), found on Beast with `systemctl restart t3.service` during a Codex turn.
+/// turn."), found by restarting the server's unit during a Codex turn.
 #[tokio::test(flavor = "current_thread")]
 async fn a_provider_that_exits_with_the_server_leaves_the_run_for_the_next_start() {
     let db = TempDb::new("shutdown-provider-exit");
