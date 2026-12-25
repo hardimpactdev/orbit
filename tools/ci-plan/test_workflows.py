@@ -17,16 +17,19 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import yaml
 
-import gate
-import github
-import plan as planner
-import surfaces
-from test_publishing import load_workflow
+# Also when loaded by path from the repository root, which puts only the root on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gate  # noqa: E402
+import github  # noqa: E402
+import plan as planner  # noqa: E402
+import surfaces  # noqa: E402
+from test_publishing import load_workflow  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -327,6 +330,18 @@ def signing_runner_problem(runner):
     return None
 
 
+@cache
+def linux_bash():
+    """The first Bash 4 or newer on PATH, as on the Linux runners: macOS's own 3.2 has no `mapfile`
+    and goes on after a failed `[[ ]]` under `set -e`."""
+    for folder in os.get_exec_path():
+        bash = Path(folder) / "bash"
+        if os.access(bash, os.X_OK) and subprocess.run(
+                [bash, "-c", "(( BASH_VERSINFO[0] >= 4 ))"], capture_output=True).returncode == 0:
+            return str(bash)
+    raise unittest.SkipTest("needs Bash 4 or newer, as on the Linux runners")
+
+
 def load(name):
     document = load_workflow(name)
     # YAML 1.1 reads the `on:` key as True.
@@ -351,7 +366,7 @@ class WorkflowTests(unittest.TestCase):
         bin_dir, target = tmp / "bin", tmp / "target"
         bin_dir.mkdir()
         (bin_dir / "cargo").write_text(
-            "#!/bin/bash\nset -euo pipefail\necho \"$*\" >> \"$CARGO_LOG\"\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n"
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"$*\" >> \"$CARGO_LOG\"\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n"
             "while (( $# )); do\n  if [[ $1 == --bin ]]; then\n    shift\n"
             "    var=ORBIT_${1#orbit-}_BUILD_COMMIT; var=${var^^}; commit=${!var:-0.1.0}\n"
             "    printf '#!/bin/bash\\necho \"%s %s\"\\n' \"$1\" \"$commit\" > \"$CARGO_TARGET_DIR/release/$1\"\n"
@@ -365,13 +380,15 @@ class WorkflowTests(unittest.TestCase):
             "    print(data[sys.argv[4]])\n")
         for tool in ("cargo", "jq"):
             (bin_dir / tool).chmod(0o755)
-        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "RELEASES": json.dumps(releases), "GITHUB_SHA": sha,
+        (bin_dir / "bash").symlink_to(linux_bash())
+        # /sbin holds macOS's sha256sum.
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin:/sbin", "RELEASES": json.dumps(releases), "GITHUB_SHA": sha,
                "RELEASE_PACKAGES": json.dumps(planner.RELEASE_PACKAGES),
                "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(tmp / "output"), "CARGO_TARGET_DIR": str(target),
                "CARGO_LOG": str(tmp / "cargo.log")}
         if embed:
             env |= {name: sha for name in step["env"] if name.endswith("_BUILD_COMMIT")}
-        run = subprocess.run(["bash", "-c", step["run"]], cwd=tmp, env=env, capture_output=True, text=True)
+        run = subprocess.run([linux_bash(), "-c", step["run"]], cwd=tmp, env=env, capture_output=True, text=True)
         return run, tmp, sha
 
     def test_release_binaries_builds_and_smoke_checks_orbit_dns(self):
@@ -452,7 +469,7 @@ class WorkflowTests(unittest.TestCase):
                 context = {f"needs.{name}.result": result
                            for name, result in zip(("required", "verdict", "publish"), results)}
                 env = {key: str(eval_github_expression(value, context)) for key, value in step["env"].items()}
-                run = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+                run = subprocess.run([linux_bash(), "-c", step["run"]], env=env, capture_output=True, text=True)
                 ready = required == verdict == "success" and publish in ("success", "skipped")
                 self.assertEqual(run.returncode == 0, ready, run.stderr)
 
@@ -2398,7 +2415,7 @@ class WorkflowTests(unittest.TestCase):
             gh_path = Path(tmp) / "github_path"
             gh_path.write_text("")
             # Spawn a short-lived process and wait for it to exit so we get a guaranteed dead PID.
-            dead = subprocess.Popen(["/bin/true"])
+            dead = subprocess.Popen(["true"])
             dead.wait()
             stale_lock = fake_home / ".orbit-ci-rustup.lock"
             stale_lock.mkdir()
@@ -3594,7 +3611,7 @@ class WorkflowTests(unittest.TestCase):
                             zf.writestr(entry, data)
                 digest = "0" * 64 if mismatch == "digest" else sha256_bytes(archive.read_bytes())
                 (work / f"att-{remote_name}.json").write_text(json.dumps(make_attestation(remote_name, digest)))
-                env = {"PATH": f"{tmp}:/usr/bin:/bin", "RUNNER_TEMP": tmp, "GITHUB_SHA": sha,
+                env = {"PATH": f"{tmp}:/usr/bin:/bin:/sbin", "RUNNER_TEMP": tmp, "GITHUB_SHA": sha,
                        "GITHUB_RUN_ID": run_id, "GITHUB_RUN_ATTEMPT": run_attempt, "VERSION": "0.1.0",
                        "GITHUB_OUTPUT": str(work / "out"), "GH_TOKEN": "synthetic-token"}
                 result = subprocess.run(["bash", "-c", remote_verify], cwd=work, env=env,
@@ -3681,7 +3698,8 @@ class WorkflowTests(unittest.TestCase):
                 gh_out = tmp_path / "github_output"
                 gh_out.write_text("")
                 env = {
-                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    # /sbin holds macOS's sha256sum.
+                    "PATH": f"{bin_dir}:/usr/bin:/bin:/sbin",
                     "GITHUB_SHA": sha,
                     "GITHUB_RUN_ID": run_id,
                     "GITHUB_RUN_ATTEMPT": run_attempt,
@@ -3770,7 +3788,7 @@ class WorkflowTests(unittest.TestCase):
                 gh_out = tmp_path / "github_output"
                 gh_out.write_text("")
                 env = {
-                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "PATH": f"{bin_dir}:/usr/bin:/bin:/sbin",
                     "GITHUB_SHA": sha,
                     "GITHUB_RUN_ID": run_id,
                     "GITHUB_RUN_ATTEMPT": run_attempt,
@@ -3934,7 +3952,7 @@ class WorkflowTests(unittest.TestCase):
                 gh_out = tmp_path / "github_output"
                 gh_out.write_text("")
                 env = {
-                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "PATH": f"{bin_dir}:/usr/bin:/bin:/sbin",
                     "GITHUB_SHA": sha,
                     "GITHUB_RUN_ID": run_id,
                     "GITHUB_RUN_ATTEMPT": run_attempt,
@@ -4086,7 +4104,7 @@ class WorkflowTests(unittest.TestCase):
                 gh_out = tmp_path / "github_output"
                 gh_out.write_text("")
                 env = {
-                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "PATH": f"{bin_dir}:/usr/bin:/bin:/sbin",
                     "GITHUB_OUTPUT": str(gh_out),
                     "GH_TOKEN": "stub",
                 }
@@ -4220,7 +4238,7 @@ class WorkflowTests(unittest.TestCase):
                 gh_out = tmp_path / "github_output"
                 gh_out.write_text("")
                 env = {
-                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "PATH": f"{bin_dir}:/usr/bin:/bin:/sbin",
                     "GITHUB_SHA": sha,
                     "GITHUB_RUN_ID": run_id,
                     "GITHUB_RUN_ATTEMPT": run_attempt,
@@ -4459,7 +4477,7 @@ class WorkflowTests(unittest.TestCase):
                 gh_sum = tmp_path / "github_summary"
                 gh_sum.write_text("")
                 env = {
-                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "PATH": f"{bin_dir}:/usr/bin:/bin:/sbin",
                     "GITHUB_SHA": sha,
                     "GITHUB_RUN_ID": run_id,
                     "GITHUB_RUN_ATTEMPT": run_attempt,

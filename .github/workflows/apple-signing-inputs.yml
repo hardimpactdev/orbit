@@ -278,7 +278,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -519,7 +519,7 @@ jobs:
           zip="conn-server-$VERSION-macos-arm64-unsigned.zip"
           manifest="conn-server-$VERSION-macos-arm64-unsigned.json"
           want="$(printf '%s\n' "$manifest" "$zip" | sort)"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | sort)"
           [ "$actual" = "$want" ] || { echo "::error::unexpected Conn Server files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -589,7 +589,7 @@ jobs:
           zip_name="conn-server-$VERSION-macos-arm64-unsigned.zip"
           manifest_name="conn-server-$VERSION-macos-arm64-unsigned.json"
           want="$(printf '%s\n' "$manifest_name" "$zip_name" | sort)"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | sort)"
           [ "$actual" = "$want" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -1061,7 +1061,7 @@ jobs:
               ):
                   raise SystemExit(f"{archive_path.name}: Info.plist failed Orbit Agent bundle policy")
           PY
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$archive" ] || { echo "::error::unexpected unsigned files: $actual"; exit 1; }
 
       - name: Attest Darwin Technician archive
@@ -1136,7 +1136,7 @@ jobs:
           fi
           mkdir -p verified
           cp "stage/$archive" "verified/$archive"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$archive" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -1455,7 +1455,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -1797,7 +1797,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Conn version: $VERSION"; exit 1; }
           zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Conn files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -1868,7 +1868,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Conn version: $VERSION"; exit 1; }
           zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -2272,7 +2272,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -2406,7 +2406,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Orbit version: $VERSION"; exit 1; }
           zip_name="orbit-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Orbit files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -2471,7 +2471,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Orbit version: $VERSION"; exit 1; }
           zip_name="orbit-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -2722,7 +2722,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Remote Control version: $VERSION"; exit 1; }
           zip_name="orbit-remote-control-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Remote Control files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -2787,7 +2787,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Remote Control version: $VERSION"; exit 1; }
           zip_name="orbit-remote-control-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -3053,7 +3053,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -3310,7 +3310,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid iOS version: $VERSION"; exit 1; }
           zip_name="conn-$VERSION-ios-arm64-unsigned.zip"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected iOS files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -3375,7 +3375,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid iOS version: $VERSION"; exit 1; }
           zip_name="conn-$VERSION-ios-arm64-unsigned.zip"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
