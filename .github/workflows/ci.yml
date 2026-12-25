@@ -78,6 +78,7 @@ jobs:
       conn_ios_rust: ${{ steps.plan.outputs.conn_ios_rust }}
       static_php: ${{ steps.plan.outputs.static_php }}
       provider_proofs: ${{ steps.plan.outputs.provider_proofs }}
+      proofs_offline: ${{ steps.plan.outputs.proofs_offline }}
       conn_release_tools: ${{ steps.plan.outputs.conn_release_tools }}
       gateway_inventory: ${{ steps.plan.outputs.gateway_inventory }}
       tooling_checks: ${{ steps.plan.outputs.tooling_checks }}
@@ -853,6 +854,16 @@ jobs:
         run: |
           python3 tools/static-php/build.py verify-pins
           python3 -m unittest discover -s tools/static-php -p 'test_*.py'
+      # The live proof engine without a world: planning, golden recipes, cleanup and receipt identity.
+      # The live proofs need Incus and run on Orbit's own hosts (proofs/run.ts).
+      - name: Setup Bun for the offline proof tests
+        if: needs.plan.outputs.proofs_offline == 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+      - name: Offline proof tests
+        if: needs.plan.outputs.proofs_offline == 'true'
+        run: bun test ./proofs/offline/
       # Conn Server's release tools changed without the server checks (whose tools/check.sh runs the
       # same suite): their Node tests, on conn-server-checks.yml's Node, and nothing else of the server.
       - name: Setup Node for the Conn Server release tools

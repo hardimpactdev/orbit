@@ -808,11 +808,15 @@ class SelectorTests(unittest.TestCase):
         result = self.select(".github/workflows/static-php.yml")
         self.assertEqual((result.jobs(), result.clean), ({"tooling"}, False))
 
-    def test_firewall_proof_spike(self):
+    def test_live_proofs_run_only_their_offline_tests(self):
         proof = self.select("proofs/world.ts", "proofs/firewall-rule/create.test.ts")
-        self.assertFalse(proof.full)
-        self.assertEqual(proof.jobs(), set())
+        self.assertFalse(proof.full or proof.clean)
+        self.assertEqual(proof.jobs(), {"tooling"})
+        self.assertTrue(proof.conn_jobs()["proofs_offline"])
+        self.assertFalse(proof.tooling)
+        self.assertFalse(self.select("docs/README.md").conn_jobs()["proofs_offline"])
         workflow = self.select(".github/workflows/proofs-spike.yml")
+        self.assertTrue(workflow.proofs_offline)
         self.assertEqual(workflow.jobs(), {"tooling"})
         self.assertTrue(workflow.release_tools)
         for path in ("tools/ci-plan/surfaces.py", "unknown-proof/world.ts"):

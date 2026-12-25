@@ -157,7 +157,14 @@ export async function subscribe(w: World) {
   return { events, pong: events.pong, close: () => ws.close() };
 }
 
-export async function observe(id: string, events: Events, fetch: () => any, limit = 60000, eventWait = 1500) {
+export async function observe(
+  id: string,
+  events: Events,
+  fetch: () => any,
+  limit = 60000,
+  eventWait = 1500,
+  poll = 1000,
+) {
   const start = performance.now();
   let next = start + eventWait;
   while (performance.now() - start < limit) {
@@ -185,7 +192,7 @@ export async function observe(id: string, events: Events, fetch: () => any, limi
           readAt,
         };
       }
-      next = performance.now() + 1000;
+      next = performance.now() + poll;
       events.finished.delete(id);
     }
     await Bun.sleep(25);
@@ -195,13 +202,15 @@ export async function observe(id: string, events: Events, fetch: () => any, limi
 
 // Operation inputs and results may include credentials. Keep just the public
 // identifiers, release fields and observed error codes used in these proofs.
-export function operationFact({ id, node, kind, status, error_code, input, result }: any) {
+export function operationFact({ id, node, kind, status, error_code, input, result, progress }: any) {
   return {
     id,
     node,
     kind,
     status,
     error_code,
+    // Where the time went, as the node reported it.
+    progress: progress?.map(({ phase, state, seconds }: any) => ({ phase, state, seconds })),
     input: input && {
       instance_id: input.instance_id,
       commit: input.commit,

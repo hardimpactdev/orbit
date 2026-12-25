@@ -1254,7 +1254,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             self.assertEqual(part.full, [], part.unknown[:5])
             union.core |= part.core
             for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
-                         "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "screen_helper", "static_php", "provider_proofs"):
+                         "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "screen_helper", "static_php", "provider_proofs", "proofs_offline"):
                 setattr(union, name, getattr(union, name) or getattr(part, name))
             union.panels |= part.panels
         reference = surfaces.everything(ROOT, "reference")
@@ -1263,7 +1263,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual("" in union.core, "" in reference.core)
         self.assertTrue(set(reference.panels) <= union.panels)
         for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
-                     "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "screen_helper", "static_php", "provider_proofs"):
+                     "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "screen_helper", "static_php", "provider_proofs", "proofs_offline"):
             self.assertEqual(getattr(union, name), getattr(reference, name), name)
 
     def test_checkout_attributes_run_every_conn_check_but_not_every_orbit_check(self):
@@ -1513,6 +1513,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual(heavy(select("apps/macos/Sources/OrbitCore/Models.swift")), {"macos-ipc"})
         found, _ = labels("tools/static-php/test_build.py")
         self.assertEqual(found, {("static-php", "pins name their definition"), ("static-php", "build and proof script tests")})
+        found, steps = labels("proofs/lib/world.ts")
+        self.assertEqual(found, {("proofs", "offline proof tests")})
+        self.assertEqual(steps[0].argv, ["bun", "test", "./proofs/offline/"])
         found, steps = labels("crates/core-yaml/src/bin/nightly/main.rs")
         # Remote Control checks the entire core-yaml folder, including nightly sources.
         self.assertEqual({f for f in found if f[0] != "gateway-inventory"},

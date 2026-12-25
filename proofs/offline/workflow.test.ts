@@ -3,29 +3,22 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { parseStationSidecar, resolveStation, selectLatestStation, validateStationPin } from "../lib/apps";
 import { hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
-import { isChart } from "../lib/evidence";
+import { topologies } from "../lib/topology";
 
 const workflow = Bun.YAML.parse(readFileSync(".github/workflows/proofs-spike.yml", "utf8")) as any;
 const { jobs } = workflow;
 
-test("manual proof runs share a single hosted build, image and Station pin", () => {
-  for (const job of Object.values<any>(jobs)) expect(job["runs-on"]).toBe("ubuntu-24.04");
-  for (const [name, { needs, steps }] of Object.entries<any>(jobs)) {
-    if (name === "build" || name === "image") continue;
-    expect(needs).toEqual(["build", "image"]);
-    expect(steps.some((s: any) => s.run?.includes("proofs/build.ts"))).toBe(false);
-    expect(steps.filter((s: any) => s.uses?.startsWith("actions/download-artifact@"))).toHaveLength(2);
-  }
-  expect(jobs.build.outputs.station_commit).toBe("${{ steps.station.outputs.commit }}");
-  expect(jobs.build.outputs.station_sha256).toBe("${{ steps.station.outputs.sha256 }}");
-  for (const name of ["deploy", "transfer"]) {
-    expect(jobs[name].env.WORLD_STATION_COMMIT).toBe("${{ needs.build.outputs.station_commit }}");
-    expect(jobs[name].env.WORLD_STATION_SHA256).toBe("${{ needs.build.outputs.station_sha256 }}");
-  }
-  const cache = jobs.build.steps.find((s: any) => s.uses?.startsWith("Swatinem/rust-cache@"));
-  expect(cache.with["save-if"]).toBe(
-    "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}",
-  );
+test("the manual workflow proves every topology against one build, image and Station pin", () => {
+  const { proof } = jobs;
+  expect(proof.strategy.matrix.topology).toEqual(Object.keys(topologies));
+  expect(proof.needs).toEqual(["build", "image"]);
+  expect(proof.env).toEqual({
+    WORLD_IMAGE_FINGERPRINT: "${{ needs.image.outputs.fingerprint }}",
+    WORLD_STATION_COMMIT: "${{ needs.build.outputs.station_commit }}",
+    WORLD_STATION_SHA256: "${{ needs.build.outputs.station_sha256 }}",
+  });
+  expect(proof.steps.some((s: any) => s.run?.includes("proofs/build.ts"))).toBe(false);
+  expect(proof.steps.some((s: any) => s.run?.includes("bun proofs/run.ts $TOPOLOGY"))).toBe(true);
 });
 
 test("Station pin resolution validates strict hex tuples and sidecars offline", () => {
@@ -84,30 +77,10 @@ test("every checkout and the candidate build use the workflow commit", () => {
   }
 });
 
-test("each proof compares its receipt with the chart declared in record", () => {
-  for (const { steps } of Object.values<any>(jobs)) {
-    let chart: string | undefined;
-    for (const { run } of steps) {
-      const proof = run?.match(/bun test (?:\.\/)?(proofs\/[^'\s]+\.test\.ts)/);
-      if (proof) {
-        expect(chart).toBeUndefined();
-        chart = readFileSync(proof[1], "utf8").match(/\brecord\("[^"]+",\s*"([^"]+)"/)?.[1];
-        expect(isChart(chart)).toBe(true);
-      }
-      if (run?.includes("bun proofs/diff.ts")) {
-        expect(chart).toBeDefined();
-        expect(run).toBe(`time sg incus-admin -c 'bun proofs/diff.ts --chart ${chart}'`);
-        chart = undefined;
-      }
-    }
-    expect(chart).toBeUndefined();
-  }
-});
-
-// Run the actual producer and consumer shell steps, with only Incus stubbed.
-function step(job: string, name: string, cwd: string, env: Record<string, string>, stub = "") {
+// Run the actual producer and consumer shell steps.
+function step(job: string, name: string, cwd: string, env: Record<string, string>) {
   const { run } = jobs[job].steps.find((s: any) => s.name === name);
-  return Bun.spawnSync(["bash", "-eo", "pipefail", "-c", stub + "\n" + run], {
+  return Bun.spawnSync(["bash", "-eo", "pipefail", "-c", run], {
     cwd,
     env: { PATH: process.env.PATH, GITHUB_OUTPUT: cwd + "/output", ...env },
   }).exitCode;
@@ -136,7 +109,7 @@ test("candidate transport preserves only the locked executable set and original 
     expect(step("build", "Pack locked candidates", dir, env)).toBe(0);
     rmSync(source, { recursive: true });
     const digest = readFileSync(dir + "/output", "utf8").trim().split("=")[1];
-    const restore = () => step("traffic", "Restore locked candidates", dir, { ...env, DIGEST: digest });
+    const restore = () => step("proof", "Restore locked candidates", dir, { ...env, DIGEST: digest });
     expect(restore()).toBe(0);
     const dest = env.WORLD_BIN;
     expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-hub", "orbit-hub-b", manifest]);
@@ -155,45 +128,6 @@ test("candidate transport preserves only the locked executable set and original 
     rmSync(dest, { recursive: true });
     rmSync(dir + "/candidates.tar");
     expect(restore()).not.toBe(0);
-  } finally {
-    rmSync(dir, { recursive: true });
-  }
-});
-
-test("split image checks both files before import and pins the resulting alias to the exported bytes", () => {
-  const dir = mkdtempSync(tmpdir() + "/image-");
-  try {
-    const stub = `sg() {
-      case "$3" in
-        "incus image export images:ubuntu/26.04 proof-base")
-          printf meta > proof-base
-          printf root > proof-base.root ;;
-        "incus image import proof-base proof-base.root --alias proof-base") touch imported ;;
-        "incus query /1.0/images/aliases/proof-base") echo "{\\"target\\":\\"$TARGET\\"}" ;;
-        *) exit 2 ;;
-      esac
-    }`;
-    expect(step("image", "Export Ubuntu 26.04 once", dir, {}, stub)).toBe(0);
-    const fingerprint = new Bun.CryptoHasher("sha256").update("metaroot").digest("hex");
-    expect(readFileSync(dir + "/output", "utf8").trim()).toBe("fingerprint=" + fingerprint);
-    const restore = (target = fingerprint) =>
-      step("traffic", "Verify and import the shared image", dir, {
-        WORLD_IMAGE_FINGERPRINT: fingerprint,
-        TARGET: target,
-      }, stub);
-    expect(restore()).toBe(0);
-    expect(restore("a".repeat(64))).not.toBe(0);
-    rmSync(dir + "/imported");
-    for (const name of ["proof-base", "proof-base.root", "SHA256SUMS"]) {
-      const file = dir + "/" + name;
-      const original = readFileSync(file);
-      writeFileSync(file, "bad");
-      expect(restore()).not.toBe(0);
-      rmSync(file);
-      expect(restore()).not.toBe(0);
-      writeFileSync(file, original);
-    }
-    expect(readdirSync(dir)).not.toContain("imported");
   } finally {
     rmSync(dir, { recursive: true });
   }

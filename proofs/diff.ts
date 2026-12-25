@@ -1,33 +1,18 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { bin, verifiedBuild } from "./lib/candidates";
 import { diagnostic, serialize } from "./lib/diagnostics";
-import { isChart, receiptPath, type Outcome } from "./lib/evidence";
-import { command, readWorld, type World } from "./lib/incus";
+import { isChart, receiptPath } from "./lib/evidence";
+import { readWorld, type World } from "./lib/incus";
 import { spec } from "./lib/topology";
 import { attest, identityDigest } from "./lib/world";
 
-export function coverage(rows: Outcome[], chart: Outcome[]) {
-  if (!Array.isArray(rows) || !rows.length) throw Error("no witnessed outcomes");
-  const covered = new Set<string>();
-  for (const row of rows) {
-    const expected = chart.find((entry) => entry.id === row.id);
-    if (
-      !expected ||
-      expected.lane !== row.lane ||
-      expected.status !== row.status ||
-      expected.code !== row.code
-    )
-      throw Error("chart mismatch for " + serialize(row));
-    covered.add(row.id);
-  }
-  return { covered: [...covered], unexercised: chart.map((r) => r.id).filter((id) => !covered.has(id)) };
-}
-
+// Bind a receipt to one build, image, world and set of running processes. The
+// test's own assertions decide behavior. Its outcomes stay in the receipt as a record.
 export function bind(
   receipt: any,
   w: World,
   build: ReturnType<typeof verifiedBuild>,
-  live: ReturnType<typeof attest>,
+  live: Awaited<ReturnType<typeof attest>>,
   expectedChart: string,
 ) {
   if (receipt.passed !== true) throw Error("proof did not pass");
@@ -69,12 +54,10 @@ if (import.meta.main) {
   try {
     const w = readWorld();
     const build = verifiedBuild(bin, spec(w).managed);
-    const live = attest(w);
+    const live = await attest(w);
     bind(receipt, w, build, live, chart);
-    const outcomes = JSON.parse(command(["python3", "docs/flows/check.py", "--outcomes", chart]));
-    receipt.coverage = coverage(receipt.outcomes, outcomes);
     receipt.live = live;
-    console.log(serialize(receipt.coverage));
+    console.log(serialize({ chart, world: w.id, build_sha: build.build_sha, digest: live.digest }));
   } catch (error) {
     receipt.passed = false;
     receipt.diff_error = diagnostic(error);

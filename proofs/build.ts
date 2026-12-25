@@ -8,6 +8,7 @@ import {
   sha,
   target,
   testStamp,
+  verifiedBuild,
 } from "./lib/candidates";
 import { scrub } from "./lib/diagnostics";
 import { command } from "./lib/incus";
@@ -17,6 +18,19 @@ const RELEASE_PACKAGES = {
   "orbit-agent": "orbit-agent",
 };
 type Binary = keyof typeof RELEASE_PACKAGES;
+
+// The second build only restamps the Gateway. Incremental compilation makes that
+// cheap on a machine that keeps its target directory. sccache refuses to run
+// beside it unless told to, and then still serves every dependency.
+export function buildEnv(commit: string, env: Record<string, string | undefined> = process.env) {
+  const incremental = env.ORBIT_PROOF_INCREMENTAL === "1";
+  return {
+    ...env,
+    CARGO_INCREMENTAL: incremental ? "1" : "0",
+    ...(incremental && { SCCACHE_ALLOW_INCREMENTAL: "1" }),
+    ORBIT_HUB_BUILD_COMMIT: commit,
+  };
+}
 
 export function cargoArgs(binaries: Binary[], packages = RELEASE_PACKAGES) {
   return binaries.flatMap((binary) => ["-p", packages[binary], "--bin", binary]);
@@ -38,7 +52,7 @@ function build(commit: string, binaries: Binary[]) {
       ...cargoArgs(binaries),
     ],
     {
-      env: { ...process.env, CARGO_INCREMENTAL: "0", ORBIT_HUB_BUILD_COMMIT: commit },
+      env: buildEnv(commit),
       stdout: "pipe",
       maxBuffer: 32 * 1024 * 1024,
       stderr: "pipe",
@@ -50,12 +64,22 @@ function build(commit: string, binaries: Binary[]) {
 }
 
 if (import.meta.main) {
+  const args = Bun.argv.slice(2);
+  if (args.some((arg) => arg !== "--force")) throw Error("usage: bun proofs/build.ts [--force]");
   const build_sha = sha();
   if (process.env.ORBIT_HUB_BUILD_COMMIT && process.env.ORBIT_HUB_BUILD_COMMIT !== build_sha)
     throw Error("checkout does not match requested commit");
   command(["git", "diff", "--quiet", "HEAD", "--"]);
   const dir = target + "/debug";
   const path = dir + "/" + manifest;
+  if (!args.length) {
+    try {
+      // Rehashes all three binaries and runs both Gateways' --version.
+      verifiedBuild(dir, true);
+      console.error("Candidates already match " + build_sha);
+      process.exit(0);
+    } catch {}
+  }
   rmSync(path, { force: true });
 
   const candidates = builtCandidates(dir, build(build_sha, ["orbit-hub", "orbit-agent"]));

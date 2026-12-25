@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { api, get, observe, operationFact, ruleFact, subscribe, uuid } from "../lib/api";
 import { withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
-import { listen, probe } from "../lib/traffic";
+import { listen, probeAll } from "../lib/traffic";
 
 const node = "app-dev";
 const path = "/nodes/app-dev/firewall-rules";
@@ -47,19 +47,19 @@ test(
         return { rule, outcome: { operation: id, status: op.status, code: op.result.outcome } };
       }
 
-      function traffic(stage: string, open: "both" | "allowed" | "neither") {
-        const probes: ReturnType<typeof probe>[] = [];
-        facts.push({ stage, probes });
-        for (const peer of ["denied", "allowed"] as const) {
-          const sample = probe(w, peer, port);
-          probes.push(sample);
-          expect(sample.output).toBe(open === "both" || open === peer ? "connect=0" : "connect=124");
-        }
+      async function traffic(stage: string, open: "both" | "allowed" | "neither") {
         // Both routes and this same listener must stay healthy across every reversal.
-        for (const peer of ["denied", "allowed", "app-dev"] as const) {
-          const control = probe(w, peer, peer === node ? port : 22);
-          probes.push(control);
-          expect(control.output).toBe("connect=0");
+        const probes = await probeAll(w, [
+          ["denied", port],
+          ["allowed", port],
+          ["denied", 22],
+          ["allowed", 22],
+          [node, port],
+        ]);
+        facts.push({ stage, probes });
+        for (const { peer, port: target, output } of probes) {
+          const reachable = target !== port || peer === node || open === "both" || open === peer;
+          expect({ peer, target, output }).toEqual({ peer, target, output: reachable ? "connect=0" : "connect=124" });
         }
       }
 
@@ -110,13 +110,13 @@ test(
           expect(get(w, list)[0].rules).toEqual([]);
           listen(w, port);
           const { rule: allow } = await mutate("allow");
-          traffic("broad allow", "both");
+          await traffic("broad allow", "both");
           const { rule: deny } = await mutate("deny");
-          traffic("narrow deny", "allowed");
+          await traffic("narrow deny", "allowed");
           state("before destroy", allow, deny);
 
           const { outcome: lifted } = await mutate(deny);
-          traffic("deny removed", "both");
+          await traffic("deny removed", "both");
           const before = state("deny removed", allow);
           outcomes.push({ id: "removed", lane: "N", ...lifted });
 
@@ -127,12 +127,12 @@ test(
           expect(status).toBe(404);
           expect(code).toBe("firewall_rule.not_found");
           expect(operations()).toEqual(ids);
-          traffic("repeat refused", "both");
+          await traffic("repeat refused", "both");
           expect(state("repeat refused", allow)).toEqual(before);
           outcomes.push({ id: "missing-rule", lane: "GW", status: String(status), code });
 
           const { outcome: closed } = await mutate(allow);
-          traffic("allow removed", "neither");
+          await traffic("allow removed", "neither");
           state("allow removed");
           outcomes.push({ id: "removed", lane: "N", ...closed });
         },

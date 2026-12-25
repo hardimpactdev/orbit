@@ -323,6 +323,10 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += [Step("provider-proofs", f"{name} unit tests", ".",
                        [sys.executable, "-m", "unittest", "discover", "-s", f"tools/provider-proofs/{name}"])
                   for name in PROVIDER_PROOF_SUITES]
+    if sel.proofs_offline:
+        # CI's tooling step. The live proofs need Incus (proofs/run.ts) and never run here.
+        steps.append(Step("proofs", "offline proof tests", ".", ["bun", "test", "./proofs/offline/"],
+                          needs="" if shutil.which("bun") else "bun"))
     if orbit.docs:
         steps += [
             Step("orbit-docs", "flows build", ".", ["python3", "docs/flows/build.py"]),
@@ -978,6 +982,8 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
     groups = {"tooling"}
     if any(surfaces.gateway_inventory_input(p, ROOT) or p == "tools/ci-plan/gate_names.py" for p in paths):
         groups.add("gateway-inventory")
+    if any(surfaces.proofs_offline_input(p) for p in paths):
+        groups.add("proofs")
     # List the local checks first so the receipt cap doesn't hide them behind deferred steps.
     deferred = []
     for s in steps:

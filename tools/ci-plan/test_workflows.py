@@ -632,6 +632,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(step["run"].split("\n")[:2], [
             f"python3 -m unittest discover -s tools/provider-proofs/{name}" for name in ("ai-router-release", "managed-cli")])
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["provider_proofs"], "${{ steps.plan.outputs.provider_proofs }}")
+        # The live proofs' offline tests, on the same Bun as the manual proof workflow.
+        selected_only = "needs.plan.outputs.proofs_offline == 'true'"
+        bun, offline = steps["Setup Bun for the offline proof tests"], steps["Offline proof tests"]
+        self.assertEqual((bun["if"], offline["if"], offline["run"]), (selected_only, selected_only, "bun test ./proofs/offline/"))
+        manual = next(s for s in load("proofs-spike.yml")["jobs"]["build"]["steps"] if "setup-bun" in str(s.get("uses")))
+        self.assertEqual((bun["uses"], bun["with"]), (manual["uses"], manual["with"]))
+        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["proofs_offline"], "${{ steps.plan.outputs.proofs_offline }}")
         # Core YAML nightly: clippy in rust-clippy, tests in rust; package steps need packages.
         rust_clippy = {s.get("name"): s for s in self.jobs["rust-clippy"]["steps"]}
         rust = {s.get("name"): s for s in self.jobs["rust"]["steps"]}

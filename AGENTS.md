@@ -34,7 +34,7 @@ The code still carries older names for the same things.
 
 - The flow chart is the operation's contract: steps, refusals and error codes. When behavior changes, correct the chart first, then the code. [docs/design/architecture-charter.md](docs/design/architecture-charter.md) holds the invariants every change keeps.
 - Fix the cause in the component that owns it. Add no fallback, compatibility path or legacy branch.
-- Every operation has an end-to-end proof in `swamp/proof/<family>/<command>.cases.yaml`. Update it with the operation and never delete one. `proofs/` is a newer Bun suite on trial for a few operations: when an operation has a test there, update both.
+- Every operation has an end-to-end proof in `swamp/proof/<family>/<command>.cases.yaml`. Update it with the operation and never delete one. `proofs/` is a newer Bun suite on trial for a few operations ([proofs/README.md](proofs/README.md)): when an operation has a test there, update both.
 - Callers use the HTTP API or MCP. There is no CLI.
 - Cover a behavior change with one focused regression test. A test that needs a real daemon or wall-clock time is opt-in (`ORBIT_TEST_*` or `#[ignore]`).
 - On Linux use `dev/cargo.sh` in place of `cargo` for anything that compiles. Keep both products independently buildable in their owning workspace, toolchain and lockfile.

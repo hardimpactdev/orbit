@@ -24,7 +24,7 @@ export function isChart(value: unknown): value is string {
 export async function record(
   topology: Topology,
   chart: string,
-  run: (w: World, observations: Observations, initial: ReturnType<typeof attest>) => Promise<void>,
+  run: (w: World, observations: Observations, initial: Awaited<ReturnType<typeof attest>>) => Promise<void>,
 ) {
   if (!isChart(chart)) throw Error("invalid proof chart, expected family/command");
   const start = Date.now();
@@ -35,11 +35,11 @@ export async function record(
     if (w.topology !== topology) throw Error("wrong proof topology");
     const { build_sha, candidates, release, image_fingerprint, ips, commits } = w;
     Object.assign(receipt, { world: w.id, build_sha, candidates, release, image_fingerprint, ips, commits });
-    const initial = attest(w);
+    const initial = await attest(w);
     Object.assign(receipt, { initial });
     if (initial.digest !== w.attestation_digest) throw Error("world changed since enrollment");
     await run(w, observations, initial);
-    const identity = attest(w);
+    const identity = await attest(w);
     Object.assign(receipt, { identity });
     if (!w.release && initial.digest !== identity.digest) throw Error("processes changed during proof");
     receipt.passed = true;

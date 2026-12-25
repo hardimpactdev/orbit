@@ -1,7 +1,7 @@
 import { api, Events, get, observe, uuid, operationFact } from "../lib/api";
 
-import { exec, script, type World } from "../lib/incus";
-import { apps } from "../lib/topology";
+import { exec, execAsync, script, settle, type World } from "../lib/incus";
+import { appNodes } from "../lib/topology";
 import { createHash } from "node:crypto";
 
 export const domain = "proof-release.test";
@@ -16,41 +16,23 @@ export type Revision = (typeof revisions)[number];
 
 // Apache's CGI endpoint speaks smart HTTP directly to Git. Only main is
 // advertised, so each deploy fetches the actual branch tip from this bridge.
-export function origin(w: World) {
+// The server and its CA depend only on the address, so a golden world keeps them.
+export async function originServer(w: World) {
   const ip = w.ips.gateway;
-  const commits = script(
+  script(
     w,
     "gateway",
     `
 install -d -m700 /root/origin
 cd /root/origin
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=proof-origin-ca \
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=proof-origin-ca \
   -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.crt
 # Ubuntu's apache2.service hides /root. Keep the CA key there and put only
 # the server credentials where Apache's root process can read them.
 tls=/etc/ssl/private/proof-origin
 openssl req -new -newkey rsa:2048 -nodes -subj /CN=${ip} -keyout "$tls.key" -out host.csr
 echo 'subjectAltName=IP:${ip}' >san
-openssl x509 -req -in host.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile san -out "$tls.crt"
-git init -q -b main work
-cd work
-mkdir public
-printf '%s\\n' /.env /storage /public/storage >.gitignore
-git add .gitignore
-for rev in ${revisions.join(" ")}; do
-  cat > public/index.php <<PHP
-<?php
-header('Cache-Control: no-store');
-if ('$rev' === 'F' && \\$_SERVER['REQUEST_URI'] === '/up') http_response_code(500);
-echo '${w.id}-$rev';
-PHP
-  git add public
-  git -c user.name=proof -c user.email=proof@example.test commit -qm "$rev"
-  git rev-parse HEAD
-done
-git clone -q --bare . /srv/origin.git
-git --git-dir=/srv/origin.git update-ref refs/heads/main HEAD~4
-chown -R www-data:www-data /srv/origin.git
+openssl x509 -req -in host.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile san -out "$tls.crt"
 a2enmod ssl cgid >/dev/null
 echo 'Listen ${ip}:443' >/etc/apache2/ports.conf
 cat >/etc/apache2/sites-enabled/origin.conf <<SITE
@@ -70,16 +52,54 @@ SITE
 systemctl restart apache2
 `,
     90,
+  );
+  const ca = exec(w, "gateway", ["cat", "/root/origin/ca.crt"]);
+  await settle(
+    appNodes(w).map(async (node) => {
+      await execAsync(w, node, ["tee", "/usr/local/share/ca-certificates/proof-origin.crt"], ca + "\n");
+      await execAsync(w, node, ["update-ca-certificates"]);
+    }),
+  );
+}
+
+// The pages name their world, so every world gets its own commits.
+export async function originRepository(w: World) {
+  const commits = script(
+    w,
+    "gateway",
+    `
+cd /root/origin
+rm -rf work /srv/origin.git
+git init -q -b main work
+cd work
+mkdir public
+printf '%s\\n' /.env /storage /public/storage >.gitignore
+git add .gitignore
+for rev in ${revisions.join(" ")}; do
+  cat > public/index.php <<PHP
+<?php
+header('Cache-Control: no-store');
+if ('$rev' === 'F' && \\$_SERVER['REQUEST_URI'] === '/up') http_response_code(500);
+echo '${w.id}-$rev';
+PHP
+  git add public
+  git -c user.name=proof -c user.email=proof@example.test commit -qm "$rev"
+  git rev-parse HEAD
+done
+git clone -q --bare . /srv/origin.git
+git --git-dir=/srv/origin.git update-ref refs/heads/main HEAD~4
+chown -R www-data:www-data /srv/origin.git
+`,
   ).split("\n");
   if (commits.length !== revisions.length || commits.some((c) => !/^[0-9a-f]{40}$/.test(c)))
     throw Error("invalid Git fixture");
-  const ca = exec(w, "gateway", ["cat", "/root/origin/ca.crt"]);
-  for (const node of apps) {
-    exec(w, node, ["tee", "/usr/local/share/ca-certificates/proof-origin.crt"], ca + "\n");
-    exec(w, node, ["update-ca-certificates"]);
-    const head = exec(w, node, ["git", "ls-remote", "https://" + ip + "/origin.git", "refs/heads/main"]);
-    if (head.split("\t")[0] !== commits[0]) throw Error("HTTPS Git main mismatch");
-  }
+  await settle(
+    appNodes(w).map(async (node) => {
+      const url = "https://" + w.ips.gateway + "/origin.git";
+      const head = await execAsync(w, node, ["git", "ls-remote", url, "refs/heads/main"]);
+      if (head.split("\t")[0] !== commits[0]) throw Error("HTTPS Git main mismatch");
+    }),
+  );
   return Object.fromEntries(revisions.map((rev, i) => [rev, commits[i]])) as Record<Revision, string>;
 }
 
@@ -114,7 +134,7 @@ export async function setup(w: World, facts: unknown[], path: string, body?: obj
   const { status, code, data } = api(w, path, method, body);
   facts.push({ path, method, status, code, id: data?.id });
   if (status !== 202 || !uuid.test(data?.id)) throw Error(`${path}: ${status} ${code}`);
-  const { op } = await observe(data.id, new Events(), () => get(w, "/operations/" + data.id), 1200000, 0);
+  const { op } = await observe(data.id, new Events(), () => get(w, "/operations/" + data.id), 1200000, 0, 250);
   facts.push(operationFact(op));
   if (op.status !== "succeeded") throw Error(`${path}: ${op.status} ${op.error_code}`);
   return op;

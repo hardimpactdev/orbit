@@ -1,9 +1,11 @@
 import { existsSync, writeFileSync } from "node:fs";
-import { command, exec, incus, script, type World } from "./incus";
+import { command, incus, incusAsync, script, volumePool, type World } from "./incus";
 
-import { spec, type App } from "./topology";
-export const volumes = (w: World, node: App) =>
-  spec(w).pools![node].map((path) => ({ path, volume: node + "-" + path }));
+import { appNodes, spec, type Node } from "./topology";
+export const volumes = (w: Pick<World, "id" | "topology">, node: Node) =>
+  (spec(w).pools?.[node] ?? []).map((path) => ({ path, volume: `${w.id}-${node}-${path}` }));
+export const allVolumes = (w: Pick<World, "id" | "topology">) =>
+  appNodes(w).flatMap((node) => volumes(w, node).map((v) => ({ ...v, node })));
 
 export type StationPin = { commit: string; sha256: string };
 
@@ -107,55 +109,73 @@ export function resolveStation(env: Record<string, string | undefined> = process
 // runner's AppArmor policy and the outer container profiles stay in force.
 export const nestedSetting = (w: World) => "/var/tmp/" + w.id + "-nested-apparmor";
 
+export function maskApparmor(w: World) {
+  if (existsSync("/sys/module/apparmor/parameters/enabled"))
+    writeFileSync(nestedSetting(w), "N\n", { flag: "wx", mode: 0o444 });
+}
+
 export function createPool(w: World) {
+  const name = volumePool(w);
+  const kept = name !== w.id;
+  if (kept) {
+    const pools = JSON.parse(incus("query", "/1.0/storage-pools?recursion=1"));
+    const pool = pools.find((p: any) => p.name === name);
+    if (pool && (pool.driver !== "btrfs" || pool.config["user.proof-golden"] !== "pool"))
+      throw Error(name + " is not a proof pool");
+    if (pool) return;
+  }
   // Incus owns the sparse loop file, mount and loop device for this tagged pool.
   // Check backing space too, since df on the loop cannot see host exhaustion.
   const available = command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1);
-  const required = spec(w).poolGiB! + 2;
+  // A kept pool also holds the template and the one that replaces it.
+  const size = spec(w).poolGiB! * (kept ? 2 : 1);
+  const required = size + 2;
   if (!(Number(available) >= required * 2 ** 30)) throw Error(`need ${required} GiB free for nested world`);
-  if (existsSync("/sys/module/apparmor/parameters/enabled"))
-    writeFileSync(nestedSetting(w), "N\n", { flag: "wx", mode: 0o444 });
-  incus("storage", "create", w.id, "btrfs", `size=${spec(w).poolGiB}GiB`, "user.proof=" + w.id);
+  incus("storage", "create", name, "btrfs", `size=${size}GiB`, kept ? "user.proof-golden=pool" : "user.proof=" + w.id);
 }
 
-export function attachPool(w: World, node: App) {
+// Shifted volumes keep plain owners on disk, so a clone fits any guest.
+export const volumeConfig = (w: Pick<World, "id">) => ({ "security.shifted": "true", "user.proof": w.id });
+
+export function appDevices(w: World, node: Node) {
+  const devices: Record<string, Record<string, string>> = {};
+  if (existsSync(nestedSetting(w)))
+    devices["nested-apparmor"] = {
+      type: "disk",
+      source: nestedSetting(w),
+      path: "/sys/module/apparmor/parameters/enabled",
+      readonly: "true",
+    };
+  for (const { volume, path } of volumes(w, node))
+    devices[path] = { type: "disk", pool: volumePool(w), source: volume, path: "/var/lib/orbit/" + path };
+  return devices;
+}
+
+export async function attachPool(w: World, node: Node) {
   const name = w.id + "-" + node;
-  incus(
+  const config = Object.entries(volumeConfig(w)).map(([key, value]) => key + "=" + value);
+  await incusAsync(
     "config",
     "set",
     name,
     "security.syscalls.intercept.mknod=true",
     "security.syscalls.intercept.setxattr=true",
   );
-  if (existsSync(nestedSetting(w)))
-    incus(
+  for (const { volume } of volumes(w, node))
+    await incusAsync("storage", "volume", "create", volumePool(w), volume, ...config);
+  for (const [device, { type, ...options }] of Object.entries(appDevices(w, node)))
+    await incusAsync(
       "config",
       "device",
       "add",
       name,
-      "nested-apparmor",
-      "disk",
-      "source=" + nestedSetting(w),
-      "path=/sys/module/apparmor/parameters/enabled",
-      "readonly=true",
+      device,
+      type,
+      ...Object.entries(options).map(([key, value]) => key + "=" + value),
     );
-  for (const { volume, path } of volumes(w, node)) {
-    incus("storage", "volume", "create", w.id, volume, "user.proof=" + w.id);
-    incus(
-      "config",
-      "device",
-      "add",
-      name,
-      volume,
-      "disk",
-      "pool=" + w.id,
-      "source=" + volume,
-      "path=/var/lib/orbit/" + path,
-    );
-  }
 }
 
-export function prepareApp(w: World, node: App) {
+export function prepareApp(w: World, node: Node) {
   script(
     w,
     node,
@@ -169,7 +189,9 @@ for kind in uid gid; do
   awk '$1 == 0 && $3 >= 10000000 { ok=1 } END { exit !ok }' /proc/self/\${kind}_map
   echo root:1000000:9000000 >>/etc/sub$kind
 done
-sysctl -qw net.ipv4.ip_forward=1
+# Guests restart between the enrolled snapshot and the test, so keep this on disk.
+echo net.ipv4.ip_forward=1 >/etc/sysctl.d/90-proof.conf
+sysctl -qp /etc/sysctl.d/90-proof.conf
 mkdir -p /etc/apparmor.d/disable
 for profile in wg wg-quick; do
   ln -sf /etc/apparmor.d/$profile /etc/apparmor.d/disable/$profile
@@ -180,7 +202,7 @@ done
 
 // Seed only the content-addressed download cache. The normal app-dev converge
 // checks length and digest, unpacks, smoke-tests and activates Station.
-export function stageStation(w: World, node: App) {
+export function stageStation(w: World, node: Node) {
   const { commit, sha256 } = w.station ? validateStationPin(w.station.commit, w.station.sha256) : resolveStation();
   script(
     w,
@@ -199,7 +221,7 @@ printf '{"commit":"${commit}","sha256":"${sha256}","bytes":%s}' "$(stat -c %s ${
   );
 }
 
-export function installedStation(w: World, node: App) {
+export function installedStation(w: World, node: Node) {
   return script(
     w,
     node,
