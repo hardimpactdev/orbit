@@ -38,6 +38,8 @@ mod subagents;
 
 mod rate_limits;
 mod retries;
+#[cfg(test)]
+pub(crate) use goals::WAITS_FOR_WAKE;
 pub use goals::{
     GoalCommand, describe as describe_goal, objective_too_long, parse_command, provider_goal,
     with_restart_goal_context,

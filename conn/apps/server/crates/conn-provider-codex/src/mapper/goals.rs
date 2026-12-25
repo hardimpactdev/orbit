@@ -17,6 +17,10 @@ use super::{
 /// `MAX_THREAD_GOAL_OBJECTIVE_CHARS` (`effect-codex-app-server`), in code points.
 const MAX_OBJECTIVE_CHARS: usize = 4_000;
 
+/// The `lastCheck` of a goal paused until delegated work wakes the thread. The engine stores
+/// the goal row and hands it back, so a later session knows this pause from the user's own.
+pub(crate) const WAITS_FOR_WAKE: &str = "Paused until delegated work wakes this thread.";
+
 /// `CodexGoalObjectiveTooLongError`'s message, when the objective is too long.
 pub fn objective_too_long(objective: &str) -> Option<String> {
     let length = objective.chars().count();
@@ -96,6 +100,15 @@ struct GoalHold {
     next: PendingTurn,
 }
 
+/// A hold whose goal is being paused (`pauseClaimedGoal`).
+struct ClaimedHold {
+    hold: GoalHold,
+    /// [`Goals::notified`] when the pause went out.
+    version: u64,
+    /// Delegated work will wake the thread: the next turn resumes the goal.
+    for_wake: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Goals {
     /// Native root thread → its goal row (`goalsByNativeThread`); `null` for none.
@@ -108,9 +121,11 @@ pub(super) struct Goals {
     /// Native thread → whether Stop cancelled the activation (`goalActivations`).
     activations: HashMap<String, bool>,
     holds: HashMap<String, GoalHold>,
-    /// Holds whose grace ran out, waiting for the goal's pause (`pauseClaimedGoal`), with
-    /// [`Self::notified`] when the pause went out.
-    claimed: HashMap<String, (GoalHold, u64)>,
+    /// Holds waiting for the goal's pause: their grace ran out, or delegated work will wake
+    /// the thread.
+    claimed: HashMap<String, ClaimedHold>,
+    /// Native threads whose goal is paused until the thread's next turn (`goalsPausedForWake`).
+    waits_for_wake: HashSet<String>,
     /// Stops and expiry pauses in flight (`goalStops`).
     stops: HashMap<String, u32>,
     seq: u64,
@@ -123,8 +138,9 @@ pub(super) struct Goals {
 
 impl Goals {
     #[cfg(test)]
-    pub(super) fn sizes(&self) -> [usize; 8] {
+    pub(super) fn sizes(&self) -> [usize; 9] {
         [
+            self.waits_for_wake.len(),
             self.notified_at.len(),
             self.claimed.len(),
             self.goals.len(),
@@ -164,10 +180,62 @@ impl<E: Env> Mapper<E> {
     }
 
     /// Stores the goal Codex answered with (`goalsByNativeThread.set`), showing nothing yet.
+    /// A goal that ended or stopped for a reason of its own no longer waits for a wake.
     pub fn store_goal(&mut self, native: &str, codex_goal: &Value) {
-        self.goals
-            .goals
-            .insert(native.to_owned(), provider_goal(codex_goal));
+        let mut goal = provider_goal(codex_goal);
+        match goal["status"].as_str() {
+            Some("paused") if self.goals.waits_for_wake.contains(native) => {
+                goal["lastCheck"] = json!(WAITS_FOR_WAKE);
+            }
+            Some("active" | "paused") => {}
+            _ => {
+                self.goals.waits_for_wake.remove(native);
+            }
+        }
+        self.goals.goals.insert(native.to_owned(), goal);
+    }
+
+    /// Whether the goal is paused until the thread's next turn.
+    pub fn goal_waits_for_wake(&self, native: &str) -> bool {
+        self.goals.waits_for_wake.contains(native)
+    }
+
+    /// The goal stays paused until the thread's next turn, and its row says so.
+    pub fn begin_goal_wait(&mut self, native: &str) -> Vec<Out> {
+        let mut out = Vec::new();
+        if !matches!(self.goals.status(native), Some("active" | "paused")) {
+            return out;
+        }
+        self.goals.waits_for_wake.insert(native.to_owned());
+        if let Some(goal) = self.goals.goals.get_mut(native)
+            && goal["status"] == "paused"
+        {
+            goal["lastCheck"] = json!(WAITS_FOR_WAKE);
+            self.emit_goal_update(native, &mut out);
+        }
+        out
+    }
+
+    /// The thread's turn takes the paused goal over. Returns whether it waited for one.
+    pub fn take_goal_wait(&mut self, native: &str) -> bool {
+        self.goals.waits_for_wake.remove(native)
+    }
+
+    /// A Stop or a `/goal` command decides about the goal now: no later turn resumes it.
+    pub fn cancel_goal_wait(&mut self, native: &str) -> Vec<Out> {
+        let mut out = Vec::new();
+        if let Some(claimed) = self.goals.claimed.get_mut(native) {
+            claimed.for_wake = false;
+        }
+        if self.goals.waits_for_wake.remove(native)
+            && let Some(goal) = self.goals.goals.get_mut(native)
+        {
+            if let Some(goal) = goal.as_object_mut() {
+                goal.remove("lastCheck");
+            }
+            self.emit_goal_update(native, &mut out);
+        }
+        out
     }
 
     /// The goal-notification count, taken before a request whose answer may race Codex's
@@ -222,6 +290,7 @@ impl<E: Env> Mapper<E> {
     }
 
     /// `rememberRootProviderThread`: the thread a root turn runs on, whose row carries the goal.
+    /// A session that knows no goal yet takes over a wait an earlier session stored in the row.
     pub fn remember_root_thread(
         &mut self,
         native: &str,
@@ -229,6 +298,14 @@ impl<E: Env> Mapper<E> {
         show: bool,
     ) -> Vec<Out> {
         let mut out = Vec::new();
+        let goal = &provider_thread["goal"];
+        if goal["status"] == "paused"
+            && goal["lastCheck"] == WAITS_FOR_WAKE
+            && !self.goals.goals.contains_key(native)
+        {
+            self.goals.goals.insert(native.to_owned(), goal.clone());
+            self.goals.waits_for_wake.insert(native.to_owned());
+        }
         self.goals
             .threads
             .insert(native.to_owned(), provider_thread);
@@ -380,7 +457,8 @@ impl<E: Env> Mapper<E> {
         }
         let orphan = self.goals.threads.contains_key(native_thread)
             && (self.goals.status(native_thread) == Some("active")
-                || self.goals.stops.contains_key(native_thread));
+                || self.goals.stops.contains_key(native_thread)
+                || self.goals.waits_for_wake.contains(native_thread));
         if orphan {
             out.push(Out::StopOrphanGoalTurn {
                 thread: native_thread.to_owned(),
@@ -408,14 +486,40 @@ impl<E: Env> Mapper<E> {
         {
             return self.release_goal_hold(native, Some(seq));
         }
+        self.claim_goal_hold(native, false)
+    }
+
+    /// Whether the active goal of this held run can be paused for a wake. While a `/goal` still
+    /// activates the goal it cannot: the end of the grace or of the next goal turn asks again.
+    pub fn goal_can_wait(&self, native: &str, seq: u64) -> bool {
+        self.goals.holds.get(native).is_some_and(|h| h.seq == seq)
+            && !self.goals.updates_held.contains(native)
+            && !self.goals.stops.contains_key(native)
+            && self.goals.status(native) == Some("active")
+    }
+
+    /// Delegated work will wake the thread: the held run settles once the goal is paused, with
+    /// no grace, and the thread's next turn resumes the goal.
+    pub fn pause_goal_for_wake(&mut self, native: &str, seq: u64) -> Vec<Out> {
+        if self.goal_can_wait(native, seq) {
+            self.claim_goal_hold(native, true)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `claimGoalHold`: the held run waits for the goal's pause.
+    fn claim_goal_hold(&mut self, native: &str, for_wake: bool) -> Vec<Out> {
         let Some(hold) = self.goals.holds.remove(native) else {
             return Vec::new();
         };
         self.goal_stop_begin(native);
-        let version = self.goals.notified;
-        self.goals
-            .claimed
-            .insert(native.to_owned(), (hold, version));
+        let claimed = ClaimedHold {
+            hold,
+            version: self.goals.notified,
+            for_wake,
+        };
+        self.goals.claimed.insert(native.to_owned(), claimed);
         vec![Out::PauseGoal {
             thread: native.to_owned(),
         }]
@@ -425,13 +529,17 @@ impl<E: Env> Mapper<E> {
     pub fn goal_paused(&mut self, native: &str, response: Option<&Value>) -> Vec<Out> {
         let mut out = Vec::new();
         let claimed = self.goals.claimed.remove(native);
-        if let (Some(response), Some((_, version))) = (response, &claimed)
-            && self.store_goal_answer(native, &response["goal"], *version)
-        {
-            self.emit_goal_update(native, &mut out);
-        }
-        if let Some((hold, _)) = claimed {
-            out.extend(self.settle_goal_hold(hold, "completed"));
+        if let Some(claimed) = claimed {
+            let stored = response.is_some_and(|response| {
+                self.store_goal_answer(native, &response["goal"], claimed.version)
+            });
+            if claimed.for_wake {
+                out.extend(self.begin_goal_wait(native));
+            }
+            if stored {
+                self.emit_goal_update(native, &mut out);
+            }
+            out.extend(self.settle_goal_hold(claimed.hold, "completed"));
         }
         self.goal_stop_end(native);
         out
@@ -526,7 +634,7 @@ impl<E: Env> Mapper<E> {
             .goals
             .holds
             .drain()
-            .chain(self.goals.claimed.drain().map(|(n, (h, _))| (n, h)))
+            .chain(self.goals.claimed.drain().map(|(n, c)| (n, c.hold)))
             .map(|(_, h)| h)
             .collect();
         for hold in holds {

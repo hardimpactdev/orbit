@@ -167,6 +167,8 @@ struct State {
     restart_loads: HashMap<String, RestartLoad>,
     /// Turns no run owns on each thread, until Codex reports their end (`orphanTurns`).
     orphan_turns: HashMap<String, OrphanTurn>,
+    /// Whether delegated work will wake the thread (`set_goal_stop_check`).
+    goal_stop_check: Option<conn_provider::GoalStopCheck>,
 }
 
 impl CodexSession {
@@ -373,9 +375,12 @@ impl CodexSession {
             .await
             .map_err(|detail| ProviderError::Protocol { detail })?
         };
-        let result = self
-            .start_native_turn(&native, &input, codex_input, continues_restart_goal)
-            .await;
+        let result = if inner.resumes_waiting_goal(&native, run_id).await? {
+            self.activate_goal(&native, &input, codex_input).await
+        } else {
+            self.start_native_turn(&native, &input, codex_input, continues_restart_goal)
+                .await
+        };
         if result.is_ok() {
             inner.lock().restart_loads.remove(&native);
         }
@@ -791,6 +796,14 @@ impl CodexSession {
         let current = request("thread/goal/get", json!({ "threadId": native })).await?;
         inner.lock().mapper.store_goal(native, &current["goal"]);
         let current = mapper::provider_goal(&current["goal"]);
+        // The user decides about the goal now: a later wake does not resume it.
+        if matches!(
+            command,
+            GoalCommand::Clear | GoalCommand::Pause | GoalCommand::Set(_)
+        ) {
+            let outs = inner.lock().mapper.cancel_goal_wait(native);
+            inner.deliver(outs).await;
+        }
         let none = || Some("No goal is set.".to_owned());
         let reply = match command {
             GoalCommand::Show => {
@@ -903,7 +916,15 @@ impl CodexSession {
                     return Ok(());
                 }
             }
-            set("active").await?;
+            let waited = inner.lock().mapper.take_goal_wait(native);
+            if let Err(error) = set("active").await {
+                // Still paused: the next turn tries again, unless Stop ended this one.
+                if waited && !inner.start_abandoned(run_id) {
+                    let outs = inner.lock().mapper.begin_goal_wait(native);
+                    inner.deliver(outs).await;
+                }
+                return Err(error);
+            }
             if inner.lock().mapper.goal_activation_stopped(native) {
                 set("paused").await?;
             }
@@ -985,6 +1006,7 @@ impl CodexSession {
                 goal_tasks: Vec::new(),
                 restart_loads: HashMap::new(),
                 orphan_turns: HashMap::new(),
+                goal_stop_check: None,
             }),
             progressed: Notify::new(),
             abandon: Notify::new(),
@@ -1464,6 +1486,50 @@ impl Inner {
         Ok(())
     }
 
+    /// Whether this turn resumes a goal paused until delegated work wakes the thread. Codex is
+    /// asked first: another client may have changed the goal since.
+    async fn resumes_waiting_goal(&self, native: &str, run_id: &str) -> ProviderResult<bool> {
+        let version = {
+            let state = self.lock();
+            if !state.mapper.goal_waits_for_wake(native) {
+                return Ok(false);
+            }
+            state.mapper.goal_version()
+        };
+        let answer = self
+            .unless_abandoned(run_id, async {
+                Ok(self
+                    .server
+                    .request("thread/goal/get", json!({ "threadId": native }))
+                    .await)
+            })
+            .await?;
+        // Unknown: the message still goes out, and the next turn asks again.
+        let Ok(answer) = answer else {
+            return Ok(false);
+        };
+        let mut state = self.lock();
+        state
+            .mapper
+            .store_goal_answer(native, &answer["goal"], version);
+        Ok(state.mapper.goal_waits_for_wake(native))
+    }
+
+    /// Whether the goal of a held run pauses now, because delegated work will wake the thread.
+    async fn goal_waits(&self, thread: &str, seq: u64) -> bool {
+        let check = {
+            let state = self.lock();
+            // A closing session pauses no goal; its close settles the held run.
+            (!state.closed && state.mapper.goal_can_wait(thread, seq))
+                .then(|| state.goal_stop_check.clone())
+                .flatten()
+        };
+        match check {
+            Some(check) => check().await && !self.lock().closed,
+            None => false,
+        }
+    }
+
     /// Ends a restart load whose run did not take the goal over (`endRestartLoad`).
     async fn end_restart_load_inner(&self, native: &str, expected_run_id: &str, run_ended: bool) {
         {
@@ -1895,7 +1961,12 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
             }
             _ => None,
         };
-        let outs = {
+        // A turn that ended while its `/goal` still activated the goal was not asked about.
+        let grace_waits = match &msg {
+            SessionMsg::GoalGrace { thread, seq } => inner.goal_waits(thread, *seq).await,
+            _ => false,
+        };
+        let mut outs = {
             let mut state = inner.lock();
             match msg {
                 SessionMsg::Frame(frame) => state.mapper.handle(frame),
@@ -1908,6 +1979,9 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                 // A closing session pauses no goal; its close settles the held run.
                 SessionMsg::GoalGrace { .. } | SessionMsg::GoalPaused { .. } if state.closed => {
                     Vec::new()
+                }
+                SessionMsg::GoalGrace { thread, seq } if grace_waits => {
+                    state.mapper.pause_goal_for_wake(&thread, seq)
                 }
                 SessionMsg::GoalGrace { thread, seq } => {
                     state.mapper.goal_grace_ended(&thread, seq)
@@ -1965,6 +2039,16 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                         .await;
                 }
             });
+        }
+        // Codex continues a goal at once, so the pause goes out before the next frame is read.
+        let held = outs.iter().find_map(|out| match out {
+            Out::GoalHeld { thread, seq } => Some((thread.clone(), *seq)),
+            _ => None,
+        });
+        if let Some((thread, seq)) = held
+            && inner.goal_waits(&thread, seq).await
+        {
+            outs.extend(inner.lock().mapper.pause_goal_for_wake(&thread, seq));
         }
         inner.deliver(outs).await;
         inner.settle_closed();
@@ -2785,9 +2869,21 @@ impl Session for CodexSession {
     /// next start on the thread waits until that turn ended.
     fn abandon_turn_start(&self, input: conn_provider::AbandonTurnStartInput) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            self.inner.lock().abandoned_run = Some(input.run_id.as_str().to_owned());
+            let outs = {
+                let mut state = self.inner.lock();
+                state.abandoned_run = Some(input.run_id.as_str().to_owned());
+                match state.thread.as_ref().map(|(native, _)| native.clone()) {
+                    Some(native) => state.mapper.cancel_goal_wait(&native),
+                    None => Vec::new(),
+                }
+            };
             self.inner.abandon.notify_waiters();
+            self.inner.deliver(outs).await;
         })
+    }
+
+    fn set_goal_stop_check(&self, check: conn_provider::GoalStopCheck) {
+        self.inner.lock().goal_stop_check = Some(check);
     }
 
     fn steer_turn(&self, input: SteerInput) -> BoxFuture<'_, ProviderResult<()>> {
@@ -3068,13 +3164,15 @@ impl Session for CodexSession {
                 return self.interrupt_native(input, Vec::new()).await;
             };
             // `turnsBefore`: the pause can let the run settle, which drops its turns.
-            let earlier = {
+            let (earlier, outs) = {
                 let mut state = inner.lock();
                 state.mapper.goal_stop_begin(&goal_thread);
-                state
+                let roots = state
                     .mapper
-                    .stop_roots(&goal_thread, input.provider_turn_id.as_str())
+                    .stop_roots(&goal_thread, input.provider_turn_id.as_str());
+                (roots, state.mapper.cancel_goal_wait(&goal_thread))
             };
+            inner.deliver(outs).await;
             let result = async {
                 if inner.lock().mapper.goal_status(&goal_thread).as_deref() == Some("active") {
                     let version = inner.lock().mapper.goal_version();

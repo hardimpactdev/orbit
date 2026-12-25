@@ -3,12 +3,14 @@
 //! wire and in the events. Ports the "native goals" cases of `CodexAdapterV2.test.ts`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use conn_contract::{ProviderThread, from_json, to_json};
 use conn_provider::{
-    AbandonTurnStartInput, EnsureThreadInput, InterruptInput, OpenSessionInput, OpenedSession,
-    Provider, ProviderEvent, Session,
+    AbandonTurnStartInput, EnsureThreadInput, GoalStopCheck, InterruptInput, OpenSessionInput,
+    OpenedSession, Provider, ProviderEvent, Session,
 };
 use conn_provider_support::ids;
 use serde_json::{Value, json};
@@ -883,6 +885,286 @@ async fn end_restart_load_and_retry_restart_load_manage_goal_pause() {
             .any(|r| r["method"] == "thread/goal/set" && r["params"]["status"] == "paused"),
         "ending active retry run must pause goal"
     );
+    fixture.finish().await;
+}
+
+/// The app-server for a goal that delegates. The first activation ends the goal turn `g1`, and
+/// Codex continues at once with `g2`. The wake turn `w1` starts on "Subagent completed"; the
+/// next activation ends it and continues with `w2`, which completes the goal.
+fn delegating_script(current: &str) -> String {
+    let frames = |frames: &[String]| -> String {
+        frames
+            .iter()
+            .map(|frame| format!("        emit '{frame}'\n"))
+            .collect()
+    };
+    // The goal turn outlives its activation, as a model turn does.
+    let first = frames(&[
+        updated("active", 10, "\"g1\""),
+        turn_frame("turn/completed", "g1", "completed"),
+        turn_frame("turn/started", "g2", "inProgress"),
+    ]);
+    let wake = frames(&[
+        updated("active", 20, "\"w1\""),
+        turn_frame("turn/completed", "w1", "completed"),
+        turn_frame("turn/started", "w2", "inProgress"),
+        updated("complete", 30, "\"w2\""),
+        turn_frame("turn/completed", "w2", "completed"),
+    ]);
+    let active = goal("active", 0);
+    let paused = goal("paused", 10);
+    script_with(
+        current,
+        &[],
+        &format!(
+            r#"    *'"method":"turn/start"'*'Subagent completed'*)
+      woken=1
+      emit "{{\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"w1\",\"startedAt\":null}}}}}}" ;;
+    *'"method":"thread/resume"'*) emit "{{\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"th1\",\"updatedAt\":1}}}}}}" ;;
+    *'"method":"thread/goal/get"'*)
+      if [ "${{goal_set:-0}}" = 1 ]; then current='{paused}'; else current='{current}'; fi
+      emit "{{\"id\":$id,\"result\":{{\"goal\":$current}}}}" ;;
+    *'"method":"thread/goal/set"'*'"status":"active"'*)
+      goal_set=1
+      emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{active}')}}}}"
+      sleep 0.3
+      if [ "${{woken:-0}}" = 1 ]; then
+{wake}      else
+{first}      fi ;;"#
+        ),
+    )
+}
+
+/// A stop check that answers `pending`, and how often it was asked.
+fn stop_check(pending: bool) -> (GoalStopCheck, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let check: GoalStopCheck = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { pending })
+    });
+    (check, asked)
+}
+
+/// The statuses the session set on the goal, in order.
+fn set_statuses(requests: &[Value]) -> Vec<Value> {
+    requests
+        .iter()
+        .filter(|r| r["method"] == "thread/goal/set")
+        .map(|r| r["params"]["status"].clone())
+        .collect()
+}
+
+/// Runs a new goal until its run ends with the goal paused for a wake. Returns the goal row.
+async fn pause_for_wake(fixture: &mut Fixture) -> Value {
+    fixture.session.set_goal_stop_check(stop_check(true).0);
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 1, &format!("/goal {OBJECTIVE}")))
+        .await
+        .unwrap();
+    let events = fixture.until_terminal().await;
+    let g1 = ids::provider_turn_id(DRIVER, "g1");
+    assert_eq!(terminals(&events), [(g1, "completed".to_owned())]);
+    events
+        .iter()
+        .rfind(|e| e["type"] == "provider_thread.updated")
+        .expect("the paused goal shows before the run ends")["providerThread"]["goal"]
+        .clone()
+}
+
+/// `goalsPausedForWake`: the run ends without the grace, the turn Codex already continued with
+/// is stopped, and the wake turn resumes the same goal until Codex completes it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_goal_pauses_for_a_delegated_wake_and_the_wake_turn_resumes_it() {
+    let script = delegating_script("null");
+    // `until_terminal` gives up long before this grace.
+    let mut fixture = Fixture::open("wake", &script, Duration::from_secs(60)).await;
+    let paused = pause_for_wake(&mut fixture).await;
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["objective"], OBJECTIVE);
+
+    fixture.session.set_goal_stop_check(stop_check(false).0);
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 2, "Subagent completed: tests"))
+        .await
+        .unwrap();
+    let events = fixture.until_terminal().await;
+    let w2 = ids::provider_turn_id(DRIVER, "w2");
+    assert_eq!(terminals(&events), [(w2, "completed".to_owned())]);
+    let goals = goal_statuses(&events);
+    assert!(goals.contains(&json!("active")), "{goals:?}");
+    assert_eq!(goals.last(), Some(&json!("complete")));
+
+    let requests = fixture.requests();
+    let interrupted: Vec<&Value> = requests
+        .iter()
+        .filter(|r| r["method"] == "turn/interrupt")
+        .map(|r| &r["params"]["turnId"])
+        .collect();
+    assert_eq!(interrupted, ["g2"]);
+    let wake = requests
+        .iter()
+        .position(|r| r["params"]["input"][0]["text"] == "Subagent completed: tests")
+        .expect("the wake's own text starts the turn");
+    assert_eq!(set_statuses(&requests[wake..]), ["active"]);
+    assert!(!methods(&requests).contains(&"thread/goal/clear"));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["params"]["objective"].is_string())
+            .count(),
+        1,
+        "the goal is set once"
+    );
+    fixture.finish().await;
+}
+
+/// With no delegated work pending, Codex's continuation stays in the run. An ordinary turn
+/// never asks, whatever is pending.
+#[tokio::test(flavor = "current_thread")]
+async fn a_goal_without_a_pending_wake_continues_and_plain_turns_never_ask() {
+    let mut frames = vec![
+        updated("active", 0, "\"g1\""),
+        turn_frame("turn/completed", "g1", "completed"),
+        turn_frame("turn/started", "g2", "inProgress"),
+        updated("complete", 1200, "\"g2\""),
+        turn_frame("turn/completed", "g2", "completed"),
+    ];
+    // The goal turn outlives its activation, as a model turn does.
+    frames[0] = format!("{}'; sleep 0.3; emit '{}", frames[0], frames[0]);
+    let script = script("null", &frames);
+    let mut fixture = Fixture::open("no-wake", &script, Duration::from_secs(5)).await;
+    let (check, asked) = stop_check(false);
+    fixture.session.set_goal_stop_check(check);
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 1, &format!("/goal {OBJECTIVE}")))
+        .await
+        .unwrap();
+    let events = fixture.until_terminal().await;
+    let g2 = ids::provider_turn_id(DRIVER, "g2");
+    assert_eq!(terminals(&events), [(g2, "completed".to_owned())]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let requests = fixture.requests();
+    assert_eq!(set_statuses(&requests), ["paused", "active"]);
+    assert!(!methods(&requests).contains(&"turn/interrupt"));
+
+    let (check, asked) = stop_check(true);
+    fixture.session.set_goal_stop_check(check);
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 2, "plain request"))
+        .await
+        .unwrap();
+    fixture.until_terminal().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        methods(&fixture.requests()[requests.len()..]),
+        ["turn/start"]
+    );
+    fixture.finish().await;
+}
+
+/// The engine closes an idle session while delegated work runs. A new session resumes the goal
+/// from the stored row, but not one the user paused.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reopened_session_resumes_only_a_goal_paused_for_a_wake() {
+    let script = delegating_script(&goal("paused", 10));
+    let mut fixture = Fixture::open("wake-reopen", &script, Duration::from_secs(60)).await;
+    let for_wake = pause_for_wake(&mut fixture).await;
+    let mut by_user = for_wake.clone();
+    by_user.as_object_mut().unwrap().remove("lastCheck");
+    for (id, row, resumes) in [("s2", by_user, false), ("s3", for_wake, true)] {
+        fixture.session.close().await;
+        let before = fixture.requests().len();
+        let OpenedSession {
+            session, events, ..
+        } = open_session(&fixture.provider, id).await;
+        (fixture.session, fixture.events) = (session, events);
+        let mut thread = to_json(&fixture.thread);
+        thread["goal"] = row;
+        // What the engine stored: the contract's fields only.
+        let stored: ProviderThread = from_json(thread).unwrap();
+        let thread = fixture
+            .session
+            .ensure_thread(EnsureThreadInput {
+                thread_id: "t1".into(),
+                title: None,
+                model_selection: selection(),
+                runtime_policy: policy(),
+                existing_provider_thread: Some(stored),
+            })
+            .await
+            .unwrap();
+        let text = if resumes {
+            "Subagent completed: tests"
+        } else {
+            "plain request"
+        };
+        fixture
+            .session
+            .start_turn(turn(&thread, 2, text))
+            .await
+            .unwrap();
+        let events = fixture.until_terminal().await;
+        let requests = fixture.requests()[before..].to_vec();
+        if resumes {
+            assert_eq!(set_statuses(&requests), ["active"]);
+            assert_eq!(goal_statuses(&events).last(), Some(&json!("complete")));
+        } else {
+            assert!(set_statuses(&requests).is_empty(), "{requests:?}");
+        }
+    }
+    fixture.finish().await;
+}
+
+/// `/goal pause` while the goal waits is the user's decision: the wake leaves it paused.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wake_does_not_resume_a_goal_the_user_paused_meanwhile() {
+    let script = delegating_script(&goal("paused", 10));
+    let mut fixture = Fixture::open("wake-user-pause", &script, Duration::from_secs(60)).await;
+    pause_for_wake(&mut fixture).await;
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 2, "/goal pause"))
+        .await
+        .unwrap();
+    let events = fixture.until_terminal().await;
+    let row = &events
+        .iter()
+        .rfind(|e| e["type"] == "provider_thread.updated")
+        .unwrap()["providerThread"]["goal"];
+    assert_eq!(row["status"], "paused");
+    assert!(row.get("lastCheck").is_none(), "{row}");
+    let before = fixture.requests().len();
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 3, "plain request"))
+        .await
+        .unwrap();
+    fixture.until_terminal().await;
+    assert_eq!(methods(&fixture.requests()[before..]), ["turn/start"]);
+    fixture.finish().await;
+}
+
+/// A goal turn that ends before its goal is active is asked about when the grace ends.
+#[tokio::test(flavor = "current_thread")]
+async fn a_goal_turn_that_ends_during_activation_still_waits_for_the_wake() {
+    let case = format!(
+        r#"    *'"method":"thread/goal/set"'*'"status":"active"'*)
+      emit '{completed}'
+      sleep 0.1
+      emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{active}')}}}}" ;;"#,
+        completed = turn_frame("turn/completed", "g1", "completed"),
+        active = goal("active", 0),
+    );
+    let script = script_with("null", &[], &case);
+    let mut fixture = Fixture::open("wake-grace", &script, Duration::from_millis(500)).await;
+    let paused = pause_for_wake(&mut fixture).await;
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["lastCheck"], crate::mapper::WAITS_FOR_WAKE);
     fixture.finish().await;
 }
 
