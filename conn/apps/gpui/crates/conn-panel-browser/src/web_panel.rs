@@ -5514,7 +5514,7 @@ mc.registerTool({{
                 !policy.scripts,
                 "{why}: a bridged panel runs no agent scripts"
             );
-            assert_eq!(policy.private_params, ["bridge", "token"]);
+            assert_eq!(policy.private_params, ["bridge", "token", "bridge_hub"]);
         }
         let older = make_addon(
             "older",

@@ -1608,7 +1608,11 @@ mod tests {
             let (_dir, addon) = installed_addon(id, manifest);
             let policy = addon.preview_policy(None);
             assert_eq!(policy.scripts, scripts, "{id}");
-            assert_eq!(policy.private_params, ["bridge", "token"], "{id}");
+            assert_eq!(
+                policy.private_params,
+                ["bridge", "token", "bridge_hub"],
+                "{id}"
+            );
         }
         let (_dir, api) = installed_addon(
             "api-addon",
