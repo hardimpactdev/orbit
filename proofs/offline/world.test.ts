@@ -290,13 +290,21 @@ test("APT exit 100 fails up and leaves only sanitized setup evidence for upload"
     const result = up(
       dir,
       `
+if test "$1" = query; then
+  guest=$(expr "$2" : '/1.0/instances/op[0-9a-f]*-\\(.*\\)/state?project=default$') || exit 9
+  if test -e "$WORLD_BIN/asked-$guest"; then touch "$WORLD_BIN/awake-$guest"; processes=9; else processes=-1; fi
+  touch "$WORLD_BIN/asked-$guest"
+  addresses=$(for n in 11 12 13 14 15 16; do printf '{"address":"10.1.2.%s"},' $n; done)
+  echo "{\\"processes\\":$processes,\\"network\\":{\\"eth0\\":{\\"addresses\\":[\${addresses%,}]}}}"
+  exit 0
+fi
 test "$1 $2" = "--project default" || exit 9
 shift 2
+if test "$1" = exec && ! test -e "$WORLD_BIN/awake-\${2#op????????????-}"; then touch "$WORLD_BIN/early"; fi
 case "$*" in
   "network get "*) echo 10.1.2.1/24 ;;
   "config get "*'-machine volatile.base_image') echo "$WORLD_MACHINE_FINGERPRINT" ;;
   "config get "*' volatile.base_image') echo "$WORLD_IMAGE_FINGERPRINT" ;;
-  "exec "*' ip -4 addr show') echo 'inet 10.1.2.11/24 inet 10.1.2.12/24 inet 10.1.2.13/24 inet 10.1.2.14/24 inet 10.1.2.15/24 inet 10.1.2.16/24' ;;
   "exec "*' apt-get '*' APT::Update::Error-Mode=any update')
     echo 'Failed to fetch http://synthetic:secret@example.invalid' >&2
     exit 100 ;;
@@ -305,6 +313,9 @@ esac`,
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("gateway apt update failed (100)");
     expect(result.stderr.toString()).toContain("node-a apt update failed (100)");
+    // A command sent to a machine whose agent is not up yet can crash the Incus daemon.
+    expect(existsSync(dir + "/awake-machine")).toBe(true);
+    expect(existsSync(dir + "/early")).toBe(false);
     expect(result.stderr.toString()).not.toContain("synthetic:secret");
     const receipt = JSON.parse(readFileSync(dir + "/receipt", "utf8"));
     expect(receipt.build_sha).toBe(build_sha);

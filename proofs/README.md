@@ -52,7 +52,7 @@ Nothing in this pool outlives a host crash usefully, so `sync=disabled` is safe 
 
 ## Commands in guests
 
-Incus 7.0.2 has a race that takes down its whole daemon, and with it the sessions of every other project: a command that ends before the client's control socket is connected. So every guest command first waits for one line of input, which the client sends only when all its sockets are up (`gate` in [lib/incus.ts](lib/incus.ts)). Run commands through `exec`, `execAsync` and `script`, never with a bare `incus exec`.
+Incus 7.0.2 has a race that takes down its whole daemon, and with it the sessions of every other project: a command that ends before the client's control socket is connected. So every guest command first waits for one line of input, which the client sends only when all its sockets are up (`gate` in [lib/incus.ts](lib/incus.ts)). Run commands through `exec`, `execAsync` and `script`, never with a bare `incus exec`. A command the daemon cannot start ends just as early, so wait for a guest you start with `answers`, which reads its state, and never by retrying a command.
 
 ## The control world
 

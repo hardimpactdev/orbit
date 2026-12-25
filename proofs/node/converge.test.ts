@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
-import { exec, incusAsync, script, settle, until, type Guest } from "../lib/incus";
+import { answers, exec, incusAsync, script, settle, until, type Guest } from "../lib/incus";
 import { agentPid, enrollment, lifecycle, restartHub } from "../lib/lifecycle";
 
 const GiB = 2 ** 30;
@@ -208,6 +208,7 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
         await incusAsync("start", `${w.id}-${name}`);
         await withCleanup(
           async () => {
+            await answers(w, name, 90);
             await until("the machine", 90, () => exec(w, name, ["systemctl", "is-active", "ssh"]) === "active", true);
             exec(w, name, ["bash", "-c", "install -d -m700 /root/.ssh; cat >/root/.ssh/authorized_keys"], exec(w, "gateway", ["cat", "/etc/orbit/ssh/hub.pub"]) + "\n");
             const joined = await run("POST", "/nodes", enrollment(w, name), { kind: "node.add", node: name, seconds: 240 });

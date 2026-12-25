@@ -5,7 +5,7 @@ import { parseInventory } from "../lib/containers";
 import { diagnostic, protect, serialize, withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
 import { parseSamples, summarize } from "../lib/https";
-import { command, gate, opened, type World } from "../lib/incus";
+import { awake, command, gate, opened, type World } from "../lib/incus";
 import { identityDigest } from "../lib/world";
 
 test("incomplete inventory is distinct from an empty project", () => {
@@ -24,6 +24,16 @@ test("a guest command waits for the client's first line and never sees it", () =
   // A client that never got its sockets sends nothing.
   expect(() => command([...gate, "echo", "ran"], "")).toThrow("sh failed (1)");
   expect(() => command([...gate, "sh", "-c", "exit 7"], opened(""))).toThrow("sh failed (7)");
+});
+
+test("a machine is awake only once its agent reports processes and its address", () => {
+  const network = { eth0: { addresses: [{ address: "fe80::1" }, { address: "10.241.10.7" }] } };
+  expect(awake({ processes: 31, network }, "10.241.10.7")).toBe(true);
+  // Without the agent the address may still be known, from the DHCP lease.
+  expect(awake({ processes: -1, network }, "10.241.10.7")).toBe(false);
+  expect(awake({ processes: 31, network }, "10.241.10.8")).toBe(false);
+  expect(awake({ processes: 31, network: null }, "10.241.10.7")).toBe(false);
+  expect(awake({}, "10.241.10.7")).toBe(false);
 });
 
 test("serial peer trace distinguishes long gaps and consecutive failed rounds", () => {

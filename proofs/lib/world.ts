@@ -1,6 +1,7 @@
 import { readFileSync, existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, createHash } from "node:crypto";
 import {
+  answers,
   client,
   command,
   commandAsync,
@@ -469,14 +470,7 @@ async function createGuests(w: World) {
     const app = nested(w) && appNodes(w).find((n) => n === g);
     if (app) await attachPool(w, app);
     await guestStep(g, "start", client("start", name), 240);
-    await until(
-      g + " address",
-      machine ? 180 : 90,
-      () => {
-        return exec(w, g, ["ip", "-4", "addr", "show"]).includes("inet " + w.ips[g] + "/");
-      },
-      true,
-    );
+    await answers(w, g, machine ? 180 : 90);
     if (app) prepareApp(w, app);
     const packages = packagesOf(w, g);
     if (packages.length) {

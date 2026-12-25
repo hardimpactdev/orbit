@@ -123,6 +123,16 @@ function guestCommand(w: World, guest: Guest, args: string[]) {
   return client("exec", w.id + "-" + guest, "-T", "--", ...gate, ...args);
 }
 export const opened = (input: string) => "\n" + input;
+// The gate cannot help when the daemon fails to start the command at all, which also ends
+// the operation at once. A machine does that until its agent runs. So ask the daemon, which
+// knows its processes only through the agent, and never try a command to find out.
+type State = { processes?: number; network?: Record<string, { addresses?: { address: string }[] }> | null };
+export const awake = (state: State, address: string) =>
+  (state.processes ?? -1) > 0 && !!state.network?.eth0?.addresses?.some((a) => a.address === address);
+export function answers(w: World, guest: Guest, seconds: number) {
+  const path = scoped(`/1.0/instances/${w.id}-${guest}/state`);
+  return until(guest + " address", seconds, () => awake(JSON.parse(incus("query", path)), w.ips[guest]), true);
+}
 export function exec(w: World, guest: Guest, args: string[], input = "", seconds = 30) {
   const tool = args[0];
   const phase =
