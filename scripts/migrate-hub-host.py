@@ -329,10 +329,15 @@ class Host:
         self.check_keys(env)
         self.check_no_release(self.hub_db if moved else self.gateway_db)
         if moved:
-            ensure(not self.is_active(self.gateway_unit),
+            hub = self.release(self.hub_opt, "orbit-hub")
+            ensure(hub, f"{self.hub_opt}/current selects no release")
+            # A rollback makes the old unit start at boot again. A cut-off move leaves both at the same release.
+            rolled_back = self.is_active(self.gateway_unit) or (
+                self.is_enabled(self.gateway_unit)
+                and self.release(self.gateway_opt, "orbit-gateway") not in (None, hub))
+            ensure(not rolled_back,
                    f"{self.gateway_unit} serves the migrated database after a rollback. Deploy a release from "
                    f"{self.hub_opt} to move forward again")
-            ensure(self.release(self.hub_opt, "orbit-hub"), f"{self.hub_opt}/current selects no release")
         else:
             selected = self.release(self.gateway_opt, "orbit-gateway")
             ensure(selected, f"{self.gateway_opt}/current selects no release")

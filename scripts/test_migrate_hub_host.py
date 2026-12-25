@@ -391,6 +391,14 @@ class RefusalTests(Fixture):
         (self.state / f"active-{self.gateway_unit}").touch()
         (self.state / "log").unlink()
         self.refuse("after a rollback")
+        # Also while the rolled-back Hub is down, such as during a reboot.
+        (self.state / f"active-{self.gateway_unit}").unlink()
+        (self.state / f"enabled-{self.hub_unit}").unlink()
+        (self.state / f"enabled-{self.gateway_unit}").touch()
+        current = self.at("/opt/PREFIX-gateway/current")
+        current.unlink()
+        current.symlink_to(RETAINED)
+        self.refuse("after a rollback")
 
 
 class PutBackTests(Fixture):

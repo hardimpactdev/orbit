@@ -535,7 +535,10 @@ def asset_created_at(asset):
 
 def prunable_builds(rows, published_commit, *, now=None):
     """Keep the newest complete binary and checksum pairs for each package and platform,
-    and prune stale orphaned `starter` assets for other commits."""
+    and prune stale orphaned `starter` assets for other commits.
+
+    HUB_NAMES are one build: a commit in the window of either name keeps its pair under both, also
+    when an interrupted publish left one name a pair ahead."""
     if now is None:
         now = time.time()
     builds = defaultdict(dict)
@@ -549,7 +552,9 @@ def prunable_builds(rows, published_commit, *, now=None):
             pair[asset["name"]] = asset
         elif match["commit"] != published_commit and stale_starter(asset, now):
             stale_starters.append(asset)
-    for commits in builds.values():
+    pairs, windows = [], defaultdict(set)
+    for (binary, platform), commits in builds.items():
+        window = windows["orbit-hub" if binary in HUB_NAMES else binary, platform]
         complete = []
         for commit, pair in commits.items():
             binaries = [name for name in pair if not name.endswith(".sha256")]
@@ -559,9 +564,11 @@ def prunable_builds(rows, published_commit, *, now=None):
             key=lambda build: (max(asset["created_at"] for asset in build[1]), build[0]),
             reverse=True,
         )
-        for commit, pair in complete[KEEP_BUILDS:]:
-            if commit != published_commit:
-                yield pair
+        window.update(commit for commit, _ in complete[:KEEP_BUILDS])
+        pairs.extend((window, commit, pair) for commit, pair in complete)
+    for window, commit, pair in pairs:
+        if commit not in window and commit != published_commit:
+            yield pair
     for asset in stale_starters:
         yield [asset]
 

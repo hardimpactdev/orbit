@@ -278,6 +278,19 @@ trait Host {
     async fn restore(&mut self, source: &Path) -> Result<()>;
     async fn undo_restore(&mut self) -> Result<()>;
     async fn restart_and_probe(&mut self, layout: &Layout, commit: &str) -> Result<()>;
+    async fn starts_at_boot(&mut self, layout: &Layout) -> Result<bool>;
+    async fn enable(&mut self, layout: &Layout) -> Result<()>;
+    async fn disable(&mut self, layout: &Layout) -> Result<()>;
+}
+
+/// Hands the start at boot from `other` to `selected`, so a reboot keeps the release that serves. A host that starts
+/// neither at boot stays that way. `selected` comes first: a crash in between leaves both, never none.
+async fn select_boot(host: &mut impl Host, selected: &Layout, other: &Layout) -> Result<()> {
+    if selected != other && host.starts_at_boot(other).await? {
+        host.enable(selected).await?;
+        host.disable(other).await?;
+    }
+    Ok(())
 }
 
 async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultRecord {
@@ -306,7 +319,10 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultR
             host.restore(source).await?;
         }
         host.flip(target, &plan.target)?;
-        host.restart_and_probe(target, &plan.target).await
+        host.restart_and_probe(target, &plan.target).await?;
+        select_boot(host, target, previous)
+            .await
+            .context("could not make the target Gateway start at boot")
     }
     .await;
     let Err(err) = candidate else {
@@ -327,7 +343,10 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultR
             host.undo_restore().await?;
         }
         host.flip(previous, &plan.previous)?;
-        host.restart_and_probe(previous, &plan.previous).await
+        // Serving again comes first, also when the boot selection cannot be put back.
+        let boot = select_boot(host, previous, target).await;
+        host.restart_and_probe(previous, &plan.previous).await?;
+        boot.context("could not make the previous Gateway start at boot")
     }
     .await;
     let snapshot = Some(plan.snapshot.clone());
@@ -411,9 +430,47 @@ impl Host for System<'_> {
             .with_context(|| format!("Gateway did not serve /health at commit {commit}"))?;
         Ok(())
     }
+
+    async fn starts_at_boot(&mut self, layout: &Layout) -> Result<bool> {
+        let state = systemctl(&[
+            "show",
+            "--property=UnitFileState",
+            "--value",
+            &layout.service,
+        ])
+        .await?;
+        Ok(state.trim_ascii() == b"enabled")
+    }
+
+    async fn enable(&mut self, layout: &Layout) -> Result<()> {
+        systemctl(&["enable", &layout.service]).await?;
+        Ok(())
+    }
+
+    async fn disable(&mut self, layout: &Layout) -> Result<()> {
+        systemctl(&["disable", &layout.service]).await?;
+        Ok(())
+    }
 }
 
-impl System<'_> {
+/// Settles the boot selection of a verified release. A helper of a retained release from before `select_boot` leaves
+/// it with the layout that launched it.
+pub(super) async fn confirm_boot(plan: &Plan) -> Result<()> {
+    let mut host = System::new(plan)?;
+    select_boot(&mut host, plan.target_layout(), plan.previous_layout()).await
+}
+
+impl<'a> System<'a> {
+    fn new(plan: &'a Plan) -> Result<Self> {
+        Ok(Self {
+            plan,
+            http: orbit_http::hardened_client(Duration::from_secs(2), Duration::from_secs(2))
+                .timeout(Duration::from_secs(2))
+                .build()?,
+            gateway_pid: None,
+        })
+    }
+
     async fn probe(&self, layout: &Layout, commit: &str) {
         let mut ticks = interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -558,14 +615,7 @@ async fn worker(path: &Path, layouts: &[Layout; 2]) -> Result<()> {
             "conflicting Gateway release journals"
         );
     }
-    let mut host = System {
-        plan: &plan,
-        http: orbit_http::hardened_client(Duration::from_secs(2), Duration::from_secs(2))
-            .timeout(Duration::from_secs(2))
-            .build()?,
-        gateway_pid: None,
-    };
-    run_worker(&plan, &mut host).await
+    run_worker(&plan, &mut System::new(&plan)?).await
 }
 
 async fn run_worker(plan: &Plan, host: &mut impl Host) -> Result<()> {
@@ -846,9 +896,43 @@ mod tests {
         database: Option<(PathBuf, Uuid)>,
         unhealthy: Vec<String>,
         broker_config_error: Option<String>,
+        /// The units that start at boot, and the one systemd refuses to enable.
+        enabled: std::collections::BTreeSet<String>,
+        enable_failure: Option<String>,
+    }
+
+    impl Fake {
+        /// What a reboot starts: the one enabled unit, at the release its layout selects.
+        fn boot(&self, layouts: &[Layout; 2]) -> (String, String) {
+            let enabled: Vec<_> = layouts
+                .iter()
+                .filter(|layout| self.enabled.contains(&layout.service))
+                .collect();
+            assert_eq!(enabled.len(), 1, "{:?}", self.enabled);
+            let commit = install::current(enabled[0]).unwrap().commit;
+            (enabled[0].service.clone(), commit)
+        }
     }
 
     impl Host for Fake {
+        async fn starts_at_boot(&mut self, layout: &Layout) -> Result<bool> {
+            Ok(self.enabled.contains(&layout.service))
+        }
+
+        async fn enable(&mut self, layout: &Layout) -> Result<()> {
+            ensure!(
+                self.enable_failure.as_ref() != Some(&layout.service),
+                "unit enable failed"
+            );
+            self.enabled.insert(layout.service.clone());
+            Ok(())
+        }
+
+        async fn disable(&mut self, layout: &Layout) -> Result<()> {
+            self.enabled.remove(&layout.service);
+            Ok(())
+        }
+
         async fn unit_state(&mut self, layout: &Layout) -> Result<UnitState> {
             self.units.push(format!("state {}", layout.service));
             if self.missing_unit.as_ref() == Some(&layout.service) {
@@ -1093,6 +1177,56 @@ mod tests {
             assert_eq!(result.outcome, Outcome::Verified);
             std::fs::create_dir_all(journal(&target.root, plan.operation)).unwrap();
             assert!(find_plan(&layouts, plan.operation).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reboot_starts_the_release_that_a_cross_layout_switch_left_serving() {
+        for prefix in ["orbit", "orbit-alt"] {
+            for rollback in [false, true] {
+                let run = async |change: fn(&Plan, &mut Fake)| {
+                    let dir = tempfile::tempdir().unwrap();
+                    let layouts = install::layouts(dir.path(), prefix);
+                    let plan = bridge(&layouts, rollback);
+                    let mut host = Fake {
+                        flip_links: true,
+                        enabled: [plan.previous_layout().service.clone()].into(),
+                        ..Fake::default()
+                    };
+                    change(&plan, &mut host);
+                    run_worker(&plan, &mut host).await.unwrap();
+                    let result = after_helper(plan.clone()).await.unwrap().unwrap();
+                    let service = |layout: &Layout| layout.service.clone();
+                    let ends = (
+                        (service(plan.previous_layout()), plan.previous.clone()),
+                        (service(plan.target_layout()), plan.target.clone()),
+                    );
+                    (result.outcome, host.boot(&layouts), ends)
+                };
+
+                let (outcome, boot, (_, target)) = run(|_, _| {}).await;
+                assert_eq!((outcome, boot), (Outcome::Verified, target));
+
+                for change in [
+                    (|plan, host| host.unhealthy.push(plan.target.clone())) as fn(&Plan, &mut Fake),
+                    |plan, host| host.enable_failure = Some(plan.target_layout().service.clone()),
+                    // The host lost power after the target took over the boot, before the result.
+                    |plan, host| {
+                        install::flip(&plan.target_layout().root, &plan.target).unwrap();
+                        install::write_json(&plan.started_path(), &true).unwrap();
+                        host.enabled = [plan.target_layout().service.clone()].into();
+                    },
+                    // The same, between enabling the one and disabling the other.
+                    |plan, host| {
+                        install::flip(&plan.target_layout().root, &plan.target).unwrap();
+                        install::write_json(&plan.started_path(), &true).unwrap();
+                        host.enabled.insert(plan.target_layout().service.clone());
+                    },
+                ] {
+                    let (outcome, boot, (previous, _)) = run(change).await;
+                    assert_eq!((outcome, boot), (Outcome::SwitchedBack, previous));
+                }
+            }
         }
     }
 

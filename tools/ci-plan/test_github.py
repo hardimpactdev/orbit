@@ -1132,6 +1132,47 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual([call.args[3] for call in gh.call_args_list],
                              ["repos/example/orbit/releases/assets/1", "repos/example/orbit/releases/assets/0"])
 
+    def test_an_interrupted_hub_publish_never_costs_a_retained_commit_one_of_its_names(self):
+        fake = TwoReleases()
+        for i in range(github.KEEP_BUILDS):
+            for name in github.HUB_NAMES:
+                for ext in ("", ".sha256"):
+                    fake.add(github.TAG, f"{name}-{i:040x}-linux-x86_64{ext}", b"old",
+                             created_at=f"2026-11-{i + 1:02}T00:00:00Z")
+
+        def names(commit):
+            return {row["name"] for row in fake.snapshot(github.TAG) if commit in row["name"]}
+
+        def publish(commit, package, uploads=None):
+            """`uploads` succeed before the network goes away."""
+            def gh(*args, **kwargs):
+                nonlocal uploads
+                if args[:2] == ("release", "upload") and uploads is not None:
+                    if not uploads:
+                        raise subprocess.CalledProcessError(1, "gh", stderr="connection reset")
+                    uploads -= 1
+                return fake.gh(*args, **kwargs)
+            with (tempfile.TemporaryDirectory() as directory,
+                  patch.dict(os.environ, {"GITHUB_REPOSITORY": fake.repo}), patch.object(github, "gh", gh)):
+                directory = Path(directory)
+                if package == "orbit-hub":
+                    self.hub_directory(directory, commit)
+                else:
+                    self.publish_directory(directory, commit, [f"{package}-{commit}-linux-x86_64"])
+                github.publish(directory, commit, [package])
+
+        both = [{f"{name}-{i:040x}-linux-x86_64{ext}" for name in github.HUB_NAMES for ext in ("", ".sha256")}
+                for i in range(github.KEEP_BUILDS)]
+        interrupted = "a" * 40
+        with self.assertRaises(subprocess.CalledProcessError):
+            publish(interrupted, "orbit-hub", uploads=2)
+        self.assertEqual(len(names(interrupted)), 2)  # One name's pair; the other has nothing.
+        publish("b" * 40, "orbit-dns")
+        self.assertEqual([names(f"{i:040x}") for i in range(github.KEEP_BUILDS)], both)
+        # The next Hub build moves both windows on, and the oldest commit leaves under both names at once.
+        publish("c" * 40, "orbit-hub")
+        self.assertEqual([names(f"{i:040x}") for i in range(github.KEEP_BUILDS)], [set(), *both[1:]])
+
     def test_a_dns_publish_refuses_darwin_extra_missing_or_mismatched_assets(self):
         sha = "a" * 40
         dns = f"orbit-dns-{sha}-linux-x86_64"

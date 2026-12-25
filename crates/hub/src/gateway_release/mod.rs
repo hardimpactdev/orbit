@@ -282,6 +282,11 @@ async fn release(service: &Service, api: &str, rec: &records::Record) -> ResultR
             Some(plan.snapshot.clone()),
         ),
     };
+    if result.outcome == Outcome::Verified
+        && let Err(err) = swap::confirm_boot(&plan).await
+    {
+        tracing::error!(operation = %rec.operation_id, %err, "could not make the verified release start at boot");
+    }
     if let Err(err) = retain(settings, rec, result.outcome).await {
         tracing::warn!(operation = %rec.operation_id, %err, "could not prune Gateway releases");
     }
