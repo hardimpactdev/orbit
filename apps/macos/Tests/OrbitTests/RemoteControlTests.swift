@@ -96,8 +96,12 @@ import Testing
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         }
         // The LaunchAgent as `install` writes it, from the template the bundle ships.
+        // `scripts/test-ipc.sh` runs a copy of the tests outside the repository and names its root.
         var root = URL(filePath: #filePath)
         for _ in 0..<5 { root.deleteLastPathComponent() }
+        if let named = ProcessInfo.processInfo.environment["ORBIT_REPOSITORY_ROOT"] {
+            root = URL(filePath: named)
+        }
         let name = "dev.hardimpact.orbit.remote-control.plist"
         let template = try String(
             contentsOf: root.appending(path: "apps/remote-control/resources/\(name)"), encoding: .utf8)

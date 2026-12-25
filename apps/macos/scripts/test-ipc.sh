@@ -3,6 +3,9 @@
 # IPC check (.github/workflows/macos-ipc.yml) and monorepo/check.py run it.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# The tests run from a copy, and RemoteControlTests reads the service's LaunchAgent template.
+ORBIT_REPOSITORY_ROOT="$(cd ../.. && pwd)"
+export ORBIT_REPOSITORY_ROOT
 if [[ -n "${ORBIT_SWIFT_SCRATCH_PATH:-}" ]]; then
   mkdir -p "$ORBIT_SWIFT_SCRATCH_PATH"
   package="${ORBIT_SWIFT_SCRATCH_PATH%/}/pkg"
