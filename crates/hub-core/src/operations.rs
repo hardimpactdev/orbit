@@ -7,7 +7,7 @@ pub mod instances {
 pub mod attach;
 pub mod cancel;
 pub mod conn;
-mod former_names;
+pub(crate) mod former_names;
 pub mod interrupt;
 pub mod kinds;
 pub mod power;

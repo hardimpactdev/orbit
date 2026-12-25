@@ -1601,8 +1601,10 @@ async fn reconcile_node(
     // 6. Atomically record Operation (strictly secret-free params: NEVER stores `download_url`),
     //    bind deterministic idempotency key, ensure the `tools` row exists, and claim
     //    `status = 'installing' | 'updating'`.
+    //    `app` is the name the receipt answers with; `package`, the key and the fingerprint keep the ledger slug.
+    let app_wire = order.app.as_str().to_owned();
     let op_input = json!({
-        "app": app_id,
+        "app": app_wire,
         "package": package,
         "source_commit": commit,
         "release_version": meta.release_version,
@@ -1811,7 +1813,7 @@ async fn reconcile_node(
                         None,
                         None,
                         json!({
-                            "app": app_id,
+                            "app": app_wire,
                             "package": package,
                             "commit": commit,
                             "release_version": meta.release_version,
@@ -1873,7 +1875,7 @@ async fn reconcile_node(
                 Some(error_code),
                 Some(&redacted),
                 json!({
-                    "app": app_id,
+                    "app": app_wire,
                     "package": package,
                     "commit": commit,
                     "release_version": meta.release_version,

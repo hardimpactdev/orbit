@@ -1390,12 +1390,14 @@ pub(crate) async fn run_with_deps(
 ) -> Result<Value, ActionError> {
     let result = execute_install(env, fetcher, verifier, params, controls).await;
     match result {
-        Ok(receipt) => serde_json::to_value(receipt).map_err(|_| {
-            ActionError::coded(
-                error_code::STATE_FAILED,
-                "failed to encode macos.app_install receipt",
-            )
-        }),
+        Ok(receipt) => serde_json::to_value(receipt)
+            .map(|receipt| app_sign::answer_as_asked(params, receipt))
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::STATE_FAILED,
+                    "failed to encode macos.app_install receipt",
+                )
+            }),
         Err(err) => Err(sanitize_install_error(err)),
     }
 }
@@ -7185,18 +7187,20 @@ mod tests {
         );
         order_v1.expected_bundle_id = "com.nckrtl.conn-server".into();
         *verifier.bundle_id_override.lock().unwrap() = Some(order_v1.expected_bundle_id.clone());
-        let receipt_v1: AppInstallReceipt = serde_json::from_value(
-            run_with_deps(
-                &env,
-                &fetcher,
-                verifier.clone(),
-                &serde_json::to_value(&order_v1).unwrap(),
-                &RunControls::default(),
-            )
-            .await
-            .expect("station v1 install should succeed"),
+        // An earlier Hub, or a rolled back one, sends the former name and expects it back.
+        let mut former_order = serde_json::to_value(&order_v1).unwrap();
+        former_order["app"] = json!("station");
+        let answer = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &former_order,
+            &RunControls::default(),
         )
-        .unwrap();
+        .await
+        .expect("station v1 install should succeed");
+        assert_eq!(answer["app"], "station");
+        let receipt_v1: AppInstallReceipt = serde_json::from_value(answer).unwrap();
         assert_eq!(receipt_v1.app, ApprovedMacApp::Station);
         assert_eq!(receipt_v1.outcome, AppInstallOutcome::Installed);
         assert_eq!(receipt_v1.install_path, live_app.display().to_string());

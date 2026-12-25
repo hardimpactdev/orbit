@@ -38,7 +38,6 @@ pub mod kind {
     pub const SYNC: &str = "websocket.sync";
 }
 
-pub use wdb::HUB_APP;
 /// Orbit's `WebSocketAppIssuer` lengths.
 const IDENTIFIER_LENGTH: usize = 20;
 const SECRET_LENGTH: usize = 40;
@@ -165,8 +164,11 @@ async fn create(
             "name must be 1 to 63 lowercase letters or digits, words joined by single hyphens",
         ));
     }
-    if body.name == HUB_APP {
-        return Err(ApiError::validation("name", "name hub is reserved"));
+    if wdb::is_reserved(&body.name) {
+        return Err(ApiError::validation(
+            "name",
+            format!("name {} is reserved", body.name),
+        ));
     }
     let held = websocket_apps::lock(&state).await;
     let nodes = targets(&state).await?;
@@ -216,7 +218,7 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
     let app_lock = websocket_apps::lock_app(&state, &name).await;
     let registry_lock = websocket_apps::lock(&state).await;
     let app = find(&name).await?;
-    if app.name == HUB_APP {
+    if app.reserved {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
             "the hub app cannot be removed",
@@ -258,7 +260,7 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
     let app_lock = websocket_apps::lock_app(&state, &name).await;
     let registry_lock = websocket_apps::lock(&state).await;
     let mut app = find(&name).await?;
-    if app.name == HUB_APP {
+    if app.reserved {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
             "the gateway app is reserved",
@@ -592,6 +594,7 @@ mod tests {
         for body in [
             json!({"name": "Chat"}),
             json!({"name": "hub"}),
+            json!({"name": "gateway"}),
             json!({"name": "a--b"}),
             json!({"name": "chat", "secret": "x"}),
         ] {

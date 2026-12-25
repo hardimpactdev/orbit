@@ -136,7 +136,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
     let mut live = apps::list(None, apps::APP_LIMIT as usize)
         .await
         .map_err(database_error)?;
-    live.retain(|app| app.name != apps::HUB_APP);
+    live.retain(|app| !app.reserved);
     let ids: std::collections::HashSet<_> = live.iter().map(|app| app.app_id.as_str()).collect();
     let mut keys = store.keys().await?;
     while let Some(key) = keys.next().await {

@@ -155,7 +155,7 @@ sequenceDiagram
         %% outcome: automatic-deploy | U | succeeded | verified | The automatically selected Hub serves after restart.
         U-->>G: Verified
         G->>D: Settle and keep the previous version
-        %%> - the Hub that serves once the release ended, the target or the one it switched back to, moves the receipts from `gateway-receipts` to `hub-receipts` when it finds them there. When that fails it keeps reading them, and its next start or release tries again
+        %%> - the Hub that serves once the release ended, the target or the one it switched back to, moves the receipts from `gateway-receipts` to `hub-receipts` when it finds them there. When the broker does not answer in time, it goes on with the one consumer that exists, and its next start or release tries again
       else Unhealthy or switch failed
         %% outcome: unhealthy-switch-back | U | failed | hub.release_switched_back | The previous Hub serves again after the candidate fails health checks.
         %% outcome: swap-failed | U | failed | hub.release_swap_failed | The updater cannot complete the switch.

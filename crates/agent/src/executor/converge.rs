@@ -1251,6 +1251,8 @@ mod tests {
         assert_eq!(ctx.roles.read_persisted_station(), Some(pin_b.clone()));
         assert_eq!(*reconciled_healed.borrow(), Some(pin_b.clone()));
         assert_eq!(out["state"]["conn_server"], pin_b.digest());
+        // A Hub rolled back to before the rename reads this.
+        assert_eq!(out["state"]["station"], pin_b.digest());
 
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }

@@ -5117,7 +5117,22 @@ pub(crate) fn run_with_controls(
     params: &Value,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
-    run_with_controls_inner(host, objects, runner, params, controls).map_err(sanitize_error)
+    run_with_controls_inner(host, objects, runner, params, controls)
+        .map(|receipt| answer_as_asked(params, receipt))
+        .map_err(sanitize_error)
+}
+
+/// The `receipt` with its target named as the order in `params` names it. A Hub from before the rename, also one that was
+/// rolled back, sends the former name and takes a receipt with the present one for another target's.
+pub(crate) fn answer_as_asked(params: &Value, mut receipt: Value) -> Value {
+    for member in ["app", "bundle", "binary"] {
+        if let Some(answered) = receipt.get_mut(member)
+            && let Some(asked) = params.get(member).or_else(|| params.get("target_id"))
+        {
+            *answered = asked.clone();
+        }
+    }
+    receipt
 }
 
 fn run_with_controls_inner(
@@ -7524,6 +7539,32 @@ mod tests {
             output_object: ObjectKey::parse("sign-out-0000001").unwrap(),
         };
         serde_json::to_value(order).unwrap()
+    }
+
+    #[test]
+    fn a_receipt_names_its_target_as_the_order_does() {
+        for (params, receipt, answered) in [
+            (
+                json!({"bundle": "station"}),
+                json!({"bundle": "conn_server"}),
+                "station",
+            ),
+            (
+                json!({"bundle": "conn_server"}),
+                json!({"bundle": "conn_server"}),
+                "conn_server",
+            ),
+            (
+                json!({"target_id": "station"}),
+                json!({"bundle": "conn_server"}),
+                "station",
+            ),
+        ] {
+            assert_eq!(answer_as_asked(&params, receipt)["bundle"], answered);
+        }
+        let former = json!({"binary": "darwin_technician"});
+        let answer = answer_as_asked(&former, json!({"binary": "darwin_agent", "bytes": 1}));
+        assert_eq!(answer, json!({"binary": "darwin_technician", "bytes": 1}));
     }
 
     #[test]

@@ -25,18 +25,23 @@ pub(super) fn apply(kind: &str, params: &mut Value) {
         action::MACOS_APP_INSTALL => target(params, "app", |name| {
             ApprovedMacApp::from_slug(name).map(ApprovedMacApp::slug)
         }),
-        action::INSTANCE_CREATE | action::INSTANCE_DEPLOY => fleet(params, "/nested"),
-        action::INSTANCE_DESTROY => fleet(params, "/fleet"),
-        action::INSTANCE_REPLICA => fleet(params, "/plan/nested"),
+        action::INSTANCE_CREATE | action::INSTANCE_DEPLOY => fleet_at(params, "/nested"),
+        action::INSTANCE_DESTROY => fleet_at(params, "/fleet"),
+        action::INSTANCE_REPLICA => fleet_at(params, "/plan/nested"),
         _ => {}
     }
 }
 
-/// The inner Hub guest of the nested fleet at `pointer`.
-fn fleet(params: &mut Value, pointer: &str) {
-    if let Some(fleet) = params.pointer_mut(pointer) {
-        rename(fleet, "hub", "gateway");
+/// The nested fleet at `pointer`.
+fn fleet_at(params: &mut Value, pointer: &str) {
+    if let Some(value) = params.pointer_mut(pointer) {
+        fleet(value);
     }
+}
+
+/// A nested fleet's inner Hub guest.
+pub(crate) fn fleet(fleet: &mut Value) {
+    rename(fleet, "hub", "gateway");
 }
 
 fn rename(value: &mut Value, present: &str, former: &str) {

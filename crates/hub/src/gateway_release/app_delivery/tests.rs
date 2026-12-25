@@ -391,6 +391,12 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
         .await
         .unwrap()
         .unwrap();
+    // The public input and receipt name the app alike; the package keeps the ledger slug.
+    assert_eq!(
+        (&op.input["app"], &op.input["package"]),
+        (&json!("conn"), &json!("commander"))
+    );
+    assert_eq!(op.result.as_ref().unwrap()["app"], op.input["app"]);
     let params_str = op.input.to_string();
     assert!(!params_str.contains("X-Amz-Signature"));
     assert!(!params_str.contains("download_url"));
@@ -1052,6 +1058,11 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            (&op.input["app"], &op.input["package"]),
+            (&json!("conn_server"), &json!("station"))
+        );
+        assert_eq!(op.result.as_ref().unwrap()["app"], op.input["app"]);
         let params_str = op.input.to_string();
         assert!(!params_str.contains("X-Amz-Signature"));
         assert!(!params_str.contains("download_url"));

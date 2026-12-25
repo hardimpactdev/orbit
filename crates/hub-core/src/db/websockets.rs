@@ -8,8 +8,18 @@ use super::{Encrypted, Result, encrypt, sql, time, ts};
 use serde::Serialize;
 use serde_json::Value;
 
-/// Reserved for Orbit's control plane, outside the Project app registry.
+/// The public name of the app reserved for Orbit's control plane, outside the Project app registry.
 pub const HUB_APP: &str = "hub";
+
+/// The name its row keeps. A Hub that was rolled back knows the reserved app by it alone: under another one it would
+/// publish the app's secret to every websocket node, and let an Instance attach it.
+const STORED_HUB_APP: &str = "gateway";
+
+/// Whether no Project app may be created as `name`: both names mean the reserved app.
+#[must_use]
+pub fn is_reserved(name: &str) -> bool {
+    [HUB_APP, STORED_HUB_APP].contains(&name)
+}
 
 /// Orbit's limit on apps in one registry.
 pub const APP_LIMIT: i64 = 10_000;
@@ -17,7 +27,12 @@ pub const APP_LIMIT: i64 = 10_000;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct App {
     pub id: i64,
+    /// The public name: [`HUB_APP`] for the reserved app.
     pub name: String,
+    /// Whether this is Orbit's own app. Its name does not say so: a Project app made before the name was reserved may be
+    /// called [`HUB_APP`] too.
+    #[serde(skip)]
+    pub reserved: bool,
     pub app_id: String,
     pub key: String,
     /// Encrypted with `APP_KEY`; never shown.
@@ -30,9 +45,12 @@ pub struct App {
 }
 
 fn row(r: &Row) -> Result<App> {
+    let stored: String = r.try_get(1)?;
+    let reserved = stored == STORED_HUB_APP;
     Ok(App {
         id: r.try_get(0)?,
-        name: r.try_get(1)?,
+        name: if reserved { HUB_APP.into() } else { stored },
+        reserved,
         app_id: r.try_get(2)?,
         key: r.try_get(3)?,
         secret: r.try_get::<Encrypted<String>>(4)?,
@@ -188,13 +206,19 @@ pub async fn advance() -> Result<Version> {
     version().await
 }
 
+/// The app with the public `name`. [`HUB_APP`] is the reserved app wherever there is one.
 pub async fn get(name: &str) -> Result<Option<App>> {
-    sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps WHERE name = ?1")?.bind(name).select_one().await?.as_ref().map(row).transpose()
+    let also = if name == HUB_APP {
+        STORED_HUB_APP
+    } else {
+        name
+    };
+    sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps WHERE name IN (?1, ?2) ORDER BY name = ?2 DESC LIMIT 1")?.bind(name).bind(also).select_one().await?.as_ref().map(row).transpose()
 }
 
-/// Apps by name, after `after`.
+/// Apps by public name, after `after`.
 pub async fn list(after: Option<&str>, limit: usize) -> Result<Vec<App>> {
-    sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
+    sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps WHERE ?1 IS NULL OR iif(name = ?3, ?4, name) > ?1 ORDER BY iif(name = ?3, ?4, name), id LIMIT ?2")?.bind(after).bind(limit as i64).bind(STORED_HUB_APP).bind(HUB_APP).select().await?.iter().map(row).collect()
 }
 
 /// An attachment or rotation may still be writing the old listener.
@@ -294,7 +318,7 @@ async fn snapshot_page(
         let v = version().await?;
         let rows = sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision
                         FROM websocket_apps WHERE name <> ?3 AND (?1 IS NULL OR app_id > ?1) ORDER BY app_id LIMIT ?2")?
-            .bind(after).bind((limit + 1) as i64).bind(HUB_APP).select().await?;
+            .bind(after).bind((limit + 1) as i64).bind(STORED_HUB_APP).select().await?;
         let apps: Vec<_> = rows.iter().take(limit).map(|r| row(r).map(|a| a.registry_entry())).collect::<Result<_>>()?;
         let next = if rows.len() > limit { apps.last().map(|a| a.app_id.clone()) } else { None };
         Ok(orbit_proto::websocket_apps::Page { epoch: v.epoch, revision: v.revision, apps, next })
@@ -417,5 +441,45 @@ mod tests {
         assert_eq!(delete("app").await.unwrap().unwrap().revision, 3);
         assert!(delete("app").await.unwrap().is_none());
         assert!(snapshot_page(None, 128).await.unwrap().apps.is_empty());
+    }
+
+    /// The reserved app is `hub` to callers and keeps the row name that every earlier Hub leaves out of the registry.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_reserved_app_keeps_the_row_an_earlier_hub_recognizes() {
+        for name in ["gateway", "golf", "zulu"] {
+            create(name, name, name, "secret", Utc::now())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let hub = get(HUB_APP).await.unwrap().unwrap();
+        assert!(hub.reserved && hub.name == HUB_APP && hub.app_id == "gateway");
+        assert!(is_reserved("hub") && is_reserved("gateway") && !is_reserved("golf"));
+        // Pages follow the public names, so none is skipped.
+        let first = list(None, 1).await.unwrap();
+        assert_eq!(first[0].name, "golf");
+        let rest = list(Some("golf"), 9).await.unwrap();
+        assert_eq!(
+            rest.iter().map(|app| app.name.as_str()).collect::<Vec<_>>(),
+            ["hub", "zulu"]
+        );
+        // What the previous release publishes at start: every row that is not named `gateway`.
+        let published = sql("SELECT app_id FROM websocket_apps WHERE name <> 'gateway' ORDER BY 1")
+            .unwrap()
+            .select()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String>(0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(published, ["golf", "zulu"]);
+        delete("gateway").await.unwrap().unwrap();
+
+        // Without a reserved row, a Project app that already had the name stays an ordinary one.
+        create("hub", "project", "key", "secret", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!get("hub").await.unwrap().unwrap().reserved);
     }
 }

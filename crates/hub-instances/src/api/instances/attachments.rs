@@ -26,7 +26,7 @@ use crate::{
     db::{
         databases::{self as ddb, Database, Server},
         instances::{self as idb, Instance, status},
-        websockets::{self as wdb, HUB_APP},
+        websockets as wdb,
     },
     operations::{
         self, JobResult,
@@ -538,7 +538,7 @@ async fn websocket_add(
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let a = app(&name).await?;
-    if a.name == HUB_APP {
+    if a.reserved {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
             format!("websocket app {name} belongs to the Hub; create an app for the Instance"),
@@ -1258,7 +1258,7 @@ mod tests {
         let s = state(&app).await;
         let id = fleet().await;
         let app = {
-            wdb::create("hub", "gid", "gkey", "gsec", Utc::now())
+            wdb::create("gateway", "gid", "gkey", "gsec", Utc::now())
                 .await
                 .unwrap()
                 .unwrap();

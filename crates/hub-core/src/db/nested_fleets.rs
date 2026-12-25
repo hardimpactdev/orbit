@@ -17,18 +17,20 @@ pub async fn get(project_id: i64) -> Result<Option<NestedFleet>> {
         .transpose()
 }
 
-/// Sets the Project's fleet, or clears it with `None`.
+/// Sets the Project's fleet, or clears it with `None`. The row keeps the member name `gateway` for the inner Hub's guest: a
+/// Hub that was rolled back reads no other, and would use the default guest instead.
 pub async fn set(project_id: i64, fleet: Option<&NestedFleet>) -> Result<()> {
     match fleet {
         Some(fleet) => {
-            let raw = serde_json::to_string(fleet)
+            let mut raw = serde_json::to_value(fleet)
                 .map_err(|e| laravel::Error::msg(format!("serialize nested fleet: {e}")))?;
+            crate::operations::former_names::fleet(&mut raw);
             sql(
                 "INSERT INTO project_nested_fleets (project_id, fleet) VALUES (?1, ?2)
                  ON CONFLICT (project_id) DO UPDATE SET fleet = excluded.fleet",
             )?
             .bind(project_id)
-            .bind(raw)
+            .bind(raw.to_string())
             .statement()
             .await?;
         }
@@ -136,4 +138,32 @@ pub async fn promote(
         crate::realtime::updated(crate::realtime::Record::Instance(id)).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Hub that was rolled back finds the inner Hub's guest under the name it knows.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_stored_fleet_keeps_the_member_an_earlier_hub_reads() {
+        sql("INSERT INTO projects (id, slug, name, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'p', 'p', 'p', 'laravel', 'public', 't', 't')")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        let fleet: NestedFleet = serde_json::from_value(serde_json::json!(
+            {"api": "http://10.0.0.1:8080", "hub": "inner", "nodes": ["n"]}
+        ))
+        .unwrap();
+        set(1, Some(&fleet)).await.unwrap();
+        let guest = sql("SELECT json_extract(fleet, '$.gateway') FROM project_nested_fleets")
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap();
+        assert_eq!(guest.as_deref(), Some("inner"));
+        assert_eq!(get(1).await.unwrap(), Some(fleet));
+    }
 }
