@@ -98,9 +98,9 @@ jobs:
       gateway_changed: ${{ steps.release_plan.outputs.gateway_changed }}
       agent_changed: ${{ steps.release_plan.outputs.agent_changed }}
       dns_changed: ${{ steps.release_plan.outputs.dns_changed }}
-      apple_sign_station: ${{ steps.apple_signing_plan.outputs.apple_sign_station }}
-      apple_sign_technician: ${{ steps.apple_signing_plan.outputs.apple_sign_technician }}
-      apple_sign_commander: ${{ steps.apple_signing_plan.outputs.apple_sign_commander }}
+      apple_sign_conn_server: ${{ steps.apple_signing_plan.outputs.apple_sign_conn_server }}
+      apple_sign_agent: ${{ steps.apple_signing_plan.outputs.apple_sign_agent }}
+      apple_sign_conn: ${{ steps.apple_signing_plan.outputs.apple_sign_conn }}
       apple_sign_orbit: ${{ steps.apple_signing_plan.outputs.apple_sign_orbit }}
       apple_sign_remote_control: ${{ steps.apple_signing_plan.outputs.apple_sign_remote_control }}
       apple_deliver_polar: ${{ steps.apple_signing_plan.outputs.apple_deliver_polar }}
@@ -244,7 +244,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
             python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" --supplement-agent-base "$SUPPLEMENT_AGENT_BASE" | tee -a "$GITHUB_OUTPUT"
           else
-            printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
+            printf 'apple_sign_conn_server=false\napple_sign_agent=false\napple_sign_conn=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
       - name: Save Cargo registry on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.plan-cargo-cache.outputs.cache-hit != 'true'
@@ -1287,7 +1287,7 @@ jobs:
     outputs:
       run_attempt: ${{ steps.build.outputs.run_attempt }}
       # The SHA-256 of the unsigned zip this attempt built: apple-signing-inputs.yml binds the
-      # Darwin Technician signing input to exactly these bytes.
+      # Orbit Agent signing input to exactly these bytes.
       sha256: ${{ steps.build.outputs.sha256 }}
     steps:
       - name: macOS 27 with its SDK
@@ -1532,14 +1532,14 @@ jobs:
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit'
       && needs.plan.result == 'success' && needs.verdict.result == 'success'
-      && (needs.plan.outputs.apple_sign_station == 'true'
-      || (needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true')
-      || needs.plan.outputs.apple_sign_commander == 'true'
+      && (needs.plan.outputs.apple_sign_conn_server == 'true'
+      || (needs.plan.outputs.apple_sign_agent == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true')
+      || needs.plan.outputs.apple_sign_conn == 'true'
       || needs.plan.outputs.apple_sign_orbit == 'true'
       || needs.plan.outputs.apple_sign_remote_control == 'true'
       || needs.plan.outputs.apple_deliver_polar == 'true')
-      && ((needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success')
-      || ((needs.plan.outputs.apple_sign_technician != 'true' || needs.plan.outputs.agent_changed != 'true' || needs.plan.outputs.publish != 'true') && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')))
+      && ((needs.plan.outputs.apple_sign_agent == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success')
+      || ((needs.plan.outputs.apple_sign_agent != 'true' || needs.plan.outputs.agent_changed != 'true' || needs.plan.outputs.publish != 'true') && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')))
     permissions:
       contents: read
       actions: read
@@ -1547,14 +1547,14 @@ jobs:
       attestations: write
     uses: ./.github/workflows/apple-signing-inputs.yml
     with:
-      station: ${{ needs.plan.outputs.apple_sign_station == 'true' }}
-      technician: ${{ needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success' }}
-      commander: ${{ needs.plan.outputs.apple_sign_commander == 'true' }}
+      conn_server: ${{ needs.plan.outputs.apple_sign_conn_server == 'true' }}
+      agent: ${{ needs.plan.outputs.apple_sign_agent == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success' }}
+      conn: ${{ needs.plan.outputs.apple_sign_conn == 'true' }}
       orbit: ${{ needs.plan.outputs.apple_sign_orbit == 'true' }}
       remote_control: ${{ needs.plan.outputs.apple_sign_remote_control == 'true' }}
       ios: ${{ needs.plan.outputs.apple_deliver_polar == 'true' }}
-      technician_build_attempt: ${{ needs.release-agent-darwin.outputs.run_attempt || '' }}
-      technician_build_sha256: ${{ needs.release-agent-darwin.outputs.sha256 || '' }}
+      agent_build_attempt: ${{ needs.release-agent-darwin.outputs.run_attempt || '' }}
+      agent_build_sha256: ${{ needs.release-agent-darwin.outputs.sha256 || '' }}
 
   required:
     name: Required checks
@@ -1612,16 +1612,16 @@ jobs:
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
           DNS_CHANGED: ${{ needs.plan.outputs.dns_changed }}
           PUBLISH: ${{ needs.plan.outputs.publish }}
-          APPLE_SIGN_STATION: ${{ needs.plan.outputs.apple_sign_station }}
-          APPLE_SIGN_TECHNICIAN: ${{ needs.plan.outputs.apple_sign_technician }}
-          APPLE_SIGN_COMMANDER: ${{ needs.plan.outputs.apple_sign_commander }}
+          APPLE_SIGN_CONN_SERVER: ${{ needs.plan.outputs.apple_sign_conn_server }}
+          APPLE_SIGN_AGENT: ${{ needs.plan.outputs.apple_sign_agent }}
+          APPLE_SIGN_CONN: ${{ needs.plan.outputs.apple_sign_conn }}
           APPLE_SIGN_ORBIT: ${{ needs.plan.outputs.apple_sign_orbit }}
           APPLE_SIGN_REMOTE_CONTROL: ${{ needs.plan.outputs.apple_sign_remote_control }}
           APPLE_DELIVER_POLAR: ${{ needs.plan.outputs.apple_deliver_polar }}
           APPLE_DELIVER_CHROMIUM: ${{ needs.plan.outputs.apple_deliver_chromium }}
-          APPLE_SIGNING_STATION_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.station_attempt }}
-          APPLE_SIGNING_TECHNICIAN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.technician_attempt }}
-          APPLE_SIGNING_COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
+          APPLE_SIGNING_CONN_SERVER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.conn_server_attempt }}
+          APPLE_SIGNING_AGENT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.agent_attempt }}
+          APPLE_SIGNING_CONN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.conn_attempt }}
           APPLE_SIGNING_ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
           APPLE_SIGNING_REMOTE_CONTROL_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.remote_control_attempt }}
           APPLE_SIGNING_IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}

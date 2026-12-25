@@ -103,6 +103,27 @@ async fn publish_commander_release(
     archive_bytes: u64,
     published_at: DateTime<Utc>,
 ) -> Uuid {
+    publish_commander_release_under(
+        &ArtifactKey::macos_conn(),
+        "conn-macos-arm64.zip",
+        commit,
+        release_version,
+        archive_sha256,
+        archive_bytes,
+        published_at,
+    )
+    .await
+}
+
+async fn publish_commander_release_under(
+    artifact_key: &ArtifactKey,
+    archive_filename: &str,
+    commit: &str,
+    release_version: &str,
+    archive_sha256: &str,
+    archive_bytes: u64,
+    published_at: DateTime<Utc>,
+) -> Uuid {
     let cef = SignedCefRuntimeBinding::new(
         CEF_VERSION,
         CEF_PLATFORM,
@@ -132,15 +153,15 @@ async fn publish_commander_release(
         .await
         .expect("finish signing op");
 
-    let paths = ArtifactKey::macos_commander()
-        .object_paths(commit, "conn-commander-macos-arm64.zip")
+    let paths = artifact_key
+        .object_paths(commit, archive_filename)
         .expect("paths");
     let sign_op_id_str = sign_op.id.to_string();
     storage_config::record_publication(&NewPublication {
-        artifact_key: &ArtifactKey::macos_commander().as_str(),
+        artifact_key: &artifact_key.as_str(),
         revision: commit,
         s3_prefix: &paths.prefix,
-        archive_filename: "conn-commander-macos-arm64.zip",
+        archive_filename,
         archive_sha256,
         archive_bytes,
         signing_operation_id: Some(&sign_op_id_str),
@@ -794,6 +815,97 @@ async fn reconcile_options_default_samples_fresh_clock_across_elapsed_time() {
     );
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn older_key_delivers_until_the_first_publication_under_the_current_key(app: Application) {
+    let urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&urls);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        order.validate().expect("order passes validation");
+        let receipt = ok_install_receipt(&order, None);
+        seen.lock().expect("lock").push(order.download_url);
+        Ok(receipt)
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        DELIVERY_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    let publish_older = async |commit, version, sha, at| {
+        publish_commander_release_under(
+            &ArtifactKey::macos_commander(),
+            "conn-commander-macos-arm64.zip",
+            commit,
+            version,
+            sha,
+            50_000_000,
+            at,
+        )
+        .await
+    };
+
+    publish_older(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, t0).await;
+    let first = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(first.installed, vec![DELIVERY_HOST], "{first:?}");
+
+    // The first release under the current key takes over, even from a later one under the older key.
+    let t1 = t0 + TimeDelta::minutes(20);
+    publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t1).await;
+    publish_older(
+        COMMIT_V3,
+        "0.9.3",
+        ARCHIVE_SHA_V3,
+        t1 + TimeDelta::minutes(1),
+    )
+    .await;
+    let t2 = t1 + TimeDelta::minutes(2);
+    let second = reconcile_with_options(&gateway, &test_opts(t2)).await;
+    assert_eq!(second.installed, vec![DELIVERY_HOST], "{second:?}");
+    assert_eq!(second.target_revision.as_deref(), Some(COMMIT_V2));
+
+    let urls = urls.lock().expect("lock");
+    assert_eq!(urls.len(), 2);
+    assert!(urls[0].contains(&format!(
+        "macos/commander/{COMMIT_V1}/conn-commander-macos-arm64.zip"
+    )));
+    assert!(urls[1].contains(&format!("macos/conn/{COMMIT_V2}/conn-macos-arm64.zip")));
+}
+
+#[test]
+fn only_renamed_builtin_apps_read_a_second_publication_key() {
+    let keys = |spec: &ManagedAppSpec| -> Vec<String> {
+        spec.publication_keys()
+            .iter()
+            .map(ArtifactKey::as_str)
+            .collect()
+    };
+    let mut conn = ManagedAppSpec::from_builtin(ApprovedMacApp::Commander);
+    assert_eq!(keys(&conn), ["macos/conn", "macos/commander"]);
+    // A configured pipeline that still names the older key follows the built-in releases.
+    conn.artifact_key = ArtifactKey::macos_commander();
+    assert_eq!(keys(&conn), ["macos/conn", "macos/commander"]);
+    conn.artifact_key = ArtifactKey::macos("acme-app").unwrap();
+    assert_eq!(keys(&conn), ["macos/acme-app"]);
+    conn.artifact_key = ArtifactKey::macos_conn();
+    conn.builtin = None;
+    assert_eq!(keys(&conn), ["macos/conn"]);
+
+    let server = ManagedAppSpec::from_builtin(ApprovedMacApp::Station);
+    assert_eq!(keys(&server), ["macos/conn-server", "macos/station"]);
+    let orbit = ManagedAppSpec::from_builtin(ApprovedMacApp::Orbit);
+    assert_eq!(keys(&orbit), ["macos/orbit"]);
+}
+
 async fn publish_station_release(
     commit: &str,
     release_version: &str,
@@ -820,15 +932,15 @@ async fn publish_station_release(
         .await
         .expect("finish station signing op");
 
-    let paths = ArtifactKey::macos_station()
-        .object_paths(commit, "conn-station-macos-arm64.zip")
+    let paths = ArtifactKey::macos_conn_server()
+        .object_paths(commit, "conn-server-macos-arm64.zip")
         .expect("station paths");
     let sign_op_id_str = sign_op.id.to_string();
     storage_config::record_publication(&NewPublication {
-        artifact_key: &ArtifactKey::macos_station().as_str(),
+        artifact_key: &ArtifactKey::macos_conn_server().as_str(),
         revision: commit,
         s3_prefix: &paths.prefix,
-        archive_filename: "conn-station-macos-arm64.zip",
+        archive_filename: "conn-server-macos-arm64.zip",
         archive_sha256,
         archive_bytes,
         signing_operation_id: link_signing_op.then_some(sign_op_id_str.as_str()),
@@ -911,7 +1023,7 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
             assert!(ord.expected_cef_runtime.is_none());
             assert_eq!(ord.install_scope, MacAppInstallScope::Applications);
             assert!(ord.restart_if_running);
-            assert!(ord.download_url.contains("macos/station/"));
+            assert!(ord.download_url.contains("macos/conn-server/"));
         }
     }
 

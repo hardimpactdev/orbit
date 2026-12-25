@@ -59,9 +59,9 @@ def simulate_ci(outputs, *, event="push", ref="refs/heads/main", repo="hardimpac
     needs["verdict"] = {"result": "success" if not gate.verdict(needs, selected, proved=False, event=event,
                                                                 checks_only=True) else "failure"}
     enriched = {
-        "apple_sign_station": False,
-        "apple_sign_technician": False,
-        "apple_sign_commander": False,
+        "apple_sign_conn_server": False,
+        "apple_sign_agent": False,
+        "apple_sign_conn": False,
         "apple_sign_orbit": False,
         "apple_sign_remote_control": False,
         "apple_deliver_polar": False,
@@ -83,9 +83,9 @@ def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardi
     return gate.verdict(needs, json.loads(outputs["selected"]), proved=False, event=event, ref=ref, repo=repo,
                         gateway_changed=outputs["gateway_changed"], agent_changed=outputs["agent_changed"],
                         dns_changed=outputs.get("dns_changed", False), publish=outputs["publish"],
-                        apple_sign_station=outputs.get("apple_sign_station", False),
-                        apple_sign_technician=outputs.get("apple_sign_technician", False),
-                        apple_sign_commander=outputs.get("apple_sign_commander", False),
+                        apple_sign_conn_server=outputs.get("apple_sign_conn_server", False),
+                        apple_sign_agent=outputs.get("apple_sign_agent", False),
+                        apple_sign_conn=outputs.get("apple_sign_conn", False),
                         apple_sign_remote_control=outputs.get("apple_sign_remote_control", False),
                         apple_sign_orbit=outputs.get("apple_sign_orbit", False),
                         apple_deliver_polar=outputs.get("apple_deliver_polar", False))
@@ -230,33 +230,33 @@ class WorkflowPublicationTests(unittest.TestCase):
             "gateway_changed": False,
             "agent_changed": False,
             "publish": True,
-            "apple_sign_station": False,
-            "apple_sign_technician": False,
-            "apple_sign_commander": False,
+            "apple_sign_conn_server": False,
+            "apple_sign_agent": False,
+            "apple_sign_conn": False,
         }
-        # Station-only main push runs apple-signing-inputs, skips builds-main release jobs.
-        station = base | {"apple_sign_station": True}
-        needs = simulate_ci(station)
+        # Conn Server-only main push runs apple-signing-inputs, skips builds-main release jobs.
+        conn_server = base | {"apple_sign_conn_server": True}
+        needs = simulate_ci(conn_server)
         self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
         self.assertTrue(all(needs[j]["result"] == "skipped" for j in gate.RELEASE_JOBS))
-        self.assertEqual(required(needs, station), [])
+        self.assertEqual(required(needs, conn_server), [])
 
-        # Technician main push runs release jobs + apple-signing-inputs when publish=True.
-        tech = base | {"releases": '["orbit-agent"]', "agent_changed": True, "apple_sign_technician": True}
+        # Orbit Agent main push runs release jobs + apple-signing-inputs when publish=True.
+        tech = base | {"releases": '["orbit-agent"]', "agent_changed": True, "apple_sign_agent": True}
         needs = simulate_ci(tech)
         self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
         self.assertEqual(needs["release-agent-darwin"]["result"], "success")
         self.assertEqual(required(needs, tech), [])
 
-        # Technician with publish=False skips release-agent-darwin and apple-signing-inputs.
+        # Orbit Agent with publish=False skips release-agent-darwin and apple-signing-inputs.
         tech_off = tech | {"publish": False}
         needs = simulate_ci(tech_off)
         self.assertEqual(needs["release-agent-darwin"]["result"], "skipped")
         self.assertEqual(needs["apple-signing-inputs"]["result"], "skipped")
         self.assertEqual(required(needs, tech_off), [])
 
-        # Commander-only main push runs apple-signing-inputs (readiness packaging).
-        cmd = base | {"apple_sign_commander": True}
+        # Conn-only main push runs apple-signing-inputs (readiness packaging).
+        cmd = base | {"apple_sign_conn": True}
         needs = simulate_ci(cmd)
         self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
         self.assertEqual(required(needs, cmd), [])
@@ -274,7 +274,7 @@ class WorkflowPublicationTests(unittest.TestCase):
         self.assertEqual(required(needs, ios), [])
 
         # Non-main, PR, merge_group, dispatch, tag, or fork repo NEVER run apple-signing-inputs.
-        all_targets = tech | {"apple_sign_station": True, "apple_sign_commander": True}
+        all_targets = tech | {"apple_sign_conn_server": True, "apple_sign_conn": True}
         for event, ref, repo in (
             ("pull_request", "refs/pull/1/merge", "hardimpactdev/orbit"),
             ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1", "hardimpactdev/orbit"),

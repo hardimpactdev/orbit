@@ -34,11 +34,11 @@ ATTEMPT_RE = re.compile(r"^[1-9][0-9]*$")
 def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_changed=False, dns_changed=False,
             publish=None,
             ref=MAIN_REF, repo=CANONICAL_REPOSITORY,
-            apple_sign_station=False, apple_sign_technician=False, apple_sign_commander=False,
+            apple_sign_conn_server=False, apple_sign_agent=False, apple_sign_conn=False,
             apple_sign_orbit=False, apple_sign_remote_control=False,
             apple_deliver_polar=False, apple_deliver_chromium=False,
             run_attempt=None, plan_attempt=None, verdict_attempt=None,
-            station_attempt=None, technician_attempt=None, commander_attempt=None,
+            conn_server_attempt=None, agent_attempt=None, conn_attempt=None,
             orbit_attempt=None, remote_control_attempt=None, ios_attempt=None,
             checks_only=False):
     """A list of problems; empty when the run passes."""
@@ -91,14 +91,14 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
                             f"but it is {state}")
 
     canonical_main_push = event == "push" and ref == MAIN_REF and repo == CANONICAL_REPOSITORY
-    station_wanted = canonical_main_push and apple_sign_station
-    technician_wanted = canonical_main_push and apple_sign_technician and agent_changed and publish is True
-    commander_wanted = canonical_main_push and apple_sign_commander
+    conn_server_wanted = canonical_main_push and apple_sign_conn_server
+    agent_wanted = canonical_main_push and apple_sign_agent and agent_changed and publish is True
+    conn_wanted = canonical_main_push and apple_sign_conn
     remote_control_wanted = canonical_main_push and apple_sign_remote_control
     orbit_wanted = canonical_main_push and apple_sign_orbit
     polar_wanted = canonical_main_push and apple_deliver_polar
     chromium_wanted = canonical_main_push and apple_deliver_chromium
-    apple_signing_wanted = (station_wanted or technician_wanted or commander_wanted or orbit_wanted
+    apple_signing_wanted = (conn_server_wanted or agent_wanted or conn_wanted or orbit_wanted
                             or remote_control_wanted or polar_wanted)
     for job in APPLE_SIGNING_JOBS:
         state = result(job)
@@ -126,12 +126,12 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
                 ("plan", plan_attempt),
                 (VERDICT_JOB, verdict_attempt),
             ]
-            if station_wanted:
-                required_attempts.append(("apple-signing-inputs (station)", station_attempt))
-            if technician_wanted:
-                required_attempts.append(("apple-signing-inputs (technician)", technician_attempt))
-            if commander_wanted:
-                required_attempts.append(("apple-signing-inputs (commander)", commander_attempt))
+            if conn_server_wanted:
+                required_attempts.append(("apple-signing-inputs (conn-server)", conn_server_attempt))
+            if agent_wanted:
+                required_attempts.append(("apple-signing-inputs (agent)", agent_attempt))
+            if conn_wanted:
+                required_attempts.append(("apple-signing-inputs (conn)", conn_attempt))
             if remote_control_wanted:
                 required_attempts.append(("apple-signing-inputs (remote-control)", remote_control_attempt))
             if orbit_wanted:
@@ -171,9 +171,9 @@ def main(argv=None):
         agent_changed=os.environ.get("AGENT_CHANGED") == "true",
         dns_changed=os.environ.get("DNS_CHANGED") == "true",
         publish={"true": True, "false": False}.get(os.environ.get("PUBLISH", "")),
-        apple_sign_station=os.environ.get("APPLE_SIGN_STATION") == "true",
-        apple_sign_technician=os.environ.get("APPLE_SIGN_TECHNICIAN") == "true",
-        apple_sign_commander=os.environ.get("APPLE_SIGN_COMMANDER") == "true",
+        apple_sign_conn_server=os.environ.get("APPLE_SIGN_CONN_SERVER") == "true",
+        apple_sign_agent=os.environ.get("APPLE_SIGN_AGENT") == "true",
+        apple_sign_conn=os.environ.get("APPLE_SIGN_CONN") == "true",
         apple_sign_remote_control=os.environ.get("APPLE_SIGN_REMOTE_CONTROL") == "true",
         apple_sign_orbit=os.environ.get("APPLE_SIGN_ORBIT") == "true",
         apple_deliver_polar=os.environ.get("APPLE_DELIVER_POLAR") == "true",
@@ -181,9 +181,9 @@ def main(argv=None):
         run_attempt=os.environ.get("RUN_ATTEMPT", ""),
         plan_attempt=os.environ.get("PLAN_ATTEMPT", ""),
         verdict_attempt=os.environ.get("VERDICT_ATTEMPT", ""),
-        station_attempt=os.environ.get("APPLE_SIGNING_STATION_ATTEMPT", ""),
-        technician_attempt=os.environ.get("APPLE_SIGNING_TECHNICIAN_ATTEMPT", ""),
-        commander_attempt=os.environ.get("APPLE_SIGNING_COMMANDER_ATTEMPT", ""),
+        conn_server_attempt=os.environ.get("APPLE_SIGNING_CONN_SERVER_ATTEMPT", ""),
+        agent_attempt=os.environ.get("APPLE_SIGNING_AGENT_ATTEMPT", ""),
+        conn_attempt=os.environ.get("APPLE_SIGNING_CONN_ATTEMPT", ""),
         remote_control_attempt=os.environ.get("APPLE_SIGNING_REMOTE_CONTROL_ATTEMPT", ""),
         orbit_attempt=os.environ.get("APPLE_SIGNING_ORBIT_ATTEMPT", ""),
         ios_attempt=os.environ.get("APPLE_SIGNING_IOS_ATTEMPT", ""),

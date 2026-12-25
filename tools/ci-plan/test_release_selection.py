@@ -24,13 +24,13 @@ from unittest import mock
 
 import plan
 import release_selection as rs
-from release_selection import (COMMANDER_IOS, COMMANDER_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
-                               STATION_DARWIN, STATION_LINUX, TECHNICIAN_DARWIN, TECHNICIAN_LINUX)
+from release_selection import (COMMANDER_IOS, CONN_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
+                               CONN_SERVER_DARWIN, STATION_LINUX, AGENT_DARWIN, TECHNICIAN_LINUX)
 import surfaces
 
 ROOT = Path(__file__).resolve().parents[2]
-HUB_AND_TECHNICIANS = {HUB, TECHNICIAN_LINUX, TECHNICIAN_DARWIN}
-STATIONS = {STATION_LINUX, STATION_DARWIN}
+HUB_AND_TECHNICIANS = {HUB, TECHNICIAN_LINUX, AGENT_DARWIN}
+STATIONS = {STATION_LINUX, CONN_SERVER_DARWIN}
 _CACHE: dict = {}
 # The real graph and lockfile regression suite: opt-in, so the always-run plan job stays offline and fast.
 real_graph = unittest.skipUnless(os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
@@ -66,11 +66,11 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(COMPONENTS, {
             "hub-linux-x86_64": {"component": "hub", "platform": "linux-x86_64"},
             "technician-linux-x86_64": {"component": "technician", "platform": "linux-x86_64"},
-            "technician-darwin-arm64": {"component": "technician", "platform": "darwin-arm64"},
+            "agent-darwin-arm64": {"component": "agent", "platform": "darwin-arm64"},
             "dns-linux-x86_64": {"component": "dns", "platform": "linux-x86_64"},
             "station-linux-x86_64": {"component": "station", "platform": "linux-x86_64"},
-            "station-darwin-arm64": {"component": "station", "platform": "darwin-arm64"},
-            "commander-darwin-arm64": {"component": "commander", "platform": "darwin-arm64"},
+            "conn-server-darwin-arm64": {"component": "conn-server", "platform": "darwin-arm64"},
+            "conn-darwin-arm64": {"component": "conn", "platform": "darwin-arm64"},
             "commander-ios-arm64": {"component": "commander", "platform": "ios-arm64"},
             "remote-control-darwin-arm64": {"component": "remote-control", "platform": "darwin-arm64"},
             "orbit-darwin-arm64": {"component": "orbit", "platform": "darwin-arm64"},
@@ -212,7 +212,7 @@ class RealSourceTests(unittest.TestCase):
 
     def test_the_mac_icon_is_packaged_into_both_mac_bundles_only(self):
         ids, _ = rs.PACKAGING["conn/apps/gpui/icons/Conn.icns"]
-        self.assertEqual(set(ids), {COMMANDER_MACOS, STATION_DARWIN})
+        self.assertEqual(set(ids), {CONN_MACOS, CONN_SERVER_DARWIN})
         self.assertIn('cp "$ROOT/icons/Conn.icns"', (ROOT / rs.GPUI / "scripts/bundle-app.sh").read_text())
         self.assertIn('cp "$icon_icns"', (ROOT / rs.SERVER / "tools/macos-app.sh").read_text())
 
@@ -351,7 +351,7 @@ class EmbedDeclarationTests(unittest.TestCase):
         self.assertIsNone(embed.embeds("conn/pkg/x/a"))
 
     def test_cfg_conditions_per_artifact_target(self):
-        mac, linux = rs.RUST_TARGETS[COMMANDER_MACOS][0], rs.RUST_TARGETS[STATION_LINUX][0]
+        mac, linux = rs.RUST_TARGETS[CONN_MACOS][0], rs.RUST_TARGETS[STATION_LINUX][0]
         cases = [(None, True, True), ('cfg(not(target_family = "wasm"))', True, True),
                  ('cfg(target_os = "macos")', True, False), ("cfg(windows)", False, False),
                  ('cfg(all(unix, not(target_os = "macos")))', False, True), ('cfg(target_env = "musl")', False, True),
@@ -397,7 +397,7 @@ class EmbedDeclarationTests(unittest.TestCase):
             fake.documents = documents
             return fake
 
-        mac = rs.RUST_TARGETS[COMMANDER_MACOS][0]
+        mac = rs.RUST_TARGETS[CONN_MACOS][0]
         on = lambda g: rs.embed_filters_on(g, "conn/app", mac)
         self.assertIs(on(graph('cfg(not(target_family = "wasm"))')), True)
         self.assertIs(on(graph('cfg(target_os = "linux")')), False)  # requested only on another platform
@@ -459,7 +459,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_removed_mac_sources_are_covered_by_the_changed_packager(self):
         removed = f"{rs.SERVER}/macos/Removed/Package.swift"
-        self.assertSelects(select(rs.MACOS_APP, removed), {STATION_DARWIN})
+        self.assertSelects(select(rs.MACOS_APP, removed), {CONN_SERVER_DARWIN})
         self.assertTrue(select(removed)["uncertainties"])
 
     def test_ios_only_change_selects_only_ios(self):
@@ -467,37 +467,37 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("conn/apps/ios/project.yml"), {COMMANDER_IOS})
 
     def test_desktop_change_selects_only_the_mac_client(self):
-        self.assertSelects(select("conn/apps/gpui/crates/conn-app/src/main.rs"), {COMMANDER_MACOS})
+        self.assertSelects(select("conn/apps/gpui/crates/conn-app/src/main.rs"), {CONN_MACOS})
         # Orbit hosts the web panels; Conn.app ships none, so panel source selects no artifact.
         self.assertSelects(select("conn/apps/gpui/panels/api/src/App.tsx"), set())
 
     def test_the_mac_icon_selects_the_mac_bundles_though_ci_selects_no_check(self):
         result = select("conn/apps/gpui/icons/Conn.icns")
-        self.assertSelects(result, {COMMANDER_MACOS, STATION_DARWIN})
+        self.assertSelects(result, {CONN_MACOS, CONN_SERVER_DARWIN})
         self.assertEqual(result["checks"], ["lint"])  # CI runs only always-on lint; the release selects both bundles
-        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), {COMMANDER_MACOS, STATION_DARWIN})
+        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), {CONN_MACOS, CONN_SERVER_DARWIN})
 
     def test_every_tracked_embedded_asset_selects_only_the_mac_client_and_the_rest_says_why_not(self):
         assets = subprocess.run(["git", "ls-files", ASSETS], cwd=ROOT, capture_output=True, text=True,
                                 check=True).stdout.split()
         self.assertEqual(len(assets), 417)
         result = select(*assets)
-        self.assertSelects(result, {COMMANDER_MACOS})
-        named = {r.split(": ", 1)[0] for r in result["artifacts"][COMMANDER_MACOS]}
+        self.assertSelects(result, {CONN_MACOS})
+        named = {r.split(": ", 1)[0] for r in result["artifacts"][CONN_MACOS]}
         # 409 files rust-embed takes (2 fonts, 264 drawings, 13 brand marks, 130 file icons) and the
         # manifest superhero.rs includes; the 7 licence and provenance texts are excluded, each with why.
         self.assertEqual(len(named), 410)
         self.assertEqual(set(assets) - named, set(UNEMBEDDED))
         self.assertEqual({p for p in result["excluded"] if p in UNEMBEDDED}, set(UNEMBEDDED))
-        font = [r for r in result["artifacts"][COMMANDER_MACOS] if r.startswith(FONT + ": ")]
+        font = [r for r in result["artifacts"][CONN_MACOS] if r.startswith(FONT + ": ")]
         self.assertEqual(font, [f'{FONT}: embedded by RustEmbed #[folder = "assets/fonts/jetbrains-mono"] in '
                                 'conn/apps/gpui/crates/conn-assets/src/fonts.rs, reaches conn-app'])
-        self.assertEqual(result["manifest_simulation"]["artifacts"].keys(), {COMMANDER_MACOS})
+        self.assertEqual(result["manifest_simulation"]["artifacts"].keys(), {CONN_MACOS})
 
     def test_embedded_deletions_and_renames_are_placed_by_their_folder(self):
         # Removed or new paths (both sides of a rename) below a declared folder; the files need not exist.
         self.assertSelects(select(f"{ASSETS}/icons/brand/gone.svg", f"{ASSETS}/icons/files/new-type.svg",
-                                  f"{ASSETS}/icons/superhero/16/solid/renamed.svg"), {COMMANDER_MACOS})
+                                  f"{ASSETS}/icons/superhero/16/solid/renamed.svg"), {CONN_MACOS})
 
     def test_unclassified_package_files_are_uncertain_not_empty(self):
         for path in (f"{ASSETS}/fonts/inter/Inter.ttf", f"{ASSETS}/data.bin",
@@ -522,21 +522,21 @@ class ScenarioTests(unittest.TestCase):
         reason = select(f"{ASSETS}/fonts/jetbrains-mono/OFL.txt")["excluded"]
         self.assertEqual(reason, {f"{ASSETS}/fonts/jetbrains-mono/OFL.txt": (
             'below RustEmbed #[folder = "assets/fonts/jetbrains-mono"] in conn/apps/gpui/crates/conn-assets/src/'
-            "fonts.rs, but its filters (include ['*.ttf'], exclude []) leave it out of commander-darwin-arm64")})
+            "fonts.rs, but its filters (include ['*.ttf'], exclude []) leave it out of conn-darwin-arm64")})
         self.assertIn("names no such file and lists no folder",
                       select("conn/apps/gpui/vendor/gpui-pre-apple/LICENSE-APACHE")["excluded"][
                           "conn/apps/gpui/vendor/gpui-pre-apple/LICENSE-APACHE"])
 
     def test_shipped_neighbours_of_licence_texts_still_select(self):
         # Playwright's licence text ships inside injected.js, which conn-preview and conn-preview-driver include.
-        self.assertSelects(select("conn/apps/server/crates/conn-preview/src/injected.js"), {*STATIONS, COMMANDER_MACOS})
+        self.assertSelects(select("conn/apps/server/crates/conn-preview/src/injected.js"), {*STATIONS, CONN_MACOS})
         self.assertSelects(select("conn/apps/gpui/crates/conn-panel-files/assets/themes/ayu/ayu.json"),
-                           {COMMANDER_MACOS})
-        self.assertSelects(select(f"{ASSETS}/icons/superhero/manifest.json"), {COMMANDER_MACOS})
+                           {CONN_MACOS})
+        self.assertSelects(select(f"{ASSETS}/icons/superhero/manifest.json"), {CONN_MACOS})
         # The same licence texts with a real carrier in the same diff: the carrier selects, the texts do not.
         result = select(FONT, f"{ASSETS}/fonts/jetbrains-mono/OFL.txt")
-        self.assertSelects(result, {COMMANDER_MACOS})
-        self.assertEqual({r.split(": ", 1)[0] for r in result["artifacts"][COMMANDER_MACOS]}, {FONT})
+        self.assertSelects(result, {CONN_MACOS})
+        self.assertEqual({r.split(": ", 1)[0] for r in result["artifacts"][CONN_MACOS]}, {FONT})
 
     def test_filter_both_directions_added_and_renamed_paths(self):
         files = f"{ASSETS}/icons/files"
@@ -544,21 +544,21 @@ class ScenarioTests(unittest.TestCase):
         for path in (f"{ASSETS}/fonts/jetbrains-mono/OFL.ttf", f"{files}/new-type.svg", f"{ASSETS}/icons/brand/x.png",
                      f"{files}/nested/deeper.svg"):  # globset's `*` crosses folders, as rust-embed walks them
             with self.subTest(path=path):
-                self.assertSelects(select(path), {COMMANDER_MACOS})
+                self.assertSelects(select(path), {CONN_MACOS})
         # Out of the filter: added files the filters leave out select nothing, each excluded with why.
         for path in (f"{files}/NOTICE.txt", f"{files}/astro-color-light.svg.txt", f"{ASSETS}/icons/brand/logo.SVG",
                      f"{ASSETS}/fonts/jetbrains-mono/README.txt"):
             with self.subTest(path=path):
                 result = select(path)
                 self.assertSelects(result, set())
-                self.assertIn("leave it out of commander-darwin-arm64", result["excluded"][path])
+                self.assertIn("leave it out of conn-darwin-arm64", result["excluded"][path])
         # A rename out of the filter still selects by its old (embedded) path.
         result = select(f"{files}/astro-color-light.svg", f"{files}/astro-color-light.svg.txt")
-        self.assertSelects(result, {COMMANDER_MACOS})
+        self.assertSelects(result, {CONN_MACOS})
 
     def test_rust_embed_filters_are_on_for_the_mac_client_through_gpui_kit_assets(self):
         graph = rs.load_conn(ROOT)
-        target = rs.RUST_TARGETS[COMMANDER_MACOS][0]
+        target = rs.RUST_TARGETS[CONN_MACOS][0]
         self.assertIs(rs.embed_filters_on(graph, "conn/apps/gpui/crates/conn-app", target), True)
         # The only request for the feature: gpui-kit-assets' declaration, on every non-wasm target.
         ws = graph.workspace_of("conn/apps/gpui/crates/conn-app")
@@ -609,8 +609,8 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/vpn-zone/src/lib.rs"), {*HUB_AND_TECHNICIANS, DNS_LINUX},
                            {*HUB_AND_TECHNICIANS, DNS_LINUX})
         # The agent's own DNS server and orbit-dns's tests reach no DNS release.
-        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), {TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
-                           {TECHNICIAN_LINUX, TECHNICIAN_DARWIN})
+        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), {TECHNICIAN_LINUX, AGENT_DARWIN},
+                           {TECHNICIAN_LINUX, AGENT_DARWIN})
         self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
 
     def test_broker_handoff_selects_the_hub_and_technicians(self):
@@ -623,13 +623,13 @@ class ScenarioTests(unittest.TestCase):
         # The wire types both products build: the Hub, the agent (through orbit-proto), Station and both
         # Commanders.
         result = select("contracts/hub-shared-operations/src/wire.rs")
-        self.assertSelects(result, {*HUB_AND_TECHNICIANS, rs.REMOTE_CONTROL, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS},
+        self.assertSelects(result, {*HUB_AND_TECHNICIANS, rs.REMOTE_CONTROL, *STATIONS, CONN_MACOS, COMMANDER_IOS},
                            HUB_AND_TECHNICIANS)
         # The Hub's own wire types: the Hub, agent and Remote Control, no Station and no Commander.
         result = select("contracts/hub-operations/src/task.rs")
         self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         # A Conn core crate reaches both clients through the graph; conn-ws reaches the server too.
-        self.assertSelects(select("conn/crates/conn-orbit/src/fleet.rs"), {COMMANDER_MACOS, COMMANDER_IOS})
+        self.assertSelects(select("conn/crates/conn-orbit/src/fleet.rs"), {CONN_MACOS, COMMANDER_IOS})
         graph = rs.load_conn(ROOT)
         self.assertIn("conn/apps/server/crates/conn-server", graph.products({"conn/apps/server/crates/conn-ws"}))
 
@@ -714,13 +714,13 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift"), set())
         self.assertSelects(
             select("apps/macos/Resources/Orbit.icns"),
-            {ORBIT_MACOS, TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
-            current={TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
+            {ORBIT_MACOS, TECHNICIAN_LINUX, AGENT_DARWIN},
+            current={TECHNICIAN_LINUX, AGENT_DARWIN},
         )
         self.assertSelects(
             select("scripts/package-orbit-agent-app.sh"),
-            {TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
-            current={TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
+            {TECHNICIAN_LINUX, AGENT_DARWIN},
+            current={TECHNICIAN_LINUX, AGENT_DARWIN},
         )
 
     def test_manifests_lockfiles_and_release_workflows_need_a_base(self):
@@ -728,7 +728,7 @@ class ScenarioTests(unittest.TestCase):
                      ".github/workflows/conn-server-release.yml", ".github/workflows/ci.yml"):
             self.assertTrue(select(path)["uncertainties"], path)
         # Conservative while uncertain: the workspace's products stay selected.
-        self.assertEqual(set(select("conn/Cargo.lock")["artifacts"]), {COMMANDER_MACOS, COMMANDER_IOS})
+        self.assertEqual(set(select("conn/Cargo.lock")["artifacts"]), {CONN_MACOS, COMMANDER_IOS})
 
     def test_with_base_head_an_unchanged_lockfile_selects_nothing(self):
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True,

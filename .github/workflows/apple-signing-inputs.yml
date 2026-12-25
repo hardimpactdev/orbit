@@ -6,14 +6,14 @@ name: Apple signing inputs
 # commit of the last successful Hub promotion (`github.py release-base`), never the previous push's
 # `before`, so a failed or unpromoted earlier push cannot drop a Mac target's signing input:
 #
-# - Conn Server (`station-darwin-arm64`, automatic signing enabled): builds the exact official
+# - Conn Server (`conn-server-darwin-arm64`, automatic signing enabled): builds the exact official
 #   unsigned `Conn Server.app` ZIP and JSON manifest (per `conn-server-release.yml`, with
 #   `tag: null` and `PUBLISH_APPROVED` unchanged at `false`).
-# - Darwin Technician (`technician-darwin-arm64`, automatic signing enabled): reuses the exact
+# - Orbit Agent (`agent-darwin-arm64`, automatic signing enabled): reuses the exact
 #   `orbit-agent-<sha>-darwin-arm64.zip` bytes already built by `ci.yml`'s
 #   `release-agent-darwin` job (no duplicate build, no `.sha256` inside the verified artifact),
-#   bound to that job's attempt (`technician_build_attempt`) and SHA-256 (`technician_build_sha256`).
-# - Conn for Mac (`commander-darwin-arm64`, verified eligible pinned input; Hub signing
+#   bound to that job's attempt (`agent_build_attempt`) and SHA-256 (`agent_build_sha256`).
+# - Conn for Mac (`conn-darwin-arm64`, verified eligible pinned input; Hub signing
 #   activation remains gated pending real same-team Mac end-to-end guest proof): packages
 #   official unsigned `Conn.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
 #   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`. ONLY verified builds carrying the
@@ -49,15 +49,15 @@ name: Apple signing inputs
 on:
   workflow_call:
     inputs:
-      station:
+      conn_server:
         description: Build, attest, and verify unsigned Conn Server (Conn Server.app) input
         type: boolean
         default: false
-      technician:
-        description: Attest and verify Darwin Technician (orbit-agent) input from release-agent-darwin
+      agent:
+        description: Attest and verify Orbit Agent (orbit-agent) input from release-agent-darwin
         type: boolean
         default: false
-      commander:
+      conn:
         description: Build, attest, and verify unsigned Conn for Mac (Conn.app) signing input (eligible only when pinned CEF release matches)
         type: boolean
         default: false
@@ -73,22 +73,22 @@ on:
         description: Build, attest, and verify unsigned Conn iOS (Conn.app) signing input
         type: boolean
         default: false
-      technician_build_attempt:
+      agent_build_attempt:
         description: Run attempt of ci.yml release-agent-darwin (must equal current attempt)
         type: string
         default: ""
-      technician_build_sha256:
+      agent_build_sha256:
         description: SHA-256 of the unsigned zip ci.yml release-agent-darwin built in this attempt (the signing input must be exactly these bytes)
         type: string
         default: ""
     outputs:
-      station_attempt:
+      conn_server_attempt:
         description: Run attempt in which Verify Conn Server unsigned provenance succeeded
         value: ${{ jobs.verify-conn-server.outputs.run_attempt }}
-      technician_attempt:
-        description: Run attempt in which Verify Darwin Technician provenance succeeded
+      agent_attempt:
+        description: Run attempt in which Verify Orbit Agent provenance succeeded
         value: ${{ jobs.verify-agent.outputs.run_attempt }}
-      commander_attempt:
+      conn_attempt:
         description: Run attempt in which Verify Conn unsigned provenance succeeded
         value: ${{ jobs.verify-conn.outputs.run_attempt }}
       orbit_attempt:
@@ -103,25 +103,25 @@ on:
       # The verified unsigned signing inputs, bound to their payload digests and artifact IDs, for
       # ci.yml's release candidate (release_manifest.py prepare). They stay signing inputs: never
       # signed distributables, which only the Hub's signing produces.
-      station_sha256:
+      conn_server_sha256:
         description: SHA-256 of the verified unsigned Conn Server ZIP
         value: ${{ jobs.verify-conn-server.outputs.zip_sha256 }}
-      station_artifact_id:
+      conn_server_artifact_id:
         description: Artifact ID of the verified Conn Server signing input
         value: ${{ jobs.verify-conn-server.outputs.artifact_id }}
-      technician_sha256:
-        description: SHA-256 of the verified unsigned Darwin Technician ZIP (equals technician_build_sha256)
+      agent_sha256:
+        description: SHA-256 of the verified unsigned Orbit Agent ZIP (equals agent_build_sha256)
         value: ${{ jobs.verify-agent.outputs.archive_sha256 }}
-      technician_artifact_id:
-        description: Artifact ID of the verified Darwin Technician signing input
+      agent_artifact_id:
+        description: Artifact ID of the verified Orbit Agent signing input
         value: ${{ jobs.verify-agent.outputs.artifact_id }}
-      commander_sha256:
+      conn_sha256:
         description: SHA-256 of the verified unsigned Conn ZIP (pinned CEF release only)
         value: ${{ jobs.verify-conn.outputs.zip_sha256 }}
-      commander_artifact_id:
+      conn_artifact_id:
         description: Artifact ID of the verified Conn signing input (empty for unpinned-bootstrap builds)
         value: ${{ jobs.verify-conn.outputs.artifact_id }}
-      commander_cef_pin_status:
+      conn_cef_pin_status:
         description: Chromium pin status verify-conn found (pinned, or unpinned-bootstrap, which is never a signing input)
         value: ${{ jobs.verify-conn.outputs.cef_pin_status }}
       orbit_sha256:
@@ -156,13 +156,13 @@ env:
 
 jobs:
   # ----------------------------------------------------------------------------
-  # Conn Server (station-darwin-arm64) — production signing enabled
+  # Conn Server (conn-server-darwin-arm64) — production signing enabled
   # ----------------------------------------------------------------------------
   build-conn-server:
     name: Build Conn Server unsigned (macos-arm64)
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit' && inputs.station
+      && github.repository == 'hardimpactdev/orbit' && inputs.conn_server
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` when
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
     # exact trust predicate from `ci.yml` `macos-agent`); hosted xcode-27 otherwise.
@@ -477,7 +477,7 @@ jobs:
     needs: build-conn-server
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit' && inputs.station
+      && github.repository == 'hardimpactdev/orbit' && inputs.conn_server
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -538,7 +538,7 @@ jobs:
     needs: [build-conn-server, attest-conn-server]
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit' && inputs.station
+      && github.repository == 'hardimpactdev/orbit' && inputs.conn_server
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -581,7 +581,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build-conn-server.outputs.version }}
-          TARGET: station-darwin-arm64
+          TARGET: conn-server-darwin-arm64
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
@@ -867,17 +867,17 @@ jobs:
             apple-signing-verified-conn-server-darwin-arm64-*)
               {
                 echo "### Verified Conn Server Signing Input"
-                echo "- Target: \`station-darwin-arm64\`"
+                echo "- Target: \`conn-server-darwin-arm64\`"
                 echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
                 echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
                 echo "- Manifest: \`$MANIFEST_NAME\` ($MANIFEST_BYTES bytes, sha256 \`$MANIFEST_SHA256\`)"
                 echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
               } >> "$GITHUB_STEP_SUMMARY"
               ;;
-            apple-signing-verified-technician-darwin-arm64-*)
+            apple-signing-verified-agent-darwin-arm64-*)
               {
-                echo "### Verified Darwin Technician Signing Input"
-                echo "- Target: \`technician-darwin-arm64\`"
+                echo "### Verified Orbit Agent Signing Input"
+                echo "- Target: \`agent-darwin-arm64\`"
                 echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
                 echo "- Archive: \`$ARCHIVE_NAME\` ($ARCHIVE_BYTES bytes, sha256 \`$ARCHIVE_SHA256\`)"
                 echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
@@ -886,7 +886,7 @@ jobs:
             apple-signing-verified-conn-darwin-arm64-*)
               {
                 echo "### Verified Conn Signing Input (Pinned CEF Release)"
-                echo "- Target: \`commander-darwin-arm64\` (verified eligible pinned signing input; eligible for Hub automatic signing)"
+                echo "- Target: \`conn-darwin-arm64\` (verified eligible pinned signing input; eligible for Hub automatic signing)"
                 echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`)"
                 echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
                 echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
@@ -927,15 +927,15 @@ jobs:
           esac
 
   # ----------------------------------------------------------------------------
-  # Darwin Technician (technician-darwin-arm64) — production signing enabled
+  # Orbit Agent (agent-darwin-arm64) — production signing enabled
   # Reuses the exact `orbit-agent-<sha>-darwin-arm64.zip` (unsigned `Orbit Agent.app`)
   # from ci.yml's `release-agent-darwin` job without rebuilding or altering bytes.
   # ----------------------------------------------------------------------------
   attest-agent:
-    name: Attest Darwin Technician provenance
+    name: Attest Orbit Agent provenance
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit' && inputs.technician
+      && github.repository == 'hardimpactdev/orbit' && inputs.agent
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -947,11 +947,11 @@ jobs:
       - name: Require same run attempt
         id: same_attempt
         env:
-          BUILD_ATTEMPT: ${{ inputs.technician_build_attempt }}
+          BUILD_ATTEMPT: ${{ inputs.agent_build_attempt }}
         run: |
           set -euo pipefail
           if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused in Attest Darwin Technician provenance (release-agent-darwin attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            msg="Partial workflow rerun refused in Attest Orbit Agent provenance (release-agent-darwin attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
             echo "::error::$msg"
             {
               echo "### Partial Workflow Rerun Refused"
@@ -961,15 +961,15 @@ jobs:
           fi
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      - name: Download Darwin Technician release artifact
+      - name: Download Orbit Agent release artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}
           path: stage
 
-      - name: Isolate and verify Darwin Technician archive
+      - name: Isolate and verify Orbit Agent archive
         env:
-          BUILD_SHA256: ${{ inputs.technician_build_sha256 }}
+          BUILD_SHA256: ${{ inputs.agent_build_sha256 }}
         run: |
           set -euo pipefail
           archive="orbit-agent-$GITHUB_SHA-darwin-arm64.zip"
@@ -1064,17 +1064,17 @@ jobs:
           actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$archive" ] || { echo "::error::unexpected unsigned files: $actual"; exit 1; }
 
-      - name: Attest Darwin Technician archive
+      - name: Attest Orbit Agent archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: unsigned/orbit-agent-${{ github.sha }}-darwin-arm64.zip
 
   verify-agent:
-    name: Verify Darwin Technician provenance
+    name: Verify Orbit Agent provenance
     needs: attest-agent
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit' && inputs.technician
+      && github.repository == 'hardimpactdev/orbit' && inputs.agent
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -1090,12 +1090,12 @@ jobs:
       - name: Require same run attempt
         id: same_attempt
         env:
-          BUILD_ATTEMPT: ${{ inputs.technician_build_attempt }}
+          BUILD_ATTEMPT: ${{ inputs.agent_build_attempt }}
           ATTEST_ATTEMPT: ${{ needs.attest-agent.outputs.run_attempt }}
         run: |
           set -euo pipefail
           if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$ATTEST_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused in Verify Darwin Technician provenance (release-agent-darwin attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            msg="Partial workflow rerun refused in Verify Orbit Agent provenance (release-agent-darwin attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
             echo "::error::$msg"
             {
               echo "### Partial Workflow Rerun Refused"
@@ -1105,18 +1105,18 @@ jobs:
           fi
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      - name: Download Darwin Technician release artifact
+      - name: Download Orbit Agent release artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}
           path: stage
 
-      - name: Verify Darwin Technician provenance and archive
+      - name: Verify Orbit Agent provenance and archive
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET: technician-darwin-arm64
-          BUILD_SHA256: ${{ inputs.technician_build_sha256 }}
+          TARGET: agent-darwin-arm64
+          BUILD_SHA256: ${{ inputs.agent_build_sha256 }}
         run: |
           set -euo pipefail
           archive="orbit-agent-$GITHUB_SHA-darwin-arm64.zip"
@@ -1301,20 +1301,20 @@ jobs:
               out.write(f"archive_bytes={archive_path.stat().st_size}\n")
           PY
 
-      - name: Upload verified Darwin Technician signing input
+      - name: Upload verified Orbit Agent signing input
         id: upload_verified
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: apple-signing-verified-technician-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-verified-agent-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: verified/
           if-no-files-found: error
           retention-days: 7
 
-      - name: Confirm verified Darwin Technician artifact record
+      - name: Confirm verified Orbit Agent artifact record
         id: confirm_artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: apple-signing-verified-technician-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          ARTIFACT_NAME: apple-signing-verified-agent-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           ARTIFACT_ID: ${{ steps.upload_verified.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ steps.upload_verified.outputs.artifact-digest }}
           ARCHIVE_NAME: ${{ steps.verify.outputs.archive_name }}
@@ -1323,7 +1323,7 @@ jobs:
         run: *confirm_verified_artifact
 
   # ----------------------------------------------------------------------------
-  # Conn for Mac (commander-darwin-arm64) — eligible-only automatic signing
+  # Conn for Mac (conn-darwin-arm64) — eligible-only automatic signing
   # Official unsigned `Conn.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   # the verified matching signed CEF release tuple (`cef_pin_status=pinned`)
   # authorizes and uploads `apple-signing-verified-conn-darwin-arm64-*`.
@@ -1334,7 +1334,7 @@ jobs:
     name: Build Conn unsigned (macos-arm64)
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit' && inputs.commander
+      && github.repository == 'hardimpactdev/orbit' && inputs.conn
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` (Mac Studio only) when
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
     # exact trust predicate from `ci.yml` `macos-agent`); hosted xcode-27 otherwise.
@@ -1757,7 +1757,7 @@ jobs:
     needs: build-conn
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit' && inputs.commander
+      && github.repository == 'hardimpactdev/orbit' && inputs.conn
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -1814,7 +1814,7 @@ jobs:
     needs: [build-conn, attest-conn]
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit' && inputs.commander
+      && github.repository == 'hardimpactdev/orbit' && inputs.conn
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -1862,7 +1862,7 @@ jobs:
           CEF_VERSION: ${{ needs.build-conn.outputs.cef_version }}
           CEF_ARCHIVE_SHA256: ${{ needs.build-conn.outputs.cef_archive_sha256 }}
           CEF_ARCHIVE_BYTES: ${{ needs.build-conn.outputs.cef_archive_bytes }}
-          TARGET: commander-darwin-arm64
+          TARGET: conn-darwin-arm64
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
@@ -2141,7 +2141,7 @@ jobs:
           set -euo pipefail
           {
             echo "### Unpinned Conn Bootstrap Readiness (Not Eligible for Signing)"
-            echo "- Target: \`commander-darwin-arm64\` (\`cef_pin_status=unpinned-bootstrap\`)"
+            echo "- Target: \`conn-darwin-arm64\` (\`cef_pin_status=unpinned-bootstrap\`)"
             echo "- Fixed Chromium release \`$CEF_RELEASE_TAG\` was not published yet when this build ran."
             echo "- No verified signing artifact (\`apple-signing-verified-conn-darwin-arm64-*\`) was uploaded; this build is never eligible for Hub signing."
             echo "- Staged ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"

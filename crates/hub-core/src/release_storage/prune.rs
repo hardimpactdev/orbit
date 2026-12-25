@@ -20,6 +20,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_proto::macos_app_install::ApprovedMacApp;
 use orbit_proto::macos_signing::{CEF_PLATFORM, CEF_VERSION, is_valid_source_commit};
 use serde::Serialize;
 use serde_json::Value;
@@ -312,6 +313,18 @@ pub async fn run_prune_with_config(
     // even if S3 storage is not yet configured — strictly scoped to `options.artifact_keys` (when
     // specified) and excluding any artifact key whose ledger query failed.
     if let Some(local_root) = options.local_storage_root {
+        // A retained directory belongs to both keys of a renamed product, so a ledger that failed for
+        // one of them blocks the other as well.
+        for keys in [
+            ArtifactKey::macos_conn_keys(),
+            ArtifactKey::macos_conn_server_keys(),
+            ArtifactKey::macos_agent_keys(),
+        ] {
+            let keys = keys.map(|key| key.as_str());
+            if keys.iter().any(|key| failed_artifact_keys.contains(key)) {
+                failed_artifact_keys.extend(keys);
+            }
+        }
         let allowed_artifact_keys: Option<BTreeSet<String>> = match &options.artifact_keys {
             Some(requested) => Some(
                 requested
@@ -734,7 +747,8 @@ pub(crate) async fn collect_protected_pins(
     // `installed_version`, `previous_version`) on any enrolled node.
     // Collect ALL configured `storage.artifact_key` values per `delivery.target_id`, pipeline `id`,
     // and `effective_package()` (plus any built-in fallback key) so multiple pipelines sharing a
-    // target/package never overwrite each other's protection pins.
+    // target/package never overwrite each other's protection pins. The delivery target, not the package
+    // an install is recorded under, decides whether a renamed built-in app's second key counts.
     let pipeline_delivery_keys: BTreeMap<String, BTreeSet<ArtifactKey>> =
         match crate::release_pipelines::list_release_pipelines().await {
             Ok(records) => {
@@ -750,11 +764,11 @@ pub(crate) async fn collect_protected_pins(
                     if let Some(storage) = record.pipeline.storage
                         && let Ok(key) = storage.parsed_artifact_key()
                     {
-                        if let Some(target_id) = delivery_target {
-                            map.entry(target_id).or_default().insert(key.clone());
+                        let target_id = delivery_target.unwrap_or_else(|| pipeline_id.clone());
+                        let keys = key.delivery_keys(ApprovedMacApp::from_slug(&target_id));
+                        for name in [target_id, effective_pkg, pipeline_id] {
+                            map.entry(name).or_default().extend(keys.iter().cloned());
                         }
-                        map.entry(effective_pkg).or_default().insert(key.clone());
-                        map.entry(pipeline_id).or_default().insert(key);
                     }
                 }
                 map
@@ -837,16 +851,11 @@ fn delivery_app_id_artifact_keys(
         .get(app_id)
         .cloned()
         .unwrap_or_default();
-    let fallback = match app_id {
-        "commander" | "conn" => Some(ArtifactKey::macos_commander()),
-        "station" | "conn-server" => Some(ArtifactKey::macos_station()),
-        "orbit" => Some(ArtifactKey::macos_orbit()),
-        "remote-control" => Some(ArtifactKey::macos_remote_control()),
-        "technician" | "agent" => Some(ArtifactKey::macos_technician()),
-        other => ArtifactKey::macos(other).ok(),
-    };
-    if let Some(key) = fallback {
-        keys.insert(key);
+    match app_id {
+        "commander" | "conn" => keys.extend(ArtifactKey::macos_conn_keys()),
+        "station" | "conn-server" => keys.extend(ArtifactKey::macos_conn_server_keys()),
+        "technician" | "agent" => keys.extend(ArtifactKey::macos_agent_keys()),
+        other => keys.extend(ArtifactKey::macos(other).ok()),
     }
     keys
 }

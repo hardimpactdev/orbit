@@ -43,51 +43,51 @@ import surfaces
 
 HUB = "hub-linux-x86_64"
 TECHNICIAN_LINUX = "technician-linux-x86_64"
-TECHNICIAN_DARWIN = "technician-darwin-arm64"
+AGENT_DARWIN = "agent-darwin-arm64"
 DNS_LINUX = "dns-linux-x86_64"
 STATION_LINUX = "station-linux-x86_64"
-STATION_DARWIN = "station-darwin-arm64"
-COMMANDER_MACOS = "commander-darwin-arm64"
+CONN_SERVER_DARWIN = "conn-server-darwin-arm64"
+CONN_MACOS = "conn-darwin-arm64"
 COMMANDER_IOS = "commander-ios-arm64"
 REMOTE_CONTROL = "remote-control-darwin-arm64"
 ORBIT_MACOS = "orbit-darwin-arm64"
 
-# Every shipped artifact, by stable ID. Hub is the Orbit Gateway, Technician the Orbit agent, DNS the
-# hub's standalone private DNS server (orbit-dns, Linux only), Agent Station the Conn Server, Commander Conn Desktop (GPUI, macOS) and Conn for iPhone, and Orbit the
-# macOS menu-bar app (Orbit.app).
-LEGACY_COMPONENTS = {
+# Every shipped artifact, by stable ID. Hub is the Orbit Gateway, DNS the hub's standalone private DNS
+# server (orbit-dns, Linux only), and Orbit the macOS menu-bar app (Orbit.app). The Darwin artifacts are
+# named after Orbit Agent, Conn Server and Conn (GPUI). The Linux ones and Conn for iPhone still carry the
+# older component names: technician, station and commander.
+COMPONENTS = {
     HUB: {"component": "hub", "platform": "linux-x86_64"},
     TECHNICIAN_LINUX: {"component": "technician", "platform": "linux-x86_64"},
-    TECHNICIAN_DARWIN: {"component": "technician", "platform": "darwin-arm64"},
+    AGENT_DARWIN: {"component": "agent", "platform": "darwin-arm64"},
     DNS_LINUX: {"component": "dns", "platform": "linux-x86_64"},
     STATION_LINUX: {"component": "station", "platform": "linux-x86_64"},
-    STATION_DARWIN: {"component": "station", "platform": "darwin-arm64"},
-    COMMANDER_MACOS: {"component": "commander", "platform": "darwin-arm64"},
+    CONN_SERVER_DARWIN: {"component": "conn-server", "platform": "darwin-arm64"},
+    CONN_MACOS: {"component": "conn", "platform": "darwin-arm64"},
     COMMANDER_IOS: {"component": "commander", "platform": "ios-arm64"},
     REMOTE_CONTROL: {"component": "remote-control", "platform": "darwin-arm64"},
     ORBIT_MACOS: {"component": "orbit", "platform": "darwin-arm64"},
 }
 
-# Schema 1 admits either complete spelling. Keep the output choice separate from the catalogues.
-_RENAMED = {"station": "conn-server", "commander": "conn", "technician": "agent"}
-HARMONIZED_IDS = {
-    name: f"{_RENAMED[info['component']]}-{info['platform']}"
-    for name, info in LEGACY_COMPONENTS.items() if info["component"] in _RENAMED
+# The other spelling of each renamed artifact: the older one where the ID above is new, and the coming
+# one where it is not.
+OTHER_IDS = {
+    AGENT_DARWIN: "technician-darwin-arm64",
+    CONN_SERVER_DARWIN: "station-darwin-arm64",
+    CONN_MACOS: "commander-darwin-arm64",
+    TECHNICIAN_LINUX: "agent-linux-x86_64",
+    STATION_LINUX: "conn-server-linux-x86_64",
+    COMMANDER_IOS: "conn-ios-arm64",
 }
-HARMONIZED_COMPONENTS = {
-    HARMONIZED_IDS.get(name, name): {**info, "component": _RENAMED.get(info["component"], info["component"])}
-    for name, info in LEGACY_COMPONENTS.items()
-}
-COMPONENTS = LEGACY_COMPONENTS
-_LOGICAL_IDS = {new: old for old, new in HARMONIZED_IDS.items()}
+_LOGICAL_IDS = {other: name for name, other in OTHER_IDS.items()}
 
 
 def logical_artifact(name):
-    """The stable build identity for comparing independently verified schema-1 manifests."""
+    """The ID in COMPONENTS of an artifact named in either spelling."""
     return _LOGICAL_IDS.get(name, name)
 
 
-STATION = (STATION_LINUX, STATION_DARWIN)
+STATION = (STATION_LINUX, CONN_SERVER_DARWIN)
 LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
 LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"
 # The names a diff from a commit before the rename still carries.
@@ -101,7 +101,7 @@ PACKAGING_ALIASES = {
 # Linux only (release-binaries, `dns_changed`).
 BINARY_ARTIFACTS = {
     "orbit-hub": (HUB,),
-    "orbit-agent": (TECHNICIAN_LINUX, TECHNICIAN_DARWIN),
+    "orbit-agent": (TECHNICIAN_LINUX, AGENT_DARWIN),
     "orbit-dns": (DNS_LINUX,),
 }
 assert set(BINARY_ARTIFACTS) == set(plan.BINARIES)
@@ -111,9 +111,9 @@ assert set(BINARY_ARTIFACTS) == set(plan.BINARIES)
 # conn-database-helper bin): bundle-app.sh. conn-ffi: build-core.sh's ConnCore.xcframework.
 CONN_PRODUCTS = {
     "conn/apps/server/crates/conn-server": STATION,
-    "conn/apps/gpui/crates/conn-app": (COMMANDER_MACOS,),
-    "conn/crates/conn-browser-panel": (COMMANDER_MACOS,),
-    "conn/crates/conn-database": (COMMANDER_MACOS,),
+    "conn/apps/gpui/crates/conn-app": (CONN_MACOS,),
+    "conn/crates/conn-browser-panel": (CONN_MACOS,),
+    "conn/crates/conn-database": (CONN_MACOS,),
     "conn/crates/conn-ffi": (COMMANDER_IOS,),
 }
 
@@ -130,11 +130,11 @@ PACKAGING = {
     f"{SERVER}/crates/conn-preview/chrome.json": (STATION, "copied into the release folder by release-tarball.mjs"),
     f"{SERVER}/tools/release/release.mjs": (STATION, "names and manifests the release files"),
     f"{SERVER}/tools/release/release-lib.mjs": (STATION, "names and manifests the release files"),
-    MACOS_APP: ((STATION_DARWIN,), "wraps the macOS folder in Conn Server.app"),
-    f"{SERVER}/tools/release/sign-macos.sh": ((STATION_DARWIN,), "signs Conn Server.app"),
-    f"{GPUI}/icons/Conn.icns": ((COMMANDER_MACOS, STATION_DARWIN),
+    MACOS_APP: ((CONN_SERVER_DARWIN,), "wraps the macOS folder in Conn Server.app"),
+    f"{SERVER}/tools/release/sign-macos.sh": ((CONN_SERVER_DARWIN,), "signs Conn Server.app"),
+    f"{GPUI}/icons/Conn.icns": ((CONN_MACOS, CONN_SERVER_DARWIN),
                                 "copied into Conn.app (bundle-app.sh) and Conn Server.app (macos-app.sh)"),
-    f"{GPUI}/scripts/bundle-app.sh": ((COMMANDER_MACOS,), "assembles Conn.app"),
+    f"{GPUI}/scripts/bundle-app.sh": ((CONN_MACOS,), "assembles Conn.app"),
     f"{IOS}/project.yml": ((COMMANDER_IOS,), "the iPhone app's XcodeGen spec"),
     f"{IOS}/scripts/build-core.sh": ((COMMANDER_IOS,), "builds ConnCore.xcframework from conn-ffi"),
     f"{IOS}/scripts/ios-bindings.sh": ((COMMANDER_IOS,), "generates the committed Swift bindings"),
@@ -153,11 +153,11 @@ PACKAGING_TREES = {
 # The release workflows' build jobs (and everything above `jobs:`, such as `env:`).
 RELEASE_WORKFLOWS = {
     ".github/workflows/ci.yml": {
-        "release-binaries": (HUB, TECHNICIAN_LINUX, DNS_LINUX), "release-agent-darwin": (TECHNICIAN_DARWIN,)},
-    ".github/workflows/conn-server-release.yml": {"linux": (STATION_LINUX,), "macos": (STATION_DARWIN,)},
+        "release-binaries": (HUB, TECHNICIAN_LINUX, DNS_LINUX), "release-agent-darwin": (AGENT_DARWIN,)},
+    ".github/workflows/conn-server-release.yml": {"linux": (STATION_LINUX,), "macos": (CONN_SERVER_DARWIN,)},
     ".github/workflows/apple-signing-inputs.yml": {
-        "build-conn-server": (STATION_DARWIN,),
-        "build-conn": (COMMANDER_MACOS,),
+        "build-conn-server": (CONN_SERVER_DARWIN,),
+        "build-conn": (CONN_MACOS,),
         "build-remote-control": (REMOTE_CONTROL,),
         "build-orbit": (ORBIT_MACOS,),
     },
@@ -210,8 +210,8 @@ RUST_TARGETS = {
         "target_family": {"unix"}, "unix": True, "windows": False, "target_vendor": {"unknown"},
         "target_env": {"musl"}, "target_pointer_width": {"64"}, "target_endian": {"little"},
         "target_os": {"linux"}, "target_arch": {"x86_64"}, "target_abi": {""}}),),
-    STATION_DARWIN: (_DARWIN,),
-    COMMANDER_MACOS: (_DARWIN,),
+    CONN_SERVER_DARWIN: (_DARWIN,),
+    CONN_MACOS: (_DARWIN,),
     COMMANDER_IOS: (("aarch64-apple-ios", {**_APPLE, "target_os": {"ios"}, "target_arch": {"aarch64"},
                                            "target_abi": {""}}),
                     ("aarch64-apple-ios-sim", {**_APPLE, "target_os": {"ios"}, "target_arch": {"aarch64"},
