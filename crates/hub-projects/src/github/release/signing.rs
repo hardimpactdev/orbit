@@ -130,7 +130,7 @@ pub enum SigningProduct {
     AgentStation,
     /// Darwin Technician standalone arm64 `orbit-agent` (`.tar.gz`).
     DarwinTechnician,
-    /// Commander Desktop (`Commander.app`, `.zip`).
+    /// Conn Desktop (`Conn.app`, `.zip`).
     Commander,
     /// Orbit macOS menu-bar app (`Orbit.app`, `.zip`).
     OrbitApp,

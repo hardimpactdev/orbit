@@ -249,7 +249,7 @@ pub(crate) fn link_menu_items(
     items
 }
 
-/// The rows of a Conn link's menu (`conn://`, `t3code://` and the rest): `Open` when the app can
+/// The rows of a Conn link's menu (`conn://`, `orbit://` and their `-dev` forms): `Open` when the app can
 /// open the link, then `Copy Link`. A Conn link never gets `Open in system browser`, which would
 /// let macOS start whichever app claims the scheme.
 #[must_use]
@@ -844,8 +844,7 @@ mod tests {
             "not a URL",
             "conn://thread/env-1/thr-1",
             "conn-dev://workspace/",
-            "t3code://workspace/x",
-            "t3-thread://v2/env-1/thr-1",
+            "orbit://thread/env-1/thr-1",
             "",
         ] {
             assert_eq!(resolve_external_web_link(rejected), None, "{rejected}");
@@ -860,8 +859,8 @@ mod tests {
             "conn://workspace/orbit",
             "conn://open-thread?threadId=thr-9&node=nick",
             "conn-dev://workspace/",
-            "t3code-dev://workspace/x",
-            "t3-thread://v1/thr-1",
+            "orbit-dev://workspace/x",
+            "orbit://thread/env-1/thr-1",
         ] {
             assert_eq!(
                 conn_link_menu_items(href),
@@ -876,7 +875,7 @@ mod tests {
         for href in [
             "conn://app/welcome",
             "conn-dev://nothing",
-            "t3-thread://v3/x",
+            "orbit://task/42",
         ] {
             assert_eq!(
                 conn_link_menu_items(href),

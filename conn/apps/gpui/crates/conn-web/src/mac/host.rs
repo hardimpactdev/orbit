@@ -238,7 +238,8 @@ fn prepare_targets() -> Result<LaunchTargets, WebError> {
                 return Err(WebError::NotInstalled);
             }
             let current_exe = std::env::current_exe()?;
-            let bundle_id = bundle_identifier().unwrap_or_else(|| "dev.conn.gpui".to_owned());
+            let bundle_id =
+                bundle_identifier().unwrap_or_else(|| "dev.hardimpact.conn.dev".to_owned());
             let (runtime_bundle, helper_exe) =
                 archive::make_helpers(&layout, &current_exe, &bundle_id)?;
             Ok(LaunchTargets {

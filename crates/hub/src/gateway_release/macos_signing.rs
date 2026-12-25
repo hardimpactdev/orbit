@@ -16,7 +16,7 @@
 //! core Hub signing without weakening core authorization.
 //!
 //! Agent Station (`Conn Server.app`) is the sole operable release target. Commander
-//! (`Commander.app`) stays in the shared target enum to preserve unsigned preparation, while
+//! (`Conn.app`) stays in the shared target enum to preserve unsigned preparation, while
 //! release signing execution is explicitly refused pending owner decision due to Commander's
 //! on-demand CEF framework incompatibility with hardened runtime under the no-entitlements policy.
 

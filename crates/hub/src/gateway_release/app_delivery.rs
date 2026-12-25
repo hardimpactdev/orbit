@@ -985,8 +985,8 @@ fn extract_meta_from_json(spec: &ManagedAppSpec, value: &Value) -> Option<AppRel
         _ => None,
     };
     let bundle_id = match (spec.builtin, value.get("bundle_id")) {
-        // Older built-in publication manifests omitted the ID and used the primary identity.
-        (Some(app), None) => app.bundle_id().to_owned(),
+        // Older built-in publication manifests omitted the ID.
+        (Some(app), None) => app.bundle().unrecorded_bundle_id().to_owned(),
         (Some(app), Some(v)) => v
             .as_str()
             .filter(|id| app.bundle().accepts_bundle_id(id))?

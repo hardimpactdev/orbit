@@ -38,7 +38,7 @@ AUTO_PORT="$(cat "$DEV/automation-port" 2>/dev/null || true)"
 if [[ -n "$AUTO_PORT" ]]; then
   lsof -nP -ti "TCP:127.0.0.1:$AUTO_PORT" -sTCP:LISTEN | head -1 > "$DEV/app.pid"
 else
-  pgrep -x conn-app | tail -1 > "$DEV/app.pid"
+  pgrep -x conn | tail -1 > "$DEV/app.pid"
 fi
 # The app has no direct-connect env var: connect the window through the automation hook.
 "$ROOT/scripts/connect-dev-server.sh" "$DEV/automation-port" "http://127.0.0.1:$PORT" "$DEV/bearer"

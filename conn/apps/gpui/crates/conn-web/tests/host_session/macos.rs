@@ -717,7 +717,7 @@ fn a_peer_mismatch_fails_and_is_reaped() {
         fx.command.exe().to_path_buf(),
         fx.command.hello().clone(),
         PeerRequirement::AdHocIdentifier {
-            identifier: "com.nckrtl.conn.cef-host".into(),
+            identifier: "dev.hardimpact.conn.cef-host".into(),
         },
         AppChannel::Dev,
     );
@@ -1178,10 +1178,10 @@ fn a_lock_held_with_no_winner_is_waited_out_then_launched_again() {
     wait_reaped(pid, Duration::from_secs(5));
 }
 
-/// A development `Commander CEF Host.app` whose executable is a copy of this test binary.
+/// A development `Conn CEF Host.app` whose executable is a copy of this test binary.
 fn bundled_command(root: &Path) -> (HostCommand, PathBuf, PathBuf) {
     let bundle = root
-        .join("Commander Dev.app/Contents/Helpers")
+        .join("Conn Dev.app/Contents/Helpers")
         .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
     let macos = bundle.join("Contents/MacOS");
     std::fs::create_dir_all(&macos).expect("bundle");

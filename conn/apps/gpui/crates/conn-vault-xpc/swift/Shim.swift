@@ -60,7 +60,7 @@ public typealias CallCallback = @convention(c) (UnsafeMutableRawPointer?, Int32,
 ///
 /// Vault accepts a caller by the same rule: a production Vault only answers Hardened Runtime code
 /// with Developer ID or App Store validation, and only a Debug Vault answers development-signed
-/// code. So the notarized release Conn (`com.nckrtl.conn`) pins production Vault strictly, and
+/// code. So the notarized release Conn (`dev.hardimpact.conn`) pins production Vault strictly, and
 /// every other build (dev, `dev-daily`, `dx`, a locally signed `bundle-app.sh release`, tests)
 /// also trusts a development-signed Debug Vault. The check reads the running code's signature,
 /// not the Cargo profile, so it holds however the binary was built.

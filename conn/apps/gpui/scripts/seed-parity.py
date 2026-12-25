@@ -495,7 +495,7 @@ def build_parity_dataset(demo_app: Path, hello: Path) -> dict:
         "# Three-layer parity verification harness\n\n"
         "1. Headless `#[gpui_kit::test]` suite in `scripts/check.sh`\n"
         "2. Expanded live E2E suite in `scripts/e2e.py`\n"
-        "3. Side-by-side `Conn.app` vs `Commander Dev.app` captures in `nick-vm`\n"
+        "3. Side-by-side `Conn.app` vs `Conn Dev.app` captures in `nick-vm`\n"
     )
 
     messages = [

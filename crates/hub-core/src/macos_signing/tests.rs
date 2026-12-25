@@ -208,9 +208,9 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(commander.repository, "hardimpactdev/orbit");
     assert_eq!(commander.certificate_class, "Developer ID Application");
     assert_eq!(commander.bundle, ApprovedBundle::ConnGpui);
-    assert_eq!(commander.bundle_name(), "Commander.app");
-    assert_eq!(commander.bundle_id(), "com.nckrtl.conn");
-    assert_eq!(commander.executable_name(), "conn-app");
+    assert_eq!(commander.bundle_name(), "Conn.app");
+    assert_eq!(commander.bundle_id(), "dev.hardimpact.conn");
+    assert_eq!(commander.executable_name(), "conn");
     assert_eq!(commander.source_commit_plist_key(), "OrbitSourceCommit");
     assert!(commander.allowed_entitlements().is_empty());
     assert!(commander.is_release_signing_enabled());
@@ -267,7 +267,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     );
     assert_eq!(
         ApprovedHelper::ConnPanelService.identifier(),
-        "com.nckrtl.conn.panel-service"
+        "dev.hardimpact.conn.panel-service"
     );
     assert_eq!(
         ApprovedHelper::ConnPanelService.relative_path(),
@@ -313,7 +313,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     );
     assert_eq!(
         ApprovedHelper::ConnCefHost.identifier(),
-        "com.nckrtl.conn.cef-host"
+        "dev.hardimpact.conn.cef-host"
     );
     assert!(
         ApprovedHelper::ConnCefHostHelper
@@ -3750,7 +3750,7 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
 
     assert_eq!(first.outcome, RetainedOutcome::Signed);
     assert_eq!(first.signed.archive, SIGNED_ZIP);
-    assert_eq!(first.signed.identifier(), "com.nckrtl.conn");
+    assert_eq!(first.signed.identifier(), "dev.hardimpact.conn");
     let receipt = first.signed.app_receipt().expect("AppSignReceipt");
     assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
     assert_eq!(

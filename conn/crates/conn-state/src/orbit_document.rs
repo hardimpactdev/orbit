@@ -56,10 +56,10 @@ impl OrbitDocumentRef {
         self.entry
     }
 
-    /// The canonical deep link, `conn://document/<project>/<entry>`.
+    /// The canonical deep link, `orbit://document/<project>/<entry>`.
     #[must_use]
     pub fn deep_link(&self) -> String {
-        format!("conn://document/{}/{}", self.project, self.entry)
+        format!("orbit://document/{}/{}", self.project, self.entry)
     }
 
     /// The tab title before the document has loaded: `orbit/341`.
@@ -109,7 +109,7 @@ mod tests {
     fn takes_slugs_and_numeric_projects_with_positive_entries() {
         let doc = OrbitDocumentRef::parse("orbit", "341").expect("a document");
         assert_eq!((doc.project(), doc.entry()), ("orbit", 341));
-        assert_eq!(doc.deep_link(), "conn://document/orbit/341");
+        assert_eq!(doc.deep_link(), "orbit://document/orbit/341");
         assert_eq!(doc.short_title(), "orbit/341");
         assert_eq!(doc.to_string(), "orbit/341");
         assert!(OrbitDocumentRef::parse("42", "1").is_some());

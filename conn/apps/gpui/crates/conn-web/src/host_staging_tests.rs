@@ -8,11 +8,11 @@ fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
-/// A development `Commander CEF Host.app` as `Commander Dev.app` ships it, plus the signature
+/// A development `Conn CEF Host.app` as `Conn Dev.app` ships it, plus the signature
 /// directory a signed build adds and a symlink that stays inside.
 fn dev_source(root: &Path) -> PathBuf {
     let bundle = root
-        .join("Commander Dev.app/Contents/Helpers")
+        .join("Conn Dev.app/Contents/Helpers")
         .join(OFFICIAL_CEF_HOST_APP_NAME);
     let macos = bundle.join("Contents/MacOS");
     fs::create_dir_all(&macos).expect("dirs");
@@ -386,7 +386,7 @@ fn a_release_bundle_stages_only_a_verified_pinned_copy() {
     let pins = release_pins(&commander, &verifier).expect("pins");
     let source = tmp
         .path()
-        .join("Commander.app/Contents/Helpers")
+        .join("Conn.app/Contents/Helpers")
         .join(OFFICIAL_CEF_HOST_APP_NAME);
     let stage = tmp
         .path()

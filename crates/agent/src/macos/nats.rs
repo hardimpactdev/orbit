@@ -3725,8 +3725,8 @@ pub(super) mod tests {
                 .is_some_and(|m| m.contains_key("commander"))
         );
 
-        // Simulate `macos.app_install` installing Commander.app right before a network event.
-        let contents = sys_apps.join("Commander.app").join("Contents");
+        // Simulate `macos.app_install` installing Conn.app right before a network event.
+        let contents = sys_apps.join("Conn.app").join("Contents");
         std::fs::create_dir_all(&contents).unwrap();
         let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let mut dict = plist::Dictionary::new();

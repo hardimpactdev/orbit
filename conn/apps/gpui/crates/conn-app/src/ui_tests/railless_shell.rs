@@ -161,7 +161,7 @@ fn railless_header_locks_sidebar_toggle_at_90px_and_places_settings_across_layou
         app.update(cx, |app, cx| {
             app.set_available_update_for_test(
                 Some(crate::update_check::AvailableUpdate {
-                    install_path: std::path::PathBuf::from("/Applications/Commander.app"),
+                    install_path: std::path::PathBuf::from("/Applications/Conn.app"),
                     new_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
                     new_short_version: Some("0.2.1".to_owned()),
                     new_bundle_version: Some("43".to_owned()),

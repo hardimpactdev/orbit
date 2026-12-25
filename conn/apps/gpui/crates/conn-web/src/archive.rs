@@ -827,19 +827,28 @@ mod tests {
 
     #[test]
     fn helpers_key_separates_builds() {
-        let app = helpers_key("v3\n10\n1\ncom.nckrtl.conn.dev", "com.nckrtl.conn.dev");
+        let app = helpers_key(
+            "v3\n10\n1\ndev.hardimpact.conn.dev",
+            "dev.hardimpact.conn.dev",
+        );
         assert_eq!(
             app,
-            helpers_key("v3\n10\n1\ncom.nckrtl.conn.dev", "com.nckrtl.conn.dev")
+            helpers_key(
+                "v3\n10\n1\ndev.hardimpact.conn.dev",
+                "dev.hardimpact.conn.dev"
+            )
         );
-        assert!(app.starts_with("com.nckrtl.conn.dev-"), "{app}");
+        assert!(app.starts_with("dev.hardimpact.conn.dev-"), "{app}");
         assert_ne!(
             app,
-            helpers_key("v3\n10\n1\ndev.conn.gpui", "dev.conn.gpui")
+            helpers_key("v3\n10\n1\ndev.hardimpact.conn", "dev.hardimpact.conn")
         );
         assert_ne!(
             app,
-            helpers_key("v3\n10\n2\ncom.nckrtl.conn.dev", "com.nckrtl.conn.dev")
+            helpers_key(
+                "v3\n10\n2\ndev.hardimpact.conn.dev",
+                "dev.hardimpact.conn.dev"
+            )
         );
         assert!(!helpers_key("x", "../a/b").contains('/'));
     }

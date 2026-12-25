@@ -16,7 +16,7 @@ shared core (conn/crates/, also used by apps/ios)
 conn-gpui (Rust + GPUI desktop app, apps/gpui/crates/)
   ├── conn-desktop        ──► desktop-only panel backends (API, Database, MCP, Operator, Vault)
   ├── conn-web            ──► Embedded Chromium browser via CEF-on-demand (modeled on Threadbear)
-  └── conn-app            ──► GPUI binary: frosted shell, workspace rail, sidebar, chat, composer, right panels
+  └── conn-app            ──► GPUI binary `conn`: frosted shell, workspace rail, sidebar, chat, composer, right panels
 ```
 
 ## Reference repositories

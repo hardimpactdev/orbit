@@ -117,6 +117,7 @@ async fn publish_commander_release(
         action::MACOS_APP_SIGN,
         json!({
             "bundle": "conn_gpui",
+            "bundle_id": ApprovedMacApp::Commander.bundle_id(),
             "release_version": release_version,
             "source_commit": commit,
             "signed_cef_runtime": cef,
@@ -1310,6 +1311,17 @@ fn extract_meta_from_json_rejects_cef_binding_on_station() {
         "dev.hardimpact.conn.server"
     );
     assert!(extract_meta_from_json(&commander_spec, &harmonized).is_none());
+    // A desktop manifest without an ID was published before `Conn.app` existed.
+    let desktop = json!({"release_version": "0.8.1", "signed_cef_runtime": cef});
+    let desktop_id = |value: &serde_json::Value| {
+        extract_meta_from_json(&commander_spec, value)
+            .unwrap()
+            .bundle_id
+    };
+    assert_eq!(desktop_id(&desktop), "com.nckrtl.conn");
+    let mut renamed = desktop;
+    renamed["bundle_id"] = json!("dev.hardimpact.conn");
+    assert_eq!(desktop_id(&renamed), "dev.hardimpact.conn");
     assert!(meta.expected_cef_runtime.is_none());
 
     let station_with_cef = json!({

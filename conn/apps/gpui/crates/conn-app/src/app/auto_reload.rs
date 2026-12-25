@@ -1629,7 +1629,7 @@ mod app_tests {
             app.update(cx, |app, _| {
                 app.reload_prefs.auto_reload_when_idle = true;
                 app.available_update = Some(crate::update_check::AvailableUpdate {
-                    install_path: "/nonexistent/Commander.app".into(),
+                    install_path: "/nonexistent/Conn.app".into(),
                     new_commit: commit.clone(),
                     new_short_version: None,
                     new_bundle_version: None,
@@ -1792,7 +1792,7 @@ mod app_tests {
             app.update(cx, |app, _| {
                 app.reload_prefs.auto_reload_when_idle = true;
                 app.available_update = Some(crate::update_check::AvailableUpdate {
-                    install_path: "/nonexistent/Commander.app".into(),
+                    install_path: "/nonexistent/Conn.app".into(),
                     new_commit: commit.clone(),
                     new_short_version: None,
                     new_bundle_version: None,

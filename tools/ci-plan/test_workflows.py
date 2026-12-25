@@ -3835,9 +3835,9 @@ class WorkflowTests(unittest.TestCase):
                 version = "0.1.0"
                 zip_name = f"conn-gpui-{version}-macos-arm64-unsigned.zip"
                 plist_obj = {
-                    "CFBundleIdentifier": "com.nckrtl.conn",
-                    "CFBundleName": "Conn GPUI" if mutate == "legacy_bundle_name" else "Commander",
-                    "CFBundleDisplayName": "Commander Dev" if mutate == "dev_display_name" else "Commander",
+                    "CFBundleIdentifier": "com.nckrtl.conn" if mutate == "legacy_bundle_id" else "dev.hardimpact.conn",
+                    "CFBundleName": "Commander" if mutate == "legacy_bundle_name" else "Conn",
+                    "CFBundleDisplayName": "Conn Dev" if mutate == "dev_display_name" else "Conn",
                     "CFBundleShortVersionString": version,
                     "OrbitSourceCommit": sha,
                 }
@@ -3859,15 +3859,16 @@ class WorkflowTests(unittest.TestCase):
                 elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_extra_cef_key":
                     plist_obj["OrbitCefExtra"] = "unexpected"
                 plist_bytes = plistlib.dumps(plist_obj)
-                # Hub emits only `Commander.app`; the legacy root is a rejection fixture.
-                app = "Conn GPUI.app" if mutate == "legacy_app_root" else "Commander.app"
+                # CI emits only `Conn.app`; the identity before the rename is a rejection fixture.
+                app = "Commander.app" if mutate == "legacy_app_root" else "Conn.app"
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as zf:
                     zf.writestr(f"{app}/Contents/Info.plist", plist_bytes)
-                    zf.writestr(f"{app}/Contents/MacOS/conn-app", b"app")
+                    executable = "conn-app" if mutate == "legacy_executable" else "conn"
+                    zf.writestr(f"{app}/Contents/MacOS/{executable}", b"app")
                     zf.writestr(f"{app}/Contents/MacOS/conn-browser-panel", b"browser")
                     # Flat CEF helpers belong to the legacy layout; the mixed fixture adds them
-                    # next to a nested Commander CEF Host.app.
+                    # next to a nested Conn CEF Host.app.
                     if layout == "legacy" or mutate == "nested_mixed_flat_cef":
                         if mutate != "missing_cef_helper":
                             zf.writestr(f"{app}/Contents/MacOS/conn-cef-helper", b"cef-bin")
@@ -3877,12 +3878,12 @@ class WorkflowTests(unittest.TestCase):
                                 b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
                             )
                     if layout == "nested":
-                        host = f"{app}/Contents/Helpers/Commander CEF Host.app"
+                        host = f"{app}/Contents/Helpers/Conn CEF Host.app"
                         if mutate != "nested_missing_host_plist":
-                            host_id = (
-                                "com.nckrtl.conn" if mutate == "nested_wrong_bundle_id"
-                                else "com.nckrtl.conn.cef-host"
-                            )
+                            host_id = {
+                                "nested_wrong_bundle_id": "dev.hardimpact.conn",
+                                "nested_legacy_bundle_id": "com.nckrtl.conn.cef-host",
+                            }.get(mutate, "dev.hardimpact.conn.cef-host")
                             zf.writestr(
                                 f"{host}/Contents/Info.plist",
                                 plistlib.dumps({"CFBundleIdentifier": host_id}),
@@ -3980,6 +3981,8 @@ class WorkflowTests(unittest.TestCase):
             ("unpinned_empty_release_tag", "unpinned-bootstrap"),
             ("unknown_pin_status", "pinned"),
             ("legacy_app_root", "pinned"),
+            ("legacy_bundle_id", "pinned"),
+            ("legacy_executable", "pinned"),
             ("stray_top_level_entry", "pinned"),
             ("legacy_bundle_name", "pinned"),
             ("dev_display_name", "pinned"),
@@ -3989,8 +3992,8 @@ class WorkflowTests(unittest.TestCase):
                 proc, _ = run_commander(bad, pin_status=status)
                 self.assertNotEqual(proc.returncode, 0, bad)
 
-        # Nested CEF host layout: Contents/Helpers/Commander CEF Host.app holds the CEF
-        # executables, while OrbitCef* stays on the outer Commander.app Info.plist.
+        # Nested CEF host layout: Contents/Helpers/Conn CEF Host.app holds the CEF
+        # executables, while OrbitCef* stays on the outer Conn.app Info.plist.
         for status in ("pinned", "unpinned-bootstrap"):
             with self.subTest(commander_nested_positive=status):
                 proc, out = run_commander(pin_status=status, layout="nested")
@@ -3999,6 +4002,7 @@ class WorkflowTests(unittest.TestCase):
         for bad, status in (
             ("nested_mixed_flat_cef", "pinned"),
             ("nested_wrong_bundle_id", "pinned"),
+            ("nested_legacy_bundle_id", "pinned"),
             ("nested_missing_host_plist", "pinned"),
             ("nested_missing_cef_host", "pinned"),
             ("nested_empty_cef_host", "pinned"),

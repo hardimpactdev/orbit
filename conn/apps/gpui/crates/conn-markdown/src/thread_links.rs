@@ -1,7 +1,7 @@
 //! Thread links in chat text: finding them, and the title a chip shows for each.
 //!
 //! A thread link is `conn://thread/<environmentId>/<threadId>` (also `conn-dev://`, `orbit://`
-//! and `orbit-dev://`; the older `t3-thread://v2/<environmentId>/<threadId>` still reads). The
+//! and `orbit-dev://`, the older form). The
 //! parser and the prefix matcher live in `conn_desktop::control`, one place for every scheme;
 //! this module adds what chat needs on top: bare links in prose, the thread directory chips look
 //! titles up in, and the chip label.
@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-pub use conn_desktop::control::{ThreadLink, format_thread_link, parse_thread_link};
+pub use conn_desktop::control::{ThreadLink, copied_thread_link, parse_thread_link};
 
 /// How much of a thread id the fallback label shows.
 const SHORT_ID_CHARS: usize = 8;
@@ -150,7 +150,7 @@ pub enum ProsePart {
 }
 
 /// Splits `text` around the thread links written out in it (a bare `conn://thread/e/t`, also
-/// `conn-dev://`, `orbit://` and `orbit-dev://` in any case, or an older `t3-thread://`). A link
+/// `conn-dev://`, `orbit://` and `orbit-dev://`, in any case). A link
 /// ends where whitespace or a bracket does; a sentence's closing punctuation stays out of it.
 /// Text with no link comes back as one part.
 ///
@@ -313,7 +313,7 @@ mod tests {
     fn both_schemes_name_the_same_thread() {
         assert_eq!(
             parse_thread_link("conn://thread/env-main/thr-main"),
-            parse_thread_link("t3-thread://v2/env-main/thr-main"),
+            parse_thread_link("orbit://thread/env-main/thr-main"),
         );
     }
 
@@ -404,12 +404,12 @@ mod tests {
     #[test]
     fn bare_links_split_out_of_prose() {
         assert_eq!(
-            split_bare_links("See conn://thread/e1/t1, then t3-thread://v2/e2/t2."),
+            split_bare_links("See conn://thread/e1/t1, then orbit://thread/e2/t2."),
             vec![
                 ProsePart::Text("See ".to_owned()),
                 ProsePart::ThreadLink("conn://thread/e1/t1".to_owned()),
                 ProsePart::Text(", then ".to_owned()),
-                ProsePart::ThreadLink("t3-thread://v2/e2/t2".to_owned()),
+                ProsePart::ThreadLink("orbit://thread/e2/t2".to_owned()),
                 ProsePart::Text(".".to_owned()),
             ]
         );

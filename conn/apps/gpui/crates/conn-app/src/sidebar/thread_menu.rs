@@ -43,7 +43,7 @@ pub(crate) enum ThreadMenuAction {
     CopyBranch,
     CopyThread,
     CopyThreadId,
-    /// `orbit://thread/<environmentId>/<threadId>`.
+    /// `conn://thread/<environmentId>/<threadId>`.
     CopyThreadLink,
     ProjectSettings,
     Delete,

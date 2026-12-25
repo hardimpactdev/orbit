@@ -352,7 +352,7 @@ mod tests {
         // Built-in XML plist app in /Applications.
         write_app_plist_xml(
             &sys_apps,
-            "Commander.app",
+            "Conn.app",
             &[
                 ("CFBundleIdentifier", "com.example.commander"),
                 ("OrbitSourceCommit", commit_cmd),
@@ -439,7 +439,7 @@ mod tests {
 
         // Deleting the `.app` from disk immediately drops it from the scan even though the receipt remains.
         fs::remove_dir_all(&receipt_app_path).unwrap();
-        fs::remove_dir_all(sys_apps.join("Commander.app")).unwrap();
+        fs::remove_dir_all(sys_apps.join("Conn.app")).unwrap();
         let after_delete =
             scan_installed_orbit_apps_in(&state_dir, &sys_apps, Some(&user_apps), Some(&policy));
         assert!(!after_delete.contains_key("sample-studio"));
@@ -463,7 +463,7 @@ mod tests {
 
         let real_app = write_app_plist_xml(
             &outside,
-            "Commander.app",
+            "Conn.app",
             &[
                 ("CFBundleIdentifier", "com.example.commander"),
                 (
@@ -472,7 +472,7 @@ mod tests {
                 ),
             ],
         );
-        symlink(&real_app, sys_apps.join("Commander.app")).unwrap();
+        symlink(&real_app, sys_apps.join("Conn.app")).unwrap();
 
         // Real bundle dir with symlinked Info.plist.
         let orbit_contents = sys_apps.join("Orbit.app").join("Contents");

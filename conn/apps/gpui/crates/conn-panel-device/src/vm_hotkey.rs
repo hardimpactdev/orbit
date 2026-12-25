@@ -11,7 +11,7 @@ use conn_video::distributed::{UserInfo, UserInfoValue};
 
 /// Posted on every change of whether the VM viewport has focus:
 /// `{"focused": Bool, "pid": Int}`.
-pub(super) const FOCUS_NOTIFICATION: &str = "com.nckrtl.conn.vm-viewer-focus";
+pub(super) const FOCUS_NOTIFICATION: &str = "dev.hardimpact.conn.vm-viewer-focus";
 /// Posted by the Annotator for a hotkey to pass to the VM: `{"keyCode": Int, "modifiers": Int}`.
 pub(super) const FORWARD_NOTIFICATION: &str = "com.nckrtl.annotator.forward-hotkey";
 
@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn notification_names_match_the_annotator() {
         assert_eq!(
-            FOCUS_NOTIFICATION, "com.nckrtl.conn.vm-viewer-focus",
+            FOCUS_NOTIFICATION, "dev.hardimpact.conn.vm-viewer-focus",
             "focus"
         );
         assert_eq!(

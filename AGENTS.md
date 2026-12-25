@@ -13,7 +13,7 @@ The code still carries older names for the same things.
 | Hub | Gateway | `crates/hub*`, `crates/ext-*`; binary `orbit-gateway` |
 | Orbit Agent | Technician, node agent | `crates/agent*`; binary `orbit-agent` |
 | Conn Server | Station, Agent Station, Factory | `conn/apps/server`; binary `conn-server` |
-| Conn for Mac | Commander, Conn Desktop | `conn/apps/gpui`; binary `conn-app` |
+| Conn for Mac | Commander, Conn Desktop | `conn/apps/gpui`; binary `conn` |
 | Conn for iPhone | Commander | `conn/apps/ios` |
 | Remote Control | ConnScreen, Factory Portal | `apps/remote-control` |
 | Mission Control | the Orbit panel | not in this repository |

@@ -716,7 +716,7 @@ fn brief_proposal_save_and_start_requests_the_start(cx: &mut TestAppContext) {
     assert_eq!(body["start"], true);
     assert_eq!(
         body["source_link"],
-        format!("orbit://thread/env-main/{THREAD}")
+        format!("conn://thread/env-main/{THREAD}")
     );
 
     let started = model(cx, &app).expect("model");

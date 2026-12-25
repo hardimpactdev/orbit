@@ -1,6 +1,6 @@
 //! Lightweight macOS bundle update detector for Orbit's silent `macos.app_install` swaps.
 //!
-//! Orbit's `macos.app_install` atomically replaces `/Applications/Commander.app` on disk via
+//! Orbit's `macos.app_install` atomically replaces `/Applications/Conn.app` on disk via
 //! `rename(2)` without terminating a running Conn instance (`restart_if_running: false`). The
 //! swap moves the previous bundle into Orbit's rollback directory
 //! (`<state_dir>/app-install-rollback/<app>/<prev_id>/`, one copy kept), and
@@ -12,10 +12,10 @@
 //! 40-character lowercase hex Git SHAs and differ — so local `cargo run` and unsigned/dev bundles
 //! without a release commit never show a false update button.
 //!
-//! Rename transition: Commander used to ship as `Conn GPUI.app`. A process launched from the legacy
-//! `/Applications/Conn GPUI.app` follows Orbit's one-time upgrade to the sibling
-//! `/Applications/Commander.app` (same `CFBundleIdentifier`) so the sidebar update button relaunches
-//! the renamed bundle. A later cleanup slice drops this fallback.
+//! Rename: the app shipped as `Commander.app` (`com.nckrtl.conn`) before `Conn.app`
+//! (`dev.hardimpact.conn`). A process launched from `/Applications/Commander.app` follows Orbit's
+//! one-time upgrade to the sibling `/Applications/Conn.app`, so the sidebar update button relaunches
+//! the renamed bundle.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,11 +34,11 @@ const PLIST_KEY_BUNDLE_IDENTIFIER: &str = "CFBundleIdentifier";
 const PLIST_KEY_SHORT_VERSION: &str = "CFBundleShortVersionString";
 const PLIST_KEY_BUNDLE_VERSION: &str = "CFBundleVersion";
 
-/// Release bundle directory name Orbit installs Commander under.
-const COMMANDER_BUNDLE_NAME: &str = "Commander.app";
+/// Release bundle directory name and `CFBundleIdentifier` Orbit installs the app under.
+const CONN_BUNDLE: (&str, &str) = ("Conn.app", "dev.hardimpact.conn");
 
-/// Legacy release bundle directory name, honored only for the rename-transition upgrade.
-const LEGACY_CONN_GPUI_BUNDLE_NAME: &str = "Conn GPUI.app";
+/// The same before the rename, honored only for the one-time upgrade.
+const COMMANDER_BUNDLE: (&str, &str) = ("Commander.app", "com.nckrtl.conn");
 
 /// Version metadata parsed from `<bundle>.app/Contents/Info.plist`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub(crate) struct BundleVersionInfo {
 /// Launch-time identity of the running `.app` bundle, captured once before any `rename(2)` swap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunningBundle {
-    /// Canonical on-disk `.app` bundle path (e.g. `/Applications/Commander.app`).
+    /// Canonical on-disk `.app` bundle path (e.g. `/Applications/Conn.app`).
     pub(crate) install_path: PathBuf,
     /// Validated 40-character lowercase hex commit SHA running in this process.
     pub(crate) running_commit: String,
@@ -129,7 +129,7 @@ pub(crate) fn is_valid_commit_sha(raw: &str) -> bool {
 }
 
 /// Walks up from `<bundle>.app/Contents/MacOS/<binary>` to `<bundle>.app`, returning `None` for
-/// non-bundle binaries (such as `target/debug/conn-app` from `cargo run`).
+/// non-bundle binaries (such as `target/debug/conn` from `cargo run`).
 #[must_use]
 pub(crate) fn app_bundle_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
     let macos_dir = exe_path.parent()?;
@@ -145,6 +145,36 @@ pub(crate) fn app_bundle_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(bundle_dir.to_path_buf())
+}
+
+/// Whether this process runs from a bundle that answers `conn-dev://` links and not `conn://`: the
+/// links it copies carry the scheme that leads back to it.
+#[must_use]
+pub(crate) fn answers_only_development_links() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| app_bundle_root_from_exe(&exe))
+        .is_some_and(|bundle| declares_only_development_links(&bundle))
+}
+
+/// [`answers_only_development_links`] of the bundle at `bundle_dir`, by the URL schemes its
+/// `Info.plist` declares.
+fn declares_only_development_links(bundle_dir: &Path) -> bool {
+    let Ok(info) = plist::Value::from_file(bundle_dir.join("Contents").join("Info.plist")) else {
+        return false;
+    };
+    let types = info
+        .as_dictionary()
+        .and_then(|dict| dict.get("CFBundleURLTypes"))
+        .and_then(plist::Value::as_array);
+    let schemes: Vec<&str> = types
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_dictionary()?.get("CFBundleURLSchemes")?.as_array())
+        .flatten()
+        .filter_map(plist::Value::as_string)
+        .collect();
+    schemes.contains(&"conn-dev") && !schemes.contains(&"conn")
 }
 
 /// Reads and validates the commit SHA and version metadata from `<bundle_dir>/Contents/Info.plist`.
@@ -247,8 +277,8 @@ impl RunningBundle {
     /// iff the installed bundle carries a valid 40-hex commit SHA different from
     /// `self.running_commit`.
     ///
-    /// When running from the legacy `Conn GPUI.app` and that path holds no newer bundle, also
-    /// checks the renamed sibling `Commander.app`, which must carry the same `CFBundleIdentifier`.
+    /// When running from `Commander.app` and that path holds no newer bundle, also checks the
+    /// renamed sibling `Conn.app`, which must carry its own `CFBundleIdentifier`.
     #[must_use]
     pub(crate) fn check_for_update(&self) -> Option<AvailableUpdate> {
         if let Some(update) = self.update_at(&self.install_path) {
@@ -257,15 +287,21 @@ impl RunningBundle {
         let renamed = self.renamed_transition_path()?;
         let update = self.update_at(&renamed)?;
         let on_disk_id = read_bundle_info(&renamed)?.bundle_identifier;
-        (self.running_bundle_identifier.is_some() && on_disk_id == self.running_bundle_identifier)
-            .then_some(update)
+        (on_disk_id.as_deref() == Some(CONN_BUNDLE.1)).then_some(update)
     }
 
-    /// Sibling `Commander.app` path when this process runs from the legacy `Conn GPUI.app`.
+    /// Sibling `Conn.app` path when this process runs from a release `Commander.app`.
     fn renamed_transition_path(&self) -> Option<PathBuf> {
         let name = self.install_path.file_name()?.to_str()?;
-        (name == LEGACY_CONN_GPUI_BUNDLE_NAME)
-            .then(|| self.install_path.with_file_name(COMMANDER_BUNDLE_NAME))
+        ((name, self.running_bundle_identifier.as_deref()?) == COMMANDER_BUNDLE)
+            .then(|| self.install_path.with_file_name(CONN_BUNDLE.0))
+    }
+
+    /// Whether `update` is the bundle this one was renamed to. The two carry different signing
+    /// identities, so neither accepts the other's browser host.
+    #[must_use]
+    pub(crate) fn is_renamed_to(&self, update: &Path) -> bool {
+        self.renamed_transition_path().as_deref() == Some(update)
     }
 
     /// Re-reads the installed bundle now, never trusting the last poll, and tells whether a
@@ -365,7 +401,7 @@ mod tests {
     fn write_test_bundle(bundle_dir: &Path, plist_xml: &str) -> PathBuf {
         let macos = bundle_dir.join("Contents").join("MacOS");
         std::fs::create_dir_all(&macos).expect("create bundle MacOS dir");
-        let exe = macos.join("conn-app");
+        let exe = macos.join("conn");
         std::fs::write(&exe, b"stub-bin").expect("write stub exe");
         std::fs::write(bundle_dir.join("Contents").join("Info.plist"), plist_xml)
             .expect("write Info.plist");
@@ -378,8 +414,8 @@ mod tests {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>conn-app</string>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleExecutable</key><string>conn</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
   <key>CFBundleVersion</key><string>42</string>
   <key>{key}</key><string>{commit}</string>
@@ -391,7 +427,7 @@ mod tests {
     #[test]
     fn unchanged_commit_reports_no_update() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let app_dir = dir.path().join("Commander.app");
+        let app_dir = dir.path().join("Conn.app");
         let exe = write_test_bundle(
             &app_dir,
             &plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0"),
@@ -410,9 +446,9 @@ mod tests {
     #[test]
     fn changed_40_hex_commit_reports_available_update_after_atomic_swap() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let app_dir = dir.path().join("Commander.app");
-        let previous_dir = dir.path().join("Commander.app.previous");
-        let staging_dir = dir.path().join("Commander.app.staging");
+        let app_dir = dir.path().join("Conn.app");
+        let previous_dir = dir.path().join("Conn.app.previous");
+        let staging_dir = dir.path().join("Conn.app.staging");
 
         let exe = write_test_bundle(
             &app_dir,
@@ -422,7 +458,7 @@ mod tests {
             RunningBundle::detect_from_exe_path(&exe).expect("launch bundle should be detected");
 
         // Simulate Orbit's `macos.app_install` atomic rename swap:
-        // old bundle moves to `.previous`, new bundle moves into `Commander.app`.
+        // old bundle moves to `.previous`, new bundle moves into `Conn.app`.
         write_test_bundle(
             &staging_dir,
             &plist_with_key("OrbitSourceCommit", COMMIT_B, "0.2.1"),
@@ -462,7 +498,7 @@ mod tests {
     #[test]
     fn a_warm_guest_is_revalidated_against_the_disk_not_the_poll_cache() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let app_dir = dir.path().join("Commander.app");
+        let app_dir = dir.path().join("Conn.app");
         let plist = app_dir.join("Contents").join("Info.plist");
         let exe = write_test_bundle(
             &app_dir,
@@ -509,7 +545,7 @@ mod tests {
     #[test]
     fn supports_conn_app_commit_key_as_fallback() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let app_dir = dir.path().join("Commander.app");
+        let app_dir = dir.path().join("Conn.app");
         let exe = write_test_bundle(
             &app_dir,
             &plist_with_key("ConnAppCommit", COMMIT_A, "0.2.0"),
@@ -532,7 +568,7 @@ mod tests {
     #[test]
     fn dev_non_bundle_and_unstamped_bundle_never_detect_updates() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cargo_exe = dir.path().join("target").join("debug").join("conn-app");
+        let cargo_exe = dir.path().join("target").join("debug").join("conn");
         std::fs::create_dir_all(cargo_exe.parent().expect("parent")).expect("mkdir");
         std::fs::write(&cargo_exe, b"dev").expect("write");
         assert_eq!(
@@ -541,10 +577,10 @@ mod tests {
             "local cargo run binary outside .app bundle must return None"
         );
 
-        let dev_bundle = dir.path().join("Commander Dev.app");
+        let dev_bundle = dir.path().join("Conn Dev.app");
         let dev_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn.dev</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn.dev</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
 </dict></plist>"#;
         let dev_exe = write_test_bundle(&dev_bundle, dev_plist);
@@ -558,7 +594,7 @@ mod tests {
     #[test]
     fn missing_corrupt_or_invalid_commit_plist_returns_none() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let app_dir = dir.path().join("Commander.app");
+        let app_dir = dir.path().join("Conn.app");
         let exe = write_test_bundle(
             &app_dir,
             &plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0"),
@@ -662,7 +698,7 @@ mod tests {
         );
 
         // 3. Symlinked Info.plist file must be rejected (both direct read and update check).
-        let app_dir = dir.path().join("Commander.app");
+        let app_dir = dir.path().join("Conn.app");
         let exe = write_test_bundle(
             &app_dir,
             &plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0"),
@@ -685,55 +721,105 @@ mod tests {
         );
     }
 
+    fn commander_plist(commit: &str, version: &str) -> String {
+        plist_with_key("OrbitSourceCommit", commit, version)
+            .replace("dev.hardimpact.conn", "com.nckrtl.conn")
+    }
+
     #[test]
-    fn legacy_conn_gpui_bundle_follows_rename_upgrade_to_commander_app() {
+    fn commander_app_follows_the_one_time_rename_upgrade_to_conn_app() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let legacy_dir = dir.path().join("Conn GPUI.app");
-        let renamed_dir = dir.path().join("Commander.app");
-        let exe = write_test_bundle(
-            &legacy_dir,
-            &plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0"),
-        );
+        let commander_dir = dir.path().join("Commander.app");
+        let conn_dir = dir.path().join("Conn.app");
+        let exe = write_test_bundle(&commander_dir, &commander_plist(COMMIT_A, "0.2.0"));
         let running =
-            RunningBundle::detect_from_exe_path(&exe).expect("legacy bundle should be detected");
+            RunningBundle::detect_from_exe_path(&exe).expect("Commander.app should be detected");
         assert_eq!(
             running.running_bundle_identifier.as_deref(),
             Some("com.nckrtl.conn")
         );
         assert_eq!(running.check_for_update(), None, "no update before upgrade");
 
-        // Orbit's transition upgrade installs `Commander.app` and retires `Conn GPUI.app`.
+        // Orbit's transition upgrade installs `Conn.app` and retires `Commander.app`.
         write_test_bundle(
-            &renamed_dir,
+            &conn_dir,
             &plist_with_key("OrbitSourceCommit", COMMIT_B, "0.3.0"),
         );
-        std::fs::remove_dir_all(&legacy_dir).expect("retire legacy bundle");
+        std::fs::remove_dir_all(&commander_dir).expect("retire Commander.app");
         let update = running
             .check_for_update()
-            .expect("renamed Commander.app update must be reported");
-        assert_eq!(update.install_path, renamed_dir);
+            .expect("the renamed Conn.app update must be reported");
+        assert_eq!(update.install_path, conn_dir);
         assert_eq!(update.new_commit, COMMIT_B);
         assert_eq!(update.new_short_version.as_deref(), Some("0.3.0"));
+        assert!(running.is_renamed_to(&update.install_path));
+        assert!(!running.is_renamed_to(&running.install_path));
 
-        // A sibling with another bundle identifier is never followed.
-        let foreign_plist = plist_with_key("OrbitSourceCommit", COMMIT_B, "0.3.0")
-            .replace("com.nckrtl.conn", "com.example.other");
-        std::fs::remove_dir_all(&renamed_dir).expect("remove renamed");
-        write_test_bundle(&renamed_dir, &foreign_plist);
-        assert_eq!(running.check_for_update(), None);
+        // A sibling Conn.app that is not the release app (an old dev bundle, or another app) is
+        // never followed.
+        for foreign in [
+            "dev.hardimpact.conn.dev",
+            "com.nckrtl.conn",
+            "com.example.other",
+        ] {
+            std::fs::remove_dir_all(&conn_dir).expect("remove renamed");
+            write_test_bundle(
+                &conn_dir,
+                &plist_with_key("OrbitSourceCommit", COMMIT_B, "0.3.0")
+                    .replace("dev.hardimpact.conn", foreign),
+            );
+            assert_eq!(running.check_for_update(), None, "{foreign}");
+        }
 
-        // Bundles with other names never look at a `Commander.app` sibling.
-        let other_dir = dir.path().join("Other.app");
-        let other_exe = write_test_bundle(
-            &other_dir,
-            &plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0"),
-        );
-        std::fs::remove_dir_all(&renamed_dir).expect("remove foreign");
+        // Only a release `Commander.app` looks at a `Conn.app` sibling.
+        std::fs::remove_dir_all(&conn_dir).expect("remove foreign");
         write_test_bundle(
-            &renamed_dir,
+            &conn_dir,
             &plist_with_key("OrbitSourceCommit", COMMIT_B, "0.3.0"),
         );
-        let other = RunningBundle::detect_from_exe_path(&other_exe).expect("other bundle");
-        assert_eq!(other.check_for_update(), None);
+        for (name, plist) in [
+            ("Other.app", commander_plist(COMMIT_A, "0.2.0")),
+            (
+                "Commander.app",
+                plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0")
+                    .replace("dev.hardimpact.conn", "com.example.other"),
+            ),
+        ] {
+            let exe = write_test_bundle(&dir.path().join(name), &plist);
+            let other = RunningBundle::detect_from_exe_path(&exe).expect("other bundle");
+            assert_eq!(other.check_for_update(), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_bundle_without_the_conn_scheme_copies_development_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (schemes, expected) in [
+            (&["orbit-dev", "conn-dev"][..], true),
+            (&["orbit", "conn"][..], false),
+            (&["orbit", "conn", "orbit-dev", "conn-dev"][..], false),
+            (&[][..], false),
+        ] {
+            let list: String = schemes
+                .iter()
+                .map(|scheme| format!("<string>{scheme}</string>"))
+                .collect();
+            write_test_bundle(
+                &dir.path().join("Conn Dev.app"),
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleURLTypes</key><array><dict>
+<key>CFBundleURLSchemes</key><array>{list}</array></dict></array></dict></plist>"#
+                ),
+            );
+            assert_eq!(
+                declares_only_development_links(&dir.path().join("Conn Dev.app")),
+                expected,
+                "{schemes:?}"
+            );
+        }
+        assert!(!declares_only_development_links(
+            &dir.path().join("Gone.app")
+        ));
     }
 }

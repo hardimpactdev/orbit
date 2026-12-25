@@ -7,12 +7,12 @@
 #    fixture panel source trees stay out of `Contents/Resources/panels`, and a panel tree left
 #    in an earlier bundle is removed.
 #    Default mode also builds `conn-cef-host` and nests it in
-#    `Contents/Helpers/Commander CEF Host.app`, signed inside out before Commander.
+#    `Contents/Helpers/Conn CEF Host.app`, signed inside out before Commander.
 # 2. Unsigned release assembly (`--unsigned-release` / `release --unsigned`): builds and requires
 #    Commander's helpers (`conn-browser-panel`, `conn-database-helper`) and the nested
-#    `Contents/Helpers/Commander CEF Host.app` (`conn-cef-host` plus the CEF helpers
+#    `Contents/Helpers/Conn CEF Host.app` (`conn-cef-host` plus the CEF helpers
 #    `conn-cef-helper` + `conn-cef-renderer` staged byte-identically from
-#    `-p conn-web --features cef --bin conn-cef-helper`, its own `com.nckrtl.conn.cef-host`
+#    `-p conn-web --features cef --bin conn-cef-helper`, its own `dev.hardimpact.conn.cef-host`
 #    plist with the same pins and `LSUIElement`), optionally records verified Chromium release pins
 #    (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) when all three `--cef-*`
 #    flags are passed, never runs `codesign` or `security`, omits `Contents/_CodeSignature`,
@@ -64,7 +64,7 @@ setup() {
     printf '<!doctype html>' > "$repo/apps/gpui/panels/${pair%%:*}/dist/index.html"
   done
   for profile in debug release; do
-    write_macho_stub "$repo/apps/gpui/target/$profile/conn-app"
+    write_macho_stub "$repo/apps/gpui/target/$profile/conn"
   done
 
   # Stub cargo: records its args and cwd.
@@ -223,10 +223,10 @@ raw = zip_path.read_bytes()
 assert raw[:4] == b"PK\x03\x04", "missing ZIP local header magic"
 assert 22 <= len(raw) <= 512 * 1024 * 1024, f"zip size out of bounds: {len(raw)}"
 
-bundle_name = "Commander.app"
-host_name = f"{bundle_name}/Contents/Helpers/Commander CEF Host.app"
+bundle_name = "Conn.app"
+host_name = f"{bundle_name}/Contents/Helpers/Conn CEF Host.app"
 allowed_execs = {
-    f"{bundle_name}/Contents/MacOS/conn-app",
+    f"{bundle_name}/Contents/MacOS/conn",
     f"{bundle_name}/Contents/MacOS/conn-browser-panel",
     f"{bundle_name}/Contents/MacOS/conn-database-helper",
     f"{bundle_name}/Contents/MacOS/conn-panel-service",
@@ -306,11 +306,11 @@ with zipfile.ZipFile(zip_path, "r") as zf:
 for req in allowed_execs:
     assert req in files, f"{req}: required approved executable missing"
 outer_macos = sorted(n.rsplit("/", 1)[1] for n in files if n.startswith(f"{bundle_name}/Contents/MacOS/"))
-assert outer_macos == ["conn-app", "conn-browser-panel", "conn-database-helper", "conn-panel-service"], f"outer Contents/MacOS: {outer_macos}"
+assert outer_macos == ["conn", "conn-browser-panel", "conn-database-helper", "conn-panel-service"], f"outer Contents/MacOS: {outer_macos}"
 host_macos = sorted(n.rsplit("/", 1)[1] for n in files if n.startswith(f"{host_name}/Contents/MacOS/"))
 assert host_macos == ["conn-cef-helper", "conn-cef-host", "conn-cef-renderer"], f"host Contents/MacOS: {host_macos}"
 helpers = sorted({n.split("/")[3] for n in files if n.startswith(f"{bundle_name}/Contents/Helpers/")})
-assert helpers == ["Commander CEF Host.app"], f"Contents/Helpers: {helpers}"
+assert helpers == ["Conn CEF Host.app"], f"Contents/Helpers: {helpers}"
 cef_helper_bytes = files[f"{host_name}/Contents/MacOS/conn-cef-helper"][1]
 cef_renderer_bytes = files[f"{host_name}/Contents/MacOS/conn-cef-renderer"][1]
 host_bytes = files[f"{host_name}/Contents/MacOS/conn-cef-host"][1]
@@ -326,11 +326,11 @@ assert not packaged_panels, f"packaged web panels must not ship: {packaged_panel
 plist_entry = files.get(f"{bundle_name}/Contents/Info.plist")
 assert plist_entry is not None, "missing Info.plist"
 plist = plistlib.loads(plist_entry[1])
-assert plist.get("CFBundleIdentifier") == "com.nckrtl.conn", f"bad CFBundleIdentifier: {plist.get('CFBundleIdentifier')!r}"
-assert plist.get("CFBundleExecutable") == "conn-app", f"bad CFBundleExecutable: {plist.get('CFBundleExecutable')!r}"
+assert plist.get("CFBundleIdentifier") == "dev.hardimpact.conn", f"bad CFBundleIdentifier: {plist.get('CFBundleIdentifier')!r}"
+assert plist.get("CFBundleExecutable") == "conn", f"bad CFBundleExecutable: {plist.get('CFBundleExecutable')!r}"
 assert plist.get("CFBundlePackageType") == "APPL", f"bad CFBundlePackageType: {plist.get('CFBundlePackageType')!r}"
-assert plist.get("CFBundleName") == "Commander", f"bad CFBundleName: {plist.get('CFBundleName')!r}"
-assert plist.get("CFBundleDisplayName") == "Commander", f"bad CFBundleDisplayName: {plist.get('CFBundleDisplayName')!r}"
+assert plist.get("CFBundleName") == "Conn", f"bad CFBundleName: {plist.get('CFBundleName')!r}"
+assert plist.get("CFBundleDisplayName") == "Conn", f"bad CFBundleDisplayName: {plist.get('CFBundleDisplayName')!r}"
 assert plist.get("CFBundleShortVersionString") == want_version, f"bad CFBundleShortVersionString: {plist.get('CFBundleShortVersionString')!r} != {want_version!r}"
 assert plist.get("OrbitSourceCommit") == want_commit, f"bad OrbitSourceCommit: {plist.get('OrbitSourceCommit')!r} != {want_commit!r}"
 cef_keys = ("OrbitCefVersion", "OrbitCefArchiveSha256", "OrbitCefArchiveBytes")
@@ -356,10 +356,10 @@ host_entry = files.get(f"{host_name}/Contents/Info.plist")
 assert host_entry is not None, "missing the CEF host's Info.plist"
 assert host_entry[1].startswith(b"<?xml"), "the CEF host's Info.plist must be canonical XML"
 host = plistlib.loads(host_entry[1])
-assert host.get("CFBundleIdentifier") == "com.nckrtl.conn.cef-host", f"bad host id: {host.get('CFBundleIdentifier')!r}"
+assert host.get("CFBundleIdentifier") == "dev.hardimpact.conn.cef-host", f"bad host id: {host.get('CFBundleIdentifier')!r}"
 assert host.get("CFBundleExecutable") == "conn-cef-host", f"bad host executable: {host.get('CFBundleExecutable')!r}"
 assert host.get("CFBundlePackageType") == "APPL", f"bad host package type: {host.get('CFBundlePackageType')!r}"
-assert host.get("CFBundleName") == "Commander CEF Host", f"bad host name: {host.get('CFBundleName')!r}"
+assert host.get("CFBundleName") == "Conn CEF Host", f"bad host name: {host.get('CFBundleName')!r}"
 assert host.get("LSUIElement") is True, f"the host must be an agent app: {host.get('LSUIElement')!r}"
 assert "CFBundleURLTypes" not in host, "the host declares no URL schemes"
 assert host.get("OrbitSourceCommit") == plist.get("OrbitSourceCommit"), "host OrbitSourceCommit must match Commander's"
@@ -442,9 +442,9 @@ run_unsigned() {
 for profile in debug release; do
   want_args="build -p conn-browser-panel"
   [[ "$profile" == "release" ]] && want_args+=" --release"
-  # Release and dev bundles never share a path: `Commander.app` vs `Commander Dev.app`.
-  bundle="Commander Dev.app"
-  [[ "$profile" == "release" ]] && bundle="Commander.app"
+  # Release and dev bundles never share a path: `Conn.app` vs `Conn Dev.app`.
+  bundle="Conn Dev.app"
+  [[ "$profile" == "release" ]] && bundle="Conn.app"
 
   # Missing binary after the build step: bundle-app.sh must exit non-zero, never skip.
   repo="$(setup "missing-$profile")"
@@ -466,15 +466,15 @@ for profile in debug release; do
   elif [[ ! -s "$repo/codesign.log" ]]; then
     fail "$profile: default mode did not invoke codesign"
   fi
-  want_id="com.nckrtl.conn.dev"
-  [[ "$profile" == "release" ]] && want_id="com.nckrtl.conn"
+  want_id="dev.hardimpact.conn.dev"
+  [[ "$profile" == "release" ]] && want_id="dev.hardimpact.conn"
   if ! grep -q -- "--identifier $want_id " "$repo/codesign.log"; then
     fail "$profile: expected codesign identifier $want_id, got: $(cat "$repo/codesign.log")"
   fi
   # The persistent CEF host is built and nested, and signed inside out before Commander.
-  host_app="$repo/apps/gpui/target/$profile/$bundle/Contents/Helpers/Commander CEF Host.app"
+  host_app="$repo/apps/gpui/target/$profile/$bundle/Contents/Helpers/Conn CEF Host.app"
   [[ -x "$host_app/Contents/MacOS/conn-cef-host" ]] \
-    || fail "$profile: conn-cef-host not nested in Commander CEF Host.app"
+    || fail "$profile: conn-cef-host not nested in Conn CEF Host.app"
   [[ ! -e "$repo/apps/gpui/target/$profile/$bundle/Contents/MacOS/conn-cef-helper" ]] \
     || fail "$profile: flat CEF helper in Contents/MacOS"
   want_host_build="$repo/apps/gpui|build -p conn-cef-host --bin conn-cef-host"
@@ -491,7 +491,7 @@ for profile in debug release; do
     || fail "$profile: the host's executable must be signed first, got: $first_sign"
   [[ "$last_sign" == *"--identifier $want_id "*"/$bundle" ]] \
     || fail "$profile: the outer bundle must be signed last, got: $last_sign"
-  grep -q -- "--identifier $want_id.cef-host .*Commander CEF Host.app$" "$repo/codesign.log" \
+  grep -q -- "--identifier $want_id.cef-host .*Conn CEF Host.app$" "$repo/codesign.log" \
     || fail "$profile: the nested host bundle must be signed: $(cat "$repo/codesign.log")"
   # The panel service is built, signed under its own identifier and renamed into place, never
   # rewritten in place: a running service keeps its old inode.
@@ -514,8 +514,8 @@ for profile in debug release; do
   [[ -z "$leftovers" ]] || fail "$profile: a temporary panel service was left behind: $leftovers"
   verify_plist_keys "$repo/apps/gpui/target/$profile/$bundle/Contents/Info.plist" "0.1.0" "" \
     || fail "$profile: default mode Info.plist version/OrbitSourceCommit changed"
-  want_name="Commander Dev"
-  [[ "$profile" == "release" ]] && want_name="Commander"
+  want_name="Conn Dev"
+  [[ "$profile" == "release" ]] && want_name="Conn"
   for key in CFBundleName CFBundleDisplayName; do
     # plistlib rather than PlistBuddy so the check also runs on Linux CI.
     got_name="$(python3 -c 'import pathlib, plistlib, sys; print(plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes()).get(sys.argv[2], ""))' \
@@ -556,12 +556,12 @@ for profile in debug release; do
   app="$repo/apps/gpui/target/$profile/$bundle"
   rm -rf "$WORK/before-$profile"
   cp -R "$app" "$WORK/before-$profile"
-  printf '#!/bin/sh\necho new\n' > "$repo/apps/gpui/target/$profile/conn-app"
+  printf '#!/bin/sh\necho new\n' > "$repo/apps/gpui/target/$profile/conn"
   rm -f "$repo/target/$profile/conn-browser-panel"
   if run_bundle "$repo" "$profile" 0; then
     fail "$profile: rebuild succeeded without conn-browser-panel"
   elif ! diff -r "$WORK/before-$profile" "$app" > "$repo/diff.log" 2>&1 \
-    || grep -q new "$app/Contents/MacOS/conn-app"; then
+    || grep -q new "$app/Contents/MacOS/conn"; then
     fail "$profile: a failed rebuild changed the working bundle: $(cat "$repo/diff.log")"
   fi
 
@@ -572,10 +572,10 @@ done
 # Happy path: clean unsigned bundle + macos.app_sign-compatible resource ZIP, ignoring any
 # pre-existing signed target bundle and stripping stray +x modes on resources.
 repo="$(setup "unsigned-happy")"
-mkdir -p "$repo/apps/gpui/target/release/Commander.app/Contents/_CodeSignature"
-echo "signed-local" > "$repo/apps/gpui/target/release/Commander.app/Contents/_CodeSignature/CodeResources"
-mkdir -p "$repo/out/Commander.app/Contents/_CodeSignature"
-echo "stale-out" > "$repo/out/Commander.app/Contents/_CodeSignature/CodeResources"
+mkdir -p "$repo/apps/gpui/target/release/Conn.app/Contents/_CodeSignature"
+echo "signed-local" > "$repo/apps/gpui/target/release/Conn.app/Contents/_CodeSignature/CodeResources"
+mkdir -p "$repo/out/Conn.app/Contents/_CodeSignature"
+echo "stale-out" > "$repo/out/Conn.app/Contents/_CodeSignature/CodeResources"
 if ! STUB_PLIST_HOOK='chmod 755 Resources/Conn.icns' \
   run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" \
     --out "$repo/out" --zip "$repo/out/conn-gpui-unsigned.zip"; then
@@ -605,15 +605,15 @@ $repo/apps/gpui|build --locked --release -p conn-panel-service --bin conn-panel-
     || fail "unsigned-happy: expected resource-fork-free ditto zip call, got: $(cat "$repo/ditto.log")"
   grep -q -- "--norsrc --noextattr --noacl " "$repo/ditto.log" \
     || fail "unsigned-happy: expected clean ditto bundle copy, got: $(cat "$repo/ditto.log")"
-  [[ ! -e "$repo/out/Commander.app/Contents/_CodeSignature" ]] \
+  [[ ! -e "$repo/out/Conn.app/Contents/_CodeSignature" ]] \
     || fail "unsigned-happy: --out bundle retained stale _CodeSignature"
-  verify_plist_keys "$repo/out/Commander.app/Contents/Info.plist" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
+  verify_plist_keys "$repo/out/Conn.app/Contents/Info.plist" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
     || fail "unsigned-happy: --out Info.plist missing approved version or OrbitSourceCommit or has unexpected OrbitCef*"
-  [[ "$(cat "$repo/apps/gpui/target/release/Commander.app/Contents/_CodeSignature/CodeResources")" == "signed-local" ]] \
-    || fail "unsigned-happy: modified unrelated signed target/release/Commander.app"
+  [[ "$(cat "$repo/apps/gpui/target/release/Conn.app/Contents/_CodeSignature/CodeResources")" == "signed-local" ]] \
+    || fail "unsigned-happy: modified unrelated signed target/release/Conn.app"
   verify_unsigned_commander_zip "$repo/out/conn-gpui-unsigned.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
     || fail "unsigned-happy: ZIP failed macos.app_sign contract verification"
-  [[ ! -e "$repo/out/Commander.app/Contents/Resources/panels" ]] \
+  [[ ! -e "$repo/out/Conn.app/Contents/Resources/panels" ]] \
     || fail "unsigned-happy: --out bundle ships packaged panels"
   [[ ! -s "$repo/bun.log" ]] \
     || fail "unsigned-happy: unsigned assembly ran bun: $(cat "$repo/bun.log")"
@@ -628,7 +628,7 @@ if ! run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commi
   --out "$repo/out" --zip "$repo/out/conn-gpui-pinned.zip"; then
   fail "unsigned-pinned: bundle-app.sh --unsigned-release with --cef-* failed: $(cat "$repo/out.log")"
 else
-  verify_plist_keys "$repo/out/Commander.app/Contents/Info.plist" \
+  verify_plist_keys "$repo/out/Conn.app/Contents/Info.plist" \
     "$SAMPLE_VERSION" "$SAMPLE_COMMIT" "$SAMPLE_CEF_VERSION" "$SAMPLE_CEF_SHA256" "$SAMPLE_CEF_BYTES" \
     || fail "unsigned-pinned: --out Info.plist missing expected OrbitCef* keys"
   verify_unsigned_commander_zip "$repo/out/conn-gpui-pinned.zip" \
@@ -641,11 +641,11 @@ repo="$(setup "unsigned-default-out")"
 if ! run_unsigned "$repo" release --unsigned --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT"; then
   fail "unsigned-default-out: release --unsigned failed: $(cat "$repo/out.log")"
 else
-  expected_app="$repo/apps/gpui/target/release/unsigned/Commander.app"
+  expected_app="$repo/apps/gpui/target/release/unsigned/Conn.app"
   [[ "$(tail -n 1 "$repo/out.log")" == "$expected_app" ]] \
     || fail "unsigned-default-out: expected $expected_app on stdout, got: $(cat "$repo/out.log")"
-  expected_host="$expected_app/Contents/Helpers/Commander CEF Host.app"
-  [[ -x "$expected_app/Contents/MacOS/conn-app" \
+  expected_host="$expected_app/Contents/Helpers/Conn CEF Host.app"
+  [[ -x "$expected_app/Contents/MacOS/conn" \
     && -x "$expected_app/Contents/MacOS/conn-browser-panel" \
     && -x "$expected_app/Contents/MacOS/conn-database-helper" \
     && -x "$expected_host/Contents/MacOS/conn-cef-host" \
@@ -676,10 +676,10 @@ else
     || fail "unsigned-zip-only: ZIP failed macos.app_sign contract verification"
 fi
 
-# Relative CARGO_TARGET_DIR is anchored at apps/gpui and locates conn-app + helpers cleanly.
+# Relative CARGO_TARGET_DIR is anchored at apps/gpui and locates conn + helpers cleanly.
 repo="$(setup "unsigned-custom-target")"
 rm -rf "$repo/apps/gpui/target"
-write_macho_stub "$repo/apps/gpui/custom-target/release/conn-app"
+write_macho_stub "$repo/apps/gpui/custom-target/release/conn"
 if ! env -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
   CARGO_TARGET_DIR="custom-target" \
   PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
@@ -743,11 +743,11 @@ expect_fail "refuse-non-zip-extension" "must end with .zip" --unsigned-release -
 
 repo="$(setup "refuse-dev-bundle-id")"
 if env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_INSTALL_APPLICATIONS \
-  CONN_BUNDLE_ID="com.nckrtl.conn.dev" PATH="$repo/stubs:$PATH" \
+  CONN_BUNDLE_ID="dev.hardimpact.conn.dev" PATH="$repo/stubs:$PATH" \
   STUB_CODESIGN_LOG="$repo/codesign.log" \
   "$repo/apps/gpui/scripts/bundle-app.sh" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" > "$repo/out.log" 2>&1; then
   fail "refuse-dev-bundle-id: accepted non-release CONN_BUNDLE_ID"
-elif ! grep -qF "requires bundle id com.nckrtl.conn" "$repo/out.log"; then
+elif ! grep -qF "requires bundle id dev.hardimpact.conn" "$repo/out.log"; then
   fail "refuse-dev-bundle-id: unclear error: $(cat "$repo/out.log")"
 fi
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end UI flow test suite for a live Commander (`Commander Dev.app` or `Commander.app`) window.
+"""End-to-end UI flow test suite for a live Commander (`Conn Dev.app` or `Conn.app`) window.
 
 Drives real GPUI mouse clicks, right-clicks, hover paths, keystrokes, text input,
 file attachment uploads, and CEF DOM actions over the `--features automation`
@@ -226,7 +226,7 @@ def snapshot_crash_reports() -> set[str]:
     crash_dir = Path.home() / "Library" / "Logs" / "DiagnosticReports"
     if not crash_dir.is_dir():
         return set()
-    return {p.name for p in crash_dir.glob("conn-app-*.ips")}
+    return {p.name for p in crash_dir.glob("conn-[0-9]*.ips")}
 
 
 def assert_no_panics_or_crashes(before_crashes: set[str], log_offset: int) -> None:

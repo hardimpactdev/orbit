@@ -19,7 +19,11 @@ pub(crate) const FRAMEWORK_NAME: &str = "Chromium Embedded Framework.framework";
 pub(crate) const RUNTIME_BUNDLE_NAME: &str = "Conn Web.bundle";
 
 /// Separate runtime pseudo-bundle identifier for `Conn Web.bundle`.
-const OFFICIAL_WEB_BUNDLE_ID: &str = "com.nckrtl.conn.web";
+const OFFICIAL_WEB_BUNDLE_ID: &str = "dev.hardimpact.conn.web";
+/// The identifier `Commander.app` wrote into the same cache slot. Its slots stay valid, so an
+/// upgrade reuses the installed runtime offline, and never replaces it under a Commander whose
+/// host still runs from it.
+const COMMANDER_WEB_BUNDLE_ID: &str = "com.nckrtl.conn.web";
 
 /// Cache manifest schema version.
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -1032,7 +1036,7 @@ fn extract_signed_zip_safe(
     }
 
     // Write minimal non-launchable `Conn Web.bundle/Contents/Info.plist`.
-    let web_plist_bytes = official_runtime_bundle_plist();
+    let web_plist_bytes = official_runtime_bundle_plist(OFFICIAL_WEB_BUNDLE_ID);
     let web_plist_path = bundle_contents.join("Info.plist");
     let mut plist_file = open_create_new_nofollow(&web_plist_path, 0o644)?;
     plist_file.write_all(web_plist_bytes.as_bytes())?;
@@ -1669,13 +1673,13 @@ fn create_dir_tree_0755(path: &Path) -> Result<(), WebError> {
     }
 }
 
-fn official_runtime_bundle_plist() -> String {
+fn official_runtime_bundle_plist(bundle_id: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>{OFFICIAL_WEB_BUNDLE_ID}</string>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Conn Web</string>
   <key>CFBundlePackageType</key><string>BNDL</string>
@@ -2181,7 +2185,10 @@ fn verify_slot_contents(
 
     // Verify `Conn Web.bundle/Contents/Info.plist` matches exact expected content.
     let actual_web_plist = fs::read_to_string(slot_dir.join(&web_plist_rel))?;
-    if actual_web_plist != official_runtime_bundle_plist() {
+    if ![OFFICIAL_WEB_BUNDLE_ID, COMMANDER_WEB_BUNDLE_ID]
+        .into_iter()
+        .any(|id| actual_web_plist == official_runtime_bundle_plist(id))
+    {
         return Err(WebError::Integrity(
             "Conn Web.bundle/Contents/Info.plist was modified".into(),
         ));
@@ -2697,6 +2704,77 @@ mod tests {
 
     #[test]
     #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
+    fn a_slot_commander_app_installed_is_reused_and_a_foreign_bundle_id_is_not()
+    -> Result<(), WebError> {
+        let tmp = tempfile::tempdir()?;
+        let notices = test_notice_specs();
+        let policy = OfficialPolicy {
+            bounds: TEST_BOUNDS,
+            notices: &notices,
+        };
+        let pkg_root = package_root_name(CEF_VERSION, CEF_PLATFORM_ARM64);
+        let zip_bytes = build_zip(&synthetic_valid_signed_zip_entries(&pkg_root, true));
+        let zip_path = tmp.path().join("conn-cef-macos-arm64.zip");
+        fs::write(&zip_path, &zip_bytes)?;
+        let plist = official_info_plist(
+            OFFICIAL_BUNDLE_ID,
+            CEF_VERSION,
+            &hex(&Sha256::digest(&zip_bytes)),
+            zip_bytes.len() as u64,
+        );
+        let exe = write_app_bundle(tmp.path(), "Conn.app", "conn", Some(&plist), true);
+        let RuntimeMode::Official(config) = resolve_runtime_mode_for_exe(&exe, false, TEST_BOUNDS)?
+        else {
+            panic!("expected Official mode");
+        };
+        let layout = OfficialCacheLayout::new(tmp.path().join("cef-cache"));
+        let verifier = MockVerifier::accepting();
+        let lock = CrossProcessInstallLock::acquire(&layout, &config)?;
+        install_official_from_zip_locked(&lock, &zip_path, &config, &layout, policy, &verifier)?;
+        drop(lock);
+
+        // The slot as an install under another identifier wrote it, manifest included.
+        let web_plist = layout.conn_web_bundle(&config).join("Contents/Info.plist");
+        let manifest_path = layout.slot_dir(&config).join(MANIFEST_FILE_NAME);
+        let written_by = |bundle_id: &str| -> Result<(), WebError> {
+            let text = official_runtime_bundle_plist(bundle_id);
+            fs::write(&web_plist, &text)?;
+            let mut manifest: OfficialCacheManifest =
+                serde_json::from_slice(&fs::read(&manifest_path)?).expect("manifest");
+            let entry = manifest
+                .files
+                .get_mut(&format!("{RUNTIME_BUNDLE_NAME}/Contents/Info.plist"))
+                .expect("the runtime bundle's Info.plist");
+            entry.bytes = text.len() as u64;
+            entry.sha256 = hex(&Sha256::digest(text.as_bytes()));
+            fs::write(
+                &manifest_path,
+                serde_json::to_vec(&manifest).expect("manifest"),
+            )?;
+            Ok(())
+        };
+        let verify = || {
+            verify_cached_official_slot(
+                &layout,
+                &config,
+                policy,
+                &verifier,
+                ReuseHashMode::FullTree,
+            )
+        };
+        assert!(
+            fs::read_to_string(&web_plist)?.contains("<string>dev.hardimpact.conn.web</string>")
+        );
+        verify()?;
+        written_by("com.nckrtl.conn.web")?;
+        verify()?;
+        written_by("com.example.web")?;
+        assert!(verify().is_err(), "a foreign identifier is refused");
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
     fn install_reuse_tamper_and_upgrade_preservation_roundtrip() -> Result<(), WebError> {
         let tmp = tempfile::tempdir()?;
         let notices = test_notice_specs();
@@ -2717,9 +2795,8 @@ mod tests {
             &zip_sha,
             zip_bytes.len() as u64,
         );
-        // Rename transition: the cache populated by a legacy `Conn GPUI.app` install is reused
-        // after Orbit upgrades it to `Commander.app` (same bundle ID and CEF pin).
-        let exe = write_app_bundle(tmp.path(), "Conn GPUI.app", "conn-app", Some(&plist), true);
+        // The cache one install populated is reused by the next one with the same CEF pin.
+        let exe = write_app_bundle(tmp.path(), "Previous.app", "conn", Some(&plist), true);
         let RuntimeMode::Official(config) = resolve_runtime_mode_for_exe(&exe, false, TEST_BOUNDS)?
         else {
             panic!("expected Official mode");
@@ -2783,8 +2860,7 @@ mod tests {
 
         // Offline reuse across Commander upgrade (renamed app bundle, same CEF pin) works without ZIP!
         fs::remove_file(&zip_path)?;
-        let upgraded_exe =
-            write_app_bundle(tmp.path(), "Commander.app", "conn-app", Some(&plist), true);
+        let upgraded_exe = write_app_bundle(tmp.path(), "Conn.app", "conn", Some(&plist), true);
         let RuntimeMode::Official(upgraded_cfg) =
             resolve_runtime_mode_for_exe(&upgraded_exe, false, TEST_BOUNDS)?
         else {
@@ -2918,8 +2994,8 @@ mod tests {
             let cfg = OfficialRuntimeConfig {
                 bundle: OfficialBundle::Commander,
                 source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-                app_bundle_dir: tmp.path().join("Commander.app"),
-                macos_dir: tmp.path().join("Commander.app/Contents/MacOS"),
+                app_bundle_dir: tmp.path().join("Conn.app"),
+                macos_dir: tmp.path().join("Conn.app/Contents/MacOS"),
                 cef_version: CEF_VERSION.to_owned(),
                 platform: CEF_PLATFORM_ARM64,
                 archive_sha256: zip_sha,
@@ -3037,8 +3113,8 @@ mod tests {
         let bomb_cfg = OfficialRuntimeConfig {
             bundle: OfficialBundle::Commander,
             source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-            app_bundle_dir: tmp.path().join("Commander.app"),
-            macos_dir: tmp.path().join("Commander.app/Contents/MacOS"),
+            app_bundle_dir: tmp.path().join("Conn.app"),
+            macos_dir: tmp.path().join("Conn.app/Contents/MacOS"),
             cef_version: CEF_VERSION.to_owned(),
             platform: CEF_PLATFORM_ARM64,
             archive_sha256: valid_sha,
@@ -3073,8 +3149,8 @@ mod tests {
         let config = OfficialRuntimeConfig {
             bundle: OfficialBundle::Commander,
             source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-            app_bundle_dir: tmp.path().join("Commander.app"),
-            macos_dir: tmp.path().join("Commander.app/Contents/MacOS"),
+            app_bundle_dir: tmp.path().join("Conn.app"),
+            macos_dir: tmp.path().join("Conn.app/Contents/MacOS"),
             cef_version: CEF_VERSION.to_owned(),
             platform: CEF_PLATFORM_ARM64,
             archive_sha256: "c".repeat(64),
@@ -3131,7 +3207,7 @@ mod tests {
             &zip_sha,
             zip_bytes.len() as u64,
         );
-        let exe = write_app_bundle(tmp.path(), "Commander.app", "conn-app", Some(&plist), true);
+        let exe = write_app_bundle(tmp.path(), "Conn.app", "conn", Some(&plist), true);
         let RuntimeMode::Official(config) = resolve_runtime_mode_for_exe(&exe, false, TEST_BOUNDS)?
         else {
             panic!("expected Official mode");

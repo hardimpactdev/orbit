@@ -17,15 +17,13 @@ Run these app-development commands in `conn/apps/gpui/` inside the [disposable A
 ## Daily driver
 
 `scripts/dev-daily.sh` builds `conn-app` with the `dev-daily` Cargo profile and installs it as a
-real, signed `/Applications/Conn.app`. Use it for everyday work, and `dev-hot.sh` only while you
+real, signed `/Applications/Conn Dev.app`, beside the release `Conn.app` that Orbit installs. Use it for everyday work, and `dev-hot.sh` only while you
 hot-patch UI.
 
-- `dev-hot.sh` starts the app through `target/dx/.../ConnApp.app`, a symlink to
-  `/Applications/Conn.app`. macOS then logs `sandbox_extension_issue_file_to_process` failures and
+- `dev-hot.sh` starts the app through `target/dx/.../Conn.app`, a symlink to
+  `/Applications/Conn Dev.app`. macOS then logs `sandbox_extension_issue_file_to_process` failures and
   Chromium's signature check fails with -67030 (`errSecCSInfoPlistFailed`). `dev-daily.sh` installs
-  a real folder and runs the binary from its real path. No migration step is needed:
-  `/Applications/Conn.app` is already a real folder, and the link in `target/dx` only points at
-  it. `dev-daily.sh` refuses a destination that is itself a symlink.
+  a real folder and runs the binary from its real path. `dev-daily.sh` refuses a destination that is itself a symlink.
 - At the `dev` profile's opt-level 0, `conn-app` has a `__eh_frame` of about 34 MiB. Apple's arm64
   unwinder addresses that section with 24 bits, so frames past 16 MiB cannot unwind and
   `catch_unwind` fails. `dev-daily` uses opt-level 1, which gave 13.6 MiB on 2026-12-03. The
@@ -39,22 +37,24 @@ scripts/dev-daily.sh --run    # the same, then runs the app in the foreground
 CONN_APP_DEST=/tmp/ConnDailyTest.app scripts/dev-daily.sh   # try it without touching the installed app
 ```
 
-The bundle holds `conn-app`, `conn-browser-panel` and `conn-database-helper`, so the browser and
+The bundle holds `conn` (the `conn-app` crate's binary), `conn-browser-panel` and `conn-database-helper`, so the browser and
 Database panels work when the app starts from the Dock, and it declares the `orbit-dev://` and
 `conn-dev://` URL schemes. An ordinary install claims no scheme, so it never takes the production
-`orbit://` or `conn://` from the installed Commander. Set
+`orbit://` or `conn://` from the installed `Conn.app`. Set
 `CONN_URL_SCHEMES="orbit conn orbit-dev conn-dev"` to declare other schemes as well; the install
 then makes the app their default handler, so `orbit://` and `conn://` links no longer open an
 older app such as Conn Legacy (`CONN_CLAIM_URL_SCHEMES=0` only declares them). The two helpers are members of the Conn shared workspace only, so they build there with the
 `dev-daily` profile in the `conn/Cargo.toml`. The script replaces what is at the destination only when its `Info.plist` states the
-bundle id `com.nckrtl.conn.dev`. A relative `CARGO_TARGET_DIR` is read against `apps/gpui`.
+bundle id `dev.hardimpact.conn.dev`. A relative `CARGO_TARGET_DIR` is read against `apps/gpui`.
 
 The bundle is built, signed and verified beside the destination and exchanged with it in one
 atomic rename, so a failed run leaves the installed app as it was. An app that is running keeps
 its old binary but loses its old bundle folder; restart it. `scripts/test-dev-daily.sh` checks
 the script in a scratch tree.
 
-`dev-hot.sh` and `dev-daily.sh` both own `/Applications/Conn.app`, so run one at a time.
+`dev-hot.sh` and `dev-daily.sh` both own `/Applications/Conn Dev.app`, so run one at a time.
+Both used to install at `/Applications/Conn.app`. Orbit refuses to install the release app over such
+a leftover development bundle: move it away once.
 `dev-hot.sh` builds into the installed bundle through its link and replaces the daily build in
 place. Run `dev-daily.sh` again afterwards to put the daily build back.
 
@@ -81,7 +81,7 @@ Connected Apps XPC service answers such a development-signed bundle only from a 
 and a production Vault requires Hardened Runtime with Developer ID, so a dev bundle shows Vault as
 unavailable there. Conn decides which Vault it trusts from its own signature, not from the Cargo
 profile: every bundle without Hardened Runtime (`debug`, `release`, `dev-daily`, `dx`) also trusts
-a development-signed Debug Vault, and only the notarized `com.nckrtl.conn` release pins production
+a development-signed Debug Vault, and only the notarized `dev.hardimpact.conn` release pins production
 Vault alone. Commander never falls back to another transport. Because Orbit's `macos.app_sign` signing contract rejects any input containing
 `Contents/_CodeSignature`, use the explicit unsigned release mode to assemble a release input for
 remote signing:
@@ -99,8 +99,8 @@ scripts/bundle-app.sh release --unsigned \
 - Requires the `release` profile (`conn-app` built first), an approved semantic version
   (`--version`), and an exact 40-character lowercase hex Git SHA (`--commit`); refuses `--install`,
   `CONN_INSTALL_APPLICATIONS=1`, and any non-release `CONN_BUNDLE_ID`.
-- Writes `CFBundleIdentifier=com.nckrtl.conn`, `CFBundleName=Commander`, `CFBundleDisplayName=Commander`,
-  `CFBundleExecutable=conn-app`, `CFBundleShortVersionString=<version>`,
+- Writes `CFBundleIdentifier=dev.hardimpact.conn`, `CFBundleName=Conn`, `CFBundleDisplayName=Conn`,
+  `CFBundleExecutable=conn`, `CFBundleShortVersionString=<version>`,
   `OrbitSourceCommit=<commit>`, and URL schemes `orbit` and `conn` in canonical XML1 `Contents/Info.plist`.
 - Builds and requires both approved helpers (`conn-browser-panel`, `conn-database-helper`) with
   `--locked --release`. It ships no web panels: Orbit hosts them.

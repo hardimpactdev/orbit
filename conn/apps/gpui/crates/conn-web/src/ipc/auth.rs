@@ -14,7 +14,7 @@
 //!      with a valid ad-hoc signature of an exact identifier. They use their own socket namespace
 //!      ([`super::default_socket_dir`]), so they never meet a release host.
 //! 4. `SecCodeCheckValidity` compares the running peer with its executable on disk, so it refuses
-//!    an older Commander still running after `/Applications/Commander.app` was replaced. When it
+//!    an older Commander still running after `/Applications/Conn.app` was replaced. When it
 //!    refuses a peer, the same requirement is checked once more against what the kernel says the
 //!    peer runs (`csops_audittoken`: status flags, validation category, Team ID, identifier and
 //!    code directory hash; [`evaluate_csops_facts`]). Anything missing or different fails closed
@@ -31,9 +31,9 @@ pub const TEAM_ID: &str = crate::official::TRUSTED_TEAM_ID;
 /// Signing identifier of Commander (`Conn.app`).
 pub const COMMANDER_SIGNING_ID: &str = crate::official::OFFICIAL_BUNDLE_ID;
 /// Signing identifier of the persistent CEF host executable.
-pub const CEF_HOST_SIGNING_ID: &str = "com.nckrtl.conn.cef-host";
+pub const CEF_HOST_SIGNING_ID: &str = "dev.hardimpact.conn.cef-host";
 /// Signing identifier of the persistent web-panel service executable (`conn-panel-service`).
-pub const PANEL_SERVICE_SIGNING_ID: &str = "com.nckrtl.conn.panel-service";
+pub const PANEL_SERVICE_SIGNING_ID: &str = "dev.hardimpact.conn.panel-service";
 
 /// Developer ID CA intermediate marker (`1.2.840.113635.100.6.2.6`).
 const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
@@ -437,7 +437,7 @@ fn check_developer_id(
 /// what the kernel says the peer runs ([`CsopsFacts`], [`evaluate_csops_facts`]).
 ///
 /// `SecCodeCheckValidity` checks a running process against its executable on disk. When
-/// `/Applications/Commander.app` is replaced while an older Commander runs, that check fails
+/// `/Applications/Conn.app` is replaced while an older Commander runs, that check fails
 /// for the older process although the code it runs is exactly as signed: the kernel validated
 /// every page it ran against its own code directory, and knows its status, validation category,
 /// Team ID, identifier and code directory hash. Those decide here, failing closed on anything
@@ -890,7 +890,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(
             text,
-            "identifier \"com.nckrtl.conn.cef-host\" and anchor apple generic \
+            "identifier \"dev.hardimpact.conn.cef-host\" and anchor apple generic \
              and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
              and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
              and certificate leaf[subject.OU] = \"9SVJ4SYB9B\"",
@@ -900,7 +900,7 @@ mod tests {
             .requirement_text()
             .unwrap_or_default();
         assert!(
-            commander.starts_with("identifier \"com.nckrtl.conn\" and"),
+            commander.starts_with("identifier \"dev.hardimpact.conn\" and"),
             "Commander requirement pins its exact identifier: {commander}"
         );
     }
@@ -1141,10 +1141,10 @@ mod tests {
         }
         for identity in [
             "",
-            "com.nckrtl.conn",
-            "com.nckrtl.conn.cef-host.helper",
-            "com.nckrtl.conn.cef-renderer",
-            "com.nckrtl.conn.cef-hos",
+            "dev.hardimpact.conn",
+            "dev.hardimpact.conn.cef-host.helper",
+            "dev.hardimpact.conn.cef-renderer",
+            "dev.hardimpact.conn.cef-hos",
             "COM.NCKRTL.CONN.CEF-HOST",
         ] {
             assert_eq!(
@@ -1192,15 +1192,15 @@ mod tests {
             status: Some(CS_VALID | CS_ADHOC),
             validation_category: Some(10),
             cdhash: Some([1; CDHASH_LEN]),
-            identity: Some("com.nckrtl.conn".to_owned()),
+            identity: Some("dev.hardimpact.conn".to_owned()),
             team_id: None,
         };
         let requirement = PeerRequirement::AdHocIdentifier {
-            identifier: "com.nckrtl.conn".to_owned(),
+            identifier: "dev.hardimpact.conn".to_owned(),
         };
         assert_eq!(evaluate_csops_facts(&ad_hoc, &requirement), Ok(()));
         let other = PeerRequirement::AdHocIdentifier {
-            identifier: "com.nckrtl.conn.cef-host".to_owned(),
+            identifier: "dev.hardimpact.conn.cef-host".to_owned(),
         };
         assert_eq!(evaluate_csops_facts(&ad_hoc, &other), Err(R::Identity));
         let mut invalid = ad_hoc.clone();
@@ -1233,16 +1233,19 @@ mod tests {
             bytes.extend_from_slice(payload);
             bytes
         }
-        let id = b"com.nckrtl.conn\0";
+        let id = b"dev.hardimpact.conn\0";
         let exact = u32::try_from(8 + id.len()).expect("length");
         assert_eq!(
             parse_cs_blob(&blob(exact, id)).as_deref(),
-            Some("com.nckrtl.conn")
+            Some("dev.hardimpact.conn")
         );
         // Room left over in the buffer after the blob.
         let mut padded = blob(exact, id);
         padded.extend_from_slice(&[0; 64]);
-        assert_eq!(parse_cs_blob(&padded).as_deref(), Some("com.nckrtl.conn"));
+        assert_eq!(
+            parse_cs_blob(&padded).as_deref(),
+            Some("dev.hardimpact.conn")
+        );
         // A length past what was read: truncated.
         assert_eq!(parse_cs_blob(&blob(exact + 1, id)), None);
         assert_eq!(parse_cs_blob(&blob(4096, id)), None);
@@ -1444,7 +1447,7 @@ mod tests {
         assert_eq!(evaluate_csops_facts(&before, &ad_hoc), Ok(()));
         assert!(
             evaluate_csops_facts(&before, &commander).is_err(),
-            "an ad-hoc com.nckrtl.conn is never the Developer ID Commander"
+            "an ad-hoc dev.hardimpact.conn is never the Developer ID Commander"
         );
         let peer = authenticate(stream.as_fd(), &ad_hoc).expect("before the swap");
         assert_eq!(

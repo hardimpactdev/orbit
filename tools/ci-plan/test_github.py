@@ -821,7 +821,7 @@ class GitHubTests(unittest.TestCase):
                      ".github/workflows/conn-server-checks.yml", ".github/workflows/conn-server-ci.yml",
                      ".github/workflows/conn-checks.yml", "tools/ci-plan", "monorepo"):
             self.assertIn(name, github.TRUSTED)
-        # Commander.app ships no panels, so no panel list is a selector input any more.
+        # Conn.app ships no panels, so no panel list is a selector input any more.
         self.assertNotIn("conn/apps/gpui/panels/bundled-panels.txt", github.TRUSTED)
 
     def test_proofs_from_before_a_trusted_input_existed_on_main_never_count(self):

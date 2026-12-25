@@ -180,7 +180,7 @@ impl ConnApp {
             .collect()
     }
 
-    /// Handles a `conn://` or `t3code://` deep link URL.
+    /// Handles a `conn://` or `orbit://` deep link URL.
     pub(crate) fn handle_deep_link(&mut self, raw_url: &str, cx: &mut Context<'_, Self>) -> bool {
         use conn_desktop::control::{DeepLink, match_workspace, parse_deep_link};
         let Some(link) = parse_deep_link(raw_url) else {

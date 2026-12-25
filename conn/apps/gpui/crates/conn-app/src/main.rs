@@ -227,6 +227,9 @@ fn main() {
     {
         conn_client::perf::set_process_start(started);
     }
+    if update_check::answers_only_development_links() {
+        conn_desktop::control::copy_development_links();
+    }
     let (url_tx, url_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     for arg in std::env::args().skip(1) {
         if conn_desktop::control::parse_deep_link(&arg).is_some() {
@@ -310,7 +313,7 @@ fn main() {
                 window_bounds: Some(window_bounds),
                 display_id,
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Commander".into()),
+                    title: Some("Conn".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(
                         px(MACOS_TRAFFIC_LIGHT_X_PX),

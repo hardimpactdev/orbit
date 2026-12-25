@@ -44,7 +44,7 @@ When a thread builds or tests iOS or Android apps — including from a **Linux O
 
 Conn supports three extensibility paths for side panels:
 
-1. **Conn's own Bun web panels (`apps/gpui/panels/`):** `api`, `mcp`, `linked-items` and `pull-request`, each pinned to its Bun version and checked on its own (scaffold new ones from `tools/panel-starter/`). `Commander.app` ships none of them; the Hub panel registry serves each, and their ids stay reserved against local add-ons. Orbit tasks live in Mission Control, the profile's `orbit` panel.
+1. **Conn's own Bun web panels (`apps/gpui/panels/`):** `api`, `mcp`, `linked-items` and `pull-request`, each pinned to its Bun version and checked on its own (scaffold new ones from `tools/panel-starter/`). `Conn.app` ships none of them; the Hub panel registry serves each, and their ids stay reserved against local add-ons. Orbit tasks live in Mission Control, the profile's `orbit` panel.
 2. **Orbit-hosted profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 panels). Agents interact with installed web-panel add-ons through:
    - `panel_list_tools` — inspects panel IDs, backing Orbit projects, active/default routes, and live JSON tool schemas without stealing focus.
    - `panel_call_tool` — focuses the panel and executes one of its declared tools live.

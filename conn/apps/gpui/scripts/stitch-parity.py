@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stitches side-by-side `Desktop design lab | Commander Dev.app` parity comparison PNGs.
+"""Stitches side-by-side `Desktop design lab | Conn Dev.app` parity comparison PNGs.
 
 Uses macOS AppKit via `/usr/bin/swift` so zero third-party Python imaging
 packages are required on the host or inside `nick-vm`.

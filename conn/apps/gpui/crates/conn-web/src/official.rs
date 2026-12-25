@@ -1,7 +1,7 @@
 //! Official signed Commander bundle detection, Developer ID signature verification, the nested
 //! CEF host check and the per-channel CEF paths.
 //!
-//! Official release builds of Commander (`Commander.app`) download a separate,
+//! Official release builds of Commander (`Conn.app`) download a separate,
 //! CEF-versioned signed runtime ZIP from GitHub Releases once per pinned CEF
 //! version and architecture, extract it safely into a user-private cache with
 //! a separate `Conn Web.bundle`, verify all nested Developer ID signatures and
@@ -9,10 +9,10 @@
 //! Commander upgrades and offline launches without ad-hoc mutation, fallback,
 //! or environment variable overrides. That download, extraction and cache live in
 //! `official::cache` and need the `cef` feature; detection, signature checks, the nested
-//! `Commander CEF Host.app` check and [`AppChannel`] paths do not.
+//! `Conn CEF Host.app` check and [`AppChannel`] paths do not.
 //!
 //! The nested CEF host sits at
-//! `Commander.app/Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host`, beside
+//! `Conn.app/Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-host`, beside
 //! its own `conn-cef-helper` and `conn-cef-renderer` (the layout the signing workflow accepts).
 
 #[cfg(feature = "cef")]
@@ -40,17 +40,17 @@ const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 const DEVELOPER_ID_APPLICATION_OID: &str = "1.2.840.113635.100.6.1.13";
 
 /// Official Commander production bundle identifier.
-pub(crate) const OFFICIAL_BUNDLE_ID: &str = "com.nckrtl.conn";
+pub(crate) const OFFICIAL_BUNDLE_ID: &str = "dev.hardimpact.conn";
 
-/// Bundle identifier of the nested `Commander CEF Host.app`.
-pub const OFFICIAL_CEF_HOST_BUNDLE_ID: &str = "com.nckrtl.conn.cef-host";
+/// Bundle identifier of the nested `Conn CEF Host.app`.
+pub const OFFICIAL_CEF_HOST_BUNDLE_ID: &str = "dev.hardimpact.conn.cef-host";
 /// Code-signing identifier of the nested host bundle and its `conn-cef-host` main executable.
-pub const OFFICIAL_HOST_SIGNING_ID: &str = "com.nckrtl.conn.cef-host";
-/// Main executable of the nested host, in `Commander CEF Host.app/Contents/MacOS/`.
+pub const OFFICIAL_HOST_SIGNING_ID: &str = "dev.hardimpact.conn.cef-host";
+/// Main executable of the nested host, in `Conn CEF Host.app/Contents/MacOS/`.
 pub const OFFICIAL_HOST_BIN_NAME: &str = "conn-cef-host";
 /// Directory name of the nested host bundle inside Commander's `Contents/Helpers/`.
-pub const OFFICIAL_CEF_HOST_APP_NAME: &str = "Commander CEF Host.app";
-/// Commander's directory for nested helper apps, relative to `Commander.app/Contents/`.
+pub const OFFICIAL_CEF_HOST_APP_NAME: &str = "Conn CEF Host.app";
+/// Commander's directory for nested helper apps, relative to `Conn.app/Contents/`.
 const HELPERS_DIR_NAME: &str = "Helpers";
 
 /// Directory under the release CEF root where Commander stages the host it launches.
@@ -69,9 +69,9 @@ pub(crate) const OFFICIAL_HELPER_BIN_NAME: &str = "conn-cef-helper";
 pub(crate) const OFFICIAL_RENDERER_BIN_NAME: &str = "conn-cef-renderer";
 
 /// Code-signing identifier for `Contents/MacOS/conn-cef-helper`.
-pub(crate) const OFFICIAL_HELPER_SIGNING_ID: &str = "com.nckrtl.conn.cef-helper";
+pub(crate) const OFFICIAL_HELPER_SIGNING_ID: &str = "dev.hardimpact.conn.cef-helper";
 /// Code-signing identifier for `Contents/MacOS/conn-cef-renderer`.
-pub(crate) const OFFICIAL_RENDERER_SIGNING_ID: &str = "com.nckrtl.conn.cef-renderer";
+pub(crate) const OFFICIAL_RENDERER_SIGNING_ID: &str = "dev.hardimpact.conn.cef-renderer";
 
 /// Sole permitted entitlement on `conn-cef-renderer`.
 const ALLOW_JIT_ENTITLEMENT: &str = "com.apple.security.cs.allow-jit";
@@ -138,9 +138,9 @@ pub(crate) enum RuntimeMode {
 /// Which official bundle the running executable belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OfficialBundle {
-    /// `Commander.app` itself (`com.nckrtl.conn`).
+    /// `Conn.app` itself (`dev.hardimpact.conn`).
     Commander,
-    /// `Commander.app/Contents/Helpers/Commander CEF Host.app` (`com.nckrtl.conn.cef-host`).
+    /// `Conn.app/Contents/Helpers/Conn CEF Host.app` (`dev.hardimpact.conn.cef-host`).
     CefHost,
 }
 
@@ -342,14 +342,14 @@ pub(crate) fn resolve_current_runtime_mode() -> Result<RuntimeMode, WebError> {
 
 /// Resolves official vs dev runtime mode for `exe_path`.
 ///
-/// Two official bundle shapes are accepted: `Commander.app` itself (`com.nckrtl.conn`) and its
-/// nested `Commander.app/Contents/Helpers/Commander CEF Host.app` (`com.nckrtl.conn.cef-host`),
+/// Two official bundle shapes are accepted: `Conn.app` itself (`dev.hardimpact.conn`) and its
+/// nested `Conn.app/Contents/Helpers/Conn CEF Host.app` (`dev.hardimpact.conn.cef-host`),
 /// each with a non-empty `OrbitSourceCommit` and valid `OrbitCef*` pins. Any other bundle that
 /// carries an official marker fails closed. This only reads the nested host's own `Info.plist`;
 /// Commander checks that it matches its own with [`verify_official_cef_host`].
 ///
 /// A third place is allowed for the host: the staged copy Commander launches,
-/// `<official CEF root>/host-staged/Commander CEF Host.app` ([`AppChannel::staged_host_dir`]),
+/// `<official CEF root>/host-staged/Conn CEF Host.app` ([`AppChannel::staged_host_dir`]),
 /// and no other path.
 pub(crate) fn resolve_runtime_mode_for_exe(
     exe_path: &Path,
@@ -368,7 +368,7 @@ fn production_staged_root() -> Option<PathBuf> {
 }
 
 /// [`resolve_runtime_mode_for_exe`] with the one allowed staging directory injected: a host
-/// bundle at exactly `<staged_root>/Commander CEF Host.app` is the CEF host too.
+/// bundle at exactly `<staged_root>/Conn CEF Host.app` is the CEF host too.
 pub(crate) fn resolve_runtime_mode_for_exe_in(
     exe_path: &Path,
     compiled_official: bool,
@@ -423,8 +423,8 @@ pub(crate) fn resolve_runtime_mode_for_exe_in(
     let has_source_commit = dict.contains_key(PLIST_KEY_SOURCE_COMMIT);
     let has_any_cef_key = dict.keys().any(|k| k.starts_with(PLIST_KEY_CEF_PREFIX));
 
-    // Do NOT trigger official mode on `CFBundleIdentifier == "com.nckrtl.conn"` alone:
-    // local `scripts/bundle-app.sh release [--install]` also uses `com.nckrtl.conn` without
+    // Do NOT trigger official mode on `CFBundleIdentifier == "dev.hardimpact.conn"` alone:
+    // local `scripts/bundle-app.sh release [--install]` also uses `dev.hardimpact.conn` without
     // `OrbitSourceCommit`, `OrbitCef*` pins, staged CEF helpers, or `CONN_WEB_OFFICIAL_RELEASE=1`.
     // Official release builds always carry the compile-time marker (`compiled_official`) AND/OR
     // release assembly markers (`OrbitSourceCommit`, `OrbitCef*`, staged CEF helpers).
@@ -439,7 +439,7 @@ pub(crate) fn resolve_runtime_mode_for_exe_in(
     }
 
     // The bundle's place decides which identifier it must declare: the host only at
-    // `<outer>.app/Contents/Helpers/Commander CEF Host.app` or at the one staged path,
+    // `<outer>.app/Contents/Helpers/Conn CEF Host.app` or at the one staged path,
     // Commander anywhere else.
     let bundle = if is_nested_cef_host_bundle(&app_bundle_dir)
         || is_staged_cef_host_bundle(&app_bundle_dir, staged_root)
@@ -544,7 +544,7 @@ fn enclosing_app_bundle(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((app_dir.to_path_buf(), macos_dir.to_path_buf()))
 }
 
-/// Whether `app_dir` is exactly `<staged_root>/Commander CEF Host.app` (compared lexically, so
+/// Whether `app_dir` is exactly `<staged_root>/Conn CEF Host.app` (compared lexically, so
 /// no other spelling of a path is accepted).
 fn is_staged_cef_host_bundle(app_dir: &Path, staged_root: Option<&Path>) -> bool {
     staged_root.is_some_and(|root| {
@@ -552,7 +552,7 @@ fn is_staged_cef_host_bundle(app_dir: &Path, staged_root: Option<&Path>) -> bool
     })
 }
 
-/// Whether `app_dir` is `<outer>.app/Contents/Helpers/Commander CEF Host.app`, by path shape.
+/// Whether `app_dir` is `<outer>.app/Contents/Helpers/Conn CEF Host.app`, by path shape.
 fn is_nested_cef_host_bundle(app_dir: &Path) -> bool {
     let name_is = |path: Option<&Path>, expected: &str| {
         path.and_then(Path::file_name).and_then(|n| n.to_str()) == Some(expected)
@@ -739,7 +739,7 @@ impl AppChannel {
 
     /// The channel of the Commander executable at `exe`: [`AppChannel::Release`] for an official
     /// bundle (its markers and pins verified), [`AppChannel::Dev`] for a development build (an
-    /// unbundled binary, a `.dev` bundle, or a marker-free `com.nckrtl.conn` bundle).
+    /// unbundled binary, a `.dev` bundle, or a marker-free `dev.hardimpact.conn` bundle).
     ///
     /// # Errors
     ///
@@ -839,7 +839,7 @@ impl AppChannel {
         }
     }
 
-    /// Where Commander stages the `Commander CEF Host.app` it launches, reading the process
+    /// Where Commander stages the `Conn CEF Host.app` it launches, reading the process
     /// environment.
     ///
     /// # Errors
@@ -872,13 +872,13 @@ impl AppChannel {
         self.socket_dir_in(&std::env::temp_dir())
     }
 
-    /// The CEF host socket directory under `temp_dir`: `com.nckrtl.conn.cef-host` for Release,
-    /// `com.nckrtl.conn.cef-host.dev` for Dev (the names `ipc::default_socket_dir` uses).
+    /// The CEF host socket directory under `temp_dir`: `dev.hardimpact.conn.cef-host` for Release,
+    /// `dev.hardimpact.conn.cef-host.dev` for Dev (the names `ipc::default_socket_dir` uses).
     #[must_use]
     pub fn socket_dir_in(self, temp_dir: &Path) -> PathBuf {
         temp_dir.join(match self {
-            Self::Release => "com.nckrtl.conn.cef-host",
-            Self::Dev => "com.nckrtl.conn.cef-host.dev",
+            Self::Release => "dev.hardimpact.conn.cef-host",
+            Self::Dev => "dev.hardimpact.conn.cef-host.dev",
         })
     }
 }
@@ -1421,7 +1421,7 @@ pub const OFFICIAL_PANEL_SERVICE_BIN_NAME: &str = "conn-panel-service";
 /// Code-signing identifier of `Contents/MacOS/conn-panel-service` (zero entitlements).
 pub const OFFICIAL_PANEL_SERVICE_SIGNING_ID: &str = crate::ipc::PANEL_SERVICE_SIGNING_ID;
 
-/// What Commander's own `Contents/MacOS` may hold: `conn-app` (required) and these.
+/// What Commander's own `Contents/MacOS` may hold: `conn` (required) and these.
 /// `conn-panel-service` is optional, so an older bundle without it stays valid (rollback).
 const COMMANDER_MACOS_OPTIONAL_ENTRIES: &[&str] = &[
     "conn-browser-panel",
@@ -1447,10 +1447,10 @@ pub enum OfficialPanelService {
 
 /// Verifies the panel service of the official Commander bundle that `commander_exe` runs from.
 ///
-/// Commander's `Contents/MacOS` must hold `conn-app` and nothing beyond `conn-browser-panel`,
+/// Commander's `Contents/MacOS` must hold `conn` and nothing beyond `conn-browser-panel`,
 /// `conn-database-helper` and `conn-panel-service`. When `conn-panel-service` is there it must
 /// be a regular, non-symlinked file with one link, that group and others can't write, signed by
-/// Developer ID team `9SVJ4SYB9B` as `com.nckrtl.conn.panel-service`, with hardened runtime and
+/// Developer ID team `9SVJ4SYB9B` as `dev.hardimpact.conn.panel-service`, with hardened runtime and
 /// no entitlements at all.
 ///
 /// # Errors
@@ -1512,7 +1512,7 @@ fn check_commander_macos_entries(macos_dir: &Path) -> Result<bool, WebError> {
     for entry in fs::read_dir(macos_dir)? {
         let name = entry?.file_name();
         let name = name.to_str().unwrap_or_default();
-        if name == "conn-app" {
+        if name == "conn" {
             has_app = true;
         } else if name == OFFICIAL_PANEL_SERVICE_BIN_NAME {
             has_service = true;
@@ -1525,7 +1525,7 @@ fn check_commander_macos_entries(macos_dir: &Path) -> Result<bool, WebError> {
     }
     if !has_app {
         return Err(WebError::Integrity(format!(
-            "{} holds no conn-app",
+            "{} holds no conn",
             macos_dir.display()
         )));
     }
@@ -1533,13 +1533,13 @@ fn check_commander_macos_entries(macos_dir: &Path) -> Result<bool, WebError> {
 }
 
 // ---------------------------------------------------------------------------
-// Nested `Commander CEF Host.app`
+// Nested `Conn CEF Host.app`
 // ---------------------------------------------------------------------------
 
-/// A verified nested `Commander.app/Contents/Helpers/Commander CEF Host.app`.
+/// A verified nested `Conn.app/Contents/Helpers/Conn CEF Host.app`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OfficialCefHost {
-    /// `Commander.app/Contents/Helpers/Commander CEF Host.app`.
+    /// `Conn.app/Contents/Helpers/Conn CEF Host.app`.
     pub app_bundle_dir: PathBuf,
     /// `.../Contents/MacOS/conn-cef-host`, the executable to launch.
     pub host_exe: PathBuf,
@@ -1560,10 +1560,10 @@ pub struct OfficialCefHost {
 /// Returns `Ok(None)` when `commander_exe` runs in development mode (no official markers), where
 /// Commander uses an unbundled development `conn-cef-host`. For an official Commander it checks:
 ///
-/// - `Contents/Helpers/Commander CEF Host.app`, its `Contents` and `Contents/MacOS` are real
+/// - `Contents/Helpers/Conn CEF Host.app`, its `Contents` and `Contents/MacOS` are real
 ///   directories that group and others can't write, and `Contents/MacOS` holds exactly
 ///   `conn-cef-host`, `conn-cef-helper` and `conn-cef-renderer`;
-/// - the host's `Info.plist` declares `com.nckrtl.conn.cef-host`, and its `OrbitSourceCommit` and
+/// - the host's `Info.plist` declares `dev.hardimpact.conn.cef-host`, and its `OrbitSourceCommit` and
 ///   `OrbitCef*` values equal Commander's;
 /// - each binary is a regular, non-symlinked, non-hardlinked file that group and others can't
 ///   write, signed by Developer ID team `9SVJ4SYB9B` with its designated requirement, hardened
@@ -1687,10 +1687,10 @@ fn require_host_runtime_mode(
     Ok(())
 }
 
-/// Verifies what a `Commander CEF Host.app` holds, wherever it is (a candidate being staged under
+/// Verifies what a `Conn CEF Host.app` holds, wherever it is (a candidate being staged under
 /// `.stage-*` too; its path is never trusted from this check): real directories group and others
 /// can't write, exactly the three executables, a single-link `Info.plist` declaring
-/// `com.nckrtl.conn.cef-host` with Commander's `OrbitSourceCommit` and `OrbitCef*` values, and
+/// `dev.hardimpact.conn.cef-host` with Commander's `OrbitSourceCommit` and `OrbitCef*` values, and
 /// independent signature and entitlement checks of `conn-cef-host` (the bundle),
 /// `conn-cef-helper` and `conn-cef-renderer`.
 fn verify_cef_host_bundle_contents(
@@ -1816,7 +1816,7 @@ pub(crate) fn verify_cef_host_candidate(
     Ok(host)
 }
 
-/// Verifies the staged host at its final path, `<staged_root>/Commander CEF Host.app`, right
+/// Verifies the staged host at its final path, `<staged_root>/Conn CEF Host.app`, right
 /// before it is launched: `staged_root` passes the staging directory checks
 /// ([`check_staging_dir`]), the host's own runtime mode resolves it as the CEF host at exactly
 /// that allowed path, its contents verify, and it is exactly the pinned host.
@@ -2185,7 +2185,7 @@ pub(crate) mod tests {
         let valid_sha = "a".repeat(64);
 
         // 1. Unbundled dev binary -> Dev mode.
-        let unbundled = tmp.path().join("conn-app");
+        let unbundled = tmp.path().join("conn");
         fs::write(&unbundled, b"bin")?;
         assert_eq!(
             resolve_runtime_mode_for_exe(&unbundled, false, ZipBounds::PRODUCTION)?,
@@ -2198,22 +2198,16 @@ pub(crate) mod tests {
             "compiled official binary outside .app must fail closed without dev fallback"
         );
 
-        // 2. Dev .app bundle (com.nckrtl.conn.dev, no OrbitSourceCommit/OrbitCef*) -> Dev mode.
+        // 2. Dev .app bundle (dev.hardimpact.conn.dev, no OrbitSourceCommit/OrbitCef*) -> Dev mode.
         let dev_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn.dev</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn.dev</string>
 </dict></plist>"#;
-        let dev_exe = write_app_bundle(
-            tmp.path(),
-            "ConnDev.app",
-            "conn-app",
-            Some(dev_plist),
-            false,
-        );
+        let dev_exe = write_app_bundle(tmp.path(), "ConnDev.app", "conn", Some(dev_plist), false);
         assert_eq!(
             resolve_runtime_mode_for_exe(&dev_exe, false, ZipBounds::PRODUCTION)?,
             RuntimeMode::Dev,
-            "dev bundle com.nckrtl.conn.dev must stay isolated in dev mode"
+            "dev bundle dev.hardimpact.conn.dev must stay isolated in dev mode"
         );
         // Same dev bundle if binary was compiled with CONN_WEB_OFFICIAL_RELEASE=1 -> fails closed!
         assert!(
@@ -2224,31 +2218,25 @@ pub(crate) mod tests {
         // 3. Official bundle with valid metadata -> Official mode.
         let prod_plist =
             official_info_plist(OFFICIAL_BUNDLE_ID, CEF_VERSION, &valid_sha, 150_000_000);
-        let prod_exe = write_app_bundle(
-            tmp.path(),
-            "Commander.app",
-            "conn-app",
-            Some(&prod_plist),
-            true,
-        );
+        let prod_exe = write_app_bundle(tmp.path(), "Conn.app", "conn", Some(&prod_plist), true);
         let mode = resolve_runtime_mode_for_exe(&prod_exe, false, ZipBounds::PRODUCTION)?;
         assert!(
             matches!(mode, RuntimeMode::Official(_)),
             "official bundle must enter Official mode"
         );
 
-        // 4. Local `scripts/bundle-app.sh release [--install]` shape: uses `com.nckrtl.conn`
+        // 4. Local `scripts/bundle-app.sh release [--install]` shape: uses `dev.hardimpact.conn`
         //    WITHOUT `OrbitSourceCommit`, `OrbitCef*` pins, staged CEF helpers, or
         //    `CONN_WEB_OFFICIAL_RELEASE=1` -> must stay functional in Dev mode!
         let local_release_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
 </dict></plist>"#;
         let local_release_exe = write_app_bundle(
             tmp.path(),
             "LocalRelease.app",
-            "conn-app",
+            "conn",
             Some(local_release_plist),
             false,
         );
@@ -2267,13 +2255,13 @@ pub(crate) mod tests {
         //     must fail closed even without compiled_official.
         let commit_only_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
   <key>OrbitSourceCommit</key><string>0123456789abcdef0123456789abcdef01234567</string>
 </dict></plist>"#;
         let commit_only_exe = write_app_bundle(
             tmp.path(),
             "CommitOnly.app",
-            "conn-app",
+            "conn",
             Some(commit_only_plist),
             false,
         );
@@ -2287,7 +2275,7 @@ pub(crate) mod tests {
         let staged_helpers_no_pins_exe = write_app_bundle(
             tmp.path(),
             "StagedHelpersNoPins.app",
-            "conn-app",
+            "conn",
             Some(local_release_plist),
             true,
         );
@@ -2301,7 +2289,7 @@ pub(crate) mod tests {
         let bad_type_plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
   <key>OrbitCefVersion</key><string>{CEF_VERSION}</string>
   <key>OrbitCefArchiveSha256</key><string>{valid_sha}</string>
   <key>OrbitCefArchiveBytes</key><string>150000000</string>
@@ -2310,7 +2298,7 @@ pub(crate) mod tests {
         let bad_type_exe = write_app_bundle(
             tmp.path(),
             "BadType.app",
-            "conn-app",
+            "conn",
             Some(&bad_type_plist),
             false,
         );
@@ -2323,7 +2311,7 @@ pub(crate) mod tests {
         let corrupt_exe = write_app_bundle(
             tmp.path(),
             "Corrupt.app",
-            "conn-app",
+            "conn",
             Some("not valid xml"),
             false,
         );
@@ -2335,7 +2323,7 @@ pub(crate) mod tests {
         // 7. Standalone helper binary always requires official metadata.
         let helper_exe = tmp
             .path()
-            .join("Commander.app")
+            .join("Conn.app")
             .join("Contents")
             .join("MacOS")
             .join(OFFICIAL_HELPER_BIN_NAME);
@@ -2363,7 +2351,7 @@ pub(crate) mod tests {
             "conn-cef-renderer maps to Renderer role"
         );
         assert!(
-            HelperBinaryRole::from_exe_path(Path::new("/a/Contents/MacOS/conn-app")).is_err(),
+            HelperBinaryRole::from_exe_path(Path::new("/a/Contents/MacOS/conn")).is_err(),
             "unexpected executable name must be rejected"
         );
 
@@ -2543,9 +2531,9 @@ Internal requirements count=1 size=180
         );
 
         // Designated requirement canonicalization
-        let req_expected = designated_requirement_for("com.nckrtl.conn.cef-renderer");
+        let req_expected = designated_requirement_for("dev.hardimpact.conn.cef-renderer");
         let codesign_req_out = format!(
-            "designated => anchor apple generic and identifier com.nckrtl.conn.cef-renderer and certificate 1[field.{DEVELOPER_ID_CA_OID}] /* exists */ and certificate leaf[field.{DEVELOPER_ID_APPLICATION_OID}] /* exists */ and certificate leaf[subject.OU] = \"{TRUSTED_TEAM_ID}\"\n"
+            "designated => anchor apple generic and identifier dev.hardimpact.conn.cef-renderer and certificate 1[field.{DEVELOPER_ID_CA_OID}] /* exists */ and certificate leaf[field.{DEVELOPER_ID_APPLICATION_OID}] /* exists */ and certificate leaf[subject.OU] = \"{TRUSTED_TEAM_ID}\"\n"
         );
         verify_designated_requirement(&codesign_req_out, &req_expected)?;
 
@@ -2582,7 +2570,7 @@ Internal requirements count=1 size=180
     }
 
     // -----------------------------------------------------------------------
-    // Nested `Commander CEF Host.app`
+    // Nested `Conn CEF Host.app`
     // -----------------------------------------------------------------------
 
     const ALLOW_JIT_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -2652,26 +2640,21 @@ Internal requirements count=1 size=180
         )
     }
 
-    /// Writes `<root>/Commander.app` in the nested layout and returns `conn-app`'s path.
+    /// Writes `<root>/Conn.app` in the nested layout and returns `conn`'s path.
     pub(crate) fn write_nested_commander(
         root: &Path,
         host_info_plist: &str,
     ) -> Result<PathBuf, WebError> {
-        let commander_exe = write_app_bundle(
-            root,
-            "Commander.app",
-            "conn-app",
-            Some(&commander_plist()),
-            false,
-        );
-        let helpers = root.join("Commander.app/Contents/Helpers");
+        let commander_exe =
+            write_app_bundle(root, "Conn.app", "conn", Some(&commander_plist()), false);
+        let helpers = root.join("Conn.app/Contents/Helpers");
         fs::create_dir_all(&helpers)?;
         set_unix_mode(&helpers, 0o755)?;
         write_host_bundle(&helpers.join(OFFICIAL_CEF_HOST_APP_NAME), host_info_plist)?;
         Ok(commander_exe)
     }
 
-    /// Writes a `Commander CEF Host.app` at `host_app`: its three executables and `Info.plist`.
+    /// Writes a `Conn CEF Host.app` at `host_app`: its three executables and `Info.plist`.
     pub(crate) fn write_host_bundle(
         host_app: &Path,
         host_info_plist: &str,
@@ -2714,7 +2697,7 @@ Internal requirements count=1 size=180
     }
 
     fn host_macos(root: &Path) -> PathBuf {
-        root.join("Commander.app/Contents/Helpers")
+        root.join("Conn.app/Contents/Helpers")
             .join(OFFICIAL_CEF_HOST_APP_NAME)
             .join("Contents/MacOS")
     }
@@ -2728,7 +2711,7 @@ Internal requirements count=1 size=180
 
     fn write_panel_service(root: &Path) -> Result<PathBuf, WebError> {
         let exe = root
-            .join("Commander.app/Contents/MacOS")
+            .join("Conn.app/Contents/MacOS")
             .join(OFFICIAL_PANEL_SERVICE_BIN_NAME);
         fs::write(&exe, b"service")?;
         set_unix_mode(&exe, 0o755)?;
@@ -2780,7 +2763,7 @@ Internal requirements count=1 size=180
         );
         // A development Commander verifies nothing.
         let dev = tempfile::tempdir()?;
-        let dev_exe = dev.path().join("conn-app");
+        let dev_exe = dev.path().join("conn");
         fs::write(&dev_exe, b"exe")?;
         assert_eq!(
             verify_service(&dev_exe, &MockVerifier::accepting())?,
@@ -2982,11 +2965,11 @@ Internal requirements count=1 size=180
         // A development Commander has no official host to verify.
         let dev_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
 </dict></plist>"#;
-        let dev_exe = write_app_bundle(tmp.path(), "Local.app", "conn-app", Some(dev_plist), false);
+        let dev_exe = write_app_bundle(tmp.path(), "Local.app", "conn", Some(dev_plist), false);
         assert_eq!(verify_with(&dev_exe, &verifier)?, None, "dev Commander");
-        let unbundled = tmp.path().join("conn-app");
+        let unbundled = tmp.path().join("conn");
         assert_eq!(
             verify_with(&unbundled, &verifier)?,
             None,
@@ -3022,7 +3005,7 @@ Internal requirements count=1 size=180
             (
                 "helper bundle id",
                 official_info_plist(
-                    "com.nckrtl.conn.cef-helper",
+                    "dev.hardimpact.conn.cef-helper",
                     CEF_VERSION,
                     HOST_SHA,
                     HOST_BYTES,
@@ -3229,8 +3212,8 @@ Internal requirements count=1 size=180
                 set_unix_mode(macos, 0o777)
             }),
             ("extra executable", |macos| {
-                fs::write(macos.join("conn-app"), b"extra")?;
-                set_unix_mode(&macos.join("conn-app"), 0o755)
+                fs::write(macos.join("conn"), b"extra")?;
+                set_unix_mode(&macos.join("conn"), 0o755)
             }),
             ("missing renderer", |macos| {
                 fs::remove_file(macos.join(OFFICIAL_RENDERER_BIN_NAME))?;
@@ -3253,7 +3236,7 @@ Internal requirements count=1 size=180
         let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
         let host_app = tmp
             .path()
-            .join("Commander.app/Contents/Helpers")
+            .join("Conn.app/Contents/Helpers")
             .join(OFFICIAL_CEF_HOST_APP_NAME);
         let moved = tmp.path().join("Moved Host.app");
         fs::rename(&host_app, &moved)?;
@@ -3388,12 +3371,12 @@ Internal requirements count=1 size=180
         let tmp = Path::new("/private/tmp/t");
         assert_eq!(
             AppChannel::Release.socket_dir_in(tmp),
-            tmp.join("com.nckrtl.conn.cef-host"),
+            tmp.join("dev.hardimpact.conn.cef-host"),
             "release socket dir"
         );
         assert_eq!(
             AppChannel::Dev.socket_dir_in(tmp),
-            tmp.join("com.nckrtl.conn.cef-host.dev"),
+            tmp.join("dev.hardimpact.conn.cef-host.dev"),
             "dev socket dir"
         );
         assert_eq!(
@@ -3438,8 +3421,8 @@ Internal requirements count=1 size=180
         let sha = "c".repeat(64);
         let official = write_app_bundle(
             tmp.path(),
-            "Commander.app",
-            "conn-app",
+            "Conn.app",
+            "conn",
             Some(&official_info_plist(
                 OFFICIAL_BUNDLE_ID,
                 CEF_VERSION,
@@ -3462,11 +3445,11 @@ Internal requirements count=1 size=180
         let marker_free = write_app_bundle(
             tmp.path(),
             "LocalRelease.app",
-            "conn-app",
+            "conn",
             Some(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
 </dict></plist>"#,
             ),
             false,
@@ -3478,17 +3461,17 @@ Internal requirements count=1 size=180
         let dev = write_app_bundle(
             tmp.path(),
             "ConnDev.app",
-            "conn-app",
+            "conn",
             Some(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn.dev</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn.dev</string>
 </dict></plist>"#,
             ),
             false,
         );
         assert_eq!(AppChannel::for_exe_with(&dev, false)?, AppChannel::Dev);
-        let unbundled = tmp.path().join("conn-app");
+        let unbundled = tmp.path().join("conn");
         fs::write(&unbundled, b"bin")?;
         assert_eq!(
             AppChannel::for_exe_with(&unbundled, false)?,
@@ -3505,11 +3488,11 @@ Internal requirements count=1 size=180
         let malformed = write_app_bundle(
             tmp.path(),
             "CommitOnly.app",
-            "conn-app",
+            "conn",
             Some(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
   <key>OrbitSourceCommit</key><string>0123456789abcdef0123456789abcdef01234567</string>
 </dict></plist>"#,
             ),
@@ -3529,7 +3512,7 @@ Internal requirements count=1 size=180
     }
 
     // -----------------------------------------------------------------------
-    // Staged `Commander CEF Host.app`
+    // Staged `Conn CEF Host.app`
     // -----------------------------------------------------------------------
 
     /// A private staging directory `<tmp>/cef/host-staged`.

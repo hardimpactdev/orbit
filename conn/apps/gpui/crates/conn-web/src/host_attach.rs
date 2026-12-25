@@ -5,7 +5,7 @@
 //!   that answers is authenticated before a byte of protocol is read, and classified:
 //!   - **Release** requires the command's attach requirement
 //!     ([`HostCommand::attach_requirement`]): the Developer ID requirement for
-//!     `com.nckrtl.conn.cef-host` of Commander's team under the hardened runtime, with no code
+//!     `dev.hardimpact.conn.cef-host` of Commander's team under the hardened runtime, with no code
 //!     directory hash pin. Every build stamps its commit into the host bundle's `Info.plist`, so
 //!     the hash differs between builds that are otherwise compatible; the frozen `HELLO`
 //!     (protocol version, CEF archive digest, channel) decides whether a running host is kept.
@@ -14,7 +14,7 @@
 //!     verified build ([`HostCommand::requirement`], pinned; see [`HostSession::launch`]).
 //!   - **Dev** requires the command's own requirement (same user), then *all* of: the peer's
 //!     executable (`proc_pidpath`) is exactly, canonically, the staged host
-//!     (`<stage dir>/Commander CEF Host.app/Contents/MacOS/conn-cef-host`) or the command's
+//!     (`<stage dir>/Conn CEF Host.app/Contents/MacOS/conn-cef-host`) or the command's
 //!     executable; the peer holds the expected profile's `conn-app.lock`
 //!     ([`crate::profile_lock::held_by`]: one non-blocking, no-follow open of a regular file of
 //!     this user, held, holding the peer's pid); and both the peer's running code directory hash

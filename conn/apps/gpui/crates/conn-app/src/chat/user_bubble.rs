@@ -17,7 +17,7 @@ use crate::a11y::ConnA11yExt as _;
 
 /// Fast check for whether user message text may contain an inline thread, Orbit document or
 /// file link. Thread links go by [`conn_desktop::control::find_thread_link`], so every scheme
-/// the parser reads (`conn://`, `conn-dev://`, `orbit://`, `orbit-dev://`, `t3-thread://`) counts,
+/// the parser reads (`conn://`, `conn-dev://`, `orbit://`, `orbit-dev://`) counts,
 /// in any case.
 fn may_have_inline_links(text: &str) -> bool {
     conn_desktop::control::find_thread_link(text, 0).is_some()
@@ -461,8 +461,6 @@ mod tests {
             "see orbit://thread/e/t",
             "see orbit-dev://thread/e/t",
             "see ORBIT://Thread/e/t",
-            "see t3-thread://v2/e/t",
-            "see t3-thread://v1/t",
             "see orbit://document/orbit/1",
             "see file:///tmp/a.rs",
             "see [a](b)",

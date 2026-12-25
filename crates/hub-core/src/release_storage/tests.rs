@@ -2211,7 +2211,7 @@ async fn scoped_local_prune_for_commander_never_touches_station_directories() {
                 &root,
                 cmd_op,
                 "commander",
-                "com.nckrtl.conn",
+                "dev.hardimpact.conn",
                 &commit_sha(0x10 + idx),
                 format!("PK\x03\x04commander-{idx}").as_bytes(),
                 idx,

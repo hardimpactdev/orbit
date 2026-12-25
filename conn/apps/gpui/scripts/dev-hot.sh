@@ -95,8 +95,8 @@ if [[ ! -t 0 ]]; then
 fi
 
 TEAM_ID="${CONN_APPLE_TEAM_ID:-9SVJ4SYB9B}"
-BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn.dev}"
-DEV_APP_BUNDLE="$ROOT/target/dx/conn-app/debug/macos/ConnApp.app"
+BUNDLE_ID="${CONN_BUNDLE_ID:-dev.hardimpact.conn.dev}"
+DEV_APP_BUNDLE="$ROOT/target/dx/conn/debug/macos/Conn.app"
 DEV_ENTITLEMENTS="${CONN_DEV_ENTITLEMENTS:-$ROOT/scripts/dev-entitlements.plist}"
 
 pick_signing_identity() {
@@ -136,12 +136,12 @@ export CONN_PANEL_SERVICE_BIN="$CEF_HOST_TARGET/debug/conn-panel-service"
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   # Vault Mac is App-Sandboxed and verifies the parent's code signature on disk, so in live mode
   # place the signed dev bundle in `/Applications` (matching `scripts/bundle-app.sh --install`)
-  # and point `dx`'s `ConnApp.app` staging path at it. dx names the bundle after the binary
-  # (`conn-app` -> `ConnApp`); the installed copy is `Conn.app` and the codesign wrapper
-  # names it Conn.
+  # and point `dx`'s `Conn.app` staging path at it. dx names the bundle after the binary
+  # (`conn` -> `Conn`); the installed copy is `Conn Dev.app`, never the release `Conn.app`, and
+  # the codesign wrapper names it Conn Dev.
   if [[ "$SANDBOX" == "0" ]]; then
-    INSTALL_APP="${CONN_DEV_APP_INSTALL_PATH:-/Applications/Conn.app}"
-    # Never build into another app that holds the name (the Electron Conn was `Conn.app`).
+    INSTALL_APP="${CONN_DEV_APP_INSTALL_PATH:-/Applications/Conn Dev.app}"
+    # Never build into another app that holds the name (the release app is `Conn.app`).
     # Only read the id of an app that exists: PlistBuddy prints "File Doesn't Exist, Will
     # Create…" on stdout for a missing plist, which must not count as a foreign id.
     INSTALLED_ID=""
@@ -169,7 +169,7 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
   rm -f "$DEV_APP_BUNDLE/index.html"
   export CONN_DX_SIGN_BUNDLE="$DEV_APP_BUNDLE"
   export CONN_DX_ICON="$ROOT/icons/Conn.icns"
-  export CONN_DX_APP_NAME="Commander Dev"
+  export CONN_DX_APP_NAME="Conn Dev"
   export CONN_DX_SIGN_IDENTITY="$SIGN_IDENTITY"
   export CONN_DX_BUNDLE_ID="$BUNDLE_ID"
   export PATH="$ROOT/scripts/dx-codesign:$PATH"
@@ -184,7 +184,7 @@ cd "$ROOT"
 exec "$DX_BIN" serve \
   --platform macos \
   --package conn-app \
-  --bin conn-app \
+  --bin conn \
   --features "$FEATURES" \
   --hot-patch \
   --open false \

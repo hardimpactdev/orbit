@@ -2106,7 +2106,7 @@ enum ClickTarget {
 }
 
 /// Renders plain multi-line user text while turning embedded thread links (`conn://thread/...`,
-/// `orbit://thread/...`, `t3-thread://...`), `file://...` URLs, and Markdown file/thread links into inline chips.
+/// `orbit://thread/...`), `file://...` URLs, and Markdown file/thread links into inline chips.
 pub fn render_plain_with_inline_links(
     id: &str,
     text: &str,
@@ -2138,7 +2138,7 @@ pub fn render_plain_with_inline_links(
 }
 
 /// Parses one line of plain user text into inline spans, recognizing Markdown thread/file links,
-/// bare `file://` URLs, and bare `conn://thread/...` / `orbit://thread/...` / `t3-thread://...`
+/// bare `file://` URLs, and bare `conn://thread/...` / `orbit://thread/...`
 /// links without invoking full Markdown block syntax.
 fn parse_plain_inline_spans(line: &str, workspace_root: Option<&str>) -> Vec<InlineSpan> {
     let mut out = Vec::new();
@@ -2757,7 +2757,7 @@ fn menu_targets(
                     LinkMenuTarget::Thread(link.environment_id.as_deref().map_or_else(
                         || link.thread_id.clone(),
                         |environment| {
-                            super::thread_links::format_thread_link(environment, &link.thread_id)
+                            super::thread_links::copied_thread_link(environment, &link.thread_id)
                         },
                     ))
                 }
@@ -4245,14 +4245,14 @@ mod tests {
     }
 
     #[test]
-    fn the_older_t3_scheme_still_makes_a_thread_link() {
+    fn the_older_orbit_scheme_still_makes_a_thread_link() {
         let spans =
-            paragraph_spans("[Old](t3-thread://v2/env-1/thr-1) and <t3-thread://v2/env-1/thr-2>");
+            paragraph_spans("[Old](orbit://thread/env-1/thr-1) and <orbit://thread/env-1/thr-2>");
         assert_eq!(
             linked(&spans),
             vec![
-                ("Old", "t3-thread://v2/env-1/thr-1"),
-                ("t3-thread://v2/env-1/thr-2", "t3-thread://v2/env-1/thr-2"),
+                ("Old", "orbit://thread/env-1/thr-1"),
+                ("orbit://thread/env-1/thr-2", "orbit://thread/env-1/thr-2"),
             ]
         );
         assert!(spans.iter().all(is_thread_span_or_plain));
@@ -4261,18 +4261,18 @@ mod tests {
     #[test]
     fn a_bare_thread_link_in_prose_becomes_a_link_span() {
         let spans =
-            paragraph_spans("See conn://thread/env-1/thr-1, then t3-thread://v2/env-1/thr-2.");
+            paragraph_spans("See conn://thread/env-1/thr-1, then orbit://thread/env-1/thr-2.");
         assert_eq!(
             linked(&spans),
             vec![
                 ("conn://thread/env-1/thr-1", "conn://thread/env-1/thr-1"),
-                ("t3-thread://v2/env-1/thr-2", "t3-thread://v2/env-1/thr-2"),
+                ("orbit://thread/env-1/thr-2", "orbit://thread/env-1/thr-2"),
             ]
         );
         let text: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
             text,
-            "See conn://thread/env-1/thr-1, then t3-thread://v2/env-1/thr-2."
+            "See conn://thread/env-1/thr-1, then orbit://thread/env-1/thr-2."
         );
     }
 
@@ -4388,7 +4388,7 @@ mod tests {
     fn a_thread_link_chip_clicks_through_to_its_thread() {
         let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
         let spans = paragraph_spans(
-            "[A](conn://thread/env-1/thr-1) [B](t3-thread://v2/env-2/thr-2) [web](https://a.test)",
+            "[A](conn://thread/env-1/thr-1) [B](orbit://thread/env-2/thr-2) [web](https://a.test)",
         );
         let StyledFlow {
             ranges,
@@ -4615,7 +4615,7 @@ mod tests {
             vec![ClickTarget::Thread(thread_link("env-1", "thr-1"))]
         );
         assert_eq!(
-            click_targets("[`old`](t3-thread://v2/env-2/thr-2)"),
+            click_targets("[`old`](orbit://thread/env-2/thr-2)"),
             vec![ClickTarget::Thread(thread_link("env-2", "thr-2"))]
         );
     }
@@ -4627,7 +4627,7 @@ mod tests {
             "conn://workspace/orbit",
             "conn://open-thread?threadId=thr-9&node=nick",
             "conn-dev://workspace/",
-            "t3code://workspace/Desktop%20apps",
+            "orbit://workspace/Desktop%20apps",
             "conn://thread/env-1/thr(1)",
         ] {
             for markdown in [format!("[x]({url})"), format!("[`x`](<{url}>)")] {
@@ -4645,8 +4645,8 @@ mod tests {
         for url in [
             "conn://app/welcome",
             "conn-dev://nothing/here",
-            "t3-thread://v3/env-1/thr-1",
-            "T3CODE://x",
+            "orbit://task/42",
+            "ORBIT://x",
         ] {
             assert_eq!(
                 click_targets(&format!("[x]({url})")),
@@ -4666,10 +4666,9 @@ mod tests {
             "conn://open-thread?threadId=t",
             "conn://app/welcome",
             "conn-dev://thread/env-1/thr-1",
-            "t3code://workspace/x",
-            "t3code-dev://workspace/x",
-            "t3-thread://v2/env-1/thr-1",
-            "t3-thread://v1/thr-1",
+            "orbit://thread/env-1/thr-1",
+            "orbit-dev://workspace/x",
+            "orbit://task/42",
             "CONN://THREAD/X",
             "conn:opaque",
         ] {
@@ -4698,7 +4697,7 @@ mod tests {
             menu_targets(&ranges, &targets),
             vec![(
                 0..4,
-                LinkMenuTarget::Thread("orbit://thread/env-1/thr-1".to_owned())
+                LinkMenuTarget::Thread("conn://thread/env-1/thr-1".to_owned())
             )]
         );
     }
@@ -4737,7 +4736,7 @@ mod tests {
                     ],
                 );
                 let spans = paragraph_spans(
-                    "[An old title](conn://thread/env-1/thr-1) <t3-thread://v2/env-1/thr-2> conn://thread/env-1/0123456789abcdef",
+                    "[An old title](conn://thread/env-1/thr-1) <orbit://thread/env-1/thr-2> conn://thread/env-1/0123456789abcdef",
                 );
                 let StyledFlow {
                     styled,

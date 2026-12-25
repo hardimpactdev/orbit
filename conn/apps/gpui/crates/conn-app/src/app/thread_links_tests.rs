@@ -35,7 +35,7 @@ fn selected(cx: &mut TestAppContext, app: &gpui_kit::Entity<super::ConnApp>) -> 
 }
 
 #[gpui_kit::test]
-fn copy_thread_link_writes_the_orbit_thread_link(cx: &mut TestAppContext) {
+fn copy_thread_link_writes_the_conn_thread_link(cx: &mut TestAppContext) {
     let (window, app) = mount_with_threads(cx);
     cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| {
@@ -51,8 +51,8 @@ fn copy_thread_link_writes_the_orbit_thread_link(cx: &mut TestAppContext) {
     let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
     assert_eq!(
         copied.as_deref(),
-        Some("orbit://thread/env-main/thread-pinned"),
-        "Copy -> Thread link writes the Orbit form, not conn:// or t3-thread://"
+        Some("conn://thread/env-main/thread-pinned"),
+        "Copy -> Thread link writes the Conn form, not orbit://"
     );
     assert_eq!(
         parse_thread_link(copied.as_deref().unwrap_or_default()),
@@ -63,7 +63,7 @@ fn copy_thread_link_writes_the_orbit_thread_link(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn chip_titles_come_from_the_merged_shell_for_both_schemes(cx: &mut TestAppContext) {
     let (_, app) = mount_with_threads(cx);
-    let (new, legacy, old, unknown) = cx.update(|cx| {
+    let (new, legacy, unknown) = cx.update(|cx| {
         let directory = app.read(cx).thread_link_directory();
         let title = |raw: &str| {
             parse_thread_link(raw)
@@ -71,15 +71,13 @@ fn chip_titles_come_from_the_merged_shell_for_both_schemes(cx: &mut TestAppConte
                 .map(|thread| thread.title)
         };
         (
-            title("orbit://thread/env-main/thread-selected"),
             title("conn://thread/env-main/thread-selected"),
-            title("t3-thread://v2/env-main/thread-selected"),
-            title("orbit://thread/env-main/thread-gone"),
+            title("orbit://thread/env-main/thread-selected"),
+            title("conn://thread/env-main/thread-gone"),
         )
     });
     assert_eq!(new.as_deref(), Some("Selected kitchen-sink thread"));
-    assert_eq!(legacy, new, "a conn:// link names the same thread");
-    assert_eq!(old, new, "an old link names the same thread");
+    assert_eq!(legacy, new, "an older orbit:// link names the same thread");
     assert_eq!(unknown, None, "an unknown thread falls back to a short id");
 }
 
@@ -105,7 +103,7 @@ fn a_clicked_thread_chip_opens_its_thread(cx: &mut TestAppContext) {
     assert_eq!(selected(cx, &app).as_deref(), Some("thread-selected"));
     let chat = cx.update(|cx| app.read(cx).chat_for_test());
 
-    // An `orbit://thread/…` chip.
+    // A `conn://thread/…` chip.
     cx.update(|cx| {
         chat.update(cx, |_, cx| {
             cx.emit(ChatEvent::OpenThreadLink(link("env-main", "thread-pinned")));
@@ -113,8 +111,8 @@ fn a_clicked_thread_chip_opens_its_thread(cx: &mut TestAppContext) {
     });
     assert_eq!(selected(cx, &app).as_deref(), Some("thread-pinned"));
 
-    // A `t3-thread://v2/…` chip from an old message.
-    let old = parse_thread_link("t3-thread://v2/env-main/thread-selected").expect("an old link");
+    // An `orbit://thread/…` chip from an old message.
+    let old = parse_thread_link("orbit://thread/env-main/thread-selected").expect("an old link");
     cx.update(|cx| {
         chat.update(cx, |_, cx| cx.emit(ChatEvent::OpenThreadLink(old)));
     });
@@ -166,7 +164,7 @@ fn copy_thread_link_on_a_linked_thread_names_its_servers_own_id(cx: &mut TestApp
     // Until the linked server reports its config, the Orbit target id stands in.
     assert_eq!(
         copied_link(cx, window, &app, "thread-mini").as_deref(),
-        Some("orbit://thread/mini/thread-mini")
+        Some("conn://thread/mini/thread-mini")
     );
 
     // The server's own id wins once known, as in the links that server writes. The Orbit target
@@ -179,7 +177,7 @@ fn copy_thread_link_on_a_linked_thread_names_its_servers_own_id(cx: &mut TestApp
     let copied = copied_link(cx, window, &app, "thread-mini");
     assert_eq!(
         copied.as_deref(),
-        Some("orbit://thread/desc-mini/thread-mini")
+        Some("conn://thread/desc-mini/thread-mini")
     );
 
     // That link still opens the thread, though the shell lists it under the target id.
@@ -193,7 +191,7 @@ fn copy_thread_link_on_a_linked_thread_names_its_servers_own_id(cx: &mut TestApp
     // A primary thread still names the primary server.
     assert_eq!(
         copied_link(cx, window, &app, "thread-pinned").as_deref(),
-        Some("orbit://thread/env-main/thread-pinned")
+        Some("conn://thread/env-main/thread-pinned")
     );
 }
 
