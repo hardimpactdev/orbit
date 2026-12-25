@@ -1297,7 +1297,7 @@ impl ConnCore {
         text: String,
         files: Vec<FfiComposerFile>,
     ) -> Result<String, FfiError> {
-        // Probe in parallel. Never wait for the pong before saving or dispatching.
+        // The driver applies its shared probe deadline. Saving and dispatching never wait for the pong.
         self.probe(false);
         // A reply goes through the device outbox when the pairing has one: saved first, sent
         // when it can go, offline too.
