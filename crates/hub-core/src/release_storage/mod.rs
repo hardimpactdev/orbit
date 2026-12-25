@@ -29,6 +29,7 @@ pub(crate) mod tests;
 
 use std::fmt;
 
+use orbit_proto::macos_app_install::ApprovedMacApp;
 use orbit_proto::macos_signing::is_valid_source_commit;
 
 pub use config::{
@@ -193,6 +194,21 @@ impl ArtifactKey {
     #[must_use]
     pub fn macos_agent_keys() -> [Self; 2] {
         [Self::macos_agent(), Self::macos_technician()]
+    }
+
+    /// The keys a delivery target configured with this key reads publications from, in order. A renamed
+    /// built-in app has two: its older key serves until the current one has a publication, also when a
+    /// configured pipeline still names the older one. Delivery and the pruner's pins both use this.
+    #[must_use]
+    pub fn delivery_keys(&self, builtin: Option<ApprovedMacApp>) -> Vec<Self> {
+        if builtin.is_some() {
+            for keys in [Self::macos_conn_keys(), Self::macos_conn_server_keys()] {
+                if keys.contains(self) {
+                    return keys.into();
+                }
+            }
+        }
+        vec![self.clone()]
     }
 
     /// Built-in helper constructor for `macos/commander`, Conn for Mac's older key.

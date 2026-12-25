@@ -248,21 +248,9 @@ impl ManagedAppSpec {
         }
     }
 
-    /// The keys a delivered publication can sit under, in the order they are read. A renamed built-in
-    /// app has two: its older key serves until the current one has a publication, also when a
-    /// configured pipeline still names the older one.
+    /// The keys a delivered publication can sit under, in the order they are read.
     fn publication_keys(&self) -> Vec<ArtifactKey> {
-        if self.builtin.is_some() {
-            for keys in [
-                ArtifactKey::macos_conn_keys(),
-                ArtifactKey::macos_conn_server_keys(),
-            ] {
-                if keys.contains(&self.artifact_key) {
-                    return keys.into();
-                }
-            }
-        }
-        vec![self.artifact_key.clone()]
+        self.artifact_key.delivery_keys(self.builtin)
     }
 
     fn is_remote_control(&self) -> bool {

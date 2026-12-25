@@ -3121,6 +3121,181 @@ async fn pruning_across_a_renamed_key_keeps_live_and_rollback_revisions() {
     .await;
 }
 
+/// A configured pipeline can deliver a built-in app under its own package. Its installs follow the
+/// app's current key too, so both keys must protect them although the pipeline names only the older.
+#[tokio::test]
+async fn prune_keeps_a_configured_builtin_delivery_across_a_renamed_key() {
+    use crate::release_pipelines::{
+        NodeSelector, PipelineDelivery, PipelineKind, PipelineSigning, PipelineSource,
+        PipelineStorage, ReleasePipeline, upsert_release_pipeline,
+    };
+    use orbit_proto::macos_app_install::MacAppInstallScope;
+    use orbit_proto::macos_signing::TargetId;
+
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 1
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+            upsert_release_pipeline(&ReleasePipeline {
+                id: TargetId::parse("server-mac").unwrap(),
+                kind: PipelineKind::MacosApp,
+                enabled: true,
+                package: None,
+                display_name: None,
+                source: PipelineSource {
+                    repository: "acme/desktop-app".into(),
+                    branch: "main".into(),
+                    workflow_path: ".github/workflows/release.yml".into(),
+                    gate_jobs: vec!["Required checks".into()],
+                    build_job: "Build Acme".into(),
+                    attest_job: "Attest Acme".into(),
+                    verify_job: "Verify Acme".into(),
+                    verify_steps: vec!["Verify build provenance attestation".into()],
+                    verified_artifact_prefix: "acme-verified".into(),
+                    stage_artifact_prefix: None,
+                    unpinned_bootstrap_step: None,
+                    build_job_implies_signing_intent: true,
+                    build_after_checks_verdict: true,
+                    allowed_build_runner_labels: vec![],
+                    max_inner_payload_bytes: None,
+                },
+                signing: Some(PipelineSigning {
+                    target_id: TargetId::parse("server-mac").unwrap(),
+                    node_selector: NodeSelector::default(),
+                    commit_plist_key: None,
+                    helpers: vec![],
+                    identifier: None,
+                }),
+                storage: Some(PipelineStorage {
+                    artifact_key: "macos/station".into(),
+                    archive_filename: "server.zip".into(),
+                    max_releases: None,
+                }),
+                delivery: Some(PipelineDelivery {
+                    enabled: true,
+                    target_id: TargetId::parse("station").unwrap(),
+                    scope: MacAppInstallScope::Applications,
+                    node_selector: NodeSelector::default(),
+                    restart_if_running: true,
+                }),
+                ios_delivery: None,
+            })
+            .await
+            .expect("upsert pipeline");
+
+            // Older key: r0, r1. Current key: r2, r3, r4. Only r1 and r4 are the newest of their key.
+            let dest = mock.destination();
+            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let base = Utc
+                .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+                .single()
+                .expect("base");
+            let current = ArtifactKey::macos_conn_server();
+            let mut releases = Vec::new();
+            for idx in 0u8..5 {
+                let key = if idx < 2 {
+                    ArtifactKey::macos_station()
+                } else {
+                    current.clone()
+                };
+                let sha = commit_sha(0x90 + idx);
+                let bytes = format!("PK\x03\x04server-{idx}").into_bytes();
+                let path = tmp.path().join(format!("{idx}.zip"));
+                std::fs::write(&path, &bytes).expect("write");
+                let at = base + TimeDelta::minutes(i64::from(idx));
+                mock.state.lock().expect("state").fixed_last_modified = Some(at);
+                let request = PublishRequest {
+                    artifact_key: key.clone(),
+                    revision: &sha,
+                    archive_filename: "server.zip",
+                    archive_path: &path,
+                    expected_sha256: &sha256_hex(&bytes),
+                    expected_bytes: bytes.len() as u64,
+                    signing_operation_id: None,
+                    metadata: json!({}),
+                };
+                publish_artifact_with_options(&s3, &request, 64 * 1024, at)
+                    .await
+                    .expect("publish");
+                releases.push((key, sha));
+            }
+            let in_s3 = || -> Vec<bool> {
+                let state = mock.state.lock().expect("state");
+                releases
+                    .iter()
+                    .map(|(key, sha)| {
+                        let prefix = format!("{key}/{sha}/");
+                        state.objects.keys().any(|name| name.starts_with(&prefix))
+                    })
+                    .collect()
+            };
+
+            db::insert_node("workstation-mac-5", "10.44.0.12", &[], base)
+                .await
+                .unwrap();
+            let tool =
+                db::tools::ensure_orbit_app_enrolled("workstation-mac-5", "server-mac", None, base)
+                    .await
+                    .unwrap();
+            for idx in [0, 2] {
+                db::tools::mark_orbit_app_installed(tool.id, &releases[idx].1, None, false, base)
+                    .await
+                    .unwrap();
+            }
+
+            // r2 runs and r0 is its rollback: the prune after signing r4, then a full one.
+            let options = PruneOptions {
+                now: base + TimeDelta::hours(2),
+                ..PruneOptions::default()
+            };
+            let signed = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![current.clone()]),
+                    newly_published: Some((current.clone(), releases[4].1.clone())),
+                    ..options.clone()
+                },
+            )
+            .await;
+            assert!(signed.errors.is_empty(), "{:?}", signed.errors);
+            assert_eq!(in_s3(), [true, true, true, false, true]);
+            let full = run_prune(Some(&mock.client), &options).await;
+            assert!(full.errors.is_empty(), "{:?}", full.errors);
+            assert_eq!(in_s3(), [true, true, true, false, true]);
+
+            // r4 installs, so r2 becomes the rollback and r0 is released.
+            db::tools::mark_orbit_app_installed(tool.id, &releases[4].1, None, false, base)
+                .await
+                .unwrap();
+            let upgraded = run_prune(Some(&mock.client), &options).await;
+            assert!(upgraded.errors.is_empty(), "{:?}", upgraded.errors);
+            assert_eq!(in_s3(), [false, true, true, false, true]);
+        })
+        .await;
+    })
+    .await;
+}
+
 #[test]
 fn generic_artifact_key_validates_slugs_refuses_hub_backups_and_preserves_s3_prefixes() {
     let sha = commit_sha(0x42);

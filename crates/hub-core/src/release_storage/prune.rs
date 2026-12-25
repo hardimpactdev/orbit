@@ -20,6 +20,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_proto::macos_app_install::ApprovedMacApp;
 use orbit_proto::macos_signing::{CEF_PLATFORM, CEF_VERSION, is_valid_source_commit};
 use serde::Serialize;
 use serde_json::Value;
@@ -746,7 +747,8 @@ pub(crate) async fn collect_protected_pins(
     // `installed_version`, `previous_version`) on any enrolled node.
     // Collect ALL configured `storage.artifact_key` values per `delivery.target_id`, pipeline `id`,
     // and `effective_package()` (plus any built-in fallback key) so multiple pipelines sharing a
-    // target/package never overwrite each other's protection pins.
+    // target/package never overwrite each other's protection pins. The delivery target, not the package
+    // an install is recorded under, decides whether a renamed built-in app's second key counts.
     let pipeline_delivery_keys: BTreeMap<String, BTreeSet<ArtifactKey>> =
         match crate::release_pipelines::list_release_pipelines().await {
             Ok(records) => {
@@ -762,11 +764,11 @@ pub(crate) async fn collect_protected_pins(
                     if let Some(storage) = record.pipeline.storage
                         && let Ok(key) = storage.parsed_artifact_key()
                     {
-                        if let Some(target_id) = delivery_target {
-                            map.entry(target_id).or_default().insert(key.clone());
+                        let target_id = delivery_target.unwrap_or_else(|| pipeline_id.clone());
+                        let keys = key.delivery_keys(ApprovedMacApp::from_slug(&target_id));
+                        for name in [target_id, effective_pkg, pipeline_id] {
+                            map.entry(name).or_default().extend(keys.iter().cloned());
                         }
-                        map.entry(effective_pkg).or_default().insert(key.clone());
-                        map.entry(pipeline_id).or_default().insert(key);
                     }
                 }
                 map
