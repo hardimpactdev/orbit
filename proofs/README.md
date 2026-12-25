@@ -1,6 +1,6 @@
 # Live proofs
 
-These tests drive a real Gateway and real Agents in disposable Incus guests. They cover what a simulation cannot: nftables, systemd, nested Incus, Btrfs, binary swaps and live HTTPS.
+These tests drive a real Gateway and real Agents in disposable Incus guests. They cover what a simulation cannot: nftables, systemd, Docker, nested Incus, Btrfs, binary swaps, a moving broker and live HTTPS.
 
 ```sh
 bun proofs/run.ts                              # every topology, side by side
@@ -8,18 +8,27 @@ bun proofs/run.ts deploy transfer-dev          # only these
 bun proofs/run.ts --world a                    # one world: a, b, c or a topology's name
 bun proofs/run.ts --only vpn,node/converge     # proofs whose name contains one of these
 bun proofs/run.ts --shard 1/2                  # this machine's half, 2/2 on the other
+bun proofs/run.ts --world a --world-slots 2    # at most two worlds per topology at once
 bun test ./proofs/offline/                     # the engine itself, no Incus (pull request CI runs this)
 ```
 
 | World | Topology | Proofs |
 | --- | --- | --- |
-| a | `control` | Nodes, roles, VPN, firewall rules, Gateway releases |
+| a | `control` | Nodes, roles, VPN, firewall rules, Gateway releases, Routes and Clusters, realtime and the broker, Tools, Processes |
 | b | `deploy` | production deploys |
 | c | `transfer-dev`, `transfer-prod` | Instance transfers |
 
-Filters combine: `--world a --only firewall --shard 1/1`. Shards are the same on every machine and split by expected length (`seconds` in [run.ts](run.ts)), where one shard takes as long as its longest topology.
+Filters combine: `--world a --only firewall --shard 1/1`. Shards are the same on every machine and split by expected length (`seconds` in [run.ts](run.ts)), where one shard takes as long as its longest lane.
 
-`run.ts` builds the candidates for `HEAD` if needed. It then brings up one world per topology, runs its proofs with a reset between them, binds each receipt to the running build, and always tears down. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
+`run.ts` builds the candidates for `HEAD` if needed. It then brings up its worlds side by side, runs the proofs of each with a reset between them, binds each receipt to the running build, and always tears down. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
+
+## Slots
+
+A topology with many proofs runs on several worlds at once. `control` takes four (`SLOTS` in [run.ts](run.ts)), every other topology one. The longest proof goes first, each to the world that is free soonest. `--world-slots N` allows another number, never more worlds than proofs. Without golden worlds the default is one, because a second enrollment costs more than it saves.
+
+Slots number from `--slot`, 0 unless given, up to 9. Each slot has its own subnet, template, Btrfs pool and guests, so nothing is shared between worlds but the host. The bridge claims the slot: a second run that wants the same one stops before it touches anything. So a run beside another needs a base above the other's last slot, for example `--slot 5`.
+
+A `control` world uses 2 to 3 GiB of memory and may use 9.
 
 ## Settings
 
@@ -39,16 +48,24 @@ incus storage create orbit-proofs zfs source=<zpool>/orbit-proofs
 incus project create orbit-proofs -c features.images=true -c features.profiles=true -c features.storage.volumes=true
 ```
 
-Nothing in this pool outlives a host crash usefully, so `sync=disabled` is safe there and removes most of the package installer's waiting. Never set it on a pool that holds anything else.
+Nothing in this pool outlives a host crash usefully, so `sync=disabled` is safe there and removes most of the package installer's waiting. Never set it on a pool that holds anything else. The Btrfs pools below are mounted without write barriers for the same reason. After a host crash, delete the golden templates and pools of this project instead of trusting them.
+
+## Commands in guests
+
+Incus 7.0.2 has a race that takes down its whole daemon, and with it the sessions of every other project: a command that ends before the client's control socket is connected. So every guest command first waits for one line of input, which the client sends only when all its sockets are up (`gate` in [lib/incus.ts](lib/incus.ts)). Run commands through `exec`, `execAsync` and `script`, never with a bare `incus exec`.
 
 ## The control world
 
-`control` is a managed Gateway (2 GiB), `node-a` without a role, `node-b` serving production (2 GiB each) and two plain peers, `allowed` and `denied`. Both Nodes carry the packages of every role, Docker included but switched off. A proof can enroll, break or remove any of them, because the reset after it takes about six seconds.
+`control` is a managed Gateway (2 GiB), `node-a` without a role, `node-b` serving production (2 GiB each) and two plain peers, `allowed` and `denied`. Both Nodes carry the packages of every role, Docker and Varnish included but switched off. A proof can enroll, break or remove any of them, because the reset after it takes about six seconds.
 
 Two parts of it are off until a proof wants them:
 
 - `machine` is a small virtual machine. Growing a mounted Btrfs filesystem needs `CAP_SYS_ADMIN` in the host's user namespace, which an unprivileged container never has, so `node:pool:expand` needs a kernel of its own. Its disk lives on the topology's Btrfs pool. The host needs `/dev/kvm`.
 - [fixtures/outside.py](fixtures/outside.py) stands in for what a Gateway uses outside its fleet: GitHub's REST API, an S3 bucket and the TLS front that names the calling peer. Everything inside the fleet stays real.
+
+Its Nodes meet on a plain bridge. A proof that needs the tunnel, private names or a Cluster Router builds one with `startVpn` in [lib/vpn.ts](lib/vpn.ts), which takes about 40 seconds.
+
+The other [fixtures](fixtures) are small services a proof starts in a guest: a container registry and an apt repository with packages made on the spot, an application behind a Route, the places a container may try to reach, and clients of the broker. No proof pulls an image or a package from the internet. The one download is the Agent's own, of the pinned `nats-server` release when the broker moves.
 
 ## Golden worlds
 
@@ -60,4 +77,4 @@ A golden world keeps the Station it was baked with, because every Conn merge pub
 
 The nested pools need Btrfs. A golden topology therefore keeps one loop-file Btrfs pool per slot, `golden-<topology>-<slot>`, where clones and resets are subvolume snapshots. Do not replace them with block volumes on the ZFS pool. OpenZFS handles every zvol change of a zpool in one thread, which waits without a limit when a zvol it must remove is in use again. Parallel worlds then stall for minutes, and so does every other Incus project on that zpool.
 
-Each topology and slot owns one subnet in `10.241.0.0/16`. Pass `--slot 1` to run a second copy beside the first. Publishing a template removes the ones it replaces in its slot. `bun proofs/world.ts prune-golden` also removes expired and abandoned templates of every slot.
+Each topology and slot owns one subnet in `10.241.0.0/16`. Publishing a template removes the ones it replaces in its slot. `bun proofs/world.ts prune-golden` also removes expired and abandoned templates of every slot.

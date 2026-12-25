@@ -5,7 +5,7 @@ import { parseInventory } from "../lib/containers";
 import { diagnostic, protect, serialize, withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
 import { parseSamples, summarize } from "../lib/https";
-import { command, type World } from "../lib/incus";
+import { command, gate, opened, type World } from "../lib/incus";
 import { identityDigest } from "../lib/world";
 
 test("incomplete inventory is distinct from an empty project", () => {
@@ -15,6 +15,15 @@ test("incomplete inventory is distinct from an empty project", () => {
   for (const partial of [null, { config: null }, { expanded_devices: null }, { status: "Unknown" }])
     expect(parseInventory(JSON.stringify([row, partial && { ...row, ...partial }]))).toBeNull();
   expect(parseInventory("null")).toBeNull();
+});
+
+test("a guest command waits for the client's first line and never sees it", () => {
+  expect(command([...gate, "cat"], opened("one\ntwo"))).toBe("one\ntwo");
+  expect(command([...gate, "bash", "-s", "--", "a b"], opened('printf %s "$1"'))).toBe("a b");
+  expect(command([...gate, "echo", "ran"], opened(""))).toBe("ran");
+  // A client that never got its sockets sends nothing.
+  expect(() => command([...gate, "echo", "ran"], "")).toThrow("sh failed (1)");
+  expect(() => command([...gate, "sh", "-c", "exit 7"], opened(""))).toThrow("sh failed (7)");
 });
 
 test("serial peer trace distinguishes long gaps and consecutive failed rounds", () => {

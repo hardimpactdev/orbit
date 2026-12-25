@@ -222,7 +222,7 @@ ENV
 set -a
 source /etc/orbit/hub.env
 set +a
-echo 'listen: 0.0.0.0:4222
+echo '${managed ? "server_name: proof-gateway\n" : ""}listen: 0.0.0.0:4222
 jetstream { store_dir: "/var/lib/nats" }
 ${managed ? "http: 127.0.0.1:8222" : ""}
 include "nats-auth.conf"' >/etc/nats/nats.conf
@@ -237,7 +237,7 @@ UNIT
 cat >/etc/systemd/system/orbit-hub.service <<UNIT
 [Unit]
 After=nats-server.service
-Requires=nats-server.service
+Wants=nats-server.service
 [Service]
 EnvironmentFile=/etc/orbit/hub.env
 ${managed ? "EnvironmentFile=-/opt/orbit-hub/current/proof.env" : ""}
@@ -396,11 +396,14 @@ async function timed<T>(w: World, phase: string, work: () => T | Promise<T>): Pr
 
 function createNetwork(w: World) {
   const address = w.cidr ?? "auto";
-  const taken = () =>
-    JSON.parse(incus("query", "/1.0/networks?recursion=1")).some(
-      (n: any) => n.name !== w.id && n.config?.["ipv4.address"] === w.cidr,
-    );
-  if (w.cidr && taken()) throw Error(`${w.cidr} is in use by another world, pass a free --slot`);
+  // The bridge is what claims a slot, and with it the slot's template and Btrfs pool.
+  const claimed = () => {
+    if (!w.cidr) return;
+    const networks: any[] = JSON.parse(incus("query", "/1.0/networks?recursion=1"));
+    if (networks.some((n) => n.name !== w.id && n.config?.["ipv4.address"] === w.cidr))
+      throw Error(`${w.cidr} is in use by another world, pass a free --slot`);
+  };
+  claimed();
   incus(
     "network",
     "create",
@@ -410,6 +413,8 @@ function createNetwork(w: World) {
     "ipv6.address=none",
     "user.proof=" + w.id,
   );
+  // Incus takes the same address twice. Two worlds that both saw it free both stop here.
+  claimed();
   const bridge = incus("network", "get", w.id, "ipv4.address");
   if (!/^10\.\d+\.\d+\.1\/24$/.test(bridge)) throw Error("unexpected bridge range");
   if (w.runner_forwarding) runnerForwarding(w.id, true);
@@ -506,6 +511,9 @@ export function packagesOf(w: World, g: Guest): string[] {
     "socat",
     ...(inside ? ["curl", "ca-certificates", "git"] : []),
     ...(managed ? ["wireguard-tools", "iproute2", "docker.io", "btrfs-progs", "zstd", "python3"] : []),
+    // The ingress role's cache, the key tool every signed apt repository needs, and the one
+    // static binary a proof's own container image holds.
+    ...(managed ? ["varnish", "varnish-modules", "gnupg", "busybox-static"] : []),
   ];
 }
 

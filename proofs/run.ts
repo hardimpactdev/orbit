@@ -1,4 +1,4 @@
-// Run live proofs side by side, one disposable world per topology.
+// Run live proofs side by side, each lane on a disposable world of its own.
 import { mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolveStation } from "./lib/apps";
@@ -10,10 +10,8 @@ import { hosts, spec, worlds, type Topology } from "./lib/topology";
 
 // A lifecycle proof covers several operations. It names their charts in `covers`.
 export type Proof = { test: string; chart: string; covers?: string[]; seconds: number };
-// One lane is one world. Its proofs run in order with a reset between them.
-// Longest first, so the table starts with the lane that sets the total.
-// `seconds` is a warm run's length, which only balances shards.
-export const lanes: Record<Topology, Proof[]> = {
+// `seconds` is a warm run's length, which only balances lanes and shards.
+export const catalog: Record<Topology, Proof[]> = {
   control: [
     {
       test: "node/converge",
@@ -27,7 +25,21 @@ export const lanes: Record<Topology, Proof[]> = {
         "operation/list",
         "operation/show",
       ],
-      seconds: 215,
+      seconds: 240,
+    },
+    {
+      test: "route/ingress",
+      chart: "route/create",
+      covers: [
+        "route/list",
+        "route/show",
+        "route/update",
+        "route/caddy-converge",
+        "route/destroy",
+        "cluster/router-set",
+        "cluster/mode-set",
+      ],
+      seconds: 190,
     },
     {
       test: "node/lifecycle",
@@ -44,65 +56,152 @@ export const lanes: Record<Topology, Proof[]> = {
         "node/agent-remove",
         "node/remove",
       ],
-      seconds: 120,
+      seconds: 125,
     },
     {
       test: "gateway/release-deploy",
       chart: "gateway/release-deploy",
       covers: ["gateway/status"],
-      seconds: 110,
+      seconds: 145,
     },
-    { test: "vpn/lifecycle", chart: "vpn/manage", covers: ["node/update"], seconds: 90 },
+    { test: "vpn/lifecycle", chart: "vpn/manage", covers: ["node/update"], seconds: 100 },
     {
       test: "firewall-rule/lifecycle",
       chart: "firewall-rule/create",
       covers: ["firewall-rule/destroy", "firewall-rule/list"],
       seconds: 80,
     },
+    {
+      test: "process/lifecycle",
+      chart: "process/create",
+      covers: [
+        "process/list",
+        "process/show",
+        "process/start",
+        "process/stop",
+        "process/restart",
+        "process/update",
+        "process/logs",
+        "process/destroy",
+        "egress/show",
+        "egress/update",
+      ],
+      seconds: 70,
+    },
+    {
+      test: "tool/lifecycle",
+      chart: "tool/install",
+      covers: [
+        "tool/apt-repository-add",
+        "tool/apt-repository-list",
+        "tool/apt-repository-show",
+        "tool/apt-repository-remove",
+        "tool/scan",
+        "tool/adopt",
+        "tool/search",
+        "tool/list",
+        "tool/show",
+        "tool/pin",
+        "tool/update",
+        "tool/converge",
+        "tool/preferences",
+        "tool/preferences-set",
+        "tool/preferences-reset",
+        "tool/manager-list",
+        "tool/remove",
+      ],
+      seconds: 60,
+    },
+    {
+      test: "realtime/broker",
+      chart: "realtime/auth",
+      covers: ["realtime/show", "node/role-relocate", "operation/show"],
+      seconds: 40,
+    },
   ],
   "transfer-prod": [{ test: "instance/transfer-prod", chart: "instance/transfer", seconds: 220 }],
-  deploy: [{ test: "instance/deploy", chart: "instance/deploy-production", seconds: 175 }],
+  deploy: [{ test: "instance/deploy", chart: "instance/deploy-production", covers: ["route/target-set"], seconds: 175 }],
   "transfer-dev": [{ test: "instance/transfer-dev", chart: "instance/transfer", seconds: 115 }],
 };
 
 export type Pick = { topology: Topology; proof: Proof };
 export const everyProof = () =>
-  (Object.keys(lanes) as Topology[]).flatMap((topology) => lanes[topology].map((proof) => ({ topology, proof })));
+  (Object.keys(catalog) as Topology[]).flatMap((topology) => catalog[topology].map((proof) => ({ topology, proof })));
 
-// Lanes of one shard run side by side, so its longest lane decides how long it takes.
-// A world costs a clone and a teardown, and each further proof on it a reset.
+// A topology with many proofs runs on several worlds at once. Each takes a slot of its
+// own, and with it a subnet, a template and a Btrfs pool that no other world touches.
+export const SLOTS: Partial<Record<Topology, number>> = { control: 4 };
+const LAST_SLOT = 9;
+
+// Lanes run side by side, so the longest one decides how long a run takes. A world costs
+// a clone and a teardown, and each further proof on it a reset.
 const WORLD = 30;
 const RESET = 10;
+const heaviest = (a: Proof, b: Proof) => b.seconds - a.seconds || (a.test < b.test ? -1 : 1);
+
+// Put one more proof on the lane where it ends first. An unused lane always is that lane,
+// since a world costs the same wherever it starts.
+function place(lanes: number[], limit: number, { seconds }: Proof) {
+  const at = lanes.length < limit ? lanes.length : lanes.indexOf(Math.min(...lanes));
+  lanes[at] = seconds + (lanes[at] === undefined ? WORLD : lanes[at] + RESET);
+  return at;
+}
+
+// Machines that share the shards must agree on them. So this plans with the default number
+// of slots, whatever one machine then runs its own share with. Each proof goes where it
+// keeps the longest lane of all shards shortest, and else to the shard with less to do.
 export function shard(picks: Pick[], index: number, total: number): Pick[] {
   if (total > picks.length) throw Error(`only ${picks.length} proofs to split into ${total} shards`);
-  const shards = Array.from({ length: total }, () => ({ lanes: new Map<Topology, number>(), picks: [] as Pick[] }));
-  const heaviest = [...picks].sort(
-    (a, b) => b.proof.seconds - a.proof.seconds || (a.proof.test < b.proof.test ? -1 : 1),
-  );
-  for (const pick of heaviest) {
+  type Plan = Partial<Record<Topology, number[]>>;
+  const shards = Array.from({ length: total }, () => ({ plan: {} as Plan, picks: [] as Pick[] }));
+  for (const pick of picks.toSorted((a, b) => heaviest(a.proof, b.proof))) {
     const options = shards.map((to) => {
-      const lane = to.lanes.get(pick.topology);
-      const length = pick.proof.seconds + (lane === undefined ? WORLD : lane + RESET);
-      const others = [...to.lanes.values()];
-      return { to, length, longest: Math.max(length, ...others), work: others.reduce((sum, n) => sum + n, length) };
+      const lanes = [...(to.plan[pick.topology] ?? [])];
+      place(lanes, SLOTS[pick.topology] ?? 1, pick.proof);
+      const plan = { ...to.plan, [pick.topology]: lanes };
+      const every = Object.values(plan).flat();
+      return { to, plan, longest: Math.max(...every), work: every.reduce((sum, n) => sum + n, 0) };
     });
-    const [best] = options.sort((a, b) => a.longest - b.longest || a.work - b.work);
-    best.to.lanes.set(pick.topology, best.length);
+    const slowest = Math.max(0, ...shards.flatMap(({ plan }) => Object.values(plan).flat()));
+    const [best] = options.sort(
+      (a, b) => Math.max(a.longest, slowest) - Math.max(b.longest, slowest) || a.work - b.work,
+    );
+    best.to.plan = best.plan;
     best.to.picks.push(pick);
   }
   const mine = new Set(shards[index - 1].picks);
   return picks.filter((pick) => mine.has(pick));
 }
 
+export type Lane = { name: string; topology: Topology; slot: number; proofs: Proof[] };
+
+// Share each topology's proofs out over its slots, from `base` up, the longest first. No
+// lane is empty, and a base slot near the end leaves room for fewer lanes.
+export function spread(selected: Selection, base = 0, slots?: number): Lane[] {
+  return (Object.keys(selected) as Topology[]).flatMap((topology) => {
+    const limit = Math.min(slots ?? SLOTS[topology] ?? 1, LAST_SLOT + 1 - base);
+    const ends: number[] = [];
+    const lanes: Proof[][] = [];
+    for (const proof of selected[topology]!.toSorted(heaviest)) (lanes[place(ends, limit, proof)] ??= []).push(proof);
+    return lanes.map((proofs, i) => ({
+      name: lanes.length > 1 ? `${topology}-${base + i}` : topology,
+      topology,
+      slot: base + i,
+      proofs,
+    }));
+  });
+}
+
 export type Phase = { name: string; ms: number; ok: boolean };
-export type Lane = { name: Topology; ok: boolean; ms: number; phases: Phase[]; up?: World["phases"] };
+export type Result = Omit<Lane, "proofs"> & { ok: boolean; ms: number; phases: Phase[]; up?: World["phases"] };
+export type Selection = Partial<Record<Topology, Proof[]>>;
 
 const usage =
-  "usage: bun proofs/run.ts [TOPOLOGY ...] [--world a|b|c|all] [--only NAME[,NAME...]] [--shard INDEX/TOTAL] [--slot 0-9] [--out DIR]";
+  "usage: bun proofs/run.ts [TOPOLOGY ...] [--world a|b|c|all] [--only NAME[,NAME...]] [--shard INDEX/TOTAL] [--slot 0-9] [--world-slots 1-10] [--out DIR]";
 export function parse(args: string[]) {
   const topologies = new Set<Topology>();
   const flags: Record<string, string> = {};
-  const isTopology = (name: string): name is Topology => Object.hasOwn(lanes, name);
+  const isTopology = (name: string): name is Topology => Object.hasOwn(catalog, name);
   for (args = [...args]; args.length; ) {
     const arg = args.shift()!;
     if (isTopology(arg) && !topologies.has(arg)) {
@@ -110,12 +209,14 @@ export function parse(args: string[]) {
       continue;
     }
     const value = args.shift();
-    if (!/^--(world|only|shard|slot|out)$/.test(arg) || flags[arg] || !value || value.startsWith("-"))
+    if (!/^--(world|only|shard|slot|world-slots|out)$/.test(arg) || flags[arg] || !value || value.startsWith("-"))
       throw Error(usage);
     flags[arg] = value;
   }
-  const { "--world": world, "--only": only, "--shard": part, "--slot": slot = "0", "--out": out } = flags;
-  if (!/^\d$/.test(slot)) throw Error(usage);
+  const { "--world": world, "--only": only, "--shard": part, "--slot": base = "0", "--out": out } = flags;
+  const slots = flags["--world-slots"];
+  if (!/^\d$/.test(base) || (slots && !/^([1-9]|10)$/.test(slots))) throw Error(usage);
+  if (slots && +base + +slots > LAST_SLOT + 1) throw Error(`--slot ${base} leaves ${LAST_SLOT + 1 - +base} slots`);
   if (world) {
     if (topologies.size) throw Error(usage);
     const named = isTopology(world) ? [world] : Object.hasOwn(worlds, world) ? worlds[world as keyof typeof worlds] : [];
@@ -134,19 +235,18 @@ export function parse(args: string[]) {
     if (!total || +index > +total) throw Error(usage);
     picks = shard(picks, +index, +total);
   }
-  const selected: Partial<Record<Topology, Proof[]>> = {};
+  const selected: Selection = {};
   for (const { topology, proof } of picks) (selected[topology] ??= []).push(proof);
-  return { selected, names: Object.keys(selected) as Topology[], slot, out };
+  return { selected, base: +base, slots: slots ? +slots : undefined, out };
 }
 
 // `up` already attests, and each proof attests before and after itself, so a
 // separate attest step would only repeat the same comparison.
 export async function runLane(
-  name: Topology,
-  proofs: Proof[],
+  { proofs, ...lane }: Lane,
   step: (phase: string, args: string[], receipt?: string) => Promise<boolean>,
   world: () => World | undefined = () => undefined,
-): Promise<Lane> {
+): Promise<Result> {
   const start = performance.now();
   const phases: Phase[] = [];
   async function phase(label: string, args: string[], receipt?: string) {
@@ -160,7 +260,7 @@ export async function runLane(
   }
   let up: World["phases"];
   try {
-    if (await phase("up", ["proofs/world.ts", "up", "--topology", name])) {
+    if (await phase("up", ["proofs/world.ts", "up", "--topology", lane.topology, "--slot", String(lane.slot)])) {
       up = world()?.phases;
       for (const [i, { test, chart }] of proofs.entries()) {
         if (i && !(await phase("reset", ["proofs/world.ts", "reset"]))) break;
@@ -173,7 +273,7 @@ export async function runLane(
     await phase("down", ["proofs/world.ts", "down"]);
   }
   const complete = phases.filter((p) => p.name.startsWith("bind ")).length === proofs.length;
-  return { name, ok: complete && phases.every((p) => p.ok), ms: Math.round(performance.now() - start), phases, up };
+  return { ...lane, ok: complete && phases.every((p) => p.ok), ms: Math.round(performance.now() - start), phases, up };
 }
 
 // Ask Incus and the firewall what is left instead of trusting each teardown.
@@ -197,7 +297,7 @@ export function leaks(ids: string[], run = incus, host = command) {
   return ids.length ? found.filter(mine) : [];
 }
 
-export function table(results: Lane[], total: number) {
+export function table(results: Result[], total: number) {
   const s = (ms: number) => (ms / 1000).toFixed(1).padStart(7) + "s";
   const rows = results.flatMap(({ name, ok, ms, phases, up }) => [
     ...phases.flatMap((p) => [
@@ -223,7 +323,9 @@ function ensureImage(alias: string, ...kind: string[]) {
 }
 
 if (import.meta.main) {
-  const { selected, names, slot, out: requested } = parse(Bun.argv.slice(2));
+  const { selected, base, slots, out: requested } = parse(Bun.argv.slice(2));
+  // Without templates every world enrolls from scratch, which costs more than it saves.
+  const plan = spread(selected, base, slots ?? (golden ? undefined : 1));
   checkHost();
   const out = requested ?? mkdtempSync(tmpdir() + "/orbit-proofs-");
   mkdirSync(out, { recursive: true });
@@ -244,11 +346,11 @@ if (import.meta.main) {
     ...process.env,
     WORLD_IMAGE_FINGERPRINT: process.env.WORLD_IMAGE_FINGERPRINT || ensureImage("proof-base"),
   };
-  if (names.some((topology) => spec({ topology }).machines))
+  if (plan.some((lane) => spec(lane).machines))
     env.WORLD_MACHINE_FINGERPRINT ||= ensureImage("proof-machine", "--vm");
   // One pin for every lane, even if a newer Station is published meanwhile. Golden
   // worlds bring their own.
-  if (!golden && names.some((topology) => hosts({ topology }))) {
+  if (!golden && plan.some(hosts)) {
     const { commit, sha256 } = resolveStation();
     Object.assign(env, { WORLD_STATION_COMMIT: commit, WORLD_STATION_SHA256: sha256 });
   }
@@ -272,10 +374,10 @@ if (import.meta.main) {
     });
 
   const results = await Promise.all(
-    names.map((name) =>
-      runLane(
-        name,
-        selected[name]!,
+    plan.map((lane) => {
+      const { name } = lane;
+      return runLane(
+        lane,
         async (phase, args, receipt) => {
           const down = phase === "down";
           if (stopping && !down) return false;
@@ -286,7 +388,6 @@ if (import.meta.main) {
               process.execPath,
               ...args,
               ...(args[0] === "proofs/world.ts" ? ["--state", state(name)] : []),
-              ...(phase === "up" ? ["--slot", slot] : []),
             ],
             {
               env: {
@@ -307,15 +408,15 @@ if (import.meta.main) {
           return code === 0;
         },
         () => world(name),
-      ),
-    ),
+      );
+    }),
   );
   const total_ms = Math.round(performance.now() - began);
   const leaked = leaks([...ids]);
   const passed = results.every((r) => r.ok) && !leaked.length && !stopping;
   console.log(table(results, total_ms));
   if (leaked.length) console.error("Leaked resources:\n" + leaked.join("\n"));
-  const summary = { passed, build_sha: sha(), project, pool: sharedPool, slot: +slot, build_ms: built, total_ms, lanes: results, leaked };
+  const summary = { passed, build_sha: sha(), project, pool: sharedPool, slot: base, build_ms: built, total_ms, lanes: results, leaked };
   writeFileSync(out + "/summary.json", serialize(summary) + "\n");
   console.log(`Summary: ${out}/summary.json`);
   process.exitCode = passed ? 0 : 1;

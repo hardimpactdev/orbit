@@ -114,9 +114,15 @@ export function command(args: string[], input = "", seconds = 30, step?: Step) {
   return p.stdout.toString().trim();
 }
 export const incus = (...args: string[]) => command(client(...args), "", 240);
+// Incus 7.0.2 panics, and takes every other project's sessions with it, when a command
+// ends before the client's control socket is connected. The daemon starts the command
+// without waiting for that socket, so a quick one on a busy host can win. The client sends
+// input only once all its sockets are up. So no command starts before a first line arrives.
+export const gate = ["sh", "-c", 'IFS= read -r _ && exec "$@"', "proof"];
 function guestCommand(w: World, guest: Guest, args: string[]) {
-  return client("exec", w.id + "-" + guest, "-T", "--", ...args);
+  return client("exec", w.id + "-" + guest, "-T", "--", ...gate, ...args);
 }
+export const opened = (input: string) => "\n" + input;
 export function exec(w: World, guest: Guest, args: string[], input = "", seconds = 30) {
   const tool = args[0];
   const phase =
@@ -125,7 +131,7 @@ export function exec(w: World, guest: Guest, args: string[], input = "", seconds
       : tool === "curl" || tool === "incus" || tool === "systemctl" || tool === "nft"
         ? tool
         : "command";
-  return command(guestCommand(w, guest, args), input, seconds, { guest, phase });
+  return command(guestCommand(w, guest, args), opened(input), seconds, { guest, phase });
 }
 export async function installPackages(w: World, guest: Guest, packages: string[]) {
   const apt = [
@@ -142,11 +148,11 @@ export async function installPackages(w: World, guest: Guest, packages: string[]
   ];
   const update = [...apt, "-o", "APT::Update::Error-Mode=any", "update"];
   const install = [...apt, "install", "-y", "--no-install-recommends", ...packages];
-  await guestStep(guest, "apt update", guestCommand(w, guest, update), 180);
-  await guestStep(guest, "apt install", guestCommand(w, guest, install), 360);
+  await commandAsync(guestCommand(w, guest, update), guest + " apt update", 180, opened(""));
+  await commandAsync(guestCommand(w, guest, install), guest + " apt install", 360, opened(""));
 }
 export function execAsync(w: World, guest: Guest, args: string[], input = "", seconds = 30) {
-  return commandAsync(guestCommand(w, guest, args), guest + " command", seconds, input);
+  return commandAsync(guestCommand(w, guest, args), guest + " command", seconds, opened(input));
 }
 export function script(w: World, guest: Guest, source: string, seconds = 30) {
   return exec(w, guest, ["bash", "-eu", "-o", "pipefail", "-s"], source, seconds);
