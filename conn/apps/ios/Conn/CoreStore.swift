@@ -1,7 +1,9 @@
 import Foundation
+import Network
 import Observation
 import OSLog
 import SwiftUI
+import UIKit
 
 /// The launch path through Orbit, shown while no connection is up.
 enum OrbitConnectState: Equatable {
@@ -298,7 +300,22 @@ final class CoreStore {
     private(set) var discoveryError: String?
     private(set) var discovering = false
     private(set) var discoveredPrimary: String?
+    private(set) var hasDeferredNodes = false
     private var lastFleetAttempt: Date?
+    @ObservationIgnored private var networkMonitor: NWPathMonitor?
+    @ObservationIgnored private var receivedInitialPath = false
+    @ObservationIgnored private var inBackground = false
+
+    private func pathChanged(available: Bool) {
+        defer { receivedInitialPath = true }
+        guard receivedInitialPath, available, !inBackground else { return }
+        for store in [self] + Array(linked.values) {
+            store.core?.probe(rebindQuic: true)
+        }
+        Task { await discoverLinked() }
+    }
+
+    deinit { networkMonitor?.cancel() }
     @ObservationIgnored private var viewedLinkedScope: String?
     @ObservationIgnored private var lastWorkDemand: Set<String> = []
     @ObservationIgnored private var demandRefreshTask: Task<Void, Never>?
@@ -535,6 +552,13 @@ final class CoreStore {
         }
         fleetID = saved?.orbitServerId
         if scope.isEmpty {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                let available = path.status == .satisfied
+                Task { @MainActor in self?.pathChanged(available: available) }
+            }
+            monitor.start(queue: .main)
+            networkMonitor = monitor
             session?.launch(saved: saved)
             linkedOrder = UserDefaults.standard.stringArray(forKey: "linkedSessions") ?? []
             for id in linkedOrder {
@@ -548,12 +572,13 @@ final class CoreStore {
                 linked[id] = child
             }
         } else {
-            // A saved linked machine reconnects at once with its saved credentials, beside the
-            // primary and inside the launch grace window. It used to sit suspended until the
-            // primary connected and discovery woke it, which showed "Not connected" and blocked
-            // sending in its threads for a long while after every cold launch. Discovery still
-            // suspends machines Orbit no longer lists or that are asleep.
-            session?.restore(saved: saved)
+            // Restore saved links beside the primary unless the last fleet read
+            // confirmed this Node offline. An explicit open bypasses that hint.
+            if let id = saved?.orbitServerId, UserDefaults.standard.stringArray(forKey: "offlineFleetNodes")?.contains(id) == true {
+                session?.suspend()
+            } else {
+                session?.restore(saved: saved)
+            }
         }
         coldLaunchSession = saved
         if scope.isEmpty {
@@ -639,7 +664,7 @@ final class CoreStore {
     /// Re-evaluates work demand after a short debounce (matching Desktop's 300ms delay) and only
     /// contacts Orbit when the needed Instance set changed.
     func scheduleDemandRefresh() {
-        guard scope.isEmpty, status == .connected, environmentId != nil else { return }
+        guard !inBackground, scope.isEmpty, status == .connected, environmentId != nil else { return }
         demandRefreshTask?.cancel()
         demandRefreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
@@ -657,6 +682,7 @@ final class CoreStore {
 
     /// Reads the fleet, or waits for the read already under way.
     func discoverLinked() async {
+        guard !inBackground else { return }
         if let running = discoveryRun {
             let startedOffline = !discoveryRunConnected
             await running.value
@@ -718,6 +744,9 @@ final class CoreStore {
             // as before; until then only the machine choices are taken.
             guard discovery.inventoryComplete, connected else { return }
             let targets = discovery.targets
+            let offline = targets.filter { $0.isNode && !$0.isAwake }.map(\.serverId)
+            hasDeferredNodes = !offline.isEmpty
+            UserDefaults.standard.set(offline, forKey: "offlineFleetNodes")
             discoveryError = discovery.unresolvedEndpoints.isEmpty ? nil :
                 "Could not verify the server identity at " + discovery.unresolvedEndpoints.joined(separator: ", ")
             discoveredPrimary = primary
@@ -739,7 +768,10 @@ final class CoreStore {
                 let id = target.serverId
                 let existing = linked.values.first { $0.fleetID == id || $0.environmentId == id }
                 if let existing, existing.fleetID == nil { continue }
-                let key = existing?.scope ?? credentials.first { $0.value.orbitServerId == id }?.key ?? UUID().uuidString
+                let savedScope = credentials.first { $0.value.orbitServerId == id }?.key
+                // The picker already lists this Node. Defer allocation until selected or online.
+                if target.isNode, !target.isAwake, existing == nil, savedScope == nil { continue }
+                let key = existing?.scope ?? savedScope ?? UUID().uuidString
                 let child = existing ?? CoreStore(scope: key, deferOrbit: true, publications: publications)
                 child.fleetID = id
                 child.fleetLabel = target.displayTitle
@@ -748,6 +780,10 @@ final class CoreStore {
                 registerLinked(child)
                 if let instanceId = target.instanceId {
                     KeychainStore.markOrbitInstance(instanceId, serverId: id, scope: key)
+                }
+                if target.isNode {
+                    // A working socket is better evidence than a stale registry heartbeat.
+                    if !target.isAwake, child.status == .connected { continue }
                 }
                 guard target.isAwake else {
                     child.suspendFleetSession()
@@ -843,6 +879,11 @@ final class CoreStore {
             firstSnapshotLog = threadId
         }
         openThreadId = threadId
+        if state?.phase == .suspended, !isOrbitInstance, let id = fleetID {
+            startMachineConnection(id, credentials: savedCredential(for: id))
+        } else if status != .connected {
+            core?.probe(rebindQuic: false)
+        }
         session?.openThread(threadId: threadId)
     }
 
@@ -1105,6 +1146,7 @@ final class CoreStore {
         guard choice.usable else { return .unusable }
         let owner = machineStore(id)
         if owner !== self, disabledOrbitLinks.contains(id) { return .turnedOff }
+        if owner?.state?.phase == .suspended, choice.node.isNode { return .notConnected }
         return owner?.connectionAvailability ?? .notConnected
     }
 
@@ -1572,6 +1614,7 @@ final class CoreStore {
         }
         linked.removeAll()
         linkedOrder.removeAll()
+        UserDefaults.standard.removeObject(forKey: "offlineFleetNodes")
         UserDefaults.standard.removeObject(forKey: "linkedSessions")
         publications.invalidate()
     }
@@ -1596,16 +1639,50 @@ final class CoreStore {
         lastError = nil
     }
 
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
     func handleScenePhase(_ phase: ScenePhase) {
         perfMark(stage: "swift.scene_\(phase)")
+        var stores = allOwners
+        if let peek = agentPeek.destination?.owner { stores.append(peek) }
         switch phase {
-        case .active: session?.foreground()
+        case .active:
+            endBackgroundTask()
+            for store in stores {
+                store.inBackground = false
+                store.session?.foreground()
+            }
         case .background:
-            if let openThreadId { persist(position, for: openThreadId) }
-            session?.background()
-        default: return
+            guard !inBackground else { return }
+            discoveryRun?.cancel()
+            discoveryRun = nil
+            demandRefreshTask?.cancel()
+            let sessions = stores.compactMap(\.session)
+            let task = UIApplication.shared.beginBackgroundTask(withName: "Save conversations") { [weak self] in
+                self?.endBackgroundTask()
+            }
+            backgroundTask = task
+            for store in stores {
+                store.inBackground = true
+                if let thread = store.openThreadId { store.persist(store.position, for: thread) }
+                store.session?.background()
+            }
+            Task {
+                await withTaskGroup(of: Void.self) { group in
+                    for session in sessions {
+                        group.addTask { await session.finishBackground() }
+                    }
+                }
+                if backgroundTask == task { endBackgroundTask() }
+            }
+        default: break
         }
-        for child in linked.values { child.handleScenePhase(phase) }
     }
 
     // MARK: - Thread links (orbit://thread/<environment>/<thread>)

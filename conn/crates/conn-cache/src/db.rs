@@ -329,7 +329,9 @@ pub(crate) async fn open_read(
     path: &Path,
     fallback: &SqlitePool,
 ) -> Result<SqlitePool, sqlx::Error> {
-    if path == Path::new(IN_MEMORY) {
+    // The phone only reads one visible window. Serialize it with this scope's
+    // cache writes, keeping the durable outbox on its own FULL-sync connection.
+    if cfg!(target_os = "ios") || path == Path::new(IN_MEMORY) {
         return Ok(fallback.clone());
     }
     if let Some(pool) = shared_read(path) {

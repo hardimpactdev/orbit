@@ -717,6 +717,8 @@ private struct TurningGlyph: UIViewRepresentable {
             turn.repeatCount = .infinity
             turn.timingFunction = CAMediaTimingFunction(name: .linear)
             turn.isRemovedOnCompletion = false
+            // 3° a frame is smooth on a 12 pt glyph: a quarter of the compositor's work at 60.
+            turn.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 20, preferred: 15)
             layer.add(turn, forKey: Self.key)
         } else {
             layer.removeAnimation(forKey: Self.key)

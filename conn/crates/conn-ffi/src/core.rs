@@ -170,7 +170,7 @@ enum PumpControl {
         window: Option<conn_cache::Window>,
     },
     /// Saves the thread list for the next launch now (the app goes to the background).
-    SaveShell,
+    SaveShell(oneshot::Sender<()>),
     /// Every reply on its way, by thread, from the outbox's delivery task, and where to report
     /// the message ids the threads' own rows show.
     Outbox {
@@ -613,9 +613,15 @@ impl ConnCore {
         self.roll_up_watch.borrow().clone()
     }
 
-    /// Saves the thread list for the next launch now.
-    pub(crate) fn save_shell(&self) {
-        let _ = self.ctrl_tx.send(PumpControl::SaveShell);
+    /// Start both drains synchronously, before Swift yields to suspension.
+    pub(crate) fn pause(&self) -> [oneshot::Receiver<()>; 2] {
+        let (saved, receipt) = oneshot::channel();
+        let _ = self.ctrl_tx.send(PumpControl::SaveShell(saved));
+        [self.connection.pause(), receipt]
+    }
+
+    pub(crate) fn resume(&self) {
+        self.connection.resume();
     }
 
     /// Starts a connection. `orbit_server_id` marks an Orbit session: its bearers are reported
@@ -1028,7 +1034,7 @@ impl ConnCore {
                     let _ = tokio::fs::remove_file(dir.join(old)).await;
                 }
                 let settings = conn_cache::Settings {
-                    cover_active: true,
+                    max_background_subscriptions: Some(0),
                     ..conn_cache::Settings::default()
                 };
                 match conn_cache::Engine::open(
@@ -1291,6 +1297,8 @@ impl ConnCore {
         text: String,
         files: Vec<FfiComposerFile>,
     ) -> Result<String, FfiError> {
+        // Probe in parallel. Never wait for the pong before saving or dispatching.
+        self.probe(false);
         // A reply goes through the device outbox when the pairing has one: saved first, sent
         // when it can go, offline too.
         if let FfiComposerTarget::Reply { thread_id, mode } = &target
@@ -1985,9 +1993,6 @@ struct PumpState {
     /// Workspace scan history by `(instance_id, cwd)`.
     workspace_scans: HashMap<(String, String), WorkspaceScanState>,
     open_threads: HashSet<String>,
-    /// Threads held open in the engine, unseen, because the thread list reads their subagents'
-    /// state from their record ([`crate::types::agent_parents`]).
-    agent_watch: HashSet<String>,
     /// When the engine's kept set follows the shell again; `kept_once` after the first time.
     kept_due: Option<Instant>,
     kept_once: bool,
@@ -2051,7 +2056,6 @@ impl PumpState {
             server_config: ServerConfigState::new(),
             workspace_scans: HashMap::new(),
             open_threads: HashSet::new(),
-            agent_watch: HashSet::new(),
             kept_due: None,
             kept_once: false,
             ended_threads: HashSet::new(),
@@ -2316,8 +2320,14 @@ impl PumpState {
     fn sync_shell_run_meta(&self) {
         if let Ok(mut guard) = self.thread_runs.write() {
             for thread in &self.shell.threads {
-                // A thread in memory is authoritative.
-                if self.thread(&thread.id).is_some() {
+                // A recently closed window no longer receives changes. Use shell
+                // activity until the visible subscription has caught up.
+                if self.open_threads.contains(&thread.id)
+                    && self
+                        .engine
+                        .as_ref()
+                        .is_some_and(|engine| engine.is_synchronized(&thread.id))
+                {
                     continue;
                 }
                 guard.insert(
@@ -2378,9 +2388,6 @@ impl PumpState {
                 }
                 self.kept_once = false;
                 self.schedule_kept();
-                // A new engine holds nothing yet: watch again from scratch.
-                self.agent_watch.clear();
-                self.sync_agent_watch();
                 let open: Vec<String> = self.open_threads.iter().cloned().collect();
                 for thread_id in open {
                     self.open_in_engine(&thread_id);
@@ -2431,7 +2438,7 @@ impl PumpState {
                         self.update_thread_run_meta(&thread_id, state);
                     }
                     let shown = self.show_if_open(&thread_id);
-                    if self.agent_watch.contains(&thread_id) {
+                    if self.open_threads.contains(&thread_id) {
                         self.mark_shell();
                     }
                     conn_client::perf_log!(
@@ -2449,17 +2456,24 @@ impl PumpState {
                 self.perf_drawn_pending.remove(&thread_id);
                 self.coalescer.cancel_thread(&thread_id);
                 self.published.remove(&thread_id);
-                // The thread list still reads a watched thread's record.
-                if !self.agent_watch.contains(&thread_id)
-                    && let Some(engine) = &mut self.engine
-                {
+                if let Some(engine) = &mut self.engine {
                     self.opening.remove(&thread_id);
                     engine.close_thread(&thread_id);
                 }
+                if self.shell.synchronized {
+                    self.mark_shell();
+                }
                 true
             }
-            PumpControl::SaveShell => {
+            PumpControl::SaveShell(saved) => {
                 self.save_shell(true);
+                if let Some(engine) = &self.engine {
+                    let flush = engine.flush();
+                    tokio::spawn(async move {
+                        flush.await;
+                        let _ = saved.send(());
+                    });
+                }
                 true
             }
             PumpControl::LoadHistory(id, request) => {
@@ -2739,7 +2753,6 @@ impl PumpState {
                     self.mark_shell();
                     self.schedule_kept();
                     self.save_shell(false);
-                    self.sync_agent_watch();
                 }
                 if !change.threads_changed.is_empty() {
                     self.resubscribe_ended_threads();
@@ -2776,6 +2789,24 @@ impl PumpState {
                         | OrchestrationV2ThreadStreamItem::Synchronized(_)
                 );
                 let is_snapshot = matches!(item, OrchestrationV2ThreadStreamItem::Snapshot(_));
+                // Text appended to a streaming item: the only change that publishes at the
+                // slower streamed-text cadence. A preview that starts or ends does not.
+                let appended_text = matches!(
+                    &item,
+                    OrchestrationV2ThreadStreamItem::LivePreview(preview) if preview.action == "append"
+                );
+                // An item's first streamed text shows at once: it never waits for a window that
+                // the run's start or the user's own message opened just before it.
+                let first_text = match &item {
+                    OrchestrationV2ThreadStreamItem::LivePreview(preview) => {
+                        self.thread(&thread_id).is_some_and(|state| {
+                            state
+                                .live_preview(&preview.item_id)
+                                .is_none_or(|shown| shown.text.is_empty())
+                        })
+                    }
+                    _ => false,
+                };
                 if is_snapshot {
                     self.history_failed.remove(&thread_id);
                 }
@@ -2813,13 +2844,18 @@ impl PumpState {
                 // only a change to those records reaches the list, not every streamed event.
                 if changed && self.agent_records(&thread_id) != agents_before {
                     self.mark_shell();
-                    self.sync_agent_watch();
                 }
                 // A thread-level event (model, title, ...) changes the header, not the timeline.
                 let meta = open.then(|| self.resolve_thread_meta(&thread_id)).flatten();
                 let emit = changed || force_emit || meta != meta_before;
                 if open && emit {
-                    self.coalescer.mark_thread(&thread_id);
+                    if first_text && changed {
+                        self.coalescer.force_thread(&thread_id);
+                    } else if appended_text && meta == meta_before {
+                        self.coalescer.mark_thread_text(&thread_id);
+                    } else {
+                        self.coalescer.mark_thread(&thread_id);
+                    }
                 }
                 if force_emit {
                     conn_client::perf_log!(
@@ -2911,42 +2947,6 @@ impl PumpState {
             ClientEvent::Annotations { .. } => {}
             ClientEvent::PanelRequest(_) => {}
         }
-    }
-
-    /// Holds open, unseen, the threads whose record the thread list reads, and lets go of the rest
-    /// (desktop `sync_open_threads` with `sidebar_agent_parents`). A thread the reader has open
-    /// stays open either way.
-    fn sync_agent_watch(&mut self) {
-        if !self.follow_inventory || self.engine.is_none() || !self.shell.synchronized {
-            return;
-        }
-        let want = crate::types::agent_parents(&self.shell, |id| self.thread(id));
-        if want == self.agent_watch {
-            return;
-        }
-        let gone: Vec<String> = self.agent_watch.difference(&want).cloned().collect();
-        let new: Vec<String> = want.difference(&self.agent_watch).cloned().collect();
-        self.agent_watch = want;
-        for id in gone {
-            if !self.open_threads.contains(&id)
-                && let Some(engine) = &mut self.engine
-            {
-                self.opening.remove(&id);
-                engine.close_thread(&id);
-            }
-        }
-        for id in new {
-            if self.open_threads.contains(&id) {
-                continue;
-            }
-            let Some(engine) = &mut self.engine else {
-                return;
-            };
-            if let Some(pending) = engine.open_thread(&id) {
-                self.finish_open_later(id, pending);
-            }
-        }
-        self.mark_shell();
     }
 
     /// What the thread list reads from `thread_id`'s record: each subagent record's id, status and
@@ -3132,7 +3132,12 @@ impl PumpState {
             return;
         }
         self.sync_shell_run_meta();
-        let snapshot = build_shell_snapshot(&self.shell, |id| self.thread(id));
+        let snapshot = build_shell_snapshot(&self.shell, |id| {
+            self.open_threads
+                .contains(id)
+                .then(|| self.thread(id))
+                .flatten()
+        });
         self.publish_shell(snapshot);
     }
 

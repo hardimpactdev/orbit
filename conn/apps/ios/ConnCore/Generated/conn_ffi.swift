@@ -2207,7 +2207,7 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
     func activeRemoteChildEnvironments() async  -> [String]
     
     /**
-     * The app went to the background: save the thread list now, for the next launch.
+     * Stop delivery and flush the thread cache before suspension.
      */
     func background() 
     
@@ -2246,6 +2246,11 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      * rather than sent with a guessed revision.
      */
     func editableProjectIcons()  -> [FfiOrbitSyncProject]
+    
+    /**
+     * Wait for this session's background transport and cache drains, off the UI thread.
+     */
+    func finishBackground() async 
     
     /**
      * Where a link resolved by [`OrbitCore::resolve_agent_link`] opens, for the link's
@@ -2465,7 +2470,7 @@ open func activeRemoteChildEnvironments()async  -> [String]  {
 }
     
     /**
-     * The app went to the background: save the thread list now, for the next launch.
+     * Stop delivery and flush the thread cache before suspension.
      */
 open func background()  {try! rustCall() {
         uniffiCallStatus in
@@ -2552,6 +2557,26 @@ open func editableProjectIcons() -> [FfiOrbitSyncProject]  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Wait for this session's background transport and cache drains, off the UI thread.
+     */
+open func finishBackground()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_connsession_finish_background(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_void,
+            completeFunc: ffi_conn_ffi_rust_future_complete_void,
+            freeFunc: ffi_conn_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
 }
     
     /**
@@ -31896,7 +31921,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_active_remote_child_environments() != 63492) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_background() != 57913) {
+    if (uniffi_conn_ffi_checksum_method_connsession_background() != 1067) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_close_thread() != 18448) {
@@ -31915,6 +31940,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_editable_project_icons() != 36057) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_finish_background() != 61023) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_follow_agent_link() != 57848) {

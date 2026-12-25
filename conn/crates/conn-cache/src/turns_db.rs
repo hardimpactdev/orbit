@@ -181,6 +181,26 @@ impl TurnBlobCache {
             .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)
             .pragma("mmap_size", "0");
 
+        // Most phone scopes only use the shell. Do not start a turns worker until
+        // a turn page is read or saved. The same worker can serve both directions.
+        if cfg!(target_os = "ios") {
+            let writer = SqlitePoolOptions::new()
+                .max_connections(1)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        conn.execute(SCHEMA).await?;
+                        Ok(())
+                    })
+                })
+                .connect_lazy_with(writer_opts);
+            return Ok(Self {
+                reader: writer.clone(),
+                writer,
+                path: resolved,
+                write_ops: Arc::new(AtomicU64::new(0)),
+            });
+        }
+
         let writer = SqlitePoolOptions::new()
             .max_connections(1)
             .min_connections(1)

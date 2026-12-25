@@ -200,8 +200,9 @@ struct LiveWorkRow: View {
 }
 
 /// Conn's `live-tool-shine`: a 72 pt highlight band sweeps the label over 1.35 s, then rests
-/// 1.45 s. The sweep is smooth (a keyframe animation of the band's mask); Reduce Motion shows
-/// plain muted text.
+/// 1.45 s. Core Animation runs the sweep in the render server (`ShimmerHighlightView`), so the
+/// app evaluates no view and wakes for no frame while it runs; Reduce Motion shows plain muted
+/// text.
 struct ShimmerText: View {
     let text: String
     let size: CGFloat
@@ -214,54 +215,129 @@ struct ShimmerText: View {
     }
 
     var body: some View {
-        let font = Font.system(size: size)
         Text(text)
-            .font(font)
+            .font(.system(size: size))
             .lineLimit(1)
             .foregroundStyle(theme.mutedForeground)
             .overlay {
                 if !reduceMotion {
-                    // A smooth sweep at the display's frame rate (Nick: the stepped one looked
-                    // low-FPS). Only this label's band moves; the rest pause matches the old timing.
-                    Text(text)
-                        .font(font)
-                        .lineLimit(1)
-                        .foregroundStyle(theme.foreground)
-                        .keyframeAnimator(initialValue: 0.0, repeating: true) { content, progress in
-                            content.mask { ShimmerBand(progress: progress) }
-                        } keyframes: { _ in
-                            LinearKeyframe(1.0, duration: ShimmerSchedule.sweep)
-                            LinearKeyframe(1.0, duration: ShimmerSchedule.pause)
-                        }
+                    ShimmerHighlight(text: text, size: size, color: UIColor(theme.foreground))
                         .accessibilityHidden(true)
                 }
             }
     }
 }
 
-private struct ShimmerBand: View {
-    /// 0 is the band's left edge off the text's left, 1 is its left edge past the text's right.
-    let progress: Double
-    private static let width: CGFloat = 72
+/// The label again in the foreground colour, shown only through the moving band.
+private struct ShimmerHighlight: UIViewRepresentable {
+    let text: String
+    let size: CGFloat
+    let color: UIColor
 
-    var body: some View {
-        GeometryReader { geometry in
-            LinearGradient(
-                stops: [
-                    .init(color: .white.opacity(0), location: 0),
-                    .init(color: .white.opacity(0.12), location: 0.15),
-                    .init(color: .white.opacity(0.55), location: 0.35),
-                    .init(color: .white, location: 0.5),
-                    .init(color: .white.opacity(0.55), location: 0.65),
-                    .init(color: .white.opacity(0.12), location: 0.85),
-                    .init(color: .white.opacity(0), location: 1),
-                ],
-                startPoint: .leading, endPoint: .trailing
-            )
-            .frame(width: Self.width)
-            .offset(x: -Self.width + progress * (geometry.size.width + Self.width))
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+    func makeUIView(context: Context) -> ShimmerHighlightView { ShimmerHighlightView() }
+
+    func updateUIView(_ view: ShimmerHighlightView, context: Context) {
+        view.label.text = text
+        view.label.font = .systemFont(ofSize: size)
+        view.label.textColor = color
+    }
+}
+
+/// A label masked by a gradient band. Each sweep is one finite render-server animation; between
+/// sweeps nothing animates, so the compositor rests too. The sweeps stop while the view is off
+/// screen or the app is not active.
+final class ShimmerHighlightView: UIView {
+    let label = UILabel()
+    private let band = CAGradientLayer()
+    private var timer: Timer?
+    private var active = UIApplication.shared.applicationState == .active
+    private static let bandWidth: CGFloat = 72
+    private static let sweepKey = "conn.shimmer"
+
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.backgroundColor = .clear
+        addSubview(label)
+        band.startPoint = CGPoint(x: 0, y: 0.5)
+        band.endPoint = CGPoint(x: 1, y: 0.5)
+        band.colors = [0, 0.12, 0.55, 1, 0.55, 0.12, 0].map { UIColor.white.withAlphaComponent($0).cgColor }
+        band.locations = [0, 0.15, 0.35, 0.5, 0.65, 0.85, 1]
+        label.layer.mask = band
+        // Selector observers end with the view; no removal is needed.
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(resignedActive), name: UIApplication.willResignActiveNotification, object: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    @objc private func becameActive() {
+        active = true
+        run()
+    }
+
+    @objc private func resignedActive() {
+        active = false
+        run()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        label.frame = bounds
+        // At rest the band sits off the label's left edge: the highlight is hidden.
+        band.bounds = CGRect(x: 0, y: 0, width: Self.bandWidth, height: bounds.height)
+        band.position = CGPoint(x: -Self.bandWidth / 2, y: bounds.midY)
+        CATransaction.commit()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        run()
+    }
+
+    /// Starts the sweeps when the label can be seen, and stops them when it cannot.
+    private func run() {
+        guard window != nil, active else {
+            timer?.invalidate()
+            timer = nil
+            band.removeAnimation(forKey: Self.sweepKey)
+            return
         }
+        guard timer == nil else { return }
+        sweep()
+        // One wake per cycle; the tolerance lets the system line it up with other timers.
+        let timer = Timer(timeInterval: ShimmerSchedule.sweep + ShimmerSchedule.pause, repeats: true) { [weak self] timer in
+            let alive = MainActor.assumeIsolated { () -> Bool in
+                guard let self else { return false }
+                self.sweep()
+                return true
+            }
+            // The run loop holds the timer; it ends with the view.
+            if !alive { timer.invalidate() }
+        }
+        timer.tolerance = 0.1
+        // Common modes: the label keeps shimmering while the feed scrolls.
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func sweep() {
+        guard bounds.width > 0 else { return }
+        let sweep = CABasicAnimation(keyPath: "position.x")
+        sweep.fromValue = -Self.bandWidth / 2
+        sweep.toValue = bounds.width + Self.bandWidth / 2
+        sweep.duration = ShimmerSchedule.sweep
+        sweep.timingFunction = CAMediaTimingFunction(name: .linear)
+        // A soft band needs no more than 30 frames a second: half the compositor's work at 60.
+        sweep.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+        band.add(sweep, forKey: Self.sweepKey)
     }
 }
 

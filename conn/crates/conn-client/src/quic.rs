@@ -205,7 +205,11 @@ fn build_quinn_client_config(
         .map_err(|err| QuicConnectError::Transport(format!("quinn tls config error: {err}")))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    // The application ping also keeps the QUIC mapping alive. Avoid a second
+    // phone timer racing it. The server still has its own transport keepalive.
+    if !cfg!(target_os = "ios") {
+        transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    }
     if let Ok(idle) = Duration::from_secs(120).try_into() {
         transport.max_idle_timeout(Some(idle));
     }

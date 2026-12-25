@@ -149,9 +149,15 @@ private struct KitTurningArc: UIViewRepresentable {
 private final class KitArcView: UIView {
     let arc = CAShapeLayer()
     var turning = true { didSet { turn() } }
+    /// The arc rests while the app is not in front.
+    private var active = UIApplication.shared.applicationState == .active
 
     init() {
         super.init(frame: .zero)
+        // Selector observers end with the view; no removal is needed.
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(resignedActive), name: UIApplication.willResignActiveNotification, object: nil)
         isOpaque = false
         backgroundColor = .clear
         arc.fillColor = nil
@@ -178,9 +184,19 @@ private final class KitArcView: UIView {
         turn()
     }
 
+    @objc private func becameActive() {
+        active = true
+        turn()
+    }
+
+    @objc private func resignedActive() {
+        active = false
+        turn()
+    }
+
     private func turn() {
         let key = "kitTurn"
-        guard turning && window != nil else {
+        guard turning && active && window != nil else {
             arc.removeAnimation(forKey: key)
             return
         }
@@ -191,6 +207,8 @@ private final class KitArcView: UIView {
         anim.duration = 0.9
         anim.repeatCount = .infinity
         anim.isRemovedOnCompletion = false
+        // 30 frames a second turn a small arc smoothly at half the compositor's work.
+        anim.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         arc.add(anim, forKey: key)
     }
 }
