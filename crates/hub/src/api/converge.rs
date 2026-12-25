@@ -72,7 +72,7 @@ fn validate_scope(node: &db::Node, scope: Option<&[String]>, single: bool) -> Ap
     if let Some(scope) = scope {
         for role in scope {
             check_role(role)?;
-            if !node.roles.iter().any(|r| &r.role == role) {
+            if !node.roles.iter().any(|r| ownership_name(&r.role) == role) {
                 return Err(ApiError::validation(
                     "roles",
                     format!("node {} has no role {role}", node.name),
@@ -98,7 +98,11 @@ async fn admit(
     {
         return Err(ApiError::conflict(
             "node.busy",
-            format!("role {} on node {} is changing", r.role, node.name),
+            format!(
+                "role {} on node {} is changing",
+                ownership_name(&r.role),
+                node.name
+            ),
         ));
     }
     let target = Target::of(node, scope);
@@ -110,14 +114,20 @@ async fn admit(
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "node.role_conflict",
-                format!("Role [{role}] is already assigned to node [{holder}]."),
+                format!(
+                    "Role [{}] is already assigned to node [{holder}].",
+                    ownership_name(role)
+                ),
             ));
         }
         if let Some(holder) = batch_singletons.get(ownership_name(role)) {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "node.role_conflict",
-                format!("Role [{role}] is already assigned to node [{holder}]."),
+                format!(
+                    "Role [{}] is already assigned to node [{holder}].",
+                    ownership_name(role)
+                ),
             ));
         }
         batch_singletons.insert(ownership_name(role).to_owned(), node.name.clone());
@@ -677,7 +687,10 @@ mod tests {
             let items = node["drift"]["items"].as_array().unwrap();
             let role_item = items
                 .iter()
-                .find(|item| item["family"] == "role" && item["resource"] == role)
+                .find(|item| {
+                    item["family"] == "role"
+                        && item["resource"] == orbit_proto::ownership_name(role)
+                })
                 .unwrap();
             assert_eq!(role_item["matches"], true, "{role}: {body}");
             let firewall = items
@@ -718,7 +731,7 @@ mod tests {
         assert_eq!(broker["listen"], "10.44.0.9:4222");
         assert_eq!(
             broker["authorization"],
-            json!({"issuer": state.nats_keys.authorization().issuer, "gateway": state.nats_keys.legacy_user()})
+            json!({"issuer": state.nats_keys.authorization().issuer, "hub": state.nats_keys.legacy_user()})
         );
         // Once the rotation admits the new user, a converge carries both to the broker, whatever this Hub started with.
         db::nats_user::set(db::nats_user::Phase::Admitted)
@@ -2601,6 +2614,7 @@ mod tests {
             .copied()
             .filter(|role| *role != "nats")
         {
+            let public = orbit_proto::ownership_name(singleton);
             let first = format!("{singleton}-1");
             let second = format!("{singleton}-2");
             // `first` failed without checking in; `second` holds the active singleton.
@@ -2623,7 +2637,7 @@ mod tests {
             assert_eq!(body["error"]["code"], "node.role_conflict");
             assert_eq!(
                 body["error"]["message"],
-                format!("Role [{singleton}] is already assigned to node [{second}].")
+                format!("Role [{public}] is already assigned to node [{second}].")
             );
             assert_eq!(
                 db::get_role(&first, singleton)
@@ -2703,7 +2717,7 @@ mod tests {
             assert!(
                 err.message().contains("node.role_conflict")
                     && err.message().contains(&format!(
-                        "Role [{singleton}] is already assigned to node [{second}]."
+                        "Role [{public}] is already assigned to node [{second}]."
                     )),
                 "{singleton}: {err}"
             );
@@ -2742,7 +2756,8 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
             assert_eq!(body["error"]["code"], "node.role_conflict");
-            let refusal = format!("Role [{singleton}] is already assigned to node [{a}].");
+            let public = orbit_proto::ownership_name(singleton);
+            let refusal = format!("Role [{public}] is already assigned to node [{a}].");
             assert_eq!(body["error"]["message"], refusal);
 
             // A job already past admission plans no work for the second holder either.

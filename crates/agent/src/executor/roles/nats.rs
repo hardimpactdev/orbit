@@ -812,8 +812,8 @@ pub(crate) mod tests {
             store_dir: STORE_DIR.into(),
             authorization: Authorization {
                 issuer: "AISSUER".into(),
-                hub: None,
-                gateway: Some("UGATEWAY".into()),
+                hub: Some("UGATEWAY".into()),
+                gateway: None,
             },
             websocket: websocket.then(|| Websocket {
                 listen: "10.44.0.9:4223".parse().unwrap(),
@@ -1243,7 +1243,7 @@ pub(crate) mod tests {
         let (b, mut host) = adopted(dir.path(), &legacy);
         let before = fs::read_to_string(&b.paths.config).unwrap();
         let mut both = legacy.clone();
-        both.authorization.hub = Some("UHUB".into());
+        both.authorization.gateway = both.authorization.hub.replace("UHUB".into());
         let b = Broker {
             config: Some(both.clone()),
             ..b
@@ -2034,7 +2034,7 @@ pub(crate) mod tests {
         .unwrap();
         let mut c = config(true);
         let gateway = "UA6KOMQ67XOE3FHE37W4OXADVXVYISBNLTBUT2LSY5VFKAIJ7CRDR2RZ";
-        c.authorization.gateway = Some(gateway.into());
+        c.authorization.hub = Some(gateway.into());
         fs::write(
             &conf,
             config_text(&c, pem.to_str().unwrap(), Some("hub-broker")),

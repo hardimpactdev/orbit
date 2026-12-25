@@ -1,4 +1,4 @@
-# Factory CI runner pool: list configured CI runner places via GET /api/v1/ci/runners and
+# CI runner pool: list configured CI runner places via GET /api/v1/ci/runners and
 # reconcile per-node runner places via PUT /api/v1/ci/runners/{node} (Operation ci.runners_reconcile).
 command: ci:runners
 commands:
@@ -21,7 +21,6 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
     stages:
       - act:
           - api:
@@ -75,7 +74,6 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
     act:
       - api:
           method: PUT
@@ -104,16 +102,12 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
     stages:
       - act:
-          # Factory depends on Tasks until Tasks owns the routes and the factory switch returns 422.
-          - api: {method: POST, path: extensions/factory/disable, expect: {status: [200, 422]}}
           - api: {method: POST, path: extensions/tasks/disable, expect: {status: 200}}
         expect:
           - api: {method: GET, path: ci/runners, expect: {status: 409, code: extension.disabled, request: none}}
       - act:
           - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-          - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
         expect:
           - api: {method: GET, path: ci/runners, expect: {status: 200, request: none}}

@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:start
   %% kind: tasks.provision
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
-  %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a Factory maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and Gateway startup queues eligible unflagged `todo` tasks left unqueued, oldest `ready_at` first; `task:start` stays for retries and the optional `allowed_models`, `max_requests` and `guidance`
+  %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and Gateway startup queues eligible unflagged `todo` tasks left unqueued, oldest `ready_at` first; `task:start` stays for retries and the optional `allowed_models`, `max_requests` and `guidance`
   %% deviation: a publication retry runs inside the `tasks.provision` Operation and fails with the failed publication step's own error, not `tasks.publish_failed`
   autonumber
   %% lane C icon=terminal pill=caller tone=gray

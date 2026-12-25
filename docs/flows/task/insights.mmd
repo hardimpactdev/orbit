@@ -5,14 +5,14 @@ sequenceDiagram
   %% lane G icon=gateway pill=report tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>Factory
+  participant G as Hub<br/>Tasks
   participant D as Database<br/>task and Project records
   C->>G: GET /api/v1/task-insights<br/>period · project_id
   alt unknown peer, forbidden origin or missing Gateway access
     G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
   else unknown argument, invalid period or invalid Project ID
     G--xC: 422 validation_failed
-  else Factory is disabled
+  else Tasks is disabled
     G--xC: 409 extension.disabled
   else admitted
     Note over G: Select the interval: 1h = 12 × 5 min · 3h = 12 × 15 min · 6h = 24 × 15 min · 12h = 24 × 30 min<br/>24h = 24 × 1 hour · 7d = 7 × 1 day · 30d (default) = 30 × 1 day<br/>End at the next UTC interval boundary, including the interval in progress<br/>Compare with the preceding equal window

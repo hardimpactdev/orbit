@@ -262,7 +262,8 @@ class RealTree(unittest.TestCase):
         self.assertNotIn("deferred", {s for s, _ in state.values()})
         self.assertFalse([k for k in state if k[1].startswith("/api/v1/conn/me/push")])
         candidates = {k for k, (s, _) in state.items() if s == "retirement-candidate"}
-        self.assertEqual(candidates, set())
+        # A copy of a nested seed may keep an inner runtime from before the Hub's routes moved.
+        self.assertEqual(candidates, {("GET", "/api/v1/gateway/status")})
         # 2D-7 removed Station's thread title upload: nothing posts an environment's threads.
         self.assertNotIn(("POST", "/api/v1/conn/environments/{environment}/threads"), state)
         # 2B-7 retired Station's pairing calls: no caller makes them any more.
@@ -647,8 +648,9 @@ class Regressions(_MutationTestBase):
         self.plant_beacon()
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
-        data["unsupported"].append(dict(data["unsupported"][0]))
-        data["unsupported"].append({**data["unsupported"][0], "method": "FETCH"})
+        beacon = next(e for e in data["unsupported"] if e["caller"] == BEACON_CALLER)
+        data["unsupported"].append(dict(beacon))
+        data["unsupported"].append({**beacon, "method": "FETCH"})
         path.write_text(json.dumps(data))
         found = problems(self.tmp)
         self.assertEqual(len(found), 2, found)
@@ -803,7 +805,8 @@ class Document245(unittest.TestCase):
         baseline = {(e["method"], callers.shape(e["path"])): e for e in data["unsupported"]}
         doc = {(m, callers.shape(p)) for m, p in DOC_245}
         self.assertEqual(len(doc), 8)
-        self.assertEqual(sorted(set(baseline) - doc), [])
+        # The one entry outside it goes to a nested fleet's own, possibly older Gateway, never to the Hub.
+        self.assertEqual(sorted(set(baseline) - doc), [("GET", "/api/v1/gateway/status")])
         # 245's two Station pairing gaps left the baseline when 2B-7 removed their only caller, its
         # five managed gaps when 2D-3 removed managed mode, and the threads POST when 2D-7 removed
         # the thread title upload.
@@ -814,7 +817,7 @@ class Document245(unittest.TestCase):
             ("POST", "/api/v1/conn/managed/ack"), ("POST", "/api/v1/conn/managed/attention"),
             ("POST", "/api/v1/conn/managed/authority"), ("POST", "/api/v1/conn/managed/introspect"),
             ("POST", "/api/v1/conn/managed/realtime")])
-        self.assertEqual(baseline, {})
+        self.assertEqual(sorted(set(baseline) & doc), [])
         self.assertEqual(data["commander"]["excluded"], [])
         self.assertEqual(callers.EXCLUDABLE, {})
 

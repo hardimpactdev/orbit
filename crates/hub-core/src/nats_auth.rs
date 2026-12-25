@@ -110,12 +110,18 @@ impl Keys {
     }
 
     /// The public keys a broker's authorization names at `phase`. The running Hub keeps the phase it started with, so
-    /// a broker it configures takes the stored one.
+    /// a broker it configures takes the stored one. `hub` is always the Hub's user; `gateway` names the former one
+    /// only while a rotation admits both.
     pub fn authorization_in(&self, phase: Phase) -> orbit_proto::nats::Authorization {
+        let (hub, former) = if phase.admits_hub() {
+            (&self.hub, phase.admits_legacy().then_some(&self.gateway))
+        } else {
+            (&self.gateway, None)
+        };
         orbit_proto::nats::Authorization {
             issuer: self.issuer.public_key(),
-            hub: phase.admits_hub().then(|| self.hub.public_key()),
-            gateway: phase.admits_legacy().then(|| self.gateway.public_key()),
+            hub: Some(hub.public_key()),
+            gateway: former.map(KeyPair::public_key),
         }
     }
 
@@ -1780,7 +1786,10 @@ mod unit_tests {
             (Phase::Retired, vec![&hub], &hub),
         ] {
             let keys = keys().in_phase(phase);
-            assert_eq!(keys.authorization().users(), users, "{phase:?}");
+            let authorization = keys.authorization();
+            assert_eq!(authorization.users(), users, "{phase:?}");
+            assert_eq!(authorization.hub.as_ref(), Some(users[0]), "{phase:?}");
+            assert_eq!(authorization.gateway.as_ref(), users.get(1).copied());
             let user = KeyPair::from_seed(&keys.connect_seed()).unwrap();
             assert_eq!(&user.public_key(), connects, "{phase:?}");
             assert_eq!(keys.authorization().issuer, legacy.issuer.public_key());

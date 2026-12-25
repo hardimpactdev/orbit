@@ -1,21 +1,17 @@
 ---
-title: "Factory"
-description: "Hub extension for the auto_merge policy, dependency scanning, maintenance rounds, Docker Process CI runners, and task delivery insights."
+title: "Autonomous delivery"
+description: "What the Tasks extension does on its own: auto-merge, dependency maintenance, CI runners, and delivery insights."
 ---
 
-**Factory** (`factory`) is an Orbit [extension](/concepts/extensions) (depending on [`tasks`](/concepts/tasks) and [`ai-router`](/concepts/ai-router)) that closes the autonomous delivery loop on top of Tasks.
+The [Tasks](/concepts/tasks) extension can carry work past review without a person: it merges verified pull requests, keeps dependencies current, runs CI places on your nodes and reports how delivery goes. Enable `tasks` with [`extension:enable`](/api/extension/enable); it needs [`ai-router`](/concepts/ai-router). There is no separate extension for these features, and each Project opts in to merging and maintenance.
 
-With Factory's `auto_merge` policy on, Hub queues a task pull request once CI passes on the approved head. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, Hub squash-merges that head directly. The same applies to eligible pull requests opened outside tasks.
+With a Project's `auto_merge` on, the Hub queues a task pull request once CI passes on the approved head. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, the Hub squash-merges that head directly. The same applies to eligible pull requests opened outside tasks.
 
-Tasks responds to red CI, trusted feedback and merge conflicts whether or not Factory is on. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
-
-<Note>
-Factory is being folded into [Tasks](/concepts/tasks). Tasks already owns the reactions to its own open pull requests; `auto_merge` and `maintenance` will become Tasks Project settings.
-</Note>
+Tasks responds to red CI, trusted feedback and merge conflicts whether or not `auto_merge` is on. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
 
 ## Project settings: `auto_merge` and `maintenance`
 
-Configure autonomy per Project via extension-owned Project settings on [`project:update`](/api/project/update):
+Configure autonomy per Project with the Tasks settings on [`project:update`](/api/project/update):
 
 - **`auto_merge`:** Enables webhook-driven merging of task pull requests, and of trusted pull requests opened outside tasks, once required checks pass.
 - **`maintenance`:** Enables periodic dependency scanning and automated maintenance rounds.
@@ -34,11 +30,11 @@ If GitHub refuses a direct merge, Hub holds that head until you push a new commi
 ## Dependency scanning and maintenance rounds
 
 - **Dependency inspection:** Inspect locked dependencies on a Project or Instance with [`project:dependencies:show`](/api/task/project-dependencies-show) and [`instance:dependencies:show`](/api/task/instance-dependencies-show).
-- **Maintenance rounds:** When `maintenance` is enabled, Factory observes outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically. A round creates at most one task per ecosystem, with at most ten packages, those with an advisory first; the rest wait for a later round. Each maintenance task is created in `todo`, so it starts at once (see [`task:start`](/api/task/start#behavior)).
+- **Maintenance rounds:** When `maintenance` is on, Tasks observes outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically. A round creates at most one task per ecosystem, with at most ten packages, those with an advisory first; the rest wait for a later round. Each maintenance task is created in `todo`, so it starts at once (see [`task:start`](/api/task/start#behavior)).
 
 ## Docker Process CI runners
 
-Factory CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`), never as a core node role. Inspect runner places with [`ci:runners`](/api/task/ci-runners) and reconcile runner capacity on a node with [`ci:runners:reconcile`](/api/task/ci-runners-reconcile).
+CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`), never as a core node role. Inspect runner places with [`ci:runners`](/api/task/ci-runners) and reconcile runner capacity on a node with [`ci:runners:reconcile`](/api/task/ci-runners-reconcile).
 
 ## Task delivery insights
 
@@ -46,7 +42,7 @@ Query task throughput, cycle time, and merge outcomes with [`task:insights`](/ap
 
 ## Hub-internal Operations
 
-Factory drives deterministic Git, merge, and maintenance steps through five Hub-internal Operations:
+Tasks drives deterministic Git, merge, and maintenance steps through five Hub-internal Operations:
 
 - `tasks.pr_merge`: queues a verified Orbit-authored task pull request for merge.
 - `tasks.dependency_merge`: merges a verified dependency-update pull request.
@@ -59,8 +55,8 @@ Factory drives deterministic Git, merge, and maintenance steps through five Hub-
 | Endpoint | MCP tool | Purpose |
 | --- | --- | --- |
 | [`task:insights`](/api/task/task-insights) | `task-insights` | Show task delivery insights. |
-| [`ci:runners`](/api/task/ci-runners) | `ci-runners` | List Factory CI runners and places. |
-| [`ci:runners:reconcile`](/api/task/ci-runners-reconcile) | `ci-runners-reconcile` | Reconcile Factory CI runner places on a node. |
+| [`ci:runners`](/api/task/ci-runners) | `ci-runners` | List CI runners and places. |
+| [`ci:runners:reconcile`](/api/task/ci-runners-reconcile) | `ci-runners-reconcile` | Reconcile CI runner places on a node. |
 | [`project:dependencies:show`](/api/task/project-dependencies-show) | `project-dependencies-show` | Show a Project's locked dependencies. |
 | [`instance:dependencies:show`](/api/task/instance-dependencies-show) | `instance-dependencies-show` | Show an Instance's locked dependencies. |
-| [`metrics:task-insights`](/api/task/metrics-task-insights) | `metrics-task-insights` | Scrape task delivery metrics. |
+| [`metrics:task-insights`](/api/task/metrics-task-insights) | HTTP only | Scrape task delivery metrics; needs the [`metrics`](/concepts/metrics) extension. |

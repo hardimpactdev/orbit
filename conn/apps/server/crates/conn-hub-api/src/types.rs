@@ -1091,7 +1091,7 @@ pub struct TaskInsightsDailyItem {
     ///Fraction of all reported tasks spent on automated maintenance (maintenance_tasks / tasks), including unmerged rows. Null when there are no rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub maintenance_share: ::std::option::Option<f64>,
-    ///Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs.
+    ///Distinct reported tasks in their Project's dependency rounds (including finished rounds) or shared base branch CI repairs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub maintenance_tasks: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
@@ -1157,7 +1157,7 @@ pub struct TaskInsightsHourlyItem {
     ///Fraction of all reported tasks spent on automated maintenance (maintenance_tasks / tasks), including unmerged rows. Null when there are no rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub maintenance_share: ::std::option::Option<f64>,
-    ///Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs.
+    ///Distinct reported tasks in their Project's dependency rounds (including finished rounds) or shared base branch CI repairs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub maintenance_tasks: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
@@ -1218,7 +1218,7 @@ pub struct TaskInsightsOpen {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsOpenOldestRedPr {
     pub age_ms: i64,
-    ///When Factory recorded the red check on the pull request's head.
+    ///When Tasks recorded the red check on the pull request's head.
     pub failed_at: ::std::string::String,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub failed_check: ::std::option::Option<::std::string::String>,
@@ -1329,7 +1329,7 @@ pub struct TaskInsightsSummary {
     ///Fraction of all reported tasks spent on automated maintenance (maintenance_tasks / tasks), including unmerged rows. Null when there are no rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub maintenance_share: ::std::option::Option<f64>,
-    ///Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs.
+    ///Distinct reported tasks in their Project's dependency rounds (including finished rounds) or shared base branch CI repairs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub maintenance_tasks: ::std::option::Option<i64>,
     ///Rows whose pull request merged.

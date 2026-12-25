@@ -351,7 +351,6 @@ cases:
       conflicting or busy conversion without a change, then becomes a monorepo in place, keeps its identity and data
       across a retry, and refuses the reverse.
     setup:
-      - api: {method: POST, path: extensions/factory/disable, expect: {status: [200, 422]}}
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/documents/enable, expect: {status: 200}}

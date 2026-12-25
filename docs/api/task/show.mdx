@@ -46,7 +46,7 @@ A top-level task’s read adds `delivery_revisions`, each revision Orbit publish
 
 ## Task instance state
 
-A top-level task's `hub` reports four facts that change independently: the task's lifecycle `status`, the task instance's `power` (`awake`, `asleep` or `unknown`), its `setup` (`ready`, `not_ready` or `unknown`), and `conn_server` (`usable`, `unavailable` or `unknown`). `station` is deprecated: it repeats `conn_server` for Conn apps installed before the rename. `hub.instance_state` adds one value that tells the task instance's situation apart, including a wake in progress:
+A top-level task's `hub` reports four facts that change independently: the task's lifecycle `status`, the task instance's `power` (`awake`, `asleep` or `unknown`), its `setup` (`ready`, `not_ready` or `unknown`), and `conn_server` (`usable`, `unavailable` or `unknown`). `hub.instance_state` adds one value that tells the task instance's situation apart, including a wake in progress:
 
 | `instance_state` | Meaning |
 | --- | --- |

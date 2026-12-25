@@ -1407,7 +1407,7 @@ impl From<&HubTaskState> for FfiHubTaskState {
         Self {
             power: value.power.into(),
             setup: value.setup.into(),
-            station: value.station.into(),
+            station: value.conn_server.into(),
             available_actions: value
                 .available_actions
                 .iter()
@@ -6038,7 +6038,7 @@ pub(crate) mod tests {
                 "hub": {
                     "power": "awake",
                     "setup": "ready",
-                    "station": "unknown",
+                    "conn_server": "unknown",
                     "available_actions": ["start", "cancel"]
                 },
                 "created_at": "2026-12-07T10:00:00Z",

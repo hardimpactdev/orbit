@@ -113,7 +113,10 @@ async fn relocate(
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "node.role_conflict",
-            format!("Role [{role}] conflicts with assigned role [{other}]."),
+            format!(
+                "Role [{role}] conflicts with assigned role [{}].",
+                orbit_proto::ownership_name(other)
+            ),
         ));
     }
     let source_node = find_node(&source).await?;
@@ -152,7 +155,10 @@ async fn relocate(
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "node.role_conflict",
-                format!("Role [{role}] conflicts with assigned role [{other}]."),
+                format!(
+                    "Role [{role}] conflicts with assigned role [{}].",
+                    orbit_proto::ownership_name(other)
+                ),
             ));
         }
         let source_status = current_source

@@ -1151,7 +1151,7 @@ mod tests {
             "brief": "",
             "status": "running",
             "subtasks": [],
-            "hub": { "power": power, "setup": setup, "station": station, "available_actions": [] }
+            "hub": { "power": power, "setup": setup, "conn_server": station, "available_actions": [] }
         }})
     }
 

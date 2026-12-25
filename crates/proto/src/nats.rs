@@ -80,10 +80,11 @@ impl std::fmt::Debug for Secret {
 pub struct Authorization {
     /// The auth callout's issuer (an account public key, `A…`).
     pub issuer: String,
-    /// The Hub's user `orbit-nats-user:hub` (a user public key, `U…`), once its rotation began.
+    /// The Hub's user (a user public key, `U…`): `orbit-nats-user:gateway` before its rotation, and
+    /// `orbit-nats-user:hub` from the moment the rotation begins. Every order names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub: Option<String>,
-    /// The Hub's former user `orbit-nats-user:gateway`, until it is retired.
+    /// The Hub's former user `orbit-nats-user:gateway`, only while a rotation admits it beside [`Self::hub`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
 }
@@ -227,8 +228,8 @@ mod tests {
     fn keys() -> Authorization {
         Authorization {
             issuer: "AISSUER".into(),
-            hub: None,
-            gateway: Some("UGATEWAY".into()),
+            hub: Some("UGATEWAY".into()),
+            gateway: None,
         }
     }
 
@@ -293,10 +294,10 @@ mod tests {
         let mut keys = keys();
         assert_eq!(
             serde_json::to_value(&keys).unwrap(),
-            serde_json::json!({"issuer": "AISSUER", "gateway": "UGATEWAY"}),
-            "an Agent from before the rotation reads the same order"
+            serde_json::json!({"issuer": "AISSUER", "hub": "UGATEWAY"}),
+            "before a rotation the Hub's one user is `hub`"
         );
-        keys.hub = Some("UHUB".into());
+        keys.gateway = keys.hub.replace("UHUB".into());
         let both = authorization(&keys);
         assert!(both.contains("auth_users: [ UHUB, UGATEWAY ] }"), "{both}");
         for user in ["UHUB", "UGATEWAY"] {

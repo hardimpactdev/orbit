@@ -14,12 +14,12 @@ curl -s "$GATEWAY/api/v1/metrics/task-insights"
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
-- **Extension switch**: Requires the `factory` extension to be enabled (`409 extension.disabled` when off).
-- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `metrics-task-insights` when `factory` is enabled.
+- **Extension switch**: Requires the [`metrics`](/concepts/metrics) extension (`409 extension.disabled` when off). With the [`tasks`](/concepts/tasks) extension off, the scrape answers `200` with an empty body.
+- **MCP**: Not available. The managed Prometheus reads it over HTTP.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
-| `409` | `extension.disabled` | The `factory` extension switch is off. |
+| `409` | `extension.disabled` | The `metrics` extension switch is off. |

@@ -104,7 +104,55 @@ pub fn public_input(op: &Operation) -> Value {
         map.remove("deferred_update");
     }
     redact_text_values(&mut input);
+    public_roles(&op.kind, &mut input);
     input
+}
+
+/// Shows the roles a node Operation's input or result names under their public names. The stored JSON keeps the name
+/// each role is recorded under, which a resumed Operation works with.
+fn public_roles(kind: &str, value: &mut Value) {
+    fn rename(role: &mut Value) {
+        if let Some(public) = role.as_str().map(orbit_proto::ownership_name) {
+            *role = public.into();
+        }
+    }
+    fn walk(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(walk),
+            Value::Object(map) => {
+                for (key, member) in map.iter_mut() {
+                    match (key.as_str(), member) {
+                        ("role", role @ Value::String(_)) => rename(role),
+                        ("roles", Value::Array(roles)) => roles.iter_mut().for_each(|role| {
+                            rename(role);
+                            walk(role);
+                        }),
+                        ("roles", Value::Object(roles)) => {
+                            if let Some(outcome) = roles.remove(orbit_proto::LEGACY_HUB_ROLE) {
+                                roles.insert(orbit_proto::HUB_ROLE.into(), outcome);
+                            }
+                            roles.values_mut().for_each(walk);
+                        }
+                        ("unchanged", Value::Array(items)) => {
+                            for item in items {
+                                if let Some(role) =
+                                    item.as_str().and_then(|item| item.strip_prefix("role:"))
+                                {
+                                    *item = format!("role:{}", orbit_proto::ownership_name(role))
+                                        .into();
+                                }
+                            }
+                        }
+                        (_, member) => walk(member),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind.starts_with("node.") {
+        walk(value);
+    }
 }
 
 /// Keeps only scalars (`null`, bool, number) and strings up to 512 bytes in an input object
@@ -134,6 +182,7 @@ fn view_at(op: Operation, now: DateTime<Utc>) -> Value {
     let input = public_input(&op);
     let poll = poll_after_seconds(op.status, op.created_at, now);
     let mut v = json!(op);
+    public_roles(&op.kind, &mut v["result"]);
     v["input"] = input;
     v["poll_after_seconds"] = json!(poll);
     v
@@ -160,11 +209,14 @@ fn summary_at(op: Operation, progress: Vec<ProgressPhase>, now: DateTime<Utc>) -
 /// The shared wire record of `op` with its public `input` view. `input` and the stored `result` keep whatever JSON
 /// value the Operation's kind stores.
 fn operation_record(
-    op: Operation,
+    mut op: Operation,
     input: Value,
     progress: Option<Vec<ProgressPhase>>,
     now: DateTime<Utc>,
 ) -> OperationRecord {
+    if let Some(result) = &mut op.result {
+        public_roles(&op.kind, result);
+    }
     OperationRecord {
         poll_after_seconds: poll_after_seconds(op.status, op.created_at, now),
         id: op.id.to_string(),
@@ -319,6 +371,32 @@ mod tests {
             created_at,
             finished_at: (status != Status::Running).then_some(created_at),
         }
+    }
+
+    /// The stored Operation keeps the name the role is recorded under; its input and result show the public one.
+    #[test]
+    fn a_node_operation_shows_the_hub_role_under_its_public_name() {
+        let input = json!({"roles": ["gateway", "nats"], "role": "gateway", "node": "gateway"});
+        let mut op = sample("node.converge", input, Utc::now(), Status::Succeeded);
+        op.result = Some(json!({"nodes": {"gateway": {
+            "roles": {"gateway": {"status": "converged"}},
+            "unchanged": ["role:gateway", "tool:apt/gateway"],
+        }}}));
+        let shown = view(op.clone());
+        assert_eq!(
+            shown["input"],
+            json!({"roles": ["hub", "nats"], "role": "hub", "node": "gateway"})
+        );
+        assert_eq!(
+            shown["result"],
+            json!({"nodes": {"gateway": {
+                "roles": {"hub": {"status": "converged"}},
+                "unchanged": ["role:hub", "tool:apt/gateway"],
+            }}})
+        );
+        let record = accepted_record(op).unwrap();
+        assert_eq!(record.result, shown["result"]);
+        assert_eq!(record.input, shown["input"]);
     }
 
     #[test]

@@ -189,8 +189,9 @@ pub struct HubTaskState {
     pub power: TaskPower,
     #[serde(default, deserialize_with = "lenient_default")]
     pub setup: TaskSetup,
-    #[serde(default, deserialize_with = "lenient_default")]
-    pub station: TaskStation,
+    /// Whether the task's Conn Server is usable. A Hub from before the rename, and a task saved then, say `station`.
+    #[serde(default, alias = "station", deserialize_with = "lenient_default")]
+    pub conn_server: TaskStation,
     /// Hub's admitted transitions in Hub order. An empty list grants nothing.
     #[serde(default, deserialize_with = "lenient_actions")]
     pub available_actions: Vec<TaskAction>,
@@ -206,7 +207,7 @@ impl HubTaskState {
     pub fn is_station_ready(&self) -> bool {
         self.power == TaskPower::Awake
             && self.setup == TaskSetup::Ready
-            && self.station == TaskStation::Usable
+            && self.conn_server == TaskStation::Usable
     }
 }
 
@@ -2241,7 +2242,7 @@ mod tests {
             "hub": {
                 "power": "awake",
                 "setup": "ready",
-                "station": "usable",
+                "conn_server": "usable",
                 "available_actions": ["start", "cancel"]
             }
         })
@@ -2306,7 +2307,7 @@ mod tests {
         row["hub"] = json!({
             "power": "unknown",
             "setup": "unknown",
-            "station": "unknown",
+            "conn_server": "unknown",
             "available_actions": ["move_to_todo", "cancel"]
         });
 
@@ -2327,7 +2328,7 @@ mod tests {
             Some(HubTaskState {
                 power: TaskPower::Unknown,
                 setup: TaskSetup::Unknown,
-                station: TaskStation::Unknown,
+                conn_server: TaskStation::Unknown,
                 available_actions: vec![TaskAction::MoveToTodo, TaskAction::Cancel],
                 review_approval_id: None,
             })
@@ -2345,7 +2346,7 @@ mod tests {
         waiting["hub"] = json!({
             "power": "unknown",
             "setup": "unknown",
-            "station": "unknown",
+            "conn_server": "unknown",
             "available_actions": ["start", "cancel"]
         });
         let page =
@@ -2370,7 +2371,7 @@ mod tests {
         future_hub["hub"] = json!({
             "power": "warming",
             "setup": "pending",
-            "station": "degraded",
+            "conn_server": "degraded",
             "available_actions": ["start", "future_action", "cancel", "start"]
         });
         let decoded = try_decode_task_detail(&json!({ "data": future_hub }))
@@ -2381,7 +2382,7 @@ mod tests {
             Some(HubTaskState {
                 power: TaskPower::Unknown,
                 setup: TaskSetup::Unknown,
-                station: TaskStation::Unknown,
+                conn_server: TaskStation::Unknown,
                 available_actions: vec![TaskAction::Start, TaskAction::Cancel],
                 review_approval_id: None,
             })

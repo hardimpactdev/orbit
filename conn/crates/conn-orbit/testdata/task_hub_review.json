@@ -51,7 +51,7 @@
     "hub": {
       "power": "awake",
       "setup": "ready",
-      "station": "usable",
+      "conn_server": "usable",
       "available_actions": ["complete", "cancel", "request_changes"],
       "review_approval_id": "a4c2e7f1-93b8-4d6a-b5e0-2f71c8d94a3e"
     }

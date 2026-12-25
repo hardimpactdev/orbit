@@ -69,8 +69,10 @@ class Production(unittest.TestCase):
         gaps = sorted((c["client"], c["method"], callers.shape(c["path"]), c["status"],
                        c["source"].rsplit(":", 1)[0])
                       for c in self.calls if c["status"] in callers.GAP_STATUSES)
-        # 2D-4 removed the iPhone's push registration, the last gap: none is left.
-        self.assertEqual(gaps, [])
+        # 2D-4 removed the iPhone's push registration, the last gap of a Hub client. The one left reads the status of
+        # a nested fleet whose kept inner runtime is from before the Hub's routes moved.
+        self.assertEqual(gaps, [("orbit-agent nested fleet (inner Gateway)", "GET", "/api/v1/gateway/status",
+                                 "retirement-candidate", "crates/agent/src/executor/instance/fleet.rs")])
         self.assertFalse([c for c in self.calls if c["path"].startswith("/api/v1/conn/me/push")])
         self.assertEqual(callers.lookup(self.doc, "GET", "/api/v1/instances/resolve")[0]["id"],
                          "instance-resolve")

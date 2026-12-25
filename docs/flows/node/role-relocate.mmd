@@ -5,7 +5,7 @@ sequenceDiagram
   participant S as Source Node
   C->>G: POST /api/v1/nodes/{node}/roles/{role}/relocate
   G->>G: Check the role can move, then validate and hold both Nodes
-  alt role is gateway (Hub), even with force
+  alt role is hub, even with force
     G-->>C: 422 validation.failed with no Operation
     Note over G: Hub stays on its serving host
   else app-dev Instance cannot move

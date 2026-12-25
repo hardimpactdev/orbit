@@ -258,7 +258,7 @@ fn phone_keeps_absent_approval_empty_actions_and_ignores_unknown_ones() {
         // An older Hub object, before review approvals.
         task(7341, |t| {
             t["hub"] = json!({
-                "power": "awake", "setup": "ready", "station": "usable",
+                "power": "awake", "setup": "ready", "conn_server": "usable",
                 "available_actions": ["complete", "cancel"]
             });
         }),

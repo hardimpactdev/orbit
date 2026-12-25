@@ -3,7 +3,7 @@
 Declarative proof cases live in `swamp/proof/<family>/<command>.cases.yaml` and run through `swamp/proof/runner/runner.py`
 inside a disposable fan-out clone (`dev/fanout/fanout-proof.sh`), never against a live production Orbit Gateway.
 
-Every current Orbit operation — core and extensions (`ai-router`, `analytics`, `conn`, `documents`, `factory`, `metrics`,
+Every current Orbit operation — core and extensions (`ai-router`, `analytics`, `conn`, `documents`, `metrics`,
 `tasks`, `vault`) — must be declared and exercised in `swamp/proof/`. Never remove proofs for active operations; only
 remove a proof spec when the underlying operation itself is retired from Orbit.
 

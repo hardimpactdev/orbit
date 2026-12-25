@@ -46,7 +46,7 @@
     "hub": {
       "power": "awake",
       "setup": "ready",
-      "station": "usable",
+      "conn_server": "usable",
       "available_actions": ["cancel"]
     }
   },

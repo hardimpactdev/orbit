@@ -68,7 +68,14 @@ impl Target {
             roles: node
                 .roles
                 .iter()
-                .filter(|r| scope.is_none_or(|s| s.contains(&r.role)))
+                // A scope names public roles; one stored before the Hub's role was renamed may name its former one.
+                .filter(|r| {
+                    scope.is_none_or(|scope| {
+                        scope
+                            .iter()
+                            .any(|role| ownership_name(role) == ownership_name(&r.role))
+                    })
+                })
                 .map(|r| (r.role.clone(), r.status.clone()))
                 .collect(),
             tools: scope.is_none(),
@@ -244,7 +251,10 @@ pub async fn run_with_pin(
             if let Some(holder) = seen_singletons.get(ownership_name(role)) {
                 *entry = Err(JobError::coded(
                     "node.role_conflict",
-                    format_args!("Role [{role}] is already assigned to node [{holder}]."),
+                    format_args!(
+                        "Role [{}] is already assigned to node [{holder}].",
+                        ownership_name(role)
+                    ),
                 ));
                 break;
             }
@@ -588,7 +598,10 @@ async fn check_singleton_roles(node: &str, roles: &[(String, String)]) -> Result
         {
             return Err(JobError::coded(
                 "node.role_conflict",
-                format_args!("Role [{role}] is already assigned to node [{holder}]."),
+                format_args!(
+                    "Role [{}] is already assigned to node [{holder}].",
+                    ownership_name(role)
+                ),
             ));
         }
     }
@@ -1012,7 +1025,7 @@ async fn record_node_outcome(
 ) -> Result<(), JobError> {
     let roles = &receipt["roles"];
     if let Some((role, error)) = record_roles(target, &[], Some(roles), ws_activation).await? {
-        return Err(error.map_message(|text| format!("role {role}: {text}")));
+        return Err(error.map_message(|text| format!("role {}: {text}", ownership_name(&role))));
     }
     out["roles"] = roles.clone();
     if !receipt["mail"].is_null() {
@@ -1423,7 +1436,10 @@ async fn set_role_status(
         if let Some(holder) = conflict {
             return Err(JobError::coded(
                 "node.role_conflict",
-                format_args!("Role [{role}] is already assigned to node [{holder}]."),
+                format_args!(
+                    "Role [{}] is already assigned to node [{holder}].",
+                    ownership_name(role)
+                ),
             ));
         }
     } else {

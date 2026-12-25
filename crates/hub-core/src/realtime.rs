@@ -515,6 +515,7 @@ struct StoredRole {
 
 #[derive(Serialize)]
 struct RolePayload {
+    #[serde(serialize_with = "db::public_role")]
     role: String,
     status: String,
     created_at: DateTime<Utc>,

@@ -489,7 +489,9 @@ class RealTree(unittest.TestCase):
         self.assertEqual(k["test_only_ids"], 0)
         for key in ("shipped_ids", "conn_ids", "orbit_ids", "orbit_local_ids", "allowlist_arms"):
             self.assertGreater(k[key], 0, key)
-        self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
+        self.assertEqual(k["unserved"], {"retirement-candidate": 1, "deferred": 0, "repair": 0, "test-only": 0})
+        self.assertEqual([(c["path"], c["scope"]) for c in inventory["unserved_calls"]],
+                         [("/api/v1/gateway/status", "local")])
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
         ops = {o["id"]: o for o in inventory["operations"]}

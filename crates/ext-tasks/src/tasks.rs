@@ -438,7 +438,6 @@ fn hub_state(
         {
             hub.conn_server = TaskConnServer::Usable;
         }
-        hub.station = hub.conn_server;
     }
     // A Conn Server is optional for lifecycle commands, including recovery before the first turn.
     let admitted = |admission| {

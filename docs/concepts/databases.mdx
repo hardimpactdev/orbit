@@ -13,7 +13,7 @@ Orbit manages your application databases on your own hardware without putting ad
 
 The `database` [role](/concepts/nodes-and-roles#roles) prepares a Linux node to run Docker and marks it as a host for managed database servers. The role owns no database containers itself: managed servers run as isolated containers on that node.
 
-- **Shared nodes:** `database` shares a node with `app-dev`, `app-prod`, `websocket`, and other workload roles in any order. Dedicated control-plane and public-edge roles (`gateway`, `vpn`, `ingress`) stay separate.
+- **Shared nodes:** `database` shares a node with `app-dev`, `app-prod`, `websocket`, and other workload roles in any order. Dedicated control-plane and public-edge roles (`hub`, `vpn`, `ingress`) stay separate.
 - **Reboots:** Docker brings each server container back at boot (`unless-stopped`), but a container whose address bind fails stays down, and the Instance bridge's address exists only once Incus has brought the bridge up. So the role keeps three things in place:
   - The kernel setting `net.ipv4.ip_nonlocal_bind = 1`, in `/etc/sysctl.d/60-orbit-nonlocal-bind.conf` and live, so Docker can bind an address the node does not hold yet.
   - The drop-in `/etc/systemd/system/docker.service.d/orbit-database.conf` (`Wants=` and `After=incus.service`), so Docker starts after Incus where the node has it. A change reloads systemd and never cycles Docker. So does a drop-in that already matches while systemd holds an older copy of `docker.service` (`NeedDaemonReload`).

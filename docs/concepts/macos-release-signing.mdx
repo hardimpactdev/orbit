@@ -13,7 +13,7 @@ General release signing stays internal to trusted Hub Rust orchestration only (`
 
 Every core signing call requires both of the following:
 
-- **Hub control-plane authority.** The caller must resolve to the serving Hub Node (`ORBIT_SERVING_NODE`), matching its registered canonical WireGuard identity. Other Nodes, including one holding an active `gateway` role, ordinary peers, operator devices, CI runners (even with `node_access` grants to the Hub or `mini`), and `mini` itself are refused by core signing with `403 macos_signing.caller_forbidden`.
+- **Hub control-plane authority.** The caller must resolve to the serving Hub Node (`ORBIT_SERVING_NODE`), matching its registered canonical WireGuard identity. Other Nodes, including one holding an active `hub` role, ordinary peers, operator devices, CI runners (even with `node_access` grants to the Hub or `mini`), and `mini` itself are refused by core signing with `403 macos_signing.caller_forbidden`.
 - **An immutable `ApprovedArtifact` binding.** Callers pass a validated `ApprovedRelease` (`.app` bundle ZIP), `ApprovedBinaryRelease` (standalone arm64 `orbit-agent` `tar.gz`), or `ApprovedChromiumRelease` (pinned upstream CEF `macosarm64_minimal.tar.bz2`) naming the closed target, the sole approved repository (`hardimpactdev/orbit`), a 40-character lowercase `source_commit`, a semantic `release_version` for `.app` bundles, and a mandatory `expected_input_sha256` digest of the unsigned archive. Callers cannot pick arbitrary nodes, teams, certificate identities, bundle or binary identifiers, helpers, entitlements, or signing flags.
 
 ### Private one-time operator proof route

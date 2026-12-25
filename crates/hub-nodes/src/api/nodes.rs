@@ -9,7 +9,9 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::{container::Inject, http::middleware::Timeout};
-use orbit_proto::{ROLES, action, is_mutable_role, is_role, is_singleton_role, roles_conflict};
+use orbit_proto::{
+    ROLES, action, is_mutable_role, is_role, is_singleton_role, ownership_name, roles_conflict,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -177,15 +179,25 @@ fn with_credentials(status: StatusCode, data: Value, seed: &str) -> Response {
 
 pub use orbit_hub_core::api::valid_node_name as valid_name;
 
+/// Admits a role a request names: one of the public names, so the Hub's role is `hub` alone.
 pub fn check_role(role: &str) -> ApiResult<()> {
-    if is_role(role) {
-        Ok(())
-    } else {
-        Err(ApiError::validation(
-            "role",
-            format!("unknown role {role}; roles are {}", ROLES.join(", ")),
-        ))
+    let public = |role: &str| ownership_name(role) == role;
+    if is_role(role) && public(role) {
+        return Ok(());
     }
+    let roles: Vec<&str> = ROLES.iter().copied().filter(|role| public(role)).collect();
+    Err(ApiError::validation(
+        "role",
+        format!("unknown role {role}; roles are {}", roles.join(", ")),
+    ))
+}
+
+/// The name `node` records the requested `role` under: the Hub's role may still have its former one.
+fn recorded_role(node: &db::Node, role: String) -> String {
+    node.roles
+        .iter()
+        .find(|held| ownership_name(&held.role) == role)
+        .map_or(role, |held| held.role.clone())
 }
 
 /// Refuses generic post-enrollment mutation of protected roles (`vpn`), matching Orbit's
@@ -238,6 +250,7 @@ async fn check_requested_roles_singleton(node: &str, roles: &[String]) -> ApiRes
 /// Refuses a role mutation while the role assignment itself is still `pending` or `removing`.
 /// Matches Orbit's `409 node_role.claim_busy` (`AdmitNodeRoleOperationAction` / `roles.rs`).
 fn claim_busy(role: &str, status: &str, removing: bool) -> ApiError {
+    let role = ownership_name(role);
     let message = if removing {
         format!("Role [{role}] is {status}; remove it once that work ends or its claim is stale.")
     } else {
@@ -271,7 +284,10 @@ fn check_role_add_conflict(role: &str, assigned: &[db::Role]) -> ApiResult<()> {
     {
         return Err(ApiError::validation(
             "role",
-            format!("Role [{role}] conflicts with assigned role [{other}]."),
+            format!(
+                "Role [{role}] conflicts with assigned role [{}].",
+                ownership_name(other)
+            ),
         ));
     }
     Ok(())
@@ -705,7 +721,10 @@ async fn check_enrollment(
                     return Err(ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "node.role_conflict",
-                        format!("Role [{role}] conflicts with assigned role [{other}]."),
+                        format!(
+                            "Role [{role}] conflicts with assigned role [{}].",
+                            ownership_name(other)
+                        ),
                     ));
                 }
             }
@@ -1540,9 +1559,13 @@ async fn role_remove(
         ));
     }
     check_managed_node_eligible(&n, "Role removal requires a managed Linux Node.")?;
+    let role = recorded_role(&n, role);
+    let absent = |node: &str, role: &str| {
+        ApiError::not_found(format!("node {node} has no role {}", ownership_name(role)))
+    };
     let current = db::get_role(&node, &role)
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("node {node} has no role {role}")))?;
+        .ok_or_else(|| absent(&node, &role))?;
     if matches!(current.status.as_str(), "pending" | "removing") {
         return Err(claim_busy(&role, &current.status, true));
     }
@@ -1559,7 +1582,7 @@ async fn role_remove(
             .roles
             .into_iter()
             .find(|r| r.role == role)
-            .ok_or_else(|| ApiError::not_found(format!("node {node} has no role {role}")))?;
+            .ok_or_else(|| absent(&node, &role))?;
         if matches!(current.status.as_str(), "pending" | "removing") {
             return Err(claim_busy(&role, &current.status, true));
         }
@@ -1592,7 +1615,7 @@ async fn role_remove(
                     .roles
                     .into_iter()
                     .find(|r| r.role == r2)
-                    .ok_or_else(|| ApiError::not_found(format!("node {n2} has no role {r2}")))?;
+                    .ok_or_else(|| absent(&n2, &r2))?;
                 if matches!(current.status.as_str(), "pending" | "removing") {
                     return Err(claim_busy(&r2, &current.status, true));
                 }

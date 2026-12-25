@@ -234,7 +234,7 @@ async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) 
     let response = app
         .post("/api/v1/nodes/sabre/roles")
         .with_ip(mini)
-        .json(json!({"role": "gateway"}))
+        .json(json!({"role": "hub"}))
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(response.text().contains("node_access.required"));

@@ -1,4 +1,4 @@
-# Factory delivery insights (GET /api/v1/task-insights) and Project/Instance dependency
+# Task delivery insights (GET /api/v1/task-insights) and Project/Instance dependency
 # inventories (GET /api/v1/projects/{project}/dependencies, GET /api/v1/instances/{instance}/dependencies).
 command: task:insights
 commands:
@@ -20,11 +20,10 @@ cases:
       - "GET /api/v1/task-insights refuses invalid period or non-positive project_id with 422 validation_failed"
       - "GET /api/v1/projects/{project}/dependencies returns 404 project.not_found for an unknown Project"
       - "GET /api/v1/instances/{instance}/dependencies returns 404 instance.not_found for an unknown Instance"
-    summary: Query Factory task insights, verify query validation, and verify dependency 404 boundaries.
+    summary: Query task insights, verify query validation, and verify dependency 404 boundaries.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
     act:
       - api:
           method: GET
@@ -164,7 +163,6 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
       - project_fixture: {as: sample, type: generic}
       # Seed only the disposable Project on the proof clone. No real release or repository is needed.
       - node_sh:
@@ -244,7 +242,6 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
       - project_fixture: {as: proj, slug: proof-deps}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: deps-dev}
     act:

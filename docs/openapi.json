@@ -4466,7 +4466,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Factory extension is off (extension.disabled) or the Project has no GitHub App source (source.github_app_required).",
+            "description": "The Tasks extension is off (extension.disabled) or the Project has no GitHub App source (source.github_app_required).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6730,7 +6730,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Factory extension is off (extension.disabled) or the Instance has no readable workspace (instance.workspace_unavailable).",
+            "description": "The Tasks extension is off (extension.disabled) or the Instance has no readable workspace (instance.workspace_unavailable).",
             "content": {
               "application/json": {
                 "schema": {
@@ -17539,7 +17539,7 @@
         "description": "Returns per-Project gauges for task throughput, cycle time in seconds, review rounds, and failures by cause over the last 30 days. Available over HTTP to WireGuard peers with Gateway access and to the node running Metrics.",
         "responses": {
           "200": {
-            "description": "Prometheus text exposition for Projects with task outcomes in the window. An empty scrape is returned when Tasks or Factory is disabled or there are no outcomes.",
+            "description": "Prometheus text exposition for Projects with task outcomes in the window. An empty scrape is returned when Tasks is disabled or there are no outcomes.",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -23349,14 +23349,14 @@
     "/api/v1/ci/runners": {
       "get": {
         "operationId": "ci-runners",
-        "summary": "List Factory CI runners and places",
+        "summary": "List CI runners and places",
         "tags": [
           "Extensions"
         ],
         "description": "Returns CI places ordered by node and place number, including assigned Project runners, proof-copy claims, and current Docker Process state. This read starts no Operation.",
         "responses": {
           "200": {
-            "description": "Factory CI places.",
+            "description": "CI runner places.",
             "content": {
               "application/json": {
                 "schema": {
@@ -23464,7 +23464,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "The Factory extension is disabled (`extension.disabled`).",
+            "description": "The Tasks extension is disabled (`extension.disabled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -23479,7 +23479,7 @@
     "/api/v1/ci/runners/{node}": {
       "put": {
         "operationId": "ci-runners-reconcile",
-        "summary": "Reconcile Factory CI places on a node",
+        "summary": "Reconcile CI runner places on a node",
         "tags": [
           "Extensions"
         ],
@@ -23544,7 +23544,7 @@
             }
           },
           "409": {
-            "description": "Factory is disabled, the node is unavailable, the Project lacks a GitHub App repository, or another change holds the node pool.",
+            "description": "Tasks is disabled, the node is unavailable, the Project lacks a GitHub App repository, or another change holds the node pool.",
             "content": {
               "application/json": {
                 "schema": {
@@ -23573,7 +23573,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Gateway's GitHub App and for each observed Actions repository, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Listings run four at a time; one still unfinished after 12 seconds is reported `unavailable`, and the rest of the read is answered. Answered with `Cache-Control: no-store`. This read starts no Operation and changes nothing; Factory's places are `ci:runners`.",
+        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Gateway's GitHub App and for each observed Actions repository, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Listings run four at a time; one still unfinished after 12 seconds is reported `unavailable`, and the rest of the read is answered. Answered with `Cache-Control: no-store`. This read starts no Operation and changes nothing; the runner places Tasks manages are `ci:runners`.",
         "responses": {
           "200": {
             "description": "The inventory. It never holds a token, a key, a session or a runner configuration.",
@@ -24606,7 +24606,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Current, previous, daily and hourly summaries include deploy failure and automated maintenance shares. Counts start at zero. Shares are fractions, null without samples and zero for a measured zero. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
+        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Current, previous, daily and hourly summaries include deploy failure and automated maintenance shares. Counts start at zero. Shares are fractions, null without samples and zero for a measured zero. Merges are recorded from signed GitHub deliveries while Tasks is enabled.",
         "parameters": [
           {
             "name": "period",
@@ -24659,7 +24659,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "The Factory extension is off (`extension.disabled`).",
+            "description": "The Tasks extension is off (`extension.disabled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -26933,7 +26933,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks or Factory is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is not `waiting_for_review` with its approved commit published and its implementer's conversation kept (`tasks.merge_round_unavailable`), the pull request is not the task's own open, ready pull request (`tasks.not_published`), its head or base is not the expected one or a publication retry found an unrelated change (`tasks.publication_moved`), the task needs attention, trusted feedback waits or another round runs (`tasks.repair_held`), the task has no active Instance of its own (`tasks.instance_unavailable`) or its node is offline (`tasks.capacity_unavailable`; a sleeping task instance is woken instead), GitHub has not computed mergeability for the live target yet, a retryable refusal (`tasks.mergeability_unknown`), the pull request merges cleanly (`tasks.no_conflict`), or the saved implementer turn's delivery is uncertain (`tasks.dispatch_unacknowledged`). None of these starts work.",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is not `waiting_for_review` with its approved commit published and its implementer's conversation kept (`tasks.merge_round_unavailable`), the pull request is not the task's own open, ready pull request (`tasks.not_published`), its head or base is not the expected one or a publication retry found an unrelated change (`tasks.publication_moved`), the task needs attention, trusted feedback waits or another round runs (`tasks.repair_held`), the task has no active Instance of its own (`tasks.instance_unavailable`) or its node is offline (`tasks.capacity_unavailable`; a sleeping task instance is woken instead), GitHub has not computed mergeability for the live target yet, a retryable refusal (`tasks.mergeability_unknown`), the pull request merges cleanly (`tasks.no_conflict`), or the saved implementer turn's delivery is uncertain (`tasks.dispatch_unacknowledged`). None of these starts work.",
             "content": {
               "application/json": {
                 "schema": {
@@ -30977,7 +30977,6 @@
         "type": "string",
         "enum": [
           "hub",
-          "gateway",
           "app-dev",
           "app-prod",
           "database",
@@ -30988,7 +30987,7 @@
           "ingress",
           "nats"
         ],
-        "description": "Role assigned to a node. `gateway` is the former name of `hub`: a node recorded under it keeps it until the rename, and a request may still send it."
+        "description": "Role assigned to a node."
       },
       "HubNodeCounts": {
         "type": "object",
@@ -39429,7 +39428,7 @@
               "string",
               "null"
             ],
-            "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
+            "description": "Why the Tasks merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
           },
           "merge_commit_sha": {
             "type": [
@@ -39666,7 +39665,6 @@
               "power",
               "setup",
               "conn_server",
-              "station",
               "instance_state",
               "instance_id",
               "available_actions",
@@ -39700,15 +39698,6 @@
                   "usable"
                 ],
                 "description": "A current Conn Server binding for the task's persisted agent conversations."
-              },
-              "station": {
-                "type": "string",
-                "enum": [
-                  "unknown",
-                  "unavailable",
-                  "usable"
-                ],
-                "description": "Deprecated: read `conn_server` instead, which has the same value. Conn apps installed before the rename open a task's threads by this field."
               },
               "instance_state": {
                 "type": "string",
@@ -40874,7 +40863,7 @@
           "maintenance_tasks": {
             "type": "integer",
             "minimum": 0,
-            "description": "Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs."
+            "description": "Distinct reported tasks in their Project's dependency rounds (including finished rounds) or shared base branch CI repairs."
           },
           "maintenance_share": {
             "type": [
@@ -41282,7 +41271,7 @@
                       },
                       "failed_at": {
                         "type": "string",
-                        "description": "When Factory recorded the red check on the pull request's head."
+                        "description": "When Tasks recorded the red check on the pull request's head."
                       },
                       "failed_check": {
                         "type": [
@@ -43974,7 +43963,7 @@
               "string",
               "null"
             ],
-            "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
+            "description": "Why the Tasks merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
           },
           "merge_commit_sha": {
             "type": [
@@ -44169,7 +44158,6 @@
               "power",
               "setup",
               "conn_server",
-              "station",
               "instance_state",
               "instance_id",
               "available_actions",
@@ -44203,15 +44191,6 @@
                   "usable"
                 ],
                 "description": "A current Conn Server binding for the task's persisted agent conversations."
-              },
-              "station": {
-                "type": "string",
-                "enum": [
-                  "unknown",
-                  "unavailable",
-                  "usable"
-                ],
-                "description": "Deprecated: read `conn_server` instead, which has the same value. Conn apps installed before the rename open a task's threads by this field."
               },
               "instance_state": {
                 "type": "string",

@@ -866,7 +866,8 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
             problems.append(f"commander names the client {name}, which no callers.json row has")
     for name in sorted(set(clients) & set(station_clients)):
         problems.append(f"commander lists {name} as both Commander and Station")
-    live = [r for r in calls if r["status"] in GAP_STATUSES]
+    # A `local` call goes to a nested fleet's own Gateway, which may be an older build, never to the Hub.
+    live = [r for r in calls if r["status"] in GAP_STATUSES and r["scope"] != "local"]
     for r in live:
         if r["client"] not in clients and r["client"] not in station_clients:
             problems.append(f"unclassified client for an unsupported call: {r['client']} "

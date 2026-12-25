@@ -45,9 +45,6 @@ pub struct HubTaskState {
     pub setup: TaskSetup,
     /// A current Conn Server binding for the task's persisted agent conversations.
     pub conn_server: TaskConnServer,
-    /// Deprecated: read `conn_server` instead, which has the same value. Conn apps installed before the rename open a
-    /// task's threads by this field.
-    pub station: TaskConnServer,
     /// The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power,
     /// setup and Conn Server: `waking` is a task wake only, never another Operation that holds the task instance.
     pub instance_state: TaskInstanceState,

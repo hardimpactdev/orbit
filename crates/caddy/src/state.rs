@@ -64,11 +64,30 @@ pub struct Authority {
     pub intermediate: Option<KeyPair>,
 }
 
+/// `stored` with every site's authorization under its current member name. An agent from before the rename stored the
+/// Hub's address as `gateway`, and an agent update does not make the Hub send the sites again. Orders carry `hub` only.
+fn renamed(mut stored: serde_json::Value) -> serde_json::Value {
+    let sites = stored
+        .get_mut("sites")
+        .and_then(serde_json::Value::as_object_mut);
+    for site in sites.into_iter().flat_map(|sites| sites.values_mut()) {
+        if let Some(authorization) = site
+            .get_mut("authorization")
+            .and_then(serde_json::Value::as_object_mut)
+            && let Some(address) = authorization.remove("gateway")
+        {
+            authorization.entry("hub").or_insert(address);
+        }
+    }
+    stored
+}
+
 impl State {
     /// The state in `path`; an empty one when the file does not exist yet.
     pub fn read(path: &Path) -> Result<Self, String> {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
+                .and_then(|stored| serde_json::from_value(renamed(stored)))
                 .map_err(|e| format!("caddy.state_invalid: {}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("read {}: {e}", path.display())),
@@ -155,6 +174,27 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+
+        // A site stored before the rename loads, and is written back under the current name.
+        let site = |member: &str| {
+            serde_json::json!({"sites": {"3": {"id": 3, "domain": "grafana.orbit", "publication": "private",
+                "upstream": "http://127.0.0.1:3000",
+                "authorization": {member: "10.44.0.7:8080", "path": "/api/v1/example/authorize"}}}})
+        };
+        std::fs::write(&path, site("gateway").to_string()).unwrap();
+        let loaded = State::read(&path).unwrap();
+        assert_eq!(
+            loaded.sites[&3].authorization.as_ref().unwrap().hub,
+            "10.44.0.7:8080".parse().unwrap()
+        );
+        loaded.write(&path).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            written["sites"]["3"]["authorization"],
+            site("hub")["sites"]["3"]["authorization"]
+        );
+
         std::fs::write(&path, b"{not json").unwrap();
         assert!(
             State::read(&path)

@@ -409,7 +409,7 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
         ),
         (
             Method::DELETE,
-            "/api/v1/nodes/a-source/roles/gateway",
+            "/api/v1/nodes/a-source/roles/hub",
             json!({"force": true}),
             "gateway.orbit",
             None,
@@ -417,7 +417,7 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
         (
             Method::POST,
             "/api/v1/nodes/z-target/roles",
-            json!({"role": "gateway"}),
+            json!({"role": "hub"}),
             "gateway.orbit",
             None,
         ),
@@ -661,7 +661,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
         &s,
         Method::POST,
         &format!("/api/v1/nodes/{SERVING_NODE}/roles"),
-        Some(json!({"role": "gateway"})),
+        Some(json!({"role": "hub"})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{add_role}");

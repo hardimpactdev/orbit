@@ -266,7 +266,8 @@ pub fn other_hub_role_name(role: &str) -> Option<&'static str> {
 }
 
 /// The one name `role` is owned under: [`HUB_ROLE`] for the Hub's role under either name, else `role` itself. Compare
-/// singleton owners by it; an order or a message keeps the name the role is recorded under.
+/// singleton owners by it. It is also the role's public name, in every API request, answer and message; a record and an
+/// order keep the name the role is recorded under.
 #[must_use]
 pub fn ownership_name(role: &str) -> &str {
     if is_hub_role(role) { HUB_ROLE } else { role }
