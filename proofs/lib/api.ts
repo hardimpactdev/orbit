@@ -13,8 +13,11 @@ export type Request = {
   seconds?: number;
 };
 
+// An object goes out as JSON. A string goes out as it is, with a content type of the caller's.
+export type Body = object | string;
+
 // The reply as it came: status, headers by lowercase name, and the body's text.
-export function request(w: World, path: string, method = "GET", body?: object, options: Request = {}) {
+export function request(w: World, path: string, method = "GET", body?: Body, options: Request = {}) {
   const { as = "gateway", source, key, headers = [], seconds = 8 } = options;
   const raw = exec(
     w,
@@ -33,10 +36,11 @@ export function request(w: World, path: string, method = "GET", body?: object, o
       "-",
       ...(key ? ["-H", "Idempotency-Key: " + key] : []),
       ...headers.flatMap((header) => ["-H", header]),
-      ...(body ? ["-H", "Content-Type: application/json", "--data-binary", "@-"] : []),
+      ...(typeof body === "object" ? ["-H", "Content-Type: application/json"] : []),
+      ...(body === undefined ? [] : ["--data-binary", "@-"]),
       path.startsWith("http") ? path : w.WORLD_API_URL + path,
     ],
-    JSON.stringify(body),
+    typeof body === "string" ? body : JSON.stringify(body),
     seconds + 10,
   );
   // An interim reply (100 Continue) comes with a header block of its own.
@@ -57,7 +61,8 @@ export function request(w: World, path: string, method = "GET", body?: object, o
   }
 }
 
-export function api(w: World, path: string, method = "GET", body?: object, options: Request | string = {}) {
+export function api(w: World, path: string, method = "GET", body?: Body, options: Request | string = {}) {
+  const start = Date.now();
   const { status, text } = request(
     w,
     path,
@@ -67,6 +72,7 @@ export function api(w: World, path: string, method = "GET", body?: object, optio
   );
   try {
     const { data, error, meta, credentials } = JSON.parse(text);
+    if (status === 202) admitted(data, start);
     return { status, data, code: error?.code, meta, credentials };
   } catch {
     throw Error(`invalid Gateway reply to ${method} ${path} (HTTP ${status})`);
@@ -80,6 +86,42 @@ export function get(w: World, path: string) {
 }
 
 const terminal = (status: string) => ["succeeded", "failed", "cancelled"].includes(status);
+
+// What every Operation of a proof cost, in the order they were asked for. Both times count from
+// the start of the request, and the end is the Gateway's own. World and Gateway share one clock.
+export type Timing = {
+  id: string;
+  kind: string;
+  node: string;
+  status: string;
+  admission_ms: number | null;
+  terminal_ms: number | null;
+  steps: number | null;
+};
+const timings = new Map<string, Timing & { start: number }>();
+export const resetTimings = () => timings.clear();
+export const operationTimings = (): Timing[] => [...timings.values()].map(({ start: _, ...timing }) => timing);
+
+// A repeated request can name an Operation that is known already. The first one admitted it.
+export function admitted(op: any, start: number, now = Date.now()) {
+  if (!uuid.test(op?.id) || timings.has(op.id)) return;
+  const { id, kind, node, status } = op;
+  timings.set(id, { id, kind, node, status, admission_ms: now - start, terminal_ms: null, steps: null, start });
+}
+
+// The steps an Operation itself reports: the phases its Node sent, or those in its result. Many
+// kinds report neither, which is null and not zero.
+export const stepCount = ({ progress, result }: any): number | null =>
+  progress?.length || Object.keys(result?.phases ?? {}).length || null;
+
+function finished(op: any) {
+  if (!terminal(op.status) || !op.finished_at) return;
+  const { id, kind, node, status } = op;
+  // One that the Gateway started by itself counts from its record.
+  const known = timings.get(id) ?? { admission_ms: null, start: Date.parse(op.created_at) };
+  const terminal_ms = Math.max(0, Date.parse(op.finished_at) - known.start);
+  timings.set(id, { ...known, id, kind, node, status, terminal_ms, steps: stepCount(op) });
+}
 
 // NATS records may span WebSocket frames, and a frame can contain several records.
 export type Update = {
@@ -212,6 +254,7 @@ export async function observe(
       const op = fetch();
       if (op.id !== id) throw Error("wrong Operation");
       if (terminal(op.status)) {
+        finished(op);
         const readAt = Date.now();
         const terminalAt = event ?? performance.now();
         // The Gateway publishes after commit, and the synchronous GET blocks
@@ -240,13 +283,19 @@ export async function observe(
 
 // Operation inputs and results may include credentials. Keep just the public
 // identifiers, release fields and observed error codes used in these proofs.
-export function operationFact({ id, node, kind, status, error_code, input, result, progress }: any) {
+export function operationFact(op: any) {
+  const { id, node, kind, status, error_code, input, result, progress } = op;
+  finished(op);
+  const { admission_ms = null, terminal_ms = null, steps = null } = timings.get(id) ?? {};
   return {
     id,
     node,
     kind,
     status,
     error_code,
+    admission_ms,
+    terminal_ms,
+    steps,
     // Where the time went, as the node reported it.
     progress: progress?.map(({ phase, state, seconds }: any) => ({ phase, state, seconds })),
     input: input && {

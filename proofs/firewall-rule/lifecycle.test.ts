@@ -36,13 +36,11 @@ test(
       const facet = () => stored().map(ruleFact);
 
       async function mutate(request: Rule | number, outcome: string) {
-        const start = performance.now();
         const remove = typeof request === "number";
         const kind = "firewall." + (remove ? "remove" : request.action);
         const endpoint = remove ? path + "/" + request : path;
         const method = remove ? "DELETE" : "POST";
         const reply = api(w, endpoint, method, remove ? undefined : request);
-        const admitted = performance.now();
         const { id, input, node: target, kind: admittedKind, status } = reply.data ?? {};
         const rule = input?.rule_id;
         const admission = { id, node: target, kind: admittedKind, status, rule_id: rule };
@@ -53,10 +51,10 @@ test(
         if (!remove) owned.add(rule);
         expect(admission).toEqual({ id, node, kind, status: "running", rule_id: remove ? request : rule });
 
-        const { op, transport, terminalAt, update } = await observe(id, channel.events, () => get(w, "/operations/" + id));
+        const { op, transport, update } = await observe(id, channel.events, () => get(w, "/operations/" + id));
         const terminal = { id, node, kind, status: "succeeded" };
         const operation = { ...operationFact(op), rule_id: op.input.rule_id };
-        facts.push({ operation, transport, update, admission_ms: admitted - start, terminal_ms: terminalAt - start });
+        facts.push({ operation, transport, update });
         expect(transport).toBe("operation.updated");
         expect(update).toEqual({ ...terminal, subject: "orbit.events.operation.updated", operation: id });
         expect(operation).toMatchObject({ ...terminal, rule_id: rule });

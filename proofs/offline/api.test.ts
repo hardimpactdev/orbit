@@ -1,7 +1,7 @@
 import "./env";
 import { test, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { Events, observe, relayUrl, operationFact, ruleFact } from "../lib/api";
+import { admitted, Events, observe, operationFact, operationTimings, relayUrl, resetTimings, ruleFact, stepCount } from "../lib/api";
 
 test("discovery accepts the Gateway's serialized WSS URL and only its address", () => {
   for (const suffix of ["", "/"])
@@ -71,4 +71,42 @@ test("only a PONG and terminal MSG carry realtime evidence, without raw sensitiv
   expect(events.pong).toBe(true);
   expect(events.updates.get(id)?.operation).toBe(id);
   expect(JSON.stringify([events.updates.get(id), operationFact(raw), ruleFact(raw)])).not.toContain(secret);
+});
+
+test("every Operation of a proof carries its times and the steps it reports, whoever records it", async () => {
+  resetTimings();
+  const [asked, quiet, automatic, lost] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const start = Date.parse("2026-01-01T00:00:00.000Z");
+  const at = (ms: number) => new Date(start + ms).toISOString();
+  const running = (id: string, kind: string) => ({ id, kind, node: "dev", status: "running" });
+  const ended = (id: string, kind: string, ms: number, more: object = {}) => ({ ...running(id, kind), status: "succeeded", created_at: at(20), finished_at: at(ms), ...more });
+  const progress = ["build", "clone", "ready"].map((phase) => ({ phase, state: "done", seconds: 1 }));
+
+  admitted(running(asked, "instance.deploy"), start, start + 40);
+  admitted(running(quiet, "instance.wake"), start, start + 30);
+  admitted(running(lost, "instance.sleep"), start, start + 10);
+  // The same request again finds the Operation that already runs, or one that has ended.
+  admitted(running(asked, "instance.deploy"), start + 900, start + 905);
+  admitted(undefined, start);
+  // A helper that only follows, one that only records and one that does both count the same.
+  await observe(asked, new Events(), () => ended(asked, "instance.deploy", 5000, { progress }), 100, 0);
+  expect(operationFact(ended(quiet, "instance.wake", 700, { progress: [] }))).toMatchObject({ admission_ms: 30, terminal_ms: 700, steps: null });
+  operationFact(ended(asked, "instance.deploy", 5000, { progress }));
+  operationFact(ended(automatic, "node.converge", 120, { result: { phases: { a: 1, b: 2 } } }));
+  expect(operationTimings()).toEqual([
+    { id: asked, kind: "instance.deploy", node: "dev", status: "succeeded", admission_ms: 40, terminal_ms: 5000, steps: 3 },
+    { id: quiet, kind: "instance.wake", node: "dev", status: "succeeded", admission_ms: 30, terminal_ms: 700, steps: null },
+    // Nobody followed this one to its end, and the receipt says so.
+    { id: lost, kind: "instance.sleep", node: "dev", status: "running", admission_ms: 10, terminal_ms: null, steps: null },
+    // The Gateway started this one, so it has no request to count from.
+    { id: automatic, kind: "node.converge", node: "dev", status: "succeeded", admission_ms: null, terminal_ms: 100, steps: 2 },
+  ]);
+  resetTimings();
+  expect(operationTimings()).toEqual([]);
+});
+
+test("an Operation's own report decides its step count", () => {
+  expect(stepCount({ progress: [{}, {}], result: { phases: [{}] } })).toBe(2);
+  expect(stepCount({ progress: [], result: { phases: [{}, {}, {}] } })).toBe(3);
+  for (const none of [{}, { progress: [] }, { result: null }, { progress: null, result: { phases: {} } }]) expect(stepCount(none)).toBeNull();
 });
