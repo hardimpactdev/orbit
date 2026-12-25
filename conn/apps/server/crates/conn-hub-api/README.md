@@ -8,7 +8,7 @@ nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorep
 | --- | --- |
 | `operations.txt` | The operations Conn calls, by `operationId`. Plain ids are generated. `contract` lines name the ones Conn reads with their Rust definitions; nothing is generated for them. `unsupported` lines keep the ones the document no longer serves, with the reason. |
 | `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document (12 generated, 4 Rust contract, 30 unsupported), and what Conn code really calls. |
-| `tests/release-2214.txt` | The 46 ids of release 2214 with the method and path each had then: a frozen regression fixture, never counted as coverage. `tests/pin.rs` checks that `operations.txt` decides each one, and `contracts/gateway_inventory.py` joins it as history. |
+| `tests/release-2214.txt` | The 46 ids of release 2214 with the method and path each had then: a frozen regression fixture, never counted as coverage. `tests/pin.rs` checks that `operations.txt` decides each one, and `contracts/hub_inventory.py` joins it as history. |
 | `src/types.rs` | Generated serde types (typify) for every schema those operations use. |
 | `src/ops.rs` | Generated: one struct per operation, implementing `GatewayOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
 | `src/contract.rs` | Hand-written: the Rust-defined operations re-exported from `orbit-hub-shared-operations`, with their method, auth and filled-in path, for a client's own transport. `conn-orbit` sends `instance-wake` and `conn-me` with it. |
@@ -42,12 +42,12 @@ this crate) and never fetches. Nothing pins the whole document's sha256: `--chec
 the generated `src/` or `operations.txt` disagrees with it, so an edit to an operation Conn does
 not use changes nothing here. Orbit's Gateway
 embeds the same file and serves it at `GET /api/v1/openapi.json` with `X-Orbit-OpenAPI-SHA256`.
-`contracts/check-gateway-api.sh` at the monorepo root exports that served body from the
+`contracts/check-hub-api.sh` at the monorepo root exports that served body from the
 candidate Gateway, checks it equals the file and its `X-Orbit-OpenAPI-SHA256` header, checks the
 generation from it, and proves an unrelated edit passes while an incompatible schema edit fails.
 
 To take a Gateway change: review the `docs/openapi.json` diff, regenerate, and commit `src/`.
-`dev/regenerate-gateway-api-pins.sh` does this and regenerates the TypeScript export too ([Gateway API pins](../../../../../AGENTS.md#gateway-api-pins)). `--check` fails until then when a generated operation changed. The generator
+`dev/regenerate-hub-api-pins.sh` does this and regenerates the TypeScript export too ([Gateway API pins](../../../../../AGENTS.md#gateway-api-pins)). `--check` fails until then when a generated operation changed. The generator
 also fails when a listed operation is gone from the document (mark it `unsupported` with its
 reason), when an `unsupported` one is served again (list it as generated), and when a `contract`
 one is not served at the method and path of its Rust definition.

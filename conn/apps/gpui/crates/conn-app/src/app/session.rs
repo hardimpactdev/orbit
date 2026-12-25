@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use conn_state::{PanelSurface, RightPanelTab};
@@ -29,17 +29,18 @@ const SESSION_SAVE_DELAY: Duration = Duration::from_millis(350);
 
 /// Serializes writes to `session_state.json` (which share a fixed `.json.tmp` staging file)
 /// across debounced background writes, synchronous restart flushes, and quit hooks.
-static SESSION_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
 static SESSION_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn next_session_write_gen() -> u64 {
-    SESSION_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1
+/// Takes the next generation of one app's writes ([`SessionSaves::write_gen`]).
+fn next_session_write_gen(write_gen: &AtomicU64) -> u64 {
+    write_gen.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Writes `snapshot` to `path` under [`SESSION_WRITE_LOCK`] iff `generation` is still the latest
-/// scheduled write, preventing stale background tasks from overwriting newer flushes or racing on
-/// the `.json.tmp` staging file.
+/// write its app scheduled in `write_gen`, preventing stale background tasks from overwriting
+/// newer flushes or racing on the `.json.tmp` staging file.
 fn write_session_state_serialized(
+    write_gen: &AtomicU64,
     path: &Path,
     snapshot: &SessionState,
     generation: u64,
@@ -48,7 +49,7 @@ fn write_session_state_serialized(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if SESSION_WRITE_GEN.load(Ordering::Acquire) != generation {
+    if write_gen.load(Ordering::Acquire) != generation {
         return Ok(false);
     }
     snapshot.save_to(path)?;
@@ -75,6 +76,9 @@ pub(super) struct PendingView {
 #[derive(Default)]
 pub(super) struct SessionSaves {
     pub(super) path: Option<PathBuf>,
+    /// The latest write this app scheduled. Per app, so another app in the process (tests run many
+    /// at once) never makes this one's write stale.
+    write_gen: Arc<AtomicU64>,
     /// Last snapshot written to disk (or loaded from disk at startup).
     pub(super) last_written: Option<SessionState>,
     /// Last snapshot already queued for the pending timer, so unchanged state is a zero-cost no-op.
@@ -108,6 +112,7 @@ impl SessionSaves {
             || pending_view.focus.is_some();
         Self {
             path,
+            write_gen: Arc::default(),
             last_written: Some(loaded.clone()),
             last_scheduled: Some(loaded.clone()),
             latest_window: initial_window,
@@ -411,10 +416,13 @@ impl ConnApp {
             return;
         }
         let written = snapshot.clone();
-        let generation = next_session_write_gen();
+        let write_gen = Arc::clone(&self.session_saves.write_gen);
+        let generation = next_session_write_gen(&write_gen);
         cx.background_executor()
             .spawn(async move {
-                if let Err(err) = write_session_state_serialized(&path, &snapshot, generation) {
+                if let Err(err) =
+                    write_session_state_serialized(&write_gen, &path, &snapshot, generation)
+                {
                     eprintln!("session_state: could not save {}: {err}", path.display());
                 }
             })
@@ -446,8 +454,9 @@ impl ConnApp {
             drain_session_write_lock();
             return;
         }
-        let generation = next_session_write_gen();
-        match write_session_state_serialized(&path, &snapshot, generation) {
+        let write_gen = &self.session_saves.write_gen;
+        let generation = next_session_write_gen(write_gen);
+        match write_session_state_serialized(write_gen, &path, &snapshot, generation) {
             Ok(true) => {
                 self.session_saves.last_written = Some(snapshot.clone());
                 self.session_saves.last_scheduled = Some(snapshot);
@@ -478,14 +487,17 @@ impl ConnApp {
             .filter(|_| crate::handover::saves_allowed());
         let latest = path.as_ref().map(|_| self.current_session_state(cx));
         let written = self.session_saves.last_written.clone();
-        let generation =
-            (path.is_some() && written.as_ref() != latest.as_ref()).then(next_session_write_gen);
+        let write_gen = Arc::clone(&self.session_saves.write_gen);
+        let generation = (path.is_some() && written.as_ref() != latest.as_ref())
+            .then(|| next_session_write_gen(&write_gen));
         async move {
             let (Some(path), Some(latest)) = (path, latest) else {
                 return;
             };
             if let Some(generation) = generation {
-                if let Err(err) = write_session_state_serialized(&path, &latest, generation) {
+                if let Err(err) =
+                    write_session_state_serialized(&write_gen, &path, &latest, generation)
+                {
                     eprintln!("session_state: could not save {}: {err}", path.display());
                 }
             } else {
@@ -614,8 +626,9 @@ mod write_serialization_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("session_state.json");
 
-        let stale_gen = next_session_write_gen();
-        let newer_gen = next_session_write_gen();
+        let write_gen = AtomicU64::default();
+        let stale_gen = next_session_write_gen(&write_gen);
+        let newer_gen = next_session_write_gen(&write_gen);
 
         let stale = SessionState {
             selected_thread_id: Some("thread-stale".to_owned()),
@@ -627,12 +640,12 @@ mod write_serialization_tests {
         };
 
         assert!(
-            write_session_state_serialized(&path, &newer, newer_gen)
+            write_session_state_serialized(&write_gen, &path, &newer, newer_gen)
                 .expect("newer write should succeed"),
             "latest generation must land on disk"
         );
         assert!(
-            !write_session_state_serialized(&path, &stale, stale_gen)
+            !write_session_state_serialized(&write_gen, &path, &stale, stale_gen)
                 .expect("stale write check should not error"),
             "stale generation must be skipped"
         );
@@ -642,6 +655,24 @@ mod write_serialization_tests {
             loaded.selected_thread_id.as_deref(),
             Some("thread-newer"),
             "stale background write must never overwrite a newer flush"
+        );
+    }
+
+    #[test]
+    fn another_apps_save_never_makes_a_write_stale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("session_state.json");
+        let loaded = SessionState::default();
+        let app = SessionSaves::new(Some(path.clone()), &loaded, None);
+        let other = SessionSaves::new(None, &loaded, None);
+
+        let generation = next_session_write_gen(&app.write_gen);
+        next_session_write_gen(&other.write_gen);
+
+        assert!(
+            write_session_state_serialized(&app.write_gen, &path, &loaded, generation)
+                .expect("write should succeed"),
+            "a save another app scheduled in between must not drop this one"
         );
     }
 }

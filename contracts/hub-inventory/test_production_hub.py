@@ -8,7 +8,7 @@ does, and it fails when one of its call sites disappears. Uses only callers.py's
 (`inputs`, `load`, `scan`, `in_scope`, `is_test_path`, `inventory`, `document_from`). Run from the
 repository root:
 
-    python3 -I contracts/gateway-inventory/test_production_hub.py
+    python3 -I contracts/hub-inventory/test_production_hub.py
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
-"""Synthetic tests for contracts/gateway_inventory.py: each builds a small repository in a temp folder, so every
+"""Synthetic tests for contracts/hub_inventory.py: each builds a small repository in a temp folder, so every
 refusal is proven on its own. `RealTree` reads this checkout once, without a router catalogue.
 
-    python3 -m unittest contracts/test_gateway_inventory.py
+    python3 -m unittest contracts/test_hub_inventory.py
 """
 
 import contextlib
@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("gateway_inventory", HERE / "gateway_inventory.py")
+spec = importlib.util.spec_from_file_location("hub_inventory", HERE / "hub_inventory.py")
 inv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inv)
 

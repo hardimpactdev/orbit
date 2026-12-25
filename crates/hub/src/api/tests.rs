@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::{bootstrap::testing::FakeBootstrap, db};
 
-// The real router's catalogue for the Gateway inventory (`contracts/gateway_inventory.py`): registered
+// The real router's catalogue for the Gateway inventory (`contracts/hub_inventory.py`): registered
 // here, inside this test-only module, so it changes no release input of the Gateway.
 mod egress;
 mod route_inventory_tests;

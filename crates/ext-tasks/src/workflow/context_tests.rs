@@ -106,7 +106,7 @@ fn assert_implementer_policy(prompt: &str) {
         "Run targeted checks",
         "dev/cargo.sh",
         "monorepo/check.py",
-        "contracts/check-gateway-api.sh",
+        "contracts/check-hub-api.sh",
         "contracts/typescript/check.sh",
         "docs/flows/check.py",
         "swamp/proof/runner/tests",

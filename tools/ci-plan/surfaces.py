@@ -101,13 +101,13 @@ TRUSTED_PROSE = ("monorepo/README.md",)
 # pinned by `contracts/realtime-auth.json` (picked up via `included_by`), so edits to `crates/proto/`
 # or `crates/hub-websockets/` do not fan out to Conn core, GPUI, or iOS.
 # Schema inputs: Orbit's API document, the shared fixtures both products decode, and the checker
-# that proves them from served bytes to generated client (contracts/check-gateway-api.sh).
+# that proves them from served bytes to generated client (contracts/check-hub-api.sh).
 SCHEMAS = ("docs/openapi.json",)
-# With the gate scripts (contracts/check-gateway-{api,negative,lib}.sh) and the Gateway inventory,
+# With the gate scripts (contracts/check-hub-{api,negative,lib}.sh) and the Gateway inventory,
 # whose join of the real router's catalogue and negative proofs l and m run in the API job.
-GATEWAY_INVENTORY_TOOLS = ("contracts/gateway_inventory.py", "contracts/test_gateway_inventory.py",
-                           "contracts/gateway-inventory/**")
-GATEWAY_API_INPUTS = ("contracts/*.json", "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS)
+GATEWAY_INVENTORY_TOOLS = ("contracts/hub_inventory.py", "contracts/test_hub_inventory.py",
+                           "contracts/hub-inventory/**")
+GATEWAY_API_INPUTS = ("contracts/*.json", "contracts/check-hub-*.sh", *GATEWAY_INVENTORY_TOOLS)
 # The Orbit test that exports the real router's catalogue for that join (ORBIT_ROUTE_EXPORT).
 CATALOGUE_EXPORT = "crates/hub/src/api/tests/route_inventory_tests.rs"
 # contracts/ is its own Cargo workspace of wire crates (consumed by path from Conn's workspaces),
@@ -120,7 +120,7 @@ TYPESCRIPT = "contracts/typescript/"
 # The contracts workspace's standalone prose: no build, test or checker reads it (Cargo packages a
 # crate's PROVENANCE.md but no source includes it). It selects no Conn check and is no Orbit
 # package's test or release input (plan.py), so a contract crate's provenance releases nothing.
-CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/gateway-inventory/*.md")
+CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/hub-inventory/*.md")
 # The crates the document's derived slots come from: the definitions (hub-shared-operations, which Conn
 # shares, and hub-operations, which only Orbit uses) and the offline exporter (hub-openapi) that
 # writes them into docs/openapi.json. A change to either
@@ -158,15 +158,15 @@ IOS_SCRIPT_ONLY_FILES = (
 
 # The static Gateway inventory: cheap Python, no build, so it runs on every change that can move a
 # documented operation, a registered route or a Gateway call (tooling's "Gateway inventory" step).
-# - contracts/gateway-inventory/callers.py scans `roots` in its callers.json for Gateway calls (Rust,
+# - contracts/hub-inventory/callers.py scans `roots` in its callers.json for Gateway calls (Rust,
 #   Swift, TypeScript, scripts, panel manifests), every Conn Rust file for a classified non-call's
 #   symbol, and the files its rows name;
-# - contracts/gateway_inventory.py joins docs/openapi.json, the registering `crates/*/src` calls, the
+# - contracts/hub_inventory.py joins docs/openapi.json, the registering `crates/*/src` calls, the
 #   Rust definitions, Conn's operation lists and release 2214's fixture, the TypeScript allowlist,
 #   the Swamp proofs and the shared fixtures;
 # - tools/ci-plan/gate_names.py: every test name and anchor the gate scripts expect, in GATE_TEST_FILES.
 # monorepo/test_check.py traces what the three open and checks each file is one of these inputs.
-CALLERS_DATA = "contracts/gateway-inventory/callers.json"
+CALLERS_DATA = "contracts/hub-inventory/callers.json"
 CALLER_ROOTS = ("conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "conn/apps/gpui/panels",
                 "conn/apps/ios", "conn/tools", "apps/macos/Sources", "crates/agent/src")
 INVENTORY_INPUTS = (
@@ -174,7 +174,7 @@ INVENTORY_INPUTS = (
     "contracts/hub-operations/src/**", "contracts/*.json", "contracts/hub-shared-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
     "conn/apps/server/crates/conn-hub-api/operations.txt",
     "conn/apps/server/crates/conn-hub-api/tests/release-2214.txt",
-    "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS,
+    "contracts/check-hub-*.sh", *GATEWAY_INVENTORY_TOOLS,
 )
 # The files the caller scan opens below its roots (callers.py SUFFIXES and SKIP_DIRS; monorepo/test_check.py
 # keeps them equal): code and scripts, extensionless scripts, and panel manifests, never prose or assets.
@@ -186,8 +186,8 @@ _CALLER_ROOTS: dict[Path, tuple[str, ...]] = {}
 # name twice and its check runs.
 GATE_CRATES = ("crates/hub", "crates/hub-core", "contracts/hub-shared-operations",
                "conn/crates/conn-orbit", "conn/apps/server/crates/conn-hub-api")
-# The files that define the tests and source anchors contracts/check-gateway-api.sh and
-# check-gateway-negative.sh run by name: `tools/ci-plan/gate_names.py files` for this tree, which its
+# The files that define the tests and source anchors contracts/check-hub-api.sh and
+# check-hub-negative.sh run by name: `tools/ci-plan/gate_names.py files` for this tree, which its
 # check compares with this list. Committed, so a change that renames or removes a name in one of them
 # selects that check by its path alone.
 GATE_TEST_FILES = (
@@ -213,7 +213,7 @@ GATE_TEST_FILES = (
     "crates/hub/src/api/tests/route_inventory_tests.rs",
     "crates/hub/src/api/wake_and_me_tests.rs",
 )
-# conn-orbit's production readers that the API job's negative proofs (contracts/check-gateway-negative.sh
+# conn-orbit's production readers that the API job's negative proofs (contracts/check-hub-negative.sh
 # j, k, n and o) build and run in copies, and the tests they run: the conn-me and profile client
 # (profile.rs, j), the fleet client and its wake (fleet.rs, k), the held-session machine with no legacy
 # fallback and its tests (held_session.rs and held_session/, n and o), the realtime grant read the
@@ -667,7 +667,7 @@ class Selection:
     server: bool = False  # tools/check.sh groups lint, test and flows
     server_packages: set[str] = field(default_factory=set)  # conn/apps/server members; "" = whole workspace
     server_release: bool = False  # the production musl build
-    gateway_api: bool = False  # contracts/check-gateway-api.sh: served document to generated client
+    gateway_api: bool = False  # contracts/check-hub-api.sh: served document to generated client
     contracts: bool = False  # contracts/ workspace fmt/clippy/test and the Cargo boundary check
     typescript: bool = False  # contracts/typescript/check.sh, in the panels lane (Node and Bun)
     decode_check: bool = False  # standalone; the server checks already run it

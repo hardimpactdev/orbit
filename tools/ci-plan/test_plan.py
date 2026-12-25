@@ -283,7 +283,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.releases, [])
 
     def test_contract_checkers_and_crates_release_nothing(self):
-        for path in ("contracts/check-gateway-api.sh", "contracts/check_boundaries.py",
+        for path in ("contracts/check-hub-api.sh", "contracts/check_boundaries.py",
                      "contracts/target-notices/src/lib.rs", "contracts/gateway/v1.json"):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})

@@ -6,7 +6,7 @@ the Gateway embeds and serves. This file maps each of the 46 ids. `tests/release
 the 46 ids with their release 2214 method and path as a frozen regression fixture, apart from
 today's coverage, and `tests/pin.rs` fails when an id leaves without a decision. The Gateway's
 current operations, with their callers, are in the
-[Gateway inventory](../../../../../contracts/gateway-inventory/README.md).
+[Gateway inventory](../../../../../contracts/hub-inventory/README.md).
 
 Summary: 12 generated, 4 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
 release 2214 route and 2 moved. The 4 Rust contract operations, `conn-environment-session`,

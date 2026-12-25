@@ -2,7 +2,7 @@
 # Regenerates every consumer of the Gateway API document from the current docs/openapi.json. Run it
 # from anywhere after the document changes, and again after every rebase or merge of main.
 #
-#   dev/regenerate-gateway-api-pins.sh
+#   dev/regenerate-hub-api-pins.sh
 #
 # 1. conn-hub-api: regenerates src/types.rs and src/ops.rs.
 # 2. The TypeScript bridge export (contracts/typescript/hub-bridge.export.ts).
@@ -10,7 +10,7 @@
 # Nothing pins the whole document's sha256: each consumer holds only the operations it uses. With no
 # consumed operation changed it leaves the tree as it was. It does not export the document itself:
 # for an operation defined in Rust, run `cargo run --locked -p orbit-hub-openapi -- --write`
-# from contracts/ first. Then run the checks: contracts/check-gateway-api.sh,
+# from contracts/ first. Then run the checks: contracts/check-hub-api.sh,
 # contracts/typescript/check.sh and conn/apps/server/tools/check.sh --group rust.
 set -euo pipefail
 
@@ -23,4 +23,4 @@ echo "== conn-hub-api: regenerate src/"
 echo "== TypeScript bridge export"
 (cd "$repo/contracts/typescript" && bun install --frozen-lockfile >/dev/null && node export.mjs)
 
-echo "== regenerated; now run contracts/check-gateway-api.sh, contracts/typescript/check.sh and conn/apps/server/tools/check.sh --group rust"
+echo "== regenerated; now run contracts/check-hub-api.sh, contracts/typescript/check.sh and conn/apps/server/tools/check.sh --group rust"

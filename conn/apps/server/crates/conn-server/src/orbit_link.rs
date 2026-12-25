@@ -1084,7 +1084,7 @@ impl HubAnnotationClient {
             upload: Some(upload),
             ..Sent::default()
         };
-        // One line: the Gateway caller scan (`contracts/gateway-inventory`) reads each line.
+        // One line: the Gateway caller scan (`contracts/hub-inventory`) reads each line.
         #[rustfmt::skip]
         let put = self.call("PUT", format!("/api/v1/annotations/{id}/screenshot?{query}"), sent);
         put.await

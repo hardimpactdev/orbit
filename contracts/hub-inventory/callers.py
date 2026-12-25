@@ -23,7 +23,7 @@ source for Gateway calls and fails when the two disagree:
   replacement that drops fields names them in `lost`, which is a removal too.
   `callers.py commander` lists every such request.
 
-`validate(root, document)` is the join the inventory (`contracts/gateway_inventory.py`) calls. Run
+`validate(root, document)` is the join the inventory (`contracts/hub_inventory.py`) calls. Run
 on its own, the script builds that document from `docs/openapi.json`, release 2214's ids
 (`conn-hub-api/tests/release-2214.txt`), operations.txt and inventory.json. See callers.md.
 Standard library only, safe under `python3 -I`.
@@ -38,11 +38,11 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DATA = Path("contracts/gateway-inventory/callers.json")
+DATA = Path("contracts/hub-inventory/callers.json")
 OPENAPI = Path("docs/openapi.json")
 OPERATIONS = Path("conn/apps/server/crates/conn-hub-api/operations.txt")
 HISTORICAL = Path("conn/apps/server/crates/conn-hub-api/tests/release-2214.txt")
-INVENTORY = Path("contracts/gateway-inventory/inventory.json")
+INVENTORY = Path("contracts/hub-inventory/inventory.json")
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 # A `helpers` value: the helper's method is the literal argument written before the path.
@@ -570,7 +570,7 @@ def scan(root: Path, data: dict) -> list[dict]:
 # ─── The document ───────────────────────────────────────────────────────────
 
 def document_from(root: Path) -> dict:
-    """A document of the shape `gateway_inventory.py` passes, for a run of this script alone.
+    """A document of the shape `hub_inventory.py` passes, for a run of this script alone.
 
     Served operations from `docs/openapi.json`; release 2214's ids from `tests/release-2214.txt`
     with operations.txt's decision (`gap` for a `GAP:` reason) and inventory.json's retirement.
@@ -1149,7 +1149,7 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
 
 
 def validate(root: Path, document: dict) -> list[dict]:
-    """The join `gateway_inventory.py` calls: one record per call, then one record (id None) per
+    """The join `hub_inventory.py` calls: one record per call, then one record (id None) per
     problem that belongs to no call, such as an undocumented call site."""
     records, _ = validate_with_non_calls(root, document)
     return records

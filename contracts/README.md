@@ -5,7 +5,7 @@ sides read it, so a change that breaks either side fails in this repository.
 
 | File | What it pins | Asserted by |
 | --- | --- | --- |
-| `../docs/openapi.json` | Orbit's Gateway document. The Gateway embeds and serves these bytes at `GET /api/v1/openapi.json`. `hub-openapi` writes its slots for the operations defined in `hub-shared-operations` and `hub-operations` (see [Gateway operations defined in Rust](#hub-shared-operations-defined-in-rust)); the rest is edited by hand. Conn's `conn-hub-api` generates from it, and the TypeScript bridge exports its panel-callable slice into `typescript/hub-bridge.export.ts`. Neither pins the whole document's sha256. | Exporter: `orbit-hub-openapi --check`. Orbit: `crates/hub/src/api/gateway.rs` (`served_openapi_is_the_checked_in_document`). Conn: `conn-hub-api` `--check`, `tests/pin.rs` and `tests/contract.rs`. All of them, end to end: `check-gateway-api.sh`. |
+| `../docs/openapi.json` | Orbit's Gateway document. The Gateway embeds and serves these bytes at `GET /api/v1/openapi.json`. `hub-openapi` writes its slots for the operations defined in `hub-shared-operations` and `hub-operations` (see [Gateway operations defined in Rust](#hub-shared-operations-defined-in-rust)); the rest is edited by hand. Conn's `conn-hub-api` generates from it, and the TypeScript bridge exports its panel-callable slice into `typescript/hub-bridge.export.ts`. Neither pins the whole document's sha256. | Exporter: `orbit-hub-openapi --check`. Orbit: `crates/hub/src/api/gateway.rs` (`served_openapi_is_the_checked_in_document`). Conn: `conn-hub-api` `--check`, `tests/pin.rs` and `tests/contract.rs`. All of them, end to end: `check-hub-api.sh`. |
 | `conn-me.json` | The unbound and bound answers of `GET /api/v1/conn/me` (the bound one is also the answer of `PUT /api/v1/conn/me/profile`). | Orbit: `crates/hub/src/api/conn_profiles_tests.rs` (`conn_me_answers_match_the_shared_contract_fixture`) and `wake_and_me_tests.rs` (`conn_me_answers_and_refuses_alike_over_http_and_mcp`). Definition: `hub-shared-operations` `tests/write_extension_contract.rs` (`conn_me_reads_the_shared_fixture`). Conn: `conn-hub-api` `tests/pin.rs` (the `conn_me` definition for GET bound and unbound, the generated `ConnMeProfile` for PUT), `tests/contract.rs` (`published_conn_me_schema_matches_the_rust_wire_type`) and `conn/crates/conn-orbit/src/profile.rs` (`OrbitProfileClient::me`, `bind_profile`). |
 | `conn-profiles.json` | Requests and answers of `POST`/`GET /api/v1/conn/profiles` and `GET`/`PATCH /api/v1/conn/profiles/{profile}/settings`, with the 409 `conn.settings_version_conflict`. | Orbit: `conn_profile_answers_match_the_shared_contract_fixture` (same file). Conn: `tests/pin.rs` (`profile_operations_decode_the_shared_contract`) and `OrbitProfileClient` (`profile_client_decodes_the_shared_profiles_contract`). |
 | `conn-session.json` | The answers of `GET /api/v1/conn/environments/{environment}/session` (held, `202` pending `conn.session_hold`, 409 `conn.session_pending`, `conn.environment_unavailable`, `conn.admin_session_expired`, 502 `conn.session_failed`), the succeeded and failed `conn.session_hold` from `GET /api/v1/operations/{id}` (with `error_code`), and the 409 `conn.session_pending` and 502 `conn.revoke_failed` of `DELETE /api/v1/conn/environments/{environment}`. `docs/openapi.json` carries the same answers as its examples. | Orbit: `crates/hub/src/api/conn_client_tests.rs` (`held_session_answers_match_the_shared_contract_fixture` against both an Instance's and a host Node's Conn Server, `openapi_examples_are_the_shared_session_contract`, `openapi_describes_the_held_session_contract`, `defined_operations_are_the_published_ones`). Exporter: the examples are read from this file. Conn: `tests/pin.rs` (`conn_environment_session_decodes_the_held_and_operation_contract`, `conn_environment_session_decodes_every_documented_failure`), `tests/held_session.rs` and `conn-orbit`'s held-session tests. |
@@ -69,7 +69,7 @@ omissions and unknown fields and that a partial observation writes unknown value
 | Orbit, `hub-operations` (`orbit-hub-operations`) | The Hub's own definitions and wire types, on `hub-shared-operations`' primitives: `instance-resolve`, `project-destination-resolve`, `remote-control-token`, `remote-control-node-token`, the task read's Hub facts and the Node observations. Orbit only. |
 | Orbit, `hub-openapi` (`orbit-hub-openapi`) | The exporter. It writes the operations' path items and their wire types' component schemas into `docs/openapi.json` and leaves every other byte alone. No consumer depends on it. |
 | Orbit's Gateway (`crates/hub`, `crates/hub-core`, `crates/hub-instances`, `crates/hub-projects`, `crates/ext-conn`) | Registers the eight routes at the definitions' method and path and builds their answers from the same types. It still serves `docs/openapi.json` as checked in. |
-| Conn, `conn-hub-api` | Reads the held session and `operation-show` with the definitions in `src/held_session.rs`, and `src/contract.rs` gives `conn-orbit` the wake's and `conn-me`'s method, path and access. Nothing is generated for the defined operations (`contract` lines in `operations.txt`). The generator still writes the other generated operations, and the `unsupported` lines keep release 2214's ids decided (`tests/release-2214.txt` is that frozen list; the active coverage is the [Gateway inventory](gateway-inventory/README.md)). `tests/contract.rs` checks the published document against every definition. |
+| Conn, `conn-hub-api` | Reads the held session and `operation-show` with the definitions in `src/held_session.rs`, and `src/contract.rs` gives `conn-orbit` the wake's and `conn-me`'s method, path and access. Nothing is generated for the defined operations (`contract` lines in `operations.txt`). The generator still writes the other generated operations, and the `unsupported` lines keep release 2214's ids decided (`tests/release-2214.txt` is that frozen list; the active coverage is the [Gateway inventory](hub-inventory/README.md)). `tests/contract.rs` checks the published document against every definition. |
 | Conn, `typescript/` | Exports `operation-show` for web panels from the published document. It does not read Rust. Its allowlist names `operation-show` alone: `conn-me` and the wake also publish `"x-orbit-http-only": false` but stay out, and its exporter refuses any write. |
 
 These are the inputs to a publication: the definitions and wire types in `hub-shared-operations` and `hub-operations`,
@@ -90,10 +90,10 @@ To change one of these operations:
 1. Edit the definition or the wire type in `hub-shared-operations` or `hub-operations`, and the Gateway's handler if
    the answer changes.
 2. From `contracts/`, run `cargo run --locked -p orbit-hub-openapi -- --write`. Then regenerate
-   the consumers with `dev/regenerate-gateway-api-pins.sh` (see
+   the consumers with `dev/regenerate-hub-api-pins.sh` (see
    [Gateway API pins](../AGENTS.md#gateway-api-pins)): it regenerates `conn-hub-api`'s
    `src/` and the TypeScript export, and changes nothing when no operation they use changed.
-3. Run `contracts/check-gateway-api.sh`. That one command runs the export check, the Gateway,
+3. Run `contracts/check-hub-api.sh`. That one command runs the export check, the Gateway,
    both clients and every negative proof. `contracts/hub-openapi/check-shape.sh` (step 5g)
    proves that a deliberate wire change reaches exactly its slots in the document.
 
@@ -122,7 +122,7 @@ change to that operation. Make it in one combined commit and regenerate both cli
 **Rollback.** Revert the combined commit (for a merged pull request, its merge commit with
 `git revert -m 1`). That restores the definitions, the document and both generated clients together. To go
 back further, revert the later combined commits first, newest first, so that each intermediate
-tree stays consistent. Then run the `check-gateway-api.sh` of the resulting tree, not of the
+tree stays consistent. Then run the `check-hub-api.sh` of the resulting tree, not of the
 current one: the export (step 0) and the Rust definitions exist only from the commit that added
 the exporter (`hub-openapi`, first named `gateway-openapi`; `hub-shared-operations` was
 `gateway-operations`). Before that commit, `docs/openapi.json` was edited by hand, and that tree's
@@ -138,20 +138,20 @@ To roll back just one Gateway, redeploy its previous release
 document, so a Conn built against the newer one keeps reading it as long as no status, code or
 field it relies on was removed.
 
-## `check-gateway-api.sh`
+## `check-hub-api.sh`
 
 Run it after changing `docs/openapi.json`, a definition in `hub-shared-operations` or `hub-operations`, the exporter, a
 fixture here, `conn-hub-api` or a Conn client that decodes these routes. Nothing is fetched
 from a Gateway.
 
 ```sh
-contracts/check-gateway-api.sh                 # Beast/Shark: dev/cargo.sh -j2, with every negative proof
+contracts/check-hub-api.sh                 # Beast/Shark: dev/cargo.sh -j2, with every negative proof
 # hosted CI: plain cargo, steps 0-4, then 5j-5o on the catalogue step 1 exported
-CI=true contracts/check-gateway-api.sh --no-negative --keep-routes "$RUNNER_TEMP/routes.json"
-CI=true contracts/check-gateway-negative.sh --routes "$RUNNER_TEMP/routes.json"
+CI=true contracts/check-hub-api.sh --no-negative --keep-routes "$RUNNER_TEMP/routes.json"
+CI=true contracts/check-hub-negative.sh --routes "$RUNNER_TEMP/routes.json"
 ```
 
-Both scripts source `check-gateway-lib.sh` (the cargo command and the shared assertions).
+Both scripts source `check-hub-lib.sh` (the cargo command and the shared assertions).
 
 Each crate builds from its own directory, so its `rust-toolchain.toml` and `Cargo.lock` apply.
 The Gateway uses Orbit's toolchain. The exporter (`contracts/`), `conn-orbit` and
@@ -170,12 +170,12 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    test run exports the real router's catalogue (`ORBIT_ROUTE_EXPORT`, the test
    `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency`): every registered route with its
    access, audit, idempotency and MCP tool, extensions and test probes marked. `--keep-routes FILE`
-   copies it out for `check-gateway-negative.sh`.
+   copies it out for `check-hub-negative.sh`.
 2. Checks that the served bytes equal the fresh export and `docs/openapi.json`. The header, the
    export's sha256 must be one digest. No consumer pins that digest.
    Then it joins the catalogue, the document, the inventory and Conn's callers:
-   `python3 -I gateway_inventory.py check --catalogue <catalogue> --require-callers` must exit 0
-   (see [the Gateway inventory](gateway-inventory/README.md)). Every documented operation is
+   `python3 -I hub_inventory.py check --catalogue <catalogue> --require-callers` must exit 0
+   (see [the Gateway inventory](hub-inventory/README.md)). Every documented operation is
    registered, every registered one is documented or marked, and every Gateway call in Conn's
    sources is a documented operation or an evidence-backed gap. The counts it prints come from the
    tree; the script fixes none. The caller counts are a source scan, not traffic: served ids with a
@@ -261,7 +261,7 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    In b, d to f, h and i, a compile error, any other failing test or a missing diagnostic fails the
    step.
 
-   Steps j to o are `check-gateway-negative.sh --routes <catalogue>`, which the full run calls
+   Steps j to o are `check-hub-negative.sh --routes <catalogue>`, which the full run calls
    with its own catalogue. Each mutation is a temp copy: of the `conn/` workspace's crates and
    manifests, the server crates they reach by path, `contracts/` and the document (about 8 MB, no
    dependencies or targets), or for m of the caller gate's scanned roots. A previous revision is
@@ -284,7 +284,7 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    - l. A copy of the real exported catalogue joins; the same copy without `GET /api/v1/conn/me`,
      which `conn-orbit` calls, exits 1 with exactly
      `FAIL documented but not registered: GET /api/v1/conn/me (conn-me)`.
-   - m. A copy of the caller gate's inputs passes `gateway-inventory/callers.py check --root`;
+   - m. A copy of the caller gate's inputs passes `hub-inventory/callers.py check --root`;
      with a new `OrbitFleetClient::hibernate_instance` that posts to the unserved
      `/api/v1/instances/{instance}/hibernate`, it exits 1 with exactly
      `FAIL undocumented Gateway call: POST /api/v1/instances/{}/hibernate at conn/crates/conn-orbit/src/fleet.rs:<line>`.
@@ -315,16 +315,16 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
 (`tools/ci-plan/surfaces.py`) selects them:
 
 - **Gateway API contract** for `../docs/openapi.json`, a fixture here, the gate scripts
-  (`check-gateway-*.sh`), the inventory, the router's catalogue export test (in the test-only
+  (`check-hub-*.sh`), the inventory, the router's catalogue export test (in the test-only
   `crates/hub/src/api/tests/`), `hub-shared-operations`, `hub-operations`, `conn-hub-api`, or one of
   `conn-orbit`'s readers that 5j, 5k, 5n and 5o build and run (`fleet.rs`, `gateway.rs`,
-  `held_session.rs` and `held_session/`, `profile.rs`, `realtime.rs`): `CI=true contracts/check-gateway-api.sh
+  `held_session.rs` and `held_session/`, `profile.rs`, `realtime.rs`): `CI=true contracts/check-hub-api.sh
   --no-negative --keep-routes "$RUNNER_TEMP/routes.json"` from the repository root, with Orbit's,
   the contracts workspace's and Conn's pinned toolchains and Node installed, then, as its own
-  step, `contracts/check-gateway-negative.sh --routes "$RUNNER_TEMP/routes.json"` (5j to 5o),
+  step, `contracts/check-hub-negative.sh --routes "$RUNNER_TEMP/routes.json"` (5j to 5o),
   then `python3 monorepo/check.py api-drift --catalogue "$RUNNER_TEMP/routes.json"`. Before the
   negative step the job fetches just 5o's two previous consumers (`--depth=1`, by the revisions
-  `check-gateway-negative.sh --list-previous` prints), not the whole history. The job makes sure
+  `check-hub-negative.sh --list-previous` prints), not the whole history. The job makes sure
   PyYAML is installed, which the inventory needs for Swamp's cases. Step 0 runs the exporter offline, so the contracts workspace's locked
   crates must be on the runner first. The script runs `cargo fetch --locked` unless
   `CARGO_NET_OFFLINE=true`. Steps 5a to 5f, 5h and 5i run only in the full local script.

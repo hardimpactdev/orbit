@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Negative proofs over the real catalogue and Conn's real callers, in temp copies only.
 #
-#   contracts/check-gateway-negative.sh --routes FILE      # every proof below
-#   contracts/check-gateway-negative.sh --routes FILE --only-routes
-#   contracts/check-gateway-negative.sh --skip-routes [--skip-previous]
-#   contracts/check-gateway-negative.sh --routes FILE --skip-previous
-#   contracts/check-gateway-negative.sh --list-previous  # the revisions proof o reads (CI fetches them)
+#   contracts/check-hub-negative.sh --routes FILE      # every proof below
+#   contracts/check-hub-negative.sh --routes FILE --only-routes
+#   contracts/check-hub-negative.sh --skip-routes [--skip-previous]
+#   contracts/check-hub-negative.sh --routes FILE --skip-previous
+#   contracts/check-hub-negative.sh --list-previous  # the revisions proof o reads (CI fetches them)
 #
 # FILE is the router catalogue that the Gateway test
 # `registered_routes_export_with_admission_and_idempotency` exported in the same run
-# (`check-gateway-api.sh` passes its own; hosted CI keeps it with `--keep-routes`). Nothing here
+# (`check-hub-api.sh` passes its own; hosted CI keeps it with `--keep-routes`). Nothing here
 # edits the checkout, checks out a revision or makes a worktree: every mutation is a file in a
 # temp copy, and a previous revision is read with `git archive` into a temp folder.
 #
@@ -27,7 +27,7 @@
 # l. A live route removed from a copy of the real exported catalogue (GET /api/v1/conn/me, which
 #    conn-orbit calls): the unmodified copy joins, the edited one fails the inventory with exactly
 #    one line. Python only.
-# m. A new production call: a copy of the caller gate's inputs (contracts/gateway-inventory/
+# m. A new production call: a copy of the caller gate's inputs (contracts/hub-inventory/
 #    callers.py's scanned roots) where OrbitFleetClient gains a POST to an unserved
 #    /api/v1/instances/{instance}/hibernate. The unmodified copy passes; the edited one fails with
 #    exactly that call. Python only.
@@ -54,8 +54,8 @@
 # Each of j, k and n: a compile error, any other failing test or a missing diagnostic fails it. l:
 # and m: any exit but 1, a traceback, or any other FAIL line fails it. n: any failure fails it.
 set -euo pipefail
-# shellcheck source=contracts/check-gateway-lib.sh
-. "$(dirname "${BASH_SOURCE[0]}")/check-gateway-lib.sh"
+# shellcheck source=contracts/check-hub-lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/check-hub-lib.sh"
 
 # The previous consumers: the supported code before this change, and the held session's first.
 previous_revs=(7f3878bed24fe5c02fd25d26c75493873c9fd442 662a67c40e324c867389f004a5e3d5d064f6d91d)
@@ -82,7 +82,7 @@ if [ "$only_routes" = 1 ] && [ "$skip_routes" = 1 ]; then
 fi
 if [ "$skip_routes" != 1 ]; then
   [ -n "$routes" ] || { echo "$usage" >&2; exit 2; }
-  [ -s "$routes" ] || fail "$routes: no catalogue (run check-gateway-api.sh with --keep-routes first)"
+  [ -s "$routes" ] || fail "$routes: no catalogue (run check-hub-api.sh with --keep-routes first)"
 fi
 
 # Targets: never the checkout's. Cargo hashes a path package by its place in its workspace, not by
@@ -104,7 +104,7 @@ for production in "$repo/target" "$repo/target/conn-root" "$repo/target/conn-gat
   done
 done
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/check-gateway-negative.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/check-hub-negative.XXXXXX")
 trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
 # What the shared core and conn-hub-api build from: the conn/ workspace's manifests and crates,
@@ -141,7 +141,7 @@ conn_copy() {
   printf '%s\n' "$root"
 }
 # The tests of conn-orbit's production clients that read the shared fixtures (as in
-# check-gateway-api.sh step 4, which proves they pass on the checkout).
+# check-hub-api.sh step 4, which proves they pass on the checkout).
 conn_orbit_fixture_tests=(
   profile::tests::me_and_bind_decode_the_shared_conn_me_contract
   profile::tests::profile_client_decodes_the_shared_profiles_contract
@@ -190,7 +190,7 @@ fi
 
 if [ "$skip_routes" != 1 ]; then
   say "l. a live route removed from a copy of the real catalogue fails the inventory join"
-  inventory() { python3 -I "$repo/contracts/gateway_inventory.py" check --catalogue "$1" --require-callers; }
+  inventory() { python3 -I "$repo/contracts/hub_inventory.py" check --catalogue "$1" --require-callers; }
   cp "$routes" "$work/routes.json"
   set +e; inventory "$work/routes.json" >"$work/l-base.log" 2>&1; code=$?; set -e
   [ "$code" = 0 ] || { cat "$work/l-base.log"; fail "l: the unmodified copy of the catalogue does not join (exit $code)"; }
@@ -209,16 +209,16 @@ fi
 
 if [ "$only_routes" != 1 ]; then
   say "m. a new Gateway call in a production client, not in the caller inventory, fails the caller gate"
-# A copy of what contracts/gateway-inventory/callers.py reads: its scanned roots (tracked and new,
+# A copy of what contracts/hub-inventory/callers.py reads: its scanned roots (tracked and new,
 # unignored files: no target, node_modules or build output), its data and the document.
 callers_copy="$work/callers"
 mkdir -p "$callers_copy"
 mapfile -t caller_roots < <(python3 -I -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["roots"]))' \
-  "$repo/contracts/gateway-inventory/callers.json")
+  "$repo/contracts/hub-inventory/callers.json")
 git -C "$repo" ls-files -z --cached --others --exclude-standard -- "${caller_roots[@]}" docs/openapi.json \
-  contracts/gateway-inventory "$crate_rel/operations.txt" "$crate_rel/tests/release-2214.txt" |
+  contracts/hub-inventory "$crate_rel/operations.txt" "$crate_rel/tests/release-2214.txt" |
   (cd "$repo" && tar --null -T - -cf -) | (cd "$callers_copy" && tar -xmf -)
-callers() { python3 -I "$repo/contracts/gateway-inventory/callers.py" check --root "$callers_copy"; }
+callers() { python3 -I "$repo/contracts/hub-inventory/callers.py" check --root "$callers_copy"; }
 set +e; callers >"$work/m-base.log" 2>&1; code=$?; set -e
 [ "$code" = 0 ] || { cat "$work/m-base.log"; fail "m: the unmodified copy fails the caller gate (exit $code)"; }
 edit_rs "$callers_copy/conn/crates/conn-orbit/src/fleet.rs" \

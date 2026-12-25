@@ -674,19 +674,19 @@ class WorkflowTests(unittest.TestCase):
             for value, runs in (("true", True), ("false", False), ("", False)):
                 self.assertEqual(evaluate(step["if"], {"needs.plan.outputs.gateway_inventory": value}), runs)
         run = inventory["run"]
-        for command in ("python3 -I contracts/gateway-inventory/callers.py check",
-                        "python3 -I contracts/gateway_inventory.py check --require-callers",
+        for command in ("python3 -I contracts/hub-inventory/callers.py check",
+                        "python3 -I contracts/hub_inventory.py check --require-callers",
                         "python3 -I tools/ci-plan/gate_names.py check",
-                        "python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py contracts/gateway-inventory/test_production_hub.py"):
+                        "python3 -m unittest contracts/test_hub_inventory.py contracts/hub-inventory/test_callers.py contracts/hub-inventory/test_production_hub.py"):
             self.assertIn(command, run)
         self.assertIn("pipefail", run)
         # Static: no build, no catalogue (the API job joins the real one), no network.
-        for word in ("cargo", "--catalogue", "curl", "check-gateway"):
+        for word in ("cargo", "--catalogue", "curl", "check-hub"):
             self.assertNotIn(word, run)
-        for script in ("contracts/gateway-inventory/callers.py", "contracts/gateway_inventory.py",
-                       "tools/ci-plan/gate_names.py", "contracts/test_gateway_inventory.py",
-                       "contracts/gateway-inventory/test_callers.py",
-                       "contracts/gateway-inventory/test_production_hub.py"):
+        for script in ("contracts/hub-inventory/callers.py", "contracts/hub_inventory.py",
+                       "tools/ci-plan/gate_names.py", "contracts/test_hub_inventory.py",
+                       "contracts/hub-inventory/test_callers.py",
+                       "contracts/hub-inventory/test_production_hub.py"):
             self.assertTrue((ROOT / script).exists(), script)
         for output in ("gateway_inventory", "tooling_checks"):
             self.assertEqual(self.ci["jobs"]["plan"]["outputs"][output], f"${{{{ steps.plan.outputs.{output} }}}}")
@@ -2805,7 +2805,7 @@ class WorkflowTests(unittest.TestCase):
         checker = api["Gateway API contract, served document to generated client"]
         # The hosted half: plain cargo (CI=true), no negative proofs, from the repository root.
         self.assertEqual((checker.get("working-directory"), checker["env"]), (".", {"CI": "true"}))
-        self.assertIn("contracts/check-gateway-api.sh --no-negative", checker["run"])
+        self.assertIn("contracts/check-hub-api.sh --no-negative", checker["run"])
         self.assertIn("pipefail", checker["run"])
         # contracts/ too: step 0 builds the exporter there with that workspace's pin.
         self.assertIn("for dir in . contracts conn conn/apps/server; do", api["Install the pinned toolchains"]["run"])
@@ -2839,7 +2839,7 @@ class WorkflowTests(unittest.TestCase):
         # Every pin a step installs exists, and every folder a step names is real.
         for folder in (".", "conn", "conn/apps/server", "contracts", "conn/apps/gpui"):
             self.assertTrue((ROOT / folder / "rust-toolchain.toml").exists(), folder)
-        for script in ("contracts/check-gateway-api.sh", "contracts/check_boundaries.py",
+        for script in ("contracts/check-hub-api.sh", "contracts/check_boundaries.py",
                        "contracts/test_check_boundaries.py"):
             self.assertTrue((ROOT / script).exists(), script)
         self.assertEqual(self.jobs["conn-checks"]["with"]["contracts"],
