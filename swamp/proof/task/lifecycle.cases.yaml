@@ -989,7 +989,7 @@ cases:
       - "task:show names the failed turn, which nothing retries, as the task's problem in plain words"
     summary: Have the scripted implementer leave HEAD unchanged and deliver it when the task enters todo.
     setup:
-      - candidate_station: {as: station}
+      - candidate_conn_server: {as: conn_server}
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - model_stub:
@@ -1152,7 +1152,7 @@ cases:
       - "The repair receives the failed ID. A new candidate passes both commands and keeps both checks in task evidence."
     summary: Deliver a failing file, then correct it in response to the failed objective.
     setup:
-      - candidate_station: {as: station}
+      - candidate_conn_server: {as: conn_server}
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - model_stub:

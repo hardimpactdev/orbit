@@ -134,7 +134,7 @@ cases:
       - node_sh:
           on: gateway
           cmd: >-
-            python3 -c "import sqlite3; c = sqlite3.connect('/var/lib/orbit/gateway.db', timeout=30);
+            python3 -c "import sqlite3; c = sqlite3.connect('/var/lib/orbit/hub.db', timeout=30);
             c.execute(\"INSERT OR IGNORE INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at)
             SELECT 'gateway', 'proof-gateway-id', 'proof-gateway-key', secret, 1, created_at
             FROM websocket_apps WHERE name = 'proof-seed'\"); c.commit()"
@@ -152,7 +152,7 @@ cases:
       - node_sh:
           on: gateway
           cmd: >-
-            python3 -c "import sqlite3; c = sqlite3.connect('/var/lib/orbit/gateway.db', timeout=30);
+            python3 -c "import sqlite3; c = sqlite3.connect('/var/lib/orbit/hub.db', timeout=30);
             c.execute(\"DELETE FROM websocket_apps WHERE name = 'gateway'\"); c.commit()"
       - api:
           method: DELETE

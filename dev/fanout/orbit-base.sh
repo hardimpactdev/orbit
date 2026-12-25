@@ -11,7 +11,7 @@
 #              (`gateway`, `app-dev`, `app-prod`), then refreshes (or snapshots with --no-refresh).
 #   refresh    skip it all when idle: stopped, and the newest snapshot's record names main's head, these scripts, the
 #              inner base snapshots, a runtime and a healthy Gateway. Otherwise: set the base's memory limit, start it
-#              (capacity rule and guard), keep the inner gateway.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=test, WSS realtime),
+#              (capacity rule and guard), keep the inner hub.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=test, WSS realtime),
 #              its egress proxy drop-in (<prefix>-egress-proxy.conf), and the inner guests' limits, bring /srv/workspace
 #              to main at origin/main, ensure the container-local Rust toolchain, build the runtime (gateway and agent,
 #              release, under the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it
@@ -176,8 +176,10 @@ bring_current() {
     tooling_push "$BASE"
     t=$SECONDS; cx "$BASE" /root/inner-setup.sh || die "inner-setup.sh failed in $BASE"; timings+=("inner-setup $((SECONDS - t))s")
   fi
-  if cx "$BASE" test -x "$RUNTIME_DIR/current/bin/orbit-gateway" 2>/dev/null; then
+  if cx "$BASE" test -x "$RUNTIME_DIR/current/bin/orbit-hub" 2>/dev/null; then
     t=$SECONDS; wait_fleet "$BASE" 300 boot; timings+=("boot $((SECONDS - t))s")
+  elif [ -n "$(runtime_id "$BASE")" ]; then
+    die "the runtime in $BASE has no orbit-hub: $BASE was seeded before the Hub took that name; delete the base and seed it again"
   else
     say "$BASE: no runtime installed yet (initial seed); skipping pre-build gateway health check"
   fi
@@ -219,7 +221,7 @@ cmd_refresh() {
   if [ "$DRY_RUN" = 1 ]; then
     cat <<EOF
   1. limits.memory $BASE_MEMORY on $BASE; start it (capacity rule and guard); wait for the inner Gateway's health;
-     gateway.env (ORBIT_DOMAIN_SUFFIX=$INNER_DOMAIN_SUFFIX, WSS realtime); <prefix>-egress-proxy.conf drop-in on the inner
+     hub.env (ORBIT_DOMAIN_SUFFIX=$INNER_DOMAIN_SUFFIX, WSS realtime); <prefix>-egress-proxy.conf drop-in on the inner
      Gateway (proxy from the inner fleet, NO_PROXY $INNER_NO_PROXY); the inner guests' limits (inner-setup.sh limits)
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files); container-local Rust toolchain
   3. cargo build --locked --release -p orbit-hub -p orbit-agent as agent, when the runtime does not fit HEAD; orbit-runtime-refresh

@@ -1081,7 +1081,7 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
     def rollout_db(self, tmp, latest):
         import sqlite3
 
-        path = str(Path(tmp) / 'gateway.db')
+        path = str(Path(tmp) / 'hub.db')
         with sqlite3.connect(path) as connection:
             connection.execute('CREATE TABLE gateway_fleet_rollout (id INTEGER PRIMARY KEY, latest TEXT, '
                                'last_rolled_out_gateway_sha TEXT, last_rolled_out_agent_sha TEXT)')
@@ -1144,9 +1144,9 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
             node, command, _ = fleet.sh_calls[0]
             self.assertEqual(node, 'gateway')
             stop, due, start = command.split(' && ')
-            self.assertEqual((stop, start), ('systemctl stop orbit-gateway.service', 'systemctl start orbit-gateway.service'))
+            self.assertEqual((stop, start), ('systemctl stop orbit-hub.service', 'systemctl start orbit-hub.service'))
             self.assertIn('gateway_fleet_rollout', due)
-            self.assertTrue(due.endswith('/var/lib/orbit/gateway.db'))
+            self.assertTrue(due.endswith('/var/lib/orbit/hub.db'))
 
             fleet.sh_calls.clear()
             self.assertEqual(slice5.gateway_restart(run, {}), [])
@@ -1156,4 +1156,4 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
             fleet.sh_responses = [subprocess.CompletedProcess([], 1, '', 'no deferred busy-swap retry is stored')]
             failed = slice5.gateway_restart(run, {'retry_due': True})
             self.assertIn('no deferred busy-swap retry is stored', failed[0])
-            self.assertEqual(fleet.sh_calls[-1][1], 'systemctl start orbit-gateway.service')
+            self.assertEqual(fleet.sh_calls[-1][1], 'systemctl start orbit-hub.service')

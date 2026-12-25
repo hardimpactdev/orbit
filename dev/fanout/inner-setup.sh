@@ -98,7 +98,7 @@ CI
   if [ "$6" = gw ]; then
     cat >> "/tmp/ci-$n.yaml" <<CI
 # Explicit Gateway egress drop-in (same file orbit-base.sh refresh maintains).
-- path: /etc/systemd/system/orbit-gateway.service.d/orbit-egress-proxy.conf
+- path: /etc/systemd/system/orbit-hub.service.d/orbit-egress-proxy.conf
   permissions: '0644'
   content: |
     # Managed by Orbit fan-out: inner Gateway egress through the fleet proxy.
@@ -149,16 +149,16 @@ CI
 }
 
 bootstrap_gateway() {
-  # Idempotent setup of system users, SSH key, NATS config, gateway.env and systemd units in gateway.
+  # Idempotent setup of system users, SSH key, NATS config, hub.env and systemd units in gateway.
   incus exec gateway -- sh -s <<'GW'
 set -eu
 id -u nats >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin nats
-id -u orbit-gateway >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin orbit-gateway
-install -d -m 0750 -o orbit-gateway -g orbit-gateway /var/lib/orbit
+id -u orbit-hub >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin orbit-hub
+install -d -m 0750 -o orbit-hub -g orbit-hub /var/lib/orbit
 install -d -m 0700 -o nats -g nats /var/lib/nats
 install -d -m 0750 -o root -g nats /etc/nats
-install -d -m 0755 /etc/orbit /etc/systemd/system/orbit-gateway.service.d
-install -d -m 0700 -o orbit-gateway -g orbit-gateway /etc/orbit/ssh
+install -d -m 0755 /etc/orbit /etc/systemd/system/orbit-hub.service.d
+install -d -m 0700 -o orbit-hub -g orbit-hub /etc/orbit/ssh
 if [ ! -f /etc/nats/nats.conf ]; then
   cat > /etc/nats/nats.conf <<'CONF'
 listen: 0.0.0.0:4222
@@ -169,9 +169,9 @@ CONF
   chown root:nats /etc/nats/nats.conf
   chmod 0640 /etc/nats/nats.conf
 fi
-if [ ! -f /etc/orbit/gateway.env ]; then
-  (umask 077; cat > /etc/orbit/gateway.env <<'ENV'
-ORBIT_DB=/var/lib/orbit/gateway.db
+if [ ! -f /etc/orbit/hub.env ]; then
+  (umask 077; cat > /etc/orbit/hub.env <<'ENV'
+ORBIT_DB=/var/lib/orbit/hub.db
 ORBIT_LISTEN=0.0.0.0:8080
 ORBIT_NATS_URL=nats://127.0.0.1:4222
 ORBIT_SUBJECT_PREFIX=orbit
@@ -203,7 +203,7 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 UNIT
-cat > /etc/systemd/system/orbit-gateway.service <<'UNIT'
+cat > /etc/systemd/system/orbit-hub.service <<'UNIT'
 [Unit]
 Description=Orbit Gateway (inner fleet)
 After=network-online.target nats-server.service
@@ -211,11 +211,11 @@ Wants=nats-server.service
 
 [Service]
 Type=simple
-User=orbit-gateway
-Group=orbit-gateway
-EnvironmentFile=/etc/orbit/gateway.env
+User=orbit-hub
+Group=orbit-hub
+EnvironmentFile=/etc/orbit/hub.env
 StateDirectory=orbit
-ExecStart=/opt/orbit-runtime/current/bin/orbit-gateway
+ExecStart=/opt/orbit-runtime/current/bin/orbit-hub
 Restart=always
 RestartSec=2
 ProtectSystem=strict
@@ -224,13 +224,13 @@ ReadWritePaths=/tmp
 [Install]
 WantedBy=multi-user.target
 UNIT
-printf '[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nReadWritePaths=/tmp\n' > /etc/systemd/system/orbit-gateway.service.d/zz-fanout-start-limit.conf
+printf '[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nReadWritePaths=/tmp\n' > /etc/systemd/system/orbit-hub.service.d/zz-fanout-start-limit.conf
 systemctl daemon-reload
-systemctl enable --quiet nats-server.service orbit-gateway.service
+systemctl enable --quiet nats-server.service orbit-hub.service
 GW
-  incus file push "$KEY" gateway/etc/orbit/ssh/gateway --mode 0600 </dev/null
-  incus file push "$KEY.pub" gateway/etc/orbit/ssh/gateway.pub --mode 0644 </dev/null
-  incus exec gateway -- chown orbit-gateway:orbit-gateway /etc/orbit/ssh/gateway /etc/orbit/ssh/gateway.pub </dev/null
+  incus file push "$KEY" gateway/etc/orbit/ssh/hub --mode 0600 </dev/null
+  incus file push "$KEY.pub" gateway/etc/orbit/ssh/hub.pub --mode 0644 </dev/null
+  incus exec gateway -- chown orbit-hub:orbit-hub /etc/orbit/ssh/hub /etc/orbit/ssh/hub.pub </dev/null
 }
 
 for row in "${ROWS[@]}"; do

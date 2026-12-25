@@ -17,20 +17,20 @@
 # models, so the refusal reaches the task as `turn_failed` with `model_refused <text>` or `effort_refused <text>`
 # (docs/api/task/start.mdx), never a fallback. The scripted provider must then see no new call.
 #
-# The candidate Station. The Station that a task copy runs is the approved `station-linux-x86_64` entry of the
+# The candidate Conn Server. The Station that a task copy runs is the approved `station-linux-x86_64` entry of the
 # Gateway's promoted release manifest, which the proof node's agent records in its `conn-server.json`. A Station that does
 # not apply the neutral `effort` cannot pass a live turn with an effort: the Technician refuses the thread with
 # `effort_refused ... Update the Conn Server.` (the case `an-old-station-is-refused-visibly...` proves that refusal on
-# such a release). Every other live case runs on a candidate Station built from the clone's own checkout and mounted
-# over the approved release on the proof node by the `candidate_station` step
-# (swamp/proof/runner/step_ops/candidate_station.py). The promotion, the node's release cache and the agent's install
+# such a release). Every other live case runs on a candidate Conn Server built from the clone's own checkout and mounted
+# over the approved release on the proof node by the `candidate_conn_server` step
+# (swamp/proof/runner/step_ops/candidate_conn_server.py). The promotion, the node's release cache and the agent's install
 # code stay as they are. Synthetic providers only.
 #
 # Build the candidate once per clone, before the proof, as separate pre-steps (the parent holds the host's cargo slots):
 #   dev/fanout/fanout-build.sh <host> --clone <clone> --cwd conn/apps/server -- build-musl-release
 #   dev/fanout/fanout-x.sh --host <host> --cwd /srv/workspace/conn/apps/server <clone> -- \
 #     node tools/release-tarball.mjs --binary target/x86_64-unknown-linux-musl/release/conn-server --out target/release-tarball
-# The step reads the tarball at conn/apps/server/target/release-tarball (or ORBIT_PROOF_STATION_TARBALL), checks its
+# The step reads the tarball at conn/apps/server/target/release-tarball (or ORBIT_PROOF_CONN_SERVER_TARBALL), checks its
 # .sha256 sidecar and refuses the approved archive.
 #
 # Not run on a fan-out clone, and `pending` below, each with its reason: a Station descriptor that is not `effort` or
@@ -56,14 +56,14 @@ batches:
             app-prod: [app-prod]
 
 fixtures:
-  # The candidate Station on the proof node, before any Instance exists. `codex-work` is a custom provider instance
+  # The candidate Conn Server on the proof node, before any Instance exists. `codex-work` is a custom provider instance
   # whose driver is codex, written into each Station's settings the first time it starts.
-  candidate-station:
+  candidate-conn-server:
     steps:
-      - candidate_station: {as: station}
-  candidate-station-codex:
+      - candidate_conn_server: {as: conn_server}
+  candidate-conn-server-codex:
     steps:
-      - candidate_station: {as: station, provider_instances: {codex-work: {driver: codex}}}
+      - candidate_conn_server: {as: conn_server, provider_instances: {codex-work: {driver: codex}}}
 
   # An interactive web task (restricted Linux copy on app-dev) whose agent and reviewer answer through the scripted
   # provider. One rule edits the copy for the marker its prompt names (PROOF-EDIT-A to D) and writes the receipt;
@@ -655,7 +655,7 @@ cases:
       the Project default changes and the Gateway restarts, and compare Hub's per-turn records with what the scripted
       provider received each time.
     setup:
-      - use: candidate-station
+      - use: candidate-conn-server
       - use: scripted-web-task
       - api:
           method: PATCH
@@ -843,7 +843,7 @@ cases:
               on: gateway
               timeout: 150
               cmd: |
-                systemctl restart orbit-gateway.service
+                systemctl restart orbit-hub.service
                 for attempt in $(seq 1 120); do
                   for address in 127.0.0.1 $(hostname -I); do
                     curl -s -o /dev/null --max-time 2 --noproxy '*' "http://$address:8080/" && exit 0
@@ -986,7 +986,7 @@ cases:
       Start a task on the built-in profile, set an unavailable model, then an unavailable effort, see each refused with
       no provider call, then set a supported choice, resend the same request and see it reach the provider with it.
     setup:
-      - use: candidate-station
+      - use: candidate-conn-server
       - use: scripted-web-task
     stages:
       - act:
@@ -1235,7 +1235,7 @@ cases:
       Start a task on the built-in choice, change it to an unavailable effort, see the follow-up refused, switch back
       to the built-in choice, resend the same request and see it reach the provider once with that choice.
     setup:
-      - use: candidate-station
+      - use: candidate-conn-server
       - use: scripted-web-task
     stages:
       - act:
@@ -1397,7 +1397,7 @@ cases:
       Set an unavailable model before the first launch, see it refused, correct it to an unavailable effort, see that
       refused, switch back to the built-in choice and see the same request reach the provider once with it.
     setup:
-      - use: candidate-station
+      - use: candidate-conn-server
       - use: scripted-web-task
       - api:
           method: PUT
@@ -1533,14 +1533,14 @@ cases:
     exclusive: true
     timeout: 5400
     covers:
-      - "a task selection naming a custom instance ID whose driver is codex (codex-work, defined in the candidate Station's settings) is frozen as that exact instance ID, model and effort in Hub's turn record, and the Station accepts it (state accepted)"
+      - "a task selection naming a custom instance ID whose driver is codex (codex-work, defined in the candidate Conn Server's settings) is frozen as that exact instance ID, model and effort in Hub's turn record, and the Station accepts it (state accepted)"
       - "the scripted provider's Responses request shows the model and reasoning.effort the Station translated from the neutral effort, keyed on the instance's driver rather than its ID"
     summary: >-
       Set a custom codex-driver instance ID with effort high for the implementer, run a turn, and compare Hub's record
       with the model and reasoning effort the scripted provider received. The scripted provider records the Responses
       request and gives no answer, so the case does not wait for the turn to finish.
     setup:
-      - use: candidate-station-codex
+      - use: candidate-conn-server-codex
       - use: scripted-web-task
       - api:
           method: PUT
@@ -1653,7 +1653,7 @@ cases:
       Start a task on the default model guard, set a model outside it, and see the next turn pass the guard and reach the
       provider with that model.
     setup:
-      - use: candidate-station
+      - use: candidate-conn-server
       - use: scripted-web-task
     stages:
       - act:
@@ -1739,7 +1739,7 @@ cases:
       Start a task under a requested allowed_models list, see a model outside it refused and a model inside it taken, and
       see the next turn reach the provider with the inside model.
     setup:
-      - use: candidate-station
+      - use: candidate-conn-server
       - use: scripted-web-task
     stages:
       - act:
@@ -1836,7 +1836,7 @@ cases:
       - "a model that advertises no effort descriptor refuses an effort (effort_refused) and takes none when no effort is sent"
     summary: Set a thought_level provider instance for the implementer and compare Hub's record with the option the ACP agent received.
     setup:
-      - use: candidate-station
+      - use: candidate-conn-server
       - use: scripted-web-task
       - api:
           method: PUT
@@ -1883,7 +1883,7 @@ cases:
       - "a turn whose frozen model is outside that guard fails visibly (turn_failed, model_not_allowed) with no provider call and no fallback"
     summary: Refuse a model change and a dispatch outside the live guard of a task whose guard origin is unknown.
     setup:
-      - use: candidate-station
+      - use: candidate-conn-server
       - use: scripted-web-task
     act:
       - api:

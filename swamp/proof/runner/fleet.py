@@ -22,9 +22,9 @@ TERMINAL_STATUSES = ('succeeded', 'failed', 'cancelled')
 READY_SECONDS = 120
 OPERATION_SECONDS = 180
 INNER_POOL = 'inner'
-GATEWAY_UNIT = 'orbit-gateway.service'
+GATEWAY_UNIT = 'orbit-hub.service'
 AGENT_UNIT = 'orbit-agent.service'
-GATEWAY_STAGED = '/opt/orbit-runtime/current/bin/orbit-gateway'
+GATEWAY_STAGED = '/opt/orbit-runtime/current/bin/orbit-hub'
 AGENT_STAGED = '/opt/orbit-agent/current/bin/orbit-agent'
 SHA256 = re.compile(r'[0-9a-f]{64}')
 READ_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
@@ -174,7 +174,7 @@ class Fleet:
 
     def domain_suffix(self):
         if self._domain_suffix is None:
-            done = self.sh('gateway', "sed -n 's/^ORBIT_DOMAIN_SUFFIX=//p' /etc/orbit/gateway.env", timeout=10, read=True)
+            done = self.sh('gateway', "sed -n 's/^ORBIT_DOMAIN_SUFFIX=//p' /etc/orbit/hub.env", timeout=10, read=True)
             suffix = done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else 'orbit'
             self._domain_suffix = suffix
         return self._domain_suffix
@@ -516,7 +516,7 @@ class Fleet:
     def attest_placement(self):
         """Running-binary and role-placement evidence of the inner fleet, taken immediately before cases run.
 
-        Hashes /proc/<MainPID>/exe of the Hub (orbit-gateway.service in `gateway`) against the staged
+        Hashes /proc/<MainPID>/exe of the Hub (orbit-hub.service in `gateway`) against the staged
         orbit-runtime build, and of orbit-agent.service on each participating node (every app guest the Gateway
         lists with an agent, as `dev/fanout/fanout-fleet.py attest` does) against the agent build the Gateway stages. Records the active roles of every node.
         A stale binary or any unobservable evidence leaves `ok` false with an infrastructure `failure`.

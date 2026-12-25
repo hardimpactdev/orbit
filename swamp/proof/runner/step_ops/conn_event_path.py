@@ -135,7 +135,7 @@ def event_path_guard(run, args):
     if problems:
         raise steps.Infra('event_path_guard: ' + '; '.join(problems))
     # Read only from here: the guests' own NATS configuration and the Technician's binary.
-    gateway_env = run.fleet.sh('gateway', 'cat /etc/orbit/gateway.env', timeout=10, read=True)
+    gateway_env = run.fleet.sh('gateway', 'cat /etc/orbit/hub.env', timeout=10, read=True)
     agent_env = run.fleet.sh(node, "sed -n 's/^ORBIT_NATS_URL=//p' /etc/orbit/agent.env", timeout=10, read=True)
     if gateway_env.returncode or agent_env.returncode:
         raise steps.Infra('event_path_guard: cannot read the guests\' NATS configuration')

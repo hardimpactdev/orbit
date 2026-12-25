@@ -102,12 +102,12 @@ fixtures:
                 return json.loads(db.execute('SELECT record FROM provider_approval WHERE id = 1').fetchone()[0])
             # A Hub that is new to these machines first reads its baseline from their reports, within a minute.
             deadline = time.monotonic() + 150
-            with sqlite3.connect('/var/lib/orbit/gateway.db') as db:
+            with sqlite3.connect('/var/lib/orbit/hub.db') as db:
                 while not read(db).get('clis'):
                     assert time.monotonic() < deadline, 'the Hub has not read its baseline'
                     time.sleep(2)
-            subprocess.run(['systemctl', 'stop', 'orbit-gateway'], check=True)
-            with sqlite3.connect('/var/lib/orbit/gateway.db') as db:
+            subprocess.run(['systemctl', 'stop', 'orbit-hub'], check=True)
+            with sqlite3.connect('/var/lib/orbit/hub.db') as db:
                 record = read(db)
                 grok = record['clis']['grok']
                 assert grok['version'] != '2.0.21'
@@ -117,7 +117,7 @@ fixtures:
                     'sha256': 'c2e1e0e9b2fdc73e22ca750b739661e937f235ae5813dd2c4549c350f55bc08a',
                 }
                 db.execute('UPDATE provider_approval SET record = ? WHERE id = 1', (json.dumps(record),))
-            subprocess.run(['systemctl', 'start', 'orbit-gateway'], check=True)
+            subprocess.run(['systemctl', 'start', 'orbit-hub'], check=True)
             subprocess.run(['curl', '--noproxy', '*', '-sS', '-o', '/dev/null', '--retry', '60', '--retry-delay', '1',
                             '--retry-connrefused', 'http://${gateway.ip}:8080/api/v1/nodes'], check=True)
 
@@ -224,7 +224,7 @@ cases:
           timeout: 120
           cmd: |
             set -eu
-            systemctl restart orbit-gateway
+            systemctl restart orbit-hub
             curl --noproxy '*' -sS -o /dev/null --retry 60 --retry-delay 1 --retry-connrefused http://${gateway.ip}:8080/api/v1/nodes
       - api:
           method: GET

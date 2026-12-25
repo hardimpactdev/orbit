@@ -42,7 +42,7 @@
 #
 # One build. The Gateway (Hub) and the agent (Technician) are the clone runtime built from the clone's HEAD (the
 # fan-out proof refuses a stale runtime), and the Station is the candidate built from the same checkout, mounted by
-# `candidate_station`. Build it once per clone before the case, as swamp/proof/task/model-set.cases.yaml says:
+# `candidate_conn_server`. Build it once per clone before the case, as swamp/proof/task/model-set.cases.yaml says:
 #   dev/fanout/fanout-build.sh <host> --clone <clone> --cwd conn/apps/server -- build-musl-release
 #   dev/fanout/fanout-x.sh --host <host> --cwd /srv/workspace/conn/apps/server <clone> -- \
 #     node tools/release-tarball.mjs --binary target/x86_64-unknown-linux-musl/release/conn-server --out target/release-tarball
@@ -52,7 +52,7 @@
 #     python3 swamp/proof/runner/runner.py case station-technician-hub-event-path --file swamp/proof/conn/event-path.cases.yaml
 #
 # Teardown: the task is cancelled and its copy removed in the last stage, and the case's cleanup cancels the task,
-# removes the Project with its Instances, the scripted provider, the candidate Station mount and the relay cut, also
+# removes the Project with its Instances, the scripted provider, the candidate Conn Server mount and the relay cut, also
 # when a stage fails.
 command: conn:event-path
 chart: decisions/conn-server-task-events
@@ -86,7 +86,7 @@ cases:
           roles:
             app-dev: [app-dev]
             app-prod: [app-prod]
-      - candidate_station: {as: station}
+      - candidate_conn_server: {as: conn_server}
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - model_stub:

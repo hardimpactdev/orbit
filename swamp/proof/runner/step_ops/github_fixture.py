@@ -28,7 +28,7 @@ WEBHOOK_SECRET = 'whsec-fixture-0123456789abcdef'
 FIXTURE_URL = 'http://127.0.0.1:18787'
 GUEST_DIR = '/run/orbit-proof-github'
 UNIT = 'orbit-proof-github'
-GATEWAY_ENV = '/etc/orbit/gateway.env'
+GATEWAY_ENV = '/etc/orbit/hub.env'
 SIGNATURES = ('valid', 'none', 'other_body')
 
 
@@ -37,7 +37,7 @@ def signature(raw):
 
 
 def restart_gateway(run):
-    done = run.fleet.sh('gateway', 'systemctl restart orbit-gateway.service', timeout=60)
+    done = run.fleet.sh('gateway', 'systemctl restart orbit-hub.service', timeout=60)
     if done.returncode:
         return f'gateway restart failed: {done.stderr.strip()[-240:]}'
     run.fleet.wait_gateway_ready()

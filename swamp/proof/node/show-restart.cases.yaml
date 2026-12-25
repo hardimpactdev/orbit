@@ -1,4 +1,4 @@
-# Slice 5 restart proof for `node:show`: verifies persisted `offline_since` survives an `orbit-gateway` restart.
+# Slice 5 restart proof for `node:show`: verifies persisted `offline_since` survives an `orbit-hub` restart.
 # Kept outside node/show.cases.yaml because `gateway_restart` requires the disposable slice5 runner.
 command: node:show:restart
 chart: node/show
@@ -12,7 +12,7 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers: [liveness, offline, restart, persistence]
-    summary: Persisted offline_since (data.agent.since) survives an orbit-gateway restart while the agent stays stopped, and clears when the agent starts again.
+    summary: Persisted offline_since (data.agent.since) survives an orbit-hub restart while the agent stays stopped, and clears when the agent starts again.
     stages:
       - act:
           - node_sh: {on: app-prod, cmd: "systemctl stop orbit-agent.service"}

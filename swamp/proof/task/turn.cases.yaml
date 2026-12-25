@@ -445,7 +445,7 @@ cases:
               on: gateway
               timeout: 150
               cmd: |
-                systemctl restart orbit-gateway.service
+                systemctl restart orbit-hub.service
                 for attempt in $(seq 1 120); do
                   for address in 127.0.0.1 $(hostname -I); do
                     curl -s -o /dev/null --max-time 2 --noproxy '*' "http://$address:8080/" && exit 0

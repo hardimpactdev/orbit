@@ -14,7 +14,7 @@
 # orbit-clone.sh runtime <clone> (Sabre: relay one with orbit-host-copy.sh --runtime).
 # --reset restores the inner guests to their base snapshots first (orbit-clone.sh reset), for a proof that needs a clean fleet.
 # Running binaries: a matching VERSION or `current` symlink does not prove what runs. After any reset and immediately before
-# the command, fanout-fleet.py attest hashes /proc/<MainPID>/exe of orbit-gateway.service and each inner node's
+# the command, fanout-fleet.py attest hashes /proc/<MainPID>/exe of orbit-hub.service and each inner node's
 # orbit-agent.service against the staged builds. A stale running binary refuses (exit 10, even with --allow-stale, which only
 # covers the runtime's commit); MainPID 0, an unreadable exe or no evidence at all is an infrastructure failure (exit 12),
 # never a product result.

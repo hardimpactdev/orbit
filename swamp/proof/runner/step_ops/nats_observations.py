@@ -9,7 +9,7 @@ publishes it with the `Nats-Msg-Id` `<subject>:<instance>:<event ID>`.
 
 Read only: `$JS.API.STREAM.INFO` and `$JS.API.STREAM.MSG.GET` leave the stream and Hub's consumer as they are.
 
-Isolated NATS only: it refuses unless `/etc/orbit/gateway.env` names the guest's own NATS (`nats://127.0.0.1:4222`)
+Isolated NATS only: it refuses unless `/etc/orbit/hub.env` names the guest's own NATS (`nats://127.0.0.1:4222`)
 and the clone's agent URL (`nats://10.232.2.11:4222`). It connects as the Gateway's own NATS user, whose ed25519 key is
 derived from `ORBIT_NATS_SEED` as `crates/hub-core/src/nats_auth.rs` derives it (HMAC-SHA256 with the label
 `orbit-nats-user:gateway`). The seed and the key stay in this process: they are never printed, written or passed on.
@@ -21,7 +21,7 @@ import json
 import socket
 import sys
 
-ENV_FILE = '/etc/orbit/gateway.env'
+ENV_FILE = '/etc/orbit/hub.env'
 ISOLATED_URL = 'nats://127.0.0.1:4222'
 CLONE_AGENT_URL = 'nats://10.232.2.11:4222'
 USER_LABEL = b'orbit-nats-user:gateway'

@@ -34,8 +34,8 @@
 //! Only a deploy of hardimpactdev/orbit's main tip or a verified first-parent commit may update the helpers from
 //! Git. The agent reads the commit's regular files from the node's mirror, so workspace edits cannot run as root.
 //! Publishes without a trusted refresh script retain the agent's bundled
-//! `orbit-runtime-refresh`, which re-renders the inner broker's config with `orbit-gateway nats-config` and restarts
-//! `nats-server` when it changes before restarting `orbit-gateway`. Only the one-time host-side bootstrap steps
+//! `orbit-runtime-refresh`, which re-renders the inner broker's config with `orbit-hub nats-config` and restarts
+//! `nats-server` when it changes before restarting `orbit-hub`. Only the one-time host-side bootstrap steps
 //! (`gateway_db_ready`, initial `nats_auth_ensure` seed and include setup) stay outside the phase; a fleet that lacks
 //! them fails the Gateway status check instead of being taken into a seed.
 //! The inner Gateway is a separate fleet the outer agent has no NATS link to, so its health is read over its API with
@@ -968,7 +968,7 @@ pub fn converge(
             return Err(unhealthy(
                 "runtime",
                 format_args!(
-                    "the Gateway's guest does not hold and run the published binaries (orbit-gateway {} runs {}, agent {}); a retry publishes them again",
+                    "the Gateway's guest does not hold and run the published binaries (orbit-hub {} runs {}, agent {}); a retry publishes them again",
                     short(&after.gateway),
                     short(&after.running_gateway),
                     short(&after.agent),
