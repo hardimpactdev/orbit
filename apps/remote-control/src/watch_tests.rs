@@ -41,7 +41,7 @@ async fn files_reload_after_atomic_replacement_without_a_restart() {
         rx.borrow().trust().is_none(),
         "no files: nothing is trusted"
     );
-    assert!(!rx.borrow().enabled(), "no screen.json: off");
+    assert!(!rx.borrow().enabled(), "no config.json: off");
 
     replace_atomically(&paths.hub_key, key_text(1).as_bytes());
     replace_atomically(&paths.instance, br#"{"instance_id": 263}"#);
@@ -85,7 +85,7 @@ async fn files_reload_after_atomic_replacement_without_a_restart() {
     })
     .await;
 
-    // screen.json turns the view on and off, and may name another socket.
+    // config.json turns the view on and off, and may name another socket.
     replace_atomically(
         &paths.screen,
         br#"{"enabled": true, "socket_path": "/tmp/x.sock"}"#,

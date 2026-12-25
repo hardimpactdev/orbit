@@ -1,5 +1,5 @@
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 /// launchd stops the helper with SIGTERM, which ends in `SocketServer.shutdown` and `exit`.
 final class ShutdownTests: XCTestCase {

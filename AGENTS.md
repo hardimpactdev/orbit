@@ -15,7 +15,7 @@ The code still carries older names for the same things.
 | Conn Server | Station, Agent Station, Factory | `conn/apps/server`; binary `conn-server` |
 | Conn for Mac | Commander, Conn Desktop | `conn/apps/gpui`; binary `conn` |
 | Conn for iPhone | Commander | `conn/apps/ios` |
-| Remote Control | ConnScreen, Factory Portal | `apps/remote-control` |
+| Remote Control | Factory Portal | `apps/remote-control` |
 | Mission Control | the Orbit panel | not in this repository |
 
 ## Where to start

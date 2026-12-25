@@ -9,7 +9,7 @@
 //! | --- | --- | --- |
 //! | `400` | | Not a WebSocket upgrade. |
 //! | `401` | [`Refusal::code`] | No token, a token the gate refuses, or missing trust or host link. |
-//! | `403` | `screen_disabled` | `screen.json` has the screen view off. |
+//! | `403` | `screen_disabled` | `config.json` has the screen view off. |
 //! | `502` | `helper_unavailable` | The helper's socket did not accept. |
 //!
 //! An open socket closes with [`CLOSE_REPLACED`](screen_transport::CLOSE_REPLACED) when a newer

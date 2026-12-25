@@ -4,7 +4,7 @@
 # Connect from the second node. Check the red dot and the viewer name on the first.
 # Pause in Settings. Expect 4403, no dot, not_running and unchanged permission checks.
 # A fresh connection must fail with 403 until the switch is back on.
-# Screen transport after rollout (studio to mini, Dynamic): remote-control-helper.log starts
+# Screen transport after rollout (studio to mini, Dynamic): orbit-remote-control-helper.log starts
 # directly in the requested HEVC 2x epoch with no H.264 main-display epoch first, and
 # handover.log shows carrier=udp with packets_resent=0 under loss-free 10+ MP keyframes.
 # The conn-client udp tests, the service's server::udp and hub tests and the helper's

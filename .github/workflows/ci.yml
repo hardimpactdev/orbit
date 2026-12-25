@@ -12,7 +12,7 @@ name: CI
 # `apple-signing-inputs.yml`'s `build-conn-server`, `build-conn`, `build-orbit`, and `build-ios`)
 # and `orbit-mini-vm` (light Mini VM slots, behind `ORBIT_MINI_VM_ENABLED`: `macos-ipc.yml`'s
 # `swift`; never a build the Hub signs), plus the isolated main Linux release builder
-# (`release-binaries` on `orbit-linux-release`). `screen-helpers` (`ConnScreenTests`, which opens
+# (`release-binaries` on `orbit-linux-release`). `screen-helpers` (`OrbitRemoteControlHelperTests`, which opens
 # VideoToolbox/ScreenCaptureKit sessions) stays on GitHub-hosted `xcode-27`.
 # All macOS opt-ins require their flag (`ORBIT_NICK_CI_ENABLED` or `ORBIT_MINI_VM_ENABLED`)
 # on hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs from `orbit-nckrtl[bot]`
@@ -749,7 +749,7 @@ jobs:
     name: Remote Control Swift tests
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'screen-helpers') && needs.plan.outputs.proved != 'true'
-    # ConnScreenTests exercises VideoToolbox/ScreenCaptureKit, which hangs in headless LaunchDaemon
+    # OrbitRemoteControlHelperTests exercises VideoToolbox/ScreenCaptureKit, which hangs in headless LaunchDaemon
     # self-hosted runner sessions; keep it on GitHub-hosted xcode-27 (Aqua session).
     runs-on: xcode-27
     timeout-minutes: 10

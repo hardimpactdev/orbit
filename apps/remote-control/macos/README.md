@@ -5,8 +5,8 @@ display, encodes it as H.264 or HEVC and serves it on a Unix socket. It also inj
 reads and writes the clipboard. The `remote-control` service connects to the socket and relays the stream to one
 viewer on `GET /screen/ws` (see [../README.md](../README.md)).
 
-It is a copy of `conn/apps/server/macos/ConnScreen`, Factory's helper, which Factory keeps until "Remote Control 9".
-Keep fixes in step in both copies until then.
+The Swift package and its executable are named `OrbitRemoteControlHelper`; `build-app.sh` installs the executable in the
+bundle as `orbit-remote-control-helper`.
 
 ## Build
 
@@ -28,7 +28,7 @@ and replaces `__VERSION__`, `__BUILD__` and `__COMMIT__` (the checkout's HEAD, a
 its own bundle: macOS ties Screen Recording and Accessibility grants to its bundle id,
 `dev.hardimpact.orbit.remote-control.helper`.
 
-Every log line starts with the UTC time to the millisecond and `pid=`, like the service's `remote-control.log` and
+Every log line starts with the UTC time to the millisecond and `pid=`, like the service's `orbit-remote-control.log` and
 Commander's `handover.log`, and a serving helper first logs `starting version=… commit=…` from its `Info.plist`.
 
 ## Permissions
@@ -43,7 +43,7 @@ On a host, open **Orbit → … → Settings… → Remote Control**. Either **A
 
 | Flag | Effect |
 | --- | --- |
-| `--socket <path>` | The socket to bind when launchd did not pass one. Default `~/.conn/run/screen.sock`. |
+| `--socket <path>` | The socket to bind when launchd did not pass one. Default `~/.orbit/remote-control/screen.sock`. |
 | `--request-permissions` | Ask for the grants, print them, exit 0. |
 | `--self-test` | Capture until the first IDR and its `avcC`, print their sizes, exit 0. Exit 1 on failure or after 10 s. |
 | `--help` | Print the usage. |
@@ -62,8 +62,8 @@ released. Capture runs only while a connection is open.
 ## LaunchAgent
 
 `Resources/dev.hardimpact.orbit.remote-control.helper.plist` is a LaunchAgent template; the bundle carries it in `Contents/Resources`.
-`orbit-remote-control install` fills `__APP_PATH__`, `__SOCKET_PATH__` (`~/.conn/run/screen.sock`) and `__LOG_PATH__`
-(`~/Library/Logs/remote-control-helper.log`), retires Factory's `com.nckrtl.conn-screen` job
+`orbit-remote-control install` fills `__APP_PATH__`, `__SOCKET_PATH__` (`~/.orbit/remote-control/screen.sock`) and `__LOG_PATH__`
+(`~/Library/Logs/orbit-remote-control-helper.log`), retires Factory's `com.nckrtl.conn-screen` job
 and loads the Orbit helper with `launchctl bootstrap gui/$(id -u)`.
 
 The agent has no `KeepAlive`. On macOS 27, launchd starts the helper once when it loads the agent, to set up the
@@ -73,9 +73,9 @@ connected.
 ## Protocol
 
 [`contracts/screen-transport`](../../../contracts/screen-transport/src/lib.rs) defines the protocol in Rust: the
-framing, the tags, the limits, the `mods` bits and every JSON message. `Sources/ConnScreen/Protocol.swift` follows it.
+framing, the tags, the limits, the `mods` bits and every JSON message. `Sources/OrbitRemoteControlHelper/Protocol.swift` follows it.
 [`protocol-vectors.json`](../../../contracts/screen-transport/fixtures/protocol-vectors.json) holds the messages the
-viewer and this helper share. The Rust tests round-trip every vector; `Tests/ConnScreenTests/ProtocolParityTests.swift`
+viewer and this helper share. The Rust tests round-trip every vector; `Tests/OrbitRemoteControlHelperTests/ProtocolParityTests.swift`
 decodes the viewer's messages, refuses the invalid ones and encodes the helper's own messages and frames to the same
 JSON and bytes. CI runs both when the vectors change. Add a vector with every new message or field. The UDP carrier's
 `udp_*` messages are Rust-only: the service consumes them, so the helper never sees them. `claim_control` is a legacy

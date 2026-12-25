@@ -1,5 +1,5 @@
 {
-  "about": "The screen protocol subset the viewer and the Swift helper share. Rust (contracts/screen-transport/tests/protocol_vectors.rs) decodes and re-encodes every vector to the same JSON. Swift (apps/remote-control/macos/Tests/ConnScreenTests/ProtocolParityTests.swift) decodes client_to_helper, rejects invalid_client_to_helper, and encodes helper_to_client and frames. Floats are written with a decimal point so they compare as floats. Synthetic values only.",
+  "about": "The screen protocol subset the viewer and the Swift helper share. Rust (contracts/screen-transport/tests/protocol_vectors.rs) decodes and re-encodes every vector to the same JSON. Swift (apps/remote-control/macos/Tests/OrbitRemoteControlHelperTests/ProtocolParityTests.swift) decodes client_to_helper, rejects invalid_client_to_helper, and encodes helper_to_client and frames. Floats are written with a decimal point so they compare as floats. Synthetic values only.",
   "limits": {
     "protocol_version": 1,
     "max_frame_bytes": 16777216,

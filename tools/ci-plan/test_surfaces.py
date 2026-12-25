@@ -2,12 +2,15 @@
 monorepo/test_check.py, which runs where every toolchain is installed."""
 
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-import plan
-import surfaces
-from surfaces import Graphs, everything, select
+# Also when loaded by path from the repository root, which puts only the root on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plan  # noqa: E402
+import surfaces  # noqa: E402
+from surfaces import Graphs, everything, select  # noqa: E402
 
 API = "conn/apps/server/crates/conn-hub-api"
 # workspace -> {folder: (name, member, [(dependency folder, kind)])}
@@ -659,8 +662,8 @@ class SelectorTests(unittest.TestCase):
                 result = self.select("apps/remote-control/" + path)
                 self.assertEqual(result.jobs(), {"remote-control"})
                 self.assertEqual(result.conn_jobs(), surfaces.Selection().conn_jobs())
-        for folder in ("crates/proto", "crates/core-yaml", "contracts/hub-shared-operations", "contracts/hub-operations",
-                       "contracts/screen-transport"):
+        for folder in ("crates/proto", "crates/atomic-file", "crates/core-yaml", "contracts/hub-shared-operations",
+                       "contracts/hub-operations", "contracts/screen-transport"):
             with self.subTest(folder):
                 self.assertIn("remote-control", self.select(folder + "/src/lib.rs").jobs())
                 if folder.startswith("contracts/"):
@@ -674,9 +677,14 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.unknown)
         self.assertNotIn("remote-control", self.select("Cargo.lock").jobs())
 
+    def test_the_service_launch_agent_runs_the_orbit_app_tests_that_read_it(self):
+        result = self.select("apps/remote-control/resources/dev.hardimpact.orbit.remote-control.plist")
+        self.assertEqual(result.jobs(), {"remote-control", "macos-ipc"})
+
     def test_screen_helper_follows_the_remote_control_swift_package(self):
         self.assertIn("screen-helpers", surfaces.CHECK_JOBS)
-        for name in ("Sources/ConnScreen/Encoder.swift", "Tests/ConnScreenTests/FrameGuardTests.swift", "Package.swift"):
+        for name in ("Sources/OrbitRemoteControlHelper/Encoder.swift",
+                     "Tests/OrbitRemoteControlHelperTests/FrameGuardTests.swift", "Package.swift"):
             with self.subTest(name=name):
                 result = self.select(f"apps/remote-control/macos/{name}")
                 self.assertFalse(result.full)

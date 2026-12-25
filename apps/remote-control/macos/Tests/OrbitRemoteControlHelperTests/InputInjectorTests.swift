@@ -1,6 +1,6 @@
 import CoreGraphics
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 /// The injector posts through a closure; these tests collect the events instead of posting them.
 private final class Recorder {

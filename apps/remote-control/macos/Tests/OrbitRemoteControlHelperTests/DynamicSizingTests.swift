@@ -3,7 +3,7 @@ import CoreVideo
 import ScreenCaptureKit
 import VideoToolbox
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 /// Dynamic displays are captured at exact 2x, inside the request's bounds and the active
 /// codec's pixel cap, and never streamed while they are not at a verified 2x.

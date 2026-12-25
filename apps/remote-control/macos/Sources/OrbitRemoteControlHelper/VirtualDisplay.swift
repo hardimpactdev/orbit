@@ -122,7 +122,7 @@ final class VirtualDisplayController: VirtualDisplays, @unchecked Sendable {
         let elapsed: TimeInterval
     }
 
-    private let queue = DispatchQueue(label: "com.nckrtl.conn-screen.virtual-display", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "dev.hardimpact.orbit.remote-control.helper.virtual-display", qos: .userInteractive)
 
     // Guarded by `queue`.
     private var display: CGVirtualDisplay?

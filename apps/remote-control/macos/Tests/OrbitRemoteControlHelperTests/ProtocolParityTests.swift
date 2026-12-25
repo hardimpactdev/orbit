@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 /// Holds `Protocol.swift` to the shared vectors in
 /// `contracts/screen-transport/fixtures/protocol-vectors.json`, which the Rust crate's tests
@@ -9,7 +9,7 @@ import XCTest
 /// (`helper_to_client`, `frames`).
 final class ProtocolParityTests: XCTestCase {
     private static let vectors: [String: Any] = {
-        // apps/remote-control/macos/Tests/ConnScreenTests/<file> -> the repository root.
+        // apps/remote-control/macos/Tests/OrbitRemoteControlHelperTests/<file> -> the repository root.
         var root = URL(fileURLWithPath: #filePath)
         for _ in 0..<6 {
             root.deleteLastPathComponent()

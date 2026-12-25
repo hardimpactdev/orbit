@@ -3,9 +3,11 @@
 //! - `~/.orbit/remote-control/hub.pub`: the Hub's ed25519 public key. Technician writes it.
 //! - `~/.orbit/remote-control/instance.json`: `{"instance_id": n}`, the Instance this VM is.
 //!   Technician writes it.
-//! - On a host, Technician writes `node.json` beside `hub.pub`. The switch and helper sockets live there too.
-//! - In a VM, `~/.conn/screen.json`: the screen view's switch, `{"enabled": true}`, shared with Factory's
-//!   copy. Off when missing. `socket_path` names another helper socket.
+//! - On a host, Technician writes `node.json` beside `hub.pub`.
+//! - `~/.orbit/remote-control/config.json`: the screen view's switch, `{"enabled": true}`. Off when missing.
+//!   In a VM, `socket_path` names another helper socket. [`CONFIG_PATH_ENV`] names another file.
+//!   [`migrate`] moves the switch here from the `screen.json` earlier versions used.
+//! - The helper's sockets live in the same folder.
 //!
 //! Each loader is blocking: call it off the runtime thread. A file that is missing, too large or
 //! malformed is an error that says why; the service then refuses connections, never crashes.
@@ -16,11 +18,15 @@ use std::{
 };
 
 use base64::Engine as _;
+use orbit_atomic_file::Publish;
 use orbit_proto::host_link::Node;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The largest file any loader reads; anything bigger is not ours.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+/// Names a `config.json` in place of `~/.orbit/remote-control/config.json`. An absolute path.
+pub const CONFIG_PATH_ENV: &str = "ORBIT_REMOTE_CONTROL_CONFIG_PATH";
 
 /// Where the service finds its files and the helper's socket.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,8 +36,10 @@ pub struct Paths {
     /// `~/.orbit/remote-control/instance.json`.
     pub instance: PathBuf,
     pub node: Option<PathBuf>,
-    /// The switch for this mode.
+    /// The switch: `~/.orbit/remote-control/config.json`, or the file [`CONFIG_PATH_ENV`] names.
     pub screen: PathBuf,
+    /// Where earlier versions kept this mode's switch, the one in use first. See [`migrate`].
+    pub legacy_screen: Vec<PathBuf>,
     /// Only VM mode accepts a socket override.
     pub default_socket: PathBuf,
 }
@@ -41,25 +49,50 @@ impl Paths {
     #[must_use]
     pub fn under(home: &Path) -> Self {
         let orbit = home.join(".orbit").join("remote-control");
-        let conn = home.join(".conn");
         Self {
             hub_key: orbit.join("hub.pub"),
             node: None,
             instance: orbit.join("instance.json"),
-            screen: conn.join("screen.json"),
-            default_socket: conn.join("run").join("screen.sock"),
+            screen: orbit.join("config.json"),
+            legacy_screen: vec![home.join(".conn/screen.json"), orbit.join("screen.json")],
+            default_socket: orbit.join("screen.sock"),
         }
     }
 
-    /// All host files, including the switch and both helper sockets, are private to Orbit.
+    /// The same places on a host, which also has `node.json`. `~/.conn/screen.json` never was a host's switch.
+    #[must_use]
     pub fn host(home: &Path) -> Self {
         let dir = home.join(".orbit/remote-control");
         Self {
             node: Some(dir.join("node.json")),
-            screen: dir.join("screen.json"),
-            default_socket: dir.join("screen.sock"),
+            legacy_screen: vec![dir.join("screen.json")],
             ..Self::under(home)
         }
+    }
+
+    /// Reads the switch from `config`, the value of [`CONFIG_PATH_ENV`], when it is set. Nothing is migrated
+    /// into a file the caller chose. Naming the standard file changes nothing.
+    ///
+    /// # Errors
+    /// `config` is not an absolute path.
+    pub fn with_config(self, config: Option<PathBuf>) -> Result<Self, String> {
+        let Some(config) = config.filter(|path| !path.as_os_str().is_empty()) else {
+            return Ok(self);
+        };
+        if !config.is_absolute() {
+            return Err(format!(
+                "{CONFIG_PATH_ENV} {}: not an absolute path",
+                config.display()
+            ));
+        }
+        if crate::watch::same_file(&self.screen, &config) {
+            return Ok(self);
+        }
+        Ok(Self {
+            screen: config,
+            legacy_screen: Vec::new(),
+            ..self
+        })
     }
 
     /// The folders the watcher watches: each file's own folder, once.
@@ -165,18 +198,18 @@ pub fn load_instance(path: &Path) -> Result<u64, String> {
     Ok(file.instance_id)
 }
 
-/// What `screen.json` holds.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+/// What `config.json` holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenConfig {
     #[serde(default)]
     pub enabled: bool,
     /// The helper's socket; [`Paths::default_socket`] when unset.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket_path: Option<PathBuf>,
 }
 
-/// Reads `screen.json`. A missing file is the default: off.
+/// Reads `config.json`. A missing file is the default: off.
 ///
 /// # Errors
 /// An unreadable, oversized or malformed file. The caller treats it as off.
@@ -188,6 +221,43 @@ pub fn load_screen(path: &Path) -> Result<ScreenConfig, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ScreenConfig::default()),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
+}
+
+/// Moves the switch from the first `screen.json` an earlier version left into a missing `config.json`, and
+/// answers which file it moved. A `config.json` that exists always wins, also one that Orbit.app writes
+/// meanwhile. A `socket_path` naming the old default socket is dropped, since the helper has moved with it.
+/// Blocking.
+///
+/// # Errors
+/// The old file is unreadable or malformed, or `config.json` cannot be written. The old file then stays.
+pub fn migrate(paths: &Paths) -> Result<Option<PathBuf>, String> {
+    let failed = |path: &Path, error: io::Error| format!("{}: {error}", path.display());
+    let exists = paths.screen.try_exists();
+    if exists.map_err(|e| failed(&paths.screen, e))? {
+        return Ok(None);
+    }
+    for old in &paths.legacy_screen {
+        if !old.try_exists().map_err(|e| failed(old, e))? {
+            continue;
+        }
+        let mut config = load_screen(old)?;
+        let old_socket = old.with_file_name("run").join("screen.sock");
+        config.socket_path = config.socket_path.filter(|socket| *socket != old_socket);
+        let bytes = serde_json::to_vec(&config).map_err(|e| failed(old, e.into()))?;
+        match Publish::new(0o600)
+            .create_parent(0o700)
+            .no_replace()
+            .write(&paths.screen, &bytes)
+        {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(failed(&paths.screen, e)),
+        }
+        // The switch is saved. An old file that cannot be removed is never read again.
+        let _ = std::fs::remove_file(old);
+        return Ok(Some(old.clone()));
+    }
+    Ok(None)
 }
 
 /// Creates `dir` and its parents, new folders with mode 0700.
@@ -243,7 +313,7 @@ mod tests {
     #[test]
     fn screen_config_is_off_when_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("screen.json");
+        let path = dir.path().join("config.json");
         assert_eq!(load_screen(&path), Ok(ScreenConfig::default()));
         std::fs::write(&path, r#"{"enabled": true, "socket_path": "/tmp/s.sock"}"#).unwrap();
         assert_eq!(
@@ -255,5 +325,79 @@ mod tests {
         );
         std::fs::write(&path, "{").unwrap();
         assert!(load_screen(&path).is_err());
+    }
+
+    #[test]
+    fn migration_keeps_the_switch_and_the_trust_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let (vm, host) = (Paths::under(home.path()), Paths::host(home.path()));
+        let [factory, orbit] = vm.legacy_screen.as_slice() else {
+            panic!("two old files")
+        };
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        std::fs::create_dir(home.path().join(".conn")).unwrap();
+
+        // Nothing to move: the switch stays missing, which is off.
+        assert_eq!(migrate(&vm), Ok(None));
+        assert!(!vm.screen.exists());
+
+        // A host never takes Factory's switch. A VM does, without the old default socket.
+        let old_socket = home.path().join(".conn/run/screen.sock");
+        let text = serde_json::json!({"enabled": true, "socket_path": old_socket}).to_string();
+        std::fs::write(factory, text).unwrap();
+        assert_eq!(migrate(&host), Ok(None));
+        assert_eq!(migrate(&vm), Ok(Some(factory.clone())));
+        let on = ScreenConfig {
+            enabled: true,
+            socket_path: None,
+        };
+        assert_eq!(load_screen(&vm.screen), Ok(on));
+        assert!(!factory.exists());
+        let dir = vm.screen.parent().unwrap();
+        assert_eq!((mode(dir), mode(&vm.screen)), (0o700, 0o600));
+
+        // config.json wins over a file an old version writes later.
+        std::fs::write(orbit, r#"{"enabled": false}"#).unwrap();
+        assert_eq!(migrate(&host), Ok(None));
+        assert!(load_screen(&host.screen).unwrap().enabled);
+
+        // A host's off switch and a custom socket survive, and the trust files stay as they are.
+        std::fs::remove_file(&host.screen).unwrap();
+        let trust = [&host.hub_key, &host.instance, host.node.as_ref().unwrap()];
+        for path in trust {
+            std::fs::write(path, "trust").unwrap();
+        }
+        std::fs::write(orbit, r#"{"enabled": false, "socket_path": "/tmp/s.sock"}"#).unwrap();
+        assert_eq!(migrate(&host), Ok(Some(orbit.clone())));
+        let off = ScreenConfig {
+            enabled: false,
+            socket_path: Some("/tmp/s.sock".into()),
+        };
+        assert_eq!(load_screen(&host.screen), Ok(off));
+        for path in trust {
+            assert_eq!(std::fs::read(path).unwrap(), b"trust");
+        }
+
+        // A malformed old file is an error and stays for its owner to repair.
+        std::fs::remove_file(&host.screen).unwrap();
+        std::fs::write(orbit, "{").unwrap();
+        assert!(migrate(&host).is_err());
+        assert!(orbit.exists() && !host.screen.exists());
+    }
+
+    #[test]
+    fn config_path_override_must_be_absolute_and_migrates_nothing() {
+        let home = Path::new("/h");
+        let paths = |config: &str| Paths::under(home).with_config(Some(config.into()));
+        assert_eq!(paths(""), Ok(Paths::under(home)));
+        assert_eq!(Paths::under(home).with_config(None), Ok(Paths::under(home)));
+        assert!(paths("config.json").is_err());
+        let standard = Paths::under(home);
+        assert_eq!(paths("/h/.orbit/remote-control/config.json"), Ok(standard));
+        let custom = paths("/c/remote.json").unwrap();
+        assert_eq!(custom.screen, Path::new("/c/remote.json"));
+        assert!(custom.legacy_screen.is_empty());
+        assert_eq!(custom.default_socket, Paths::under(home).default_socket);
     }
 }

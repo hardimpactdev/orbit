@@ -1,7 +1,7 @@
 import Foundation
 
 /// Writes one line to stderr: `<UTC time to the millisecond> pid=<pid> Remote Control: <message>`,
-/// the same prefix as the service's `remote-control.log` and Commander's `handover.log`, so a lag
+/// the same prefix as the service's `orbit-remote-control.log` and Commander's `handover.log`, so a lag
 /// or drop can be lined up across the three.
 ///
 /// Never pass keycodes, clipboard contents or typed text: launchd keeps stderr in a log file.

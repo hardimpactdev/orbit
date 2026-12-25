@@ -25,7 +25,7 @@ enum SocketSetupError: Error, CustomStringConvertible {
     }
 }
 
-/// The default socket, `~/.conn/run/screen.sock`.
+/// The default socket, `~/.orbit/remote-control/screen.sock`.
 func defaultSocketPath() -> String {
     let home: String
     if let env = ProcessInfo.processInfo.environment["HOME"], !env.isEmpty {
@@ -33,14 +33,14 @@ func defaultSocketPath() -> String {
     } else {
         home = FileManager.default.homeDirectoryForCurrentUser.path
     }
-    return (home as NSString).appendingPathComponent(".conn/run/screen.sock")
+    return (home as NSString).appendingPathComponent(".orbit/remote-control/screen.sock")
 }
 
 /// Accepts connections and serves one at a time. The newest connection wins: a new one
 /// replaces the active one, after its held input is released.
 final class SocketServer: @unchecked Sendable {
     private let socketPath: String
-    private let queue = DispatchQueue(label: "com.nckrtl.conn-screen.server")
+    private let queue = DispatchQueue(label: "dev.hardimpact.orbit.remote-control.helper.server")
     // Guarded by `queue`.
     private var listeners: [Int32] = []
     private var sources: [DispatchSourceRead] = []

@@ -3,7 +3,7 @@ import CoreVideo
 import ScreenCaptureKit
 import VideoToolbox
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 /// Video recovers on the main display or ends the session; the first epoch waits for the
 /// client's `configure`.

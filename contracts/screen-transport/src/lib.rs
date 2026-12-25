@@ -1,7 +1,7 @@
 //! The Remote Control screen protocol: a Mac's desktop as H.264 or HEVC video plus input and
 //! clipboard messages. This crate is the one Rust definition of it, shared by the
 //! `remote-control` service and Commander's `conn-client`. The helper's Swift copy
-//! (`apps/remote-control/macos/Sources/ConnScreen/Protocol.swift`) is held to the shared subset by
+//! (`apps/remote-control/macos/Sources/OrbitRemoteControlHelper/Protocol.swift`) is held to the shared subset by
 //! `fixtures/protocol-vectors.json`, which the tests here and the helper's
 //! `ProtocolParityTests.swift` both read.
 //!

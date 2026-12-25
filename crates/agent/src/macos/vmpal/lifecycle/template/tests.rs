@@ -115,7 +115,9 @@ impl Mac {
             GUEST_INSTANCE_FILE,
             GUEST_MODEL_ENV,
             ".codex/config.toml",
+            ".orbit/remote-control/hub.pub",
             ".orbit/remote-control/instance.json",
+            ".orbit/remote-control/config.json",
         ] {
             fs::write(home.join(file), "synthetic-private").unwrap();
         }
@@ -406,10 +408,13 @@ impl Host for Mac {
                                 GUEST_MODEL_ENV,
                                 GUEST_INSTANCE_FILE,
                                 ".codex/config.toml",
-                                ".orbit/remote-control",
+                                ".orbit/remote-control/hub.pub",
+                                ".orbit/remote-control/instance.json",
                             ] {
                                 assert!(!home.join(file).exists());
                             }
+                            // The template's own switch is no Instance's identity.
+                            assert!(home.join(".orbit/remote-control/config.json").exists());
                             let profile = fs::read_to_string(home.join(".zshenv"));
                             assert!(!profile.is_ok_and(|p| p.is_empty() || p.contains("PROXY")));
                             event("scrub");

@@ -1,6 +1,6 @@
 import CoreMedia
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 final class CaptureConfigurationTests: XCTestCase {
     func testConfigurationHidesGuestCursorAndUsesRequestedFrameInterval() {

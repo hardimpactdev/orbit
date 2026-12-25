@@ -300,11 +300,14 @@ RELEASE_TOOLS = "conn/apps/server/tools/release/"
 MACOS_APP = "apps/macos/"
 REMOTE_CONTROL = "apps/remote-control/"
 SCREEN_HELPER = REMOTE_CONTROL + "macos"
+# The service's LaunchAgent template. Orbit.app reads the switch's path from the installed copy, and its
+# RemoteControlTests read the template.
+REMOTE_CONTROL_AGENT = REMOTE_CONTROL + "resources/"
 # The screen protocol vectors the helper's Swift ProtocolParityTests read beside the Rust tests.
 SCREEN_PROTOCOL_VECTORS = "contracts/screen-transport/fixtures/"
 REMOTE_CONTROL_INPUTS = (
     "contracts/screen-transport/",
-    "crates/proto/", "crates/core-yaml/", "contracts/hub-shared-operations/", "contracts/hub-operations/",
+    "crates/proto/", "crates/atomic-file/", "crates/core-yaml/", "contracts/hub-shared-operations/", "contracts/hub-operations/",
 )
 RUST_BUILD_CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
 # The standalone build runs from apps/remote-control. Cargo and rustup also
@@ -830,7 +833,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             result.tooling = True  # actionlint reads every workflow and its config
         if path.startswith(RELEASE_TOOL_WORKFLOWS):
             result.release_tools = True  # workflows.test.mjs reads every workflow
-        if path.startswith(MACOS_APP) or path == ".github/workflows/macos-ipc.yml":
+        if path.startswith((MACOS_APP, REMOTE_CONTROL_AGENT)) or path == ".github/workflows/macos-ipc.yml":
             result.macos_ipc = True
         if path.startswith(STATIC_PHP):
             result.static_php = True

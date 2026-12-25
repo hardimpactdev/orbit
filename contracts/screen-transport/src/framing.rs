@@ -20,7 +20,7 @@ pub const CLOSE_HELPER_GONE: u16 = 1011;
 pub const CLOSE_REVOKED: u16 = 4401;
 /// The close reason sent with [`CLOSE_REVOKED`].
 pub const CLOSE_REVOKED_REASON: &str = "access revoked";
-/// `screen.json` turned the screen view off while the viewer watched.
+/// `config.json` turned the screen view off while the viewer watched.
 pub const CLOSE_SCREEN_DISABLED: u16 = 4403;
 /// The close reason sent with [`CLOSE_SCREEN_DISABLED`].
 pub const CLOSE_SCREEN_DISABLED_REASON: &str = "screen sharing turned off";
