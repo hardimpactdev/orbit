@@ -862,6 +862,53 @@ async fn reconcile_task(
         state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
     }
 
+    let mut pull = pull;
+    let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;
+    if let Some(recovery) = red_ci_recovery.as_ref().filter(|r| {
+        r.head == head
+            && r.recoverable
+            && (!pull.draft || r.allows_draft)
+            && pull.mergeable != Some(false)
+            && !recorded.evicted_for_ci(&head)
+    }) {
+        let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+        if ci.settled() && ci.green {
+            let lock = host.lock(TASKS, &task.to_string()).await?;
+            let live = repository.pull(pull.number).await?;
+            if live.state == "open"
+                && !live.merged
+                && live.head == pull.head
+                && live.base.name == pull.base.name
+                && live.node_id == pull.node_id
+                && live.mergeable != Some(false)
+                && (!live.draft || recovery.allows_draft)
+                && matches!(
+                    ownership(host, &**reviews, repository, task, &live, &head).await?,
+                    Owned::Yes
+                )
+                && crate::tasks::transaction(crate::workflow::recover_green_rerun(
+                    task,
+                    &head,
+                    if live.draft {
+                        crate::workflow::PullDraftState::Draft
+                    } else {
+                        crate::workflow::PullDraftState::Ready
+                    },
+                ))
+                .await?
+            {
+                problem::settle(task, Decision::BaseRepair, None).await?;
+                problem::settle(task, Decision::Redraft, None).await?;
+                if crate::workflow::dispatch_pending(task).await? {
+                    crate::workflow::dispatch_with_host(host, task).await?;
+                }
+                pull = live;
+                red_ci_recovery = None;
+            }
+            drop(lock);
+        }
+    }
+
     let managed = crate::workflow::draft(task).await?.filter(|d| !d.ready);
     let pull = if let Some(draft) = managed.as_ref() {
         // The draft can wait for its checks before the conflict is looked at below.
@@ -881,7 +928,11 @@ async fn reconcile_task(
     // never admitted, and its repaired head clears what was recorded for this one. Tasks reads GitHub again only for the
     // conflict this read shows.
     // A person turned the ready pull request back into a draft: no round starts, so only a running one is asked for.
-    let redrafted = managed.is_none() && pull.draft;
+    let red_ci_draft = pull.draft
+        && red_ci_recovery
+            .as_ref()
+            .is_some_and(|r| r.head == head && r.allows_draft);
+    let redrafted = managed.is_none() && pull.draft && !red_ci_draft;
     let mergeable = pull.mergeable.filter(|_| !redrafted);
     match reviews
         .conflict_event(Arc::clone(host), task, number, mergeable)

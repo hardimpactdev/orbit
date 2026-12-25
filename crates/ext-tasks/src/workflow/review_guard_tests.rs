@@ -1121,3 +1121,160 @@ async fn historical_blocked_receipt_is_visible_but_cannot_approve_or_be_written(
     );
     assert!(crate::merge::approval(task, &head).await.unwrap().is_none());
 }
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn green_rerun_recovers_approved_draft_from_check_failed_and_guards_findings_and_live_turns(
+    _app: Application,
+) {
+    let task = group_task().await.id;
+    let head = publish_checked(task, 1).await;
+    // Independent review approves `head`, then flaky CI fails and `join` starts a repair round.
+    review(task, "rev-1", &approval_of(&head)).await;
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+    assert!(
+        crate::tasks::transaction(join(task, &head, Some("macOS CEF flake")))
+            .await
+            .unwrap()
+    );
+
+    // While an implementer turn is actively running in Conn, recovery must not race with it.
+    let live_turn = accept(task, "run-live", Role::Implementer, "").await;
+    let live = red_ci_recovery(task).await.unwrap().unwrap();
+    assert_eq!(live.head, head);
+    assert!(live.allows_draft);
+    assert!(!live.recoverable);
+    assert!(
+        !crate::tasks::transaction(recover_green_rerun(task, &head, PullDraftState::Draft))
+            .await
+            .unwrap()
+    );
+
+    // Implementer re-delivers the exact same `head` twice without advancing HEAD -> `check_failed`
+    // (`Step::Checking { commit: head, operation: None }`), matching the live #1241 deadlock.
+    observe_receipt(task, &live_turn, "run-live", &delivery_of(&head)).await;
+    assert!(run_check(task).await.is_some());
+    deliver(task, "run-live-2", &head).await;
+    assert!(run_check(task).await.is_some());
+    assert_eq!(flagged(task).await.unwrap().0, "check_failed");
+    tasks_store::sql(
+        "UPDATE tasks SET admission_refusal = 'tasks.pr_merge.not_ready' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .statement()
+    .await
+    .unwrap();
+
+    // Once CI reruns green on `head`, recovery clears `check_failed` & stale refusal, restores
+    // `Step::Approved(head)` / `waiting_for_review`, and re-arms the draft for Ready promotion.
+    let ready = red_ci_recovery(task).await.unwrap().unwrap();
+    assert!(ready.recoverable && ready.allows_draft);
+    assert!(
+        crate::tasks::transaction(recover_green_rerun(task, &head, PullDraftState::Draft))
+            .await
+            .unwrap()
+    );
+    let restored = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(restored.step, Step::Approved(ref c) if c == &head));
+    let draft = restored
+        .review
+        .draft
+        .expect("draft restored for Ready promotion");
+    assert_eq!(draft.head, head);
+    assert_eq!(draft.ci, Some(CiOutcome::Green));
+    assert!(draft.reviewed && !draft.ready);
+    let row = tasks::find(task).await.unwrap();
+    assert_eq!(row.status, "waiting_for_review");
+    assert!(row.attention.is_none());
+    assert!(row.admission_refusal.is_none());
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn green_rerun_never_bypasses_reviewer_findings(_app: Application) {
+    // A draft rejected by reviewer findings + red CI is NEVER eligible for green-rerun recovery.
+    let task = group_task().await.id;
+    let head = publish_checked(task, 2).await;
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+    review(task, "rev-2", &changes_on(&head, "Fix bug")).await;
+    assert!(
+        crate::tasks::transaction(join(task, &head, Some("CI red too")))
+            .await
+            .unwrap()
+    );
+    assert!(red_ci_recovery(task).await.unwrap().is_none());
+    assert!(
+        !crate::tasks::transaction(recover_green_rerun(task, &head, PullDraftState::Draft))
+            .await
+            .unwrap()
+    );
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn green_rerun_recovers_ready_pr_at_limit_and_respects_human_redraft(_app: Application) {
+    // A Ready PR held at POST_PUBLISH_LIMIT (`review.restore == Some(head)`) recovers when still Ready
+    // (`is_draft = false`), but refuses recovery if a human converted it back to draft (`is_draft = true`).
+    let ready_task = group_task().await.id;
+    let head3 = publish_checked(ready_task, 3).await;
+    review(ready_task, "rev-3", &approval_of(&head3)).await;
+    observe_ci(ready_task, &head3, CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert!(
+        crate::tasks::transaction(join(ready_task, &head3, None))
+            .await
+            .unwrap()
+    );
+    ready(ready_task, &head3).await.unwrap();
+    for old in [sha(4), sha(5)] {
+        let key = FeedbackSource::Checks(old).key();
+        feedback::append(ready_task, &key, "prior red")
+            .await
+            .unwrap();
+        feedback::complete(ready_task, &key).await.unwrap();
+    }
+    assert_eq!(
+        record_feedback(
+            ready_task,
+            GitHubFeedback {
+                url: "https://github.com/o/r/pull/63/checks".into(),
+                repository: "o/r".into(),
+                source: FeedbackSource::Checks(head3.clone()),
+                reviewer: 0,
+                body: "flake".into(),
+                location: None,
+                commit: Some(head3.clone()),
+            },
+        )
+        .await
+        .unwrap(),
+        FeedbackAdmission::Ignored
+    );
+    let rec = red_ci_recovery(ready_task).await.unwrap().unwrap();
+    assert!(rec.recoverable);
+    assert!(
+        !rec.allows_draft,
+        "human redraft must be respected while review.restore is still set"
+    );
+    assert!(
+        !crate::tasks::transaction(recover_green_rerun(
+            ready_task,
+            &head3,
+            PullDraftState::Draft
+        ))
+        .await
+        .unwrap()
+    );
+    assert!(
+        crate::tasks::transaction(recover_green_rerun(
+            ready_task,
+            &head3,
+            PullDraftState::Ready
+        ))
+        .await
+        .unwrap()
+    );
+    let restored = store::workflow(ready_task).await.unwrap().unwrap();
+    assert!(matches!(restored.step, Step::Approved(ref c) if c == &head3));
+    assert!(tasks::find(ready_task).await.unwrap().attention.is_none());
+    assert!(!feedback::pending(ready_task).await.unwrap());
+}
