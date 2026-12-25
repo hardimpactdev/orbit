@@ -17,7 +17,8 @@ struct Disk {
     id: Uuid,
     running: bool,
     shared: bool,
-    installed: bool,
+    /// The digest of the set its CLIs come from.
+    installed: Option<String>,
     scrubbed: bool,
 }
 
@@ -28,6 +29,8 @@ struct Mac {
     exe: PathBuf,
     disks: RefCell<HashMap<String, Disk>>,
     events: RefCell<Vec<String>>,
+    /// What the Hub approves now.
+    approved: RefCell<ApprovedSet>,
     fault: Cell<&'static str>,
     /// How often VMPal's list was read.
     lists: Cell<u32>,
@@ -126,6 +129,7 @@ impl Mac {
                 },
             )])),
             events: RefCell::default(),
+            approved: RefCell::new(approved()),
             fault: Cell::new(""),
             lists: Cell::new(0),
             cancel: AtomicBool::new(false),
@@ -163,7 +167,7 @@ impl Mac {
             target: Template {
                 node: "nick".into(),
                 name: GOLD.into(),
-                install: Install::ProviderClis(Box::new(approved())),
+                install: Install::ProviderClis(Box::new(self.approved.borrow().clone())),
                 recipe_revision: "current".into(),
                 max_concurrent_vms: 2,
             },
@@ -250,7 +254,7 @@ impl Host for Mac {
                 assert!(vms.values().all(|d| !d.running));
                 let mut disk = vms[template].clone();
                 if template != GOLD {
-                    assert!(disk.scrubbed && disk.installed);
+                    assert!(disk.scrubbed && disk.installed.is_some());
                     event("inherit");
                 }
                 disk.id = Uuid::new_v4();
@@ -318,10 +322,9 @@ impl Host for Mac {
                             .iter()
                             .find_map(|arg| arg.strip_prefix(PROVIDER_CLIS)?.strip_prefix('='))
                             .expect("the approved provider CLIs");
-                        assert_eq!(
-                            serde_json::from_str::<ApprovedSet>(set).unwrap(),
-                            approved()
-                        );
+                        let set: ApprovedSet = serde_json::from_str(set).unwrap();
+                        assert_eq!(set, *self.approved.borrow());
+                        let digest = Some(set.digest());
                         let [.., agent, mode, phase] = command.as_slice() else {
                             panic!("no guest agent");
                         };
@@ -350,11 +353,11 @@ impl Host for Mac {
                                 "cancel" => self.cancel.store(true, Ordering::Release),
                                 _ => {}
                             }
-                            let changed = !disk.installed;
-                            disk.installed = true;
+                            let changed = disk.installed != digest;
+                            disk.installed = digest;
                             return ok(if changed { "updated" } else { "verified" });
                         }
-                        assert!(disk.installed && disk.scrubbed);
+                        assert!(disk.installed == digest && disk.scrubbed);
                         return if fault == "version" {
                             exit(ProviderFailure::Version.code().into())
                         } else {
@@ -749,23 +752,20 @@ fn mac_provider_template_promotes_after_clean_fresh_boot_and_repeat_is_unchanged
     assert_eq!(mac.verified(), Some(approved.clone()));
 
     // The Hub goes back to an earlier set. A failed refresh proves nothing for it, a verified one does.
-    let mut request = mac.request();
-    let mut earlier = orbit_proto::provider_cli::ApprovedSet::core();
+    let mut earlier = ApprovedSet::core();
     earlier.claude.version = "0.0.1".into();
-    request.target.install = Install::ProviderClis(Box::new(earlier.clone()));
-    let back = |request: &Inspect| {
-        let inspection = mac.send(action::PROVIDER_TEMPLATE_INSPECT, request, json!(request));
-        assert!(inspection.ok, "{inspection:?}");
-        let inspection: Inspection = serde_json::from_value(inspection.output).unwrap();
-        mac.refresh(&inspection.refresh)
-    };
+    mac.approved.replace(earlier.clone());
     mac.fault.set("install");
-    assert!(!back(&request).ok);
+    assert!(!mac.refresh(&mac.admit()).ok);
     assert_eq!(mac.verified(), Some(approved));
+    assert_eq!(mac.disks.borrow()[GOLD].id, active);
     mac.fault.set("");
-    request.operation_id = Uuid::new_v4();
-    assert!(back(&request).ok);
+    let result = mac.refresh(&mac.admit());
+    assert!(result.ok, "{result:?}");
     assert_eq!(mac.verified(), Some(earlier.digest()));
+    let disks = mac.disks.borrow();
+    assert_ne!(disks[GOLD].id, active);
+    assert_eq!(disks[GOLD].installed, Some(earlier.digest()));
 }
 
 #[test]
