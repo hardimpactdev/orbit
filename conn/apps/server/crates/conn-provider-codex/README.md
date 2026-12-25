@@ -132,6 +132,24 @@ and interrupts its native turn. A root turn rejected for `serverOverloaded` can 
 up to five times on the existing native thread with empty input. Usage-limit failures carry
 the reset time from the account snapshot or Codex's dated message when available.
 
+**Goals** (`/goal`, `src/mapper/goals.rs`) are built as T3's `runGoalCommand`, including the
+run held across Codex's own goal turns and the pause after the 5 s grace. The engine never
+steers a `/goal` into a running turn, sent or promoted from the queue, and stops the run a goal
+replaces (`goal_stops_run` in `conn-engine`). Two differences: an answer to `thread/goal/set`
+does not replace a goal notification for the same thread that came after the request went out,
+and the goal row shows before the run's terminal.
+
+When a goal turn completes and delegated work will wake the thread (`set_goal_stop_check`), the
+goal is paused at once and the run ends, so the thread goes idle. A turn Codex already continued
+with is stopped. The thread's next turn, normally the wake, starts with its own text and then
+sets the same goal active again. If work is still pending when that turn ends, the goal pauses
+again. The two goal requests this needs are repeated for a few seconds when Codex rejects them. If
+the goal still cannot be read, the start fails before Codex gets the message. If it cannot be set
+active, the accepted turn is interrupted and the run ends as failed once Codex ended that turn.
+Either way the goal keeps waiting for the next turn. The goal row's `lastCheck` marks this pause. The engine stores the row, so a session
+opened later, also after a server restart, resumes the goal too. Stop, `/goal pause`,
+`/goal clear` or a new goal ends the wait.
+
 **Native controls.** Conn sends `/compact` to `thread/compact/start` and restores the
 turn's additional context after compaction completes. Explicit title changes update the
 native thread. A steer applies the selected service tier first. Thread-scoped MCP sign-in
@@ -149,13 +167,6 @@ An async question in an agent message becomes a user-input request.
   is left out on purpose: the chosen model runs as it is named, and without one the
   instance's default does.
 - **Thread operations:** snapshots, archive and feedback upload.
-- **Goals** (`/goal`, `src/mapper/goals.rs`): built as T3's `runGoalCommand`, including the run
-  held across Codex's own goal turns and the pause after the 5 s grace. The engine never
-  steers a `/goal` into a running turn, sent or promoted from the queue, and stops the run a
-  goal replaces (`goal_stops_run` in `conn-engine`). Not built: the pause at once when a
-  delegated task will wake the thread (`goalsPausedForWake`). Two differences: an answer to
-  `thread/goal/set` does not replace a goal notification for the same thread that came after
-  the request went out, and the goal row shows before the run's terminal.
 - **T3 context details:** App context entries go in `additionalContext` as `untrusted`.
   Snapshot window context of image attachments is not added.
 - **Tool rows:** MCP presentation (titles, icons, surfaces).
