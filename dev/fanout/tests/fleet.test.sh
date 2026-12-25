@@ -273,6 +273,35 @@ class FleetRemoveTest(unittest.TestCase):
                 call("GET", f"/operations?status=running&node={scope}&limit=50")
                 for name in fleet.NODES for scope in (name, "*")])
 
+    def test_settle_ignores_non_locking_wildcard_operations(self):
+        def fake_api(method, path):
+            self.assertEqual(method, "GET")
+            if path == "/operations?status=running&node=app-dev&limit=50":
+                return (200, {"data": []})
+            if path == "/operations?status=running&node=*&limit=50":
+                return (200, {"data": [{"id": "rollout-1", "kind": "provider.rollout"}]})
+            raise AssertionError(f"unexpected path: {path}")
+
+        with (patch.object(fleet, "api", side_effect=fake_api),
+              patch.object(fleet, "follow") as follow):
+            self.assertFalse(fleet.settle("app-dev"))
+            follow.assert_not_called()
+
+        def fake_api_with_converge(method, path):
+            if path == "/operations?status=running&node=app-dev&limit=50":
+                return (200, {"data": []})
+            if path == "/operations?status=running&node=*&limit=50":
+                return (200, {"data": [
+                    {"id": "rollout-1", "kind": "provider.rollout"},
+                    {"id": "conv-1", "kind": "node.converge"},
+                ]})
+            raise AssertionError(f"unexpected path: {path}")
+
+        with (patch.object(fleet, "api", side_effect=fake_api_with_converge),
+              patch.object(fleet, "follow") as follow):
+            self.assertTrue(fleet.settle("app-dev"))
+            follow.assert_called_once_with("conv-1", fleet.ROLE_WAIT, "app-dev earlier node.converge", must_succeed=False)
+
     def test_agents_reuses_only_stable_inspections(self):
         def online(name):
             return {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}

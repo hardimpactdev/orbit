@@ -169,6 +169,10 @@ def settle(name):
             _, summary = api_error_summary(res)
             sys.exit(f"{name}: GET /operations answered {status}: {summary}")
         for op in res["data"]:
+            # Only a multi-node `node.converge` holds node locks under `*`; long-lived Hub-wide work like
+            # `provider.rollout` holds no node (each node's own change runs under `node=name`).
+            if scope == "*" and op.get("kind") != "node.converge":
+                continue
             waited = True
             say(f"{name}: waiting for the running {op['kind']} {op['id']}")
             follow(op["id"], ROLE_WAIT, f"{name} earlier {op['kind']}", must_succeed=False)
