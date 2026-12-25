@@ -8,11 +8,11 @@
 //! Requests go through [`crate::orbit_link::send_json`]: `laravel::http::client::Client`,
 //! trusting the OS/Orbit CA store natively, with a bounded response body. Orbit knows this
 //! machine by its WireGuard address, so a request carries no credential. The Gateway address
-//! is chosen as for the other Hub calls (`ORBIT_GATEWAY_URL`, the saved address, else
-//! `https://gateway.orbit`).
+//! is chosen as for the other Hub calls (`ORBIT_HUB_URL`, `ORBIT_GATEWAY_URL`,
+//! the saved address, else `https://gateway.orbit`).
 //!
 //! The Hub is asked only once Orbit serves this server: a configured Gateway address, or a
-//! live "Orbit Gateway" registration session. Otherwise every call fails as unavailable at
+//! live "Orbit Hub" or "Orbit Gateway" registration session. Otherwise every call fails as unavailable at
 //! once, so a server outside Orbit never waits on an address it cannot reach. A filing is a
 //! label only; nothing here changes a thread.
 
@@ -32,14 +32,14 @@ use serde_json::{Value, json};
 
 use crate::services::http_client::Method;
 
-/// Whether Orbit has registered this server (a live "Orbit Gateway" session). Read again
+/// Whether Orbit has registered this server ([`crate::auth::AuthStore::orbit_registered`]). Read again
 /// until it is true, since registration can finish after the server starts.
 pub type Registered =
     Arc<dyn Fn() -> Result<bool, crate::auth::AuthError> + std::marker::Send + Sync>;
 
 /// The registered check for a server whose sessions live in `auth`.
 pub fn registered_by(auth: Arc<crate::auth::AuthStore>) -> Registered {
-    Arc::new(move || auth.has_session_labeled(crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL))
+    Arc::new(move || auth.orbit_registered())
 }
 
 /// How long a list may take: it runs inside every thread list and read.

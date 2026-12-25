@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
+use orbit_hub_core::state::DATABASE_NAMES;
 use rusqlite::{Connection, OpenFlags, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::install::write_secret;
 
-const DATABASE: &str = "gateway.db";
+/// The name new snapshots use, which every retained release can restore. A snapshot may also hold
+/// the database under the other of [`DATABASE_NAMES`].
+pub(crate) const DATABASE: &str = "gateway.db";
 const SECRETS: [(&str, &str); 2] = [("APP_KEY", "app.key"), ("ORBIT_NATS_SEED", "nats.seed")];
 
 /// VACUUM INTO sees committed WAL data while the Gateway is still serving.
@@ -60,13 +63,26 @@ pub(crate) async fn vacuum(destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The one database a snapshot holds, under either name.
+fn saved_database(source: &Path) -> Result<PathBuf> {
+    let mut found = DATABASE_NAMES
+        .iter()
+        .map(|name| source.join(name))
+        .filter(|path| path.is_file());
+    let database = found
+        .next()
+        .context("the previous release has no retained database backup")?;
+    ensure!(
+        found.next().is_none(),
+        "the retained backup holds more than one Hub database"
+    );
+    Ok(database)
+}
+
 /// A restore uses the running APP_KEY and NATS identity. A backup from before a key change needs
 /// offline recovery with its matching secrets.
 pub(super) fn check_restore(source: &Path, snapshot: &Path) -> Result<()> {
-    ensure!(
-        source.join(DATABASE).is_file(),
-        "the previous release has no retained database backup"
-    );
+    saved_database(source)?;
     for (_, name) in SECRETS {
         let saved = Zeroizing::new(fs::read(source.join(name))?);
         let current = Zeroizing::new(fs::read(snapshot.join(name))?);
@@ -118,7 +134,7 @@ pub(super) async fn restore(database: &Path, source: &Path, operation: Uuid) -> 
         .parent()
         .context("missing Gateway database directory")?;
     let staged = tempfile::NamedTempFile::new_in(parent)?;
-    tokio::fs::copy(source.join(DATABASE), staged.path()).await?;
+    tokio::fs::copy(saved_database(source)?, staged.path()).await?;
     let live = database.to_owned();
     let staged = tokio::task::spawn_blocking(move || {
         copy_releases(staged.path(), &live)?;
@@ -341,6 +357,31 @@ mod tests {
         assert_eq!(data, [42]);
     }
 
+    #[test]
+    fn a_snapshot_restores_from_either_database_name_but_never_from_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("snapshot");
+        fs::create_dir(&snapshot).unwrap();
+        for (_, name) in SECRETS {
+            fs::write(snapshot.join(name), name).unwrap();
+        }
+        for name in DATABASE_NAMES {
+            let source = dir.path().join(format!("source-{name}"));
+            fs::create_dir(&source).unwrap();
+            for (_, secret) in SECRETS {
+                fs::write(source.join(secret), secret).unwrap();
+            }
+            assert!(check_restore(&source, &snapshot).is_err(), "no database");
+            fs::write(source.join(name), "db").unwrap();
+            check_restore(&source, &snapshot).unwrap();
+            assert_eq!(saved_database(&source).unwrap(), source.join(name));
+            for other in DATABASE_NAMES {
+                fs::write(source.join(other), "db").unwrap();
+            }
+            assert!(check_restore(&source, &snapshot).is_err(), "two databases");
+        }
+    }
+
     #[tokio::test]
     async fn failed_rollback_discards_candidate_wal_and_reinstates_the_original_file() {
         use rusqlite::config::DbConfig;
@@ -362,6 +403,8 @@ mod tests {
         .await
         .unwrap();
         drop(app);
+        // A release of the renamed Hub saves its database as `hub.db`.
+        fs::rename(source.join(DATABASE), source.join("hub.db")).unwrap();
 
         // Model a stopped process with committed writes still in the WAL.
         let leave_wal = |value: i64| {

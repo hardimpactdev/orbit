@@ -41,7 +41,7 @@ When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLit
     orbit-gateway hub-restore --generation latest --database /var/lib/orbit/orbit.db
     ```
 
-    The command refuses to start when the database file, its `-wal` file or its `-shm` file already exists, so it never overwrites a database. It then:
+    The command refuses to start when the database file, its `-wal` file or its `-shm` file already exists, so it never overwrites a database. It also refuses to write `gateway.db` beside a `hub.db`, or the reverse, because a Gateway does not start while both compete. It then:
 
     1. Reads the pointer, refusing a pointer version it does not know, and reads objects only under `hub-backups/gen/`.
     2. Decrypts and authenticates the manifest and the database with `ORBIT_HUB_BACKUP_KEY`.

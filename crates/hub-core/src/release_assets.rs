@@ -114,7 +114,7 @@ impl AssetOrigin {
                 && url.path() == "/"
                 && url.query().is_none()
                 && url.fragment().is_none(),
-            "ORBIT_GATEWAY_RELEASE_URL must be an HTTPS origin"
+            "ORBIT_HUB_RELEASE_URL (or ORBIT_GATEWAY_RELEASE_URL) must be an HTTPS origin"
         );
         Ok(Self(url))
     }

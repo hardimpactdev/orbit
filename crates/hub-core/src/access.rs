@@ -140,7 +140,7 @@ pub fn resolve_peer_ip(socket_ip: IpAddr, headers: &axum::http::HeaderMap) -> (I
 }
 
 /// The DNS names the Gateway answers to: `localhost`, `gateway.<ORBIT_DOMAIN_SUFFIX>`, the release origin's host and
-/// the names in `ORBIT_GATEWAY_HOSTS`.
+/// the names in `ORBIT_HUB_HOSTS` (or `ORBIT_GATEWAY_HOSTS`).
 ///
 /// A browser sends the name in its address bar as `Host`. A page on another name that DNS rebinding points at the
 /// Gateway's address is same-origin to the browser, so its requests carry that foreign name. An IP literal cannot be
@@ -164,13 +164,13 @@ impl GatewayHosts {
         ])
     }
 
-    /// The names for `domain_suffix` and those `ORBIT_GATEWAY_HOSTS` adds.
+    /// The names for `domain_suffix` and those `ORBIT_HUB_HOSTS` (or `ORBIT_GATEWAY_HOSTS`) adds.
     pub fn from_env(domain_suffix: &str) -> anyhow::Result<Self> {
         let hosts = Self::for_suffix(domain_suffix);
-        match std::env::var("ORBIT_GATEWAY_HOSTS") {
+        match crate::state::hub_var("ORBIT_HUB_HOSTS") {
             Ok(value) => hosts.with_names(&value),
             Err(std::env::VarError::NotPresent) => Ok(hosts),
-            Err(_) => anyhow::bail!("ORBIT_GATEWAY_HOSTS must be UTF-8"),
+            Err(_) => anyhow::bail!("ORBIT_HUB_HOSTS (or ORBIT_GATEWAY_HOSTS) must be UTF-8"),
         }
     }
 
@@ -179,7 +179,7 @@ impl GatewayHosts {
         for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
             anyhow::ensure!(
                 is_dns_name(name),
-                "ORBIT_GATEWAY_HOSTS contains {name}, which is not a DNS name such as gateway.example.com"
+                "ORBIT_HUB_HOSTS (or ORBIT_GATEWAY_HOSTS) contains {name}, which is not a DNS name such as gateway.example.com"
             );
             self = self.with(name);
         }

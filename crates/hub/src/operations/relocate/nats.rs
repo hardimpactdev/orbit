@@ -636,9 +636,6 @@ pub(crate) trait Host: Send + Sync {
     fn restart_gateway(&self) -> BoxFuture<'static, String>;
 }
 
-/// The Gateway's unit, as its release helper restarts it.
-const GATEWAY_SERVICE: &str = "orbit-gateway.service";
-
 /// The handoff folder of the local Hub: beside the Gateway's database.
 pub fn handoff_dir(db_path: &std::path::Path) -> std::path::PathBuf {
     db_path
@@ -822,13 +819,12 @@ impl Host for System {
 
     fn restart_gateway(&self) -> BoxFuture<'static, String> {
         Box::pin(async {
+            let unit = match crate::gateway_release::serving_unit().await {
+                Ok(unit) => unit,
+                Err(e) => return format!("find the Gateway's unit to restart: {e:#}"),
+            };
             let mut command = tokio::process::Command::new("systemctl");
-            command.args([
-                "--no-ask-password",
-                "restart",
-                "--no-block",
-                GATEWAY_SERVICE,
-            ]);
+            command.args(["--no-ask-password", "restart", "--no-block", unit]);
             match command.output().await {
                 Ok(out) if out.status.success() => {
                     tracing::info!("the broker moved; the Gateway restarts to dial it");
@@ -837,11 +833,11 @@ impl Host for System {
                     unreachable!("a pending future never resolves")
                 }
                 Ok(out) => format!(
-                    "systemctl restart {GATEWAY_SERVICE} failed ({}): {}",
+                    "systemctl restart {unit} failed ({}): {}",
                     out.status,
                     String::from_utf8_lossy(&out.stderr).trim()
                 ),
-                Err(e) => format!("run systemctl restart {GATEWAY_SERVICE}: {e}"),
+                Err(e) => format!("run systemctl restart {unit}: {e}"),
             }
         })
     }

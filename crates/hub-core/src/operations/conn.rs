@@ -43,7 +43,9 @@ const HOST_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a Conn Server answer may hold. Its descriptor, session and client list are small JSON documents.
 const HOST_BODY_LIMIT: usize = 1024 * 1024;
+/// The labels of the admin session a Technician issues for the Hub: today's and the one it moves to.
 const ORBIT_GATEWAY_LABEL: &str = "Orbit Gateway";
+const ORBIT_HUB_LABEL: &str = "Orbit Hub";
 const SUBJECT_CLI_SESSION: &str = "cli-session";
 
 /// Lock key serializing held-session issuance and revocation for one `(serving, consumer)` host node edge.
@@ -79,7 +81,7 @@ pub struct VerifiedHostRegistration {
 }
 
 /// Verifies that `url` serves `expected_environment_id` and that `admin_session` is an active admin bearer
-/// able to manage client sessions. Also returns earlier `"Orbit Gateway"` CLI session IDs to revoke after commit.
+/// able to manage client sessions. Also returns earlier `"Orbit Gateway"` or `"Orbit Hub"` CLI session IDs to revoke after commit.
 pub async fn verify_host_registration(
     url: &str,
     expected_environment_id: &str,
@@ -198,11 +200,7 @@ pub async fn verify_host_registration(
         })?;
     let prior_gateway_session_ids = clients
         .iter()
-        .filter(|entry| {
-            entry["current"].as_bool() != Some(true)
-                && entry["subject"].as_str() == Some(SUBJECT_CLI_SESSION)
-                && entry["client"]["label"].as_str() == Some(ORBIT_GATEWAY_LABEL)
-        })
+        .filter(|entry| is_prior_registration(entry))
         .filter_map(|entry| entry["sessionId"].as_str().map(str::to_owned))
         .collect();
 
@@ -212,7 +210,17 @@ pub async fn verify_host_registration(
     })
 }
 
-/// Revokes earlier `"Orbit Gateway"` sessions on a host Conn Server after a fresh registration succeeds.
+/// Whether a listed session is an earlier registration of the Hub, not the one that asks.
+fn is_prior_registration(entry: &Value) -> bool {
+    entry["current"].as_bool() != Some(true)
+        && entry["subject"].as_str() == Some(SUBJECT_CLI_SESSION)
+        && matches!(
+            entry["client"]["label"].as_str(),
+            Some(ORBIT_HUB_LABEL | ORBIT_GATEWAY_LABEL)
+        )
+}
+
+/// Revokes earlier registration sessions on a host Conn Server after a fresh registration succeeds.
 pub async fn revoke_prior_gateway_sessions(url: &str, admin_session: &str, session_ids: &[String]) {
     if session_ids.is_empty() {
         return;
@@ -1116,5 +1124,29 @@ impl AccessRemovalHook for AccessRemoval {
                 Err(failures)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_registrations_count_under_either_label() {
+        let entry = |label: &str, subject: &str, current: bool| json!({"subject": subject, "current": current, "client": {"label": label}});
+        for label in ["Orbit Gateway", "Orbit Hub"] {
+            assert!(is_prior_registration(&entry(label, "cli-session", false)));
+            assert!(!is_prior_registration(&entry(label, "cli-session", true)));
+            assert!(!is_prior_registration(&entry(
+                label,
+                "one-time-token",
+                false
+            )));
+        }
+        assert!(!is_prior_registration(&entry(
+            "Phone",
+            "cli-session",
+            false
+        )));
     }
 }

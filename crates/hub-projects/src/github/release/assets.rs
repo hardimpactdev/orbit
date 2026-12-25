@@ -42,14 +42,22 @@ impl Binary {
         }
     }
 
-    /// Every name the build may be published under, preferred first. A Conn Server build from before
-    /// `conn-server-<sha>` was co-published has only its `orbit-station-<sha>` name.
+    /// Every name the build may be published under, preferred first. The Gateway's build moves to
+    /// `orbit-hub-<sha>`. A Conn Server build from before `conn-server-<sha>` was co-published has only
+    /// its `orbit-station-<sha>` name.
     fn published_names(self, sha: &str) -> Vec<String> {
-        let mut names = vec![self.asset(sha)];
-        if let Self::Station(platform) = self {
-            names.push(format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()));
+        let name = self.asset(sha);
+        match self {
+            Self::Gateway => vec![
+                format!("orbit-hub-{sha}-{}", Platform::LinuxX86_64.as_str()),
+                name,
+            ],
+            Self::Station(platform) => vec![
+                name,
+                format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()),
+            ],
+            Self::Agent(_) | Self::Dns => vec![name],
         }
-        names
     }
 }
 
@@ -413,10 +421,25 @@ mod tests {
     }
 
     #[test]
-    fn conn_server_pairs_prefer_the_new_name_and_never_mix_names() {
+    fn renamed_pairs_prefer_the_new_name_and_never_mix_names() {
+        let linux = Platform::LinuxX86_64;
+        for (binary, new, old, suffix) in [
+            (
+                Binary::Station(linux),
+                "conn-server",
+                "orbit-station",
+                ".tar.gz",
+            ),
+            (Binary::Gateway, "orbit-hub", "orbit-gateway", ""),
+        ] {
+            assert_renamed_pairs(binary, new, old, suffix);
+        }
+    }
+
+    fn assert_renamed_pairs(binary: Binary, new: &str, old: &str, suffix: &str) {
         let sha = "a".repeat(40);
-        let new = format!("conn-server-{sha}-linux-x86_64.tar.gz");
-        let old = format!("orbit-station-{sha}-linux-x86_64.tar.gz");
+        let new = format!("{new}-{sha}-linux-x86_64{suffix}");
+        let old = format!("{old}-{sha}-linux-x86_64{suffix}");
         let (new_sum, old_sum) = (format!("{new}.sha256"), format!("{old}.sha256"));
         let found = |assets: &[(&str, u64)]| {
             let builds = Builds {
@@ -440,7 +463,7 @@ mod tests {
                     .collect(),
             };
             builds
-                .pair(Binary::Station(Platform::LinuxX86_64), &sha)
+                .pair(binary, &sha)
                 .map(|(asset, checksum)| (asset.name.clone(), checksum.name.clone()))
         };
         let new_pair = Some((new.clone(), new_sum.clone()));

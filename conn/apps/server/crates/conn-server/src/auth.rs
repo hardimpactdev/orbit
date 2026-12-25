@@ -92,6 +92,8 @@ pub const TICKET_TTL_MS: u64 = 5 * MINUTE_MS;
 pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * MINUTE_MS;
 /// The label of the admin session Orbit's Technician issues for the Orbit Gateway when it registers this server.
 pub const ORBIT_GATEWAY_REGISTRATION_LABEL: &str = "Orbit Gateway";
+/// The label a newer Technician gives that session instead.
+pub const ORBIT_HUB_REGISTRATION_LABEL: &str = "Orbit Hub";
 
 /// The session lifetime that ends only on revoke. Stored as [`MAX_TTL_MS`], so every reader
 /// still gets a real `expiresAt`.
@@ -1318,8 +1320,15 @@ impl AuthStore {
             .is_some_and(|(_, s)| s.expires_at_ms > now))
     }
 
-    /// Whether a live session carries `label`. Orbit's Technician issues one labeled
-    /// "Orbit Gateway", so this says whether Orbit has registered this server.
+    /// Whether Orbit has registered this server: its Technician issues a session labeled
+    /// "Orbit Hub" or "Orbit Gateway", and one is live.
+    /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
+    pub fn orbit_registered(&self) -> Result<bool, AuthError> {
+        Ok(self.has_session_labeled(ORBIT_HUB_REGISTRATION_LABEL)?
+            || self.has_session_labeled(ORBIT_GATEWAY_REGISTRATION_LABEL)?)
+    }
+
+    /// Whether a live session carries `label`.
     /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
     pub fn has_session_labeled(&self, label: &str) -> Result<bool, AuthError> {
         let now = now_ms();

@@ -15,7 +15,7 @@ import type {
   WebMcpTool,
 } from "@/types";
 
-export const ORBIT_GATEWAY_URL = "https://gateway.orbit";
+export const ORBIT_HUB_URL = "https://gateway.orbit";
 
 export interface SseEvent {
   event: string;
@@ -410,7 +410,7 @@ export async function orbitGatewayRequest<T = unknown>(
   path: string,
   body?: unknown,
 ): Promise<T> {
-  const url = `${ORBIT_GATEWAY_URL}${path}`;
+  const url = `${ORBIT_HUB_URL}${path}`;
   const encodedBody = body !== undefined ? JSON.stringify(body) : null;
 
   if (isWebKitBridge(bridge)) {

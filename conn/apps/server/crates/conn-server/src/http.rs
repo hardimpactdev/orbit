@@ -1454,7 +1454,7 @@ mod tests {
                     .iter()
                     .map(|s| (*s).to_owned())
                     .collect(),
-                label: Some(auth::ORBIT_GATEWAY_REGISTRATION_LABEL.into()),
+                label: Some(auth::ORBIT_HUB_REGISTRATION_LABEL.into()),
                 subject: None,
                 ttl_ms: auth::SESSION_TTL_MS,
             })

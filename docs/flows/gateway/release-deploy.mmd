@@ -33,6 +33,8 @@ sequenceDiagram
       G--xC: 409 gateway.release_not_prepared
     else Deploy without a staged pair or retained version
       G->>H: Look up both uploads for this SHA on builds-main
+      %%> Requirements:
+      %%> - the binary and its checksum share one name: `orbit-hub-<sha>-linux-x86_64`, else `orbit-gateway-<sha>-linux-x86_64`
       alt Binary or checksum missing
         %% outcome: not-ready | G | 409 | gateway.release_not_ready | A published artifact is missing.
         G--xC: 409 gateway.release_not_ready
@@ -128,12 +130,20 @@ sequenceDiagram
   end
   opt Admitted Gateway release
     G->>G: Verify SHA-256 and back up SQLite
+    %%> Requirements:
+    %%> - a release lives in `/opt/<prefix>-gateway` with `<prefix>-gateway.service`, or in `/opt/<prefix>-hub` with `<prefix>-hub.service`; `<prefix>` is `ORBIT_NAME_PREFIX`, `orbit` by default
+    %%> - the running binary's path selects the serving layout; a staged pair or retained version selects its own, and a download installs into the serving one
+    %%> - a backup restores from `gateway.db` or `hub.db`, and never when it holds both
     alt Preparation or journal failure
       %% outcome: prepare-failed | G | failed | gateway.release_prepare_failed | Preparation failed before switching.
       %% outcome: invalid-journal | G | failed | gateway.release_journal_invalid | The release journal is invalid.
       G->>D: Fail and pause · gateway.release_prepare_failed · gateway.release_journal_invalid
     else Prepared
       G->>U: Switch atomically, restart and probe health
+      %%> Requirements:
+      %%> - the updater runs the launching release's binary in the unit `<prefix>-gateway-release-<operation>` or `<prefix>-hub-release-<operation>`, with `-recover` appended for its one recovery attempt
+      %%> - either service resumes an interrupted switch from the launching layout's journal
+      %%> - a Gateway refuses to start when `gateway.db` and `hub.db` compete in the folder of `ORBIT_DB`, also when the configured one does not exist yet
       alt Healthy
         %% outcome: manual-deploy | U | succeeded | verified | The requested commit serves after restart.
         %% outcome: explicit-rollback | U | succeeded | verified | The retained Gateway serves after rollback.

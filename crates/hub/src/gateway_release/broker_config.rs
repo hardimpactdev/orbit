@@ -1,6 +1,6 @@
 //! Updates the Hub host's own NATS broker auth config during a Gateway release.
 //!
-//! Runs inside the transient `release-swap` systemd unit (as root, outside `orbit-gateway.service`'s
+//! Runs inside the transient `release-swap` systemd unit (as root, outside the Hub unit's
 //! cgroup and mount sandbox) using the new release binary's `nats-config` renderer, before the
 //! Gateway symlink flips or the new Hub starts.
 //!

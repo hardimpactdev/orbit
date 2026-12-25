@@ -271,6 +271,31 @@ async fn never_overwrites_a_database_or_its_wal_or_shm() {
 }
 
 #[tokio::test]
+async fn restores_under_either_database_name_but_never_beside_the_other() {
+    let [gateway, hub] = orbit_hub_core::state::DATABASE_NAMES;
+    for (name, other) in [(gateway, hub), (hub, gateway)] {
+        let (bucket, _) = bucket_with(1, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join(name);
+        let args = args("latest", &database, None);
+        fs::write(dir.path().join(other), b"keep me").unwrap();
+        let err = restore(&bucket, &args, &HostIdentity::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("compete"), "{err}");
+        assert_eq!(entries(dir.path()), [other]);
+        assert!(bucket.reads().is_empty(), "refused before reading anything");
+
+        fs::remove_file(dir.path().join(other)).unwrap();
+        restore(&bucket, &args, &HostIdentity::default())
+            .await
+            .unwrap();
+        assert_eq!(entries(dir.path()), [name]);
+    }
+}
+
+#[tokio::test]
 async fn never_falls_back_from_latest_to_previous() {
     let (bucket, _) = bucket_with(2, None).await;
     bucket.remove(LATEST_KEY);

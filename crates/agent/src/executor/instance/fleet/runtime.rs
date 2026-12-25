@@ -692,7 +692,7 @@ fn runtime_releases(out: &str, binaries: &[BinaryNames]) -> Result<Vec<String>, 
         serde_json::from_str(line).map_err(|_| "the planner's releases are not a list")?;
     Ok(releases
         .into_iter()
-        .filter(|r| binaries.iter().any(|b| b.release_token == r))
+        .filter(|r| binaries.iter().any(|b| b.released_as(r)))
         .collect())
 }
 
@@ -803,14 +803,18 @@ fn check_staged(
     .map_err(|e| format!("the staged build does not verify: {e}"))
 }
 
-/// `$1` staged file, `$2` SHA-256, `$3` commit, `$4` `target/release`, `$5` executable name.
+/// `$1` staged file, `$2` SHA-256, `$3` commit, `$4` `target/release`, `$5` executable name. The Gateway may name itself
+/// `orbit-hub` or `orbit-gateway`, whatever name it was published or is installed under.
 pub(super) const CHECK_GATEWAY: &str = r#"set -eu
 [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "SHA-256 changed in the container" >&2; exit 1; }
 runuser -u agent -- mkdir -p "$4"
 new="$4/.$5.published"
 install -o agent -g "$(id -g agent)" -m 0755 "$1" "$new"
 version=$(runuser -u agent -- "$new" --version)
-[ "$version" = "$5 $3" ] || { echo "it names itself '$version'" >&2; rm -f "$new"; exit 1; }
+case "$version" in
+  "orbit-hub $3" | "orbit-gateway $3") ;;
+  *) echo "it names itself '$version'" >&2; rm -f "$new"; exit 1 ;;
+esac
 "#;
 
 pub(super) const CHECK_AGENT: &str = r#"set -eu
@@ -1211,6 +1215,8 @@ systemctl() {{
             build_command(&[names]),
             format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p build-package")
         );
+        let renamed = runtime_releases(r#"releases=["renamed-file"]"#, &[names]).unwrap();
+        assert!(names.changed_in(&renamed));
         let plan = r#"releases=["build-package","planner-token","installed-bin","published-file"]"#;
         let changed = runtime_releases(plan, &[names]).unwrap();
         assert_eq!(changed, ["planner-token"]);
@@ -1230,6 +1236,50 @@ systemctl() {{
             [(format!("/stage/{asset}"), "installed-bin".into())]
         );
         assert_eq!(sh.installed, [format!("{RELEASE}/installed-bin")]);
+    }
+
+    /// Runs [`CHECK_GATEWAY`] for real, with only the calls that need root or an `agent` user replaced.
+    #[test]
+    fn a_staged_gateway_may_name_itself_hub_or_gateway_at_its_commit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let stubs = dir.path().join("stubs");
+        std::fs::create_dir(&stubs).unwrap();
+        script(&stubs.join("runuser"), r#"shift 3; exec "$@""#);
+        script(&stubs.join("id"), "echo agent");
+        script(&stubs.join("install"), r#"shift 6; cp -p "$1" "$2""#);
+        let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
+        let release = dir.path().join("release");
+        let staged = dir.path().join("staged");
+        let published = release.join(".orbit-gateway.published");
+        for (version, accepted) in [
+            (format!("orbit-hub {COMMIT}"), true),
+            (format!("orbit-gateway {COMMIT}"), true),
+            (format!("orbit-agent {COMMIT}"), false),
+            (format!("orbit-hub {OLD}"), false),
+            (format!("orbit-hub {COMMIT} dirty"), false),
+        ] {
+            script(&staged, &format!("echo {version}"));
+            let digest = format!("{:x}", {
+                use sha2::Digest as _;
+                sha2::Sha256::digest(std::fs::read(&staged).unwrap())
+            });
+            let out = std::process::Command::new("sh")
+                .env("PATH", &path)
+                .args(["-c", CHECK_GATEWAY, "sh"])
+                .arg(&staged)
+                .args([&digest, COMMIT])
+                .arg(&release)
+                .arg("orbit-gateway")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), accepted, "{version}: {out:?}");
+            assert_eq!(published.exists(), accepted, "{version}");
+        }
     }
 
     #[test]

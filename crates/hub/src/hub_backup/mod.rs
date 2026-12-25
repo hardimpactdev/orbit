@@ -266,7 +266,7 @@ async fn checked_snapshot(work_parent: &Path) -> Result<Zeroizing<Vec<u8>>, Back
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(work_parent)
         .map_err(|err| snapshot_err(&err))?;
-    let copy = stage.path().join("gateway.db");
+    let copy = stage.path().join(crate::gateway_release::backup::DATABASE);
     crate::gateway_release::backup::vacuum(&copy)
         .await
         .map_err(|err| snapshot_err(&err))?;
