@@ -331,7 +331,7 @@ async fn handle_station_proof(
         )
     })?;
 
-    // 2. Host check (GatewayHosts / anti-DNS-rebinding) and unconditional browser refusal.
+    // 2. Host check (HubHosts / anti-DNS-rebinding) and unconditional browser refusal.
     let forwarded = parts
         .extensions
         .get::<access::TrustedProxyForwarded>()

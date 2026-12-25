@@ -681,12 +681,13 @@ pub async fn get_role(node: &str, role: &str) -> Result<Option<Role>> {
 /// Counts every non-`failed` role (including `active`, in-flight `pending`, and `removing`) and
 /// any role on a node that has checked in (`Node::has_checked_in`), so a `failed` role left by a
 /// failed enrollment on a node that never checked in does not block the fleet. `nats` counts every
-/// row: the `node_roles_single_nats` index ([`broker::NATS_SINGLETON_INDEX`]) keeps one at most.
+/// row: the `node_roles_single_nats` index ([`broker::NATS_SINGLETON_INDEX`]) keeps one at most. The Hub's role counts
+/// under either of its names ([`orbit_proto::other_hub_role_name`]).
 pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<String>> {
     sql("SELECT r.node
          FROM node_roles r
          JOIN nodes n ON n.name = r.node
-         WHERE r.role = ?1
+         WHERE r.role IN (?1, ?3)
            AND r.node != ?2
            AND (
              r.status != 'failed'
@@ -698,6 +699,7 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
          LIMIT 1")?
     .bind(role)
     .bind(exclude_node)
+    .bind(orbit_proto::other_hub_role_name(role).unwrap_or(role))
     .scalar::<String>()
     .await
 }
@@ -787,7 +789,8 @@ pub async fn has_running_gateway_release() -> Result<bool> {
     .is_some())
 }
 
-/// Inserts the role or updates its status. A no-op when the node is gone.
+/// Inserts the role or updates its status. A no-op when the node is gone. The Hub's role becoming `active` under one
+/// of its names replaces the node's row under the other ([`orbit_proto::other_hub_role_name`]).
 pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
         let dns = crate::vpn_zone::role_answer(node, role);
@@ -804,6 +807,15 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
         .bind(ts(now))
         .update()
         .await?;
+        if status == "active"
+            && let Some(former) = orbit_proto::other_hub_role_name(role)
+        {
+            sql("DELETE FROM node_roles WHERE node = ?1 AND role = ?2")?
+                .bind(node)
+                .bind(former)
+                .delete()
+                .await?;
+        }
         if let Some((kind, name)) = dns
             && changed > 0
             && was_active != (status == "active")

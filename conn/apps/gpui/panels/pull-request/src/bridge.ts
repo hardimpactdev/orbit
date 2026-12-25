@@ -15,7 +15,10 @@ import type {
   WebMcpTool,
 } from "@/types";
 
-/** The Hub a panel uses when its host names none (`ConnPanelBridgeConfig.hubUrl`). */
+/**
+ * The Hub a panel uses when its host names none (`ConnPanelBridgeConfig.hubUrl`). Orbit hosts this page for every
+ * installed Conn, and one from before `hub.orbit` relays Hub requests only to this name. The Hub answers at both.
+ */
 export const DEFAULT_ORBIT_HUB_URL = "https://gateway.orbit";
 
 export interface SseEvent {

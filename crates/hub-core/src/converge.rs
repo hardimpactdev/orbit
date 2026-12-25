@@ -873,7 +873,7 @@ pub fn broker_health(
 }
 
 /// The private name whose resolution is the Node's active private route.
-pub const PRIVATE_ROUTE_NAME: &str = crate::vpn_zone::GATEWAY_NAME;
+pub const PRIVATE_ROUTE_NAME: &str = crate::vpn_zone::HUB_NAME;
 
 /// One DNS probe of `node`, picked from its last bucket report `report` by `pick`. Only the probe's own outcome
 /// decides the status, so a broker outage never reads as a DNS failure and the private and public probes never
@@ -913,8 +913,8 @@ fn probe_reason(probe: &DnsProbeObservation) -> Option<HealthReason> {
     }
 }
 
-/// The private (`gateway.orbit` through the private resolver) and public (a fixed name through the host resolver)
-/// DNS resolution of `node` from its last bucket report `report`, each read on its own.
+/// The private (`hub.orbit`, or `gateway.orbit` from an older agent, through the private resolver) and public (a fixed
+/// name through the host resolver) DNS resolution of `node` from its last bucket report `report`, each read on its own.
 pub fn dns_resolution_health(
     node: &db::Node,
     liveness: Liveness,
@@ -926,8 +926,9 @@ pub fn dns_resolution_health(
     }
 }
 
-/// The active private route of `node`: the destination its private DNS probe got for [`PRIVATE_ROUTE_NAME`],
-/// compared with `intended`, the address the Hub's zone answers for it ([`crate::vpn_zone::gateway_answer`]).
+/// The active private route of `node`: the destination its private DNS probe got for [`PRIVATE_ROUTE_NAME`] (an older
+/// agent still asks the Hub's older name, [`crate::vpn_zone::HUB_NAMES`], which answers alike), compared with
+/// `intended`, the address the Hub's zone answers for it ([`crate::vpn_zone::gateway_answer`]).
 /// Verified only from fresh evidence of exactly the intended address; a failed private probe leaves the route
 /// unobserved (`unknown`), since `dns_resolution.private` already reports that failure.
 pub fn private_route_health(
@@ -948,7 +949,7 @@ pub fn private_route_health(
                 .as_deref()
                 .filter(|_| probe_reason(probe).is_none())
                 .filter(|addresses| !addresses.is_empty())
-                .filter(|_| probe.name.as_deref() == Some(PRIVATE_ROUTE_NAME));
+                .filter(|_| hub_name(probe).is_some());
             let reason = match (observed, intended) {
                 (None, _) => Some(HealthReason::RouteUnobserved),
                 (Some(_), None) => Some(HealthReason::NoIntendedRoute),
@@ -965,7 +966,10 @@ pub fn private_route_health(
         status: status(reason),
         reason,
         observed_at: probe.and_then(|p| p.observed_at.clone()),
-        name: PRIVATE_ROUTE_NAME.to_owned(),
+        name: probe
+            .and_then(hub_name)
+            .unwrap_or(PRIVATE_ROUTE_NAME)
+            .to_owned(),
         resolver: probe.and_then(|p| p.resolver.clone()),
         observed: probe
             .filter(|p| p.outcome == Some(DnsProbeOutcome::Resolved))
@@ -973,6 +977,13 @@ pub fn private_route_health(
         intended: intended.map(|a| a.to_string()),
         verified: reason.is_none(),
     }
+}
+
+/// The Hub's private name `probe` asked for, if it asked for one.
+fn hub_name(probe: &DnsProbeObservation) -> Option<&'static str> {
+    crate::vpn_zone::HUB_NAMES
+        .into_iter()
+        .find(|name| probe.name.as_deref() == Some(name))
 }
 
 /// A recorded Tool and whether Orbit can use observed state to settle it.
@@ -1652,7 +1663,7 @@ pub struct Plan {
 /// Tool update that would bring a newer agent. The Gateway sends such a role only to an agent whose report lists it
 /// in `known_roles` (every agent built with the role in [`orbit_proto::ROLES`] does), or that already reports it
 /// installed.
-pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["mail-dev", "dns"];
+pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["mail-dev", "dns", orbit_proto::HUB_ROLE];
 
 /// A Tool to load and send in the node's converge order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3578,7 +3589,7 @@ mod tests {
         assert!(states.record(lost, much_later));
     }
 
-    /// A fresh private probe of `gateway.orbit` answering `addresses`, and a resolved public probe.
+    /// A fresh private probe of `hub.orbit` answering `addresses`, and a resolved public probe.
     fn dns_report(now: DateTime<Utc>, addresses: &[&str]) -> NodeState {
         use orbit_proto::state::DnsResolverSource;
         let probe =
@@ -3770,6 +3781,13 @@ mod tests {
         assert_eq!(read(&verified, Some(INTENDED)), (HealthStatus::Ok, None));
         let route = private_route_health(&node, Liveness::Online, Some(&verified), Some(INTENDED));
         assert_eq!(route.observed, Some(vec!["10.6.0.2".to_owned()]));
+        assert_eq!(route.name, "hub.orbit");
+
+        // An agent from before the Hub's name changed asks `gateway.orbit`, which the zone answers alike.
+        let mut older = verified.clone();
+        private_probe(&mut older).name = Some("gateway.orbit".into());
+        assert_eq!(read(&older, Some(INTENDED)), (HealthStatus::Ok, None));
+        let route = private_route_health(&node, Liveness::Online, Some(&older), Some(INTENDED));
         assert_eq!(route.name, "gateway.orbit");
 
         let mismatch = (HealthStatus::Failing, Some(HealthReason::RouteMismatch));

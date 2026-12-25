@@ -178,7 +178,7 @@ pub struct DnsProbeObservation {
     /// The resolver asked, as `address:port` (IPv6 in brackets), or null when none was found.
     #[serde(default)]
     pub resolver: Option<String>,
-    /// The name asked for, such as `gateway.orbit` or `example.com`.
+    /// The name asked for, such as `hub.orbit` or `example.com`.
     #[serde(default)]
     pub name: Option<String>,
     /// What the query got, or null when no query was sent.
@@ -213,7 +213,7 @@ impl DnsProbeObservation {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DnsResolutionObservation {
-    /// The private name (`gateway.orbit`) asked of the private resolver, or null before the first probe.
+    /// The private name (`hub.orbit`) asked of the private resolver, or null before the first probe.
     #[serde(default)]
     pub private: Option<DnsProbeObservation>,
     /// The public name asked of the host resolver, or null before the first probe.
@@ -278,9 +278,9 @@ pub enum HealthReason {
     /// Failing: the DNS query got no address: an error answer, no answer in time, or an unreachable resolver.
     /// `outcome` names which.
     ResolutionFailed,
-    /// Unknown: the private DNS probe got no address for `gateway.orbit`, so no private route was observed.
+    /// Unknown: the private DNS probe got no address for `hub.orbit`, so no private route was observed.
     RouteUnobserved,
-    /// Unknown: the Hub has no intended private destination for `gateway.orbit` to compare with.
+    /// Unknown: the Hub has no intended private destination for `hub.orbit` to compare with.
     NoIntendedRoute,
     /// Failing: the private destination the Node resolved differs from the one the Hub intends.
     RouteMismatch,
@@ -384,13 +384,13 @@ pub struct DnsProbeHealth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DnsResolutionHealth {
-    /// `gateway.orbit` asked of the Node's private resolver.
+    /// `hub.orbit` asked of the Node's private resolver.
     pub private: DnsProbeHealth,
     /// A fixed public name asked of the Node's host resolver.
     pub public: DnsProbeHealth,
 }
 
-/// The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read
+/// The private destination the Node's resolver gives `hub.orbit`, compared with the one the Hub intends. Read
 /// from the online node's latest private DNS probe; never claimed verified without live evidence of the intended destination alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -402,7 +402,8 @@ pub struct PrivateRouteHealth {
     /// UTC time of the private DNS probe (RFC 3339), or null without a usable observation.
     #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
     pub observed_at: Option<String>,
-    /// The private name the route is read for, `gateway.orbit`.
+    /// The private name the route is read for: `hub.orbit`, or `gateway.orbit` when that is the one the agent asked. The
+    /// Hub's zone answers both alike.
     pub name: String,
     /// The private resolver the Node selected and asked, as `address:port`, or null when unknown.
     pub resolver: Option<String>,
@@ -474,7 +475,7 @@ mod tests {
         DnsProbeObservation {
             source: Some(DnsResolverSource::PeerLink),
             resolver: Some("10.6.0.1:53".into()),
-            name: Some("gateway.orbit".into()),
+            name: Some("hub.orbit".into()),
             outcome: Some(outcome),
             addresses: (outcome == DnsProbeOutcome::Resolved).then(|| vec!["10.6.0.2".into()]),
             observed_at: Some(at.into()),

@@ -531,7 +531,9 @@ async fn serving_node_binds_authority_and_gateway_orbit_even_without_gateway_rol
         .expect("the explicit converge reaches the hub");
     let view = vpn::view(&s).await.unwrap();
     for dns in [&hub.params["dns"], &view["dns"]] {
-        assert_eq!(dns["records"]["gateway.orbit"], SERVING_IP.to_string());
+        for name in crate::vpn::zone::HUB_NAMES {
+            assert_eq!(dns["records"][name], SERVING_IP.to_string(), "{name}");
+        }
         assert_eq!(dns["records"]["a-gw.orbit"], "10.44.0.2");
     }
 
@@ -547,7 +549,9 @@ async fn serving_node_binds_authority_and_gateway_orbit_even_without_gateway_rol
     );
     assert!(!access::has_gateway_authority(&unset, "a-gw").await.unwrap());
     let view = vpn::view(&unset).await.unwrap();
-    assert_eq!(view["dns"]["records"]["gateway.orbit"], Value::Null);
+    for name in crate::vpn::zone::HUB_NAMES {
+        assert_eq!(view["dns"]["records"][name], Value::Null, "{name}");
+    }
     assert_eq!(view["dns"]["records"]["a-gw.orbit"], "10.44.0.2");
 
     // An agentless serving host without a node record answers from `ORBIT_SERVING_ADDRESS`.
@@ -765,7 +769,9 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
         // Role-derived application Reverb record points to `services`, distinct from serving host and VPN hub.
         assert_eq!(dns["records"]["reverb.orbit"], "10.44.0.20");
         // The roleless, agentless serving host alone answers `gateway.orbit`, distinct from the VPN hub.
-        assert_eq!(dns["records"]["gateway.orbit"], SERVING_IP.to_string());
+        for name in crate::vpn::zone::HUB_NAMES {
+            assert_eq!(dns["records"][name], SERVING_IP.to_string(), "{name}");
+        }
 
         // Cluster members receive the Router's WireGuard address (10.44.0.20) with no LAN override.
         assert_eq!(dns["requesters"]["10.44.0.7"], SERVING_NODE);

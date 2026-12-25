@@ -97,12 +97,12 @@ Paths in this section are relative to the repository root. Station paths start a
 ### 7D-8c: Saved Gateway address file
 
 - **Owner:** Conn Server (`conn-server`, `orbit_link.rs`).
-- **Definition sites:** `…/conn-server/src/orbit_link.rs:32` (`GATEWAY_FILE`, `orbit-gateway-url`) and `:587` (`configured_gateway`, which prefers `ORBIT_GATEWAY_URL`).
-- **Surviving callers:** `configured_gateway` reads the file on every start. Nothing writes it since `2B-7`.
-- **Replacement proof:** `orbit_link::tests::the_configured_gateway_is_the_override_then_the_saved_address` and `a_gateway_saved_by_an_earlier_link_is_still_read`.
-- **Known losses:** none while the file is read.
-- **Stored data and rollback:** one address per Station state directory. A Station linked before `2B-7` finds its Gateway only through this file unless `ORBIT_GATEWAY_URL` is set.
-- **Disposition:** **retain** the file and the read.
+- **State:** retired. The Hub answers at `https://hub.orbit` for every node, so Conn Server no longer reads `orbit-gateway-url`. Its address is `ORBIT_HUB_URL`, else `ORBIT_GATEWAY_URL`, else `https://hub.orbit`.
+- **Surviving callers:** none. Nothing has written the file since `2B-7`.
+- **Replacement proof:** `orbit_link::tests::the_configured_hub_is_the_newer_setting_then_the_older_one` and `startup_prints_no_pairing_url_and_keeps_an_old_link_file`.
+- **Known losses:** a Station whose saved file names another address than the fleet's Hub needs `ORBIT_HUB_URL` set.
+- **Stored data and rollback:** the file stays on disk unread, so an earlier release finds its address again.
+- **Disposition:** the read is removed. **retain** the file.
 
 ### 7D-8d: Filing ids from older Commanders
 
@@ -153,7 +153,7 @@ Paths in this section are relative to the repository root. Station paths start a
 | `attention_outbox`, `attention_sent` | `…/conn-engine/src/attention.rs:28-50`; compaction `retention.rs:421-422` | Kept byte for byte, copied verbatim | **retain** |
 | `peer-links.json` and its secret | `…/conn-server/src/peers.rs:5` | Unread and unchanged | **retain** |
 | `pairing_links` | `…/conn-app-db/database/migrations/2026_12_01_000006_create_auth_tables.rs:34`; `…/conn-server/src/auth.rs:1622` | Active | **retain** |
-| `orbit-gateway-url` | `…/conn-server/src/orbit_link.rs:32`, `:587` | Read at start | **retain** |
+| `orbit-gateway-url` | none | Unread and unchanged | **retain** |
 | `projects`, `scratch_project`, `receipts` | `…/conn-engine/src/store/schema.rs:91`, `:122`, `:126` | Active engine tables. Filings live in the Hub, and no local filing is backfilled into the Hub. | **retain** |
 
 ### Hub tables

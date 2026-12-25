@@ -2700,6 +2700,10 @@ mod tests {
                     .status,
                 "failed"
             );
+            // The Hub's role is one singleton under two names: free it for the other name's round.
+            for name in [&first, &second] {
+                db::delete_role(name, singleton).await.unwrap();
+            }
         }
     }
 

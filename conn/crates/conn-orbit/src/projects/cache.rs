@@ -79,6 +79,15 @@ impl CacheScope {
         }
         format!("{FILE_PREFIX}{hash:016x}{FILE_SUFFIX}")
     }
+
+    /// The scope a build from before the Hub's name changed kept this one under
+    /// ([`crate::hub_identity::current_scope`]).
+    fn legacy(&self) -> Option<Self> {
+        Some(Self {
+            hub_identity: crate::hub_identity::legacy_scope(&self.hub_identity)?,
+            account_identity: self.account_identity.clone(),
+        })
+    }
 }
 
 /// Why the cache refused a read or write.
@@ -273,7 +282,7 @@ impl ProjectIdentityCache {
 
     /// The confirmed scope's entry: the active one, else the one on disk. A missing, corrupt,
     /// other-version or other-scope file reads as `None`; a corrupt or other-version file is
-    /// deleted.
+    /// deleted. A file kept under the Hub's older name is read until a live read replaces it.
     ///
     /// # Errors
     /// [`ProjectCacheError::Unconfirmed`] until both identities are confirmed.
@@ -285,7 +294,8 @@ impl ProjectIdentityCache {
         let Some(dir) = &self.dir else {
             return Ok(None);
         };
-        let Some(snapshot) = read_file(&dir.join(scope.file_name()), &scope) else {
+        let read = |scope: &CacheScope| read_file(&dir.join(scope.file_name()), scope);
+        let Some(snapshot) = read(&scope).or_else(|| read(&scope.legacy()?)) else {
             return Ok(None);
         };
         let entry = Arc::new(CachedProjectIdentity {
@@ -321,6 +331,7 @@ impl ProjectIdentityCache {
         self.active = Some(Arc::clone(&entry));
         if let Some(dir) = &self.dir {
             write_file(dir, &entry.scope, &entry.snapshot)
+                .and_then(|()| remove_legacy(dir, &entry.scope))
                 .map_err(|e| ProjectCacheError::Io(e.to_string()))?;
         }
         Ok(entry)
@@ -339,6 +350,7 @@ impl ProjectIdentityCache {
         self.active = None;
         if let Some(dir) = &self.dir {
             remove_if_present(&dir.join(ticket.scope.file_name()))
+                .and_then(|()| remove_legacy(dir, &ticket.scope))
                 .map_err(|e| ProjectCacheError::Io(e.to_string()))?;
         }
         Ok(())
@@ -402,6 +414,13 @@ fn write_file(
         let _ = fs::remove_file(&tmp);
     }
     written
+}
+
+/// Removes the file `scope` had under the Hub's older name, so no older snapshot outlives a newer one or a revocation.
+fn remove_legacy(dir: &Path, scope: &CacheScope) -> std::io::Result<()> {
+    scope.legacy().map_or(Ok(()), |legacy| {
+        remove_if_present(&dir.join(legacy.file_name()))
+    })
 }
 
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -753,6 +772,43 @@ mod tests {
     }
 
     #[test]
+    fn a_file_kept_under_the_hubs_older_name_is_shown_then_replaced_or_revoked() {
+        const OLD: &str = "https://gateway.orbit#fleet-ca=ab";
+        const NEW: &str = "https://hub.orbit#fleet-ca=ab";
+        let snap = snapshot(json!([acme(Value::Null)]), json!([filing("t1", 7)]));
+        let stored = || {
+            let dir = scratch();
+            let mut older = confirmed(dir.path(), OLD, "nick");
+            let ticket = older.ticket().expect("ticket");
+            older.record(&ticket, Arc::clone(&snap)).expect("record");
+            dir
+        };
+
+        let dir = stored();
+        let mut cache = confirmed(dir.path(), NEW, "nick");
+        let entry = cache
+            .hydrate()
+            .expect("ok")
+            .expect("kept under the older name");
+        assert_eq!(entry.snapshot, snap);
+        assert_eq!(entry.scope.hub_identity, NEW);
+        let ticket = cache.ticket().expect("ticket");
+        cache.record(&ticket, Arc::clone(&snap)).expect("record");
+        assert_eq!(cache_files(dir.path()), [ticket.scope().file_name()]);
+
+        let dir = stored();
+        let mut cache = confirmed(dir.path(), NEW, "nick");
+        let ticket = cache.ticket().expect("ticket");
+        cache.revoke(&ticket).expect("revoke");
+        assert!(cache_files(dir.path()).is_empty());
+
+        // Another Fleet Root behind the same name is another Hub.
+        let dir = stored();
+        let mut cache = confirmed(dir.path(), "https://hub.orbit#fleet-ca=cd", "nick");
+        assert_eq!(cache.hydrate(), Ok(None));
+    }
+
+    #[test]
     fn a_file_recording_another_scope_is_never_shown() {
         let dir = scratch();
         let mut cache = confirmed(dir.path(), "hub-1", "user-1");
@@ -888,7 +944,7 @@ mod tests {
     #[test]
     fn the_file_holds_display_data_and_no_session() {
         let dir = scratch();
-        let mut cache = confirmed(dir.path(), "https://gateway.orbit/#node-3", "subject-42");
+        let mut cache = confirmed(dir.path(), "https://hub.orbit/#node-3", "subject-42");
         let ticket = cache.ticket().expect("ticket");
         cache
             .record(

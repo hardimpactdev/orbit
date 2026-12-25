@@ -110,7 +110,7 @@ A **role** is a named responsibility assigned to a node. A single machine can ho
 
 | Role | What it provides |
 | --- | --- |
-| `gateway` | Marks the node running the Orbit Gateway control plane. Installs no extra node software. |
+| `hub` | Marks the node running the Orbit Hub control plane. Installs no extra node software. `gateway` is another name for the same role. |
 | `app-dev` | Hosts isolated development [Instances](/concepts/projects-and-instances). Prepares the container host (Incus ZFS child-dataset pool `<zfs_parent_dataset>/<pool>` on real nodes or tagged btrfs pool on nested nodes, ZFS ARC cap, per-node restricted project, `orbitinst0` bridge, IPv4/MAC NIC filtering behind the default-reject guard ACL, standalone `orbit-proxy.service` egress proxy, and stock image), Caddy web proxy (with loopback HTTP forwarding when `caddy_http_port` is not `80`), and the shared development runtime (FrankenPHP, static PHP, Composer, Node.js, and Vite+). Removing `app-dev` deletes only role-owned pools (`user.orbit.instance-host=true`), never an operator-created pool. |
 | `app-prod` | Hosts production [Instances](/concepts/production-instances). Prepares the release container host (restricted `orbit-releases` project, storage pool with ZFS ARC cap on ZFS pools, bridge, `orbit-proxy.service` egress proxy, IPv4/MAC NIC filtering behind the default-reject guard ACL), the web proxy, and the shared production PHP runtime. |
 | `database` | Runs managed [database servers](/concepts/databases) on the node. |
@@ -147,18 +147,19 @@ Conflicting roles cannot share a node. Every recorded role status (`active`, `pe
 
 | Role | Never shares a node with |
 | --- | --- |
-| `gateway` | `app-dev`, `app-prod`, `database`, `ingress` |
-| `ingress` | `gateway`, `app-dev`, `database` |
+| `hub` or `gateway` | `app-dev`, `app-prod`, `database`, `ingress` |
+| `ingress` | `hub`, `gateway`, `app-dev`, `database` |
 | `vpn` | `database` |
-| `app-dev` | `gateway`, `ingress`, `app-prod` |
-| `app-prod` | `gateway`, `app-dev` |
-| `database` | `gateway`, `vpn`, `ingress` |
+| `app-dev` | `hub`, `gateway`, `ingress`, `app-prod` |
+| `app-prod` | `hub`, `gateway`, `app-dev` |
+| `database` | `hub`, `gateway`, `vpn`, `ingress` |
 
 `websocket`, `mail-dev` and `nats` may share a node with any role.
 
 Additional admission rules protect fleet-wide invariants and serialize changes per node:
 
-- **Singleton roles.** `gateway`, `vpn`, `websocket`, `mail-dev`, and `nats` are singleton roles held by at most one node in the fleet at a time, in any status (not counting a `failed` role on a node that never checked in). Requesting one already held by another node returns `422 validation.failed` on [`node:role:add`](/api/node/role-add) or `422 node.role_conflict` on [`node:add`](/api/node/add). [`node:converge`](/api/node/converge) also refuses to activate a singleton role on a second node (`422 node.role_conflict`).
+- **Two names for the Hub's role.** `hub` and `gateway` name one role, so a node holds it under one name and no second node can hold it under the other. Adding the other name with [`node:role:add`](/api/node/role-add) renames the role on its node without installing, removing or restarting anything.
+- **Singleton roles.** `hub` (or `gateway`), `vpn`, `websocket`, `mail-dev`, and `nats` are singleton roles held by at most one node in the fleet at a time, in any status (not counting a `failed` role on a node that never checked in). Requesting one already held by another node returns `422 validation.failed` on [`node:role:add`](/api/node/role-add) or `422 node.role_conflict` on [`node:add`](/api/node/add). [`node:converge`](/api/node/converge) also refuses to activate a singleton role on a second node (`422 node.role_conflict`).
 - **Protected roles.** `vpn` and `nats` are protected after enrollment. They are given at [`node:add`](/api/node/add) and can never be added, removed, or relocated later through [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), or [`node:role:relocate`](/api/node/role-relocate) (`422 validation.failed`, `"Role [<role>] is protected from generic mutation."`). `nats` moves only through dedicated broker adoption and relocation, which is not built yet.
 - **One node Operation per node.** Only one node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, or `node.converge`) runs per node at a time. A competing request returns `409 operation.target_busy` ("Another Operation owns this target."). The claim survives a Gateway stop and start. [`node:converge`](/api/node/converge) returns `409 node.busy` only for a role left `pending` or `removing` with no Operation running for it.
 - **Relocation requirements.** [`node:role:relocate`](/api/node/role-relocate) holds both the source and target nodes (`409 operation.target_busy` if either is held) and requires the source node's role to be `active` (`422 validation.failed` otherwise).

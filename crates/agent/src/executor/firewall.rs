@@ -188,12 +188,12 @@ pub fn host_policy_for(
         }
     }
     let mut role_ports = Vec::new();
-    // `gateway` keeps the broker transport ports until the broker cutover (`broker_external`), after which the `nats`
+    // The Hub's role keeps the broker transport ports until the broker cutover (`broker_external`), after which the `nats`
     // node owns the agent and WebSocket ports. A node holding both opens each port once.
     let mut transport = BTreeSet::new();
     for installed in installed_roles {
         match installed.as_str() {
-            role @ ("gateway" | "nats") => {
+            role @ ("hub" | "gateway" | "nats") => {
                 let broker = role == "nats" || !ports.broker_external;
                 for (label, port) in [
                     ("nats", Some(ports.nats)),
@@ -2177,6 +2177,11 @@ pub(crate) mod tests {
             broker_external: true,
             ..test_ports()
         };
+        assert_eq!(labels(cut_over), [("nats".to_owned(), 4252)]);
+        // The role under its newer name opens the same ports.
+        fs::remove_file(Path::new(&settings.role_marks()).join("gateway")).unwrap();
+        mark("hub");
+        assert_eq!(labels(test_ports()), all);
         assert_eq!(labels(cut_over), [("nats".to_owned(), 4252)]);
         // The `nats` node itself keeps every broker port.
         mark("nats");

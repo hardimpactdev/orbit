@@ -310,20 +310,20 @@ pub fn protected(
     {
         out.push(entry("wireguard", None, port.get(), "udp"));
     }
-    // Broker transport ports already protected on this node. `gateway` keeps its broker agent and WebSocket ports
-    // until the broker cutover (`broker_external`), so a node holding both `gateway` and `nats` protects each port once.
+    // Broker transport ports already protected on this node. The Hub's role keeps its broker agent and WebSocket ports
+    // until the broker cutover (`broker_external`), so a node holding both it and `nats` protects each port once.
     let mut transport = std::collections::BTreeSet::new();
     for role in roles {
         let role = role.as_str();
         let tcp = |name, port| entry(name, Some(role), port, "tcp");
         if matches!(
             role,
-            "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket" | "mail-dev"
+            "hub" | "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket" | "mail-dev"
         ) {
             out.extend([tcp("http", ports.http), tcp("https", ports.https)]);
         }
         match role {
-            "gateway" => {
+            "hub" | "gateway" => {
                 for (name, port) in [
                     ("nats", Some(gateway.nats)),
                     ("gateway-api", NonZeroU16::new(gateway.api)),
@@ -901,6 +901,14 @@ mod tests {
                 Some("gateway")
             );
         }
+        // The role under its newer name protects the same ports.
+        let ports_of = |role: &str| {
+            protected(&[role.to_owned()], gateway, NodePorts::default(), &[])
+                .into_iter()
+                .map(|entry| (entry.name, entry.port, entry.protocol))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ports_of("hub"), ports_of("gateway"));
         // The node's SSH port from node:add and live Caddy ports from nodes.settings.
         let settings = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),

@@ -6,7 +6,7 @@ use super::{
 use crate::{AppState, bootstrap::Target, db};
 use chrono::{DateTime, Utc};
 use orbit_hub_core::development_mail;
-use orbit_proto::{ROLES, action};
+use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE, ROLES, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -371,7 +371,8 @@ enum RoleDispatch {
 /// when it serves sites, [`crate::pki::for_roles`];
 /// for `websocket`, also configures the Instance listener;
 /// for a role that makes the Instance bridge, also binds the node's services to it ([`rebind_bridge`])),
-/// then records the role `active` on success or `failed` if any step fails.
+/// then records the role `active` on success or `failed` if any step fails. The Hub's role under its other name is a
+/// rename: `active` replaces the row it had, and a failure leaves that row as it was.
 async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDispatch) -> JobResult {
     let outcome: JobResult = async {
         if matches!(dispatch, RoleDispatch::RequireOnline) {
@@ -399,10 +400,21 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
         Ok(out)
     }
     .await;
-    let status = if outcome.is_ok() { "active" } else { "failed" };
-    db::set_role(node, role, status, Utc::now())
-        .await
-        .map_err(db_err)?;
+    let renamed = match orbit_proto::other_hub_role_name(role) {
+        Some(former) => db::get_role(node, former)
+            .await
+            .map_err(db_err)?
+            .is_some_and(|held| held.status == "active"),
+        None => false,
+    };
+    if outcome.is_err() && renamed {
+        db::delete_role(node, role).await.map_err(db_err)?;
+    } else {
+        let status = if outcome.is_ok() { "active" } else { "failed" };
+        db::set_role(node, role, status, Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
     if outcome.is_ok() && role == "app-dev" {
         orbit_hub_core::extensions::reconcile_enabled_runtimes().await;
     }
@@ -647,8 +659,8 @@ pub async fn role_remove(
 /// The `node.remove` step a resumed `node.remove` skips once the agent has answered.
 const NODE_REMOVE_STEP: &str = "node.remove";
 
-/// Roles protected from node removal on checked-in nodes (`gateway`, `vpn` and its `dns`).
-const PROTECTED_NODE_ROLES: &[&str] = &["gateway", "vpn", "dns"];
+/// Roles protected from node removal on checked-in nodes (the Hub's role under either name, `vpn` and its `dns`).
+const PROTECTED_NODE_ROLES: &[&str] = &[HUB_ROLE, LEGACY_HUB_ROLE, "vpn", "dns"];
 
 fn role_remove_step(role: &str) -> String {
     format!("role.remove.{role}")

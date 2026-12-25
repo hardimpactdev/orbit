@@ -1574,7 +1574,7 @@ mod tests {
             assert!(request.query.is_empty());
             assert!(
                 crate::gateway::resolve_root_url_with_base(
-                    &url::Url::parse("https://gateway.orbit").expect("url"),
+                    &url::Url::parse("https://hub.orbit").expect("url"),
                     request
                 )
                 .is_some()
@@ -1640,11 +1640,11 @@ mod tests {
             })
         );
         let url = crate::gateway::resolve_root_url_with_base(
-            &url::Url::parse("https://gateway.orbit").expect("url"),
+            &url::Url::parse("https://hub.orbit").expect("url"),
             request,
         )
         .expect("allowed");
-        assert_eq!(url.as_str(), "https://gateway.orbit/api/v1/projects/acme");
+        assert_eq!(url.as_str(), "https://hub.orbit/api/v1/projects/acme");
     }
 
     #[tokio::test]
@@ -1818,7 +1818,7 @@ mod tests {
 
     #[test]
     fn projects_icon_write_is_the_only_project_patch_the_allowlist_admits() {
-        let base = url::Url::parse("https://gateway.orbit").expect("url");
+        let base = url::Url::parse("https://hub.orbit").expect("url");
         let request = project_icon_request("acme", None, Some(0)).expect("request");
         assert!(crate::gateway::checked_url_with_base(&base, &request).is_ok());
         for denied in [

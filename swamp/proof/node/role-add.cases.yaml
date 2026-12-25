@@ -53,6 +53,24 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: hub-role-refused-under-both-names
+    batch: standing-fixture
+    covers: [refused, validation]
+    summary: The Hub's role is known as `hub` and as `gateway`, and a node that hosts Instances is refused both alike.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-prod/roles
+          body: {role: hub}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes/app-prod/roles
+          body: {role: gateway}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: role-add-installs-and-activates
     batch: enrolled-nodes
     exclusive: true

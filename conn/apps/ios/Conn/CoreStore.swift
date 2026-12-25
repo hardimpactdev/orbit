@@ -315,7 +315,7 @@ final class CoreStore {
     /// Why the saved session could not reconnect, in the session's own words: the Hub's TLS
     /// error, its HTTP status, a hold or a refusal, not only "unreachable".
     var savedConnectionFailure: String {
-        let fallback = "Check that https://gateway.orbit is available, then try again."
+        let fallback = "Check that https://hub.orbit is available, then try again."
         var reported: [String?] = []
         switch state?.phase {
         case let .failed(message, detail, _)?: reported = [message, detail]

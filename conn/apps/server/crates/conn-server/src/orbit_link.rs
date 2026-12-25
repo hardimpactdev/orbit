@@ -14,7 +14,7 @@
 //! `rustls-platform-verifier` (including Orbit's root CA) and never follows redirects
 //! (`Policy::none()`).
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use conn_hub_api::held_session::{
     self, HeldSessionFlow, HoldError, HoldTarget, Mismatch, Stage, Step,
@@ -30,14 +30,11 @@ use crate::{
     },
 };
 
-pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.orbit";
+pub const DEFAULT_HUB_URL: &str = "https://hub.orbit";
 /// Overrides the Gateway address, ahead of [`GATEWAY_VAR`].
 pub const HUB_VAR: &str = "ORBIT_HUB_URL";
 /// The older name of [`HUB_VAR`], still read.
 pub const GATEWAY_VAR: &str = "ORBIT_GATEWAY_URL";
-/// The state file that holds the Gateway address an earlier link saved. Nothing writes it
-/// now; a file already there is still read and never rewritten or deleted.
-pub const GATEWAY_FILE: &str = "orbit-gateway-url";
 const REQUEST_TIMEOUT_SECONDS: u64 = 60;
 /// The largest Gateway text answer read.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -548,8 +545,7 @@ fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
 pub struct OrbitAccess {
     pub(crate) gateway: Gateway,
     /// Orbit is known to serve this server from the start: `ORBIT_HUB_URL` or
-    /// `ORBIT_GATEWAY_URL`, the Gateway address an earlier link saved in the state folder, or a
-    /// test. Otherwise Orbit counts once it has registered this server
+    /// `ORBIT_GATEWAY_URL`, or a test. Otherwise Orbit counts once it has registered this server
     /// ([`crate::auth::AuthStore::orbit_registered`]).
     pub(crate) configured: bool,
 }
@@ -563,15 +559,18 @@ impl OrbitAccess {
         }
     }
 
-    /// The Gateway of the server in `state_dir`: the override, else the address an earlier
-    /// link saved in the state folder, else `https://gateway.orbit`. Each must be https (plain
+    /// The Hub of this server: the override, else [`DEFAULT_HUB_URL`]. Each must be https (plain
     /// http only to this machine). Requests trust the system CA bundle; there is no custom CA
-    /// file or flag. Blocking: it reads a state file.
-    pub fn for_server(state_dir: &Path) -> Result<Self, String> {
-        let configured = configured_gateway(state_dir);
+    /// file or flag.
+    pub fn for_server() -> Result<Self, String> {
+        Self::at(configured_gateway())
+    }
+
+    /// The Hub at `configured`, else [`DEFAULT_HUB_URL`].
+    fn at(configured: Option<String>) -> Result<Self, String> {
         let url = configured
             .clone()
-            .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
+            .unwrap_or_else(|| DEFAULT_HUB_URL.to_owned());
         Ok(Self {
             gateway: Gateway::new(held_transport(&url)?),
             configured: configured.is_some(),
@@ -585,18 +584,16 @@ fn url_of(value: Option<&str>) -> Option<String> {
     (value.starts_with("https://") || value.starts_with("http://")).then(|| value.to_owned())
 }
 
-/// The first of `candidates` that is an address: [`HUB_VAR`], [`GATEWAY_VAR`], then the saved
-/// state file.
-fn pick_configured(candidates: [Option<&str>; 3]) -> Option<String> {
+/// The first of `candidates` that is an address: [`HUB_VAR`], then [`GATEWAY_VAR`].
+fn pick_configured(candidates: [Option<&str>; 2]) -> Option<String> {
     candidates.into_iter().find_map(url_of)
 }
 
-/// The Gateway address set for this server, by [`HUB_VAR`], [`GATEWAY_VAR`] or
-/// [`GATEWAY_FILE`]; `None` when none names one. Blocking: it reads a state file.
-pub(crate) fn configured_gateway(state_dir: &Path) -> Option<String> {
-    let from_file = std::fs::read_to_string(state_dir.join(GATEWAY_FILE)).ok();
+/// The Hub address set for this server, by [`HUB_VAR`] or [`GATEWAY_VAR`]; `None` when neither
+/// names one.
+pub(crate) fn configured_gateway() -> Option<String> {
     let [hub, gateway] = [HUB_VAR, GATEWAY_VAR].map(|name| std::env::var(name).ok());
-    pick_configured([hub.as_deref(), gateway.as_deref(), from_file.as_deref()])
+    pick_configured([hub.as_deref(), gateway.as_deref()])
 }
 
 /// One Hub request with an optional JSON body or binary upload and `Idempotency-Key`: a
@@ -900,20 +897,20 @@ impl HubAnnotationClient {
         Self { transport }
     }
 
-    /// The client for the server in `state_dir`. With [`SERVICES_URL_VAR`] set, every call goes
+    /// The client for this server. With [`SERVICES_URL_VAR`] set, every call goes
     /// through that services door with [`MODEL_KEY_VAR`] as its bearer, and a bad door is an
-    /// error, never the Gateway. Otherwise the configured Gateway, else
-    /// `https://gateway.orbit`. Blocking: it reads a state file.
-    pub(crate) fn for_server(state_dir: &Path) -> Result<Self, String> {
+    /// error, never the Gateway. Otherwise the configured Hub, else
+    /// [`DEFAULT_HUB_URL`].
+    pub(crate) fn for_server() -> Result<Self, String> {
         // A value that is not UTF-8 counts as set and invalid, so it never means "unset".
         let services_url =
             std::env::var_os(SERVICES_URL_VAR).map(|url| url.into_string().unwrap_or_default());
         let model_key = std::env::var(MODEL_KEY_VAR).ok();
         let transport = match services_url {
             Some(url) => services_door_transport(&url, model_key.as_deref())?,
-            None => hub_transport(
-                &configured_gateway(state_dir).unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned()),
-            )?,
+            None => {
+                hub_transport(&configured_gateway().unwrap_or_else(|| DEFAULT_HUB_URL.to_owned()))?
+            }
         };
         Ok(Self::new(transport))
     }
@@ -1367,9 +1364,9 @@ mod tests {
 
     #[test]
     fn orbit_link_hub_annotation_transport_needs_a_protected_gateway() {
-        assert!(hub_transport("https://gateway.orbit").is_ok());
+        assert!(hub_transport("https://hub.orbit").is_ok());
         assert!(hub_transport("http://127.0.0.1:8080").is_ok());
-        assert!(hub_transport("http://gateway.orbit").is_err());
+        assert!(hub_transport("http://hub.orbit").is_err());
     }
 
     const DOOR: &str = "http://192.168.64.1:8319";
@@ -1438,11 +1435,7 @@ mod tests {
     }
 
     fn direct_client(send: HttpSend) -> HubAnnotationClient {
-        HubAnnotationClient::new(hub_http_transport(
-            DEFAULT_GATEWAY_URL.to_owned(),
-            None,
-            send,
-        ))
+        HubAnnotationClient::new(hub_http_transport(DEFAULT_HUB_URL.to_owned(), None, send))
     }
 
     #[tokio::test]
@@ -1465,7 +1458,7 @@ mod tests {
             assert_eq!(request.method, Method::GET);
             assert_eq!(
                 request.url,
-                "https://gateway.orbit/api/v1/annotations/3/screenshot?environment_id=env%201&thread_id=thread%2F1"
+                "https://hub.orbit/api/v1/annotations/3/screenshot?environment_id=env%201&thread_id=thread%2F1"
             );
             assert!(request.body.is_none());
             assert_eq!(
@@ -1636,13 +1629,13 @@ mod tests {
     fn services_door_invalid_url_fails_closed() {
         for url in [
             "http://8.8.8.8:8319",
-            "http://gateway.orbit",
+            "http://hub.orbit",
             "http://localhost:8319",
             "http://127.0.0.1:8319",
             "http://169.254.1.1:8319",
             "http://[fd00::1]:8319",
             "https://192.168.64.1:8319",
-            "https://gateway.orbit",
+            "https://hub.orbit",
             "http://192.168.64.1:8319/api",
             "http://192.168.64.1:8319/?x=1",
             "http://192.168.64.1:8319/#f",
@@ -1676,7 +1669,7 @@ mod tests {
     }
 
     /// A refused or timed-out door is a Hub error after one request to the door: nothing goes
-    /// to `https://gateway.orbit` instead.
+    /// to `https://hub.orbit` instead.
     #[tokio::test]
     async fn services_door_broken_connection_fails_closed_without_fallback() {
         let failures = [
@@ -1725,7 +1718,7 @@ mod tests {
     #[tokio::test]
     async fn services_door_unset_keeps_direct_calls_unchanged() {
         let (send, seen) = recording_send(ok_data);
-        let transport = hub_http_transport(DEFAULT_GATEWAY_URL.to_owned(), None, send);
+        let transport = hub_http_transport(DEFAULT_HUB_URL.to_owned(), None, send);
         let client = HubAnnotationClient::new(transport);
         client.intake(json!({ "a": 1 }), "key-1").await.unwrap();
         let upload = HubUpload {
@@ -1735,7 +1728,7 @@ mod tests {
         let _ = client.upload_screenshot(1, OWNER, upload).await;
         client.list(OWNER, 7).await.unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen[0].url, "https://gateway.orbit/api/v1/annotations");
+        assert_eq!(seen[0].url, "https://hub.orbit/api/v1/annotations");
         assert_eq!(
             header_lines(&seen[0]),
             [
@@ -1760,11 +1753,9 @@ mod tests {
         }
         // The Gateway rule is unchanged: plain http only to this machine.
         assert!(hub_transport("http://192.168.64.1:8319").is_err());
-        assert!(hub_transport(DEFAULT_GATEWAY_URL).is_ok());
+        assert!(hub_transport(DEFAULT_HUB_URL).is_ok());
         if std::env::var_os(SERVICES_URL_VAR).is_none() {
-            let dir =
-                std::env::temp_dir().join(format!("conn-orbit-direct-{}", conn_support::uuid_v4()));
-            assert!(HubAnnotationClient::for_server(&dir).is_ok());
+            assert!(HubAnnotationClient::for_server().is_ok());
         }
     }
 
@@ -1808,10 +1799,10 @@ mod tests {
         }
     }
 
-    /// The override wins, then the address an earlier link saved; anything else names none.
+    /// `ORBIT_HUB_URL` wins over the older `ORBIT_GATEWAY_URL`; anything else names no Hub.
     #[test]
-    fn the_configured_gateway_is_the_override_then_the_saved_address() {
-        let cases = [
+    fn the_configured_hub_is_the_newer_setting_then_the_older_one() {
+        for (hub, gateway, want) in [
             (None, None, None),
             (Some(" "), Some("garbage"), None),
             (
@@ -1826,53 +1817,24 @@ mod tests {
             ),
             (
                 Some("ftp://x"),
-                Some("https://saved.orbit"),
-                Some("https://saved.orbit"),
+                Some("https://older.orbit"),
+                Some("https://older.orbit"),
             ),
-        ];
-        for (env, file, want) in cases {
+        ] {
             assert_eq!(
-                pick_configured([None, env, file]).as_deref(),
+                pick_configured([hub, gateway]).as_deref(),
                 want,
-                "env {env:?}, file {file:?}"
-            );
-            // The Hub's name takes the same values and wins over both.
-            assert_eq!(pick_configured([env, None, file]).as_deref(), want);
-            assert_eq!(
-                pick_configured([Some("https://hub.orbit/"), env, file]).as_deref(),
-                Some("https://hub.orbit")
+                "hub {hub:?}, gateway {gateway:?}"
             );
         }
-    }
-
-    /// A Gateway address saved by an earlier link is still read, and reading leaves it as is.
-    #[test]
-    fn a_gateway_saved_by_an_earlier_link_is_still_read() {
-        let dir =
-            std::env::temp_dir().join(format!("conn-orbit-saved-{}", conn_support::uuid_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(GATEWAY_FILE), "https://saved.orbit/\n").unwrap();
-        let saved = std::fs::read_to_string(dir.join(GATEWAY_FILE)).unwrap();
-        assert_eq!(
-            pick_configured([None, None, Some(&saved)]).as_deref(),
-            Some("https://saved.orbit")
+        // Without a setting the default serves, and Orbit counts only once it registered this server.
+        assert_eq!(DEFAULT_HUB_URL, "https://hub.orbit");
+        assert!(!OrbitAccess::at(None).unwrap().configured);
+        assert!(
+            OrbitAccess::at(Some("https://other.orbit".to_owned()))
+                .unwrap()
+                .configured
         );
-        if [HUB_VAR, GATEWAY_VAR]
-            .iter()
-            .all(|name| std::env::var_os(name).is_none())
-        {
-            assert_eq!(
-                configured_gateway(&dir).as_deref(),
-                Some("https://saved.orbit")
-            );
-            let access = OrbitAccess::for_server(&dir).unwrap();
-            assert!(access.configured);
-        }
-        assert_eq!(
-            std::fs::read_to_string(dir.join(GATEWAY_FILE)).unwrap(),
-            "https://saved.orbit/\n"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A held session's bearer comes back from the Gateway: only https carries it, or plain
@@ -1880,8 +1842,8 @@ mod tests {
     #[test]
     fn held_sessions_come_only_over_protected_addresses() {
         for good in [
-            "https://gateway.orbit",
-            "https://gateway.orbit/",
+            "https://hub.orbit",
+            "https://hub.orbit/",
             "http://127.0.0.1:8080",
             "http://localhost:8080",
             "http://[::1]:8080",
@@ -1890,7 +1852,7 @@ mod tests {
             assert!(held_transport(good).is_ok(), "{good}");
         }
         for bad in [
-            "http://gateway.orbit",
+            "http://hub.orbit",
             "http://10.44.0.1",
             "http://192.168.1.5:8080",
             "ftp://gateway.orbit",
@@ -1902,25 +1864,21 @@ mod tests {
         }
     }
 
-    /// A state file naming a plain-http Gateway turns Orbit off for peer links, never on.
+    /// A setting naming a plain-http Hub turns Orbit off for peer links, never on.
     #[test]
     fn a_plain_http_gateway_is_refused() {
-        let dir = std::env::temp_dir().join(format!("conn-orbit-http-{}", conn_support::uuid_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(GATEWAY_FILE), "http://gateway.example\n").unwrap();
-        let refused = OrbitAccess::for_server(&dir).unwrap_err();
+        let refused = OrbitAccess::at(Some("http://gateway.example".to_owned())).unwrap_err();
         assert!(refused.contains("neither https"), "{refused}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn held_session_polls_the_core_operation_after_acceptance() {
         use laravel::http::client::{fake, response, sequence};
 
-        const BASE: &str = "https://gateway.orbit";
-        const SESSION: &str = "https://gateway.orbit/api/v1/conn/environments/env-1/session";
+        const BASE: &str = "https://hub.orbit";
+        const SESSION: &str = "https://hub.orbit/api/v1/conn/environments/env-1/session";
         const HOLD: &str =
-            "https://gateway.orbit/api/v1/operations/0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
+            "https://hub.orbit/api/v1/operations/0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
         let app = laravel::Application::configure()
             .replace_env(laravel::config::Env::default())
             .create();
@@ -1966,16 +1924,16 @@ mod tests {
             .scope(async || {
                 let http = laravel::http::client::fake()
                     .with(
-                        "gateway.orbit/api/v1/nodes",
+                        "hub.orbit/api/v1/nodes",
                         json!({"data": [{"environment_id": "env-1", "label": "Box", "url": "https://box.orbit", "status": "registered"}]}),
                     )
                     .prevent_stray_requests();
-                let transport = http_transport("https://gateway.orbit/");
+                let transport = http_transport("https://hub.orbit/");
                 let answer = transport("GET", "/api/v1/nodes".to_owned())
                     .await
                     .expect("faked transport call");
                 http.assert_sent(|request| {
-                    request.url() == "https://gateway.orbit/api/v1/nodes"
+                    request.url() == "https://hub.orbit/api/v1/nodes"
                         && request.has_header("accept", "application/json")
                 });
                 answer

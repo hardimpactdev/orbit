@@ -16,7 +16,7 @@ use conn_orbit::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitG
 use conn_orbit::tasks::OrbitEnvironment;
 use serde_json::{Map, Value};
 
-pub use conn_orbit::gateway::DEFAULT_ORBIT_GATEWAY_URL;
+pub use conn_orbit::gateway::DEFAULT_ORBIT_HUB_URL;
 
 /// `unknown`: Orbit could not observe the runtime (container Instances, for now).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -723,7 +723,7 @@ impl std::fmt::Debug for OrbitToolClient {
 }
 
 impl OrbitToolClient {
-    /// A client for the live Gateway at [`DEFAULT_ORBIT_GATEWAY_URL`].
+    /// A client for the live Gateway at [`DEFAULT_ORBIT_HUB_URL`].
     ///
     /// # Errors
     /// [`OrbitToolError::Network`] when the shared Gateway client cannot start.

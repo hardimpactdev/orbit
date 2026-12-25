@@ -9,7 +9,7 @@
 //! trusting the OS/Orbit CA store natively, with a bounded response body. Orbit knows this
 //! machine by its WireGuard address, so a request carries no credential. The Gateway address
 //! is chosen as for the other Hub calls (`ORBIT_HUB_URL`, `ORBIT_GATEWAY_URL`,
-//! the saved address, else `https://gateway.orbit`).
+//! else `https://hub.orbit`).
 //!
 //! The Hub is asked only once Orbit serves this server: a configured Gateway address, or a
 //! live "Orbit Hub" or "Orbit Gateway" registration session. Otherwise every call fails as unavailable at
@@ -17,7 +17,6 @@
 //! label only; nothing here changes a thread.
 
 use std::{
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -91,12 +90,16 @@ impl HubFilings {
         }
     }
 
-    /// The filings of the server in `state_dir`, over HTTP. Blocking: it reads a state file.
-    pub fn for_server(state_dir: &Path, registered: Registered) -> Self {
-        let configured = crate::orbit_link::configured_gateway(state_dir);
+    /// This server's filings, over HTTP.
+    pub fn for_server(registered: Registered) -> Self {
+        Self::at(crate::orbit_link::configured_gateway(), registered)
+    }
+
+    /// The filings at the `configured` Hub, else the default one.
+    fn at(configured: Option<String>, registered: Registered) -> Self {
         let url = configured
             .clone()
-            .unwrap_or_else(|| crate::orbit_link::DEFAULT_GATEWAY_URL.to_owned());
+            .unwrap_or_else(|| crate::orbit_link::DEFAULT_HUB_URL.to_owned());
         let send: Send = Arc::new(|method, url, body, timeout| {
             Box::pin(crate::orbit_link::send_json(method, url, body, timeout))
         });
@@ -253,12 +256,12 @@ mod tests {
             Box::pin(async move { answer })
         });
         (
-            HubFilings::new("https://gateway.orbit/", send, registered),
+            HubFilings::new("https://hub.orbit/", send, registered),
             sent,
         )
     }
 
-    const LIST: &str = "https://gateway.orbit/api/v1/conn/environments/env%201/thread-filings";
+    const LIST: &str = "https://hub.orbit/api/v1/conn/environments/env%201/thread-filings";
 
     #[tokio::test(flavor = "current_thread")]
     async fn lists_once_and_keeps_readable_rows_of_this_environment() {
@@ -364,14 +367,7 @@ mod tests {
 
     /// The production path goes through `send_json` and the Laravel HTTP client.
     #[tokio::test(flavor = "current_thread")]
-    async fn for_server_sends_json_through_the_http_client() {
-        let dir = std::env::temp_dir().join(format!("conn-filings-{}", conn_support::uuid_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(crate::orbit_link::GATEWAY_FILE),
-            "https://gateway.test\n",
-        )
-        .unwrap();
+    async fn configured_filings_send_json_through_the_http_client() {
         let app = laravel::Application::configure()
             .replace_env(laravel::config::Env::default())
             .create();
@@ -383,7 +379,7 @@ mod tests {
                 )
                 .prevent_stray_requests();
             let unused: Registered = Arc::new(|| Ok(false));
-            let hub = HubFilings::for_server(&dir, unused);
+            let hub = HubFilings::at(Some("https://gateway.test".to_owned()), unused);
             let filed = hub.put("env-1".into(), "t1".into(), 3).await.unwrap();
             assert_eq!(filed.project.id, 3);
             http.assert_sent(|request| {
@@ -395,6 +391,5 @@ mod tests {
             });
         })
         .await;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

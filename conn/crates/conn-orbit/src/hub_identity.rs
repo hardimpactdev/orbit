@@ -18,6 +18,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
+use crate::gateway::{DEFAULT_ORBIT_HUB_URL, LEGACY_ORBIT_HUB_URL};
+
 /// The Fleet Root CA's key identifier for a presented chain (`end_entity` first, then the
 /// intermediates in the order the server sent them), as lowercase hex.
 ///
@@ -32,6 +34,24 @@ pub fn fleet_ca_key_id(end_entity: &[u8], intermediates: &[&[u8]]) -> Option<Str
         .rfind(|cert| !cert.self_signed())?;
     let key_id = top.authority_key_id?;
     (!key_id.is_empty()).then(|| key_id.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// `scope` (a Hub's origin and what tells it apart, such as `#fleet-ca=<key>`) with the Hub's older name replaced by
+/// its current one. Both names reach the same Hub, so they are one scope; any other origin is left as it is.
+#[must_use]
+pub fn current_scope(scope: &str) -> String {
+    renamed(scope, LEGACY_ORBIT_HUB_URL, DEFAULT_ORBIT_HUB_URL).unwrap_or_else(|| scope.to_owned())
+}
+
+/// The scope a client from before the Hub's name changed recorded for `scope`, if it had another.
+#[must_use]
+pub(crate) fn legacy_scope(scope: &str) -> Option<String> {
+    renamed(scope, DEFAULT_ORBIT_HUB_URL, LEGACY_ORBIT_HUB_URL)
+}
+
+fn renamed(scope: &str, from: &str, to: &str) -> Option<String> {
+    let rest = scope.strip_prefix(from)?;
+    (rest.is_empty() || rest.starts_with(['/', '#'])).then(|| format!("{to}{rest}"))
 }
 
 /// The fields of one DER certificate this module reads.
@@ -280,6 +300,28 @@ mod tests {
     const ROOT_B_KEY_ID: &str = "8f1a7f7c084d2cf5b415f6b4816f87d50294151a";
 
     #[test]
+    fn both_names_of_the_hub_are_one_scope() {
+        assert_eq!(
+            current_scope("https://gateway.orbit#fleet-ca=ab"),
+            "https://hub.orbit#fleet-ca=ab"
+        );
+        for kept in [
+            "https://hub.orbit#fleet-ca=ab",
+            "https://gateway.orbit:8443#fleet-ca=ab",
+            "https://gateway.orbit.example#fleet-ca=ab",
+            "http://gateway.orbit#fleet-ca=ab",
+            "https://10.44.0.1#fleet-ca=ab",
+        ] {
+            assert_eq!(current_scope(kept), kept);
+        }
+        assert_eq!(
+            legacy_scope("https://hub.orbit#fleet-ca=ab").as_deref(),
+            Some("https://gateway.orbit#fleet-ca=ab")
+        );
+        assert_eq!(legacy_scope("https://hub.example#fleet-ca=ab"), None);
+    }
+
+    #[test]
     fn a_chain_names_its_fleet_root_across_renewals_and_shapes() {
         assert_eq!(
             fleet_ca_key_id(LEAF_A1, &[INT_A1]).as_deref(),
@@ -365,7 +407,7 @@ mod tests {
             .iter()
             .map(|c| CertificateDer::from(c.to_vec()))
             .collect();
-        let name = ServerName::try_from("gateway.orbit").expect("name");
+        let name = ServerName::try_from("hub.orbit").expect("name");
         verifier
             .verify_server_cert(&leaf, &chain, &name, &[], UnixTime::now())
             .is_ok()

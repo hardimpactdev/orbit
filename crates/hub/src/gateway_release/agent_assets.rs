@@ -423,7 +423,7 @@ pub(crate) async fn verify_darwin_pin(
         &origin,
     )
     .await?;
-    if release.url != verified.release.url
+    if origin.current_pin(release).url != verified.release.url
         || release.source != verified.release.source
         || release.unit != verified.release.unit
         || !constant_time_eq(

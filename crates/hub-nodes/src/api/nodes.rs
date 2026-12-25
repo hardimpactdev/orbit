@@ -64,7 +64,7 @@ pub(super) struct ViewContext<'a> {
     pub task_slots_used: usize,
     /// [`crate::vpn::default_resolver`], the resolver of a node without an override.
     pub default_resolver: Option<std::net::Ipv4Addr>,
-    /// [`crate::vpn::gateway_destination`], the private destination every node's `gateway.orbit` should resolve to.
+    /// [`crate::vpn::gateway_destination`], the private destination every node's `hub.orbit` should resolve to.
     pub gateway_destination: Option<std::net::Ipv4Addr>,
 }
 
@@ -261,8 +261,14 @@ pub fn assigned_role_conflict<'a>(role: &str, assigned: &'a [db::Role]) -> Optio
 
 /// Refuses a `node:role:add` whose role conflicts with a role the node already holds or is installing.
 /// Matches Orbit's `NodeRolesController::store` (`NodeRoleValidationException`, HTTP 422 `validation.failed`).
+/// The Hub's role held under its other name is no conflict: adding it renames the role the node holds.
 fn check_role_add_conflict(role: &str, assigned: &[db::Role]) -> ApiResult<()> {
-    if let Some(other) = assigned_role_conflict(role, assigned) {
+    let former = orbit_proto::other_hub_role_name(role);
+    if let Some(other) = assigned
+        .iter()
+        .map(|r| r.role.as_str())
+        .find(|&other| Some(other) != former && roles_conflict(role, other))
+    {
         return Err(ApiError::validation(
             "role",
             format!("Role [{role}] conflicts with assigned role [{other}]."),
@@ -301,6 +307,12 @@ fn co_locate_dns(roles: &mut Vec<String>) {
 
 fn check_role_add_state(node: &str, role: &str, roles: &[db::Role]) -> ApiResult<()> {
     check_role_add_conflict(role, roles)?;
+    if let Some(former) = orbit_proto::other_hub_role_name(role)
+        && let Some(held) = roles.iter().find(|r| r.role == former)
+        && matches!(held.status.as_str(), "pending" | "removing")
+    {
+        return Err(claim_busy(former, &held.status, false));
+    }
     match roles
         .iter()
         .find(|r| r.role == role)

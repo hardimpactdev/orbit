@@ -41,11 +41,11 @@ use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use futures::future::BoxFuture;
 use hmac::Mac as _;
-use orbit_proto::action;
 use orbit_proto::hub_switch::{
     BrokerHandoffSide, BrokerHandoffStage, BrokerHandoffStep, BrokerPassiveInstall, HandoffKey,
     HubEndpoints, HubSwitchPrepare, HubSwitchStep,
 };
+use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE, action};
 use serde_json::{Map, Value, json};
 
 use super::{Admission, Movement, Playbook, REMOVED};
@@ -561,15 +561,32 @@ fn refused_by_source(err: &JobError) -> bool {
     code.starts_with("broker.") || code.starts_with("hub_switch.")
 }
 
-/// A `gateway`-scoped `node.converge` on every managed `gateway` node: its order carries the restarted Gateway's
+/// Each node that holds the Hub's role and the name it holds it under. A rename that did not finish can leave a node
+/// both names: its `active` one is the one its agent holds.
+async fn hub_role_holders() -> laravel::Result<Vec<(String, &'static str)>> {
+    let mut named = Vec::new();
+    for role in [HUB_ROLE, LEGACY_HUB_ROLE] {
+        for (node, status) in db::node_settings::role_holders(role).await? {
+            named.push((status != "active", node, role));
+        }
+    }
+    named.sort_by_key(|(inactive, ..)| *inactive);
+    let mut holders: Vec<(String, &'static str)> = Vec::new();
+    for (_, node, role) in named {
+        if !holders.iter().any(|(held, _)| *held == node) {
+            holders.push((node, role));
+        }
+    }
+    Ok(holders)
+}
+
+/// A `node.converge` of the Hub's role on every managed node that holds it: its order carries the restarted Gateway's
 /// transport ports, whose `broker_external` drops the legacy `nats-agent` and `nats-ws` ports from its firewall.
 async fn gateway_firewall(m: &Movement) -> JobResult {
-    let holders = db::node_settings::role_holders("gateway")
-        .await
-        .map_err(db_err)?;
-    let scope = vec!["gateway".to_owned()];
+    let holders = hub_role_holders().await.map_err(db_err)?;
     let mut converged = Vec::new();
-    for (i, (name, _)) in holders.iter().enumerate() {
+    for (i, (name, role)) in holders.iter().enumerate() {
+        let scope = vec![(*role).to_owned()];
         let Some(node) = db::get_node(name).await.map_err(db_err)? else {
             continue;
         };

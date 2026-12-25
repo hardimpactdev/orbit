@@ -267,7 +267,7 @@ pub fn read_fleet(path: &Path) -> anyhow::Result<Fleet> {
             "SELECT r.node, r.role, n.seal_key
              FROM node_roles r
              JOIN nodes n ON n.name = r.node
-             WHERE r.role IN ('nats', 'gateway')
+             WHERE r.role IN ('nats', 'hub', 'gateway')
                AND (r.status != 'failed' OR n.seal_key IS NOT NULL OR n.version IS NOT NULL OR r.role = 'nats')
              ORDER BY r.node",
         )?;

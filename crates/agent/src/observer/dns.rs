@@ -516,7 +516,7 @@ pub(super) const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long one probe query waits for its answer.
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The private name every Node must resolve through its private resolver.
-pub(super) const PRIVATE_NAME: &str = "gateway.orbit";
+pub(super) const PRIVATE_NAME: &str = "hub.orbit";
 /// The fixed public name the host resolver must resolve.
 pub(super) const PUBLIC_NAME: &str = "example.com";
 const WIREGUARD_DIR: &str = "/etc/wireguard";
@@ -1295,7 +1295,7 @@ Link 1 (lo)
     fn query_reads_addresses_and_rcodes() {
         let (addr, _h) = fake_server(|_, q| {
             let asked = String::from_utf8_lossy(q);
-            Some(if asked.contains("gateway") {
+            Some(if asked.contains("hub") {
                 answer(q, 0, &[[10, 6, 0, 9], [10, 6, 0, 2]])
             } else if asked.contains("missing") {
                 answer(q, 3, &[])
@@ -1309,7 +1309,7 @@ Link 1 (lo)
         });
         let t = Duration::from_secs(2);
         assert_eq!(
-            query_a(addr, "gateway.orbit", t),
+            query_a(addr, "hub.orbit", t),
             Ok(vec!["10.6.0.2".into(), "10.6.0.9".into()])
         );
         assert_eq!(
@@ -1435,7 +1435,7 @@ Link 1 (lo)
         let p = obs.private.as_ref().unwrap();
         assert_eq!(p.outcome, Some(DnsProbeOutcome::NxDomain));
         assert_eq!(p.addresses, None);
-        assert_eq!(p.name.as_deref(), Some("gateway.orbit"));
+        assert_eq!(p.name.as_deref(), Some("hub.orbit"));
         let q = obs.public.as_ref().unwrap();
         assert_eq!(q.source, Some(DnsResolverSource::HostResolver));
         assert_eq!(q.resolver.as_deref(), Some(public.to_string().as_str()));

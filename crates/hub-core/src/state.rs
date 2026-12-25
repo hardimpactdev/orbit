@@ -15,7 +15,7 @@ pub struct Config {
     pub wireguard_network: access::WireGuardNetwork,
     pub trusted_proxies: access::TrustedProxies,
     /// The DNS names a request's `Host` may carry (`ORBIT_HUB_HOSTS` adds to the built-in ones).
-    pub gateway_hosts: access::GatewayHosts,
+    pub hub_hosts: access::HubHosts,
     /// Gateway and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::GatewayPorts,
     pub serving: Option<Serving>,
@@ -46,6 +46,18 @@ pub struct Serving {
 }
 
 impl Serving {
+    /// `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`, both set or neither.
+    ///
+    /// # Errors
+    /// When one is set alone, or the pair names no node and address inside `network`.
+    pub fn from_env(network: access::WireGuardNetwork) -> anyhow::Result<Option<Self>> {
+        Self::from_vars(
+            std::env::var("ORBIT_SERVING_NODE").ok(),
+            std::env::var("ORBIT_SERVING_ADDRESS").ok(),
+            network,
+        )
+    }
+
     fn from_vars(
         node: Option<String>,
         address: Option<String>,
@@ -160,12 +172,8 @@ impl Config {
         let wireguard_network = access::WireGuardNetwork::from_env()?;
         let trusted_proxies = access::TrustedProxies::from_env()?;
         let domain_suffix = var("ORBIT_DOMAIN_SUFFIX", "orbit");
-        let gateway_hosts = access::GatewayHosts::from_env(&domain_suffix)?;
-        let serving = Serving::from_vars(
-            std::env::var("ORBIT_SERVING_NODE").ok(),
-            std::env::var("ORBIT_SERVING_ADDRESS").ok(),
-            wireguard_network,
-        )?;
+        let hub_hosts = access::HubHosts::from_env(&domain_suffix)?;
+        let serving = Serving::from_env(wireguard_network)?;
         let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
         let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
         let wireguard_interface = std::env::var("ORBIT_WIREGUARD_INTERFACE")
@@ -216,7 +224,7 @@ impl Config {
             listen,
             wireguard_network,
             trusted_proxies,
-            gateway_hosts,
+            hub_hosts,
             firewall_ports,
             serving,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")

@@ -322,20 +322,12 @@ pub async fn serve_with_instances(
         .await,
         "cannot start feature services",
     );
-    // Peer links reach every environment the Orbit Gateway lists for this Node. Reading the
-    // Gateway's address reads a state file: off the runtime thread.
+    // Peer links reach every environment the Orbit Hub lists for this Node.
     let orbit = if inert {
         None
     } else {
-        let dir = state_dir.clone();
-        match tokio::task::spawn_blocking(move || crate::orbit_link::OrbitAccess::for_server(&dir))
-            .await
-        {
-            Ok(Ok(orbit)) => Some(orbit),
-            Ok(Err(error)) => {
-                eprintln!("conn-server: peer links reach no Orbit environment: {error}");
-                None
-            }
+        match crate::orbit_link::OrbitAccess::for_server() {
+            Ok(orbit) => Some(orbit),
             Err(error) => {
                 eprintln!("conn-server: peer links reach no Orbit environment: {error}");
                 None
@@ -346,19 +338,10 @@ pub async fn serve_with_instances(
     let thread_filings: Option<Arc<dyn conn_mcp::ThreadFilings>> = if inert {
         None
     } else {
-        let dir = state_dir.clone();
         let registered = crate::thread_filings::registered_by(environment.auth.clone());
-        match tokio::task::spawn_blocking(move || {
-            crate::thread_filings::HubFilings::for_server(&dir, registered)
-        })
-        .await
-        {
-            Ok(filings) => Some(Arc::new(filings)),
-            Err(error) => {
-                eprintln!("conn-server: thread filings reach no Orbit Hub: {error}");
-                None
-            }
-        }
+        Some(Arc::new(crate::thread_filings::HubFilings::for_server(
+            registered,
+        )))
     };
     let shutdown = crate::session::Shutdown::new();
     let mut deps = Deps {
@@ -843,17 +826,10 @@ async fn feature_services(
         Arc::new(projects.clone()),
     );
     // The Orbit Project's checkout keeps its annotations in the Orbit Hub (8D-1a Pt2c-i). An
-    // inert copy must not write to the Hub as the original. Reading the Gateway's address
-    // reads a state file: off the runtime thread.
+    // inert copy must not write to the Hub as the original.
     let mut annotation_delivery = None;
     if !inert {
-        let dir = state_dir.to_owned();
-        let client = tokio::task::spawn_blocking(move || {
-            crate::orbit_link::HubAnnotationClient::for_server(&dir)
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|client| client);
+        let client = crate::orbit_link::HubAnnotationClient::for_server();
         if let Err(error) = &client {
             // Managed projects then fail loudly; they never fall back to SQLite.
             eprintln!("conn-server: annotations reach no Orbit Hub: {error}");

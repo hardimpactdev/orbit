@@ -1491,7 +1491,7 @@ impl SettingsModal {
             OrbitSyncStatus::Syncing => (
                 "Syncing…".to_owned(),
                 hsla(self.tokens.warning),
-                "Contacting https://gateway.orbit/api/v1/conn…".to_owned(),
+                "Contacting https://hub.orbit/api/v1/conn…".to_owned(),
             ),
             OrbitSyncStatus::Synced {
                 node_name,

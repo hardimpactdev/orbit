@@ -20,7 +20,7 @@ pub(crate) struct LiveOrbitDocuments;
 
 /// The Gateway client. Builds with `automation` may point it at another origin for a scripted
 /// end-to-end check (`CONN_ORBIT_DOCUMENTS_GATEWAY_URL`); release builds always use
-/// `https://gateway.orbit`.
+/// `https://hub.orbit`.
 fn client() -> Result<OrbitDocumentsClient, String> {
     #[cfg(feature = "automation")]
     if let Ok(url) = std::env::var("CONN_ORBIT_DOCUMENTS_GATEWAY_URL")

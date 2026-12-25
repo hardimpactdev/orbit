@@ -18,9 +18,12 @@ fn hub() -> HubIdentity {
 fn a_configured_hub_is_guarded_beside_the_default_one() {
     let hub = HubIdentity::configured(Some("https://hub.example.com"));
     assert_eq!(hub.display_name(), "hub.example.com");
-    assert!(hub.is_name("Hub.Example.com.") && hub.is_name("gateway.orbit"));
+    assert!(hub.is_name("Hub.Example.com.") && hub.is_name("hub.orbit"));
+    // Hosted panels and older pages still name the Hub `gateway.orbit`: it stays guarded, and stays the Hub.
+    assert!(hub.is_name("gateway.orbit"));
     let default = HubIdentity::configured(None);
-    assert_eq!(default.display_name(), "gateway.orbit");
+    assert_eq!(default.display_name(), "hub.orbit");
+    assert!(default.is_name("gateway.orbit"));
     assert!(!default.is_name("hub.example.com"));
 
     // An address needs no lookup: its credential endpoints are refused, its other ones relayed.

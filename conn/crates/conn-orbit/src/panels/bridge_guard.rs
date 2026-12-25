@@ -20,7 +20,8 @@
 //!   cannot bounce a request into or out of a Hub endpoint.
 //!
 //! The Hub's names and addresses come from the client's Hub configuration
-//! ([`crate::gateway::DEFAULT_ORBIT_GATEWAY_URL`] and the Hub the environment names) and what those
+//! ([`crate::gateway::DEFAULT_ORBIT_HUB_URL`], the older name it still answers at
+//! ([`crate::gateway::LEGACY_ORBIT_HUB_URL`]) and the Hub the environment names) and what those
 //! names resolve to.
 
 use std::collections::HashSet;
@@ -186,13 +187,16 @@ impl Default for HubIdentity {
 }
 
 impl HubIdentity {
-    /// The Hub at `origin`, when one is configured, and always the default Gateway: a panel may
-    /// address either, and this device may be a node of both.
+    /// The Hub at `origin`, when one is configured, and always the default Hub under both of its
+    /// names: a panel may address any of them, and this device may be a node of both Hubs.
     #[must_use]
     pub fn configured(origin: Option<&str>) -> Self {
         let urls: Vec<&str> = origin
             .into_iter()
-            .chain([crate::gateway::DEFAULT_ORBIT_GATEWAY_URL])
+            .chain([
+                crate::gateway::DEFAULT_ORBIT_HUB_URL,
+                crate::gateway::LEGACY_ORBIT_HUB_URL,
+            ])
             .collect();
         Self::resolving(&urls)
     }

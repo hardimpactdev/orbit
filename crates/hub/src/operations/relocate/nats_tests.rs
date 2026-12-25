@@ -759,3 +759,22 @@ fn nats_relocate_resumes_on_the_old_broker_after_a_restart_between_the_cutover_a
     });
     assert_eq!(run.host.restarts.load(Ordering::SeqCst), 1);
 }
+
+/// The broker cutover's firewall order names the Hub's role as the node holds it, once per node.
+#[laravel::test(app = crate::app::testing)]
+async fn the_hub_role_is_found_under_either_name_once_per_node(app: laravel::Application) {
+    let _s = state(&app).await;
+    let now = Utc::now();
+    for (name, host) in [("older", "10.0.0.41"), ("newer", "10.0.0.42")] {
+        db::insert_node(name, host, &[], now).await.unwrap();
+    }
+    db::set_role("older", "gateway", "active", now)
+        .await
+        .unwrap();
+    db::set_role("older", "hub", "failed", now).await.unwrap();
+    db::set_role("newer", "hub", "active", now).await.unwrap();
+    assert_eq!(
+        super::hub_role_holders().await.unwrap(),
+        [("newer".to_owned(), "hub"), ("older".to_owned(), "gateway")]
+    );
+}

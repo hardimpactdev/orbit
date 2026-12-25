@@ -240,8 +240,8 @@ pub async fn protected(
     node: &crate::db::Node,
 ) -> Result<Vec<crate::firewall::Protected>> {
     let mut roles: Vec<String> = node.roles.iter().map(|r| r.role.clone()).collect();
-    if state.is_serving_node(&node.name) && !roles.iter().any(|r| r == "gateway") {
-        roles.push("gateway".to_owned());
+    if state.is_serving_node(&node.name) && !roles.iter().any(|r| orbit_proto::is_hub_role(r)) {
+        roles.push(orbit_proto::HUB_ROLE.to_owned());
     }
     let mut ports =
         crate::firewall::NodePorts::for_node(&node_add_input(&node.name).await?, &node.settings);

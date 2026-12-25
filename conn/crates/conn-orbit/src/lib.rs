@@ -1,7 +1,7 @@
 //! GPUI-free Orbit Gateway client, wire models, realtime follower, and pure Tasks/Profile/Fleet
 //! logic shared by `conn-gpui` (macOS) and the SwiftUI iOS app (via UniFFI).
 //!
-//! Clients reach `https://gateway.orbit` over WireGuard with plain HTTPS and no credentials (the
+//! Clients reach `https://hub.orbit` over WireGuard with plain HTTPS and no credentials (the
 //! Gateway identifies callers by their WireGuard address). Both HTTPS (`OrbitGateway`) and Orbit
 //! NATS WebSockets (`realtime`) verify TLS via `rustls-platform-verifier`, which calls Apple's
 //! `Security.framework` (`SecTrustEvaluateWithError`) on both macOS and iOS so the Orbit root CA
@@ -73,8 +73,8 @@ pub use fleet::{
     OrbitTargetStatus, select_primary_agent_node,
 };
 pub use gateway::{
-    DEFAULT_ORBIT_GATEWAY_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
-    OrbitGateway,
+    DEFAULT_ORBIT_HUB_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
+    LEGACY_ORBIT_HUB_URL, OrbitGateway,
 };
 pub use held_session::{HeldSessionError, HeldSessionRequest};
 pub use hub_failure::HubFailure;
@@ -135,7 +135,7 @@ pub use thread_start::{
     PreparedOrbitInstance, orbit_thread_instance_name,
 };
 
-/// Live checks against `https://gateway.orbit`, read-only GETs only. Run on a Mac that is an
+/// Live checks against `https://hub.orbit`, read-only GETs only. Run on a Mac that is an
 /// Orbit Node with the Orbit root CA in its keychain:
 /// `cargo test -p conn-orbit live -- --ignored --nocapture`.
 #[cfg(test)]

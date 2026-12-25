@@ -69,7 +69,7 @@ server still answers as that environment (`conn-orbit` `HubFailure`, `conn-ffi`
 `OrbitCore::connect_environment_or_saved`). A Hub that refuses (not an Orbit Node, no access, an
 unknown environment) is never bypassed. A launch that still can't reconnect shows the real cause
 (the TLS error, the HTTP status, a hold or a refusal) in the saved-workspace alert, not only
-"Check that https://gateway.orbit is available".
+"Check that https://hub.orbit is available".
 
 ### Thread inventory fixture
 

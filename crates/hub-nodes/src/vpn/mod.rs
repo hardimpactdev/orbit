@@ -218,7 +218,7 @@ pub fn serving(state: &AppState) -> Option<zone::Serving> {
     zone::serving(state.serving_node.as_deref(), state.node_http_address)
 }
 
-/// The private destination the zone answers `gateway.orbit` with ([`zone::gateway_answer`]): what a Node's private
+/// The private destination the zone answers the Hub's names ([`zone::HUB_NAMES`]) with ([`zone::gateway_answer`]): what a Node's private
 /// route should resolve to.
 pub async fn gateway_destination(state: &AppState) -> db::Result<Option<Ipv4Addr>> {
     let Some(serving) = serving(state) else {
@@ -242,7 +242,7 @@ struct ZoneSnapshot {
     clusters: Vec<db::clusters::Cluster>,
 }
 
-/// The canonical private DNS zone, the one both publishers send: `gateway.orbit` from the serving identity, node and
+/// The canonical private DNS zone, the one both publishers send: the Hub's names from the serving identity, node and
 /// imported records, private Routes, requester LAN overrides, Router answers and direct-cluster answers.
 pub async fn canonical_zone(
     settings: &store::Settings,

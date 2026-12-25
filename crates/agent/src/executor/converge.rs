@@ -10,6 +10,9 @@
 //! A role outcome lists in `problems` what its steps met without failing, such as a development container app-dev
 //! could not pin; each also drifts the role, so the next converge tries again.
 //!
+//! The Hub's role has two names, `hub` and the older `gateway`. An order under one name moves the node's record from the
+//! other ([`role::adopt_name`]) and finds the role in sync: a rename never runs a step or uninstalls anything.
+//!
 //! `database_servers` is every database server the Gateway records on the node, with its status. The agent first makes
 //! its list of active servers match it ([`database_server::sync_active`]); only those servers' containers are watched
 //! and started again.
@@ -231,6 +234,14 @@ pub(super) fn converge_with_hooks(
             })
             .collect();
         database_server::sync_active(&database_server::active_servers_file(&s.state), &recorded)?;
+    }
+    // Before the node is read, so a role recorded under its other name is in sync under the one the Hub uses.
+    for name in &p.roles {
+        if !orbit_proto::other_hub_role_name(name)
+            .is_some_and(|other| p.roles.iter().any(|r| r == other))
+        {
+            role::adopt_name(&plan_settings, name)?;
+        }
     }
     let mut before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
@@ -574,6 +585,51 @@ mod tests {
             |_, _| unreachable!(),
             crate::executor::firewall::reconcile,
         )
+    }
+
+    /// The Hub renames its role, or an older Hub names it as before: the node's record moves to the order's name with
+    /// its digest, no step runs, and removing the name the node no longer uses keeps the role.
+    #[test]
+    fn renaming_the_hub_role_moves_its_record_without_running_a_step() {
+        let ctx = ctx();
+        let marks = || {
+            let mut marks: Vec<_> = std::fs::read_dir(ctx.roles.role_marks())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| {
+                    let digest = std::fs::read_to_string(&path).unwrap();
+                    (path.file_name().unwrap().to_owned(), digest)
+                })
+                .collect();
+            marks.sort();
+            marks
+        };
+        converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        let [(_, digest)] = marks().try_into().unwrap();
+        for (order, former) in [("hub", "gateway"), ("gateway", "hub"), ("hub", "gateway")] {
+            let out = converge_with_hooks(
+                &crate::executor::providers::Host::live(&ctx.roles),
+                &ctx,
+                &json!({"roles": [order]}),
+                || Ok(()),
+                |_, _| unreachable!(),
+                crate::executor::firewall::reconcile,
+                |_, role, _, _| panic!("a rename to {role} runs no step"),
+                observe,
+                |_, _, _, _| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(out["roles"][order]["status"], "unchanged", "{out}");
+            assert!(out["state"]["roles"][former].is_null(), "{out}");
+            assert!(out["state"]["roles"][order]["applied"].is_string());
+            assert_eq!(marks(), [(order.into(), digest.clone())]);
+        }
+
+        let removed = role::remove(&ctx, &json!({"role": "gateway"})).unwrap();
+        assert_eq!(removed["steps"], json!([]));
+        assert_eq!(removed["kept_for"], json!(["hub"]));
+        assert_eq!(marks(), [("hub".into(), digest)]);
+        let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
 
     #[test]

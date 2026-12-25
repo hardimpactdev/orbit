@@ -30,7 +30,7 @@ pub async fn ensure(
             db::github::WEBHOOK_PATH.into(),
             db::github::CI_RUNNER_LEASE_PATH.into(),
         ],
-        format!("gateway.{}", state.domain_suffix),
+        format!("hub.{}", state.domain_suffix),
     );
     if let Some(route) = rdb::by_domain(&domain).await?
         && route.github_webhook

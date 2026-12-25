@@ -20,7 +20,7 @@ sequenceDiagram
       Note over N: Keep availability and target unknown
     end
     %%> - Read each WireGuard peer's latest handshake and traffic, and the agent's own NATS connection state with its broker servers as scheme://host:port, never credentials.
-    %%> - Every 30 seconds, ask gateway.orbit of the private resolver and a fixed public name of the host resolver, one bounded query each. Read-only: resolver configuration is never changed.
+    %%> - Every 30 seconds, ask hub.orbit of the private resolver and a fixed public name of the host resolver, one bounded query each. Read-only: resolver configuration is never changed.
     N->>B: Publish node state<br/>kernel · time · dns · wireguard · broker · dns_resolution · reboot flag
     %%> - Observation and security check times can differ. The check installs nothing, writes no host time or DNS config, and never reboots the node.
     B-->>G: Update the recorded state
@@ -53,8 +53,8 @@ sequenceDiagram
       Note over G: Read status ok or failing from each observation
       %%> - Failing only when measured on an online node: expired handshakes, a disconnected or still-connecting broker, a DNS probe that got no address, or a private route that resolved to another destination. A broker target other than the configured one shows in target_matches only.
       %%> - Each signal reads on its own, so a broker outage, a private DNS outage and a public DNS outage stay apart.
-      Note over G: Compare the private answer for gateway.orbit<br/>with the destination the private zone intends
-      %%> - private_route.verified is true only when the online node's latest private probe answered exactly the intended address.
+      Note over G: Compare the private answer for hub.orbit<br/>with the destination the private zone intends
+      %%> - private_route.verified is true only when the online node's latest private probe answered exactly the intended address. A probe of gateway.orbit, which the zone answers alike, counts the same.
     else Agentless, offline, no report yet, not reported, or no usable evidence
       Note over G: Read status unknown with its reason
       %%> - Unknown never counts as failure, and an unknown route is never verified. No signal changes health or drift, or starts a repair.

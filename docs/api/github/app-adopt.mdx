@@ -17,6 +17,10 @@ jq -n --argjson app_id 123456 \
     --data-binary @-
 ```
 
+<Note>
+To let people connect their own GitHub accounts, add `https://hub.orbit/api/v1/github/oauth/callback` to the **Callback URLs** on the App's GitHub settings page. GitHub refuses the sign-in when that URL is missing, and Orbit can't add it for an App that already exists.
+</Note>
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). **HTTP only—no MCP tool** is exposed, so private keys and webhook secrets never enter an MCP transcript.

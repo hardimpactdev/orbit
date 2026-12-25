@@ -468,7 +468,9 @@ async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: A
 async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application) {
     use crate::db::github_auth;
     use crate::github::pull_requests::writes;
-    use crate::github::user_auth::{hash_state, pkce_s256_challenge, verify_user_token};
+    use crate::github::user_auth::{
+        OAUTH_CALLBACK_URL, hash_state, pkce_s256_challenge, verify_user_token,
+    };
 
     let s = state(&app).await;
     let project = seed_project("orbit", "OR", "hardimpactdev/orbit").await;
@@ -483,6 +485,7 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
         7,
         "mac",
         "test-verifier-12345",
+        OAUTH_CALLBACK_URL,
         now + TimeDelta::minutes(10),
         now,
     )
@@ -495,6 +498,7 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
     assert_eq!(first.profile_id, 7);
     assert_eq!(first.caller_node, "mac");
     assert_eq!(first.pkce_verifier.as_str(), "test-verifier-12345");
+    assert_eq!(first.redirect_uri.as_deref(), Some(OAUTH_CALLBACK_URL));
     assert!(
         github_auth::take_oauth_state(&state_hash, now)
             .await
