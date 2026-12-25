@@ -4735,6 +4735,7 @@ done
                 creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                 scheduled_task_id: None,
                 sender_thread_id: None,
+                injected: Default::default(),
                 message_id: "m-steer".into(),
                 text: text.into(),
                 attachments: vec![],

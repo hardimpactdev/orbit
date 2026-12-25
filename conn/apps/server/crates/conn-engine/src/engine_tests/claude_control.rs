@@ -14,9 +14,15 @@ async fn hang(engine: &SqliteEngine) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn claude_goal_stop_observes_current_delegated_work() {
-    let db = TempDb::new("claude-goal-stop");
-    let provider = Arc::new(FakeProvider::new("claudeAgent"));
+async fn a_goal_stop_observes_current_delegated_work_on_every_provider() {
+    for driver in ["claudeAgent", "antigravity"] {
+        goal_stop_observes_current_delegated_work(driver).await;
+    }
+}
+
+async fn goal_stop_observes_current_delegated_work(driver: &'static str) {
+    let db = TempDb::new(&format!("goal-stop-{driver}"));
+    let provider = Arc::new(FakeProvider::new("claudeAgent").with_driver(driver));
     let mut config = EngineConfig::new(db.path());
     config.projects = vec![ProjectConfig {
         title: "Project".into(),

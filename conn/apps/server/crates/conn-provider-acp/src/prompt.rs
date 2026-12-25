@@ -56,6 +56,88 @@ pub(crate) fn runtime_instructions(harness: &str, model: &str, linking: bool) ->
     format!("{RUNTIME_BEFORE_HARNESS}{harness}{RUNTIME_AFTER_HARNESS}{model_info}{after}")
 }
 
+/// A zero-width space: before a `/` it hides the slash command from `agy` and stays invisible.
+const GUARD: char = '\u{200B}';
+
+/// Hides slash commands in text that nobody typed to Antigravity. `agy` 1.6.4 runs a command
+/// anywhere in a prompt, so a delegated result that only mentions `/goal` would start a goal.
+///
+/// As `agy` does, it takes a `/name` between white space, or the text's ends, for a command.
+/// `agy` also looks inside code. There only `/goal`, which would change how the turn ends, is
+/// hidden, so that a quoted shell command keeps its paths intact.
+pub(crate) fn neutralize_slash_tokens(text: &str) -> String {
+    let mut code = code_ranges(text).into_iter().peekable();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut starts_word = true;
+    for (at, c) in text.char_indices() {
+        if c == '/' && starts_word {
+            while code.next_if(|range| range.end <= at).is_some() {}
+            let in_code = code.peek().is_some_and(|range| range.contains(&at));
+            let rest = text.get(at + 1..).unwrap_or_default();
+            let name = rest.split(char::is_whitespace).next().unwrap_or_default();
+            let command = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'));
+            if command && (!in_code || name == "goal") {
+                out.push(GUARD);
+            }
+        }
+        out.push(c);
+        starts_word = c.is_whitespace();
+    }
+    out
+}
+
+/// Undoes [`neutralize_slash_tokens`] in text the agent quoted.
+pub(crate) fn restore_slash_tokens(text: &str) -> String {
+    text.replace("\u{200B}/", "/")
+}
+
+/// The code spans and fences of `text`: from a run of backticks to the next run as long.
+fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (at, _) in text.match_indices('`') {
+        match runs.last_mut() {
+            Some((start, len)) if *start + *len == at => *len += 1,
+            _ => runs.push((at, 1)),
+        }
+    }
+    // The last run of each length: a run at or after it has no partner, without a search.
+    let last: std::collections::HashMap<usize, usize> = runs
+        .iter()
+        .enumerate()
+        .map(|(n, (_, len))| (*len, n))
+        .collect();
+    let mut ranges = Vec::new();
+    let mut open = 0;
+    while let Some(&(start, len)) = runs.get(open) {
+        if last.get(&len).is_some_and(|n| *n > open)
+            && let Some((n, (end, _))) = runs
+                .iter()
+                .enumerate()
+                .skip(open + 1)
+                .find(|(_, (_, other))| *other == len)
+        {
+            ranges.push(start..end + len);
+            open = n;
+        }
+        open += 1;
+    }
+    ranges
+}
+
+/// A message's text as `agy` gets it: only the sender's own words can hold a slash command.
+pub(crate) fn antigravity_text(message: &conn_provider::TurnMessage) -> String {
+    let (before, own, after) = message.parts();
+    [
+        neutralize_slash_tokens(before).as_str(),
+        own,
+        neutralize_slash_tokens(after).as_str(),
+    ]
+    .concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +215,92 @@ mod tests {
             }
         }
         assert_eq!(carried, 4);
+    }
+
+    /// What `agy` 1.6.4 does with each text (its `[Slash Command]` note in the transcript).
+    #[test]
+    fn slash_commands_agy_would_run_are_hidden_and_nothing_else_changes() {
+        for (text, hidden) in [
+            ("the /goal here", "the \u{200B}/goal here"),
+            ("a\n/goal b", "a\n\u{200B}/goal b"),
+            ("/plan it", "\u{200B}/plan it"),
+            ("x\u{a0}/goal b", "x\u{a0}\u{200B}/goal b"),
+            ("run /plugin:do_it-now", "run \u{200B}/plugin:do_it-now"),
+            ("`a` /goal `b`", "`a` \u{200B}/goal `b`"),
+            ("`unclosed /plan", "`unclosed \u{200B}/plan"),
+            ("``a ` b`` /plan", "``a ` b`` \u{200B}/plan"),
+            // `agy` starts a goal from inside code too.
+            ("`run /goal now`", "`run \u{200B}/goal now`"),
+            ("```\n/goal\n```", "```\n\u{200B}/goal\n```"),
+        ] {
+            assert_eq!(neutralize_slash_tokens(text), hidden);
+            assert_eq!(neutralize_slash_tokens(hidden), hidden, "twice");
+            assert_eq!(restore_slash_tokens(hidden), text);
+        }
+        for text in [
+            "`/goal`",
+            "``/goal``",
+            "`ls /tmp`",
+            "```\ncd /srv && ls\n```",
+            "src/goal/x",
+            "see /tmp/plan and /goal/x",
+            "https://x.y/goal",
+            "(/goal)",
+            "a / b",
+            "/",
+            "",
+        ] {
+            assert_eq!(neutralize_slash_tokens(text), text);
+        }
+    }
+
+    /// Conn's own instructions go out as they are, so they must hold no slash command.
+    #[test]
+    fn the_instructions_hold_no_slash_command() {
+        for (_, _, _, prefix) in PROMPT_PREFIXES {
+            assert_eq!(neutralize_slash_tokens(prefix), *prefix);
+        }
+        for text in [
+            PROMPT_SUFFIX.to_owned(),
+            runtime_instructions("Antigravity", "gemini", true),
+            runtime_instructions("Antigravity", "gemini", false),
+        ] {
+            assert_eq!(neutralize_slash_tokens(&text), text);
+        }
+    }
+
+    #[test]
+    fn only_the_senders_own_words_keep_their_slash_commands() {
+        use conn_contract::OrchestrationV2CreationSource as Source;
+        let mut message = conn_provider::TurnMessage::user(
+            "m1".into(),
+            "Earlier: /goal a\n\nUser message:\n/goal b\n\n<t3_context>/goal c </t3_context> /goal d"
+                .into(),
+            vec![],
+        );
+        message.injected = conn_provider::InjectedText {
+            before: "Earlier: /goal a\n\nUser message:\n".len(),
+            after: "\n\n<t3_context>/goal c </t3_context> /goal d".len(),
+        };
+        assert_eq!(
+            antigravity_text(&message),
+            "Earlier: \u{200B}/goal a\n\nUser message:\n/goal b\n\n<t3_context>/goal c </t3_context> \u{200B}/goal d"
+        );
+        message.injected = Default::default();
+        message.text = "/goal b and /goal c".into();
+        assert_eq!(antigravity_text(&message), message.text);
+        // Conn Server wrote all of it, whoever caused it.
+        message.creation_source = Source::Server;
+        assert_eq!(
+            antigravity_text(&message),
+            "\u{200B}/goal b and \u{200B}/goal c"
+        );
+        // Lengths that do not fit the text hide nothing and do not panic.
+        message.creation_source = Source::Web;
+        message.injected = conn_provider::InjectedText {
+            before: 9999,
+            after: 1,
+        };
+        assert_eq!(antigravity_text(&message), message.text);
     }
 }

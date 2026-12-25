@@ -57,6 +57,7 @@ const REMOVED_ENV: &[&str] = &[
     "PYTHONUNBUFFERED",
     "ELECTRON_RUN_AS_NODE",
     "CHROME_CRASHPAD_PIPE_NAME",
+    crate::antigravity_goal::SOCKET_ENV,
 ];
 
 // ---- settings -----------------------------------------------------------------------------
@@ -805,7 +806,7 @@ fn profile_settings(settings: &AntigravitySettings) -> String {
 }
 
 /// `quoteBrowserArgument`.
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 

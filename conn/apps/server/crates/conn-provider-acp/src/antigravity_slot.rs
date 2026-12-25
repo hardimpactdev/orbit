@@ -117,6 +117,21 @@ pub(crate) fn app_data_for_session(profile: &Path, session: &str) -> PathBuf {
     profile.join(LEGACY)
 }
 
+/// Takes `file`'s lock, waiting up to `wait`. False when another process still holds it.
+pub(crate) fn lock_within(file: &File, wait: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
 /// A slot held for one process: the lock is released, the shared files reconciled and a
 /// disposable slot removed by [`Self::release`] (or on drop, without the reconcile).
 pub(crate) struct Held {
@@ -139,20 +154,10 @@ impl Held {
             .truncate(false)
             .write(true)
             .open(path.dir.join(LOCK))?;
-        let deadline = Instant::now() + LOCK_WAIT;
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(std::io::Error::other(
-                        "another Antigravity process still uses this thread's folder",
-                    ));
-                }
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            }
+        if !lock_within(&file, LOCK_WAIT)? {
+            return Err(std::io::Error::other(
+                "another Antigravity process still uses this thread's folder",
+            ));
         }
         let held = Self {
             path,

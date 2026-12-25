@@ -8092,13 +8092,19 @@ async fn hanging_turn(
 /// whether `/goal` is a goal. A Codex goal sent into another provider's turn stops it and goes
 /// first; it never steers in as chat.
 #[tokio::test(flavor = "current_thread")]
-async fn a_codex_goal_into_another_providers_turn_stops_it() {
-    let db = TempDb::new("goal-other-provider");
+async fn a_goal_into_another_providers_turn_stops_it() {
+    for driver in ["codex", "antigravity"] {
+        a_goal_stops_another_providers_turn(driver).await;
+    }
+}
+
+async fn a_goal_stops_another_providers_turn(driver: &'static str) {
+    let db = TempDb::new(&format!("goal-into-another-{driver}"));
     let (engine, mut thread) = hanging_turn(
         &db,
         vec![
             FakeProvider::new("grok").with_driver("grok"),
-            FakeProvider::new("codex").with_driver("codex"),
+            FakeProvider::new(driver).with_driver(driver),
         ],
         "grok",
     )
@@ -8110,7 +8116,7 @@ async fn a_codex_goal_into_another_providers_turn_stops_it() {
         json!({"type": "steer_active", "targetRunId": "run:t1:1"}),
         None,
     );
-    goal["modelSelection"] = json!({"instanceId": "codex", "model": "gpt-5"});
+    goal["modelSelection"] = json!({"instanceId": driver, "model": "m"});
     dispatch(&engine, goal).await;
     let p = projection(&engine, "t1").await;
     assert!(
@@ -8125,13 +8131,19 @@ async fn a_codex_goal_into_another_providers_turn_stops_it() {
     );
 }
 
-/// `ensureGoalCommandSupported`: Claude goals cannot be paused or resumed. The send is refused
-/// before it can stop the running turn.
+/// `ensureGoalCommandSupported`: Claude and Antigravity goals cannot be paused or resumed. The
+/// send is refused before it can stop the running turn.
 #[tokio::test(flavor = "current_thread")]
-async fn a_claude_goal_resume_is_refused_before_it_stops_work() {
-    let db = TempDb::new("goal-claude-resume");
-    let (engine, _thread) =
-        hanging_turn(&db, vec![FakeProvider::new("claudeAgent")], "claudeAgent").await;
+async fn a_goal_resume_is_refused_before_it_stops_work() {
+    for (driver, name) in [("claudeAgent", "Claude"), ("antigravity", "Antigravity")] {
+        refuses_goal_pause_and_resume(driver, name).await;
+    }
+}
+
+async fn refuses_goal_pause_and_resume(driver: &'static str, name: &str) {
+    let db = TempDb::new(&format!("goal-resume-{driver}"));
+    let provider = FakeProvider::new(driver).with_driver(driver);
+    let (engine, _thread) = hanging_turn(&db, vec![provider], driver).await;
     for (command, text) in [("c3", "/goal resume"), ("c4", "/goal pause")] {
         let message = message_with(
             "t1",
@@ -8142,7 +8154,9 @@ async fn a_claude_goal_resume_is_refused_before_it_stops_work() {
         );
         assert_eq!(
             refused(&engine, message).await,
-            "Claude goals cannot be paused or resumed. Send /goal clear to remove the goal."
+            format!(
+                "{name} goals cannot be paused or resumed. Send /goal clear to remove the goal."
+            )
         );
     }
     let p = projection(&engine, "t1").await;
@@ -12878,6 +12892,8 @@ async fn a_provider_switch_hands_the_history_to_the_new_provider() {
         "Claude's thread holds run 1 already: {prompt}"
     );
     assert!(prompt.ends_with("\n\nUser message:\nand now?"), "{prompt}");
+    // The provider can tell the handed-over history from what the user typed.
+    assert_eq!(crate::lock(&claude.own_words)[1], "and now?");
     // The Codex exchange reaches Claude once: its user line and its reply, one of each.
     for line in ["what is the marker?", "echo: what is the marker?"] {
         assert_eq!(

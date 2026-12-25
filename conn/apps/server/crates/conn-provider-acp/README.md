@@ -382,6 +382,21 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   hear it, before the error returns; a refresh then fails with T3's sign-in instruction.
   Health checks start no agent until a session proves the sign-in. A `python-socks` failure
   keeps T3's diagnostic; other error details never reach the user.
+- **Goals** (`src/antigravity_goal.rs`): `agy` keeps a `/goal` armed in its conversation, across
+  turns, `session/cancel` and `session/resume`, until a reply holds `<!-- GOAL_COMPLETE -->` or
+  `<!-- GOAL_CANCELLED -->`. The thread shows the goal as long; `/goal clear` also removes it there.
+  `agy`'s own stop hook knows only its own subagents, so a goal that waits for delegated Conn work
+  would poll. Conn keeps one `PreInvocation` hook, `conn-goal-yield`, in the profile's
+  `config/hooks.json` next to any other hooks. `agy` runs `<self> antigravity-goal-hook` before
+  each model call. When the last transcript step is the goal's block and the session answers, on a
+  private socket, that delegated work will wake this conversation, the hook ends the turn. The goal
+  stays armed for the wake. Any failure answers `{}`, which lets `agy` continue, and is not reported,
+  as the hook's environment holds the API key. The block's wording is `agy` 1.6.4's
+  (`testdata/antigravity/goal_block_transcript.jsonl`).
+- **Slash commands** (`src/prompt.rs`): `agy` runs a `/command` anywhere in a prompt, code included.
+  In text the sender did not type (delegated results, PR notices, handed-over history, chip contents,
+  app context, captured windows) Conn puts a zero-width space before it. Inside code only `/goal` is
+  hidden, so quoted shell commands keep their paths.
 - **One accepted difference:** `BROWSER` runs this server (`<self> antigravity-browser -- %s`,
   which reports the URL on stderr with T3's marker) where T3 runs its Node with an inline
   script.

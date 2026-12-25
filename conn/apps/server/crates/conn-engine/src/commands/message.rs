@@ -270,7 +270,11 @@ pub(super) fn native_goal(
         Some("claudeAgent") if matches!(goal, GoalCommand::Pause | GoalCommand::Resume) => {
             reject("Claude goals cannot be paused or resumed. Send /goal clear to remove the goal.")
         }
-        Some("codex" | "claudeAgent") => Ok(Some(goal)),
+        // `agy` would take the word as a new goal.
+        Some("antigravity") if matches!(goal, GoalCommand::Pause | GoalCommand::Resume) => reject(
+            "Antigravity goals cannot be paused or resumed. Send /goal clear to remove the goal.",
+        ),
+        Some("codex" | "claudeAgent" | "antigravity") => Ok(Some(goal)),
         _ => Ok(None),
     }
 }

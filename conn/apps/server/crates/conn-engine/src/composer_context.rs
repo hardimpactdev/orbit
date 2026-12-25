@@ -556,11 +556,12 @@ fn decode(record: &Value) -> Option<Decoded> {
     })
 }
 
-/// `projectComposerContextForProvider`: the text a provider reads for a user message.
-pub(crate) fn project_for_provider(text: &str, records: &[Value]) -> String {
+/// `projectComposerContextForProvider`: the text a provider reads for a user message, and how
+/// many bytes at its end are the chips' contents.
+pub(crate) fn project_for_provider(text: &str, records: &[Value]) -> (String, usize) {
     let occurrences = collect(text);
     if occurrences.is_empty() {
-        return citations::expand_for_provider(text);
+        return (citations::expand_for_provider(text), 0);
     }
     // Two records with one id are both unavailable: neither payload is chosen.
     let mut by_id: HashMap<String, Option<Decoded>> = HashMap::new();
@@ -602,10 +603,11 @@ pub(crate) fn project_for_provider(text: &str, records: &[Value]) -> String {
             Some(r) => format!("{open}>\n{}\n</context>", escape_payload(&r.body)),
         });
     }
-    format!(
-        "{body}\n\n<t3_context version=\"1\">\n{}\n</t3_context>",
+    let envelope = format!(
+        "\n\n<t3_context version=\"1\">\n{}\n</t3_context>",
         entries.join("\n")
-    )
+    );
+    (format!("{body}{envelope}"), envelope.len())
 }
 
 #[cfg(test)]

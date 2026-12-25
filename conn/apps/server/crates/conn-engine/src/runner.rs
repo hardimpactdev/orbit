@@ -275,8 +275,9 @@ impl LiveThread {
 }
 
 /// A stored user message as every provider reads it: chips expanded into a context envelope,
-/// citations expanded (`ProviderTurnStartService`, `ProviderTurnControlService.steer`).
-fn provider_text(message: &Value) -> String {
+/// citations expanded (`ProviderTurnStartService`, `ProviderTurnControlService.steer`), and how
+/// many bytes at its end are that envelope.
+fn provider_text(message: &Value) -> (String, usize) {
     let records = message["context"]["records"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -1090,7 +1091,8 @@ impl Inner {
             }
         };
         let session: Arc<dyn Session> = Arc::from(opened.session);
-        if provider.driver() == "claudeAgent" && tools.is_some() {
+        // Only a thread with Conn's tools can have delegated work to wait for.
+        if tools.is_some() {
             let inner = Arc::downgrade(self);
             let thread_id = thread_id.to_owned();
             session.set_goal_stop_check(Arc::new(move || {
@@ -2164,7 +2166,7 @@ impl Inner {
             return Err(StartError::ShuttingDown);
         }
         let app_thread = from_json(context.thread.clone()).map_err(|e| e.to_string())?;
-        let user_text = provider_text(&context.message);
+        let (user_text, chips) = provider_text(&context.message);
         let delivery = self
             .deliver_handoffs(
                 &live,
@@ -2221,6 +2223,10 @@ impl Inner {
                 sender_thread_id: context.message["senderThreadId"]
                     .as_str()
                     .map(str::to_owned),
+                injected: conn_provider::InjectedText {
+                    before: text.len().saturating_sub(user_text.len()),
+                    after: chips,
+                },
                 message_id: context.run["userMessageId"]
                     .as_str()
                     .unwrap_or_default()
@@ -2597,6 +2603,7 @@ impl Inner {
         let mut recovered_input = original_input.clone();
         recovered_input.provider_thread = recovered_pt;
         recovered_input.provider_turn_ordinal = u32::try_from(turn_ordinal).unwrap_or(u32::MAX);
+        recovered_input.message.injected.before = text.len().saturating_sub(user_text.len());
         recovered_input.message.text = text;
         // The replacement native thread has no accepted attempts (T3 `resumeFellBack`), so
         // the provider opens it fresh rather than resuming a session that was never written.
@@ -4188,6 +4195,7 @@ impl Inner {
         });
         let delivered = match (live, target) {
             (Some(live), Some((provider_thread, provider_turn_id))) => {
+                let (text, chips) = provider_text(&message);
                 let input = SteerInput {
                     thread_id: thread_id.as_str().into(),
                     run_id: run_id.as_str().into(),
@@ -4201,7 +4209,11 @@ impl Inner {
                         scheduled_task_id: message["scheduledTaskId"].as_str().map(str::to_owned),
                         sender_thread_id: message["senderThreadId"].as_str().map(str::to_owned),
                         message_id: message_id.as_str().into(),
-                        text: provider_text(&message),
+                        text,
+                        injected: conn_provider::InjectedText {
+                            before: 0,
+                            after: chips,
+                        },
                         attachments: from_json(message["attachments"].clone()).unwrap_or_default(),
                     },
                     model_selection: model_selection

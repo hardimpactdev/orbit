@@ -16,6 +16,14 @@ fn main() -> ExitCode {
             .collect::<Vec<_>>();
         std::process::exit(conn_server::cli::acp_mcp_call(&args));
     }
+    // Antigravity's `PreInvocation` hook: ends a goal turn that waits for delegated work.
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            conn_provider_acp::GOAL_HOOK_SUBCOMMAND,
+        ))
+    {
+        std::process::exit(conn_provider_acp::goal_hook_main());
+    }
     // Antigravity's `BROWSER`: reports a sign-in URL instead of opening a browser.
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(conn_provider_acp::BROWSER_SUBCOMMAND))

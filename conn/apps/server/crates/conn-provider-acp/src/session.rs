@@ -870,6 +870,8 @@ struct Inner {
     #[cfg(test)]
     settlement_gate: std::sync::Mutex<Option<SettlementGate>>,
     pending_background: std::sync::atomic::AtomicBool,
+    /// Whether delegated work will wake the thread; the engine sets it after the open.
+    goal_stop_check: std::sync::Mutex<Option<conn_provider::GoalStopCheck>>,
     state: Mutex<State<DynEnv>>,
     /// The run whose start Stop abandoned (`abandon_turn_start`). Outside `state`, which a
     /// start holds across awaits; one is enough, as a stale id matches no later run.
@@ -1210,6 +1212,8 @@ impl AcpSession {
             && input.message.text.trim().eq_ignore_ascii_case("/compact")
         {
             "/compact".to_owned()
+        } else if flavor.driver == crate::antigravity::DRIVER {
+            prompt::antigravity_text(&input.message)
         } else {
             input.message.text.clone()
         };
@@ -1430,8 +1434,14 @@ impl AcpSession {
                 .collect();
             let mut text_blocks: Vec<String> = app_context
                 .iter()
-                .map(|entry| format!("<external_{0}>{1}</external_{0}>", entry.key, entry.text))
+                .map(|entry| inner.context_block(entry))
                 .collect();
+            blocks.splice(
+                0..0,
+                text_blocks
+                    .iter()
+                    .map(|block| obj().with("type", "text").with("text", block.clone())),
+            );
             let main_block_idx = (!text.is_empty()).then(|| {
                 let idx = text_blocks.len();
                 text_blocks.push(text.clone());
@@ -1440,15 +1450,6 @@ impl AcpSession {
             if send_notes {
                 text_blocks.push(notes.clone());
             }
-            blocks.splice(
-                0..0,
-                app_context.iter().map(|entry| {
-                    obj().with("type", "text").with(
-                        "text",
-                        format!("<external_{0}>{1}</external_{0}>", entry.key, entry.text),
-                    )
-                }),
-            );
             if send_notes {
                 blocks.push(obj().with("type", "text").with("text", notes.clone()));
             }
@@ -1585,6 +1586,7 @@ impl AcpSession {
             #[cfg(test)]
             settlement_gate: std::sync::Mutex::new(None),
             pending_background: std::sync::atomic::AtomicBool::new(false),
+            goal_stop_check: std::sync::Mutex::new(None),
             state: Mutex::new(State {
                 mapper,
                 events: Some(events),
@@ -1694,6 +1696,28 @@ impl AcpSession {
         };
         let connection = inner.start_runtime().await?;
         inner.start_session(&connection, &step, session_new).await
+    }
+
+    /// What [`crate::antigravity_goal`] asks about a conversation: whether it is this session's
+    /// own, not a subagent's, and delegated work will wake the thread.
+    pub(crate) fn delegated_work_will_wake(&self) -> crate::antigravity_goal::WillWake {
+        let inner = Arc::downgrade(&self.inner);
+        Arc::new(move |conversation| {
+            let inner = inner.clone();
+            Box::pin(async move {
+                let Some(inner) = inner.upgrade() else {
+                    return false;
+                };
+                if inner.state.lock().await.session_id.as_ref() != Some(&conversation) {
+                    return false;
+                }
+                let check = crate::lock(&inner.goal_stop_check).clone();
+                match check {
+                    Some(check) => check().await,
+                    None => false,
+                }
+            })
+        })
     }
 
     /// The agent's `initialize` result and the session setup result, as last seen.
@@ -3143,11 +3167,30 @@ impl Inner {
             attachments.to_vec(),
             self.config.attachments_dir.clone(),
         );
+        let hides_commands = self.config.flavor.driver == crate::antigravity::DRIVER;
         tokio::task::spawn_blocking(move || {
-            conn_provider_support::attachments::prompt_text(&text, &files, dir.as_deref())
+            let full =
+                conn_provider_support::attachments::prompt_text(&text, &files, dir.as_deref());
+            match full.strip_prefix(&text) {
+                // A captured window's text is not the sender's.
+                Some(added) if hides_commands => {
+                    format!("{text}{}", prompt::neutralize_slash_tokens(added))
+                }
+                _ => full,
+            }
         })
         .await
         .map_err(|_| protocol_error("attachment paths"))
+    }
+
+    /// An app's context as a prompt block.
+    fn context_block(&self, entry: &conn_provider::AppContextEntry) -> String {
+        let block = format!("<external_{0}>{1}</external_{0}>", entry.key, entry.text);
+        if self.config.flavor.driver == crate::antigravity::DRIVER {
+            prompt::neutralize_slash_tokens(&block)
+        } else {
+            block
+        }
     }
 
     async fn image_blocks(&self, attachments: &[Value]) -> ProviderResult<Vec<J>> {
@@ -5150,6 +5193,10 @@ impl Session for AcpSession {
         })
     }
 
+    fn set_goal_stop_check(&self, check: conn_provider::GoalStopCheck) {
+        *crate::lock(&self.inner.goal_stop_check) = Some(check);
+    }
+
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             let run_id = input.run_id.as_str().to_owned();
@@ -5384,9 +5431,12 @@ impl Session for AcpSession {
             };
             let attachments: Vec<_> = input.message.attachments.iter().map(to_json).collect();
             let images = inner.image_blocks(&attachments).await?;
-            let text = inner
-                .attachment_text(&input.message.text, &attachments)
-                .await?;
+            let text = if inner.config.flavor.driver == crate::antigravity::DRIVER {
+                prompt::antigravity_text(&input.message)
+            } else {
+                input.message.text.clone()
+            };
+            let text = inner.attachment_text(&text, &attachments).await?;
             let mut state = inner.state.lock().await;
             if state.mapper.current_provider_turn_id() != Some(input.provider_turn_id.as_str())
                 || state.mapper.turn_interrupted()
@@ -5549,14 +5599,11 @@ impl Session for AcpSession {
                 .app_context
                 .into_iter()
                 .filter(|e| {
-                    !input.message.text.trim_start().starts_with('/')
+                    !text.trim_start().starts_with('/')
                         && !state.effective_context_matches(&e.key, &e.text)
                 })
                 .collect();
-            let notes: Vec<_> = entries
-                .iter()
-                .map(|e| format!("<external_{0}>{1}</external_{0}>", e.key, e.text))
-                .collect();
+            let notes: Vec<_> = entries.iter().map(|e| inner.context_block(e)).collect();
             let mut text_blocks = notes.clone();
             let main_block_idx = (!text.is_empty()).then(|| {
                 let idx = text_blocks.len();
@@ -7322,6 +7369,7 @@ mod drain_tests {
             #[cfg(test)]
             settlement_gate: std::sync::Mutex::new(None),
             pending_background: std::sync::atomic::AtomicBool::new(false),
+            goal_stop_check: std::sync::Mutex::new(None),
             state: Mutex::new(State {
                 mapper,
                 events: Some(tx),

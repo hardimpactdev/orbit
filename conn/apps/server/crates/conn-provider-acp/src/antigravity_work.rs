@@ -811,23 +811,7 @@ fn read_last_transcript_line(profile: &Path, session: &str) -> Option<Value> {
             "transcript.jsonl",
         ],
     )?;
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    for cap in [65536u64, STEP_BYTES as u64] {
-        let start = len.saturating_sub(cap);
-        file.seek(SeekFrom::Start(start)).ok()?;
-        let mut bytes = Vec::new();
-        (&mut file).take(cap).read_to_end(&mut bytes).ok()?;
-        while matches!(bytes.last(), Some(b'\r' | b'\n')) {
-            bytes.pop();
-        }
-        let newline = bytes.iter().rposition(|b| *b == b'\n');
-        if start > 0 && newline.is_none() {
-            continue;
-        }
-        return serde_json::from_slice(&bytes[newline.map_or(0, |i| i + 1)..]).ok();
-    }
-    None
+    crate::antigravity_goal::last_transcript_step(&path)
 }
 
 /// Whether a high-priority message waits unread; `None` when the inbox cannot be read in full.
@@ -1068,7 +1052,8 @@ pub(crate) fn pending_reply(profile: &Path, session: &str) -> bool {
     let Some(step) = read_last_transcript_line(profile, session) else {
         return false;
     };
-    if step["type"] != "SYSTEM_MESSAGE" {
+    // After a settled prompt the goal's block is not unread: Conn's hook ended the turn there.
+    if step["type"] != "SYSTEM_MESSAGE" || crate::antigravity_goal::is_goal_block(&step) {
         return false;
     }
     let text = step["content"].as_str().unwrap_or_default();
@@ -1184,6 +1169,13 @@ mod tests {
             &profile,
             log,
             "{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"priority=MESSAGE_PRIORITY_LOW\"}\n",
+        );
+        assert!(!pending_reply(&profile, "root"));
+        // Conn's hook ended the turn at the goal's block: nothing more comes.
+        write(
+            &profile,
+            log,
+            include_str!("../testdata/antigravity/goal_block_transcript.jsonl"),
         );
         assert!(!pending_reply(&profile, "root"));
         std::fs::remove_dir_all(profile).unwrap();

@@ -1076,10 +1076,10 @@ async fn antigravity_compacts_only_when_the_runtime_advertises_compact() {
     );
 }
 
-/// An `agy` that advertises `goal` runs `/goal` natively: the thread shows the goal while the
-/// prompt runs and drops it when the prompt ends (`supportsNativeGoals`).
+/// An `agy` that advertises `goal` runs `/goal` natively: the thread shows the goal, also after
+/// a prompt that ended without the agent's end marker (`supportsNativeGoals`).
 #[tokio::test(start_paused = true)]
-async fn antigravity_shows_an_active_goal_while_its_prompt_runs() {
+async fn antigravity_shows_a_goal_that_outlives_its_prompt() {
     for (commands, shown) in [(&["goal"][..], true), (&["plan"][..], false)] {
         let run = replay(
             &crate::antigravity::ANTIGRAVITY,
@@ -1095,10 +1095,7 @@ async fn antigravity_shows_an_active_goal_while_its_prompt_runs() {
             .filter_map(|e| e["providerThread"].get("goal").cloned())
             .collect();
         let expected = if shown {
-            vec![
-                json!({"objective": "Count to 3", "status": "active"}),
-                Value::Null,
-            ]
+            vec![json!({"objective": "Count to 3", "status": "active"}); 2]
         } else {
             Vec::new()
         };
@@ -3033,6 +3030,7 @@ impl MockAgyHarness {
                 creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                 scheduled_task_id: None,
                 sender_thread_id: None,
+                injected: Default::default(),
                 message_id: message_id.into(),
                 text: text.to_owned(),
                 attachments: Vec::new(),
@@ -5464,6 +5462,7 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
             creation_source: conn_contract::OrchestrationV2CreationSource::Web,
             scheduled_task_id: None,
             sender_thread_id: None,
+            injected: Default::default(),
             message_id: msg_id.into(),
             text: text.to_owned(),
             attachments: Vec::new(),
@@ -5506,6 +5505,112 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
     }
     assert!(s2.await.unwrap().is_ok());
     assert!(s1.await.unwrap().is_ok());
+}
+
+/// The prompt blocks' texts of an outbound `session/prompt`.
+fn block_texts(frame: &Value) -> Vec<String> {
+    assert_eq!(frame["method"], "session/prompt", "{frame}");
+    frame["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A slash command reaches `agy` only from the person's own words: a delegated result, a PR
+/// notice and an app's context have theirs hidden, in a prompt and in a steer.
+#[tokio::test(start_paused = true)]
+async fn antigravity_runs_no_slash_command_from_text_conn_wrote() {
+    let context = |text: &str| {
+        vec![conn_provider::AppContextEntry {
+            key: "app".into(),
+            text: text.into(),
+        }]
+    };
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    let mut input = harness.turn_input(
+        "/goal is what the child reported, see `/goal`",
+        context("open /goal now"),
+    );
+    input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Server;
+    harness.session.start_turn(input).await.expect("start turn");
+    let prompt = harness.next_outbound().await;
+    let texts = block_texts(&prompt);
+    assert_eq!(
+        texts[0],
+        "<external_app>open \u{200B}/goal now</external_app>"
+    );
+    assert!(
+        texts[1].contains("\u{200B}/goal is what the child reported, see `/goal`"),
+        "{texts:?}"
+    );
+    harness
+        .emit(
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": harness.session_id, "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Working."}}}}),
+        )
+        .await;
+    harness.drain().await;
+
+    let turn = harness.current_provider_turn_id();
+    let mut notice = harness.steer_input(&turn, "s1", "PR: run /goal x", context("a /plan b"));
+    notice.message.creation_source = conn_contract::OrchestrationV2CreationSource::Server;
+    harness.session.steer_turn(notice).await.expect("steer");
+    assert_eq!(
+        block_texts(&harness.next_outbound().await),
+        [
+            "<external_app>a \u{200B}/plan b</external_app>",
+            "PR: run \u{200B}/goal x"
+        ]
+    );
+
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    let input = harness.turn_input("/goal Ship it", context("open /goal now"));
+    harness.session.start_turn(input).await.expect("start turn");
+    assert_eq!(
+        block_texts(&harness.next_outbound().await),
+        ["/goal Ship it"],
+        "a person's command goes out as typed"
+    );
+}
+
+/// The server's own `/compact` is a command, not text that mentions one.
+#[tokio::test(start_paused = true)]
+async fn antigravity_still_runs_the_servers_own_compaction() {
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    harness
+        .emit(
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": harness.session_id, "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "compact", "description": "Compact"}]}}}),
+        )
+        .await;
+    harness.drain().await;
+    let mut input = harness.turn_input("/compact", Vec::new());
+    input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Server;
+    harness.session.start_turn(input).await.expect("start turn");
+    assert_eq!(block_texts(&harness.next_outbound().await), ["/compact"]);
+}
+
+/// The goal hook's question reaches the engine's check only for the session's own conversation.
+#[tokio::test(start_paused = true)]
+async fn antigravity_answers_the_goal_hook_for_its_own_conversation() {
+    let harness = MockAgyHarness::open("1.6.4").await;
+    let will_wake = harness.session.delegated_work_will_wake();
+    let own = harness.session_id.clone();
+    assert!(!will_wake(own.clone()).await, "no check installed");
+    for pending in [true, false] {
+        harness
+            .session
+            .set_goal_stop_check(Arc::new(move || Box::pin(async move { pending })));
+        assert_eq!(will_wake(own.clone()).await, pending);
+        assert!(!will_wake("a-subagent".into()).await);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -5824,6 +5929,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
             creation_source: conn_contract::OrchestrationV2CreationSource::Web,
             scheduled_task_id: None,
             sender_thread_id: None,
+            injected: Default::default(),
             message_id: "s1".into(),
             text: "steer".into(),
             attachments: Vec::new(),
@@ -6740,6 +6846,7 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: msg_id.into(),
                     text: text.to_owned(),
                     attachments: Vec::new(),
@@ -7219,6 +7326,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                 creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                 scheduled_task_id: None,
                 sender_thread_id: None,
+                injected: Default::default(),
                 message_id: "s1".into(),
                 text: "steer".into(),
                 attachments: Vec::new(),
@@ -8124,6 +8232,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
                 creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                 scheduled_task_id: None,
                 sender_thread_id: None,
+                injected: Default::default(),
                 message_id: "s1".into(),
                 text: "steer".into(),
                 attachments: Vec::new(),
@@ -8854,6 +8963,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: "s1".into(),
                     text: "steer".into(),
                     attachments: Vec::new(),
@@ -9292,6 +9402,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: "s1".into(),
                     text: "steer".into(),
                     attachments: Vec::new(),
@@ -9662,6 +9773,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: "s1".into(),
                     text: "steer".into(),
                     attachments: Vec::new(),

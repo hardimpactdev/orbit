@@ -101,6 +101,8 @@ pub struct FakeProvider {
     pub turn_windows: Arc<Mutex<Vec<Option<u64>>>>,
     /// The text each turn got, in order: the user's, after any inline history.
     pub prompts: Arc<Mutex<Vec<String>>>,
+    /// The sender's own words in each of [`Self::prompts`] (`TurnMessage::parts`).
+    pub own_words: Arc<Mutex<Vec<String>>>,
     /// History injected into a native thread (`inject_history`): `(native id, items)`.
     pub injected: Arc<Mutex<Vec<(String, Value)>>>,
     /// Sessions take injected history, as Codex's `thread/inject_items`.
@@ -221,6 +223,7 @@ impl FakeProvider {
             hub_window: Arc::default(),
             turn_windows: Arc::default(),
             prompts: Arc::default(),
+            own_words: Arc::default(),
             injected: Arc::default(),
             injects: false,
             lose_injection_reply: Arc::default(),
@@ -479,6 +482,7 @@ struct FakeSession {
     native_has_turns: Arc<Mutex<Vec<Option<bool>>>>,
     turn_windows: Arc<Mutex<Vec<Option<u64>>>>,
     prompts: Arc<Mutex<Vec<String>>>,
+    own_words: Arc<Mutex<Vec<String>>>,
     injected: Arc<Mutex<Vec<(String, Value)>>>,
     injects: bool,
     lose_injection_reply: Arc<AtomicBool>,
@@ -663,6 +667,7 @@ impl Provider for FakeProvider {
                     native_has_turns: self.native_has_turns.clone(),
                     turn_windows: self.turn_windows.clone(),
                     prompts: self.prompts.clone(),
+                    own_words: self.own_words.clone(),
                     injected: self.injected.clone(),
                     injects: self.injects,
                     lose_injection_reply: self.lose_injection_reply.clone(),
@@ -1051,6 +1056,7 @@ impl Session for FakeSession {
             crate::lock(&self.turn_windows).push(input.context_window);
             let text = input.message.text.clone();
             crate::lock(&self.prompts).push(text.clone());
+            crate::lock(&self.own_words).push(input.message.parts().1.to_owned());
             #[cfg(test)]
             let start_gate = crate::lock(&self.start_turn_gate).take();
             #[cfg(test)]

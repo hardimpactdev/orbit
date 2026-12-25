@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use conn_contract::to_json;
+use conn_provider::goal::GoalCommand;
 use conn_provider::{ProviderEvent, TurnInput};
 use conn_provider_support::ids::{self, Env, encode_component, join_id};
 use serde_json::{Map, Value, json};
@@ -84,6 +85,9 @@ struct PendingPromptSteer {
     /// that completes normally has read it, unless that prompt then ended without `end_turn`.
     accepted: Option<i64>,
 }
+
+/// What `agy` has the model write to end its `/goal`. In any reply of a turn it ends the goal.
+const GOAL_END_MARKERS: [&str; 2] = ["<!-- GOAL_COMPLETE -->", "<!-- GOAL_CANCELLED -->"];
 
 #[derive(Debug, Default)]
 struct TextStream {
@@ -203,7 +207,7 @@ pub(crate) struct Mapper<E: Env> {
     /// The model of the latest turn, which `context_usage` belongs to.
     usage_model: Option<Value>,
     /// The agent advertises a `goal` command (`supportsNativeGoals`): a `/goal` prompt shows
-    /// its objective on the thread while the prompt runs.
+    /// its objective on the thread until the goal ends.
     pub(crate) native_goals: bool,
     pending: HashMap<String, PendingRequest>,
     logged: HashSet<String>,
@@ -550,7 +554,7 @@ impl<E: Env> Mapper<E> {
                 .strip_prefix("/compact")
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
         self.turn_seq += 1;
-        let turn = Turn {
+        let mut turn = Turn {
             seq: self.turn_seq,
             thread_id: input.thread_id.as_str().to_owned(),
             run_id: input.run_id.as_str().to_owned(),
@@ -591,6 +595,20 @@ impl<E: Env> Mapper<E> {
             pending_prompt_steers: Vec::new(),
             completed_pre_steer_reply: None,
         };
+        // ACP reports no goal state. A native /goal belongs to the conversation: it outlives
+        // turns, `session/cancel` and `session/resume` until the agent reports its end
+        // ([`Self::end_reported_goal`]) or the user clears it.
+        match conn_provider::goal::parse_command(input.message.parts().1, !no_attachments) {
+            Some(GoalCommand::Set(objective)) if self.native_goals => set(
+                &mut turn.provider_thread,
+                "goal",
+                json!({"objective": objective, "status": "active"}),
+            ),
+            Some(GoalCommand::Clear) if !turn.provider_thread["goal"].is_null() => {
+                set(&mut turn.provider_thread, "goal", Value::Null);
+            }
+            _ => {}
+        }
         let running = self.provider_turn_payload(&turn, "running", None);
         self.event(
             json!({"type": "provider_turn.updated", "threadId": turn.thread_id, "providerTurn": running}),
@@ -605,20 +623,6 @@ impl<E: Env> Mapper<E> {
         set(&mut thread, "status", json!("active"));
         set(&mut thread, "contextUsage", turn.context_usage.clone());
         set(&mut thread, "nativeMetadata", turn.native_metadata.clone());
-        // ACP reports no goal state: a native /goal runs for as long as the prompt that set it.
-        let goal = self
-            .native_goals
-            .then(|| conn_provider::goal::parse_command(user_text, !no_attachments))
-            .flatten();
-        if let Some(conn_provider::goal::GoalCommand::Set(objective)) = goal {
-            set(
-                &mut thread,
-                "goal",
-                json!({"objective": objective, "status": "active"}),
-            );
-        } else if !thread["goal"].is_null() {
-            set(&mut thread, "goal", Value::Null);
-        }
         set(&mut thread, "updatedAt", json!(turn.started_at));
         self.provider_thread = Some(thread.clone());
         self.event(
@@ -896,13 +900,39 @@ impl<E: Env> Mapper<E> {
                 if kind == TextKind::Assistant {
                     turn.last_assistant_segment = Some(segment.clone());
                 }
+                let ends_goal = kind == TextKind::Assistant
+                    && GOAL_END_MARKERS.iter().any(|m| segment.text.contains(m));
                 if let Some(source) = segment.source_message_id.clone() {
                     // Bounded by the agent's message ids within one turn; dropped with the turn.
                     Self::stream(turn, kind)
                         .closed_named
                         .insert(source, segment);
                 }
+                if ends_goal {
+                    self.end_reported_goal(out);
+                }
             }
+        }
+    }
+
+    /// The agent reported its native goal complete or cancelled.
+    fn end_reported_goal(&mut self, out: &mut Vec<Out>) {
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        if turn.provider_thread["goal"].is_null() {
+            return;
+        }
+        set(&mut turn.provider_thread, "goal", Value::Null);
+        let now = self.env.now();
+        if let Some(thread) = self.provider_thread.as_mut() {
+            set(thread, "goal", Value::Null);
+            set(thread, "updatedAt", json!(now));
+            let thread = thread.clone();
+            self.event(
+                json!({"type": "provider_thread.updated", "providerThread": thread}),
+                out,
+            );
         }
     }
 
@@ -2738,15 +2768,6 @@ impl<E: Env> Mapper<E> {
         set(&mut thread, "firstRunOrdinal", first);
         set(&mut thread, "contextUsage", turn.context_usage.clone());
         set(&mut thread, "nativeMetadata", turn.native_metadata.clone());
-        // A native /goal ends with the prompt that set it.
-        if !thread["goal"].is_null()
-            || self
-                .provider_thread
-                .as_ref()
-                .is_some_and(|t| !t["goal"].is_null())
-        {
-            set(&mut thread, "goal", Value::Null);
-        }
         set(&mut thread, "updatedAt", json!(now));
         self.provider_thread = Some(thread.clone());
         self.event(
@@ -3274,6 +3295,109 @@ mod tests {
                 json!({"runtimeMode": "full-access", "interactionMode": "default", "cwd": "/w"}),
             )
             .unwrap(),
+        }
+    }
+
+    /// One Antigravity turn on `thread`: the message, the agent's replies, how the prompt
+    /// ended. Returns the thread's row after it and the goal each row on the way showed.
+    fn goal_turn(
+        mapper: &mut Mapper<FixedEnv>,
+        run: u32,
+        thread: &Value,
+        message: &str,
+        replies: &[&str],
+        stop: &str,
+    ) -> (Value, Vec<Value>) {
+        let mut input = antigravity_turn_input(run, thread.clone());
+        input.message.text = message.to_owned();
+        let mut outs = mapper.begin_turn(&input, "sess-1", message);
+        for (n, reply) in replies.iter().enumerate() {
+            outs.extend(
+                mapper.session_update(&json!({"sessionId": "sess-1", "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": format!("{run}-{n}"),
+                "content": {"type": "text", "text": reply}}})),
+            );
+        }
+        outs.extend(mapper.prompt_settled(PromptOutcome::Stopped(stop.to_owned())));
+        let rows: Vec<Value> = outs
+            .iter()
+            .filter_map(|out| match out {
+                Out::Event(event) => Some(to_json(event)),
+                _ => None,
+            })
+            .filter(|event| event["type"] == "provider_thread.updated")
+            .map(|event| event["providerThread"].clone())
+            .collect();
+        let goals = rows.iter().map(|row| row["goal"].clone()).collect();
+        (rows.last().unwrap().clone(), goals)
+    }
+
+    fn goal_mapper() -> Mapper<FixedEnv> {
+        let mut mapper = Mapper::new(
+            FixedEnv::default(),
+            &crate::antigravity::ANTIGRAVITY,
+            "antigravity",
+            "s",
+        );
+        mapper.set_root_session("sess-1");
+        mapper.native_goals = true;
+        mapper
+    }
+
+    #[test]
+    fn an_antigravity_goal_lasts_until_the_agent_or_the_user_ends_it() {
+        let active = json!({"objective": "Ship it", "status": "active"});
+        for (message, reply) in [
+            ("The child finished.", "All done. <!-- GOAL_COMPLETE -->"),
+            ("Stop the goal.", "Stopped. <!-- GOAL_CANCELLED -->"),
+            ("/goal clear", "Cleared."),
+        ] {
+            let mut mapper = goal_mapper();
+            let thread = mapper.make_provider_thread("t1", "sess-1");
+            let (thread, goals) = goal_turn(
+                &mut mapper,
+                1,
+                &thread,
+                "/goal Ship it",
+                &["Waiting."],
+                "end_turn",
+            );
+            assert!(goals.iter().all(|goal| *goal == active), "{goals:?}");
+            // A wake, then Stop: `session/cancel` leaves `agy`'s goal armed.
+            let (thread, _) = goal_turn(&mut mapper, 2, &thread, "A wake.", &["More."], "end_turn");
+            let (thread, _) = goal_turn(&mut mapper, 3, &thread, "Hi.", &["Mo"], "cancelled");
+            assert_eq!(thread["goal"], active);
+            // `session/resume` in a new process, before `agy` lists its commands.
+            let mut mapper = goal_mapper();
+            mapper.native_goals = false;
+            let (thread, _) = goal_turn(&mut mapper, 4, &thread, "Go on.", &["Yes."], "end_turn");
+            assert_eq!(thread["goal"], active);
+            let (thread, _) = goal_turn(
+                &mut mapper,
+                5,
+                &thread,
+                message,
+                &[reply, "Bye."],
+                "end_turn",
+            );
+            assert_eq!(thread["goal"], Value::Null, "{message}");
+            let (thread, _) = goal_turn(&mut mapper, 6, &thread, "Thanks", &["Ok"], "end_turn");
+            assert_eq!(thread["goal"], Value::Null, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_turn_without_a_goal_command_shows_no_goal() {
+        let mut mapper = goal_mapper();
+        let thread = mapper.make_provider_thread("t1", "sess-1");
+        for (n, message) in ["hello", "what does /goal do?", "/goal clear", "/goal"]
+            .into_iter()
+            .enumerate()
+        {
+            let reply = "It ends with <!-- GOAL_COMPLETE -->";
+            let run = u32::try_from(n).unwrap() + 1;
+            let (_, goals) = goal_turn(&mut mapper, run, &thread, message, &[reply], "end_turn");
+            assert!(goals.iter().all(Value::is_null), "{message}: {goals:?}");
         }
     }
 

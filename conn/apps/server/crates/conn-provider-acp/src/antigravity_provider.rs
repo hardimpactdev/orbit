@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::antigravity::{self, AntigravitySettings, Directories, Observed};
+use crate::antigravity_goal;
 use crate::antigravity_slot::{self, SlotPath};
 use crate::session::{self, AcpSession, OpenControl, OpenError, SessionNew, SpawnError};
 use crate::{ANTIGRAVITY, MAX_LINE_BYTES, lock, stop_process};
@@ -99,6 +100,7 @@ impl AntigravityProvider {
         cwd: &str,
         thread: Option<&str>,
         servers: &[conn_provider::McpServer],
+        gate: antigravity_goal::Gate,
     ) -> ProviderResult<(session::Spawner, SlotPath)> {
         let slot = match thread {
             Some(thread) => antigravity_slot::thread_slot(&self.dirs.profile, thread),
@@ -129,6 +131,7 @@ impl AntigravityProvider {
                 self.self_command(),
                 cwd.to_owned(),
                 thread.map(str::to_owned),
+                gate,
             ),
             slot,
         ))
@@ -285,8 +288,9 @@ impl AntigravityProvider {
             }));
         }
         let workspace = thread.is_some();
+        let gate = antigravity_goal::Gate::default();
         let (spawner, slot) = self
-            .session_spawner(&cwd, thread.as_deref(), &mcp_servers)
+            .session_spawner(&cwd, thread.as_deref(), &mcp_servers, gate.clone())
             .await?;
         let (dirs, settings) = (self.dirs.clone(), self.settings.clone());
         tokio::task::spawn_blocking(move || antigravity::prepare_profile(&dirs, &settings))
@@ -335,6 +339,7 @@ impl AntigravityProvider {
                         self.auth_required();
                     }
                 })?;
+        let _ = gate.set(session.delegated_work_will_wake());
         let (initialize, setup) = session.handshake().await;
         self.session_started(&initialize, &setup, workspace.then_some(cwd.as_str()));
         // T3 publishes the session, then its event stream: the metadata the agent sent
@@ -608,6 +613,7 @@ fn spawner(
     self_command: String,
     cwd: String,
     thread: Option<String>,
+    gate: antigravity_goal::Gate,
 ) -> session::Spawner {
     Arc::new(move || {
         // Held until the process has ended: one process per slot.
@@ -627,7 +633,17 @@ fn spawner(
                     .is_some_and(|folder| std::fs::create_dir_all(folder).is_ok())
             });
         let live_log = profile_mcp_log.as_deref().map(antigravity::LiveLog::new);
-        let launch = antigravity::launch(
+        // Without it a goal keeps running while it waits, as `agy` does on its own.
+        let goal_hook = thread.is_some().then(|| {
+            antigravity_goal::install(&dirs.profile, &self_command)?;
+            antigravity_goal::Listener::start(&run_temp, gate.clone())
+        });
+        let goal_hook = goal_hook.and_then(|started| {
+            started
+                .inspect_err(|error| eprintln!("Antigravity goals cannot wait idle: {error}"))
+                .ok()
+        });
+        let mut launch = antigravity::launch(
             &executable,
             &dirs,
             &slot.relative,
@@ -637,6 +653,12 @@ fn spawner(
             &run_temp,
             profile_mcp_log.as_deref(),
         );
+        if let Some(hook) = &goal_hook {
+            launch.env.push((
+                antigravity_goal::SOCKET_ENV.to_owned(),
+                hook.socket.display().to_string(),
+            ));
+        }
         let spec = LaunchSpec {
             program: PathBuf::from(&launch.program),
             args: launch.args.clone(),
@@ -677,6 +699,7 @@ fn spawner(
                     // stays (a child still holding it) is left for the OS temp policy. The
                     // slot's account files are reconciled and its lock released only now.
                     let _ = tokio::task::spawn_blocking(move || {
+                        drop(goal_hook);
                         let _ = std::fs::remove_dir_all(&run_temp);
                         drop(live_log);
                         held.release();
@@ -854,7 +877,9 @@ impl Provider for AntigravityProvider {
                 .ok_or(ProviderError::SessionStopped)?
                 .to_string_lossy()
                 .into_owned();
-            let (spawner, _) = self.session_spawner(&cwd, None, &[]).await?;
+            let (spawner, _) = self
+                .session_spawner(&cwd, None, &[], antigravity_goal::Gate::default())
+                .await?;
             // From the first poll of generate onward, the worker owns cleanup through child exit.
             scratch.0.take();
             crate::text_generation::Helper {
@@ -2161,6 +2186,7 @@ for arg in "$@"; do
   [ "$prev" = --app-data-dir ] && app="$arg"
   prev="$arg"
 done
+printf '%s' "$CONN_ANTIGRAVITY_GOAL_SOCKET" > '{goal_socket}'
 printf '%s' "$app" > '{app_data}'
 while IFS= read -r line; do
   id=${{line##*,\"id\":}}
@@ -2183,6 +2209,7 @@ while IFS= read -r line; do
 done
 "#,
             pid = root.join("pid").display(),
+            goal_socket = root.join("goal-socket").display(),
             app_data = root.join("app-data").display(),
         );
         conn_support::test_util::executable(&path, &script).unwrap();
@@ -2253,7 +2280,12 @@ done
         std::fs::create_dir_all(&shared).unwrap();
         std::fs::write(shared.join("acp_token.json"), "token").unwrap();
         let (spawner, slot) = provider
-            .session_spawner(root.to_str().unwrap(), Some("thread-1"), &[])
+            .session_spawner(
+                root.to_str().unwrap(),
+                Some("thread-1"),
+                &[],
+                antigravity_goal::Gate::default(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -2278,6 +2310,11 @@ done
                 .unwrap()
                 .is_symlink()
         );
+        let hooks =
+            std::fs::read_to_string(provider.dirs.profile.join("config/hooks.json")).unwrap();
+        assert!(hooks.contains(antigravity_goal::GOAL_HOOK_SUBCOMMAND));
+        let socket = PathBuf::from(std::fs::read_to_string(root.join("goal-socket")).unwrap());
+        assert!(socket.exists(), "{socket:?}");
         let lock_file = std::fs::File::options()
             .write(true)
             .open(slot.dir.join(".conn.lock"))
@@ -2288,6 +2325,7 @@ done
         ));
         (spawned.stop)(session::StopKind::Kill).await;
         lock_file.try_lock().unwrap();
+        assert!(!socket.exists(), "the socket goes with its process");
         assert!(slot.dir.exists(), "a thread slot stays");
         assert!(!pid_alive(pid(&root)), "the agent still runs");
         let _ = std::fs::remove_dir_all(&root);

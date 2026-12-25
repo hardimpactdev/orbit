@@ -202,6 +202,7 @@ async fn run() {
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: format!("message-{n}").as_str().into(),
                     text: "Write a 120-word paragraph about tides. No tools.".into(),
                     attachments: vec![],

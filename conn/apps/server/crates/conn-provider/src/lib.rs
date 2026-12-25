@@ -914,9 +914,35 @@ pub struct TurnMessage {
     pub creation_source: OrchestrationV2CreationSource,
     pub scheduled_task_id: Option<String>,
     pub sender_thread_id: Option<String>,
+    pub injected: InjectedText,
+}
+
+/// How many bytes of a [`TurnMessage`]'s text Conn put around the sender's own words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InjectedText {
+    /// Handed-over history, before them.
+    pub before: usize,
+    /// The contents of the message's context chips, after them.
+    pub after: usize,
 }
 
 impl TurnMessage {
+    /// The text in order: what Conn put before the sender's words, those words, and what it
+    /// put after them. A message Conn Server wrote has no sender's words.
+    pub fn parts(&self) -> (&str, &str, &str) {
+        let text = self.text.as_str();
+        if self.creation_source == OrchestrationV2CreationSource::Server {
+            return (text, "", "");
+        }
+        let split = || {
+            let (before, rest) = text.split_at_checked(self.injected.before)?;
+            let (own, after) =
+                rest.split_at_checked(rest.len().checked_sub(self.injected.after)?)?;
+            Some((before, own, after))
+        };
+        split().unwrap_or(("", text, ""))
+    }
+
     /// A message a person sent from the web client.
     pub fn user(message_id: MessageId, text: String, attachments: Vec<ChatAttachment>) -> Self {
         Self {
@@ -927,6 +953,7 @@ impl TurnMessage {
             creation_source: OrchestrationV2CreationSource::Web,
             scheduled_task_id: None,
             sender_thread_id: None,
+            injected: InjectedText::default(),
         }
     }
 
@@ -1562,6 +1589,7 @@ mod tests {
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: InjectedText::default(),
                     message_id: "u1".into(),
                     text: "hi".into(),
                     attachments: vec![],
