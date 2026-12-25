@@ -29,6 +29,8 @@ test("a guest command waits for the client's first line and never sees it", () =
 test("a machine is awake only once its agent reports processes and its address", () => {
   const network = { eth0: { addresses: [{ address: "fe80::1" }, { address: "10.241.10.7" }] } };
   expect(awake({ processes: 31, network }, "10.241.10.7")).toBe(true);
+  // A machine's agent reports the machine's own interface names.
+  expect(awake({ processes: 31, network: { lo: { addresses: [{ address: "127.0.0.1" }] }, enp5s0: network.eth0 } }, "10.241.10.7")).toBe(true);
   // Without the agent the address may still be known, from the DHCP lease.
   expect(awake({ processes: -1, network }, "10.241.10.7")).toBe(false);
   expect(awake({ processes: 31, network }, "10.241.10.8")).toBe(false);

@@ -127,8 +127,10 @@ export const opened = (input: string) => "\n" + input;
 // the operation at once. A machine does that until its agent runs. So ask the daemon, which
 // knows its processes only through the agent, and never try a command to find out.
 type State = { processes?: number; network?: Record<string, { addresses?: { address: string }[] }> | null };
+// The agent also names the machine's interface as the machine does, which is not eth0.
 export const awake = (state: State, address: string) =>
-  (state.processes ?? -1) > 0 && !!state.network?.eth0?.addresses?.some((a) => a.address === address);
+  (state.processes ?? -1) > 0 &&
+  Object.values(state.network ?? {}).some((nic) => nic.addresses?.some((a) => a.address === address));
 // The only way a proof starts a guest: it returns once the guest can take a command.
 export async function boot(
   w: World,
