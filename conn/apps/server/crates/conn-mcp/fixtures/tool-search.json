@@ -62,8 +62,7 @@
       "query": "conn_thread_read",
       "names": [
         "conn_thread_read",
-        "conn_workflow_stop",
-        "conn_thread_launch"
+        "conn_workflow_stop"
       ]
     },
     {

@@ -1381,6 +1381,20 @@ mod tests {
         }
     }
 
+    /// The polling rule names both thread tools, and a running delegate is no thread to read.
+    #[test]
+    fn orchestration_text_forbids_polling_delegates_with_thread_tools() {
+        let line = |start: &str| {
+            AGENT_INSTRUCTIONS
+                .lines()
+                .find(|line| line.starts_with(start))
+                .unwrap()
+        };
+        let polling = line("- Follow a running delegate's `next`.");
+        assert!(polling.contains("`conn_thread_wait`, `conn_thread_read`"));
+        assert!(line("- Given a thread id,").contains("except your own running delegate"));
+    }
+
     /// A provider that answers every turn with one assistant message and a terminal.
     struct EchoProvider {
         id: ProviderInstanceId,

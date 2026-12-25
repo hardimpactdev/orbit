@@ -209,7 +209,8 @@ async fn a_worktree_child_gets_its_own_checkout_from_the_parent_commit() {
     );
 
     // The child ran, in its checkout.
-    agent
+    Client::open(&f.service, client(true))
+        .await
         .ok(
             "conn_thread_wait",
             json!({"threadId": child, "timeoutMs": 10_000}),
@@ -389,7 +390,8 @@ async fn a_fenced_parents_worktree_child_runs_no_setup_script() {
         )
         .await;
     let child = task["childThreadId"].as_str().unwrap().to_owned();
-    agent
+    Client::open(&f.service, client(true))
+        .await
         .ok(
             "conn_thread_wait",
             json!({"threadId": child, "timeoutMs": 30_000}),
@@ -484,7 +486,8 @@ async fn a_worktree_childs_setup_script_runs_once_in_its_worktree() {
         )
         .await;
     let child = task["childThreadId"].as_str().unwrap().to_owned();
-    agent
+    Client::open(&f.service, client(true))
+        .await
         .ok(
             "conn_thread_wait",
             json!({"threadId": child, "timeoutMs": 30_000}),
@@ -600,7 +603,8 @@ async fn a_worktree_child_waits_for_its_synchronous_setup() {
             );
             std::fs::write(&gate, exit).unwrap();
         }
-        agent
+        Client::open(&f.service, client(true))
+            .await
             .ok(
                 "conn_thread_wait",
                 json!({"threadId": child, "timeoutMs": 30_000}),

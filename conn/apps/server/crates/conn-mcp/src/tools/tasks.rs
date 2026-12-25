@@ -19,7 +19,10 @@ use crate::{Caller, view};
 const DEFAULT_TASK_WAIT_MS: u64 = 4 * 60 * 1000;
 /// `ORCHESTRATOR_MCP_RUNNING_TASK_NEXT` (hand-owned): the schema takes
 /// any string since b12470dcad, so the catalog does not hold it.
-pub(super) const RUNNING_TASK_NEXT: &str = include_str!("../running-task-next.txt");
+pub(crate) const RUNNING_TASK_NEXT: &str = include_str!("../running-task-next.txt");
+/// The `next` of an agent's `conn_thread_wait` that timed out on a thread whose end does not
+/// wake it.
+pub(crate) const TIMED_OUT_WAIT_NEXT: &str = include_str!("../timed-out-wait-next.txt");
 pub(super) const TERMINAL: [&str; 4] = ["completed", "failed", "cancelled", "interrupted"];
 const TASK_PREFIX: &str = "node:delegated-task:";
 
@@ -926,6 +929,39 @@ async fn remote_row(cx: &Cx<'_>, parent: &str, task_id: &str) -> Result<Option<V
             })
         })
         .cloned())
+}
+
+/// The calling thread's open tasks that `target` picks and whose end will wake that thread
+/// ([`conn_engine::task_will_wake`]), oldest first. None for a caller with no thread.
+pub(crate) async fn waking_tasks(
+    cx: &Cx<'_>,
+    target: impl Fn(&Value) -> bool,
+) -> Result<Vec<Value>, ToolError> {
+    let Some(own) = cx.caller_projection().await? else {
+        return Ok(vec![]);
+    };
+    Ok(own["subagents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            target(row)
+                && row["runId"]
+                    .as_str()
+                    .and_then(|run| view::run_by_id(&own, run))
+                    .is_some_and(|run| conn_engine::task_will_wake(&own["thread"], row, run))
+        })
+        .cloned()
+        .collect())
+}
+
+/// Whether `run` of the local child `thread` is `task`'s work: the task it carries, else the
+/// child's original task, which owns untagged runs unless it adopted the thread.
+pub(super) fn owns_run(task: &Value, thread: &Value, run: &Value) -> bool {
+    match run["delegatedTaskId"].as_str() {
+        Some(owner) => task["id"] == owner,
+        None => task["adoptedAt"].is_null() && task["id"].as_str() == original_task(thread),
+    }
 }
 
 /// `OrchestratorMcpDelegateTaskResult` for a task of `parent` (`readTask`,

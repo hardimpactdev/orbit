@@ -579,6 +579,24 @@ mod tests {
         }
     }
 
+    /// Agents are told to be woken, not to poll, and `delegate_task` stays loaded where
+    /// Antigravity trims its tools.
+    #[test]
+    fn waiting_guidance_points_to_the_wake() {
+        let (wait, _) = tool("conn_thread_wait").unwrap();
+        let text = wait["description"].as_str().unwrap();
+        assert!(!text.contains("without, call again"), "{text}");
+        assert!(text.contains("`next`"), "{text}");
+        let (launch, _) = tool("conn_thread_launch").unwrap();
+        let text = launch["description"].as_str().unwrap();
+        assert!(text.contains("`attach_subagent`"), "{text}");
+        for polled in ["conn_thread_wait", "conn_thread_read"] {
+            assert!(!text.contains(polled), "{text}");
+        }
+        let (delegate, _) = tool("delegate_task").unwrap();
+        assert_eq!(delegate["_meta"], json!({"antigravity/alwaysLoad": true}));
+    }
+
     /// The catalog is byte for byte what a live TypeScript server listed
     /// (`fixtures/ts-tools-list.json`, a real `tools/list` reply).
     #[test]

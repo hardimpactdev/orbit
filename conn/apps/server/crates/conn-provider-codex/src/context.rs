@@ -124,6 +124,16 @@ mod tests {
                 "",
             );
             edit(
+                &mut expected["conn_orchestration_01"],
+                "Don't poll it (`task_status`, `sleep`,",
+                "Don't poll it (`task_status`, `conn_thread_wait`, `conn_thread_read`, `sleep`,",
+            );
+            edit(
+                &mut expected["conn_orchestration_02"],
+                "`conn_thread_read` it before you answer about it.",
+                "`conn_thread_read` it before you answer about it, except your own running delegate: its completion wakes you.",
+            );
+            edit(
                 &mut expected["conn_orchestration_02"],
                 "No card or host fallback.",
                 "No card or host fallback. For an existing thread, use the destination environment's `threadId`.",

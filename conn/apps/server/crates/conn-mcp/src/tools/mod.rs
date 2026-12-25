@@ -292,6 +292,9 @@ pub(crate) async fn call(
                 crate::remote_tasks::answered(&cx, &target, &request).await;
                 return Ok(answered);
             }
+            if name == "conn_thread_wait" {
+                return crate::remote_tasks::wait(&cx, target, args).await;
+            }
             return cx.forward(name, args, target).await;
         }
     }

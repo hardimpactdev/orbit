@@ -121,7 +121,13 @@ Where they differ, because the engine does not do it yet:
   is recorded as `createdBy: user` (the engine's `launch` sets it). Without `modelSelection`
   a client gets the first ready provider's first model.
 - `conn_thread_wait` ends on `waiting` too, as Orbit's driver expects; no restart chains, since the
-  engine ends a run on restart.
+  engine ends a run on restart. An agent never blocks on its own delegate, local or remote, whose
+  end wakes it (`conn_engine::task_will_wake`): the call returns at once with the running task's
+  `next`, also after the child's own turn ended while its task still waits on the child's work.
+  With several open follow-ups on one thread, the named run's task answers, else the newest. An
+  agent's wait that times out on any other thread returns a `next` that points to
+  `attach_subagent`. Callers with no thread (Conn CLI, Orbit's driver, a linked server's
+  follower) wait as asked and get no `next`.
 - `conn_thread_update`: `rename` only.
 - `conn_thread_search` follows `searchThreads` (`ThreadSearch.ts`): title hits among the
   project's active listed threads, matched as `scoreThreadSearch` matches them. Every word must
@@ -181,7 +187,7 @@ Codex). `preview_*` in **O** names all 13 preview tools.
 | `conn_thread_read` | served | reads | | O |
 | `conn_thread_update` | served | writesThreads | | |
 | `conn_thread_send` | served | afterForwarding(writesThreads) | | O |
-| `conn_thread_wait` | served | reads | | |
+| `conn_thread_wait` | served | reads | | O |
 | `conn_thread_interrupt` | served | writesThreads | | O |
 | `conn_thread_search` | served | reads | | |
 | `conn_thread_launch` | served | startsThreads | | O |

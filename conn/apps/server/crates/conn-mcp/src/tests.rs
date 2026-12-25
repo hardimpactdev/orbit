@@ -1039,11 +1039,12 @@ async fn an_agent_delegates_a_task_and_is_woken() {
             json!({"threadId": child, "message": "async work", "mode": "steer"}),
         )
         .await;
-    c.ok(
-        "conn_thread_wait",
-        json!({"threadId": child, "timeoutMs": 10_000}),
-    )
-    .await;
+    swamp
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": child, "timeoutMs": 10_000}),
+        )
+        .await;
     let status = c.ok("task_status", json!({"taskId": task_id})).await;
     assert_eq!(
         (status["status"].as_str(), status["workState"].as_str()),
@@ -1381,7 +1382,7 @@ async fn writes_need_a_live_caller_within_the_target_limits() {
         "cancel_requested"
     );
     // T3 refuses to archive a thread with running delegated tasks: the stop ends first.
-    agent
+    swamp
         .ok(
             "conn_thread_wait",
             json!({"threadId": task["childThreadId"], "timeoutMs": 10_000}),
@@ -2626,6 +2627,7 @@ fn agent_texts() -> Vec<&'static str> {
         crate::AGENT_INSTRUCTIONS,
         crate::CLAUDE_INSTRUCTIONS,
         include_str!("running-task-next.txt"),
+        include_str!("timed-out-wait-next.txt"),
         include_str!("../../conn-provider-codex/src/instructions.rs"),
         include_str!("../../conn-provider-claude/src/launch.rs"),
         include_str!("../../conn-provider-acp/src/instructions.rs"),
@@ -3437,6 +3439,7 @@ mod peers;
 mod task_selection;
 mod thread_read;
 mod thread_send;
+mod thread_wait;
 mod threads_handoff;
 
 #[tokio::test(flavor = "current_thread")]
@@ -5419,6 +5422,20 @@ async fn a_child_waiting_on_its_own_delegate_holds_its_result() {
     assert_eq!(status["status"], "running", "{status}");
     assert_eq!(status["workState"], "waiting_for_children");
     assert!(status["summary"].is_null());
+    // The child's turn ended but its task did not: the parent's wait still says it is woken.
+    for run in [Value::Null, child["childRunId"].clone()] {
+        let waited = parent_agent
+            .ok(
+                "conn_thread_wait",
+                json!({"threadId": child_id, "runId": run}),
+            )
+            .await;
+        assert_eq!(waited["runId"], child["childRunId"], "{waited}");
+        assert_eq!(waited["status"], "completed", "{waited}");
+        assert_eq!(waited["timedOut"], false, "{waited}");
+        assert_eq!(waited["next"], status["next"], "{waited}");
+        assert!(waited["next"].is_string(), "{waited}");
+    }
     let row = &projection_of(&f, &parent).await["subagents"][0];
     assert_eq!(row["status"], "running", "{row}");
     assert!(row["result"].is_null());
@@ -5434,6 +5451,11 @@ async fn a_child_waiting_on_its_own_delegate_holds_its_result() {
         )
         .await;
     assert_eq!(settled["timedOut"], false, "{settled}");
+    let waited = parent_agent
+        .ok("conn_thread_wait", json!({"threadId": child_id}))
+        .await;
+    assert_eq!(waited["status"], "completed", "{waited}");
+    assert!(waited.get("next").is_none(), "the task ended: {waited}");
     let status = parent_agent
         .ok("task_status", json!({"taskId": child["taskId"]}))
         .await;
