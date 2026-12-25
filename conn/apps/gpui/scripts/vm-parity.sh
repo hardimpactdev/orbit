@@ -2,7 +2,7 @@
 # Runs native GPUI against a disposable Conn Server for design-lab comparisons in nick-vm.
 #
 #   scripts/vm-parity.sh seed                      # create throwaway repos and a seeded database
-#   scripts/vm-parity.sh start-gpui [theme]        # launch Commander Dev.app (debug bundle)
+#   scripts/vm-parity.sh start-gpui [theme]        # launch Conn Dev.app (debug bundle)
 #   scripts/vm-parity.sh e2e                       # run native end-to-end checks
 #   scripts/vm-parity.sh capture <owner> <out.png> # capture a window
 #   scripts/vm-parity.sh stop                      # stop tracked GPUI and server processes
@@ -61,6 +61,8 @@ case "$cmd" in
     open -n "$APP_PATH" \
       --env CONN_GPUI_WINDOW=20,41,1440,900 \
       --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
+      --env CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}" \
+      --env CONN_GPUI_CEF_DIR="${CONN_GPUI_CEF_DIR:-$DEV/cef}" \
       --env CONN_GPUI_CONTROL_STATE_DIR="$DEV/state" \
       --env CONN_GPUI_ORBIT_SYNC=0 \
       --env CONN_GPUI_THEME="$THEME" \
@@ -82,7 +84,7 @@ case "$cmd" in
     fi
     # The app has no direct-connect env var: connect the window through the automation hook.
     "$ROOT/scripts/connect-dev-server.sh" "$DEV/automation-port" "http://127.0.0.1:$PORT" "$DEV/bearer"
-    echo "Commander Dev.app started (pid $(cat "$DEV/gpui.pid" 2>/dev/null || echo unknown), automation port $AUTO_PORT)"
+    echo "Conn Dev.app started (pid $(cat "$DEV/gpui.pid" 2>/dev/null || echo unknown), automation port $AUTO_PORT)"
     ;;
 
   e2e)
@@ -92,8 +94,8 @@ case "$cmd" in
   capture)
     OWNER="${1:?window owner name}"
     OUT="${2:?output png path}"
-    if [[ "$OWNER" == "conn-app" ]]; then
-      OWNER="Commander Dev"
+    if [[ "$OWNER" == "conn" ]]; then
+      OWNER="Conn Dev"
     fi
     "$ROOT/scripts/shot.sh" "$OWNER" "$OUT"
     ;;

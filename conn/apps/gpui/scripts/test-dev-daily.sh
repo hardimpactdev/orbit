@@ -57,7 +57,7 @@ echo "$PWD|${CONN_GIT_SHA-unset}|${CARGO_TARGET_DIR-unset}|$*" >> "$STUB_CARGO_L
 target="${CARGO_TARGET_DIR:-$PWD/target}"
 [[ "$target" == /* ]] || target="$PWD/$target"
 case " $* " in
-  *" -p conn-app "*) package=conn-app; outs=(conn-app) ;;
+  *" -p conn-app "*) package=conn-app; outs=(conn) ;;
   *" -p conn-browser-panel -p conn-database "*) package=helpers; outs=(conn-browser-panel conn-database-helper) ;;
   *" -p conn-cef-host "*) package=conn-cef-host; outs=(conn-cef-host) ;;
   *" -p conn-panel-service "*) package=conn-panel-service; outs=(conn-panel-service) ;;
@@ -154,15 +154,19 @@ leftovers() {
   find "$1" -maxdepth 1 -name '.conn-dev-daily.*' | head -1
 }
 
+# Without CONN_APP_DEST the script installs beside the release app, never at its path.
+grep -qF 'DEST="${CONN_APP_DEST:-/Applications/Conn Dev.app}"' "$SCRIPTS/dev-daily.sh" \
+  || fail "default destination: dev-daily.sh does not default to /Applications/Conn Dev.app"
+
 # A first install: a real folder, the expected bundle, a signature that verifies.
 repo="$(setup install)"
-dest="$repo/out/Conn.app"
+dest="$repo/out/Conn Dev.app"
 if ! run_daily "$repo" "$dest"; then
   fail "install: dev-daily.sh failed: $(cat "$repo/out.log")"
 else
   [[ -d "$dest" && ! -L "$dest" ]] || fail "install: $dest is not a real folder"
   [[ "$(tail -n 1 "$repo/out.log")" == "$dest" ]] || fail "install: last line is not the bundle path"
-  for file in MacOS/conn-app MacOS/conn-browser-panel MacOS/conn-database-helper \
+  for file in MacOS/conn MacOS/conn-browser-panel MacOS/conn-database-helper \
     MacOS/conn-panel-service Resources/icon.icns Info.plist; do
     [[ -f "$dest/Contents/$file" ]] || fail "install: missing Contents/$file"
   done
@@ -170,16 +174,17 @@ else
     || fail "install: the bundle ships packaged panels: $(find "$dest/Contents/Resources/panels")"
   [[ ! -s "$repo/bun.log" ]] || fail "install: dev-daily.sh ran bun beyond the rename: $(cat "$repo/bun.log")"
   plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$dest/Contents/Info.plist" 2>/dev/null; }
-  [[ "$(plist CFBundleIdentifier)" == "com.nckrtl.conn.dev" ]] || fail "install: wrong bundle id"
-  [[ "$(plist CFBundleName)" == "Commander Dev" ]] || fail "install: wrong bundle name"
-  [[ "$(plist CFBundleDisplayName)" == "Commander Dev" ]] || fail "install: wrong display name"
+  [[ "$(plist CFBundleIdentifier)" == "dev.hardimpact.conn.dev" ]] || fail "install: wrong bundle id"
+  [[ "$(plist CFBundleExecutable)" == "conn" ]] || fail "install: wrong executable"
+  [[ "$(plist CFBundleName)" == "Conn Dev" ]] || fail "install: wrong bundle name"
+  [[ "$(plist CFBundleDisplayName)" == "Conn Dev" ]] || fail "install: wrong display name"
   [[ "$(plist CFBundleIconFile)" == "icon.icns" ]] || fail "install: wrong icon file"
   # macOS hands `orbit-dev://` and `conn-dev://` links to the app that declares the schemes.
   [[ "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:0)" == "orbit-dev" ]] \
     || fail "install: Info.plist does not declare the orbit-dev URL scheme first"
   [[ "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:1)" == "conn-dev" ]] \
     || fail "install: Info.plist does not declare the conn-dev URL scheme"
-  [[ "$(plist CFBundleURLTypes:0:CFBundleURLName)" == "com.nckrtl.conn.dev" ]] \
+  [[ "$(plist CFBundleURLTypes:0:CFBundleURLName)" == "dev.hardimpact.conn.dev" ]] \
     || fail "install: wrong URL type name"
   [[ -z "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:2)" ]] \
     || fail "install: Info.plist declares more than orbit-dev and conn-dev by default"
@@ -197,11 +202,11 @@ else
   codesign --verify --deep --strict "$dest" 2> "$repo/verify.log" \
     || fail "install: the bundle does not verify: $(cat "$repo/verify.log")"
   signed_id="$(codesign -dv "$dest" 2>&1 | sed -n 's/^Identifier=//p' || true)"
-  [[ "$signed_id" == "com.nckrtl.conn.dev" ]] || fail "install: signed as '$signed_id'"
+  [[ "$signed_id" == "dev.hardimpact.conn.dev" ]] || fail "install: signed as '$signed_id'"
   for pair in conn-browser-panel:browser-panel conn-database-helper:database-helper \
     conn-panel-service:panel-service; do
     signed_id="$(codesign -dv "$dest/Contents/MacOS/${pair%%:*}" 2>&1 | sed -n 's/^Identifier=//p' || true)"
-    [[ "$signed_id" == "com.nckrtl.conn.dev.${pair#*:}" ]] \
+    [[ "$signed_id" == "dev.hardimpact.conn.dev.${pair#*:}" ]] \
       || fail "install: ${pair%%:*} signed as '$signed_id'"
   done
   [[ -z "$(leftovers "$repo/out")" ]] || fail "install: staging folder left behind"
@@ -215,11 +220,11 @@ $repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-panel-service --bi
   [[ -z "$(codesign -d --entitlements - "$dest/Contents/MacOS/conn-panel-service" 2>/dev/null)" ]] \
     || fail "install: conn-panel-service carries entitlements"
   # The persistent CEF host is nested, an agent app of its own, and signed before Commander.
-  host="$dest/Contents/Helpers/Commander CEF Host.app"
+  host="$dest/Contents/Helpers/Conn CEF Host.app"
   [[ -x "$host/Contents/MacOS/conn-cef-host" ]] || fail "install: conn-cef-host is not nested"
   [[ ! -e "$dest/Contents/MacOS/conn-cef-helper" ]] || fail "install: a flat CEF helper ships"
   hplist() { /usr/libexec/PlistBuddy -c "Print :$1" "$host/Contents/Info.plist" 2>/dev/null; }
-  [[ "$(hplist CFBundleIdentifier)" == "com.nckrtl.conn.dev.cef-host" ]] || fail "install: wrong host bundle id"
+  [[ "$(hplist CFBundleIdentifier)" == "dev.hardimpact.conn.dev.cef-host" ]] || fail "install: wrong host bundle id"
   [[ "$(hplist CFBundleExecutable)" == "conn-cef-host" ]] || fail "install: wrong host executable"
   [[ "$(hplist LSUIElement)" == "true" ]] || fail "install: the host is not an agent app"
   [[ -z "$(hplist CFBundleURLTypes)" ]] || fail "install: the host declares URL schemes"
@@ -227,7 +232,7 @@ $repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-panel-service --bi
     || fail "install: the host's Info.plist is not in canonical XML form"
   codesign --verify --strict "$host" 2> /dev/null || fail "install: the nested host does not verify"
   signed_id="$(codesign -dv "$host" 2>&1 | sed -n 's/^Identifier=//p' || true)"
-  [[ "$signed_id" == "com.nckrtl.conn.dev.cef-host" ]] || fail "install: host signed as '$signed_id'"
+  [[ "$signed_id" == "dev.hardimpact.conn.dev.cef-host" ]] || fail "install: host signed as '$signed_id'"
 
   # A second install replaces the bundle whole: nothing of the old one stays.
   : > "$dest/Contents/Resources/stale"
@@ -242,6 +247,18 @@ $repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-panel-service --bi
   run_daily "$repo" "$dest" -- --run || fail "--run: the installed binary did not run: $(cat "$repo/out.log")"
   [[ "$(tail -n 1 "$repo/out.log")" != "$dest" ]] || fail "--run: printed the path instead of running the app"
 
+  # The daily app from before the rename beside it is named, and stays as it is.
+  ! grep -q "old daily app" "$repo/out.log" || fail "old daily app: a warning without one"
+  mkdir -p "$repo/out/Conn.app/Contents"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.nckrtl.conn.dev</string></dict></plist>\n' \
+    > "$repo/out/Conn.app/Contents/Info.plist"
+  cp -R "$repo/out/Conn.app" "$repo/old-daily.app"
+  run_daily "$repo" "$dest" || fail "old daily app: dev-daily.sh failed: $(cat "$repo/out.log")"
+  grep -q "warning: $repo/out/Conn.app is the old daily app" "$repo/out.log" \
+    || fail "old daily app: no warning: $(cat "$repo/out.log")"
+  diff -r "$repo/old-daily.app" "$repo/out/Conn.app" > /dev/null || fail "old daily app: it changed"
+  rm -r "$repo/out/Conn.app"
+
   # CONN_URL_SCHEMES names the schemes: the bundle declares each, in order, and claims them.
   schemes="$repo/out/Schemes.app"
   schemes_plist() { /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:$1" "$schemes/Contents/Info.plist" 2>/dev/null; }
@@ -254,7 +271,7 @@ $repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-panel-service --bi
     plutil -lint "$schemes/Contents/Info.plist" > /dev/null || fail "schemes: Info.plist is not valid"
     codesign --verify --deep --strict "$schemes" 2> /dev/null || fail "schemes: the bundle does not verify"
     [[ "$(cat "$repo/ls.log")" == "lsregister -f $schemes
-claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchServices calls: $(cat "$repo/ls.log")"
+claim dev.hardimpact.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchServices calls: $(cat "$repo/ls.log")"
   fi
   # CONN_CLAIM_URL_SCHEMES=0 only declares them.
   : > "$repo/ls.log"
@@ -267,7 +284,7 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
   : > "$repo/ls.log"
   run_daily "$repo" "$schemes" CONN_CLAIM_URL_SCHEMES=1 \
     || fail "claim default: dev-daily.sh failed: $(cat "$repo/out.log")"
-  grep -qx "claim com.nckrtl.conn.dev orbit-dev conn-dev" "$repo/ls.log" \
+  grep -qx "claim dev.hardimpact.conn.dev orbit-dev conn-dev" "$repo/ls.log" \
     || fail "claim default: orbit-dev and conn-dev were not claimed: $(cat "$repo/ls.log")"
   # Naming the production schemes claims them, so only an explicit opt-in takes `orbit://`.
   : > "$repo/ls.log"
@@ -275,7 +292,7 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
     || fail "claim production: dev-daily.sh failed: $(cat "$repo/out.log")"
   [[ "$(schemes_plist 0)|$(schemes_plist 1)|$(schemes_plist 2)|$(schemes_plist 3)|$(schemes_plist 4)" \
     == "orbit|conn|orbit-dev|conn-dev|" ]] || fail "claim production: wrong schemes"
-  grep -qx "claim com.nckrtl.conn.dev orbit conn orbit-dev conn-dev" "$repo/ls.log" \
+  grep -qx "claim dev.hardimpact.conn.dev orbit conn orbit-dev conn-dev" "$repo/ls.log" \
     || fail "claim production: the named schemes were not claimed: $(cat "$repo/ls.log")"
   # LaunchServices failing never undoes the install; the script warns.
   run_daily "$repo" "$schemes" "CONN_URL_SCHEMES=conn" STUB_LS_FAIL=1 STUB_SWIFT_FAIL=1 \
@@ -329,10 +346,24 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
   unchanged "failed install"
   if run_daily "$repo" "$dest" CONN_BUNDLE_ID=com.example.other; then
     fail "other app: dev-daily.sh replaced an app with another bundle id"
-  elif ! grep -q "is com.nckrtl.conn.dev, not com.example.other" "$repo/out.log"; then
+  elif ! grep -q "is dev.hardimpact.conn.dev, not com.example.other" "$repo/out.log"; then
     fail "other app: no clear message: $(cat "$repo/out.log")"
   fi
   unchanged "other app"
+  # The release app Orbit installs, or a development bundle from before the rename, at the
+  # destination: neither is ever replaced.
+  for id in dev.hardimpact.conn com.nckrtl.conn.dev; do
+    other="$repo/out/$id.app"
+    cp -R "$dest" "$other"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $id" "$other/Contents/Info.plist"
+    if run_daily "$repo" "$other"; then
+      fail "$id: dev-daily.sh replaced an unrelated app"
+    elif ! grep -q "is $id, not dev.hardimpact.conn.dev" "$repo/out.log"; then
+      fail "$id: no clear message: $(cat "$repo/out.log")"
+    fi
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$other/Contents/Info.plist")" == "$id" ]] \
+      || fail "$id: the app changed"
+  done
 
   # A symlink at the destination is refused before anything builds, and the link stays.
   ln -s "$dest" "$repo/out/Link.app"
@@ -492,7 +523,7 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
   # A relative CARGO_TARGET_DIR means apps/gpui/<dir>, also when the script is called from
   # another folder that holds an older build under the same relative path.
   mkdir -p "$repo/elsewhere/rel-target/dev-daily"
-  for binary in conn-app conn-database-helper conn-browser-panel; do
+  for binary in conn conn-database-helper conn-browser-panel; do
     cp /bin/echo "$repo/elsewhere/rel-target/dev-daily/$binary"
   done
   : > "$repo/cargo.log"
@@ -500,13 +531,13 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
   if ! run_daily "$repo" "$repo/out/Rel.app" CARGO_TARGET_DIR=rel-target; then
     fail "relative target dir: dev-daily.sh failed: $(cat "$repo/out.log")"
   else
-    for binary in conn-app conn-database-helper conn-browser-panel; do
+    for binary in conn conn-database-helper conn-browser-panel; do
       # The stale binaries are copies of /bin/echo; the built ones print nothing.
       [[ -z "$("$repo/out/Rel.app/Contents/MacOS/$binary" stale)" ]] \
         || fail "relative target dir: installed the stale $binary from the caller's folder"
     done
-    [[ -x "$repo/apps/gpui/rel-target/dev-daily/conn-app" ]] \
-      || fail "relative target dir: conn-app was not built under apps/gpui/rel-target"
+    [[ -x "$repo/apps/gpui/rel-target/dev-daily/conn" ]] \
+      || fail "relative target dir: conn was not built under apps/gpui/rel-target"
     [[ ! -e "$repo/apps/gpui/rel-target/dev-daily/bundled-panels" ]] \
       || fail "relative target dir: panels were staged under apps/gpui/rel-target"
     [[ ! -e "$repo/out/Rel.app/Contents/Resources/panels" ]] \

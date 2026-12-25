@@ -15,7 +15,7 @@ name: Apple signing inputs
 #   bound to that job's attempt (`technician_build_attempt`) and SHA-256 (`technician_build_sha256`).
 # - Conn for Mac (`commander-darwin-arm64`, verified eligible pinned input; Hub signing
 #   activation remains gated pending real same-team Mac end-to-end guest proof): packages
-#   official unsigned `Commander.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
+#   official unsigned `Conn.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
 #   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`. ONLY verified builds carrying the
 #   approved matching signed Chromium (CEF) release tuple (`cef_pin_status=pinned`) authorize and
 #   upload `apple-signing-verified-conn-darwin-arm64-<run_id>-<run_attempt>`;
@@ -58,7 +58,7 @@ on:
         type: boolean
         default: false
       commander:
-        description: Build, attest, and verify unsigned Conn for Mac (Commander.app) signing input (eligible only when pinned CEF release matches)
+        description: Build, attest, and verify unsigned Conn for Mac (Conn.app) signing input (eligible only when pinned CEF release matches)
         type: boolean
         default: false
       orbit:
@@ -278,7 +278,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -519,7 +519,7 @@ jobs:
           zip="conn-server-$VERSION-macos-arm64-unsigned.zip"
           manifest="conn-server-$VERSION-macos-arm64-unsigned.json"
           want="$(printf '%s\n' "$manifest" "$zip" | sort)"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | sort)"
           [ "$actual" = "$want" ] || { echo "::error::unexpected Conn Server files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -589,7 +589,7 @@ jobs:
           zip_name="conn-server-$VERSION-macos-arm64-unsigned.zip"
           manifest_name="conn-server-$VERSION-macos-arm64-unsigned.json"
           want="$(printf '%s\n' "$manifest_name" "$zip_name" | sort)"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | sort)"
           [ "$actual" = "$want" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -1061,7 +1061,7 @@ jobs:
               ):
                   raise SystemExit(f"{archive_path.name}: Info.plist failed Orbit Agent bundle policy")
           PY
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$archive" ] || { echo "::error::unexpected unsigned files: $actual"; exit 1; }
 
       - name: Attest Darwin Technician archive
@@ -1136,7 +1136,7 @@ jobs:
           fi
           mkdir -p verified
           cp "stage/$archive" "verified/$archive"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$archive" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -1324,7 +1324,7 @@ jobs:
 
   # ----------------------------------------------------------------------------
   # Conn for Mac (commander-darwin-arm64) — eligible-only automatic signing
-  # Official unsigned `Commander.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
+  # Official unsigned `Conn.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   # the verified matching signed CEF release tuple (`cef_pin_status=pinned`)
   # authorizes and uploads `apple-signing-verified-conn-darwin-arm64-*`.
   # `unpinned-bootstrap` builds (HTTP 404 before a fixed CEF prerelease exists)
@@ -1455,7 +1455,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -1578,7 +1578,7 @@ jobs:
       - name: Build release conn-app
         env:
           CONN_WEB_OFFICIAL_RELEASE: "1"
-        run: cargo build --locked --release -p conn-app --bin conn-app
+        run: cargo build --locked --release -p conn-app --bin conn
 
       - name: Resolve pinned Chromium release metadata
         id: cef_release
@@ -1692,7 +1692,7 @@ jobs:
           emit("pinned", cef_version, digest_match.group(1), str(size))
           PY
 
-      - name: Package unsigned Commander.app ZIP
+      - name: Package unsigned Conn.app ZIP
         env:
           VERSION: ${{ steps.version.outputs.version }}
           CEF_PIN_STATUS: ${{ steps.cef_release.outputs.cef_pin_status }}
@@ -1797,7 +1797,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Conn version: $VERSION"; exit 1; }
           zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Conn files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -1868,7 +1868,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Conn version: $VERSION"; exit 1; }
           zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -1956,7 +1956,7 @@ jobs:
               names = zf.namelist()
               if any("_CodeSignature" in name for name in names):
                   raise SystemExit(f"{zip_name}: unsigned Conn archive contains _CodeSignature")
-              app_root = "Commander.app/"
+              app_root = "Conn.app/"
               outside = sorted(name for name in names if not name.startswith(app_root))
               if outside:
                   raise SystemExit(f"{zip_name}: entries outside {app_root}: {outside[:5]}")
@@ -1970,16 +1970,16 @@ jobs:
               }
               # Exactly two layouts are accepted: the legacy flat-CEF layout (rollbacks and
               # older branches) and the nested CEF host layout, where the CEF helpers live in
-              # the separately sealed Contents/Helpers/Commander CEF Host.app. Mixed layouts fail.
+              # the separately sealed Contents/Helpers/Conn CEF Host.app. Mixed layouts fail.
               legacy_macos = {
-                  "conn-app",
+                  "conn",
                   "conn-browser-panel",
                   "conn-cef-helper",
                   "conn-cef-renderer",
                   "conn-database-helper",
               }
-              nested_macos = {"conn-app", "conn-browser-panel", "conn-database-helper"}
-              # conn-panel-service (com.nckrtl.conn.panel-service) is an optional flat helper
+              nested_macos = {"conn", "conn-browser-panel", "conn-database-helper"}
+              # conn-panel-service (dev.hardimpact.conn.panel-service) is an optional flat helper
               # in either layout; when present it must be a non-empty executable. Bundles
               # without it stay valid so rollbacks keep verifying.
               optional_macos = {"conn-panel-service"}
@@ -1987,7 +1987,7 @@ jobs:
                   if not zf.read(f"{macos_prefix}{optional}"):
                       raise SystemExit(f"{zip_name}: Contents/MacOS/{optional} must be non-empty")
               required_macos_entries = macos_entries - optional_macos
-              host_root = f"{app_root}Contents/Helpers/Commander CEF Host.app/"
+              host_root = f"{app_root}Contents/Helpers/Conn CEF Host.app/"
               host_macos_prefix = f"{host_root}Contents/MacOS/"
               host_plist_name = f"{host_root}Contents/Info.plist"
               expected_host_macos = {"conn-cef-host", "conn-cef-helper", "conn-cef-renderer"}
@@ -1996,7 +1996,7 @@ jobs:
                   if macos_entries & {"conn-cef-helper", "conn-cef-renderer"}:
                       raise SystemExit(
                           f"{zip_name}: mixed Conn layout: flat CEF helpers in Contents/MacOS "
-                          f"alongside nested Commander CEF Host.app"
+                          f"alongside nested Conn CEF Host.app"
                       )
                   if required_macos_entries != nested_macos:
                       raise SystemExit(
@@ -2007,8 +2007,8 @@ jobs:
                   if host_plist_name not in names:
                       raise SystemExit(f"{zip_name}: missing {host_plist_name}")
                   host_info = plistlib.loads(zf.read(host_plist_name))
-                  if host_info.get("CFBundleIdentifier") != "com.nckrtl.conn.cef-host":
-                      raise SystemExit(f"{zip_name}: Commander CEF Host.app CFBundleIdentifier mismatch")
+                  if host_info.get("CFBundleIdentifier") != "dev.hardimpact.conn.cef-host":
+                      raise SystemExit(f"{zip_name}: Conn CEF Host.app CFBundleIdentifier mismatch")
                   host_macos_entries = {
                       name[len(host_macos_prefix):]
                       for name in names
@@ -2016,17 +2016,17 @@ jobs:
                   }
                   if host_macos_entries != expected_host_macos:
                       raise SystemExit(
-                          f"{zip_name}: expected exact Commander CEF Host.app Contents/MacOS entries "
+                          f"{zip_name}: expected exact Conn CEF Host.app Contents/MacOS entries "
                           f"{sorted(expected_host_macos)}, got {sorted(host_macos_entries)}"
                       )
                   if not zf.read(f"{host_macos_prefix}conn-cef-host"):
-                      raise SystemExit(f"{zip_name}: Commander CEF Host.app conn-cef-host must be non-empty")
+                      raise SystemExit(f"{zip_name}: Conn CEF Host.app conn-cef-host must be non-empty")
                   cef_prefix = host_macos_prefix
               else:
                   if required_macos_entries != legacy_macos:
                       raise SystemExit(
                           f"{zip_name}: expected exact Contents/MacOS entries {sorted(legacy_macos)} "
-                          f"(legacy) or {sorted(nested_macos)} plus nested Commander CEF Host.app, "
+                          f"(legacy) or {sorted(nested_macos)} plus nested Conn CEF Host.app, "
                           f"each plus optional {sorted(optional_macos)}, got {sorted(macos_entries)}"
                       )
                   cef_prefix = macos_prefix
@@ -2038,9 +2038,9 @@ jobs:
                   )
               info = plistlib.loads(zf.read(f"{app_root}Contents/Info.plist"))
               if (
-                  info.get("CFBundleIdentifier") != "com.nckrtl.conn"
-                  or info.get("CFBundleName") != "Commander"
-                  or info.get("CFBundleDisplayName") != "Commander"
+                  info.get("CFBundleIdentifier") != "dev.hardimpact.conn"
+                  or info.get("CFBundleName") != "Conn"
+                  or info.get("CFBundleDisplayName") != "Conn"
                   or info.get("CFBundleShortVersionString") != version
                   or info.get("OrbitSourceCommit") != sha
               ):
@@ -2272,7 +2272,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -2406,7 +2406,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Orbit version: $VERSION"; exit 1; }
           zip_name="orbit-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Orbit files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -2471,7 +2471,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Orbit version: $VERSION"; exit 1; }
           zip_name="orbit-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -2722,7 +2722,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Remote Control version: $VERSION"; exit 1; }
           zip_name="orbit-remote-control-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Remote Control files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -2787,7 +2787,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid Remote Control version: $VERSION"; exit 1; }
           zip_name="orbit-remote-control-$VERSION-macos-arm64-unsigned.zip"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"
@@ -3053,7 +3053,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -3310,7 +3310,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid iOS version: $VERSION"; exit 1; }
           zip_name="conn-$VERSION-ios-arm64-unsigned.zip"
-          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected iOS files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
@@ -3375,7 +3375,7 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || { echo "::error::invalid iOS version: $VERSION"; exit 1; }
           zip_name="conn-$VERSION-ios-arm64-unsigned.zip"
-          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
           if find verified -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in verified/"

@@ -2,8 +2,8 @@
 //!
 //! Mirrors Conn's Electron main-process backend (`apps/desktop/src/vaultwarden/Account.ts` and
 //! `apps/desktop/src/ipc/methods/vaultwarden.ts`) 1:1. Owns only Conn's dedicated account stored
-//! in the OS Keychain under the same service/account entry (`com.nckrtl.conn.vaultwarden` /
-//! `dedicated-account`) and JSON schema as T3 Conn so connections interoperate seamlessly.
+//! in the OS Keychain (`dev.hardimpact.conn.vaultwarden` / `dedicated-account`). A connection an
+//! older build saved as `com.nckrtl.conn.vaultwarden` is copied over on first read.
 //! The user's personal `bw` CLI profile is never opened.
 
 use std::collections::BTreeMap;
@@ -21,9 +21,11 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Keychain service name shared with Conn's Electron backend.
-const KEYCHAIN_SERVICE: &str = "com.nckrtl.conn.vaultwarden";
-/// Keychain account name shared with Conn's Electron backend.
+/// Keychain service name of the dedicated account.
+const KEYCHAIN_SERVICE: &str = "dev.hardimpact.conn.vaultwarden";
+/// The service name before the rename to `Conn.app` ([`MigratingKeychain`]).
+const PREVIOUS_KEYCHAIN_SERVICE: &str = "com.nckrtl.conn.vaultwarden";
+/// Keychain account name under both services.
 const KEYCHAIN_ACCOUNT: &str = "dedicated-account";
 
 /// Maximum accepted text length for account fields and CLI session keys (`contracts/vaultwarden.ts`).
@@ -169,11 +171,15 @@ pub async fn disconnect() -> Result<(), Error> {
     default_accounts().disconnect().await
 }
 
-fn default_accounts()
--> &'static VaultwardenAccounts<SystemKeychain, SystemBitwarden, ReqwestTransport, MonotonicClock> {
-    static DEFAULT: OnceLock<
-        VaultwardenAccounts<SystemKeychain, SystemBitwarden, ReqwestTransport, MonotonicClock>,
-    > = OnceLock::new();
+type SystemAccounts = VaultwardenAccounts<
+    MigratingKeychain<SystemKeychain>,
+    SystemBitwarden,
+    ReqwestTransport,
+    MonotonicClock,
+>;
+
+fn default_accounts() -> &'static SystemAccounts {
+    static DEFAULT: OnceLock<SystemAccounts> = OnceLock::new();
     DEFAULT.get_or_init(VaultwardenAccounts::system)
 }
 
@@ -266,11 +272,61 @@ struct SystemKeychain {
 }
 
 impl SystemKeychain {
-    const fn new() -> Self {
+    const fn new(service: &'static str) -> Self {
         Self {
-            service: KEYCHAIN_SERVICE,
+            service,
             account: KEYCHAIN_ACCOUNT,
         }
+    }
+}
+
+/// The account under its current service name, taking over what an older build saved under the
+/// previous one.
+///
+/// A read that finds nothing under `current` copies the `previous` item there. The previous item
+/// stays, so a Commander still running, or rolled back to, keeps its connection; only
+/// disconnecting deletes both, or the old item would bring the connection back.
+struct MigratingKeychain<K> {
+    current: K,
+    previous: K,
+}
+
+impl MigratingKeychain<SystemKeychain> {
+    const fn system() -> Self {
+        Self {
+            current: SystemKeychain::new(KEYCHAIN_SERVICE),
+            previous: SystemKeychain::new(PREVIOUS_KEYCHAIN_SERVICE),
+        }
+    }
+}
+
+impl<K: AccountKeychain> AccountKeychain for MigratingKeychain<K> {
+    fn get_password(&self) -> BoxFuture<'_, Result<Option<Zeroizing<String>>, KeychainError>> {
+        Box::pin(async {
+            if let Some(secret) = self.current.get_password().await? {
+                return Ok(Some(secret));
+            }
+            let Some(secret) = self.previous.get_password().await? else {
+                return Ok(None);
+            };
+            // A failed copy leaves the previous item in place: this read still has the account,
+            // and the next one copies it again.
+            let _ = self.current.set_password(secret.clone()).await;
+            Ok(Some(secret))
+        })
+    }
+
+    fn set_password(&self, value: Zeroizing<String>) -> BoxFuture<'_, Result<(), KeychainError>> {
+        self.current.set_password(value)
+    }
+
+    fn delete_credential(&self) -> BoxFuture<'_, Result<bool, KeychainError>> {
+        Box::pin(async {
+            // The previous item first: if it cannot go, the connection stays whole.
+            let previous = self.previous.delete_credential().await?;
+            let current = self.current.delete_credential().await?;
+            Ok(previous || current)
+        })
     }
 }
 
@@ -870,10 +926,10 @@ struct VaultwardenAccounts<K, R, H, C> {
     clock: C,
 }
 
-impl VaultwardenAccounts<SystemKeychain, SystemBitwarden, ReqwestTransport, MonotonicClock> {
+impl SystemAccounts {
     fn system() -> Self {
         Self::new(
-            SystemKeychain::new(),
+            MigratingKeychain::system(),
             SystemBitwarden,
             ReqwestTransport::new(),
             MonotonicClock::new(),
@@ -1300,6 +1356,45 @@ mod tests {
             let existed = guard.take().is_some();
             Box::pin(async move { Ok(existed) })
         }
+    }
+
+    #[tokio::test]
+    async fn the_previous_keychain_item_is_copied_once_and_both_go_on_disconnect() {
+        let keychain = MigratingKeychain {
+            current: FakeKeychain::default(),
+            previous: FakeKeychain::default(),
+        };
+        let read = async || {
+            keychain
+                .get_password()
+                .await
+                .expect("read")
+                .map(|secret| secret.to_string())
+        };
+        assert_eq!(read().await, None, "nothing saved anywhere");
+        assert_eq!(keychain.current.stored(), None);
+
+        keychain.previous.set_raw("synthetic-old");
+        assert_eq!(read().await.as_deref(), Some("synthetic-old"));
+        assert_eq!(keychain.current.stored().as_deref(), Some("synthetic-old"));
+        assert_eq!(
+            keychain.previous.stored().as_deref(),
+            Some("synthetic-old"),
+            "a running or rolled back Commander keeps its connection"
+        );
+
+        // A newer save wins over the previous item.
+        keychain
+            .set_password(Zeroizing::new("synthetic-new".to_owned()))
+            .await
+            .expect("save");
+        assert_eq!(read().await.as_deref(), Some("synthetic-new"));
+        assert_eq!(keychain.previous.stored().as_deref(), Some("synthetic-old"));
+
+        assert_eq!(keychain.delete_credential().await, Ok(true));
+        assert_eq!(read().await, None, "disconnecting is final");
+        assert_eq!(keychain.previous.stored(), None);
+        assert_eq!(keychain.delete_credential().await, Ok(false));
     }
 
     #[derive(Clone)]

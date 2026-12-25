@@ -5,7 +5,7 @@
 # Vault's Connected Apps XPC service checks that signature: only a Debug Vault answers such a
 # development-signed bundle, and Conn trusts a Debug Vault because it is not itself a Hardened
 # Runtime Developer ID build (`conn-vault-xpc` reads Conn's own signature, not the Cargo profile).
-# A production Vault answers only the notarized release `com.nckrtl.conn`, so these bundles show
+# A production Vault answers only the notarized release `dev.hardimpact.conn`, so these bundles show
 # Vault as unavailable there.
 #
 #   scripts/bundle-app.sh [debug|release] [--install]
@@ -13,18 +13,20 @@
 #   scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
 #
 # Default mode signs the assembled bundle locally (`--timestamp=none`, no hardened runtime), inside
-# out: the nested `Contents/Helpers/Commander CEF Host.app` (a development `conn-cef-host`, which is
+# out: the nested `Contents/Helpers/Conn CEF Host.app` (a development `conn-cef-host`, which is
 # its own CEF helper) before Commander's binaries and the outer bundle. It makes
-# `Commander.app` for `release` and `Commander Dev.app` for `debug`, so release and dev bundles
+# `Conn.app` for `release` and `Conn Dev.app` for `debug`, so release and dev bundles
 # never share a path. Release bundles declare the `orbit` and `conn` URL schemes, debug bundles
 # `orbit-dev` and `conn-dev`; `conn` stays declared so older links keep opening. With
 # `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed
 # bundle to `/Applications/<bundle>`, a regular, fully launched GUI app that Vault can verify on
-# disk. Override signing with `CONN_DEV_SIGNING_IDENTITY`
+# disk. It replaces only a real folder whose Info.plist states the same bundle id, and refuses
+# anything else before it builds. `CONN_INSTALL_DIR` names another folder than `/Applications`.
+# Override signing with `CONN_DEV_SIGNING_IDENTITY`
 # (`-` forces ad-hoc signing).
 #
 # Unsigned release assembly (`--unsigned-release` or `release --unsigned`) builds a clean,
-# unsigned `Commander.app` (`CFBundleIdentifier=com.nckrtl.conn`, URL schemes `orbit` and
+# unsigned `Conn.app` (`CFBundleIdentifier=dev.hardimpact.conn`, URL schemes `orbit` and
 # `conn`) in a fresh staging tree for Orbit's `macos.app_sign` signing contract:
 #   - requires the `release` profile, an approved semver `--version`, and an exact 40-character
 #     lowercase hex `--commit`, and refuses `--install` or non-release `CONN_BUNDLE_ID`;
@@ -37,18 +39,18 @@
 #     a bootstrap readiness-only bundle that is never signable for production distribution);
 #   - builds and requires Commander's two helpers (`conn-browser-panel`, `conn-database-helper`)
 #     and the persistent CEF host, assembled as the nested
-#     `Contents/Helpers/Commander CEF Host.app` (`com.nckrtl.conn.cef-host`, `LSUIElement`, the same
+#     `Contents/Helpers/Conn CEF Host.app` (`dev.hardimpact.conn.cef-host`, `LSUIElement`, the same
 #     `OrbitSourceCommit` and `OrbitCef*` pins, no URL schemes) holding `conn-cef-host` and the
 #     CEF helpers `conn-cef-helper` and `conn-cef-renderer`, staged byte-identically from
 #     `-p conn-web --features cef --bin conn-cef-helper`; Commander's own `Contents/MacOS` holds
-#     exactly `conn-app`, `conn-browser-panel`, `conn-database-helper` and the persistent
+#     exactly `conn`, `conn-browser-panel`, `conn-database-helper` and the persistent
 #     web-panel service `conn-panel-service` (built with `CONN_WEB_OFFICIAL_RELEASE=1`, signed
-#     later as `com.nckrtl.conn.panel-service` with no entitlements), and links no CEF;
+#     later as `dev.hardimpact.conn.panel-service` with no entitlements), and links no CEF;
 #   - never runs `codesign` or `security` and guarantees no `Contents/_CodeSignature`;
 #   - normalizes Unix modes (`0755` dirs and approved executables, `0644` all other files) and
 #     rejects symlinks, AppleDouble/resource-fork entries, any nested bundle but the CEF host, and
 #     dylibs;
-#   - writes `<out>/Commander.app` (default `target/release/unsigned`) and/or packages a clean
+#   - writes `<out>/Conn.app` (default `target/release/unsigned`) and/or packages a clean
 #     resource-fork-free ZIP at `--zip <archive.zip>` via
 #     `ditto -c -k --keepParent --norsrc --noextattr --noacl`.
 set -euo pipefail
@@ -163,8 +165,8 @@ if [[ "$UNSIGNED" == "1" ]]; then
   if [[ "$INSTALL" == "1" || "${CONN_INSTALL_APPLICATIONS:-0}" == "1" ]]; then
     die "unsigned release assembly cannot be combined with --install or CONN_INSTALL_APPLICATIONS=1"
   fi
-  if [[ -n "${CONN_BUNDLE_ID:-}" && "$CONN_BUNDLE_ID" != "com.nckrtl.conn" ]]; then
-    die "unsigned release assembly requires bundle id com.nckrtl.conn (got '$CONN_BUNDLE_ID')"
+  if [[ -n "${CONN_BUNDLE_ID:-}" && "$CONN_BUNDLE_ID" != "dev.hardimpact.conn" ]]; then
+    die "unsigned release assembly requires bundle id dev.hardimpact.conn (got '$CONN_BUNDLE_ID')"
   fi
   if [[ -z "$RELEASE_VERSION" ]]; then
     die "unsigned release assembly requires --version <semver>"
@@ -222,27 +224,50 @@ if [[ -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != /* ]]; then
 fi
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
-BIN="$TARGET_DIR/$PROFILE/conn-app"
-if [[ ! -x "$BIN" && "$TARGET_DIR" != "$ROOT/target" && -x "$ROOT/target/$PROFILE/conn-app" ]]; then
-  BIN="$ROOT/target/$PROFILE/conn-app"
+BIN="$TARGET_DIR/$PROFILE/conn"
+if [[ ! -x "$BIN" && "$TARGET_DIR" != "$ROOT/target" && -x "$ROOT/target/$PROFILE/conn" ]]; then
+  BIN="$ROOT/target/$PROFILE/conn"
 fi
 TEAM_ID="${CONN_APPLE_TEAM_ID:-9SVJ4SYB9B}"
 
 if [[ "$PROFILE" == "release" ]]; then
-  BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn}"
-  DISPLAY_NAME="Commander"
+  BUNDLE_ID="${CONN_BUNDLE_ID:-dev.hardimpact.conn}"
+  DISPLAY_NAME="Conn"
   URL_SCHEMES=(orbit conn)
 else
-  BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn.dev}"
-  DISPLAY_NAME="Commander Dev"
+  BUNDLE_ID="${CONN_BUNDLE_ID:-dev.hardimpact.conn.dev}"
+  DISPLAY_NAME="Conn Dev"
   URL_SCHEMES=(orbit-dev conn-dev)
 fi
-# The bundle directory follows the visible name: `Commander.app` (release, the name Orbit signs
-# and installs) or `Commander Dev.app` (debug).
+# The bundle directory follows the visible name: `Conn.app` (release, the name Orbit signs
+# and installs) or `Conn Dev.app` (debug).
 BUNDLE_NAME="${DISPLAY_NAME}.app"
 APP="$ROOT/target/$PROFILE/$BUNDLE_NAME"
 
 [[ -x "$BIN" ]] || { echo "missing $BIN; build conn-app first" >&2; exit 1; }
+
+# Refuses to install over anything but this app: a link, a file, a folder with no bundle id or
+# another app's (an older development bundle at `/Applications/Conn.app`, say) stays.
+DEST="${CONN_INSTALL_DIR:-/Applications}/$BUNDLE_NAME"
+check_install_dest() {
+  local id=""
+  if [[ -L "$DEST" ]]; then
+    die "$DEST is a symlink; remove the link so a real bundle can take its place"
+  elif [[ ! -e "$DEST" ]]; then
+    return 0
+  elif [[ ! -d "$DEST" ]]; then
+    die "$DEST exists and is not a folder"
+  fi
+  # Only read the id of a plist that exists: PlistBuddy prints to stdout for a missing one.
+  if [[ -f "$DEST/Contents/Info.plist" ]]; then
+    id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEST/Contents/Info.plist" 2>/dev/null || true)"
+  fi
+  [[ "$id" == "$BUNDLE_ID" ]] \
+    || die "$DEST is ${id:-a folder with no bundle id}, not $BUNDLE_ID; move it away first"
+}
+if [[ "$INSTALL" == "1" ]]; then
+  check_install_dest
+fi
 
 find_helper_bin() {
   local name="$1"
@@ -290,7 +315,7 @@ write_info_plist() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>conn-app</string>
+  <key>CFBundleExecutable</key><string>conn</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
   <key>CFBundleDisplayName</key><string>${DISPLAY_NAME}</string>
   <key>CFBundleName</key><string>${DISPLAY_NAME}</string>
@@ -317,7 +342,7 @@ PLIST
   plutil -convert xml1 "$app_dir/Contents/Info.plist"
 }
 
-HOST_APP_NAME="Commander CEF Host.app"
+HOST_APP_NAME="Conn CEF Host.app"
 
 # Writes the nested CEF host's Info.plist into <host_app>: an agent app (no Dock icon, no URL
 # schemes) running `conn-cef-host`, carrying Commander's own version, `OrbitSourceCommit` and
@@ -344,8 +369,8 @@ write_host_info_plist() {
 <dict>
   <key>CFBundleExecutable</key><string>conn-cef-host</string>
   <key>CFBundleIdentifier</key><string>${host_id}</string>
-  <key>CFBundleDisplayName</key><string>Commander CEF Host</string>
-  <key>CFBundleName</key><string>Commander CEF Host</string>
+  <key>CFBundleDisplayName</key><string>Conn CEF Host</string>
+  <key>CFBundleName</key><string>Conn CEF Host</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${short_version}</string>
 ${commit_entry}${cef_entries}${MIN_MACOS_ENTRY}
@@ -433,7 +458,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
   STAGE_APP="$STAGE_WORK/$BUNDLE_NAME"
   STAGE_HOST="$STAGE_APP/Contents/Helpers/$HOST_APP_NAME"
   mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources" "$STAGE_HOST/Contents/MacOS"
-  cp "$BIN" "$STAGE_APP/Contents/MacOS/conn-app"
+  cp "$BIN" "$STAGE_APP/Contents/MacOS/conn"
   cp "$BROWSER_PANEL_BIN" "$STAGE_APP/Contents/MacOS/conn-browser-panel"
   cp "$DATABASE_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-database-helper"
   cp "$PANEL_SERVICE_BIN" "$STAGE_APP/Contents/MacOS/conn-panel-service"
@@ -444,7 +469,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
     || die "conn-cef-helper and conn-cef-renderer bytes must be identical pre-sign"
   cp "$ROOT/icons/Conn.icns" "$STAGE_APP/Contents/Resources/Conn.icns"
   # The host's plist first: Commander's is the last one written.
-  write_host_info_plist "$STAGE_HOST" "com.nckrtl.conn.cef-host"
+  write_host_info_plist "$STAGE_HOST" "dev.hardimpact.conn.cef-host"
   write_info_plist "$STAGE_APP"
 
   # Enforce macos.app_sign bundle containment and policy invariants before packaging.
@@ -473,7 +498,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
   bad_shlib="$(find "$STAGE_APP" -type f \( -iname '*.dylib' -o -iname '*.so' \) -print -quit)"
   [[ -z "$bad_shlib" ]] || die "unsigned release bundle contains disallowed shared library: $bad_shlib"
   macos_entries="$(find "$STAGE_APP/Contents/MacOS" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')"
-  [[ "$macos_entries" == "conn-app conn-browser-panel conn-database-helper conn-panel-service " ]] \
+  [[ "$macos_entries" == "conn conn-browser-panel conn-database-helper conn-panel-service " ]] \
     || die "unexpected Contents/MacOS entries: $macos_entries"
 
   # Normalize Unix permissions for macos.app_sign: 0755 dirs and the 7 approved executables only;
@@ -481,7 +506,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
   find "$STAGE_APP" -type d -exec chmod 755 {} +
   find "$STAGE_APP" -type f -exec chmod 644 {} +
   chmod 755 \
-    "$STAGE_APP/Contents/MacOS/conn-app" \
+    "$STAGE_APP/Contents/MacOS/conn" \
     "$STAGE_APP/Contents/MacOS/conn-browser-panel" \
     "$STAGE_APP/Contents/MacOS/conn-database-helper" \
     "$STAGE_APP/Contents/MacOS/conn-panel-service" \
@@ -579,7 +604,7 @@ PANEL_SERVICE_BIN="$(find_helper_bin conn-panel-service "$ROOT")" || {
   exit 1
 }
 mkdir -p "$APP/Contents/MacOS"
-cp "$BIN" "$APP/Contents/MacOS/conn-app"
+cp "$BIN" "$APP/Contents/MacOS/conn"
 # A running service keeps executing the file it started from: never rewrite it in place (that
 # would invalidate its signed pages under it). Copy beside it and rename over it atomically; the
 # old inode lives on until the old service exits.
@@ -635,7 +660,7 @@ IDENTITY="$(pick_signing_identity)"
 # host first, then Commander's binaries, then the outer bundle.
 codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.cef-host" --timestamp=none "$HOST_APP/Contents/MacOS/conn-cef-host"
 codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.cef-host" --timestamp=none "$HOST_APP"
-codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP/Contents/MacOS/conn-app"
+codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP/Contents/MacOS/conn"
 # The panel service is signed in its temporary file, then moved into place (unlink + rename).
 codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.panel-service" --timestamp=none "$PANEL_SERVICE_TMP"
 mv -f "$PANEL_SERVICE_TMP" "$APP/Contents/MacOS/conn-panel-service"
@@ -648,9 +673,14 @@ fi
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP"
 
 if [[ "$INSTALL" == "1" ]]; then
-  DEST="/Applications/$BUNDLE_NAME"
+  # Copied beside the destination first, so a failed copy leaves what is installed. The build took
+  # a while: look again at what would be removed.
+  STAGED_INSTALL="$DEST.installing.$$"
+  trap 'rm -rf "$STAGED_INSTALL"' EXIT
+  ditto "$APP" "$STAGED_INSTALL"
+  check_install_dest
   rm -rf "$DEST"
-  ditto "$APP" "$DEST"
+  mv "$STAGED_INSTALL" "$DEST"
   echo "$DEST"
 else
   echo "$APP"

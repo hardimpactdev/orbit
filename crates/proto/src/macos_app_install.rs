@@ -95,6 +95,9 @@ pub mod error_code {
     /// Atomic swap into the target Applications folder, rollback restoration, or managed service
     /// restart handover failed.
     pub const SWAP_FAILED: &str = "macos_app_install.swap_failed";
+    /// Rolling `Conn.app` back to `Commander.app` waits until the running Conn quits: both write the
+    /// same drafts and session, and Commander cannot tell that Conn runs. Nothing was changed.
+    pub const APP_RUNNING: &str = "macos_app_install.app_running";
     /// Persisting local install receipt state failed.
     pub const STATE_FAILED: &str = "macos_app_install.state_failed";
 }
@@ -105,9 +108,9 @@ pub mod error_code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedMacApp {
-    /// Commander desktop app (`Commander.app`, `com.nckrtl.conn`). Receivers also accept the
-    /// legacy `Conn GPUI.app` name during the rename transition release; see
-    /// [`ApprovedMacApp::transition_legacy_app_names`].
+    /// Conn desktop app (`Conn.app`, `dev.hardimpact.conn`). Its identity before the rename,
+    /// `Commander.app` (`com.nckrtl.conn`), stays installable for rollback. The variant keeps its
+    /// historical `commander` wire slug.
     Commander,
     /// Conn Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`).
     Station,
@@ -177,16 +180,6 @@ impl ApprovedMacApp {
     #[must_use]
     pub const fn app_name(self) -> &'static str {
         self.bundle().bundle_name()
-    }
-
-    /// Legacy top-level `.app` names accepted for this app during the one-release
-    /// `Conn GPUI.app` → `Commander.app` rename transition (empty for every other app).
-    ///
-    /// Installers use this to recognize and upgrade a verified managed legacy bundle; Hubs use it
-    /// to accept install receipts from Technicians that still report the legacy path.
-    #[must_use]
-    pub const fn transition_legacy_app_names(self) -> &'static [&'static str] {
-        self.bundle().transition_legacy_bundle_names()
     }
 
     /// Exact `CFBundleExecutable` value expected in `Contents/Info.plist`.
@@ -954,7 +947,7 @@ mod tests {
             allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
             expected_archive_sha256: SAMPLE_SHA.into(),
             expected_archive_bytes: 42_000_000,
-            expected_bundle_id: "com.nckrtl.conn".into(),
+            expected_bundle_id: "dev.hardimpact.conn".into(),
             expected_team_id: "TEAMID1234".into(),
             expected_cef_runtime: Some(
                 SignedCefRuntimeBinding::new(
@@ -1138,34 +1131,27 @@ mod tests {
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.4.2-main.12".into(),
             archive_sha256: SAMPLE_SHA.into(),
-            install_path: "/Applications/Commander.app".into(),
+            install_path: "/Applications/Conn.app".into(),
             previous_commit: Some(PREV_COMMIT.into()),
             running_relaunch_needed: true,
         };
         receipt.validate_against(&order).expect("valid receipt");
 
-        // Transition: a Technician that still installs the legacy name reports a valid receipt.
-        let legacy_receipt = AppInstallReceipt {
-            install_path: "/Applications/Conn GPUI.app".into(),
-            ..receipt.clone()
-        };
-        legacy_receipt
-            .validate_against(&order)
-            .expect("legacy Conn GPUI.app receipt accepted during rename transition");
-
-        let conn_order = AppInstallOrder {
-            expected_bundle_id: "dev.hardimpact.conn".into(),
+        // Rollback: an order for the retained identity accepts its own names, never the other's.
+        let commander_order = AppInstallOrder {
+            expected_bundle_id: "com.nckrtl.conn".into(),
             ..order.clone()
         };
-        conn_order.validate().unwrap();
-        let conn = AppInstallReceipt {
-            install_path: "/Applications/Conn.app".into(),
-            ..receipt.clone()
-        };
-        conn.validate_against(&conn_order).unwrap();
-        assert!(receipt.validate_against(&conn_order).is_err());
-        assert!(legacy_receipt.validate_against(&conn_order).is_err());
-        assert!(conn.validate_against(&order).is_err());
+        commander_order.validate().unwrap();
+        for path in ["/Applications/Commander.app", "/Applications/Conn GPUI.app"] {
+            let commander = AppInstallReceipt {
+                install_path: path.into(),
+                ..receipt.clone()
+            };
+            commander.validate_against(&commander_order).unwrap();
+            assert!(commander.validate_against(&order).is_err(), "{path}");
+        }
+        assert!(receipt.validate_against(&commander_order).is_err());
 
         let wire = serde_json::to_value(&receipt).expect("serialize");
         let keys: BTreeSet<&str> = wire
@@ -1205,12 +1191,12 @@ mod tests {
 
         // Mismatched receipt fields fail validation.
         let mut wrong_path = receipt;
-        wrong_path.install_path = "/tmp/Commander.app".into();
+        wrong_path.install_path = "/tmp/Conn.app".into();
         assert!(wrong_path.validate_against(&order).is_err());
         for bad in [
-            "/tmp/Conn GPUI.app",
-            "/Applications/Commander Dev.app",
-            "/Applications/Conn.app",
+            "/tmp/Commander.app",
+            "/Applications/Conn Dev.app",
+            "/Applications/Commander.app",
         ] {
             let mut bad_receipt = wrong_path.clone();
             bad_receipt.install_path = bad.into();
@@ -1224,11 +1210,10 @@ mod tests {
         assert_eq!(app.slug(), "commander");
         assert_eq!(app.id(), "commander");
         assert_eq!(app.bundle(), ApprovedBundle::ConnGpui);
-        assert_eq!(app.bundle_id(), "com.nckrtl.conn");
-        assert_eq!(app.app_name(), "Commander.app");
-        assert_eq!(app.transition_legacy_app_names(), &["Conn GPUI.app"]);
-        assert_eq!(app.executable_name(), "conn-app");
-        assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-app");
+        assert_eq!(app.bundle_id(), "dev.hardimpact.conn");
+        assert_eq!(app.app_name(), "Conn.app");
+        assert_eq!(app.executable_name(), "conn");
+        assert_eq!(app.main_executable_path(), "Contents/MacOS/conn");
         assert_eq!(app.icon_name(), "Conn");
         assert_eq!(app.icon_relative_path(), "Contents/Resources/Conn.icns");
         assert!(app.matches_icon_plist_value("Conn"));
@@ -1236,7 +1221,7 @@ mod tests {
         assert!(!app.matches_icon_plist_value("AppIcon"));
         assert_eq!(app.source_commit_plist_key(), "OrbitSourceCommit");
         assert_eq!(app.helper_layouts().len(), 4);
-        const HOST: &str = "Contents/Helpers/Commander CEF Host.app";
+        const HOST: &str = "Contents/Helpers/Conn CEF Host.app";
         const PANEL: &str = "Contents/MacOS/conn-panel-service";
         assert_eq!(
             app.select_helper_layout(|_| false),
@@ -1256,15 +1241,14 @@ mod tests {
         );
         assert_eq!(
             app.select_helper_layout(
-                |path| path == "Contents/Helpers/Conn CEF Host.app" || path == PANEL
+                |path| path == "Contents/Helpers/Commander CEF Host.app" || path == PANEL
             ),
             crate::macos_signing::COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
         );
         // A misplaced panel service inside the nested host is not the outer optional helper.
         assert_eq!(
             app.select_helper_layout(|path| path == HOST
-                || path
-                    == "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-panel-service"),
+                || path == "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-panel-service"),
             crate::macos_signing::COMMANDER_NESTED_CEF_HOST_HELPERS
         );
         // Mixed flat + nested selects the nested layout; exact inventory verification then
@@ -1291,7 +1275,6 @@ mod tests {
         assert_eq!(app.bundle(), ApprovedBundle::Station);
         assert_eq!(app.bundle_id(), "com.nckrtl.conn-server");
         assert_eq!(app.app_name(), "Conn Server.app");
-        assert!(app.transition_legacy_app_names().is_empty());
         assert_eq!(app.executable_name(), "conn-server");
         assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-server");
         assert_eq!(app.icon_name(), "AppIcon");
@@ -1453,7 +1436,7 @@ mod tests {
             .validate_against(&station_order)
             .expect("valid station receipt");
 
-        for commander_path in ["/Applications/Commander.app", "/Applications/Conn GPUI.app"] {
+        for commander_path in ["/Applications/Conn.app", "/Applications/Commander.app"] {
             let mut wrong_path = receipt.clone();
             wrong_path.install_path = commander_path.into();
             assert!(wrong_path.validate_against(&station_order).is_err());

@@ -2599,15 +2599,16 @@ struct CommanderBundleOpts {
     icon_plist_override: Option<String>,
     omit_icon_file: bool,
     empty_icon_file: bool,
-    harmonized: bool,
+    /// Builds the retained `Commander.app` identity instead of `Conn.app`.
+    retained: bool,
     legacy_host_path: bool,
-    /// Replaces the `.app` root directory name (default `Commander.app`).
+    /// Replaces the `.app` root directory name (default `Conn.app`).
     bundle_name_override: Option<&'static str>,
-    /// Replaces the `CFBundleName` value (default `Commander`).
+    /// Replaces the `CFBundleName` value (default `Conn`).
     cf_bundle_name_override: Option<&'static str>,
-    /// Replaces the `CFBundleDisplayName` value (default `Commander`).
+    /// Replaces the `CFBundleDisplayName` value (default `Conn`).
     cf_bundle_display_name_override: Option<&'static str>,
-    /// Ships the CEF helpers inside the nested `Contents/Helpers/Commander CEF Host.app` with
+    /// Ships the CEF helpers inside the nested `Contents/Helpers/Conn CEF Host.app` with
     /// `conn-cef-host` instead of flat under `Contents/MacOS/`.
     nested_cef_host: bool,
     /// With `nested_cef_host`, also keeps the flat CEF helpers (a mixed layout).
@@ -2637,10 +2638,10 @@ fn make_commander_inner_zip(
     cef_pin: Option<(&str, &str, u64)>,
     opts: CommanderBundleOpts,
 ) -> Vec<u8> {
-    let (name, id, exe) = if opts.harmonized {
-        ("Conn", "dev.hardimpact.conn", "conn")
-    } else {
+    let (name, id, exe) = if opts.retained {
         ("Commander", "com.nckrtl.conn", "conn-app")
+    } else {
+        ("Conn", "dev.hardimpact.conn", "conn")
     };
     let mut plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -2667,10 +2668,10 @@ fn make_commander_inner_zip(
         cf_bundle_name = opts.cf_bundle_name_override.unwrap_or(name),
         cf_bundle_display_name = opts.cf_bundle_display_name_override.unwrap_or(name),
     );
-    let app = opts.bundle_name_override.unwrap_or(if opts.harmonized {
-        "Conn.app"
-    } else {
+    let app = opts.bundle_name_override.unwrap_or(if opts.retained {
         "Commander.app"
+    } else {
+        "Conn.app"
     });
     if !opts.omit_icon_plist_key {
         let icon_value = opts.icon_plist_override.as_deref().unwrap_or("Conn");
@@ -2760,10 +2761,10 @@ fn make_commander_inner_zip(
 </plist>
 "#,
             opts.cef_host_identifier_override
-                .unwrap_or(if opts.harmonized {
-                    "dev.hardimpact.conn.cef-host"
-                } else {
+                .unwrap_or(if opts.retained {
                     "com.nckrtl.conn.cef-host"
+                } else {
+                    "dev.hardimpact.conn.cef-host"
                 })
         );
         entries.push((
@@ -3606,7 +3607,7 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
     };
     assert_eq!(legacy_release.helpers(), COMMANDER_FLAT_CEF_HELPERS);
 
-    // 1b. The nested `Commander CEF Host.app` layout binds with its exact helper layout.
+    // 1b. The nested `Conn CEF Host.app` layout binds with its exact helper layout.
     let nested_inner = make_commander_inner_zip(
         "0.9.0",
         COMMIT_1,
@@ -3781,7 +3782,7 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
             ),
         ),
         (
-            "mixed flat CEF helpers and nested Commander CEF Host.app",
+            "mixed flat CEF helpers and nested Conn CEF Host.app",
             make_commander_inner_zip(
                 "0.9.0",
                 COMMIT_1,
@@ -3840,7 +3841,7 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
                 Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
                 CommanderBundleOpts {
                     nested_cef_host: true,
-                    cef_host_identifier_override: Some("com.nckrtl.conn"),
+                    cef_host_identifier_override: Some("dev.hardimpact.conn"),
                     ..Default::default()
                 },
             ),
@@ -3859,7 +3860,7 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
             ),
         ),
         (
-            "conn-panel-service misplaced inside nested Commander CEF Host.app",
+            "conn-panel-service misplaced inside nested Conn CEF Host.app",
             make_commander_inner_zip(
                 "0.9.0",
                 COMMIT_1,
@@ -3872,7 +3873,7 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
             ),
         ),
         (
-            "conn-panel-service in both outer and nested Commander CEF Host.app",
+            "conn-panel-service in both outer and nested Conn CEF Host.app",
             make_commander_inner_zip(
                 "0.9.0",
                 COMMIT_1,
@@ -6020,16 +6021,16 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_commander_and_station() {
             },
         ),
         (
-            "legacy CFBundleName",
+            "stale CFBundleName",
             CommanderBundleOpts {
-                cf_bundle_name_override: Some("Conn GPUI"),
+                cf_bundle_name_override: Some("Commander"),
                 ..CommanderBundleOpts::default()
             },
         ),
         (
             "dev CFBundleDisplayName",
             CommanderBundleOpts {
-                cf_bundle_display_name_override: Some("Commander Dev"),
+                cf_bundle_display_name_override: Some("Conn Dev"),
                 ..CommanderBundleOpts::default()
             },
         ),
@@ -6045,27 +6046,24 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_commander_and_station() {
 
     for opts in [
         CommanderBundleOpts {
-            bundle_name_override: Some("Commander Dev.app"),
+            bundle_name_override: Some("Conn Dev.app"),
             ..Default::default()
         },
         CommanderBundleOpts {
-            bundle_name_override: Some("Conn.app"),
+            bundle_name_override: Some("Commander.app"),
             ..Default::default()
         },
         CommanderBundleOpts {
-            harmonized: true,
             nested_cef_host: true,
             legacy_host_path: true,
             ..Default::default()
         },
         CommanderBundleOpts {
-            harmonized: true,
             nested_cef_host: true,
             cef_host_identifier_override: Some("com.nckrtl.conn.cef-host"),
             ..Default::default()
         },
         CommanderBundleOpts {
-            harmonized: true,
             nested_cef_host: true,
             different_cef_renderer: true,
             ..Default::default()
@@ -6079,6 +6077,7 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_commander_and_station() {
         COMMIT_1,
         pin,
         CommanderBundleOpts {
+            retained: true,
             bundle_name_override: Some("Conn GPUI.app"),
             cf_bundle_name_override: Some("Conn GPUI"),
             cf_bundle_display_name_override: Some("Conn GPUI"),
@@ -6094,7 +6093,6 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_commander_and_station() {
             COMMIT_1,
             pin,
             CommanderBundleOpts {
-                harmonized: true,
                 nested_cef_host: layout.contains(&ApprovedHelper::ConnCefHost),
                 panel_service: layout.contains(&ApprovedHelper::ConnPanelService),
                 ..Default::default()

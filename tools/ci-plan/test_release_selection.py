@@ -177,7 +177,7 @@ class RealSourceTests(unittest.TestCase):
             "Conn.icns",
         ):
             self.assertIn(name, bundle)
-        # Commander.app ships no web panels: Orbit hosts them.
+        # Conn.app ships no web panels: Orbit hosts them.
         self.assertNotIn("stage-panels.sh", bundle)
         self.assertFalse((ROOT / rs.GPUI / "scripts/stage-panels.sh").exists())
         self.assertFalse((ROOT / rs.GPUI / "panels/bundled-panels.txt").exists())
@@ -468,7 +468,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_desktop_change_selects_only_the_mac_client(self):
         self.assertSelects(select("conn/apps/gpui/crates/conn-app/src/main.rs"), {COMMANDER_MACOS})
-        # Orbit hosts the web panels; Commander.app ships none, so panel source selects no artifact.
+        # Orbit hosts the web panels; Conn.app ships none, so panel source selects no artifact.
         self.assertSelects(select("conn/apps/gpui/panels/api/src/App.tsx"), set())
 
     def test_the_mac_icon_selects_the_mac_bundles_though_ci_selects_no_check(self):

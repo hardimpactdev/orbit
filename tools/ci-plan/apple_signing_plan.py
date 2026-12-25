@@ -20,7 +20,7 @@ Targets and signing posture:
 - `technician-darwin-arm64`: production automatic signing enabled (Darwin Technician, `Orbit Agent.app`),
   reusing the exact unsigned `.zip` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
 - `commander-darwin-arm64`: eligible-only production automatic signing enabled (Conn for Mac,
-  Commander.app). ONLY verified official unsigned builds (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
+  Conn.app). ONLY verified official unsigned builds (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   the approved matching signed CEF release tuple (`cef_pin_status == "pinned"`) execute
   `Authorize pinned Conn signing input` and upload
   `apple-signing-verified-conn-darwin-arm64-<run_id>-<run_attempt>`;

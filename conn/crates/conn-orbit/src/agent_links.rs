@@ -1163,7 +1163,7 @@ mod tests {
     }
 
     fn conn(env: &str, thread: &str) -> Value {
-        json!({ "environment_id": env, "thread_id": thread, "link": format!("orbit://thread/{env}/{thread}") })
+        json!({ "environment_id": env, "thread_id": thread, "link": format!("conn://thread/{env}/{thread}") })
     }
 
     fn agents() -> Value {

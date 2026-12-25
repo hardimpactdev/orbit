@@ -739,7 +739,7 @@ mod prewarm {
 
     fn update(commit: &str) -> AvailableUpdate {
         AvailableUpdate {
-            install_path: PathBuf::from("/nonexistent/Commander.app"),
+            install_path: PathBuf::from("/nonexistent/Conn.app"),
             new_commit: commit.to_owned(),
             new_short_version: None,
             new_bundle_version: None,
@@ -790,7 +790,7 @@ mod prewarm {
 
     /// A commit-stamped bundle running `commit`, and its `Info.plist`.
     fn bundle(root: &Path, commit: &str) -> (RunningBundle, PathBuf) {
-        let app_dir = root.join("Commander.app");
+        let app_dir = root.join("Conn.app");
         let macos = app_dir.join("Contents").join("MacOS");
         std::fs::create_dir_all(&macos).expect("bundle");
         let exe = macos.join("conn-app");
@@ -807,7 +807,7 @@ mod prewarm {
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
   <key>OrbitSourceCommit</key><string>{commit}</string>
 </dict></plist>"#
         );

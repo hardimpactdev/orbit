@@ -112,14 +112,14 @@ const STAGING_DIR_NAME: &str = "macos-signing-staging";
 /// Maximum Station unsigned manifest JSON size inside the verified artifact ZIP (2 MiB).
 const MAX_STATION_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum `Commander.app/Contents/Info.plist` size inside a verified Commander ZIP (256 KiB).
+/// Maximum `Conn.app/Contents/Info.plist` size inside a verified Commander ZIP (256 KiB).
 const MAX_COMMANDER_INFO_PLIST_BYTES: u64 = 256 * 1024;
 
-/// Optional outer `Commander.app/Contents/MacOS/` executable for the lazily started panel service
+/// Optional outer `Conn.app/Contents/MacOS/` executable for the lazily started panel service
 /// daemon. Accepted in both the flat and nested layouts, never inside the nested CEF host.
 const COMMANDER_PANEL_SERVICE_ENTRY: &str = "conn-panel-service";
 
-/// Maximum nested `Commander CEF Host.app/Contents/Info.plist` size (64 KiB).
+/// Maximum nested `Conn CEF Host.app/Contents/Info.plist` size (64 KiB).
 const MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES: u64 = 64 * 1024;
 
 /// Local ZIP file header magic (`PK\x03\x04`).
@@ -2347,7 +2347,7 @@ fn verify_commander_unsigned_zip(
         if entry.is_dir() {
             for (prefix, location) in [
                 (&macos_prefix, "Contents/MacOS/"),
-                (&host_macos_prefix, "Commander CEF Host.app Contents/MacOS/"),
+                (&host_macos_prefix, "Conn CEF Host.app Contents/MacOS/"),
             ] {
                 if name
                     .strip_prefix(prefix.as_str())
@@ -2384,12 +2384,12 @@ fn verify_commander_unsigned_zip(
         } else if let Some(rel) = name.strip_prefix(&host_macos_prefix) {
             if rel.is_empty() || rel.contains('/') {
                 return Err(SignError::PolicyViolation(format!(
-                    "unexpected nested path {name:?} under Commander CEF Host.app Contents/MacOS/"
+                    "unexpected nested path {name:?} under Conn CEF Host.app Contents/MacOS/"
                 )));
             }
             if rel == COMMANDER_PANEL_SERVICE_ENTRY {
                 return Err(SignError::PolicyViolation(format!(
-                    "{COMMANDER_PANEL_SERVICE_ENTRY} is only permitted in the outer Commander.app Contents/MacOS/, not inside the nested Commander CEF Host.app ({name:?})"
+                    "{COMMANDER_PANEL_SERVICE_ENTRY} is only permitted in the outer Conn.app Contents/MacOS/, not inside the nested Conn CEF Host.app ({name:?})"
                 )));
             }
             executables.insert(name[app_prefix.len()..].to_owned());
@@ -2406,7 +2406,7 @@ fn verify_commander_unsigned_zip(
             let declared = entry.size();
             if declared == 0 || declared > MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES {
                 return Err(SignError::ArchiveInvalid(format!(
-                    "Commander CEF Host.app Info.plist size {declared} must be within 1..={MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES}"
+                    "Conn CEF Host.app Info.plist size {declared} must be within 1..={MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES}"
                 )));
             }
             let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
@@ -2414,13 +2414,11 @@ fn verify_commander_unsigned_zip(
                 .take(MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES.saturating_add(1))
                 .read_to_end(&mut raw)
                 .map_err(|err| {
-                    SignError::ArchiveInvalid(format!(
-                        "read Commander CEF Host.app Info.plist: {err}"
-                    ))
+                    SignError::ArchiveInvalid(format!("read Conn CEF Host.app Info.plist: {err}"))
                 })?;
             if raw.len() as u64 != declared {
                 return Err(SignError::ArchiveInvalid(
-                    "Commander CEF Host.app Info.plist extracted length disagreed with ZIP header"
+                    "Conn CEF Host.app Info.plist extracted length disagreed with ZIP header"
                         .into(),
                 ));
             }
@@ -2615,13 +2613,11 @@ fn verify_commander_cef_host_info_plist(
 ) -> Result<(), SignError> {
     let Some(raw) = raw else {
         return Err(SignError::PolicyViolation(
-            "Commander CEF Host.app is missing Contents/Info.plist".into(),
+            "Conn CEF Host.app is missing Contents/Info.plist".into(),
         ));
     };
     let xml = std::str::from_utf8(raw).map_err(|_| {
-        SignError::PolicyViolation(
-            "Commander CEF Host.app Info.plist is not valid UTF-8 XML".into(),
-        )
+        SignError::PolicyViolation("Conn CEF Host.app Info.plist is not valid UTF-8 XML".into())
     })?;
     let plist = parse_top_level_plist_values(xml)?;
     let executable = host.relative_path.rsplit('/').next().unwrap_or_default();
@@ -2634,12 +2630,12 @@ fn verify_commander_cef_host_info_plist(
             Some(actual) if actual == want => {}
             Some(actual) => {
                 return Err(SignError::PolicyViolation(format!(
-                    "Commander CEF Host.app Info.plist {key} ({actual:?}) does not match expected {want:?}"
+                    "Conn CEF Host.app Info.plist {key} ({actual:?}) does not match expected {want:?}"
                 )));
             }
             None => {
                 return Err(SignError::PolicyViolation(format!(
-                    "Commander CEF Host.app Info.plist is missing required string key {key}"
+                    "Conn CEF Host.app Info.plist is missing required string key {key}"
                 )));
             }
         }

@@ -609,13 +609,12 @@ impl SignedCefRuntimeBinding {
     }
 }
 
-/// Legacy Commander `.app` directory name accepted only during the rename transition release.
-///
-/// See [`ApprovedBundle::transition_legacy_bundle_names`].
+/// The directory name `Commander.app` shipped under before it. Accepted as an alias of the
+/// retained `com.nckrtl.conn` identity only.
 pub const LEGACY_CONN_GPUI_BUNDLE_NAME: &str = "Conn GPUI.app";
 
-/// Bundle-relative path of Commander's sealed nested CEF host bundle.
-pub const COMMANDER_CEF_HOST_BUNDLE_PATH: &str = "Contents/Helpers/Commander CEF Host.app";
+/// Bundle-relative path of the sealed nested CEF host bundle in `Conn.app`.
+pub const COMMANDER_CEF_HOST_BUNDLE_PATH: &str = "Contents/Helpers/Conn CEF Host.app";
 
 /// Legacy (rollback-compatible) Commander helper layout: four flat helpers under
 /// `Contents/MacOS/`, no nested CEF host bundle.
@@ -675,10 +674,10 @@ pub enum ApprovedBundle {
     Station,
     /// Standalone Orbit Remote Control service.
     RemoteControl,
-    /// Commander release bundle (`Commander.app`, `com.nckrtl.conn`) — operable `.app` signing
+    /// Conn desktop release bundle (`Conn.app`, `dev.hardimpact.conn`) — operable `.app` signing
     /// target gated on a Hub-verified [`SignedCefRuntimeBinding`]. The variant keeps its historical
-    /// `conn_gpui` wire name; see [`Self::transition_legacy_bundle_names`] for the legacy
-    /// directory name Technicians still accept during the rename transition.
+    /// `conn_gpui` wire name. `Commander.app` (`com.nckrtl.conn`), its identity before the rename,
+    /// stays approved for rollback.
     ConnGpui,
     /// Orbit Agent Darwin Technician bundle (`Orbit Agent.app`, `dev.hardimpact.orbit-agent`) —
     /// operable `.app` signing target (zero helpers, zero entitlements).
@@ -703,20 +702,20 @@ pub enum ApprovedHelper {
     /// pre-sign bytes to [`Self::ConnCefHelper`], ONLY `com.apple.security.cs.allow-jit=true`).
     ConnCefRenderer,
     /// Optional Commander panel service daemon (`Contents/MacOS/conn-panel-service`,
-    /// `com.nckrtl.conn.panel-service`, hardened runtime, 0 entitlements). Declared between the
+    /// `dev.hardimpact.conn.panel-service`, hardened runtime, 0 entitlements). Declared between the
     /// flat CEF renderer and the nested host helpers so the derived `Ord` matches the documented
     /// inside-out signing order of every Commander layout.
     ConnPanelService,
     /// CEF non-renderer helper inside the nested CEF host bundle
-    /// (`Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper`, identical
+    /// (`Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-helper`, identical
     /// pre-sign bytes to [`Self::ConnCefHostRenderer`], 0 entitlements).
     ConnCefHostHelper,
     /// CEF renderer helper inside the nested CEF host bundle
-    /// (`Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-renderer`, identical
+    /// (`Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-renderer`, identical
     /// pre-sign bytes to [`Self::ConnCefHostHelper`], ONLY `com.apple.security.cs.allow-jit=true`).
     ConnCefHostRenderer,
-    /// Sealed nested Commander CEF host bundle (`Contents/Helpers/Commander CEF Host.app`,
-    /// main executable `conn-cef-host`, `com.nckrtl.conn.cef-host`, hardened runtime, 0
+    /// Sealed nested Conn CEF host bundle (`Contents/Helpers/Conn CEF Host.app`,
+    /// main executable `conn-cef-host`, `dev.hardimpact.conn.cef-host`, hardened runtime, 0
     /// entitlements). Signed after [`Self::ConnCefHostHelper`] and [`Self::ConnCefHostRenderer`].
     ConnCefHost,
     /// Retired Station helper retained for verifying old receipts and installing signed archives.
@@ -774,14 +773,12 @@ impl ApprovedHelper {
             Self::ConnCefRenderer => "Contents/MacOS/conn-cef-renderer",
             Self::ConnPanelService => "Contents/MacOS/conn-panel-service",
             Self::ConnCefHostHelper => {
-                "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper"
+                "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-helper"
             }
             Self::ConnCefHostRenderer => {
-                "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-renderer"
+                "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-renderer"
             }
-            Self::ConnCefHost => {
-                "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host"
-            }
+            Self::ConnCefHost => "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-host",
             Self::FactoryPortal => "Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
             Self::RemoteControlHelper => {
                 "Contents/Helpers/Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper"
@@ -839,12 +836,12 @@ impl ApprovedHelper {
     #[must_use]
     pub const fn identifier(self) -> &'static str {
         match self {
-            Self::ConnBrowserPanel => "com.nckrtl.conn.browser-panel",
-            Self::ConnDatabaseHelper => "com.nckrtl.conn.database-helper",
-            Self::ConnCefHelper | Self::ConnCefHostHelper => "com.nckrtl.conn.cef-helper",
-            Self::ConnCefRenderer | Self::ConnCefHostRenderer => "com.nckrtl.conn.cef-renderer",
-            Self::ConnPanelService => "com.nckrtl.conn.panel-service",
-            Self::ConnCefHost => "com.nckrtl.conn.cef-host",
+            Self::ConnBrowserPanel => "dev.hardimpact.conn.browser-panel",
+            Self::ConnDatabaseHelper => "dev.hardimpact.conn.database-helper",
+            Self::ConnCefHelper | Self::ConnCefHostHelper => "dev.hardimpact.conn.cef-helper",
+            Self::ConnCefRenderer | Self::ConnCefHostRenderer => "dev.hardimpact.conn.cef-renderer",
+            Self::ConnPanelService => "dev.hardimpact.conn.panel-service",
+            Self::ConnCefHost => "dev.hardimpact.conn.cef-host",
             Self::FactoryPortal => "com.nckrtl.conn-screen",
             Self::RemoteControlHelper => "dev.hardimpact.orbit.remote-control.helper",
         }
@@ -1083,36 +1080,36 @@ impl BundleIdentity {
             nested_bundle_path: role.nested_bundle_path(),
             containing_bundle_path: role.containing_bundle_path(),
         };
-        if self.identifier == CONN_IDENTIFIER {
-            const HOST: &str = "Contents/Helpers/Conn CEF Host.app";
+        if self.identifier == RETAINED_COMMANDER_IDENTIFIER {
+            const HOST: &str = "Contents/Helpers/Commander CEF Host.app";
             helper.identifier = match role {
-                ApprovedHelper::ConnBrowserPanel => "dev.hardimpact.conn.browser-panel",
-                ApprovedHelper::ConnDatabaseHelper => "dev.hardimpact.conn.database-helper",
-                ApprovedHelper::ConnPanelService => "dev.hardimpact.conn.panel-service",
+                ApprovedHelper::ConnBrowserPanel => "com.nckrtl.conn.browser-panel",
+                ApprovedHelper::ConnDatabaseHelper => "com.nckrtl.conn.database-helper",
+                ApprovedHelper::ConnPanelService => "com.nckrtl.conn.panel-service",
                 ApprovedHelper::ConnCefHelper | ApprovedHelper::ConnCefHostHelper => {
-                    "dev.hardimpact.conn.cef-helper"
+                    "com.nckrtl.conn.cef-helper"
                 }
                 ApprovedHelper::ConnCefRenderer | ApprovedHelper::ConnCefHostRenderer => {
-                    "dev.hardimpact.conn.cef-renderer"
+                    "com.nckrtl.conn.cef-renderer"
                 }
-                ApprovedHelper::ConnCefHost => "dev.hardimpact.conn.cef-host",
+                ApprovedHelper::ConnCefHost => "com.nckrtl.conn.cef-host",
                 _ => return None,
             };
             match role {
                 ApprovedHelper::ConnCefHost => {
                     helper.nested_bundle_path = Some(HOST);
                     helper.relative_path =
-                        "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-host";
+                        "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host";
                 }
                 ApprovedHelper::ConnCefHostHelper => {
                     helper.containing_bundle_path = Some(HOST);
                     helper.relative_path =
-                        "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-helper";
+                        "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper";
                 }
                 ApprovedHelper::ConnCefHostRenderer => {
                     helper.containing_bundle_path = Some(HOST);
                     helper.relative_path =
-                        "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-renderer";
+                        "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-renderer";
                 }
                 _ => {}
             }
@@ -1121,7 +1118,8 @@ impl BundleIdentity {
     }
 }
 
-const CONN_IDENTIFIER: &str = "dev.hardimpact.conn";
+/// Identifier of the desktop app before it shipped as `Conn.app`, retained for rollback.
+const RETAINED_COMMANDER_IDENTIFIER: &str = "com.nckrtl.conn";
 
 impl ApprovedBundle {
     /// All legacy built-in bundles.
@@ -1181,17 +1179,17 @@ impl ApprovedBundle {
             Self::ConnGpui => &[
                 BundleIdentity {
                     bundle: Self::ConnGpui,
-                    names: &["Commander.app", LEGACY_CONN_GPUI_BUNDLE_NAME],
-                    identifier: "com.nckrtl.conn",
-                    executable: "conn-app",
-                    executable_path: "Contents/MacOS/conn-app",
+                    names: &["Conn.app"],
+                    identifier: "dev.hardimpact.conn",
+                    executable: "conn",
+                    executable_path: "Contents/MacOS/conn",
                 },
                 BundleIdentity {
                     bundle: Self::ConnGpui,
-                    names: &["Conn.app"],
-                    identifier: CONN_IDENTIFIER,
-                    executable: "conn",
-                    executable_path: "Contents/MacOS/conn",
+                    names: &["Commander.app", LEGACY_CONN_GPUI_BUNDLE_NAME],
+                    identifier: RETAINED_COMMANDER_IDENTIFIER,
+                    executable: "conn-app",
+                    executable_path: "Contents/MacOS/conn-app",
                 },
             ],
             Self::OrbitAgent => &[
@@ -1277,15 +1275,6 @@ impl ApprovedBundle {
         self.identities()[0].names[0]
     }
 
-    /// Other directory names sharing the primary identity in full.
-    #[must_use]
-    pub const fn transition_legacy_bundle_names(self) -> &'static [&'static str] {
-        match self.identities()[0].names {
-            [_, aliases @ ..] => aliases,
-            [] => &[],
-        }
-    }
-
     /// Whether this is an approved archive root. Use [`Self::identity`] to check its metadata.
     #[must_use]
     pub fn accepts_bundle_name(self, name: &str) -> bool {
@@ -1298,6 +1287,16 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn bundle_id(self) -> &'static str {
         self.identities()[0].identifier
+    }
+
+    /// The identifier of a release whose published manifest does not record one. Such manifests
+    /// predate the rename to `Conn.app`, so for the desktop app this is not the primary identity.
+    #[must_use]
+    pub const fn unrecorded_bundle_id(self) -> &'static str {
+        match self {
+            Self::ConnGpui => RETAINED_COMMANDER_IDENTIFIER,
+            _ => self.bundle_id(),
+        }
     }
 
     /// Primary CFBundleExecutable.
@@ -3035,7 +3034,7 @@ mod tests {
         AppSignOrder {
             bundle: ApprovedBundle::ConnGpui.into(),
             helpers: commander_helpers().into_iter().map(Into::into).collect(),
-            expected_bundle_id: "com.nckrtl.conn".into(),
+            expected_bundle_id: "dev.hardimpact.conn".into(),
             release_version: "0.2.0-rc.1".into(),
             signed_cef_runtime: Some(sample_signed_cef_binding()),
             ..station_order()
@@ -3286,18 +3285,33 @@ mod tests {
         assert!(!ApprovedBundle::ConnGpui.matches_icon_plist_value("Conn.png"));
         assert!(!ApprovedBundle::ConnGpui.matches_icon_plist_value(""));
 
-        // Commander ships as `Commander.app`; receivers accept legacy `Conn GPUI.app` for the
-        // rename transition release only, with no legacy names for any other bundle.
-        assert_eq!(ApprovedBundle::ConnGpui.bundle_name(), "Commander.app");
-        assert_eq!(ApprovedBundle::ConnGpui.bundle_id(), "com.nckrtl.conn");
+        // The desktop app ships as `Conn.app`; `Commander.app` stays approved for rollback, with
+        // no other name for any other bundle.
+        assert_eq!(ApprovedBundle::ConnGpui.bundle_name(), "Conn.app");
+        assert_eq!(ApprovedBundle::ConnGpui.bundle_id(), "dev.hardimpact.conn");
+        assert_eq!(ApprovedBundle::ConnGpui.executable_name(), "conn");
         assert_eq!(
-            ApprovedBundle::ConnGpui.transition_legacy_bundle_names(),
-            &[LEGACY_CONN_GPUI_BUNDLE_NAME]
+            ApprovedBundle::ConnGpui.main_executable_path(),
+            "Contents/MacOS/conn"
+        );
+        let [_, retained] = ApprovedBundle::ConnGpui.identities() else {
+            panic!("Conn.app and the retained Commander.app identity");
+        };
+        assert_eq!(
+            retained.names(),
+            &["Commander.app", LEGACY_CONN_GPUI_BUNDLE_NAME]
+        );
+        assert_eq!(retained.bundle_id(), "com.nckrtl.conn");
+        assert_eq!(retained.executable_name(), "conn-app");
+        // A manifest without an identifier predates `Conn.app`.
+        assert_eq!(
+            ApprovedBundle::ConnGpui.unrecorded_bundle_id(),
+            "com.nckrtl.conn"
         );
         assert_eq!(LEGACY_CONN_GPUI_BUNDLE_NAME, "Conn GPUI.app");
         assert!(ApprovedBundle::ConnGpui.accepts_bundle_name("Commander.app"));
         assert!(ApprovedBundle::ConnGpui.accepts_bundle_name("Conn GPUI.app"));
-        assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("Commander Dev.app"));
+        assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("Conn Dev.app"));
         assert!(ApprovedBundle::ConnGpui.accepts_bundle_name("Conn.app"));
         assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("commander.app"));
         for other in [
@@ -3305,7 +3319,7 @@ mod tests {
             ApprovedBundle::OrbitAgent,
             ApprovedBundle::Orbit,
         ] {
-            assert!(other.transition_legacy_bundle_names().is_empty());
+            assert_eq!(other.unrecorded_bundle_id(), other.bundle_id());
             assert!(other.accepts_bundle_name(other.bundle_name()));
             assert!(!other.accepts_bundle_name("Conn GPUI.app"));
             assert!(!other.accepts_bundle_name("Commander.app"));
@@ -3465,7 +3479,7 @@ mod tests {
         );
         assert_eq!(
             ApprovedHelper::ConnPanelService.identifier(),
-            "com.nckrtl.conn.panel-service"
+            "dev.hardimpact.conn.panel-service"
         );
         assert!(
             ApprovedHelper::ConnPanelService
@@ -3480,7 +3494,7 @@ mod tests {
         assert!(!ApprovedHelper::ConnPanelService.is_launchd_helper_bundle());
         assert_eq!(
             ApprovedHelper::ConnPanelService.designated_requirement(TEST_TEAM_ID),
-            designated_requirement_for("com.nckrtl.conn.panel-service", TEST_TEAM_ID)
+            designated_requirement_for("dev.hardimpact.conn.panel-service", TEST_TEAM_ID)
         );
         assert!(ApprovedHelper::ConnCefRenderer < ApprovedHelper::ConnPanelService);
         assert!(ApprovedHelper::ConnPanelService < ApprovedHelper::ConnCefHostHelper);
@@ -3511,15 +3525,15 @@ mod tests {
         }
         assert_eq!(
             ApprovedHelper::ConnCefHost.nested_bundle_path(),
-            Some("Contents/Helpers/Commander CEF Host.app")
+            Some("Contents/Helpers/Conn CEF Host.app")
         );
         assert_eq!(
             ApprovedHelper::ConnCefHost.relative_path(),
-            "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host"
+            "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-host"
         );
         assert_eq!(
             ApprovedHelper::ConnCefHost.identifier(),
-            "com.nckrtl.conn.cef-host"
+            "dev.hardimpact.conn.cef-host"
         );
         assert!(
             ApprovedHelper::ConnCefHost
@@ -3529,11 +3543,11 @@ mod tests {
         assert!(!ApprovedHelper::ConnCefHost.is_launchd_helper_bundle());
         assert_eq!(
             ApprovedHelper::ConnCefHostHelper.relative_path(),
-            "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-helper"
+            "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-helper"
         );
         assert_eq!(
             ApprovedHelper::ConnCefHostHelper.identifier(),
-            "com.nckrtl.conn.cef-helper"
+            "dev.hardimpact.conn.cef-helper"
         );
         assert!(
             ApprovedHelper::ConnCefHostHelper
@@ -3542,11 +3556,11 @@ mod tests {
         );
         assert_eq!(
             ApprovedHelper::ConnCefHostRenderer.relative_path(),
-            "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-renderer"
+            "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-renderer"
         );
         assert_eq!(
             ApprovedHelper::ConnCefHostRenderer.identifier(),
-            "com.nckrtl.conn.cef-renderer"
+            "dev.hardimpact.conn.cef-renderer"
         );
         assert_eq!(
             ApprovedHelper::ConnCefHostRenderer.allowed_entitlements(),
@@ -3568,7 +3582,7 @@ mod tests {
         );
         assert_eq!(
             ApprovedHelper::ConnCefHelper.identifier(),
-            "com.nckrtl.conn.cef-helper"
+            "dev.hardimpact.conn.cef-helper"
         );
         assert_eq!(
             ApprovedHelper::ConnCefRenderer.relative_path(),
@@ -3576,7 +3590,7 @@ mod tests {
         );
         assert_eq!(
             ApprovedHelper::ConnCefRenderer.identifier(),
-            "com.nckrtl.conn.cef-renderer"
+            "dev.hardimpact.conn.cef-renderer"
         );
         assert!(
             ApprovedHelper::ConnBrowserPanel
@@ -3931,7 +3945,7 @@ mod tests {
                 ApprovedHelper::ConnCefRenderer,
                 ApprovedHelper::ConnCefRenderer,
             ]),
-            expected_bundle_id: "com.nckrtl.conn".into(),
+            expected_bundle_id: "dev.hardimpact.conn".into(),
             ..station_order()
         };
         assert!(dup_helper.validate().is_err());
@@ -4096,7 +4110,7 @@ mod tests {
         let cmd_order = commander_order();
         let cmd_receipt = AppSignReceipt {
             bundle: ApprovedBundle::ConnGpui.into(),
-            bundle_id: "com.nckrtl.conn".into(),
+            bundle_id: "dev.hardimpact.conn".into(),
             team_id: TEST_TEAM_ID.into(),
             signed_helpers: wrap_helpers(&commander_helpers()),
             signed_cef_runtime: Some(sample_signed_cef_binding()),

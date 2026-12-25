@@ -9,7 +9,9 @@ use conn_contract::{
     OrchestrationV2Command, OrchestrationV2CommandThreadPullRequestLink,
     OrchestrationV2CommandThreadPullRequestUnlink, ThreadPullRequestLinkSource, lit,
 };
-use conn_desktop::control::{is_conn_scheme, is_web_url, parse_deep_link, parse_document_link};
+use conn_desktop::control::{
+    copied_link, is_conn_scheme, is_web_url, parse_deep_link, parse_document_link,
+};
 use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -249,7 +251,7 @@ pub(crate) fn link_menu_items(
     items
 }
 
-/// The rows of a Conn link's menu (`conn://`, `t3code://` and the rest): `Open` when the app can
+/// The rows of a Conn link's menu (`conn://`, `orbit://` and their `-dev` forms): `Open` when the app can
 /// open the link, then `Copy Link`. A Conn link never gets `Open in system browser`, which would
 /// let macOS start whichever app claims the scheme.
 #[must_use]
@@ -501,7 +503,9 @@ impl ChatView {
                 }
             }
             LinkMenuAction::OpenInApp => cx.emit(ChatEvent::OpenDeepLink(href)),
-            LinkMenuAction::CopyLink => cx.write_to_clipboard(ClipboardItem::new_string(href)),
+            LinkMenuAction::CopyLink => {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied_link(&href)));
+            }
             LinkMenuAction::LinkToThread => self.update_thread_pull_request_link(&href, true, cx),
             LinkMenuAction::UnlinkFromThread => {
                 self.update_thread_pull_request_link(&href, false, cx);
@@ -844,8 +848,7 @@ mod tests {
             "not a URL",
             "conn://thread/env-1/thr-1",
             "conn-dev://workspace/",
-            "t3code://workspace/x",
-            "t3-thread://v2/env-1/thr-1",
+            "orbit://thread/env-1/thr-1",
             "",
         ] {
             assert_eq!(resolve_external_web_link(rejected), None, "{rejected}");
@@ -860,8 +863,9 @@ mod tests {
             "conn://workspace/orbit",
             "conn://open-thread?threadId=thr-9&node=nick",
             "conn-dev://workspace/",
-            "t3code-dev://workspace/x",
-            "t3-thread://v1/thr-1",
+            "orbit-dev://workspace/x",
+            "orbit://thread/env-1/thr-1",
+            "orbit://task/42",
         ] {
             assert_eq!(
                 conn_link_menu_items(href),
@@ -876,7 +880,7 @@ mod tests {
         for href in [
             "conn://app/welcome",
             "conn-dev://nothing",
-            "t3-thread://v3/x",
+            "orbit://tasks/42",
         ] {
             assert_eq!(
                 conn_link_menu_items(href),

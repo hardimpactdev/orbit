@@ -4983,11 +4983,11 @@ fn reaped(pid: u32) -> bool {
     !output.status.success() && output.stdout.is_empty()
 }
 
-/// Writes a development `Commander.app` under `root` as `scripts/bundle-app.sh` lays it out
-/// (the nested `Commander CEF Host.app` holds only `Info.plist` and `conn-cef-host`, a copy of
+/// Writes a development `Conn.app` under `root` as `scripts/bundle-app.sh` lays it out
+/// (the nested `Conn CEF Host.app` holds only `Info.plist` and `conn-cef-host`, a copy of
 /// this build's host) and returns Commander's executable path.
 fn write_dev_commander(root: &Path) -> PathBuf {
-    let app = root.join("Commander.app");
+    let app = root.join("Conn.app");
     let macos = app.join("Contents/MacOS");
     let host_app = app
         .join("Contents/Helpers")
@@ -5007,14 +5007,14 @@ fn write_dev_commander(root: &Path) -> PathBuf {
     };
     std::fs::write(
         app.join("Contents/Info.plist"),
-        plist("com.nckrtl.conn.dev", "conn-app"),
+        plist("dev.hardimpact.conn.dev", "conn"),
     )
     .expect("Commander Info.plist");
-    let commander = macos.join("conn-app");
-    std::fs::write(&commander, b"#!/bin/sh\nexit 0\n").expect("conn-app");
+    let commander = macos.join("conn");
+    std::fs::write(&commander, b"#!/bin/sh\nexit 0\n").expect("conn");
     std::fs::write(
         host_app.join("Contents/Info.plist"),
-        plist("com.nckrtl.conn.dev.cef-host", "conn-cef-host"),
+        plist("dev.hardimpact.conn.dev.cef-host", "conn-cef-host"),
     )
     .expect("host Info.plist");
     let host = host_app.join("Contents/MacOS/conn-cef-host");
@@ -5026,10 +5026,10 @@ fn write_dev_commander(root: &Path) -> PathBuf {
     commander
 }
 
-/// (35) A bundled development Commander stages its `Commander CEF Host.app` outside its bundle
+/// (35) A bundled development Commander stages its `Conn CEF Host.app` outside its bundle
 /// and `HostSession` launches it from there detached: its own session, holding the shared
 /// staging lock itself after the launcher let go of its descriptor. After the source
-/// `Commander.app` is renamed and deleted, a cross-site navigation still spawns a new renderer
+/// `Conn.app` is renamed and deleted, a cross-site navigation still spawns a new renderer
 /// process from the staged copy, scripts run in it, and no native window appeared.
 fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Session) {
     use conn_web::host_client::{HostCommand, HostSession};
@@ -5041,7 +5041,7 @@ fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Sessi
     let commander = write_dev_commander(&apps);
     let command = HostCommand::for_commander(&commander).expect("a development Commander");
     let source = apps
-        .join("Commander.app/Contents/Helpers")
+        .join("Conn.app/Contents/Helpers")
         .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
     assert_eq!(
         command.staged_bundle(),
@@ -5105,8 +5105,8 @@ fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Sessi
 
     // Commander's bundle goes away entirely.
     let moved = apps.join("Commander-old.app");
-    std::fs::rename(apps.join("Commander.app"), &moved).expect("rename Commander.app");
-    std::fs::remove_dir_all(&moved).expect("delete Commander.app");
+    std::fs::rename(apps.join("Conn.app"), &moved).expect("rename Conn.app");
+    std::fs::remove_dir_all(&moved).expect("delete Conn.app");
     assert!(!source.exists(), "the source bundle is gone");
 
     let url_b = format!("{}/plain?staged-b", session.site_b);
@@ -5140,7 +5140,7 @@ fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Sessi
     let renderer_b = u32::try_from(renderer_b).expect("pid");
     assert!(!reaped(renderer_b), "and it is alive");
     // Development renderers run from the helper bundle the host built in the CEF cache (a copy
-    // of the staged host), never from the deleted `Commander.app`.
+    // of the staged host), never from the deleted `Conn.app`.
     let renderer_exe = process_path(renderer_b).expect("the renderer's executable path");
     let apps_root = apps.canonicalize().expect("canonical apps dir");
     assert!(
@@ -5611,7 +5611,7 @@ fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
     let commander = write_dev_commander(&apps);
     let command = HostCommand::for_commander(&commander).expect("a development Commander");
     let source = apps
-        .join("Commander.app/Contents/Helpers")
+        .join("Conn.app/Contents/Helpers")
         .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
     let stage_dir = root.join("reboot-cef").join("host-staged-dev");
     let mut options = HostOptions::new(root.join("rb-ns"), root.join("rb-profile"));

@@ -1,7 +1,7 @@
 //! Orbit documents shown in the Files panel.
 //!
-//! An agent links an Orbit Project document as `conn://document/<project>/<entry>` (Hub writes
-//! these links; `conn-dev://`, `orbit://` and `orbit-dev://` name the same document). Clicking
+//! An agent links an Orbit Project document as `orbit://document/<project>/<entry>` (Hub writes
+//! these links; `orbit-dev://`, `conn://` and `conn-dev://` name the same document). Clicking
 //! one opens the document read-only in the Files panel as its own right-panel tab
 //! ([`crate::PanelSurface::OrbitDocument`]). The tab needs no thread or workspace: the document
 //! is read from the Orbit Gateway, not from a Conn Server.
@@ -56,10 +56,10 @@ impl OrbitDocumentRef {
         self.entry
     }
 
-    /// The canonical deep link, `conn://document/<project>/<entry>`.
+    /// The canonical deep link, `orbit://document/<project>/<entry>`.
     #[must_use]
     pub fn deep_link(&self) -> String {
-        format!("conn://document/{}/{}", self.project, self.entry)
+        format!("orbit://document/{}/{}", self.project, self.entry)
     }
 
     /// The tab title before the document has loaded: `orbit/341`.
@@ -109,7 +109,7 @@ mod tests {
     fn takes_slugs_and_numeric_projects_with_positive_entries() {
         let doc = OrbitDocumentRef::parse("orbit", "341").expect("a document");
         assert_eq!((doc.project(), doc.entry()), ("orbit", 341));
-        assert_eq!(doc.deep_link(), "conn://document/orbit/341");
+        assert_eq!(doc.deep_link(), "orbit://document/orbit/341");
         assert_eq!(doc.short_title(), "orbit/341");
         assert_eq!(doc.to_string(), "orbit/341");
         assert!(OrbitDocumentRef::parse("42", "1").is_some());

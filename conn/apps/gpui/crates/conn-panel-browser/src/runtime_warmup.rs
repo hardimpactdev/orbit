@@ -1,4 +1,4 @@
-//! Keeps Commander CEF Host warm while Commander owns the browser profile. A handover guest
+//! Keeps Conn CEF Host warm while Commander owns the browser profile. A handover guest
 //! can only observe until takeover. The exclusive owner reuses a promoted session or starts
 //! one on a background thread through [`commander_launcher`]. The host installs CEF if needed.
 //!

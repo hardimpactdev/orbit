@@ -1,6 +1,6 @@
 //! Read-only Orbit Project documents (`/api/v1/projects/{project}/documents/{entry}`).
 //!
-//! Conn Desktop opens a `conn://document/<project>/<entry>` link in its Files viewer. The
+//! Conn Desktop opens a `orbit://document/<project>/<entry>` link in its Files viewer. The
 //! document is read over the same authenticated [`GatewayTransport`] every other Orbit call uses
 //! (the live [`OrbitGateway`] over WireGuard); there is no other transport and no fallback. Three
 //! calls are allowed, all `GET`:
@@ -688,7 +688,7 @@ mod tests {
             "revision": 1, "archived_at": null, "created_at": "2026-12-01T00:00:00Z",
             "updated_at": "2026-12-01T00:00:00Z", "path": path, "is_archived": false,
             "current_version": version(media_type, size),
-            "link": "[x](conn://document/orbit/341)"
+            "link": "[x](orbit://document/orbit/341)"
         }})
     }
 
@@ -810,7 +810,7 @@ mod tests {
                 12,
             )),
             "/projects/orbit/documents/341/content" => ok(json!({"data": {
-                "entry_id": 341, "revision": 1, "link": "[x](conn://document/orbit/341)",
+                "entry_id": 341, "revision": 1, "link": "[x](orbit://document/orbit/341)",
                 "version": version("text/markdown", 12), "content_text": "# Guide\n\nHello"
             }})),
             other => panic!("unexpected {other}"),

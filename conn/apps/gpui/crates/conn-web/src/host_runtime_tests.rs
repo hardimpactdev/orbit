@@ -183,6 +183,16 @@ fn socket_paths_fit_sun_path() {
         commander_socket_dir(AppChannel::Release, &long, &profile, 42).expect("r"),
         PathBuf::from("/tmp/cch-42")
     );
+    // The longest `$TMPDIR` whose socket still fits keeps the named directory; one byte more
+    // falls back to `/tmp`.
+    let name = "dev.hardimpact.conn.cef-host";
+    let room = MAX_SOCKET_PATH_BYTES - format!("//{name}/{}", crate::ipc::SOCKET_FILE).len();
+    let release_in = |len: usize| {
+        let tmp = PathBuf::from(format!("/{}", "x".repeat(len)));
+        commander_socket_dir(AppChannel::Release, &tmp, &profile, 42).expect("release")
+    };
+    assert!(release_in(room).ends_with(name));
+    assert_eq!(release_in(room + 1), PathBuf::from("/tmp/cch-42"));
     assert!(dev.to_string_lossy().contains("dev"));
 }
 
@@ -205,7 +215,7 @@ fn dev_socket_dirs_are_stable_per_profile_with_a_16_hex_tag_computed_before_crea
         .to_string_lossy()
         .into_owned();
     let tag = name
-        .strip_prefix("com.nckrtl.conn.cef-host.dev-")
+        .strip_prefix("dev.hardimpact.conn.cef-host.dev-")
         .expect("the dev prefix");
     assert_eq!(tag.len(), 16, "{name}");
     assert!(
@@ -724,7 +734,7 @@ fn commander_launch_disables_idle_exit_and_keeps_a_stable_socket() {
         return;
     }
     let root = tempfile::tempdir().expect("tempdir");
-    let commander = root.path().join("conn-app");
+    let commander = root.path().join("conn");
     let host = root.path().join(crate::OFFICIAL_HOST_BIN_NAME);
     for exe in [&commander, &host] {
         std::fs::write(exe, b"#!/bin/sh\n").expect("write");
@@ -992,7 +1002,7 @@ fn commander_launch_passes_the_configured_log_file_to_the_host_command() {
         return;
     }
     let root = tempfile::tempdir().expect("tempdir");
-    let commander = root.path().join("conn-app");
+    let commander = root.path().join("conn");
     let host = root.path().join(crate::OFFICIAL_HOST_BIN_NAME);
     for exe in [&commander, &host] {
         std::fs::write(exe, b"#!/bin/sh\n").expect("write");

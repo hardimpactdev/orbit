@@ -2216,7 +2216,7 @@ async fn queued_task_edit_interactive_web_task_edits_a_private_linux_preview_unt
         assert_eq!(shown["interactive"]["preview"], json!({"url": url, "node": DEV}));
         assert_eq!(
             shown["interactive"]["agent"]["link"],
-            format!("orbit://thread/env-{instance_id}/thread-1"),
+            format!("conn://thread/env-{instance_id}/thread-1"),
             "{shown}"
         );
 

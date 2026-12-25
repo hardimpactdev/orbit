@@ -53,7 +53,7 @@ pub(crate) type BriefKey = (String, String);
 const SOURCE_LINK_MAX: usize = 200;
 
 /// The private source reference of a draft proposed in `thread_id` on `environment_id`:
-/// `orbit://thread/<env>/<thread>`. `None` without an environment, or when the link would be
+/// `conn://thread/<env>/<thread>`, in any build, since other machines open it. `None` without an environment, or when the link would be
 /// longer than [`SOURCE_LINK_MAX`] or hold anything but `[A-Za-z0-9._~:/-]`.
 pub(crate) fn source_link(environment_id: Option<&str>, thread_id: &str) -> Option<String> {
     let environment = environment_id.filter(|e| !e.is_empty())?;
@@ -1748,12 +1748,12 @@ mod tests {
         assert_eq!(source_link(Some(""), "thread-1"), None);
         assert_eq!(
             source_link(Some("env-main"), "thread-1").as_deref(),
-            Some("orbit://thread/env-main/thread-1")
+            Some("conn://thread/env-main/thread-1")
         );
         assert_eq!(source_link(Some("env main"), "thread-1"), None);
         assert_eq!(source_link(Some("env-main"), "thread?x=1"), None);
         assert_eq!(source_link(Some("env-main"), &"t".repeat(200)), None);
-        let fits = "t".repeat(200 - "orbit://thread/e/".len());
+        let fits = "t".repeat(200 - "conn://thread/e/".len());
         assert!(source_link(Some("e"), &fits).is_some());
     }
 

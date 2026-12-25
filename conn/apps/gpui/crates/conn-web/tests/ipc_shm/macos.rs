@@ -568,7 +568,7 @@ fn the_host_rejects_a_resigned_imposter_binary() {
             "--sign",
             "-",
             "--identifier",
-            "com.nckrtl.conn.imposter",
+            "dev.hardimpact.conn.imposter",
         ])
         .arg(&imposter)
         .stdout(Stdio::null())
@@ -586,13 +586,13 @@ fn the_host_rejects_a_resigned_imposter_binary() {
         IpcError::PeerRejected(PeerRejection::IdentifierMismatch { actual, .. }) => {
             assert_eq!(
                 actual.as_deref(),
-                Some("com.nckrtl.conn.imposter"),
+                Some("dev.hardimpact.conn.imposter"),
                 "identifier read from the imposter's own signature"
             );
         }
         other => panic!("unexpected error {other:?}"),
     }
-    // The imposter in turn refuses the host: the host is not signed `com.nckrtl.conn.imposter`.
+    // The imposter in turn refuses the host: the host is not signed `dev.hardimpact.conn.imposter`.
     let result = child_result(child);
     assert!(
         result.starts_with("connect-failed") || result == "disconnected",
@@ -806,7 +806,7 @@ fn the_default_socket_dir_is_namespaced_by_build() {
     let dir = ipc::default_socket_dir();
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     assert_eq!(
-        name, "com.nckrtl.conn.cef-host.dev",
+        name, "dev.hardimpact.conn.cef-host.dev",
         "development namespace"
     );
 }

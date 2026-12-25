@@ -31056,7 +31056,7 @@ public func composerRestoreDraft(current: String, sent: String) -> String  {
 })
 }
 /**
- * The `orbit://thread/<environmentId>/<threadId>` link "Copy thread link" writes.
+ * The `conn://thread/<environmentId>/<threadId>` link "Copy thread link" writes.
  */
 public func threadLink(environmentId: String, threadId: String) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -31437,7 +31437,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_func_composer_restore_draft() != 10150) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_func_thread_link() != 47305) {
+    if (uniffi_conn_ffi_checksum_func_thread_link() != 25484) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_changed_file_rows() != 50125) {

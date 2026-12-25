@@ -20,7 +20,7 @@
 # Environment:
 #   CONN_SPIKE5=1            required; anything else exits 0 without doing anything.
 #   CONN_GPUI_CONFIG_DIR     Commander's config dir (default ~/Library/Application Support/conn-gpui).
-#   SPIKE5_APP_NAME          the bundle's process name (default "Commander").
+#   SPIKE5_APP_NAME          the bundle's process name (default "Conn").
 #   SPIKE5_TIMEOUT_S         how long to wait for each phase (default 900).
 #   SPIKE5_TARGET_MS         click_to_done_ms budget for (b) (default 150; the 6a target is ~85).
 set -euo pipefail
@@ -45,7 +45,7 @@ esac
 
 config_dir="${CONN_GPUI_CONFIG_DIR:-$HOME/Library/Application Support/conn-gpui}"
 log="$config_dir/logs/handover.log"
-app_name="${SPIKE5_APP_NAME:-Commander}"
+app_name="${SPIKE5_APP_NAME:-Conn}"
 timeout_s="${SPIKE5_TIMEOUT_S:-900}"
 target_ms="${SPIKE5_TARGET_MS:-150}"
 

@@ -88,6 +88,7 @@ cases:
       - "POST /api/v1/tasks creates a backlog task with 201 and todo_readiness metadata"
       - "GET /api/v1/tasks, /tasks/{task}, and /tasks/{task}/agents return task and agent records"
       - "task:show and every task:list row carry last_activity_at, a time, beside updated_at"
+      - "task:show and every task:list row carry link, a Markdown link to orbit://task/<id>"
       - "the created task is number 1 of its Project, and the full list and view=summary return the board card fields, null where nothing is known"
       - "PATCH /api/v1/tasks/{task} updates title and brief while in backlog"
       - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable, also with force: true"
@@ -130,6 +131,7 @@ cases:
                 json:
                   - {path: data, type: array, min_len: 1}
                   - {path: data.0.last_activity_at, type: string, min_len: 1}
+                  - {path: data.0.link, contains: "(orbit://task/"}
                   - {path: data.0.number, equals: 1}
                   - {path: data.0.objective_counts, equals: {checked: 0, total: 1}}
           - api:
@@ -183,6 +185,7 @@ cases:
                 request: none
                 json:
                   - {path: data.id, equals: "${task_id}"}
+                  - {path: data.link, contains: "(orbit://task/${task_id})"}
                   - {path: data.last_activity_at, type: string, min_len: 1}
                   - {path: data.todo_readiness.ready, equals: false}
                   - {path: data.hub.station, equals: unknown}

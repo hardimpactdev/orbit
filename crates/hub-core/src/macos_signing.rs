@@ -12,11 +12,11 @@
 //!   with exactly one sealed `Orbit Remote Control Helper.app`)
 //! - **Agent Station** ([`ReleaseTarget::AgentStation`], `Conn Server.app`, `.zip`,
 //!   `com.nckrtl.conn-server`)
-//! - **Commander** ([`ReleaseTarget::Commander`], `Commander.app`, `.zip`, `com.nckrtl.conn`,
+//! - **Commander** ([`ReleaseTarget::Commander`], `Conn.app`, `.zip`, `dev.hardimpact.conn`,
 //!   exactly one helper layout: the legacy four flat helpers `conn-browser-panel`,
 //!   `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer`, or `conn-browser-panel`,
-//!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Commander CEF Host.app`
-//!   (`com.nckrtl.conn.cef-host`) holding `conn-cef-host`, `conn-cef-helper`, and
+//!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Conn CEF Host.app`
+//!   (`dev.hardimpact.conn.cef-host`) holding `conn-cef-host`, `conn-cef-helper`, and
 //!   `conn-cef-renderer`; `com.apple.security.cs.allow-jit` is restricted exclusively to
 //!   `conn-cef-renderer`, Library Validation is enabled everywhere, and signing is gated strictly
 //!   on a Hub-verified [`SignedCefRuntimeBinding`])
@@ -674,7 +674,7 @@ pub enum ReleaseTarget {
     AgentStation,
     /// Standalone Orbit Remote Control.app.
     RemoteControl,
-    /// Commander (`Commander.app`, `com.nckrtl.conn`, exact 4-helper set: `conn-browser-panel`,
+    /// Commander (`Conn.app`, `dev.hardimpact.conn`, exact 4-helper set: `conn-browser-panel`,
     /// `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer` with `allow-jit` only on
     /// `conn-cef-renderer`) — operable `.app` release target gated on a Hub-verified
     /// [`SignedCefRuntimeBinding`].
@@ -724,7 +724,7 @@ pub struct ApprovedPolicy {
     pub developer_id_ca_oid: &'static str,
     /// Required Apple Developer ID Application leaf OID.
     pub developer_id_application_oid: &'static str,
-    /// Approved protocol bundle identity (`Conn Server.app`, `Commander.app`, `Orbit Agent.app`, or `Orbit.app`).
+    /// Approved protocol bundle identity (`Conn Server.app`, `Conn.app`, `Orbit Agent.app`, or `Orbit.app`).
     pub bundle: ApprovedBundle,
     /// Exact approved nested helper layouts. Each release binds exactly one layout, whose helpers
     /// are signed inside-out before the outer `.app`.

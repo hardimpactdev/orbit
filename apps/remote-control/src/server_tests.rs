@@ -73,6 +73,20 @@ async fn start(setup: Setup) -> Harness {
     start_in_mode(setup, false).await
 }
 
+/// TCP and UDP on one free port. The system picks it free for TCP only: another test's UDP socket
+/// may hold the same number, and the server would then offer no UDP.
+async fn bind_both() -> (TcpListener, tokio::net::UdpSocket) {
+    for _ in 0..100 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        match tokio::net::UdpSocket::bind(listener.local_addr().unwrap()).await {
+            Ok(udp) => return (listener, udp),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error) => panic!("UDP bind: {error}"),
+        }
+    }
+    panic!("no port is free for both TCP and UDP");
+}
+
 async fn start_in_mode(setup: Setup, host: bool) -> Harness {
     let home = tempfile::tempdir().unwrap();
     let paths = if host {
@@ -106,10 +120,10 @@ async fn start_in_mode(setup: Setup, host: bool) -> Harness {
         gate: Gate::new((now_secs() - 2) * 1000),
         snapshot,
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, udp) = bind_both().await;
     let addr = listener.local_addr().unwrap();
     let filter = PeerFilter::Only(setup.peer.parse().unwrap());
-    tokio::spawn(serve(listener, filter, service.clone()));
+    tokio::spawn(serve_bound(listener, filter, service.clone(), Some(udp)));
     Harness {
         addr,
         paths,

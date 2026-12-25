@@ -1,6 +1,6 @@
 //! Inline token detection, display resolution, and click handling for [`super::Composer`].
 //!
-//! Turns pasted or inserted `conn://thread/...` links, `t3-thread://...` links, `file://...`
+//! Turns pasted or inserted `conn://thread/...` and `orbit://thread/...` links, `file://...`
 //! URLs, markdown file/thread links (`[label](target)`), and completed `@path` mentions into
 //! atomic `gpui_kit::component::input::InlineToken` chips inside the composer textarea while
 //! preserving the exact underlying link text for sending, drafts, copy, and undo.
@@ -87,7 +87,7 @@ pub(super) fn detect_inline_tokens(
         cursor += ch.len_utf8();
     }
 
-    // Also catch bare `conn://thread/...` and `t3-thread://...` links in regions not already
+    // Also catch bare `conn://thread/...` and `orbit://thread/...` links in regions not already
     // claimed by markdown links above.
     let mut offset = 0;
     for part in split_bare_links(text) {

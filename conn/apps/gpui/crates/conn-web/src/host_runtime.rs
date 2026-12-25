@@ -94,10 +94,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// channel and profile so a host outlives the Commander that launched it and the next one
 /// attaches to it.
 ///
-/// - **Release:** [`AppChannel::socket_dir_in`] (`<tmp>/com.nckrtl.conn.cef-host`), else
+/// - **Release:** [`AppChannel::socket_dir_in`] (`<tmp>/dev.hardimpact.conn.cef-host`), else
 ///   `/tmp/cch-<uid>` when that would make the socket path longer than
 ///   [`MAX_SOCKET_PATH_BYTES`]. Release has one profile.
-/// - **Dev:** `<tmp>/com.nckrtl.conn.cef-host.dev-<16 hex>`, else `/tmp/cch-dev-<uid>-<16 hex>`,
+/// - **Dev:** `<tmp>/dev.hardimpact.conn.cef-host.dev-<16 hex>`, else `/tmp/cch-dev-<uid>-<16 hex>`,
 ///   where the hex is the start of the SHA-256 of `profile_dir` normalized before anything is
 ///   created ([`normalize_unborn`]), so development profiles (`CONN_GPUI_CEF_DIR`,
 ///   `CONN_GPUI_CEF_PROFILE_DIR`) never share a host while every spelling of one profile does.
@@ -122,7 +122,7 @@ pub fn commander_socket_dir(
         AppChannel::Dev => {
             let tag = profile_tag(profile_dir)?;
             [
-                temp_dir.join(format!("com.nckrtl.conn.cef-host.dev-{tag}")),
+                temp_dir.join(format!("dev.hardimpact.conn.cef-host.dev-{tag}")),
                 PathBuf::from(format!("/tmp/cch-dev-{uid}-{tag}")),
             ]
         }

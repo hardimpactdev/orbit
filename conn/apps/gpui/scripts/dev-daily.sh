@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds Nick's daily Conn with the `dev-daily` Cargo profile and installs it as a real, signed
-# `/Applications/Conn.app`. Use it for everyday work; use `scripts/dev-hot.sh` only while
+# `/Applications/Conn Dev.app`, beside the release `/Applications/Conn.app` that Orbit installs
+# and never over it. Use it for everyday work; use `scripts/dev-hot.sh` only while
 # hot-patching UI (see docs/dev-loop.md for how the two share the app and how the supervisor
 # switches).
 #
@@ -8,14 +9,14 @@
 #   scripts/dev-daily.sh --run    # the same, then runs the app in the foreground (supervisor)
 #
 # Why not `dev-hot.sh` every day:
-# - `dx` builds into `target/dx/.../ConnApp.app`, a symlink to `/Applications/Conn.app`, and
+# - `dx` builds into `target/dx/.../Conn.app`, a symlink to `/Applications/Conn Dev.app`, and
 #   starts the app through that link. macOS then fails `sandbox_extension_issue_file_to_process`.
 #   This script installs a real folder and runs the binary from its real path.
 # - The `dev` profile's opt-level 0 gives conn-app a `__eh_frame` over 16 MiB, past what Apple's
 #   arm64 unwinder can address, so `catch_unwind` fails. `dev-daily` stays under it; the build
 #   stops here if it ever does not.
 #
-# The bundle matches the one `dev-hot.sh` installs: name `Commander Dev`, id `com.nckrtl.conn.dev`,
+# The bundle matches the one `dev-hot.sh` installs: name `Conn Dev`, id `dev.hardimpact.conn.dev`,
 # `icon.icns`, no packaged web panels (they load from Orbit), signed with the Developer ID of
 # team `9SVJ4SYB9B` without hardened runtime (CEF loads on demand). It also carries
 # `conn-browser-panel` and `conn-database-helper` beside the app binary, so the app needs no
@@ -27,7 +28,7 @@
 # knows its schemes at once. With CONN_CLAIM_URL_SCHEMES=1 it also becomes the default handler of
 # each scheme (`LSSetDefaultHandlerForURLScheme`), so `orbit://` or `conn://` reaches this app and
 # not an older one that declares the same scheme, such as Conn Legacy. An ordinary install claims
-# nothing, so it never takes the production schemes from the installed Commander. Neither step stops the install when it
+# nothing, so it never takes the production schemes from the installed Conn.app. Neither step stops the install when it
 # fails; the script says so.
 #
 #   CONN_URL_SCHEMES="orbit conn orbit-dev conn-dev" scripts/dev-daily.sh   # declare and claim all
@@ -41,7 +42,7 @@
 # running app keeps running the old binary, but its old bundle folder is gone; restart it.
 #
 # Environment:
-#   CONN_APP_DEST             bundle to install (default /Applications/Conn.app). Point it at a
+#   CONN_APP_DEST             bundle to install (default "/Applications/Conn Dev.app"). Point it at a
 #                             scratch path such as /tmp/ConnDailyTest.app to try the script. What
 #                             is there is replaced only when its Info.plist states this bundle id.
 #   CONN_DEV_SIGNING_IDENTITY signing identity; `-` signs ad hoc. Default: the team's Developer ID.
@@ -66,10 +67,10 @@ REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
 PROFILE="dev-daily"
 # Apple's arm64 compact unwind addresses `__eh_frame` with 24 bits.
 EH_FRAME_LIMIT=$((16 * 1024 * 1024))
-DEST="${CONN_APP_DEST:-/Applications/Conn.app}"
+DEST="${CONN_APP_DEST:-/Applications/Conn Dev.app}"
 DEST="${DEST%/}"
 TEAM_ID="${CONN_APPLE_TEAM_ID:-9SVJ4SYB9B}"
-BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn.dev}"
+BUNDLE_ID="${CONN_BUNDLE_ID:-dev.hardimpact.conn.dev}"
 BUN_BIN="${CONN_BUN:-bun}"
 
 die() {
@@ -120,7 +121,7 @@ LSREGISTER="${CONN_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework
 # Says why what is at $DEST must not be replaced; prints nothing for a real folder whose
 # Info.plist states exactly $BUNDLE_ID.
 # - A link is not ours to replace, and an app started through one is what fails the sandbox
-#   extension and Chromium's signature check. `/Applications/Conn.app` itself is a real folder;
+#   extension and Chromium's signature check. `/Applications/Conn Dev.app` is a real folder;
 #   `dev-hot.sh`'s link sits in `target/dx` and points at it.
 # - Anything else that holds the name stays. Only the id of a plist that exists is read:
 #   PlistBuddy prints "File Doesn't Exist, Will Create…" on stdout for a missing one.
@@ -189,7 +190,7 @@ else
 fi
 (cd "$ROOT" && "${APP_BUILD[@]}") || die "failed to build conn-app ($PROFILE)"
 unset CONN_GIT_SHA
-BIN="$TARGET_DIR/$PROFILE/conn-app"
+BIN="$TARGET_DIR/$PROFILE/conn"
 [[ -x "$BIN" ]] || die "missing $BIN after building it"
 
 EH_FRAME_BYTES="$(size -m "$BIN" | awk '$1 == "Section" && $2 == "__eh_frame:" { print $3; exit }')"
@@ -223,7 +224,7 @@ CEF_HOST_BIN="$TARGET_DIR/$PROFILE/conn-cef-host"
 [[ -x "$CEF_HOST_BIN" ]] || die "missing $CEF_HOST_BIN after building it"
 
 # The persistent web-panel service Commander starts when a panel needs a bridge. It ships beside
-# conn-app in Contents/MacOS, signed under its own identifier with no entitlements.
+# `conn` in Contents/MacOS, signed under its own identifier with no entitlements.
 (cd "$ROOT" && cargo build --profile "$PROFILE" -p conn-panel-service --bin conn-panel-service) \
   || die "failed to build conn-panel-service ($PROFILE)"
 PANEL_SERVICE_BIN="$TARGET_DIR/$PROFILE/conn-panel-service"
@@ -267,14 +268,14 @@ trap 'exit 130' INT
 trap 'exit 129' HUP
 APP="$STAGING/$(basename "$DEST")"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/conn-app"
+cp "$BIN" "$APP/Contents/MacOS/conn"
 cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
 cp "$DATABASE_HELPER_BIN" "$APP/Contents/MacOS/conn-database-helper"
 cp "$PANEL_SERVICE_BIN" "$APP/Contents/MacOS/conn-panel-service"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/icon.icns"
 # The one minimum macOS entry both the app and its nested CEF host declare.
 MIN_MACOS_ENTRY='  <key>LSMinimumSystemVersion</key><string>27.0</string>'
-HOST_APP="$APP/Contents/Helpers/Commander CEF Host.app"
+HOST_APP="$APP/Contents/Helpers/Conn CEF Host.app"
 mkdir -p "$HOST_APP/Contents/MacOS"
 cp "$CEF_HOST_BIN" "$HOST_APP/Contents/MacOS/conn-cef-host"
 cat > "$HOST_APP/Contents/Info.plist" <<PLIST
@@ -282,11 +283,11 @@ cat > "$HOST_APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleDisplayName</key><string>Commander CEF Host</string>
+  <key>CFBundleDisplayName</key><string>Conn CEF Host</string>
   <key>CFBundleExecutable</key><string>conn-cef-host</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}.cef-host</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>Commander CEF Host</string>
+  <key>CFBundleName</key><string>Conn CEF Host</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>0.1.0</string>
@@ -310,12 +311,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleDisplayName</key><string>Commander Dev</string>
-  <key>CFBundleExecutable</key><string>conn-app</string>
+  <key>CFBundleDisplayName</key><string>Conn Dev</string>
+  <key>CFBundleExecutable</key><string>conn</string>
   <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>Commander Dev</string>
+  <key>CFBundleName</key><string>Conn Dev</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>0.1.0</string>
@@ -353,7 +354,7 @@ codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.browser-panel" "$APP/Conte
 codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.database-helper" "$APP/Contents/MacOS/conn-database-helper"
 # The panel service carries no entitlements, development or not.
 codesign --force --sign "$IDENTITY" --timestamp=none --identifier "${BUNDLE_ID}.panel-service" "$APP/Contents/MacOS/conn-panel-service"
-codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP/Contents/MacOS/conn-app"
+codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP/Contents/MacOS/conn"
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP"
 codesign --verify --deep --strict "$APP" || die "the staged bundle does not verify; $DEST is unchanged"
 
@@ -425,6 +426,14 @@ trap - EXIT
 
 echo "dev-daily: installed $DEST (${GIT_SHA:-unknown commit})" >&2
 
+# The daily app from before the rename, installed as Conn.app: it writes the same drafts and session
+# files, and knows nothing of this app. This one, opened while that one runs, shows it and ends
+# (`commander_transition.rs`); the other way round only moving it away helps.
+OLD_DAILY="$DEST_PARENT/Conn.app"
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$OLD_DAILY/Contents/Info.plist" 2>/dev/null || true)" == "com.nckrtl.conn.dev" ]]; then
+  echo "dev-daily: warning: $OLD_DAILY is the old daily app and uses the same drafts; quit it and move it away" >&2
+fi
+
 # Tells LaunchServices about the installed bundle and, when asked, makes it the default handler
 # of its URL schemes. The app is installed either way: a failure here only warns.
 register_url_schemes() {
@@ -470,6 +479,8 @@ register_url_schemes
 if [[ "$RUN" == "1" ]]; then
   # The binary's real path, never a link. `exec` makes this process the app: its exit is the
   # app's exit and its stderr reaches the caller's log.
-  exec "$DEST/Contents/MacOS/conn-app"
+  # While Conn.app or another of the app's bundles runs, it waits for it to quit: they share the
+  # same drafts and session, and a supervisor would otherwise build and start this over and over.
+  exec "$DEST/Contents/MacOS/conn" --wait-for-state
 fi
 echo "$DEST"

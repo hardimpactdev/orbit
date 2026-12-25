@@ -567,8 +567,17 @@ impl ConnApp {
         self.sidebar.save();
         self.flush_thread_panels_sync(cx);
 
-        // The updated Commander reattaches to this one's browser host: leave it running.
-        self.host_quit_mode = crate::runtime_warmup::HostQuitMode::Detach;
+        // The updated Conn reattaches to this one's browser host: leave it running. Across the
+        // rename it cannot, and the host left behind would hold the browser profile: stop it.
+        let renamed = self
+            .running_bundle
+            .as_ref()
+            .is_some_and(|running| running.is_renamed_to(&install_path));
+        self.host_quit_mode = if renamed {
+            crate::runtime_warmup::HostQuitMode::Shutdown
+        } else {
+            crate::runtime_warmup::HostQuitMode::Detach
+        };
         match relaunch_after_exit(&install_path, std::process::id()) {
             Ok(()) => {
                 cx.quit();

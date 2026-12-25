@@ -526,10 +526,10 @@ class SelectionTests(unittest.TestCase):
             if step.get("name") == "Verify Conn provenance and bundle"
         )
         # Both layouts are named, and the nested host carries its own bundle identifier.
-        self.assertIn('Contents/Helpers/Commander CEF Host.app/', script)
-        self.assertIn('"com.nckrtl.conn.cef-host"', script)
+        self.assertIn('Contents/Helpers/Conn CEF Host.app/', script)
+        self.assertIn('"dev.hardimpact.conn.cef-host"', script)
         self.assertIn('expected_host_macos = {"conn-cef-host", "conn-cef-helper", "conn-cef-renderer"}', script)
-        self.assertIn('nested_macos = {"conn-app", "conn-browser-panel", "conn-database-helper"}', script)
+        self.assertIn('nested_macos = {"conn", "conn-browser-panel", "conn-database-helper"}', script)
         self.assertIn("mixed Conn layout", script)
         # conn-panel-service is an optional, non-empty flat helper in both layouts; the exact
         # required sets above stay unchanged so bundles without it remain valid.
@@ -541,7 +541,7 @@ class SelectionTests(unittest.TestCase):
         self.assertNotIn("conn-panel-service", script.split("expected_host_macos = ", 1)[1].split("\n", 1)[0])
         # Any _CodeSignature entry, in the outer or the nested bundle, is rejected.
         self.assertIn('any("_CodeSignature" in name for name in names)', script)
-        # OrbitCef* stays validated on the outer Commander.app plist only.
+        # OrbitCef* stays validated on the outer Conn.app plist only.
         self.assertNotIn("host_info.get(\"OrbitCef", script)
         self.assertIn('info = plistlib.loads(zf.read(f"{app_root}Contents/Info.plist"))', script)
 

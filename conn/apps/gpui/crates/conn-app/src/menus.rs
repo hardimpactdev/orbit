@@ -59,12 +59,12 @@ pub(crate) fn install_main_window(window: &mut Window, cx: &mut App) {
 
 fn build_menus() -> Vec<Menu> {
     vec![
-        Menu::new("Commander").items([
+        Menu::new("Conn").items([
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::Separator,
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::Separator,
-            MenuItem::action("Quit Commander", Quit),
+            MenuItem::action("Quit Conn", Quit),
         ]),
         Menu::new("File").items([
             MenuItem::action("New Thread", NewThread),
@@ -100,6 +100,6 @@ mod tests {
     fn menus_include_standard_macos_top_level_groups() {
         let menus = build_menus();
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
-        assert_eq!(names, vec!["Commander", "File", "Edit", "View", "Window"]);
+        assert_eq!(names, vec!["Conn", "File", "Edit", "View", "Window"]);
     }
 }

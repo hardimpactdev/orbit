@@ -255,9 +255,9 @@ struct FileContent<'a> {
     content_base64: Option<String>,
 }
 
-const DOCUMENT_LINK_SCHEME: &str = "conn";
+const DOCUMENT_LINK_SCHEME: &str = "orbit";
 
-/// Formats a verbatim Markdown deep link (`[Name](conn://document/<project>/<entry>)`) for a file
+/// Formats a verbatim Markdown deep link (`[Name](orbit://document/<project>/<entry>)`) for a file
 /// entry, escaping Markdown label brackets and backslashes so filenames render intact.
 pub(super) fn document_link(project_slug: &str, entry_id: i64, name: &str) -> String {
     let href = format!("{DOCUMENT_LINK_SCHEME}://document/{project_slug}/{entry_id}");

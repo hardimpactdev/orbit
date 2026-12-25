@@ -317,11 +317,19 @@ impl Incoming {
     }
 }
 
-/// The new copy's command line: `prior` without any earlier handover flags, then this launch's.
+/// The new copy's command line: `prior` without any earlier handover flags or those that say how
+/// this process came to own the state, then this launch's.
 pub(crate) fn arguments(prior: impl IntoIterator<Item = String>, launch: &Launch) -> Vec<String> {
     let mut args = Vec::new();
     let mut prior = prior.into_iter();
     while let Some(arg) = prior.next() {
+        if arg == crate::commander_transition::UPDATE_FROM_FLAG {
+            prior.next();
+            continue;
+        }
+        if arg == crate::commander_transition::WAIT_FLAG {
+            continue;
+        }
         if arg.starts_with(FLAG_PREFIX) {
             if arg != PREWARM_FLAG && !arg.contains('=') {
                 prior.next();
@@ -982,6 +990,47 @@ pub(crate) fn activate_app(pid: u32) -> bool {
     }
 }
 
+/// The running apps with this `CFBundleIdentifier`, this process left out.
+pub(crate) fn running_apps(bundle_id: &str) -> Vec<Started> {
+    #[cfg(target_os = "macos")]
+    let pids = mac::running_apps(bundle_id);
+    #[cfg(not(target_os = "macos"))]
+    let pids: Vec<u32> = {
+        let _ = bundle_id;
+        Vec::new()
+    };
+    pids.into_iter()
+        .filter(|pid| *pid != std::process::id())
+        .filter_map(identity_of)
+        .collect()
+}
+
+/// The process `pid` as it runs now, told apart from a later one that reuses its id.
+pub(crate) fn identity_of(pid: u32) -> Option<Started> {
+    process_start_time(pid).map(|start_time| Started { pid, start_time })
+}
+
+/// The bundle the app `pid` was launched from.
+pub(crate) fn bundle_path(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::bundle_path(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Asks the app `pid` to quit, as the system's own Quit does: it saves and shuts down cleanly.
+pub(crate) fn quit_app(pid: u32) {
+    #[cfg(target_os = "macos")]
+    mac::quit_app(pid);
+    #[cfg(not(target_os = "macos"))]
+    let _ = pid;
+}
+
 /// Whether this app is the active app.
 pub(crate) fn app_active() -> bool {
     #[cfg(target_os = "macos")]
@@ -1065,6 +1114,8 @@ fn current_uid() -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::path::PathBuf;
+
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1335,6 +1386,49 @@ mod mac {
         unsafe { objc2::msg_send![class, runningApplicationWithProcessIdentifier: pid] }
     }
 
+    pub(super) fn running_apps(bundle_id: &str) -> Vec<u32> {
+        let Some(class) = AnyClass::get(c"NSRunningApplication") else {
+            return Vec::new();
+        };
+        let bundle_id = objc2_foundation::NSString::from_str(bundle_id);
+        // SAFETY: `+runningApplicationsWithBundleIdentifier:` takes an `NSString` and returns an
+        // `NSArray` of `NSRunningApplication`, whose `count` is an `NSUInteger`, whose
+        // `objectAtIndex:` is called below that count, and whose `processIdentifier` is a `pid_t`.
+        unsafe {
+            let apps: Option<Retained<AnyObject>> =
+                objc2::msg_send![class, runningApplicationsWithBundleIdentifier: &*bundle_id];
+            let Some(apps) = apps else {
+                return Vec::new();
+            };
+            let count: usize = objc2::msg_send![&*apps, count];
+            (0..count)
+                .filter_map(|index| {
+                    let app: Retained<AnyObject> = objc2::msg_send![&*apps, objectAtIndex: index];
+                    let pid: i32 = objc2::msg_send![&*app, processIdentifier];
+                    u32::try_from(pid).ok().filter(|pid| *pid > 0)
+                })
+                .collect()
+        }
+    }
+
+    pub(super) fn bundle_path(pid: u32) -> Option<PathBuf> {
+        let app = running_app(pid)?;
+        // SAFETY: `-[NSRunningApplication bundleURL]` returns an `NSURL` or nil, whose `path` is an
+        // `NSString` or nil.
+        let path: Option<Retained<objc2_foundation::NSString>> = unsafe {
+            let url: Option<Retained<AnyObject>> = objc2::msg_send![&*app, bundleURL];
+            objc2::msg_send![&*url?, path]
+        };
+        Some(PathBuf::from(path?.to_string()))
+    }
+
+    pub(super) fn quit_app(pid: u32) {
+        if let Some(app) = running_app(pid) {
+            // SAFETY: `-[NSRunningApplication terminate]` takes nothing and returns a `BOOL`.
+            let _: bool = unsafe { objc2::msg_send![&*app, terminate] };
+        }
+    }
+
     pub(super) fn activate_app(pid: u32) -> bool {
         /// `NSApplicationActivateIgnoringOtherApps`, which has no effect since macOS 14.
         const IGNORING_OTHER_APPS: usize = 1 << 1;
@@ -1582,6 +1676,9 @@ mod tests {
     fn arguments_drop_earlier_handover_flags_and_append_this_launch() {
         let prior = strings(&[
             "--keep",
+            "--update-from",
+            "9",
+            "--wait-for-state",
             "--handover-from",
             "1",
             "--handover-nonce=aa",

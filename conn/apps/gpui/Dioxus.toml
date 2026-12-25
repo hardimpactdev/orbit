@@ -1,6 +1,6 @@
 [application]
-name = "ConnApp"
+name = "Conn"
 
 [macos]
-identifier = "com.nckrtl.conn.dev"
+identifier = "dev.hardimpact.conn.dev"
 minimum_system_version = "27.0"

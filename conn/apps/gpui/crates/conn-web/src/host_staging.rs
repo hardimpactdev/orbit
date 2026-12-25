@@ -1,11 +1,11 @@
-//! Staging of `Commander CEF Host.app` outside Commander's own bundle, so a running host keeps
-//! spawning Chromium processes after `Commander.app` is replaced or deleted.
+//! Staging of `Conn CEF Host.app` outside Commander's own bundle, so a running host keeps
+//! spawning Chromium processes after `Conn.app` is replaced or deleted.
 //!
 //! - **Where.** [`crate::AppChannel::staged_host_dir`]: `<release CEF root>/host-staged` or
 //!   `<dev CEF root>/host-staged-dev`. That directory must be this user's private (`0o700`) real
 //!   directory, and the directories on the way to it this user's real directories that group and
 //!   others can't write, up to a root-owned one ([`crate::official::check_staging_dir`]). It holds
-//!   `staging.lock`, the staged `Commander CEF Host.app` and, only while a copy is under way,
+//!   `staging.lock`, the staged `Conn CEF Host.app` and, only while a copy is under way,
 //!   `.stage-<pid>-<nonce>/`.
 //! - **Lock.** `staging.lock` (`O_CREAT | O_NOFOLLOW`, `0o600`, this user's single-link regular
 //!   file) is held shared by every host that runs from the staged copy and by the Commander
@@ -511,15 +511,15 @@ fn swap_into_place(candidate: &Path, final_bundle: &Path) -> Result<(), WebError
 /// A staged host ready to launch, and the shared lock that keeps it in place.
 #[derive(Debug)]
 pub struct StagedHost {
-    /// `<stage dir>/Commander CEF Host.app/Contents/MacOS/conn-cef-host`.
+    /// `<stage dir>/Conn CEF Host.app/Contents/MacOS/conn-cef-host`.
     pub exe: PathBuf,
-    /// `<stage dir>/Commander CEF Host.app`.
+    /// `<stage dir>/Conn CEF Host.app`.
     pub bundle: PathBuf,
     /// `LOCK_SH` on `staging.lock`; hand it to the host.
     pub lock: StagingLock,
 }
 
-/// Stages `source` (a `Commander CEF Host.app`) in `stage_dir` (see the module docs).
+/// Stages `source` (a `Conn CEF Host.app`) in `stage_dir` (see the module docs).
 pub(crate) fn stage_host_bundle(
     source: &Path,
     stage_dir: &Path,

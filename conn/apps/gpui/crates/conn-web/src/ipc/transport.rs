@@ -78,14 +78,14 @@ const MAX_FDS_PER_MESSAGE: u8 = 1;
 /// Room in the control buffer: enough to see (and close) a few extra descriptors.
 const RECV_FD_CAPACITY: usize = 8;
 
-/// The socket directory for this build: `$TMPDIR/com.nckrtl.conn.cef-host` in release builds and
-/// `$TMPDIR/com.nckrtl.conn.cef-host.dev` in development builds, so the two never meet.
+/// The socket directory for this build: `$TMPDIR/dev.hardimpact.conn.cef-host` in release builds and
+/// `$TMPDIR/dev.hardimpact.conn.cef-host.dev` in development builds, so the two never meet.
 #[must_use]
 pub fn default_socket_dir() -> PathBuf {
     let name = if crate::official::COMPILED_OFFICIAL_RELEASE {
-        "com.nckrtl.conn.cef-host"
+        "dev.hardimpact.conn.cef-host"
     } else {
-        "com.nckrtl.conn.cef-host.dev"
+        "dev.hardimpact.conn.cef-host.dev"
     };
     std::env::temp_dir().join(name)
 }

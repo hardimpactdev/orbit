@@ -25068,7 +25068,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Gateway access, and the task records `orbit://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates an interactive task in backlog with its start requested, in the same transaction that reserves the Project. After commit, promotion to todo checks the brief, evidence and runner. A refusal leaves the request in backlog. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `objectives` the task gets one review objective, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
+        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Gateway access, and the task records `conn://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates an interactive task in backlog with its start requested, in the same transaction that reserves the Project. After commit, promotion to todo checks the brief, evidence and runner. A refusal leaves the request in backlog. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `objectives` the task gets one review objective, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -39096,6 +39096,7 @@
         "required": [
           "id",
           "title",
+          "link",
           "brief",
           "deliverables",
           "started_at",
@@ -39140,6 +39141,10 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 160
+          },
+          "link": {
+            "type": "string",
+            "description": "Ready-to-paste Markdown deep link (`[Title](orbit://task/<id>)`) that opens the task in Conn."
           },
           "brief": {
             "type": "string",
@@ -43563,6 +43568,7 @@
         "required": [
           "id",
           "title",
+          "link",
           "brief",
           "deliverables",
           "started_at",
@@ -43602,6 +43608,9 @@
           },
           "title": {
             "$ref": "#/components/schemas/Task/properties/title"
+          },
+          "link": {
+            "$ref": "#/components/schemas/Task/properties/link"
           },
           "brief": {
             "$ref": "#/components/schemas/Task/properties/brief"
@@ -43765,6 +43774,7 @@
           "start_waiting",
           "start_requested_at",
           "title",
+          "link",
           "status",
           "mode",
           "issue",
@@ -43861,6 +43871,10 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 160
+          },
+          "link": {
+            "type": "string",
+            "description": "Ready-to-paste Markdown deep link (`[Title](orbit://task/<id>)`) that opens the task in Conn."
           },
           "status": {
             "type": "string",

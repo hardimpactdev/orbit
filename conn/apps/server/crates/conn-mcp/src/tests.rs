@@ -758,10 +758,7 @@ async fn swamp_drives_a_thread_from_outside() {
     });
     let launched = c.ok("conn_thread_launch", launch.clone()).await;
     let thread = launched["threadId"].as_str().unwrap().to_owned();
-    assert_eq!(
-        launched["link"],
-        format!("orbit://thread/env-test/{thread}")
-    );
+    assert_eq!(launched["link"], format!("conn://thread/env-test/{thread}"));
     let run = launched["runId"].as_str().unwrap().to_owned();
     // A retry with the same id returns the same run and starts no second turn.
     let again = c.ok("conn_thread_launch", launch).await;
@@ -993,7 +990,7 @@ async fn an_agent_delegates_a_task_and_is_woken() {
         mine["threads"][0]["link"]
             .as_str()
             .unwrap()
-            .starts_with("[Parent](orbit://thread/env-test/")
+            .starts_with("[Parent](conn://thread/env-test/")
     );
     let caps = c.ok("orchestrator_capabilities", json!({})).await;
     assert_eq!(

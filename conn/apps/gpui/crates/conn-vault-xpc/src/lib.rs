@@ -59,7 +59,7 @@ pub enum Error {
 ///
 /// It reads this process's own code signature, never the Cargo profile: `false` only for a
 /// Hardened Runtime build with a valid Developer ID or App Store signature (the notarized
-/// `com.nckrtl.conn` release), which pins production Vault alone. Every other build (`dev`,
+/// `dev.hardimpact.conn` release), which pins production Vault alone. Every other build (`dev`,
 /// `dev-daily`, `dx`, a locally signed `bundle-app.sh release`, tests) returns `true`, matching
 /// Vault, where only a Debug Vault answers such callers. Always `false` off macOS.
 #[must_use]

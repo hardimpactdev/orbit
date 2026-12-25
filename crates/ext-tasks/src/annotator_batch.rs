@@ -5,7 +5,7 @@
 //!
 //! - **Entry 1, `entry: "thread"`**: the owning Conn thread. It names its `source_environment_id` and
 //!   `source_thread_id`; the caller must reach that environment and hold Gateway access, and the task records
-//!   `orbit://thread/{environment}/{thread}` as its private source link, which only a caller with Gateway access reads.
+//!   `conn://thread/{environment}/{thread}` as its private source link, which only a caller with Gateway access reads.
 //! - **Entry 2, `entry: "annotator"`**: an external Annotator. It names no thread: an external capture never attaches
 //!   to whatever thread a person has focused.
 //!
@@ -42,7 +42,7 @@ const FIELDS: [&str; 9] = [
     "source_thread_id",
 ];
 
-/// The longest Conn environment or thread ID: both fit a source link (`orbit://thread/{env}/{thread}`, at most 200).
+/// The longest Conn environment or thread ID: both fit a source link (`conn://thread/{env}/{thread}`, at most 200).
 const SOURCE_ID_MAX: usize = 80;
 
 /// Who sent a batch.
@@ -231,7 +231,7 @@ async fn authorize(
             "A thread's annotation batch records a private source link, which needs Gateway access; a task instance cannot send one.",
         ));
     }
-    Ok(Some(format!("orbit://thread/{environment}/{thread}")))
+    Ok(Some(crate::conversations::thread_link(environment, thread)))
 }
 
 /// `text` cut to at most `max` characters at a character boundary, ending with `…` when it was cut.

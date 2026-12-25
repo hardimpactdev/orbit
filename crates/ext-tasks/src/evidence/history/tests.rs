@@ -140,7 +140,7 @@ async fn task_history_read_pages_every_attempt_of_a_task_group(_app: Application
     assert_eq!(complete["role"], "implementer");
     assert_eq!(complete["subtask_id"], 11);
     assert_eq!(complete["conn"]["thread_id"], "first");
-    assert_eq!(complete["conn"]["link"], "orbit://thread/env/first");
+    assert_eq!(complete["conn"]["link"], "conn://thread/env/first");
     assert_eq!(complete["history"]["status"], "complete");
     assert_eq!(complete["history"]["reason"], Value::Null);
     assert_eq!(complete["history"]["envelope_version"], 1);
@@ -168,7 +168,7 @@ async fn task_history_read_pages_every_attempt_of_a_task_group(_app: Application
         .collect();
     assert_eq!(threads, ["child-a", "child-b"]);
     assert_eq!(children[0]["history"]["status"], "complete");
-    assert_eq!(children[0]["conn"]["link"], "orbit://thread/env/child-a");
+    assert_eq!(children[0]["conn"]["link"], "conn://thread/env/child-a");
 
     let review = &second["data"]["attempts"][0];
     assert_eq!(review["subtask_id"], Value::Null, "a group-wide agent");

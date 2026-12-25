@@ -17,11 +17,11 @@ fn facts() -> DevFacts {
     DevFacts {
         pid: 42,
         running: Some(PathBuf::from(
-            "/stage/Commander CEF Host.app/Contents/MacOS/conn-cef-host",
+            "/stage/Conn CEF Host.app/Contents/MacOS/conn-cef-host",
         )),
         allowed: vec![
-            PathBuf::from("/stage/Commander CEF Host.app/Contents/MacOS/conn-cef-host"),
-            PathBuf::from("/bundle/Commander CEF Host.app/Contents/MacOS/conn-cef-host"),
+            PathBuf::from("/stage/Conn CEF Host.app/Contents/MacOS/conn-cef-host"),
+            PathBuf::from("/bundle/Conn CEF Host.app/Contents/MacOS/conn-cef-host"),
         ],
         profile: Ok(()),
         peer_cdhash: hash(1),
@@ -46,11 +46,9 @@ fn a_development_peer_at_any_other_path_is_refused() {
         None,
         Some(PathBuf::from("/tmp/conn-cef-host")),
         // A prefix or a sibling of the staged executable is not it.
+        Some(PathBuf::from("/stage/Conn CEF Host.app/Contents/MacOS")),
         Some(PathBuf::from(
-            "/stage/Commander CEF Host.app/Contents/MacOS",
-        )),
-        Some(PathBuf::from(
-            "/stage/Commander CEF Host.app/Contents/MacOS/conn-cef-host2",
+            "/stage/Conn CEF Host.app/Contents/MacOS/conn-cef-host2",
         )),
     ] {
         let refused = DevFacts {
@@ -157,7 +155,7 @@ fn gathered_facts_of_this_very_process_match() {
 /// `HELLO` carries the archive digest `archive`.
 fn release_command_of(cdhash: &str, archive: char) -> HostCommand {
     HostCommand::new(
-        PathBuf::from("/Applications/Commander.app/Contents/Helpers/x"),
+        PathBuf::from("/Applications/Conn.app/Contents/Helpers/x"),
         Hello::new(archive.to_string().repeat(64), "release"),
         PeerRequirement::developer_id_pinned(CEF_HOST_SIGNING_ID, cdhash),
         AppChannel::Release,

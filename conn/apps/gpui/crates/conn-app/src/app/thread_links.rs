@@ -1,8 +1,8 @@
-//! Thread links: the `orbit://thread/<environmentId>/<threadId>` link "Copy thread link" writes, the
+//! Thread links: the `conn://thread/<environmentId>/<threadId>` link "Copy thread link" writes, the
 //! titles thread link chips show, and what a click on a chip opens.
 //!
-//! The parser for every scheme (`orbit://thread/…` and the older `conn://thread/…` and
-//! `t3-thread://v2/…`) is `conn_desktop::control::parse_thread_link`; the chip label rules are in
+//! The parser for every scheme (`conn://thread/…` and the older `orbit://thread/…`, each with a
+//! `-dev` form) is `conn_desktop::control::parse_thread_link`; the chip label rules are in
 //! `chat::thread_links`.
 
 use gpui_kit::Context;
@@ -10,7 +10,7 @@ use gpui_kit::Context;
 use super::ConnApp;
 use super::brief_submit::SubmissionScope;
 use crate::chat::thread_links::{
-    ThreadDirectory, ThreadLink, fingerprint, format_thread_link, parse_thread_link,
+    ThreadDirectory, ThreadLink, copied_thread_link, fingerprint, parse_thread_link,
 };
 
 /// What a thread link's environment id names on this machine.
@@ -79,7 +79,7 @@ impl ConnApp {
     }
 
     /// The link "Copy thread link" writes for `thread_id`:
-    /// `orbit://thread/<environmentId>/<threadId>`,
+    /// `conn://thread/<environmentId>/<threadId>` (`conn-dev://` in a development bundle),
     /// with the environment the thread lives on, so the link opens it on any machine.
     ///
     /// A linked thread names its environment by the id its own server reports, as the links that
@@ -96,7 +96,7 @@ impl ConnApp {
                 .clone()
                 .unwrap_or_else(|| self.primary_environment_id()),
         };
-        format_thread_link(&environment, thread_id)
+        copied_thread_link(&environment, thread_id)
     }
 
     /// What the environment id of a thread link names on this machine. A link carries the id its

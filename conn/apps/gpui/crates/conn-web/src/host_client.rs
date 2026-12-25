@@ -3,15 +3,15 @@
 //!
 //! - **Which host** ([`HostCommand::for_commander`]). The Commander executable's channel decides
 //!   ([`crate::AppChannel::for_exe`]); a bundle whose official markers do not verify stops the
-//!   launch. An official Commander launches only its verified nested `Commander CEF Host.app`
+//!   launch. An official Commander launches only its verified nested `Conn CEF Host.app`
 //!   ([`crate::verify_official_cef_host`]) with the archive digest both bundles pin and the
 //!   `release` channel, and accepts only that host's Developer ID signature with the verified
 //!   code directory hash. A development Commander launches `CONN_CEF_HOST_BIN` (an absolute path
 //!   to an executable), else the nested host beside it, else a sibling `conn-cef-host`, with
 //!   [`crate::PINNED_CEF_ARCHIVE_SHA256`] and the `dev` channel.
 //! - **Staging** ([`HostOptions::stage_dir`]). An official Commander, and a development Commander
-//!   bundle (`Commander Dev.app`, whose host holds only `Info.plist` and `conn-cef-host`), stage
-//!   their `Commander CEF Host.app` outside their own bundle and run it from there
+//!   bundle (`Conn Dev.app`, whose host holds only `Info.plist` and `conn-cef-host`), stage
+//!   their `Conn CEF Host.app` outside their own bundle and run it from there
 //!   ([`crate::host_staging`]), so the host keeps spawning Chromium processes after Commander's
 //!   bundle is replaced. An unbundled development host runs where it is.
 //! - **Spawn** ([`crate::spawn`]). The host is `posix_spawn`ed detached: its own session,
@@ -101,7 +101,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The `Commander CEF Host.app` a launch stages before it runs it.
+/// The `Conn CEF Host.app` a launch stages before it runs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StageSource {
     /// Commander's verified official host, and what its staged copy must match.
@@ -225,7 +225,7 @@ impl HostCommand {
         }
     }
 
-    /// This command with a development `Commander CEF Host.app` to stage and run, as a bundled
+    /// This command with a development `Conn CEF Host.app` to stage and run, as a bundled
     /// development Commander has; `exe` should be its `Contents/MacOS/conn-cef-host`. For process
     /// tests of staged launches.
     #[doc(hidden)]
@@ -281,7 +281,7 @@ impl HostCommand {
         self.channel
     }
 
-    /// The `Commander CEF Host.app` a launch with [`HostOptions::stage_dir`] stages and runs
+    /// The `Conn CEF Host.app` a launch with [`HostOptions::stage_dir`] stages and runs
     /// instead of [`HostCommand::exe`]: Commander's nested host for an official or a bundled
     /// development Commander, `None` for an unbundled development host.
     #[must_use]
@@ -298,7 +298,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// The development host for `commander_exe`, reading the environment through `env`:
-/// `CONN_CEF_HOST_BIN`, else `../Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host`
+/// `CONN_CEF_HOST_BIN`, else `../Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-host`
 /// beside Commander's executable, else a sibling `conn-cef-host`.
 ///
 /// # Errors
@@ -313,7 +313,7 @@ pub fn dev_host_exe(
 }
 
 /// [`dev_host_exe`] and, when it is the host nested in a development Commander bundle, that
-/// `Commander CEF Host.app` (the one a launch stages).
+/// `Conn CEF Host.app` (the one a launch stages).
 fn dev_host_location(
     commander_exe: &Path,
     env: impl Fn(&str) -> Option<OsString>,
@@ -329,7 +329,7 @@ fn dev_host_location(
         )));
     }
     let dir = commander_exe.parent().ok_or(WebError::NotInstalled)?;
-    // `<app>/Contents/MacOS/<exe>` -> `<app>/Contents/Helpers/Commander CEF Host.app`.
+    // `<app>/Contents/MacOS/<exe>` -> `<app>/Contents/Helpers/Conn CEF Host.app`.
     let in_bundle = dir.file_name().is_some_and(|name| name == "MacOS")
         && dir
             .parent()
@@ -398,7 +398,7 @@ pub struct HostOptions {
     /// The host's idle exit (`--idle-exit-ms`): how long it waits with clients connected but no
     /// page before it exits. `None` keeps the host's default (300 s); `Some(0)` disables it.
     pub idle_exit_ms: Option<u64>,
-    /// Where the command's `Commander CEF Host.app` is staged and run from
+    /// Where the command's `Conn CEF Host.app` is staged and run from
     /// ([`crate::AppChannel::staged_host_dir`]; see [`crate::host_staging`]). `None` runs
     /// [`HostCommand::exe`] where it is. A Release host stages only in the release directory.
     pub stage_dir: Option<PathBuf>,
@@ -1210,7 +1210,7 @@ mod tests {
 
     fn dev_source(root: &Path) -> PathBuf {
         let bundle = root
-            .join("Commander Dev.app/Contents/Helpers")
+            .join("Conn Dev.app/Contents/Helpers")
             .join(OFFICIAL_CEF_HOST_APP_NAME);
         let macos = bundle.join("Contents/MacOS");
         std::fs::create_dir_all(&macos).expect("dirs");
@@ -1268,7 +1268,7 @@ mod tests {
     fn a_bundled_development_host_is_staged_and_an_unbundled_one_is_not() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let bundle = dev_source(tmp.path());
-        let commander = tmp.path().join("Commander Dev.app/Contents/MacOS/conn-app");
+        let commander = tmp.path().join("Conn Dev.app/Contents/MacOS/conn");
         executable(&commander);
         let none = |_: &str| None;
         let (exe, staged) = dev_host_location(&commander, none).expect("nested");
@@ -1284,7 +1284,7 @@ mod tests {
         );
         // Unbundled: a sibling, or `CONN_CEF_HOST_BIN`, runs where it is.
         let bin = tmp.path().join("target/debug");
-        let loose = bin.join("conn-app");
+        let loose = bin.join("conn");
         executable(&loose);
         executable(&bin.join(OFFICIAL_HOST_BIN_NAME));
         assert_eq!(dev_host_location(&loose, none).expect("sibling").1, None);
@@ -1346,7 +1346,7 @@ mod tests {
     fn a_development_host_is_found_by_env_nested_then_sibling() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let macos = tmp.path().join("ConnDev.app/Contents/MacOS");
-        let commander = macos.join("conn-app");
+        let commander = macos.join("conn");
         executable(&commander);
         let none = |_: &str| None;
         assert!(matches!(

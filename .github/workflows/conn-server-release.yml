@@ -242,7 +242,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
@@ -665,7 +665,7 @@ jobs:
             [[ "$ws_real" == "$rw_real"/* ]] \
               || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
           fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
+          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           [[ -z "$(ls -A "$ws_real")" ]] \
             || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }

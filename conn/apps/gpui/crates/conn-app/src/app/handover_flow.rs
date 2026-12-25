@@ -799,7 +799,7 @@ impl ConnApp {
         #[cfg(test)]
         if PREWARM_SPOT_FOR_TEST.with(std::cell::Cell::get) {
             let frame = handover::Frame::new(0.0, 0.0, 1280.0, 800.0)?;
-            let bundle = PathBuf::from("/nonexistent/Commander.app");
+            let bundle = PathBuf::from("/nonexistent/Conn.app");
             return Some((bundle, 1, frame, handover::new_nonce()?));
         }
         self.handover_spot(window)

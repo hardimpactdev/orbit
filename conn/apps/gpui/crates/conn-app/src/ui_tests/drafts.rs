@@ -463,3 +463,81 @@ fn a_threads_unsent_input_is_saved_and_comes_back_on_the_next_start(cx: &mut Tes
     });
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The daily app runs; Conn is opened beside it (a `conn://` link, Finder), and then a draft is
+/// typed in one thread and saved, and another in a second thread. Both must be on disk.
+#[gpui_kit::test]
+fn drafts_typed_beside_a_second_bundle_are_both_kept(cx: &mut TestAppContext) {
+    use crate::commander_transition::{Sibling, Step, step};
+    use crate::handover::Started;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("drafts.json");
+    // An app that starts: it reads the drafts file, then keeps its own drafts in memory.
+    let start = |cx: &mut TestAppContext| {
+        let (window, app) = mount_app(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_drafts_path_for_test(path.clone());
+                app.restore_saved_drafts_for_test(cx);
+                app.set_shell(kitchen_sink_shell(), cx);
+            });
+        });
+        (window, app)
+    };
+    let open = |cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnApp>, id: &str| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_thread_for_test(id.to_owned(), ThreadState::new(id), cx);
+            });
+        });
+    };
+
+    let daily = start(cx);
+    let running = Sibling {
+        id: "dev.hardimpact.conn.dev",
+        app: Started {
+            pid: 10,
+            start_time: 1,
+        },
+    };
+    let conn = Started {
+        pid: 11,
+        start_time: 2,
+    };
+    let opened = match step(&[running], Some(conn), None) {
+        // Conn ends before it reads any state and shows the daily app: the user goes on there.
+        Step::Yield(owner) => {
+            assert_eq!(owner, running);
+            daily.clone()
+        }
+        Step::Own | Step::Quit(_) => start(cx),
+    };
+
+    for ((window, app), thread, text) in [
+        (&daily, "thread-pinned", "typed first"),
+        (&opened, "thread-selected", "typed second"),
+    ] {
+        open(cx, app, thread);
+        type_into_composer(cx, *window, app, text);
+        open(cx, app, "thread-other");
+        let _ = cx.update_window(*window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        });
+        cx.update(|cx| app.update(cx, |app, cx| app.settle_drafts_for_test(cx)));
+    }
+    let threads: Vec<_> = crate::drafts::load_saved_drafts(&path)
+        .expect("the drafts file")
+        .take_threads()
+        .into_iter()
+        .map(|(id, content)| (id, content.text))
+        .collect();
+    assert_eq!(
+        threads,
+        [
+            ("thread-pinned".to_owned(), "typed first".to_owned()),
+            ("thread-selected".to_owned(), "typed second".to_owned()),
+        ]
+    );
+}

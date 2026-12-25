@@ -20,10 +20,10 @@ pub(crate) fn thread_link(
 }
 
 fn href(environment_id: &str, thread_id: &str) -> String {
-    format!("orbit://thread/{environment_id}/{thread_id}")
+    format!("conn://thread/{environment_id}/{thread_id}")
 }
 
-/// A `orbit://thread/<environmentId>/<threadId>` chip for a thread in `environment_id`: a Markdown
+/// A `conn://thread/<environmentId>/<threadId>` chip for a thread in `environment_id`: a Markdown
 /// link labelled with the title, or an autolink when the title is blank.
 pub(crate) fn chip(environment_id: &str, thread_id: &str, title: &str) -> String {
     let href = href(environment_id, thread_id);
@@ -49,10 +49,10 @@ mod tests {
     use super::{chip, href};
 
     #[test]
-    fn chip_is_an_orbit_thread_link_labelled_with_the_title() {
+    fn chip_is_a_conn_thread_link_labelled_with_the_title() {
         assert_eq!(
             chip("env-1", "thr-1", "Fix the build"),
-            "[Fix the build](orbit://thread/env-1/thr-1)"
+            "[Fix the build](conn://thread/env-1/thr-1)"
         );
     }
 
@@ -60,7 +60,7 @@ mod tests {
     fn chip_label_drops_brackets_backslashes_and_line_breaks() {
         assert_eq!(
             chip("env-1", "thr-1", "  a [b]\\c\r\nd\t e  "),
-            "[a b c d e](orbit://thread/env-1/thr-1)"
+            "[a b c d e](conn://thread/env-1/thr-1)"
         );
     }
 
@@ -68,7 +68,7 @@ mod tests {
     fn chip_without_a_title_is_an_autolink() {
         assert_eq!(
             chip("env-1", "thr-1", " \n "),
-            "<orbit://thread/env-1/thr-1>"
+            "<conn://thread/env-1/thr-1>"
         );
     }
 
@@ -76,9 +76,9 @@ mod tests {
     fn chip_wraps_a_destination_with_parentheses_in_angle_brackets() {
         assert_eq!(
             chip("env-1", "thr(1)", "T"),
-            "[T](<orbit://thread/env-1/thr(1)>)"
+            "[T](<conn://thread/env-1/thr(1)>)"
         );
-        assert_eq!(chip("env-1", "thr(1)", ""), "<orbit://thread/env-1/thr(1)>");
+        assert_eq!(chip("env-1", "thr(1)", ""), "<conn://thread/env-1/thr(1)>");
     }
 
     #[test]
@@ -90,7 +90,7 @@ mod tests {
     fn native_links_preserve_the_ids_as_the_client_reads_them() {
         assert_eq!(
             href("env:one", "thread%2F:a.b"),
-            "orbit://thread/env:one/thread%2F:a.b"
+            "conn://thread/env:one/thread%2F:a.b"
         );
     }
 }

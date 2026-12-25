@@ -91,6 +91,10 @@ const SCENARIOS: &[(&str, fn())] = &[
         a_rebuilt_service_at_the_same_path_is_replaced,
     ),
     (
+        "a_detached_service_of_the_old_identity_makes_way_for_ours",
+        a_detached_service_of_the_old_identity_makes_way_for_ours,
+    ),
+    (
         "untrusted_services_and_lock_files_are_refused_without_replacing",
         untrusted_services_and_lock_files_are_refused_without_replacing,
     ),
@@ -842,6 +846,84 @@ fn a_rebuilt_service_at_the_same_path_is_replaced() {
     assert!(client.spawned_service(), "started from it");
     wait_gone(old_pid, Duration::from_secs(10));
     shutdown(client);
+}
+
+/// Commander's update restart, as from full screen with a panel open: it exits without stopping its
+/// service, which keeps the session and the socket. `CONN_TEST_SHIPPED_PANEL_SERVICE` runs a
+/// service built from the shipped sources instead of this build.
+fn a_detached_service_of_the_old_identity_makes_way_for_ours() {
+    const OLD: &str = "com.nckrtl.conn.panel-service";
+    let sign = |exe: &Path, identifier: &str| {
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", identifier])
+            .arg(exe)
+            .stderr(Stdio::null())
+            .status()
+            .expect("codesign");
+        assert!(status.success(), "signed as {identifier}");
+    };
+    let old_identity = ipc::PeerRequirement::AdHocIdentifier {
+        identifier: OLD.to_owned(),
+    };
+    let soon = || Instant::now() + Duration::from_secs(10);
+
+    let dir = scratch();
+    let socket_dir = options(dir.path()).socket_dir;
+    assert_eq!(
+        ipc::retire_server(&socket_dir, &old_identity, soon()).expect("nothing there"),
+        ipc::Retired::Absent,
+        "no service runs yet"
+    );
+    let old = dir.path().join("Commander/conn-panel-service");
+    std::fs::create_dir_all(old.parent().expect("parent")).expect("dir");
+    let shipped = std::env::var_os("CONN_TEST_SHIPPED_PANEL_SERVICE")
+        .map_or_else(|| PathBuf::from(SERVICE), PathBuf::from);
+    std::fs::copy(shipped, &old).expect("copy");
+    sign(&old, OLD);
+    let mut service = start_direct(&old, &service_args(dir.path(), &[]));
+    let mut commander = options(dir.path());
+    commander.executable = old;
+    let mut shell = connect(&commander);
+    let root = fixture(dir.path());
+    let session = create(&mut shell, config(Some(&root)));
+    assert_eq!(health(&session), Some(200), "a live panel");
+    shell.detach();
+
+    // Our service cannot start, and theirs is not ours to use.
+    let refused = PanelServiceClient::connect_or_start(&options(dir.path()), within(2));
+    assert!(refused.is_err(), "the old service holds the socket");
+    // Another identity at that socket is left alone.
+    let stranger = ipc::PeerRequirement::AdHocIdentifier {
+        identifier: "com.nckrtl.conn.cef-host".to_owned(),
+    };
+    assert!(
+        matches!(
+            ipc::retire_server(&socket_dir, &stranger, soon()),
+            Err(IpcError::PeerRejected(_))
+        ),
+        "the service is not that identity"
+    );
+    assert!(alive(service.id()), "never signalled");
+
+    let started = Instant::now();
+    assert_eq!(
+        ipc::retire_server(&socket_dir, &old_identity, soon()).expect("the old service"),
+        ipc::Retired::Stopped,
+        "it proved the old identity"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no timer waited out"
+    );
+    service
+        .wait_timeout(Duration::from_secs(1))
+        .expect("wait")
+        .expect("exited");
+    let mut ours = connect(&options(dir.path()));
+    assert!(ours.spawned_service(), "ours starts at once");
+    let session = create(&mut ours, config(Some(&root)));
+    assert_eq!(health(&session), Some(200), "its panel works");
+    shutdown(ours);
 }
 
 fn assert_refused_fast(options: &ClientOptions, what: &str) -> ClientError {

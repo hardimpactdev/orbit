@@ -263,7 +263,7 @@ def gateway_inventory_input(path: str, root: Path) -> bool:
 
 
 # Hosted web panel packages: one folder per panel with its own package.json. Orbit serves them;
-# none ships inside Commander.app, so each is checked on its own (Bun typecheck, test, build).
+# none ships inside Conn.app, so each is checked on its own (Bun typecheck, test, build).
 PANELS_DIR = "conn/apps/gpui/panels"
 # Independent pinned Chromium (CEF) runtime descriptor; drives the Required checks authorization
 # marker when the pin changes (separate GitHub release asset, never packed per-app).

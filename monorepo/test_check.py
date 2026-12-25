@@ -1892,7 +1892,7 @@ class LocalSteps(unittest.TestCase):
         self.assertEqual(info["panels"], ["apps/gpui/panels/pull-request"])
         for script in ("install", "typecheck", "test", "build"):
             self.assertIn(("conn-panels", f"apps/gpui/panels/pull-request: {script}"), steps)
-        # Commander.app ships no panels, so nothing stages them.
+        # Conn.app ships no panels, so nothing stages them.
         self.assertFalse(any("stage" in label or "bundle" in label for _, label in steps), steps)
 
     def test_panel_scripts_find_the_pinned_bun_first(self):

@@ -1,4 +1,4 @@
-//! `conn://` / `orbit://` / `t3code://` deep link parser, workspace matching, and Unix domain control socket
+//! `conn://` / `orbit://` deep link parser, workspace matching, and Unix domain control socket
 //! matching Conn's `packages/contracts/src/desktopAppActivation.ts`,
 //! `packages/shared/src/desktopAppControl.ts`, `apps/desktop/src/app/workspaceLink.ts`, and
 //! `apps/desktop/src/app/DesktopAppActivation.ts`.
@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -25,17 +25,11 @@ const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_HANDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MACOS_UNIX_PATH_BYTES: usize = 103;
 
-/// The schemes a deep link may be written in: Conn's (read permanently), Orbit's, and T3 Code's.
-const ACCEPTED_SCHEMES: [&str; 6] = [
-    "conn",
-    "conn-dev",
-    "orbit",
-    "orbit-dev",
-    "t3code",
-    "t3code-dev",
-];
+/// The schemes Conn and Orbit write their links in. Conn's own are for threads, Orbit's for the
+/// Hub's objects (documents, tasks); both are read for either, so older links keep opening.
+const LINK_SCHEMES: [&str; 4] = ["conn", "conn-dev", "orbit", "orbit-dev"];
 
-/// Parsed desktop deep link (`conn://`, `orbit://`, or legacy `t3code://`).
+/// Parsed desktop deep link (`conn://` or `orbit://`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLink {
     /// `conn://workspace/<name>` or `conn://workspace/` (`"all"`).
@@ -47,15 +41,17 @@ pub enum DeepLink {
     },
     /// `conn://open-workspace?path=<abs-path>` or `conn://workspace-root?path=<abs-path>`.
     WorkspaceRoot(String),
-    /// `conn://document/<project>/<entry>` (also `conn-dev://`, `orbit://`, `orbit-dev://`): an
+    /// `orbit://document/<project>/<entry>` (also `orbit-dev://`, `conn://`, `conn-dev://`): an
     /// Orbit Project document to open read-only in the Files panel.
     Document(DocumentLink),
+    /// `orbit://task/<id>` (also `orbit-dev://`, `conn://`, `conn-dev://`): an Orbit task to open
+    /// in Mission Control. Hub writes these links (`[Title](orbit://task/42)`).
+    Task(i64),
 }
 
 /// An Orbit Project document a link names: `<scheme>://document/<project>/<entry>`, where the
 /// scheme is `conn`, `conn-dev`, `orbit` or `orbit-dev`, the project is a slug or a positive
-/// numeric id (`^[A-Za-z0-9_-]{1,63}$`) and the entry a positive integer. Hub writes these links
-/// (`[Name](conn://document/orbit/341)`).
+/// numeric id (`^[A-Za-z0-9_-]{1,63}$`) and the entry a positive integer.
 ///
 /// Only the exact host `document` counts, so the app's own `conn://document-start` and
 /// `conn://annotations` labels never read as one. A query or fragment is ignored for now, so a
@@ -66,8 +62,6 @@ pub struct DocumentLink {
     pub entry: u64,
 }
 
-/// The schemes a document link may be written in.
-const DOCUMENT_SCHEMES: [&str; 4] = ["conn", "conn-dev", "orbit", "orbit-dev"];
 const DOCUMENT_HOST: &str = "document/";
 /// The longest Project slug Hub accepts.
 const MAX_DOCUMENT_PROJECT_LEN: usize = 63;
@@ -80,7 +74,7 @@ const MAX_DOCUMENT_PROJECT_LEN: usize = 63;
 pub fn parse_document_link(raw: &str) -> Option<DocumentLink> {
     let raw = raw.trim();
     let (scheme, rest) = raw.split_once("://")?;
-    if !DOCUMENT_SCHEMES
+    if !LINK_SCHEMES
         .iter()
         .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
     {
@@ -116,7 +110,7 @@ pub fn parse_document_link(raw: &str) -> Option<DocumentLink> {
 /// `orbit://…`, `orbit-dev://…`), case-insensitively. Prose scanners use it to find bare links.
 #[must_use]
 pub fn starts_document_link(text: &str) -> bool {
-    DOCUMENT_SCHEMES.iter().any(|scheme| {
+    LINK_SCHEMES.iter().any(|scheme| {
         let prefix_len = scheme.len() + 3 + DOCUMENT_HOST.len();
         text.get(..prefix_len).is_some_and(|head| {
             head.get(..scheme.len())
@@ -126,25 +120,22 @@ pub fn starts_document_link(text: &str) -> bool {
     })
 }
 
-/// A thread a link names: `conn://thread/<environmentId>/<threadId>` (also `conn-dev://`,
-/// `orbit://` and `orbit-dev://`), or the older
-/// `t3-thread://v2/<environmentId>/<threadId>` (`t3-thread://v1/<threadId>` has no environment).
+/// A thread a link names: `conn://thread/<environmentId>/<threadId>` (also `conn-dev://`, and
+/// the older `orbit://` and `orbit-dev://`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadLink {
-    /// The environment the thread lives on; `None` for a `v1` link, which names none.
+    /// The environment the thread lives on; `None` for a deep link that names only the thread.
     pub environment_id: Option<String>,
     pub thread_id: String,
 }
 
 /// Where a thread link starts, in lowercase: the prefixes [`starts_thread_link`] and
 /// [`find_thread_link`] match case-insensitively.
-const THREAD_LINK_PREFIXES: [&str; 6] = [
+const THREAD_LINK_PREFIXES: [&str; 4] = [
     "conn://thread/",
     "conn-dev://thread/",
     "orbit://thread/",
     "orbit-dev://thread/",
-    "t3-thread://v2/",
-    "t3-thread://v1/",
 ];
 
 /// The thread link prefix `text` starts with, case-insensitively.
@@ -156,9 +147,8 @@ fn thread_link_prefix(text: &str) -> Option<&'static str> {
 }
 
 /// Whether `text` starts with a thread link prefix (`conn://thread/`, `conn-dev://thread/`,
-/// `orbit://thread/`, `orbit-dev://thread/`, `t3-thread://v2/` or `t3-thread://v1/`), in any
-/// case. Prose scanners use it to find bare links; whether the rest is a link is
-/// [`parse_thread_link`]'s call.
+/// `orbit://thread/` or `orbit-dev://thread/`), in any case. Prose scanners use it to find bare
+/// links; whether the rest is a link is [`parse_thread_link`]'s call.
 #[must_use]
 pub fn starts_thread_link(text: &str) -> bool {
     thread_link_prefix(text).is_some()
@@ -178,25 +168,14 @@ pub fn find_thread_link(text: &str, from: usize) -> Option<usize> {
         .map(|offset| from + offset)
 }
 
-/// Every scheme Conn, Orbit and T3 Code write their own links in, including ones no route parses.
-const CONN_SCHEMES: [&str; 7] = [
-    "conn",
-    "conn-dev",
-    "orbit",
-    "orbit-dev",
-    "t3code",
-    "t3code-dev",
-    "t3-thread",
-];
-
-/// Whether `url` uses a Conn, Orbit or T3 Code scheme (`conn:`, `conn-dev:`, `orbit:`,
-/// `orbit-dev:`, `t3code:`, `t3code-dev:`, `t3-thread:`), case-insensitively. Such a link opens in
-/// the app or nowhere: handing it to the system lets macOS start whichever app claims the scheme,
-/// such as an old Conn build.
+/// Whether `url` uses a Conn or Orbit scheme (`conn:`, `conn-dev:`, `orbit:`, `orbit-dev:`),
+/// case-insensitively, including routes no parser knows. Such a link opens in the app or nowhere:
+/// handing it to the system lets macOS start whichever app claims the scheme, such as an old Conn
+/// build.
 #[must_use]
 pub fn is_conn_scheme(url: &str) -> bool {
     url.trim_start().split_once(':').is_some_and(|(scheme, _)| {
-        CONN_SCHEMES
+        LINK_SCHEMES
             .iter()
             .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
     })
@@ -216,18 +195,70 @@ pub fn is_thread_link_terminator(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '<' | '>' | ')' | '"' | '\'')
 }
 
-/// The `orbit://thread/<environmentId>/<threadId>` link for a thread: what "Copy thread link"
-/// writes. The ids go in as written, as the Conn Server writes them in its own links. The
-/// older `conn://thread/…` and `t3-thread://v2/…` forms still parse.
+/// Whether links copied from this process carry a development scheme
+/// ([`copy_development_links`]).
+static COPIES_DEVELOPMENT_LINKS: AtomicBool = AtomicBool::new(false);
+
+/// Makes [`copied_thread_link`] and [`copied_link`] write `conn-dev://` and `orbit-dev://`, for a
+/// bundle that answers those schemes and not the production ones. The app decides once, at launch.
+pub fn copy_development_links() {
+    COPIES_DEVELOPMENT_LINKS.store(true, Ordering::Relaxed);
+}
+
+/// The `conn://thread/<environmentId>/<threadId>` link for a thread, for links that other
+/// machines and builds read. The ids go in as written, as the Conn Server writes them in its own
+/// links. The older `orbit://thread/…` form still parses.
 #[must_use]
 pub fn format_thread_link(environment_id: &str, thread_id: &str) -> String {
-    format!("orbit://thread/{environment_id}/{thread_id}")
+    thread_link_in("conn", environment_id, thread_id)
+}
+
+/// What "Copy thread link" writes: [`format_thread_link`], or its `conn-dev://` form in a
+/// development build ([`copy_development_links`]), so opening the link leads back to this app.
+#[must_use]
+pub fn copied_thread_link(environment_id: &str, thread_id: &str) -> String {
+    let development = COPIES_DEVELOPMENT_LINKS.load(Ordering::Relaxed);
+    thread_link_in(own_scheme(false, development), environment_id, thread_id)
+}
+
+/// What "Copy Link" writes for a link in a message: a thread in Conn's own scheme, a document or a
+/// task in Orbit's, each in its development form in a development build. The rest of the link, and
+/// any other link, stays as written.
+#[must_use]
+pub fn copied_link(link: &str) -> String {
+    copied_link_in(link, COPIES_DEVELOPMENT_LINKS.load(Ordering::Relaxed))
+}
+
+fn copied_link_in(link: &str, development: bool) -> String {
+    let orbit_object = match parse_deep_link(link) {
+        Some(DeepLink::Document(_) | DeepLink::Task(_)) => true,
+        Some(DeepLink::Thread { .. }) => false,
+        _ => return link.to_owned(),
+    };
+    link.trim().split_once("://").map_or_else(
+        || link.to_owned(),
+        |(_, rest)| format!("{}://{rest}", own_scheme(orbit_object, development)),
+    )
+}
+
+/// The scheme links are written in: Orbit's for the Hub's objects, Conn's for threads.
+const fn own_scheme(orbit_object: bool, development: bool) -> &'static str {
+    match (orbit_object, development) {
+        (true, true) => "orbit-dev",
+        (true, false) => "orbit",
+        (false, true) => "conn-dev",
+        (false, false) => "conn",
+    }
+}
+
+fn thread_link_in(scheme: &str, environment_id: &str, thread_id: &str) -> String {
+    format!("{scheme}://thread/{environment_id}/{thread_id}")
 }
 
 /// The query keys a `conn://thread/…` deep link names its environment by.
 const ENVIRONMENT_QUERY_KEYS: [&str; 4] = ["environmentId", "environment", "node", "instance"];
 
-/// Reads a whole string as a thread link of either scheme, or `None`. The ids are taken as
+/// Reads a whole string as a thread link of any scheme, or `None`. The ids are taken as
 /// written: a thread id can hold a percent escape of its own. A query or fragment is ignored,
 /// and a `conn://thread/<id>` link with one segment is a deep link (see [`parse_deep_link`]),
 /// not a thread link. So is a `conn://thread/…` link whose query names the environment
@@ -247,20 +278,12 @@ fn read_thread_link(raw: &str, ends: fn(char) -> bool) -> Option<ThreadLink> {
     if rest.chars().any(ends) {
         return None;
     }
-    if !prefix.starts_with("t3-thread:")
-        && url::Url::parse(raw)
-            .is_ok_and(|parsed| query_param(&parsed, &ENVIRONMENT_QUERY_KEYS).is_some())
+    if url::Url::parse(raw)
+        .is_ok_and(|parsed| query_param(&parsed, &ENVIRONMENT_QUERY_KEYS).is_some())
     {
         return None;
     }
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    if prefix.ends_with("/v1/") {
-        let thread_id = rest.trim_end_matches('/');
-        return (!thread_id.is_empty() && !thread_id.contains('/')).then(|| ThreadLink {
-            environment_id: None,
-            thread_id: thread_id.to_owned(),
-        });
-    }
     let (environment_id, thread_id) = rest.split_once('/')?;
     let thread_id = thread_id.trim_end_matches('/');
     if environment_id.is_empty() || thread_id.is_empty() || thread_id.contains('/') {
@@ -272,8 +295,7 @@ fn read_thread_link(raw: &str, ends: fn(char) -> bool) -> Option<ThreadLink> {
     })
 }
 
-/// Parses a `conn://`, `conn-dev://`, `orbit://`, `orbit-dev://`, `t3code://`, or `t3code-dev://`
-/// URL, an Orbit document link ([`parse_document_link`]), or a thread link
+/// Parses a `conn://`, `conn-dev://`, `orbit://` or `orbit-dev://` URL, an Orbit document link ([`parse_document_link`]), or a thread link
 /// ([`parse_thread_link`], whose ids may here hold `)` or a quote, as the Conn Server writes
 /// them: taken as written, never decoded).
 ///
@@ -291,7 +313,7 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
         });
     }
     let parsed = url::Url::parse(raw.trim()).ok()?;
-    if !ACCEPTED_SCHEMES.contains(&parsed.scheme()) {
+    if !LINK_SCHEMES.contains(&parsed.scheme()) {
         return None;
     }
     let host = parsed.host_str()?;
@@ -332,6 +354,15 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
                 thread_id,
                 environment_id: env,
             })
+        }
+        "task" => {
+            let id = parsed.path().strip_prefix('/')?;
+            let id = id.strip_suffix('/').unwrap_or(id);
+            let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+            (digits && !id.starts_with('0'))
+                .then(|| id.parse().ok())
+                .flatten()
+                .map(DeepLink::Task)
         }
         "open-workspace" | "workspace-root" => {
             let path = query_param(&parsed, &["workspaceRoot", "path"])?;
@@ -488,10 +519,12 @@ pub fn resolve_control_socket_address(
         None => state_hash[..12].to_owned(),
     };
     let socket_name = format!("{state_hash}.sock");
-    let mut directory = temp_dir.join(format!("t3code-{user_key}"));
+    // Conn's own directory: a Commander from before the rename serves its socket elsewhere, so
+    // neither app replaces the other's.
+    let mut directory = temp_dir.join(format!("conn-{user_key}"));
     let candidate = directory.join(&socket_name);
     if candidate.to_string_lossy().len() > MAX_MACOS_UNIX_PATH_BYTES {
-        directory = PathBuf::from("/tmp").join(format!("t3code-{user_key}"));
+        directory = PathBuf::from("/tmp").join(format!("conn-{user_key}"));
     }
     let address = directory.join(socket_name);
     ControlSocketAddress { address, directory }
@@ -881,7 +914,6 @@ mod tests {
             "conn://document/orbit/341)",
             "conn://document/orbit/3 41",
             "see conn://document/orbit/341",
-            "t3code://document/orbit/341",
             "https://document/orbit/341",
             "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
             "orbit://task/42",
@@ -918,13 +950,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_conn_and_t3code_deep_links() {
+    fn parses_conn_deep_links() {
         assert_eq!(
             parse_deep_link("conn://workspace/orbit"),
             Some(DeepLink::Workspace("orbit".to_owned()))
         );
         assert_eq!(
-            parse_deep_link("t3code://workspace/Desktop%20apps/"),
+            parse_deep_link("orbit://workspace/Desktop%20apps/"),
             Some(DeepLink::Workspace("Desktop apps".to_owned()))
         );
         assert_eq!(
@@ -946,7 +978,7 @@ mod tests {
             })
         );
         assert_eq!(parse_deep_link("https://workspace/orbit"), None);
-        assert_eq!(parse_deep_link("t3code://workspace/%E0%A4%A"), None);
+        assert_eq!(parse_deep_link("conn://workspace/%E0%A4%A"), None);
         assert_eq!(parse_deep_link("conn://app/welcome"), None);
     }
 
@@ -978,15 +1010,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_older_t3_thread_links() {
-        assert_eq!(
-            parse_thread_link("t3-thread://v2/env-1/thr-9"),
-            link(Some("env-1"), "thr-9")
-        );
-        assert_eq!(
-            parse_thread_link("t3-thread://v1/thr-9"),
-            link(None, "thr-9")
-        );
+    fn the_retired_t3_schemes_are_not_conn_links() {
+        for raw in [
+            "t3-thread://v2/env-1/thr-9",
+            "t3-thread://v1/thr-9",
+            "t3code://thread/env-1/thr-9",
+            "t3code-dev://workspace/orbit",
+        ] {
+            assert_eq!(parse_thread_link(raw), None, "{raw}");
+            assert_eq!(parse_deep_link(raw), None, "{raw}");
+            assert!(!is_conn_scheme(raw), "{raw}");
+            assert_eq!(find_thread_link(raw, 0), None, "{raw}");
+        }
     }
 
     #[test]
@@ -1006,8 +1041,6 @@ mod tests {
             "conn://thread/env-1/a/b",
             "conn://thread/",
             "conn://workspace/env-1/thr-9",
-            "t3-thread://v2/env-1",
-            "t3-thread://v3/env-1/thr-9",
             "https://example.com/thread/env-1/thr-9",
             "see conn://thread/env-1/thr-9",
             "conn://thread/env-1/thr-9)",
@@ -1019,20 +1052,77 @@ mod tests {
     }
 
     #[test]
-    fn formats_the_orbit_thread_link_and_reads_it_back() {
+    fn formats_the_conn_thread_link_and_reads_it_back() {
         let text = format_thread_link("env-1", "thr-9");
-        assert_eq!(text, "orbit://thread/env-1/thr-9");
-        assert_eq!(parse_thread_link(&text), link(Some("env-1"), "thr-9"));
+        assert_eq!(text, "conn://thread/env-1/thr-9");
+        assert_eq!(copied_thread_link("env-1", "thr-9"), text);
+        let development = thread_link_in("conn-dev", "env-1", "thr-9");
+        assert_eq!(development, "conn-dev://thread/env-1/thr-9");
+        for text in [text, development] {
+            assert_eq!(parse_thread_link(&text), link(Some("env-1"), "thr-9"));
+        }
     }
 
     #[test]
-    fn deep_links_accept_both_thread_link_schemes() {
-        let expected = Some(DeepLink::Thread {
-            thread_id: "thr-9".to_owned(),
-            environment_id: Some("env-1".to_owned()),
-        });
+    fn deep_links_accept_the_older_orbit_thread_link() {
+        let expected = thread(Some("env-1"), "thr-9");
         assert_eq!(parse_deep_link("conn://thread/env-1/thr-9"), expected);
-        assert_eq!(parse_deep_link("t3-thread://v2/env-1/thr-9"), expected);
+        assert_eq!(parse_deep_link("orbit://thread/env-1/thr-9"), expected);
+    }
+
+    #[test]
+    fn reads_a_task_link_in_every_scheme() {
+        for raw in [
+            "orbit://task/42",
+            "orbit-dev://task/42/",
+            "conn://task/42?tab=brief",
+            "ORBIT://task/42",
+        ] {
+            assert_eq!(parse_deep_link(raw), Some(DeepLink::Task(42)), "{raw}");
+        }
+        for raw in [
+            "orbit://task",
+            "orbit://task/",
+            "orbit://task/0",
+            "orbit://task/042",
+            "orbit://task/-4",
+            "orbit://task/42/agents",
+            "orbit://task/abc",
+            "orbit://task/99999999999999999999",
+            "https://task/42",
+        ] {
+            assert_eq!(parse_deep_link(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn copied_links_carry_the_scheme_of_what_they_name() {
+        for (link, production, development) in [
+            (
+                "orbit://thread/env-1/thr-9",
+                "conn://thread/env-1/thr-9",
+                "conn-dev://thread/env-1/thr-9",
+            ),
+            (
+                "conn://document/orbit/341?version=2#L10",
+                "orbit://document/orbit/341?version=2#L10",
+                "orbit-dev://document/orbit/341?version=2#L10",
+            ),
+            (
+                "conn-dev://task/42",
+                "orbit://task/42",
+                "orbit-dev://task/42",
+            ),
+            (
+                "conn://workspace/x",
+                "conn://workspace/x",
+                "conn://workspace/x",
+            ),
+            ("https://a.test/x", "https://a.test/x", "https://a.test/x"),
+        ] {
+            assert_eq!(copied_link_in(link, false), production);
+            assert_eq!(copied_link_in(link, true), development);
+        }
     }
 
     fn thread(environment_id: Option<&str>, thread_id: &str) -> Option<DeepLink> {
@@ -1058,10 +1148,6 @@ mod tests {
             parse_deep_link("conn://thread/env:one/it's\"x\"?a=1"),
             thread(Some("env:one"), "it's\"x\"")
         );
-        assert_eq!(
-            parse_deep_link("t3-thread://v1/thr(1)"),
-            thread(None, "thr(1)")
-        );
         // Prose still ends a link at the parenthesis.
         assert_eq!(parse_thread_link("conn://thread/env-1/thr(1)"), None);
     }
@@ -1077,7 +1163,7 @@ mod tests {
             thread(Some("env"), "org/team/task")
         );
         assert_eq!(
-            parse_deep_link("t3code://thread/a%20b?node=nick"),
+            parse_deep_link("orbit://thread/a%20b?node=nick"),
             thread(Some("nick"), "a b")
         );
     }
@@ -1109,11 +1195,6 @@ mod tests {
         assert_eq!(
             parse_deep_link("conn://thread/team/task?environmentId="),
             thread(Some("team"), "task")
-        );
-        // The older scheme has no such query.
-        assert_eq!(
-            parse_thread_link("t3-thread://v2/team/task?environmentId=env"),
-            link(Some("team"), "task")
         );
     }
 
@@ -1164,7 +1245,7 @@ mod tests {
         // A route no parser knows is no deep link, but stays an in-app scheme: it never goes to
         // the system.
         for raw in [
-            "orbit://task/42",
+            "orbit://tasks/42",
             "orbit-dev://app/welcome",
             "ORBIT://nothing",
         ] {
@@ -1181,8 +1262,6 @@ mod tests {
             "orbit://thread/e/t",
             "orbit-dev://thread/e/t",
             "ORBIT://Thread/e/t",
-            "T3-Thread://V2/e/t",
-            "t3-thread://v1/t",
         ] {
             assert!(starts_thread_link(text), "{text}");
         }
@@ -1208,20 +1287,16 @@ mod tests {
     }
 
     #[test]
-    fn knows_every_conn_and_t3_scheme_in_any_case() {
+    fn knows_every_conn_scheme_in_any_case() {
         for url in [
             "conn://thread/env-1/thr-9",
             "conn-dev://workspace/",
-            "t3code://open-thread?threadId=t",
-            "t3code-dev://workspace/x",
-            "t3-thread://v2/env-1/thr-9",
             "orbit://thread/env-1/thr-9",
             "orbit-dev://workspace/",
             "Orbit://x",
             "ORBIT-DEV://x",
             "CONN://thread/x",
             "Conn-Dev://x",
-            "T3CODE://x",
             "  conn://app/welcome",
             "conn:opaque",
             "conn://",
@@ -1257,7 +1332,7 @@ mod tests {
         for url in [
             "conn://thread/env-1/thr-9",
             "conn-dev://workspace/",
-            "t3-thread://v1/thr-9",
+            "orbit://thread/env-1/thr-9",
             "mailto:me@a.test",
             "file:///etc/passwd",
             "javascript:alert(1)",
@@ -1301,7 +1376,7 @@ mod tests {
             Path::new("/tmp"),
             Some(501),
         );
-        assert_eq!(addr.directory, PathBuf::from("/tmp/t3code-501"));
+        assert_eq!(addr.directory, PathBuf::from("/tmp/conn-501"));
         let name = addr.address.file_name().and_then(|s| s.to_str()).unwrap();
         assert!(name.ends_with(".sock"));
         assert_eq!(name.len(), 24 + 5);
@@ -1312,7 +1387,7 @@ mod tests {
             &long_tmp,
             Some(501),
         );
-        assert_eq!(fallback.directory, PathBuf::from("/tmp/t3code-501"));
+        assert_eq!(fallback.directory, PathBuf::from("/tmp/conn-501"));
     }
 
     #[cfg(unix)]

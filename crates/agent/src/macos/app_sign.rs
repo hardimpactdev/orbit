@@ -30,7 +30,7 @@
 //!   `Info.plist` (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and
 //!   post-sign,
 //!   exactly one helper layout (legacy 4 flat helpers, or `conn-browser-panel`,
-//!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Commander CEF Host.app`
+//!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Conn CEF Host.app`
 //!   holding `conn-cef-host`, `conn-cef-helper`, and `conn-cef-renderer`, signed inside-out
 //!   before its host seal), pristine identical pre-sign `conn-cef-helper`/`conn-cef-renderer`
 //!   bytes, no embedded framework, no bootstrap/unexpected keys, and closed per-helper
@@ -6647,17 +6647,17 @@ mod tests {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>conn-app</string>
+  <key>CFBundleExecutable</key><string>conn</string>
   <key>CFBundleIconFile</key><string>Conn</string>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
-  <key>CFBundleName</key><string>Commander</string>
-  <key>CFBundleDisplayName</key><string>Commander</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
+  <key>CFBundleName</key><string>Conn</string>
+  <key>CFBundleDisplayName</key><string>Conn</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>{commit_line}{cef_ver_line}{cef_sha_line}{cef_bytes_line}
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
-      <key>CFBundleURLName</key><string>com.nckrtl.conn</string>
+      <key>CFBundleURLName</key><string>dev.hardimpact.conn</string>
       <key>CFBundleURLSchemes</key>
       <array><string>conn</string></array>
     </dict>
@@ -6747,8 +6747,9 @@ mod tests {
         )
     }
 
-    /// Builds a Commander ZIP under an arbitrary top-level `root` directory so tests cover both
-    /// the primary `Commander.app` and the legacy rename-transition `Conn GPUI.app` payloads.
+    /// Builds a desktop ZIP under an arbitrary top-level `root` directory, so tests cover both
+    /// `Conn.app` and the retained `Commander.app` identity. The main executable is the one
+    /// `plist` names.
     fn conn_gpui_zip_rooted(
         root: &str,
         plist: &str,
@@ -6776,6 +6777,11 @@ mod tests {
         extra: &[(&str, u32, &[u8])],
     ) -> Vec<u8> {
         let app_exe = fake_macho(b"conn-app-bin");
+        let executable = if plist.contains("<string>conn-app</string>") {
+            "conn-app"
+        } else {
+            "conn"
+        };
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
         let db_exe = fake_macho(b"conn-database-helper-bin");
         let mut members: Vec<(String, u32, &[u8])> = vec![
@@ -6789,7 +6795,7 @@ mod tests {
                 plist.as_bytes(),
             ),
             (
-                format!("{root}/Contents/MacOS/conn-app"),
+                format!("{root}/Contents/MacOS/{executable}"),
                 0o100_755,
                 &app_exe,
             ),
@@ -7876,7 +7882,7 @@ mod tests {
             .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
             .expect("Commander receipt must validate against order");
         assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
-        assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
+        assert_eq!(receipt.bundle_id, "dev.hardimpact.conn");
         assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert_eq!(receipt.signed_helpers, conn_gpui_helpers());
         assert_eq!(receipt.signed_cef_runtime.as_ref(), Some(&binding));
@@ -7901,21 +7907,21 @@ mod tests {
             vec![
                 (
                     "conn-browser-panel".to_owned(),
-                    "com.nckrtl.conn.browser-panel".to_owned(),
+                    "dev.hardimpact.conn.browser-panel".to_owned(),
                 ),
                 (
                     "conn-database-helper".to_owned(),
-                    "com.nckrtl.conn.database-helper".to_owned(),
+                    "dev.hardimpact.conn.database-helper".to_owned(),
                 ),
                 (
                     "conn-cef-helper".to_owned(),
-                    "com.nckrtl.conn.cef-helper".to_owned(),
+                    "dev.hardimpact.conn.cef-helper".to_owned(),
                 ),
                 (
                     "conn-cef-renderer".to_owned(),
-                    "com.nckrtl.conn.cef-renderer".to_owned(),
+                    "dev.hardimpact.conn.cef-renderer".to_owned(),
                 ),
-                ("Commander.app".to_owned(), "com.nckrtl.conn".to_owned()),
+                ("Conn.app".to_owned(), "dev.hardimpact.conn".to_owned()),
             ]
         );
 
@@ -7924,7 +7930,7 @@ mod tests {
         assert!(ents.get("conn-browser-panel").unwrap().is_none());
         assert!(ents.get("conn-database-helper").unwrap().is_none());
         assert!(ents.get("conn-cef-helper").unwrap().is_none());
-        assert!(ents.get("Commander.app").unwrap().is_none());
+        assert!(ents.get("Conn.app").unwrap().is_none());
         let renderer_ent = ents
             .get("conn-cef-renderer")
             .unwrap()
@@ -7962,114 +7968,102 @@ mod tests {
             .collect()
     }
 
-    fn sign_commander_zip(zip: Vec<u8>) -> (Result<Value, ActionError>, FakeObjects) {
-        let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+    fn sign_desktop_zip(id: &str, zip: Vec<u8>) -> (Result<Value, ActionError>, FakeObjects) {
+        let mut params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        params["expected_bundle_id"] = id.into();
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::new();
         let out = run(&mini_root_host(), &objects, &runner, &params);
         (out, objects)
     }
 
-    /// Rename transition: a new Hub emits `Commander.app` (`CFBundleName`/`CFBundleDisplayName`
-    /// `Commander`) while a not-yet-upgraded Hub still emits `Conn GPUI.app`. This Technician
-    /// signs both under the same `com.nckrtl.conn` / Team `9SVJ4SYB9B` policy and keeps the
-    /// received root, and still refuses every other top-level name or a stale visible name.
+    /// `Conn.app` (`dev.hardimpact.conn`) and the retained `Commander.app` (`com.nckrtl.conn`, also
+    /// under its older `Conn GPUI.app` name) each sign under their own ordered identity and keep
+    /// the received root. Every other top-level name, the other identity's root and a stale
+    /// visible name are refused.
     #[test]
-    fn signs_commander_app_and_legacy_conn_gpui_app_during_rename_transition() {
+    fn signs_conn_app_and_the_retained_commander_identity_only_under_their_own_ids() {
+        const CONN: &str = "dev.hardimpact.conn";
+        const COMMANDER: &str = "com.nckrtl.conn";
+        let oldest_root = orbit_proto::macos_signing::LEGACY_CONN_GPUI_BUNDLE_NAME;
         let cef_helper = fake_macho(b"conn-web-standalone-helper");
+        let zip = |root: &str, plist: &str| {
+            conn_gpui_zip_rooted(root, plist, true, &cef_helper, &cef_helper)
+        };
         let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
-
-        // (a) New Hub: `Commander.app` with the renamed visible name.
-        let (out, objects) = sign_commander_zip(conn_gpui_zip_rooted(
-            "Commander.app",
-            &plist,
-            true,
-            &cef_helper,
-            &cef_helper,
-        ));
-        let receipt: AppSignReceipt =
-            serde_json::from_value(out.expect("Commander.app must sign")).expect("receipt");
-        assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
-        assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
-        assert_eq!(receipt.team_id, TEST_TEAM_ID);
-        let uploaded = objects.out_bucket.borrow();
-        assert_eq!(
-            zip_top_level_roots(uploaded.get("sign-out-0000001").expect("uploaded")),
-            BTreeSet::from(["Commander.app".to_owned()])
+        let named = |plist: &str, name: &str| {
+            ["CFBundleName", "CFBundleDisplayName"]
+                .iter()
+                .fold(plist.to_owned(), |plist, key| {
+                    plist.replace(
+                        &format!("<key>{key}</key><string>Conn</string>"),
+                        &format!("<key>{key}</key><string>{name}</string>"),
+                    )
+                })
+        };
+        let retained = plist.replace(CONN, COMMANDER).replace(
+            "<key>CFBundleExecutable</key><string>conn</string>",
+            "<key>CFBundleExecutable</key><string>conn-app</string>",
         );
-        drop(uploaded);
+        let commander = named(&retained, "Commander");
+        let oldest = named(&retained, "Conn GPUI");
 
-        // (b) Legacy Hub (transition release only): `Conn GPUI.app` with either the pre-rename
-        // or the renamed visible name signs under the identical identity policy and keeps its root.
-        let legacy_root = orbit_proto::macos_signing::LEGACY_CONN_GPUI_BUNDLE_NAME;
-        let legacy_plist =
-            plist.replace("<string>Commander</string>", "<string>Conn GPUI</string>");
-        for (label, legacy_plist) in [("pre-rename name", &legacy_plist), ("renamed", &plist)] {
-            let (out, objects) = sign_commander_zip(conn_gpui_zip_rooted(
-                legacy_root,
-                legacy_plist,
-                true,
-                &cef_helper,
-                &cef_helper,
-            ));
-            let receipt: AppSignReceipt =
-                serde_json::from_value(out.unwrap_or_else(|err| {
-                    panic!("legacy {legacy_root} ({label}) must sign: {err:?}")
-                }))
-                .expect("receipt");
-            assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
+        for (id, root, plist) in [
+            (CONN, "Conn.app", &plist),
+            (COMMANDER, "Commander.app", &commander),
+            (COMMANDER, oldest_root, &oldest),
+            (COMMANDER, oldest_root, &commander),
+        ] {
+            let (out, objects) = sign_desktop_zip(id, zip(root, plist));
+            let receipt: AppSignReceipt = serde_json::from_value(
+                out.unwrap_or_else(|err| panic!("{root} must sign: {err:?}")),
+            )
+            .expect("receipt");
+            assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
+            assert_eq!(receipt.bundle_id, id);
             assert_eq!(receipt.team_id, TEST_TEAM_ID);
             let uploaded = objects.out_bucket.borrow();
             assert_eq!(
                 zip_top_level_roots(uploaded.get("sign-out-0000001").expect("uploaded")),
-                BTreeSet::from([legacy_root.to_owned()])
+                BTreeSet::from([root.to_owned()])
             );
         }
 
         // Every other top-level name is still refused before signing.
-        for bad_root in [
-            "Commander Dev.app",
-            "commander.app",
-            "Conn.app",
-            "Conn Server.app",
-            "Conn GPUI Dev.app",
+        for (id, plist, bad_root) in [
+            (CONN, &plist, "Conn Dev.app"),
+            (CONN, &plist, "conn.app"),
+            (CONN, &plist, "Commander.app"),
+            (CONN, &plist, oldest_root),
+            (CONN, &plist, "Conn Server.app"),
+            (COMMANDER, &commander, "Conn.app"),
+            (COMMANDER, &commander, "Commander Dev.app"),
         ] {
-            let (out, objects) = sign_commander_zip(conn_gpui_zip_rooted(
-                bad_root,
-                &plist,
-                true,
-                &cef_helper,
-                &cef_helper,
-            ));
+            let (out, objects) = sign_desktop_zip(id, zip(bad_root, plist));
             let err = out.expect_err(bad_root);
             assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "{bad_root}");
             assert!(objects.out_bucket.borrow().is_empty(), "{bad_root}");
         }
 
-        // `Commander.app` must carry the renamed visible name: stale or missing names are refused.
+        // `Conn.app` must carry its own visible name: stale or missing names are refused.
+        let stale = named(&plist, "Commander");
         let missing_display = plist.replace(
-            "\n  <key>CFBundleDisplayName</key><string>Commander</string>",
+            "\n  <key>CFBundleDisplayName</key><string>Conn</string>",
             "",
         );
         assert_ne!(missing_display, plist);
         for (label, bad_plist) in [
-            ("stale Conn GPUI CFBundleName", &legacy_plist),
+            ("stale Commander CFBundleName", &stale),
             ("missing CFBundleDisplayName", &missing_display),
         ] {
-            let (out, objects) = sign_commander_zip(conn_gpui_zip_rooted(
-                "Commander.app",
-                bad_plist,
-                true,
-                &cef_helper,
-                &cef_helper,
-            ));
+            let (out, objects) = sign_desktop_zip(CONN, zip("Conn.app", bad_plist));
             let err = out.expect_err(label);
             assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}");
             assert!(objects.out_bucket.borrow().is_empty(), "{label}");
         }
 
         // A mixed archive with members under both roots is refused.
-        let mut mixed = conn_gpui_zip_rooted(legacy_root, &plist, true, &cef_helper, &cef_helper);
+        let mut mixed = zip("Conn.app", &plist);
         {
             let mut writer = ZipWriter::new_append(Cursor::new(&mut mixed)).expect("append");
             writer
@@ -8083,15 +8077,16 @@ mod tests {
             writer.write_all(b"x").unwrap();
             writer.finish().unwrap();
         }
-        let (out, objects) = sign_commander_zip(mixed);
+        let (out, objects) = sign_desktop_zip(CONN, mixed);
         assert_eq!(
             out.expect_err("mixed roots").code(),
             error_code::ARCHIVE_INVALID
         );
         assert!(objects.out_bucket.borrow().is_empty());
 
-        // The legacy name is Commander-only: Station never accepts it.
-        assert!(!ApprovedBundle::Station.accepts_bundle_name(legacy_root));
+        // The desktop names are the desktop app's alone: Station never accepts them.
+        assert!(!ApprovedBundle::Station.accepts_bundle_name("Conn.app"));
+        assert!(!ApprovedBundle::Station.accepts_bundle_name(oldest_root));
     }
 
     #[test]
@@ -8293,64 +8288,64 @@ mod tests {
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
         assert!(objects.out_bucket.borrow().is_empty());
 
-        // 4. Rejects embedded Chromium Embedded Framework.framework inside Commander.app.
+        // 4. Rejects embedded Chromium Embedded Framework.framework inside Conn.app.
         let app_exe = fake_macho(b"conn-app-bin");
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
         let db_exe = fake_macho(b"conn-database-helper-bin");
         let valid_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
         let embedded_fw_zip = build_zip(&[
             ZipFixtureEntry {
-                path: "Commander.app/",
+                path: "Conn.app/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/",
+                path: "Conn.app/Contents/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/",
+                path: "Conn.app/Contents/MacOS/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/Frameworks/",
+                path: "Conn.app/Contents/Frameworks/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/Frameworks/Chromium Embedded Framework.framework/",
+                path: "Conn.app/Contents/Frameworks/Chromium Embedded Framework.framework/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/Info.plist",
+                path: "Conn.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
                 data: valid_plist.as_bytes(),
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-app",
+                path: "Conn.app/Contents/MacOS/conn",
                 unix_mode: 0o100_755,
                 data: &app_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-browser-panel",
+                path: "Conn.app/Contents/MacOS/conn-browser-panel",
                 unix_mode: 0o100_755,
                 data: &browser_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-database-helper",
+                path: "Conn.app/Contents/MacOS/conn-database-helper",
                 unix_mode: 0o100_755,
                 data: &db_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-cef-helper",
+                path: "Conn.app/Contents/MacOS/conn-cef-helper",
                 unix_mode: 0o100_755,
                 data: &cef_helper_bin,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-cef-renderer",
+                path: "Conn.app/Contents/MacOS/conn-cef-renderer",
                 unix_mode: 0o100_755,
                 data: &cef_helper_bin,
             },
@@ -8415,9 +8410,9 @@ mod tests {
                 "conn-cef-helper given allow-jit",
             ),
             (
-                "Commander.app",
+                "Conn.app",
                 "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>",
-                "outer Commander.app given allow-jit",
+                "outer Conn.app given allow-jit",
             ),
         ] {
             let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
@@ -8435,7 +8430,8 @@ mod tests {
 
     #[derive(Default)]
     struct NestedCefHostFixture {
-        harmonized: bool,
+        /// Builds the retained `Commander.app` identity instead of `Conn.app`.
+        retained: bool,
         /// Also ships the flat `Contents/MacOS/conn-cef-{helper,renderer}` (a mixed layout).
         mixed_flat_cef: bool,
         /// Omits `conn-cef-host` from the nested host bundle.
@@ -8450,19 +8446,29 @@ mod tests {
         panel_service_in_host: bool,
     }
 
-    /// Builds a Commander ZIP in the nested `Contents/Helpers/Commander CEF Host.app` layout.
+    /// Builds a Commander ZIP in the nested `Contents/Helpers/Conn CEF Host.app` layout.
     fn conn_gpui_nested_cef_host_zip(fixture: &NestedCefHostFixture) -> Vec<u8> {
-        let (name, executable, id) = if fixture.harmonized {
-            ("Conn", "conn", "dev.hardimpact.conn")
-        } else {
+        let (name, executable, id) = if fixture.retained {
             ("Commander", "conn-app", "com.nckrtl.conn")
+        } else {
+            ("Conn", "conn", "dev.hardimpact.conn")
         };
         let root = format!("{name}.app");
         let host = format!("{root}/Contents/Helpers/{name} CEF Host.app");
         let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
-            .replace("Commander", name)
-            .replace("com.nckrtl.conn", id)
-            .replace("conn-app", executable);
+            .replace(
+                "CFBundleName</key><string>Conn",
+                &format!("CFBundleName</key><string>{name}"),
+            )
+            .replace(
+                "CFBundleDisplayName</key><string>Conn",
+                &format!("CFBundleDisplayName</key><string>{name}"),
+            )
+            .replace("dev.hardimpact.conn", id)
+            .replace(
+                "CFBundleExecutable</key><string>conn",
+                &format!("CFBundleExecutable</key><string>{executable}"),
+            );
         let host_plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -8470,7 +8476,7 @@ mod tests {
 <dict>
   <key>CFBundleExecutable</key><string>conn-cef-host</string>
   <key>CFBundleIdentifier</key><string>{}</string>
-  <key>CFBundleName</key><string>Commander CEF Host</string>
+  <key>CFBundleName</key><string>Conn CEF Host</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSUIElement</key><true/>
 </dict>
@@ -8602,39 +8608,46 @@ mod tests {
                 &[signed("Conn Server.app", id)]
             );
         }
-        for host_identifier in [None, Some("com.nckrtl.conn.cef-host")] {
-            let zip = conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
-                harmonized: true,
-                host_identifier,
-                ..Default::default()
-            });
-            let mut params = order_json(
-                ApprovedBundle::ConnGpui,
-                COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
-                &zip,
-            );
-            params["expected_bundle_id"] = "dev.hardimpact.conn".into();
-            let runner = FakeRunner::new();
-            let result = run(
-                &mini_root_host(),
-                &FakeObjects::with_input("sign-in-00000001", zip),
-                &runner,
-                &params,
-            );
-            if host_identifier.is_some() {
-                assert!(result.is_err());
-                assert!(runner.signed_order.borrow().is_empty());
-            } else {
-                assert_eq!(result.unwrap()["bundle_id"], "dev.hardimpact.conn");
-                let signed_order = runner.signed_order.borrow();
-                assert!(
-                    signed_order
-                        .contains(&signed("Conn CEF Host.app", "dev.hardimpact.conn.cef-host"))
+        // Both desktop identities sign their own nested host, and neither the other's.
+        for (retained, id, foreign) in [
+            (false, "dev.hardimpact.conn", "com.nckrtl.conn.cef-host"),
+            (true, "com.nckrtl.conn", "dev.hardimpact.conn.cef-host"),
+        ] {
+            for host_identifier in [None, Some(foreign)] {
+                let zip = conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                    retained,
+                    host_identifier,
+                    ..Default::default()
+                });
+                let mut params = order_json(
+                    ApprovedBundle::ConnGpui,
+                    COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+                    &zip,
                 );
+                params["expected_bundle_id"] = id.into();
+                let runner = FakeRunner::new();
+                let result = run(
+                    &mini_root_host(),
+                    &FakeObjects::with_input("sign-in-00000001", zip),
+                    &runner,
+                    &params,
+                );
+                if host_identifier.is_some() {
+                    assert!(result.is_err());
+                    assert!(runner.signed_order.borrow().is_empty());
+                    continue;
+                }
+                assert_eq!(result.unwrap()["bundle_id"], id);
+                let signed_order = runner.signed_order.borrow();
+                let host = if retained { "Commander" } else { "Conn" };
+                assert!(signed_order.contains(&signed(
+                    &format!("{host} CEF Host.app"),
+                    &format!("{id}.cef-host")
+                )));
                 assert!(
                     signed_order
                         .iter()
-                        .all(|(_, id)| id.starts_with("dev.hardimpact.conn"))
+                        .all(|(_, signed)| signed.starts_with(id))
                 );
             }
         }
@@ -8659,37 +8672,37 @@ mod tests {
         assert_eq!(receipt.signed_helpers, nested_helpers);
 
         // Strict inside-out order: outer flat helpers, then the CEF helpers inside the host, then
-        // the sealed host bundle (`conn-cef-host` is its main executable), then Commander.app.
+        // the sealed host bundle (`conn-cef-host` is its main executable), then Conn.app.
         assert_eq!(
             *runner.signed_order.borrow(),
             vec![
                 (
                     "conn-browser-panel".to_owned(),
-                    "com.nckrtl.conn.browser-panel".to_owned(),
+                    "dev.hardimpact.conn.browser-panel".to_owned(),
                 ),
                 (
                     "conn-database-helper".to_owned(),
-                    "com.nckrtl.conn.database-helper".to_owned(),
+                    "dev.hardimpact.conn.database-helper".to_owned(),
                 ),
                 (
                     "conn-cef-helper".to_owned(),
-                    "com.nckrtl.conn.cef-helper".to_owned(),
+                    "dev.hardimpact.conn.cef-helper".to_owned(),
                 ),
                 (
                     "conn-cef-renderer".to_owned(),
-                    "com.nckrtl.conn.cef-renderer".to_owned(),
+                    "dev.hardimpact.conn.cef-renderer".to_owned(),
                 ),
                 (
-                    "Commander CEF Host.app".to_owned(),
-                    "com.nckrtl.conn.cef-host".to_owned(),
+                    "Conn CEF Host.app".to_owned(),
+                    "dev.hardimpact.conn.cef-host".to_owned(),
                 ),
-                ("Commander.app".to_owned(), "com.nckrtl.conn".to_owned()),
+                ("Conn.app".to_owned(), "dev.hardimpact.conn".to_owned()),
             ]
         );
         let ents = runner.signed_entitlements.borrow();
-        assert!(ents.get("Commander CEF Host.app").unwrap().is_none());
+        assert!(ents.get("Conn CEF Host.app").unwrap().is_none());
         assert!(ents.get("conn-cef-helper").unwrap().is_none());
-        assert!(ents.get("Commander.app").unwrap().is_none());
+        assert!(ents.get("Conn.app").unwrap().is_none());
         verify_allow_jit_only_entitlements(
             ents.get("conn-cef-renderer")
                 .unwrap()
@@ -8702,7 +8715,7 @@ mod tests {
         // allow-jit leaked onto the nested host is refused after signing.
         let mut leak = BTreeMap::new();
         leak.insert(
-            "Commander CEF Host.app".to_owned(),
+            "Conn CEF Host.app".to_owned(),
             "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>".to_owned(),
         );
         let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
@@ -8755,7 +8768,7 @@ mod tests {
             (
                 "wrong nested host identifier",
                 conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
-                    host_identifier: Some("com.nckrtl.conn"),
+                    host_identifier: Some("dev.hardimpact.conn"),
                     ..Default::default()
                 }),
                 nested_helpers.clone(),
@@ -8819,21 +8832,27 @@ mod tests {
             ..Default::default()
         });
         let flat_order = vec![
-            signed("conn-browser-panel", "com.nckrtl.conn.browser-panel"),
-            signed("conn-database-helper", "com.nckrtl.conn.database-helper"),
-            signed("conn-cef-helper", "com.nckrtl.conn.cef-helper"),
-            signed("conn-cef-renderer", "com.nckrtl.conn.cef-renderer"),
-            signed("conn-panel-service", "com.nckrtl.conn.panel-service"),
-            signed("Commander.app", "com.nckrtl.conn"),
+            signed("conn-browser-panel", "dev.hardimpact.conn.browser-panel"),
+            signed(
+                "conn-database-helper",
+                "dev.hardimpact.conn.database-helper",
+            ),
+            signed("conn-cef-helper", "dev.hardimpact.conn.cef-helper"),
+            signed("conn-cef-renderer", "dev.hardimpact.conn.cef-renderer"),
+            signed("conn-panel-service", "dev.hardimpact.conn.panel-service"),
+            signed("Conn.app", "dev.hardimpact.conn"),
         ];
         let nested_order = vec![
-            signed("conn-browser-panel", "com.nckrtl.conn.browser-panel"),
-            signed("conn-database-helper", "com.nckrtl.conn.database-helper"),
-            signed("conn-panel-service", "com.nckrtl.conn.panel-service"),
-            signed("conn-cef-helper", "com.nckrtl.conn.cef-helper"),
-            signed("conn-cef-renderer", "com.nckrtl.conn.cef-renderer"),
-            signed("Commander CEF Host.app", "com.nckrtl.conn.cef-host"),
-            signed("Commander.app", "com.nckrtl.conn"),
+            signed("conn-browser-panel", "dev.hardimpact.conn.browser-panel"),
+            signed(
+                "conn-database-helper",
+                "dev.hardimpact.conn.database-helper",
+            ),
+            signed("conn-panel-service", "dev.hardimpact.conn.panel-service"),
+            signed("conn-cef-helper", "dev.hardimpact.conn.cef-helper"),
+            signed("conn-cef-renderer", "dev.hardimpact.conn.cef-renderer"),
+            signed("Conn CEF Host.app", "dev.hardimpact.conn.cef-host"),
+            signed("Conn.app", "dev.hardimpact.conn"),
         ];
         for (label, zip, layout, expected_order) in [
             (
@@ -8874,7 +8893,7 @@ mod tests {
                 ents.get("conn-panel-service").unwrap().is_none(),
                 "{label}: conn-panel-service is signed with zero entitlements"
             );
-            assert!(ents.get("Commander.app").unwrap().is_none(), "{label}");
+            assert!(ents.get("Conn.app").unwrap().is_none(), "{label}");
             drop(ents);
 
             // allow-jit leaked onto the panel service is refused after signing.
@@ -10944,69 +10963,69 @@ mod tests {
         let db_exe = fake_macho(b"conn-database-helper-bin");
         let gpui_missing_icns = build_zip(&[
             ZipFixtureEntry {
-                path: "Commander.app/Contents/Info.plist",
+                path: "Conn.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
                 data: good_gpui_plist.as_bytes(),
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-app",
+                path: "Conn.app/Contents/MacOS/conn",
                 unix_mode: 0o100_755,
                 data: &app_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-browser-panel",
+                path: "Conn.app/Contents/MacOS/conn-browser-panel",
                 unix_mode: 0o100_755,
                 data: &browser_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-database-helper",
+                path: "Conn.app/Contents/MacOS/conn-database-helper",
                 unix_mode: 0o100_755,
                 data: &db_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-cef-helper",
+                path: "Conn.app/Contents/MacOS/conn-cef-helper",
                 unix_mode: 0o100_755,
                 data: &cef,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-cef-renderer",
+                path: "Conn.app/Contents/MacOS/conn-cef-renderer",
                 unix_mode: 0o100_755,
                 data: &cef,
             },
         ]);
         let gpui_empty_icns = build_zip(&[
             ZipFixtureEntry {
-                path: "Commander.app/Contents/Info.plist",
+                path: "Conn.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
                 data: good_gpui_plist.as_bytes(),
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-app",
+                path: "Conn.app/Contents/MacOS/conn",
                 unix_mode: 0o100_755,
                 data: &app_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-browser-panel",
+                path: "Conn.app/Contents/MacOS/conn-browser-panel",
                 unix_mode: 0o100_755,
                 data: &browser_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-database-helper",
+                path: "Conn.app/Contents/MacOS/conn-database-helper",
                 unix_mode: 0o100_755,
                 data: &db_exe,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-cef-helper",
+                path: "Conn.app/Contents/MacOS/conn-cef-helper",
                 unix_mode: 0o100_755,
                 data: &cef,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/MacOS/conn-cef-renderer",
+                path: "Conn.app/Contents/MacOS/conn-cef-renderer",
                 unix_mode: 0o100_755,
                 data: &cef,
             },
             ZipFixtureEntry {
-                path: "Commander.app/Contents/Resources/Conn.icns",
+                path: "Conn.app/Contents/Resources/Conn.icns",
                 unix_mode: 0o100_644,
                 data: &[],
             },

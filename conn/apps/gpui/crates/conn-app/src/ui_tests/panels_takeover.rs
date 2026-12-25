@@ -756,9 +756,11 @@ fn entry_routes_reach_mission_control_and_the_registered_pull_request_panel(
         ]),
     );
 
-    // A chat task card opens the task in Mission Control. A page that has not reported its tools
+    // A task link (`orbit://task/<id>`) opens the task in Mission Control, as a chat card does. A page that has not reported its tools
     // by the time the wait ends gets `orbit_inspect`.
-    cx.update(|cx| app.update(cx, |app, cx| app.open_task_in_panel(42, cx)));
+    assert!(
+        cx.update(|cx| { app.update(cx, |app, cx| app.handle_deep_link("orbit://task/42", cx)) })
+    );
     render_frames(cx, window);
     let mission_control =
         shown_host(cx, &app, MISSION_CONTROL_ADDON_ID).expect("Mission Control page");
