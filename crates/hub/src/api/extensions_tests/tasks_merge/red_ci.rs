@@ -1749,10 +1749,15 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "on"})).await.0,
+            StatusCode::OK
+        );
         managed_draft(task, HEAD, DraftReview::Received).await;
         {
             let mut gh = github.lock().unwrap();
             gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
             gh.actions = vec![failure("lint")];
             gh.logs.insert("lint", Ok("transient flake".into()));
         }
