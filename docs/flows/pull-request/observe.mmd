@@ -24,6 +24,7 @@ sequenceDiagram
     Note over G: Wait out the pull request's 5-second window<br/>all its hints become one read
     %%> Window:
     %%> - the first hint opens it and later hints do not extend it
+    %%> - finds its projects by repository ID, and by name for a project that never synced
     %%> - a hint that arrives after the read started opens the next one, so the last event is never lost
   else Hub startup or 10-minute safety tick
     T-)G: Reconcile all tracked GitHub App projects<br/>hints never delay or restart the tick
@@ -44,7 +45,7 @@ sequenceDiagram
   else rate limited (403 · 429)
     GH--xG: Rate limit or Retry-After
     G->>D: Mark source rate_limited until reset<br/>existing projection kept as stale
-    Note over G: Pause the project & hold its unfinished work<br/>first page, closed page, and hinted reads alike
+    Note over G: Pause the project & hold its unfinished work<br/>installation lookup, token mint, first page, closed page, and hinted reads alike
   else authorized
     G->>GH: Viewer-free GraphQL read<br/>OrbitInstallationPrSummary · OrbitInstallationPrListPage
     GH-->>G: Authoritative PR summaries, check rollups & counts by state

@@ -53,13 +53,22 @@ struct Queued {
     work: Work,
 }
 
+/// A webhook hint for one pull request.
+#[derive(Debug)]
+struct Hint {
+    /// The end of its window.
+    due: Instant,
+    /// The repository as `owner/name`. It finds a Project that never synced, which no repository ID names yet.
+    repository: String,
+}
+
 #[derive(Debug, Default)]
 struct Queue {
     full_all: bool,
     /// Refreshes a caller asked for, due at once, and work a rate limit holds back until its retry time.
     projects: BTreeMap<i64, Queued>,
-    /// Webhook hints by repository ID and PR number, each with the end of its window.
-    prs: BTreeMap<(i64, i64), Instant>,
+    /// Webhook hints by repository ID and PR number.
+    prs: BTreeMap<(i64, i64), Hint>,
     /// Webhook hints by repository ID and head commit, each with the end of its window.
     heads: BTreeMap<(i64, String), Instant>,
 }
@@ -83,7 +92,7 @@ impl Queue {
         self.projects
             .values()
             .map(|queued| queued.due)
-            .chain(self.prs.values().copied())
+            .chain(self.prs.values().map(|hint| hint.due))
             .chain(self.heads.values().copied())
             .min()
     }
@@ -163,12 +172,15 @@ impl PrObserver {
         self.wake.notify_one();
     }
 
-    /// Enqueues a non-blocking webhook hint for one PR by GitHub numeric repository ID & PR number.
-    pub fn hint_pr(&self, repository_id: i64, number: i64) {
+    /// Enqueues a non-blocking webhook hint for one PR by GitHub repository (numeric ID and `owner/name`) & PR number.
+    pub fn hint_pr(&self, repository_id: i64, repository: &str, number: i64) {
         self.queue()
             .prs
             .entry((repository_id, number))
-            .or_insert_with(|| Instant::now() + HINT_WINDOW);
+            .or_insert_with(|| Hint {
+                due: Instant::now() + HINT_WINDOW,
+                repository: repository.to_owned(),
+            });
         self.wake.notify_one();
     }
 
@@ -266,6 +278,7 @@ impl PrObserver {
     /// Takes the due work out of the queue, with webhook hints resolved to Projects and PR numbers. A hint that arrives
     /// after this opens a new window, so the last one always gets a read that starts after it.
     async fn take_due(&self, now: Instant) -> (bool, BTreeMap<i64, Work>) {
+        let mut names = BTreeMap::new();
         let (full_all, mut work, mut numbers, heads) = {
             let mut queue = self.queue();
             let full_all = std::mem::take(&mut queue.full_all);
@@ -276,8 +289,11 @@ impl PrObserver {
                 .collect();
             let numbers: BTreeSet<(i64, i64)> = queue
                 .prs
-                .extract_if(.., |_, due| *due <= now)
-                .map(|(pr, _)| pr)
+                .extract_if(.., |_, hint| hint.due <= now)
+                .map(|(pr, hint)| {
+                    names.insert(pr.0, hint.repository);
+                    pr
+                })
                 .collect();
             let heads: Vec<(i64, String)> = queue
                 .heads
@@ -315,18 +331,30 @@ impl PrObserver {
             }
         }
 
-        match store::list_sources().await {
-            Ok(sources) => {
-                for (repository_id, number) in numbers {
-                    for source in sources.iter().filter(|s| s.repository_id == repository_id) {
-                        work.entry(source.project_id)
-                            .or_default()
-                            .numbers
-                            .insert(number);
-                    }
+        let sources = store::list_sources().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "pr observer could not list sources");
+            Vec::new()
+        });
+        let mut projects: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+        for source in sources {
+            projects
+                .entry(source.repository_id)
+                .or_default()
+                .insert(source.project_id);
+        }
+        // A Project whose first sync did not get through has no source, but its hints must outlast its pause.
+        for (repository_id, name) in names {
+            match projects::github_app_projects(&format!("github.com/{name}")).await {
+                Ok(ids) => projects.entry(repository_id).or_default().extend(ids),
+                Err(error) => {
+                    tracing::warn!(repository_id, %error, "pr observer could not find a hinted Project");
                 }
             }
-            Err(error) => tracing::warn!(%error, "pr observer could not list sources"),
+        }
+        for (repository_id, number) in numbers {
+            for project_id in projects.get(&repository_id).into_iter().flatten() {
+                work.entry(*project_id).or_default().numbers.insert(number);
+            }
         }
         (full_all, work)
     }

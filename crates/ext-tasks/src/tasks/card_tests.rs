@@ -440,10 +440,16 @@ async fn a_pull_request_names_the_task_that_published_it(_app: Application) {
         project: 1,
         url: format!("https://github.com/acme/shop/pull/{pull}"),
     };
-    let named = crate::merged::PullRequests
-        .published_by((1..=5).map(wanted).collect())
-        .await
-        .unwrap();
+    let read = async || {
+        crate::merged::PullRequests
+            .published_by((1..=5).map(wanted).collect())
+            .await
+            .unwrap()
+    };
+    // The extension is off.
+    assert_eq!(read().await, vec![None; 5]);
+    run("INSERT INTO extension_switches (slug, enabled_at) VALUES ('tasks', 't')").await;
+    let named = read().await;
     let first = named[0].as_ref().unwrap();
     let card = show(tasks[1]).await.unwrap();
     assert_eq!((first.id, first.number), (tasks[1], 2));

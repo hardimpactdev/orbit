@@ -116,7 +116,8 @@ fn add_tokens(tokens: &mut Option<u64>, usage: Option<&str>) {
     }
 }
 
-/// [`orbit_extension::task_pull_requests::TaskPullRequests::published_by`], with the tokens [`load`] sums, in one query.
+/// [`orbit_extension::task_pull_requests::TaskPullRequests::published_by`], with the tokens [`load`] sums. The extension's
+/// switch is part of the one query.
 pub(crate) async fn published_by(pulls: &[PullRequestRef]) -> Result<Vec<Option<PublishingTask>>> {
     let mut tasks = vec![None; pulls.len()];
     if pulls.is_empty() {
@@ -134,6 +135,7 @@ pub(crate) async fn published_by(pulls: &[PullRequestRef]) -> Result<Vec<Option<
              SELECT t.id AS task_id, t.project_id, lower(json_extract(l.pull_request, '$.url')) AS url
              FROM task_publications l JOIN tasks t ON t.id = l.task_id
              WHERE t.number IS NOT NULL AND t.project_id IN (SELECT project_id FROM wanted)
+                   AND EXISTS (SELECT 1 FROM extension_switches WHERE slug = ?2)
          ), published AS (
              SELECT w.place, max(l.task_id) AS task_id
              FROM wanted w JOIN links l ON l.project_id = w.project_id AND l.url = w.url
@@ -147,6 +149,7 @@ pub(crate) async fn published_by(pulls: &[PullRequestRef]) -> Result<Vec<Option<
          LEFT JOIN task_agent_conversations c ON c.agent_id = a.id",
     )?
     .bind(&wanted)
+    .bind(crate::SLUG)
     .select()
     .await?;
     for row in rows {

@@ -21,8 +21,8 @@ async fn run(statement: &'static str, project: i64) {
         .unwrap();
 }
 
-async fn list(s: &TestState, limit: usize) -> Vec<Value> {
-    let path = format!("/api/v1/pull-requests?limit={limit}");
+async fn list(s: &TestState, query: &str) -> Vec<Value> {
+    let path = format!("/api/v1/pull-requests?{query}");
     let (status, body) = call(s, Method::GET, &path, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"]["entries"].as_array().unwrap().clone()
@@ -68,16 +68,23 @@ async fn the_list_names_tasks_in_one_read_and_works_without_the_extension(app: A
     };
 
     // The Activity log records only the first of repeated reads.
-    list(&s, 1).await;
+    list(&s, "limit=1").await;
     queries();
-    let one = list(&s, 1).await;
+    let one = list(&s, "limit=1").await;
     let few = queries();
-    let page = list(&s, ROWS).await;
+    let page = list(&s, "limit=100").await;
     let many = queries();
     assert_eq!((one.len(), page.len()), (1, ROWS));
     assert_eq!(few, many);
-    let of_tasks = many.iter().filter(|sql| sql.contains("task_publications"));
-    assert_eq!(of_tasks.count(), 1);
+    // An empty page asks nothing of Tasks. Whatever else a full page runs is the whole cost of naming its tasks.
+    assert_eq!(list(&s, "limit=100&q=nothing").await.len(), 0);
+    let mut extra = many;
+    for sql in queries() {
+        let at = extra.iter().position(|other| *other == sql).unwrap();
+        extra.remove(at);
+    }
+    assert_eq!(extra.len(), 1, "{extra:?}");
+    assert!(extra[0].contains("task_publications"));
 
     let (_, shown) = call(
         &s,
@@ -98,7 +105,7 @@ async fn the_list_names_tasks_in_one_read_and_works_without_the_extension(app: A
     assert_eq!(body["data"]["entry"]["task"], expected);
 
     crate::db::extensions::set("tasks", false).await.unwrap();
-    let page = list(&s, ROWS).await;
+    let page = list(&s, "limit=100").await;
     assert_eq!(page.len(), ROWS);
     assert!(page.iter().all(|entry| entry.get("task").is_none()));
 }

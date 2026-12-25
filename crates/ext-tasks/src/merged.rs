@@ -95,12 +95,7 @@ impl TaskPullRequests for PullRequests {
         &self,
         pulls: Vec<PullRequestRef>,
     ) -> BoxFuture<'_, HostResult<Vec<Option<PublishingTask>>>> {
-        Box::pin(async move {
-            if !host().await?.extension_enabled(SLUG).await? {
-                return Ok(vec![None; pulls.len()]);
-            }
-            Ok(store::card::published_by(&pulls).await?)
-        })
+        Box::pin(async move { Ok(store::card::published_by(&pulls).await?) })
     }
 }
 

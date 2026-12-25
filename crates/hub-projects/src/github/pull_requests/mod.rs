@@ -24,7 +24,10 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::read_cache::{Permission, ReadCache};
-use super::{BODY_LIMIT, GitHubError, Repository, request_with_accept, send_bounded, send_checked};
+use super::{
+    BODY_LIMIT, GitHubError, Repository, TokenError, request_with_accept, send_bounded,
+    send_checked,
+};
 use crate::db::pull_requests::UpsertPullRequest;
 
 /// Raw unified diff response cap (8 MiB, matching Conn's `GitHubRest`).
@@ -157,10 +160,12 @@ async fn read_token(
             .await
         {
             Ok(pair) => return Ok(pair),
-            Err(GitHubError::NotInstalled) => match permission {
+            Err(TokenError::Failed(GitHubError::NotInstalled)) => match permission {
                 Permission::PullRequestDetail => Permission::PullRequests,
-                Permission::PullRequests => Permission::PullRequestsMinimal,
-                _ => return Err(map_token_error(GitHubError::NotInstalled)),
+                Permission::PullRequests | Permission::PullRequestContents => {
+                    Permission::PullRequestsMinimal
+                }
+                _ => return Err(map_token_error(GitHubError::NotInstalled.into())),
             },
             Err(err) => return Err(map_token_error(err)),
         };
@@ -175,7 +180,11 @@ async fn read_token(
     }
 }
 
-fn map_token_error(error: GitHubError) -> PrReadError {
+fn map_token_error(error: TokenError) -> PrReadError {
+    let error = match error {
+        TokenError::RateLimited(retry_at) => return PrReadError::RateLimited(Some(retry_at)),
+        TokenError::Failed(error) => error,
+    };
     match error {
         GitHubError::Missing | GitHubError::Key => {
             PrReadError::NotAuthorized("GitHub App is not configured.")
@@ -271,10 +280,10 @@ async fn execute_graphql(
     operation: GraphQlOperation,
     variables: Value,
 ) -> Result<GraphQlAnswer, PrReadError> {
-    let permission = if operation == installation::PULL_REQUEST_DETAIL {
-        Permission::PullRequestDetail
-    } else {
-        Permission::PullRequests
+    let permission = match operation {
+        installation::PULL_REQUEST_DETAIL => Permission::PullRequestDetail,
+        installation::PULL_REQUEST_ACTIVITY => Permission::PullRequestContents,
+        _ => Permission::PullRequests,
     };
     let (token, installation_id) = read_token(read_cache, api, repository, permission).await?;
     let body = json!({
@@ -1196,7 +1205,13 @@ pub async fn fetch_pr_diff(
         return Ok(hit);
     }
 
-    let (token, _) = read_token(read_cache, api, repository, Permission::PullRequests).await?;
+    // One commit's files hang under the commit, a pull request's own files under the pull request.
+    let permission = if commit.is_some() {
+        Permission::PullRequestContents
+    } else {
+        Permission::PullRequestsMinimal
+    };
+    let (token, _) = read_token(read_cache, api, repository, permission).await?;
     let pr_path = format!(
         "/repos/{}/{}/pulls/{number}",
         repository.owner, repository.name
@@ -1306,8 +1321,10 @@ pub async fn fetch_pr_file_contents(
             "old_path and new_path are required.".into(),
         ));
     }
-    let (token, _) =
-        read_token(read_cache, api, repository, Permission::PullRequestContents).await?;
+    let (token, _) = read_cache
+        .token_with_installation(api, repository, Permission::PullRequestContents)
+        .await
+        .map_err(map_token_error)?;
 
     let pr_path = format!(
         "/repos/{}/{}/pulls/{number}",

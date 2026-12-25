@@ -43,6 +43,10 @@ pub(super) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
     let Some(repo_id) = payload.pointer("/repository/id").and_then(Value::as_i64) else {
         return;
     };
+    let repository = payload
+        .pointer("/repository/full_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
 
     match event {
         "pull_request"
@@ -55,7 +59,7 @@ pub(super) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                 .and_then(Value::as_i64)
                 .filter(|n| *n >= 1)
             {
-                observer.hint_pr(repo_id, number);
+                observer.hint_pr(repo_id, repository, number);
             }
         }
         "issue_comment" => {
@@ -67,7 +71,7 @@ pub(super) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                     .and_then(Value::as_i64)
                     .filter(|n| *n >= 1)
             {
-                observer.hint_pr(repo_id, number);
+                observer.hint_pr(repo_id, repository, number);
             }
         }
         "check_run" | "check_suite" => {
@@ -94,7 +98,7 @@ pub(super) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                     if let Some(number) =
                         pr.get("number").and_then(Value::as_i64).filter(|n| *n >= 1)
                     {
-                        observer.hint_pr(repo_id, number);
+                        observer.hint_pr(repo_id, repository, number);
                         matched = true;
                     }
                 }
@@ -139,7 +143,7 @@ mod tests {
         ] {
             let observer = PrObserver::default();
             let body = json!({
-                "action": action, "repository": {"id": 5},
+                "action": action, "repository": {"id": 5, "full_name": "acme/shop"},
                 "check_run": {"conclusion": conclusion, "pull_requests": [{"number": 7}]}
             });
             hint(&observer, "check_run", body.to_string().as_bytes());

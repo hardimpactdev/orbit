@@ -16,7 +16,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
-use super::{Credentials, GitHubError, Repository, ok_json, request, send};
+use super::{
+    Credentials, GitHubError, Repository, TokenError, ok_json, request, send, send_for_token,
+};
 use crate::db;
 
 /// What a token may do on its repository.
@@ -162,7 +164,7 @@ pub async fn repository_token(
     let credentials = Credentials::stored().await?;
     let jwt = credentials.jwt()?;
     let (id, installation) = installation(api, repository, &jwt).await?;
-    mint(api, repository, &jwt, id, wanted(access, &installation)).await
+    Ok(mint(api, repository, &jwt, id, wanted(access, &installation)).await?)
 }
 
 /// Reuse or mint a repository-scoped token for an on-demand Gateway caller.
@@ -276,8 +278,8 @@ pub(super) async fn mint(
     jwt: &str,
     id: i64,
     wanted: BTreeMap<String, String>,
-) -> Result<Token, GitHubError> {
-    let response = send(
+) -> Result<Token, TokenError> {
+    let response = send_for_token(
         request(
             client::reqwest::Method::POST,
             api,
@@ -289,7 +291,7 @@ pub(super) async fn mint(
     .await?;
     // The installation covers only some repositories, and not this one.
     if response.status() == 422 {
-        return Err(GitHubError::NotInstalled);
+        return Err(GitHubError::NotInstalled.into());
     }
     let (token, expires_at) =
         checked(&ok_json(&response)?, &wanted, Utc::now()).ok_or(GitHubError::Unavailable)?;

@@ -17,7 +17,9 @@ use crate::db::{
     pull_requests::{self as store, ListFilter, SourceState},
 };
 use crate::github::Repository;
-use crate::github::pull_requests::{DetailCache, fetch_pr_detail};
+use crate::github::pull_requests::{
+    DetailCache, DiffParams, fetch_pr_activity, fetch_pr_detail, fetch_pr_diff,
+};
 use crate::github::read_cache::ReadCache;
 
 const API: &str = "https://api.github.com";
@@ -32,6 +34,12 @@ enum Read {
     Pull(i64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenStep {
+    Lookup,
+    Mint,
+}
+
 /// `client/app`, a private repository with open pull requests #1 and #2.
 struct GitHub {
     reads: Vec<(Instant, Read)>,
@@ -44,6 +52,8 @@ struct GitHub {
     runs: BTreeMap<&'static str, i64>,
     /// The next such read answers with a rate limit of five minutes.
     limit: Option<Read>,
+    /// The next such step to a token answers with a rate limit of five minutes.
+    limit_token: Option<TokenStep>,
     /// Every GraphQL read answers with this status and message.
     refuse: Option<(u16, &'static str)>,
 }
@@ -55,7 +65,26 @@ fn lock(github: &Shared) -> MutexGuard<'_, GitHub> {
 }
 
 impl GitHub {
+    /// The rate limit set for `step`, once.
+    fn limited(&mut self, step: TokenStep) -> Option<FakeResponse> {
+        self.limit_token.take_if(|limited| *limited == step)?;
+        Some(
+            FakeResponse::default()
+                .status(429)
+                .header("retry-after", "300")
+                .json(json!({"message": "API rate limit exceeded"})),
+        )
+    }
+
+    fn installation(&mut self) -> FakeResponse {
+        self.limited(TokenStep::Lookup)
+            .unwrap_or_else(|| FakeResponse::default().json(json!({"id": 42})))
+    }
+
     fn mint(&mut self, body: Value) -> FakeResponse {
+        if let Some(limited) = self.limited(TokenStep::Mint) {
+            return limited;
+        }
         let wanted = body["permissions"].clone();
         self.mints.push(body);
         let wanted_names = wanted.as_object().unwrap();
@@ -192,14 +221,27 @@ impl Loop {
             state: "PENDING",
             runs: BTreeMap::from([("SUCCESS", 4), ("IN_PROGRESS", 3)]),
             limit: None,
+            limit_token: None,
             refuse: None,
         }));
-        let (mints, reads) = (Arc::clone(&github), Arc::clone(&github));
+        let (lookups, mints, reads) = (
+            Arc::clone(&github),
+            Arc::clone(&github),
+            Arc::clone(&github),
+        );
         let json = |req: &Request| serde_json::from_slice::<Value>(req.body()).unwrap();
         let http = client::fake()
             .with(
                 "api.github.com/repos/client/app/installation",
-                json!({"id": 42}),
+                move |_: &Request| lock(&lookups).installation(),
+            )
+            .with(
+                "api.github.com/repos/client/app/pulls/1",
+                FakeResponse::default().body("diff --git a/a b/a"),
+            )
+            .with(
+                "api.github.com/repos/client/app/commits/*",
+                json!({"files": []}),
             )
             .with(
                 "api.github.com/app/installations/42/access_tokens",
@@ -211,10 +253,13 @@ impl Loop {
             })
             .prevent_stray_requests();
         let (base, started) = (Utc::now(), Instant::now());
+        let clock = Arc::new(move || base + TimeDelta::from_std(started.elapsed()).unwrap());
+        // The shared client holds requests back until a limit's retry time, so it lives on the same clock.
+        orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .set_clock(clock.clone());
         Self {
-            observer: PrObserver::new(Arc::new(move || {
-                base + TimeDelta::from_std(started.elapsed()).unwrap()
-            })),
+            observer: PrObserver::new(clock),
             cache: ReadCache::default(),
             tick: started,
             published: 0,
@@ -297,7 +342,7 @@ async fn list_summary_and_detail_reads_see_a_private_repositorys_checks(_app: Ap
 
     lock(&run.github).runs = BTreeMap::from([("SUCCESS", 7)]);
     lock(&run.github).state = "SUCCESS";
-    run.observer.hint_pr(REPOSITORY, 1);
+    run.observer.hint_pr(REPOSITORY, "client/app", 1);
     run.run(MINUTE).await;
     assert_eq!(run.reads(), [Read::Pull(1)]);
     assert_eq!(run.checks().await, known("passing", 7, 7));
@@ -343,13 +388,13 @@ async fn a_rollup_github_cannot_resolve_keeps_the_checks_of_its_head_commit(_app
     // The installation no longer grants `contents`: the reads go on without the checks.
     lock(&run.github).grants.retain(|name| *name != "contents");
     run.cache.clear();
-    run.observer.hint_pr(REPOSITORY, 1);
+    run.observer.hint_pr(REPOSITORY, "client/app", 1);
     run.run(2 * PERIOD).with_subscriber(logs.clone()).await;
     assert_eq!(run.checks().await, known("pending", 4, 7));
     assert_eq!(run.published, 0);
 
     lock(&run.github).head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    run.observer.hint_pr(REPOSITORY, 1);
+    run.observer.hint_pr(REPOSITORY, "client/app", 1);
     run.run(MINUTE).with_subscriber(logs.clone()).await;
     assert_eq!(run.checks().await, (None, None));
     assert_eq!((run.published, run.rows().await), (1, 2));
@@ -372,7 +417,7 @@ async fn staggered_check_events_share_reads_and_end_on_the_final_counts(_app: Ap
     for done in 1..=20 {
         lock(&run.github).runs = BTreeMap::from([("SUCCESS", done), ("IN_PROGRESS", 20 - done)]);
         run.observer.hint_head(REPOSITORY, head);
-        run.observer.hint_pr(REPOSITORY, 1);
+        run.observer.hint_pr(REPOSITORY, "client/app", 1);
         run.run(Duration::from_secs(1)).await;
     }
     run.run(MINUTE).await;
@@ -386,7 +431,7 @@ async fn staggered_check_events_share_reads_and_end_on_the_final_counts(_app: Ap
     run.published = 0;
     lock(&run.github).runs = BTreeMap::from([("SUCCESS", 20), ("QUEUED", 1)]);
     for _ in 0..2 {
-        run.observer.hint_pr(REPOSITORY, 1);
+        run.observer.hint_pr(REPOSITORY, "client/app", 1);
         run.run(MINUTE).await;
         assert_eq!(run.published, 1);
     }
@@ -397,7 +442,7 @@ async fn staggered_check_events_share_reads_and_end_on_the_final_counts(_app: Ap
 async fn the_safety_sync_keeps_its_period_under_constant_hints(_app: Application) {
     let mut run = Loop::start().await;
     for _ in 0..31 {
-        run.observer.hint_pr(REPOSITORY, 1);
+        run.observer.hint_pr(REPOSITORY, "client/app", 1);
         run.run(MINUTE).await;
     }
     let github = lock(&run.github);
@@ -441,7 +486,7 @@ async fn holds_hinted_work(limited: Read, resumed: &[Read]) {
     if limited != Read::Closed {
         run.run(MINUTE).await;
         run.reads();
-        run.observer.hint_pr(REPOSITORY, 1);
+        run.observer.hint_pr(REPOSITORY, "client/app", 1);
     }
     lock(&run.github).limit = Some(limited.clone());
     run.run(MINUTE).await;
@@ -450,8 +495,8 @@ async fn holds_hinted_work(limited: Read, resumed: &[Read]) {
     assert_eq!(run.rows().await, 2);
 
     lock(&run.github).runs = BTreeMap::from([("SUCCESS", 7)]);
-    run.observer.hint_pr(REPOSITORY, 1);
-    run.observer.hint_pr(REPOSITORY, 2);
+    run.observer.hint_pr(REPOSITORY, "client/app", 1);
+    run.observer.hint_pr(REPOSITORY, "client/app", 2);
     run.run(2 * MINUTE).await;
     assert_eq!(run.reads(), []);
     run.run(3 * MINUTE).await;
@@ -470,13 +515,125 @@ async fn a_limited_hinted_read_holds_the_hinted_work(_app: Application) {
     holds_hinted_work(Read::Pull(1), &[Read::Pull(1), Read::Pull(2)]).await;
 }
 
+/// #99 is on neither recovery page, so only its own hint can lead to it.
+#[laravel::test(app = crate::app::testing)]
+async fn a_hint_for_a_project_that_never_synced_outlasts_its_pause(_app: Application) {
+    let mut run = Loop::start().await;
+    lock(&run.github).limit = Some(Read::Open);
+    run.run(MINUTE).await;
+    assert!(store::list_sources().await.unwrap().is_empty());
+    run.observer.hint_pr(REPOSITORY, "Client/App", 99);
+    // Another repository the App is installed on belongs to no Project.
+    run.observer.hint_pr(902, "client/other", 5);
+    run.run(3 * MINUTE).await;
+    assert_eq!(run.reads(), [Read::Open]);
+    run.run(2 * MINUTE).await;
+    assert_eq!(run.reads(), [Read::Open, Read::Closed, Read::Pull(99)]);
+    assert_eq!(run.rows().await, 3);
+}
+
+/// The first token of a start, limited at `step`. No webhook helps the recovery.
+async fn recovers_a_limited_start(step: TokenStep) {
+    let mut run = Loop::start().await;
+    lock(&run.github).limit_token = Some(step);
+    run.run(4 * MINUTE).await;
+    assert_eq!(run.reads(), []);
+    run.run(2 * MINUTE).await;
+    assert_eq!(run.reads(), [Read::Open, Read::Closed]);
+    assert_eq!(run.rows().await, 2);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_limited_installation_lookup_at_startup_recovers(_app: Application) {
+    recovers_a_limited_start(TokenStep::Lookup).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_limited_mint_at_startup_recovers(_app: Application) {
+    recovers_a_limited_start(TokenStep::Mint).await;
+}
+
+/// The hint that meets the expired token after 45 minutes, limited at `step`.
+async fn recovers_a_limited_renewal(step: TokenStep) {
+    let mut run = Loop::start().await;
+    run.run(46 * MINUTE).await;
+    run.reads();
+    assert_eq!(lock(&run.github).mints.len(), 1);
+    lock(&run.github).limit_token = Some(step);
+    run.observer.hint_pr(REPOSITORY, "client/app", 99);
+    run.run(MINUTE).await;
+    assert_eq!(lock(&run.github).limit_token, None);
+    assert!(run.paused().await);
+    assert_eq!(run.rows().await, 2);
+    run.run(3 * MINUTE).await;
+    assert_eq!(run.reads(), []);
+    run.run(3 * MINUTE).await;
+    assert_eq!(run.reads(), [Read::Open, Read::Closed, Read::Pull(99)]);
+    assert!(!run.paused().await);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_limited_installation_lookup_at_renewal_keeps_the_hint(_app: Application) {
+    recovers_a_limited_renewal(TokenStep::Lookup).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_limited_mint_at_renewal_keeps_the_hint(_app: Application) {
+    recovers_a_limited_renewal(TokenStep::Mint).await;
+}
+
+/// No read without a check rollup asks for the rollup's permissions.
+#[laravel::test(app = crate::app::testing)]
+async fn diff_and_activity_reads_ask_only_for_what_they_read(_app: Application) {
+    let run = Loop::start().await;
+    let repository = Repository::parse("client/app").unwrap();
+    let diff = async |commit| {
+        let params = DiffParams {
+            project_id: run.project,
+            number: 1,
+            commit,
+            cursor: None,
+        };
+        fetch_pr_diff(
+            &ReadCache::default(),
+            &DetailCache::default(),
+            API,
+            &repository,
+            params,
+        )
+        .await
+        .unwrap();
+    };
+    diff(None).await;
+    diff(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).await;
+    fetch_pr_activity(
+        &ReadCache::default(),
+        &DetailCache::default(),
+        API,
+        run.project,
+        &repository,
+        1,
+    )
+    .await
+    .unwrap();
+    let with_commits = json!({"repositories": ["app"], "permissions": {"pull_requests": "read", "contents": "read"}});
+    assert_eq!(
+        lock(&run.github).mints,
+        [
+            json!({"repositories": ["app"], "permissions": {"pull_requests": "read"}}),
+            with_commits.clone(),
+            with_commits,
+        ]
+    );
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn a_secondary_limit_without_a_header_keeps_the_rows(_app: Application) {
     let mut run = Loop::start().await;
     run.run(MINUTE).await;
     // A secondary limit without a header looks like a refusal by its status alone.
     lock(&run.github).refuse = Some((403, "You have exceeded a secondary rate limit."));
-    run.observer.hint_pr(REPOSITORY, 1);
+    run.observer.hint_pr(REPOSITORY, "client/app", 1);
     run.run(Duration::from_secs(30)).await;
     assert!(run.paused().await);
     assert_eq!(run.rows().await, 2);
@@ -488,7 +645,7 @@ async fn a_refused_token_removes_the_projects_rows(_app: Application) {
     run.run(MINUTE).await;
     run.published = 0;
     lock(&run.github).refuse = Some((401, "Bad credentials"));
-    run.observer.hint_pr(REPOSITORY, 1);
+    run.observer.hint_pr(REPOSITORY, "client/app", 1);
     run.run(MINUTE).await;
     assert_eq!((run.rows().await, run.published), (0, 1));
     assert!(store::list_sources().await.unwrap().is_empty());
