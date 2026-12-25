@@ -54,7 +54,10 @@ the script in a scratch tree.
 
 `dev-hot.sh` and `dev-daily.sh` both own `/Applications/Conn Dev.app`, so run one at a time.
 Both used to install at `/Applications/Conn.app`. Orbit refuses to install the release app over such
-a leftover development bundle: move it away once.
+a leftover development bundle: quit it and move it away once. It also writes the same drafts and
+session files. Opening `Conn Dev.app` (or `dev-daily.sh --run`) while it runs brings it to the front
+and ends, so one app keeps the files; the old app has no such check, so do not open it beside
+`Conn Dev.app`.
 `dev-hot.sh` builds into the installed bundle through its link and replaces the daily build in
 place. Run `dev-daily.sh` again afterwards to put the daily build back.
 

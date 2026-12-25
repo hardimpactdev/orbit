@@ -80,6 +80,8 @@ use app_sign::{
     parse_top_level_plist_values, verify_signature_details, verify_team_signature_details,
 };
 
+/// Process name of a running Conn (release or daily: both use the same state files).
+const CONN_EXECUTABLE: &str = "conn";
 /// Fixed system tool path for non-destructive running-process detection on macOS.
 const PGREP_PATH: &str = "/usr/bin/pgrep";
 
@@ -1495,6 +1497,13 @@ async fn execute_install(
                 }));
             }
 
+            refuse_rollback_while_conn_runs(
+                &pre_env,
+                &pre_order,
+                &pre_live_path,
+                pre_verifier.as_ref(),
+            )?;
+
             // Refuse symlinked or non-directory destination path before downloading anything.
             if let Ok(meta) = fs::symlink_metadata(&pre_live_path)
                 && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
@@ -1715,6 +1724,8 @@ async fn execute_install(
                 )
             })?;
         }
+        // Again right before the swap: Conn may have been opened during the download.
+        refuse_rollback_while_conn_runs(&post_env, &post_order, &live_app_path, verifier.as_ref())?;
         let retired_app_path = managed_retired_app_path(
             &post_env,
             &dest_dir,
@@ -1883,6 +1894,33 @@ fn managed_retired_app_path(
             ))
         .then(|| (path, bundle_id.clone()))
     })
+}
+
+/// Refuses to put `Commander.app` where it is not the installed app while Conn runs.
+///
+/// Both keep drafts and session in the same files and save them whole, so one of them must be gone
+/// before the other starts. Conn sees to that itself when it is opened; a Commander released before
+/// the rename knows nothing of Conn. The rollback therefore waits, and a later attempt installs it.
+fn refuse_rollback_while_conn_runs(
+    env: &InstallEnv,
+    order: &AppInstallOrder,
+    live_app_path: &Path,
+    verifier: &dyn BundleVerifier,
+) -> Result<(), ActionError> {
+    if order.expected_bundle_id != app_forwarder::COMMANDER_BUNDLE_ID {
+        return Ok(());
+    }
+    let commander_installed = is_real_directory(live_app_path)
+        && !app_forwarder::is_forwarder(live_app_path)
+        && read_installed_record(&env.receipt_path(order.app.clone()))
+            .is_some_and(|record| Path::new(&record.install_path) == live_app_path);
+    if commander_installed || !verifier.is_app_running(&[CONN_EXECUTABLE.to_owned()]) {
+        return Ok(());
+    }
+    Err(ActionError::coded(
+        error_code::APP_RUNNING,
+        "Conn is running; quit it so Commander.app can take its place",
+    ))
 }
 
 /// Removes the forwarders earlier installs left ([`app_forwarder`]) once Commander no longer runs,
@@ -5159,6 +5197,29 @@ mod tests {
         }
     }
 
+    /// Fetches like the fetcher it wraps, while the app under test is opened.
+    struct OpensAppDuringFetch<'t>(&'t LocalHttpTestFetcher, Arc<FakeVerifier>);
+
+    impl ArchiveFetcher for OpensAppDuringFetch<'_> {
+        fn fetch<'a>(
+            &'a self,
+            download_url: &'a str,
+            dest: &'a Path,
+            expected_bytes: u64,
+            expected_sha256: &'a str,
+            controls: &'a RunControls,
+        ) -> FetchFuture<'a> {
+            self.1.running.store(true, Ordering::SeqCst);
+            self.0.fetch(
+                download_url,
+                dest,
+                expected_bytes,
+                expected_sha256,
+                controls,
+            )
+        }
+    }
+
     #[derive(Clone)]
     struct FakeLaunchdJob {
         print_before: String,
@@ -5171,6 +5232,8 @@ mod tests {
         fail_live_verify_after_swap: AtomicBool,
         live_app_path: PathBuf,
         running: AtomicBool,
+        /// With `running`, the only process name that runs; any name when unset.
+        running_only: Mutex<Option<&'static str>>,
         bad_team_id: AtomicBool,
         bundle_id_override: Mutex<Option<String>>,
         custom_identifiers: Mutex<BTreeMap<String, String>>,
@@ -5196,6 +5259,7 @@ mod tests {
                 fail_live_verify_after_swap: AtomicBool::new(false),
                 live_app_path,
                 running: AtomicBool::new(false),
+                running_only: Mutex::new(None),
                 bad_team_id: AtomicBool::new(false),
                 bundle_id_override: Mutex::new(None),
                 custom_identifiers: Mutex::new(BTreeMap::new()),
@@ -5331,8 +5395,13 @@ mod tests {
             Ok(details)
         }
 
-        fn is_app_running(&self, _executable_names: &[String]) -> bool {
+        fn is_app_running(&self, executable_names: &[String]) -> bool {
             self.running.load(Ordering::SeqCst)
+                && self
+                    .running_only
+                    .lock()
+                    .unwrap()
+                    .is_none_or(|only| executable_names.iter().any(|name| name == only))
         }
 
         fn launchctl_print(
@@ -8460,9 +8529,10 @@ mod tests {
     }
 
     /// Rolling back past the rename retires the managed `Conn.app` the same way, so the two
-    /// desktop apps never stay installed side by side.
+    /// desktop apps never stay installed side by side. While Conn runs, before the order or from
+    /// some moment during its download, nothing changes; once it quit the same order installs.
     #[tokio::test]
-    async fn rolling_back_to_commander_app_retires_the_managed_conn_app() {
+    async fn rolling_back_to_commander_app_waits_for_conn_to_quit_then_retires_it() {
         let cef = sample_cef_binding();
         let (zip, sha) = build_commander_zip_rooted(
             LEGACY_APP,
@@ -8473,7 +8543,7 @@ mod tests {
             COMMANDER_NESTED_CEF_HOST_HELPERS,
         );
         let zip_len = zip.len() as u64;
-        let (fetcher, _requests, server) = serve_release_zips(vec![("/v1.zip", zip)]).await;
+        let (fetcher, requests, server) = serve_release_zips(vec![("/v1.zip", zip)]).await;
         let mut order = make_order("0.5.0", COMMIT_V1, zip_len, &sha, Some(cef), "v1.zip");
         order.expected_bundle_id = "com.nckrtl.conn".into();
         let params = serde_json::to_value(&order).unwrap();
@@ -8483,7 +8553,34 @@ mod tests {
         let conn_app = seed_managed_install(&env, "Conn.app", COMMIT_V2);
         let live_app = env.system_applications_dir.join(LEGACY_APP);
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
-        run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+        *verifier.running_only.lock().unwrap() = Some("conn");
+        let untouched = |case: &str| {
+            assert!(main_exec_text(&conn_app).contains(COMMIT_V2), "{case}");
+            assert!(!live_app.exists(), "{case}: Commander.app cannot be opened");
+            assert_eq!(read_record(&env).install_path, conn_app.to_str().unwrap());
+            let slots = env.rollback_app_root(ApprovedMacApp::Commander);
+            assert!(!slots.exists(), "{case}: nothing was retired");
+            assert!(hidden_siblings(&env.system_applications_dir).is_empty());
+        };
+        verifier.running.store(true, Ordering::SeqCst);
+        let controls = RunControls::default();
+        let err = run_with_deps(&env, &fetcher, verifier.clone(), &params, &controls)
+            .await
+            .expect_err("Conn runs");
+        assert_eq!(err.code(), error_code::APP_RUNNING);
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "before the download");
+        untouched("running");
+
+        verifier.running.store(false, Ordering::SeqCst);
+        let opens_conn = OpensAppDuringFetch(&fetcher, Arc::clone(&verifier));
+        let err = run_with_deps(&env, &opens_conn, verifier.clone(), &params, &controls)
+            .await
+            .expect_err("Conn was opened meanwhile");
+        assert_eq!(err.code(), error_code::APP_RUNNING);
+        untouched("opened during the download");
+
+        verifier.running.store(false, Ordering::SeqCst);
+        run_with_deps(&env, &fetcher, verifier.clone(), &params, &controls)
             .await
             .expect("rolls back to Commander.app");
         assert!(main_exec_text(&live_app).contains(COMMIT_V1));
@@ -8492,6 +8589,12 @@ mod tests {
         let slots = rollback_slots(&env);
         assert_eq!(slots.len(), 1);
         assert!(main_exec_text(&slots[0].join("Conn.app")).contains(COMMIT_V2));
+
+        // Commander is the installed app again: a process named `conn` no longer matters to it.
+        verifier.running.store(true, Ordering::SeqCst);
+        run_with_deps(&env, &fetcher, verifier, &params, &controls)
+            .await
+            .expect("the same order again");
         server.abort();
     }
 
@@ -8658,6 +8761,7 @@ mod tests {
         let commander = seed_managed_legacy_install(&env, COMMIT_V1);
         let conn = env.system_applications_dir.join("Conn.app");
         let verifier = Arc::new(FakeVerifier::new(conn.clone()));
+        *verifier.running_only.lock().unwrap() = Some(app_forwarder::COMMANDER_EXECUTABLE);
         let install = async |order: &AppInstallOrder, running: bool| {
             verifier.running.store(running, Ordering::SeqCst);
             run_with_deps(

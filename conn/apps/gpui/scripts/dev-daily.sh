@@ -426,6 +426,14 @@ trap - EXIT
 
 echo "dev-daily: installed $DEST (${GIT_SHA:-unknown commit})" >&2
 
+# The daily app from before the rename, installed as Conn.app: it writes the same drafts and session
+# files, and knows nothing of this app. This one, opened while that one runs, shows it and ends
+# (`commander_transition.rs`); the other way round only moving it away helps.
+OLD_DAILY="$DEST_PARENT/Conn.app"
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$OLD_DAILY/Contents/Info.plist" 2>/dev/null || true)" == "com.nckrtl.conn.dev" ]]; then
+  echo "dev-daily: warning: $OLD_DAILY is the old daily app and uses the same drafts; quit it and move it away" >&2
+fi
+
 # Tells LaunchServices about the installed bundle and, when asked, makes it the default handler
 # of its URL schemes. The app is installed either way: a failure here only warns.
 register_url_schemes() {

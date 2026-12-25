@@ -317,11 +317,16 @@ impl Incoming {
     }
 }
 
-/// The new copy's command line: `prior` without any earlier handover flags, then this launch's.
+/// The new copy's command line: `prior` without any earlier handover flags or the Commander this
+/// process replaced, then this launch's.
 pub(crate) fn arguments(prior: impl IntoIterator<Item = String>, launch: &Launch) -> Vec<String> {
     let mut args = Vec::new();
     let mut prior = prior.into_iter();
     while let Some(arg) = prior.next() {
+        if arg == crate::commander_transition::UPDATE_FROM_FLAG {
+            prior.next();
+            continue;
+        }
         if arg.starts_with(FLAG_PREFIX) {
             if arg != PREWARM_FLAG && !arg.contains('=') {
                 prior.next();
@@ -1642,6 +1647,8 @@ mod tests {
     fn arguments_drop_earlier_handover_flags_and_append_this_launch() {
         let prior = strings(&[
             "--keep",
+            "--update-from",
+            "9",
             "--handover-from",
             "1",
             "--handover-nonce=aa",

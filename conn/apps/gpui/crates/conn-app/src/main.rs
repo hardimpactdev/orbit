@@ -224,7 +224,7 @@ fn main() {
     // before Orbit's silent `macos.app_install` swap can rename the running bundle on disk.
     let running_bundle = update_check::RunningBundle::detect_at_launch();
     if guest.is_none() {
-        // Before any state is read: a Commander from before the rename writes the same files.
+        // Before any state is read: the app from before the rename writes the same files.
         commander_transition::own_the_state();
     }
     if conn_client::perf::enabled()

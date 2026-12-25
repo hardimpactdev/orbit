@@ -95,6 +95,9 @@ pub mod error_code {
     /// Atomic swap into the target Applications folder, rollback restoration, or managed service
     /// restart handover failed.
     pub const SWAP_FAILED: &str = "macos_app_install.swap_failed";
+    /// Rolling `Conn.app` back to `Commander.app` waits until the running Conn quits: both write the
+    /// same drafts and session, and Commander cannot tell that Conn runs. Nothing was changed.
+    pub const APP_RUNNING: &str = "macos_app_install.app_running";
     /// Persisting local install receipt state failed.
     pub const STATE_FAILED: &str = "macos_app_install.state_failed";
 }

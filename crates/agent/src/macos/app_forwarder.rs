@@ -8,12 +8,13 @@
 //! - **Detection.** Its `Info.plist` carries the installed release's `OrbitSourceCommit`, so
 //!   Commander shows its update button.
 //! - **Click.** Commander opens the path with `--handover-from <pid>` and waits for a copy that
-//!   takes its window over. The forwarder opens `Conn.app`, which asks a running Commander to quit
-//!   before it reads any shared state (`commander_transition` in Conn).
+//!   takes its window over. The forwarder opens `Conn.app` with `--update-from <pid>`: only then
+//!   does Conn ask that Commander to quit (`commander_transition` in Conn).
 //! - **Pre-warm.** Commander also opens the path by itself, with `--handover-prewarm`. That is no
 //!   click: the forwarder exits and nothing happens.
-//! - **Restart.** Commander's own fallback once it exited, Finder or a Dock item open the path with
-//!   no handover arguments: the forwarder opens `Conn.app`.
+//! - **Plain open.** Finder, a Dock item, or Commander's own restart once it exited open the path
+//!   with no handover arguments: the forwarder opens `Conn.app` with none, and Conn shows a
+//!   Commander that still runs instead of replacing it.
 //!
 //! It is written only while Commander runs, names itself with its own bundle ID, and is removed by
 //! the next install that finds Commander gone.
@@ -33,13 +34,22 @@ pub(crate) const COMMANDER_EXECUTABLE: &str = "conn-app";
 const FORWARDER_BUNDLE_ID: &str = "dev.hardimpact.conn.commander-forwarder";
 const EXECUTABLE: &str = "conn-forwarder";
 
-/// Opens `Conn.app`, except for Commander's own pre-warm.
+/// Opens `Conn.app`, naming the Commander whose update was clicked; nothing for its pre-warm.
 const SCRIPT: &str = r#"#!/bin/sh
 # Written by Orbit when it replaced Commander.app with Conn.app: opens Conn.app instead.
-for arg in "$@"; do
-  [ "$arg" != "--handover-prewarm" ] || exit 0
+from=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --handover-prewarm) exit 0 ;;
+    --handover-from) from="${2-}" ;;
+  esac
+  shift
 done
-exec /usr/bin/open "$(dirname "$0")/../../../Conn.app"
+app="$(dirname "$0")/../../../Conn.app"
+case "$from" in
+  '' | *[!0-9]*) exec /usr/bin/open "$app" ;;
+esac
+exec /usr/bin/open "$app" --args --update-from "$from"
 "#;
 
 fn info_plist(source_commit: &str, release_version: &str) -> String {
@@ -160,15 +170,19 @@ mod tests {
         assert!(!is_forwarder(&tmp.path().join("Gone.app")));
     }
 
-    /// The script with `open` stubbed: a pre-warm does nothing, any other launch opens `Conn.app`.
+    /// The script with `open` stubbed: a plain open carries no update intent, Commander's click
+    /// names the Commander to replace, and a pre-warm does nothing.
     #[test]
-    fn the_script_opens_conn_for_every_launch_but_a_prewarm() {
+    fn the_script_tells_an_update_click_from_a_plain_open() {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("log");
         let open = tmp.path().join("open");
         fs::write(
             &open,
-            format!("#!/bin/sh\nbasename \"$1\" >> {}\n", log.display()),
+            format!(
+                "#!/bin/sh\napp=$(basename \"$1\"); shift; echo \"$app\" \"$@\" >> {}\n",
+                log.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
@@ -182,11 +196,14 @@ mod tests {
         .unwrap();
         for (args, opened) in [
             (&[][..], "Conn.app\n"),
+            (&["conn://thread/a"], "Conn.app\n"),
             (
-                &["--handover-from", "1", "--handover-nonce", "ab"],
-                "Conn.app\n",
+                &["--handover-from", "41", "--handover-nonce", "ab"],
+                "Conn.app --args --update-from 41\n",
             ),
-            (&["--handover-from", "1", "--handover-prewarm"], ""),
+            (&["--handover-from", "4;1"], "Conn.app\n"),
+            (&["--handover-from"], "Conn.app\n"),
+            (&["--handover-from", "41", "--handover-prewarm"], ""),
         ] {
             let _ = fs::remove_file(&log);
             let status = Command::new("/bin/sh")

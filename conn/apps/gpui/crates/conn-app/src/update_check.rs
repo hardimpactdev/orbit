@@ -40,6 +40,11 @@ const CONN_BUNDLE: (&str, &str) = ("Conn.app", "dev.hardimpact.conn");
 /// The same before the rename, honored only for the one-time upgrade.
 const COMMANDER_BUNDLE: (&str, &str) = ("Commander.app", "com.nckrtl.conn");
 
+/// `CFBundleIdentifier` of the daily development app (`Conn Dev.app`), and what it was before the
+/// rename, installed as `Conn.app`.
+const DAILY_BUNDLE_ID: &str = "dev.hardimpact.conn.dev";
+const OLD_DAILY_BUNDLE_ID: &str = "com.nckrtl.conn.dev";
+
 /// Version metadata parsed from `<bundle>.app/Contents/Info.plist`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BundleVersionInfo {
@@ -147,18 +152,26 @@ pub(crate) fn app_bundle_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
     Some(bundle_dir.to_path_buf())
 }
 
-/// Whether this process runs from the release app's bundle ([`CONN_BUNDLE`]'s identifier).
+/// The bundle ID the app this process runs as had before the rename: `None` outside the release
+/// and the daily bundle.
 #[must_use]
-pub(crate) fn runs_as_release() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| app_bundle_root_from_exe(&exe))
-        .and_then(|bundle| plist::Value::from_file(bundle.join("Contents").join("Info.plist")).ok())
-        .is_some_and(|info| {
-            info.as_dictionary()
-                .and_then(|dict| dict.get(PLIST_KEY_BUNDLE_IDENTIFIER)?.as_string())
-                == Some(CONN_BUNDLE.1)
-        })
+pub(crate) fn id_before_the_rename() -> Option<&'static str> {
+    let bundle = app_bundle_root_from_exe(&std::env::current_exe().ok()?)?;
+    id_before_the_rename_of(&bundle)
+}
+
+/// [`id_before_the_rename`] of the bundle at `bundle_dir`.
+fn id_before_the_rename_of(bundle_dir: &Path) -> Option<&'static str> {
+    let info = plist::Value::from_file(bundle_dir.join("Contents").join("Info.plist")).ok()?;
+    let id = info
+        .as_dictionary()?
+        .get(PLIST_KEY_BUNDLE_IDENTIFIER)?
+        .as_string()?;
+    if id == CONN_BUNDLE.1 {
+        Some(COMMANDER_BUNDLE.1)
+    } else {
+        (id == DAILY_BUNDLE_ID).then_some(OLD_DAILY_BUNDLE_ID)
+    }
 }
 
 /// Whether this process runs from a bundle that answers `conn-dev://` links and not `conn://`: the
@@ -603,6 +616,28 @@ mod tests {
             None,
             "dev bundle without commit SHA must return None"
         );
+    }
+
+    #[test]
+    fn release_and_daily_bundles_name_their_id_before_the_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (id, before) in [
+            ("dev.hardimpact.conn", Some("com.nckrtl.conn")),
+            ("dev.hardimpact.conn.dev", Some("com.nckrtl.conn.dev")),
+            ("com.nckrtl.conn", None),
+            ("com.example.conn", None),
+        ] {
+            let app = dir.path().join(format!("{id}.app"));
+            write_test_bundle(
+                &app,
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"#
+                ),
+            );
+            assert_eq!(id_before_the_rename_of(&app), before, "{id}");
+        }
+        assert_eq!(id_before_the_rename_of(&dir.path().join("Gone.app")), None);
     }
 
     #[test]
