@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The Gateway's one operation inventory: every Hub operation, joined from the sources that already own it.
 
-    python3 contracts/gateway_inventory.py check [--catalogue FILE] [--require-callers] [--root DIR] [--document FILE]
-    python3 contracts/gateway_inventory.py report [--catalogue FILE] [--json OUT|-] [...]
-    python3 contracts/gateway_inventory.py counts [--catalogue FILE] [...]
+    python3 contracts/hub_inventory.py check [--catalogue FILE] [--require-callers] [--root DIR] [--document FILE]
+    python3 contracts/hub_inventory.py report [--catalogue FILE] [--json OUT|-] [...]
+    python3 contracts/hub_inventory.py counts [--catalogue FILE] [...]
 
 No route is authored here. Each fact comes from its owner:
 
@@ -17,10 +17,10 @@ No route is authored here. Each fact comes from its owner:
   (defined in Rust, the Hub's own), Conn's
   `conn-hub-api/operations.txt` (generated) and the TypeScript bridge's allowlist;
 - Swamp evidence: `swamp/proof/*/*.cases.yaml`, read with the proof runner's own loader;
-- callers: `contracts/gateway-inventory/callers.py` (`validate(root, document)`), owned by the callers' inventory;
+- callers: `contracts/hub-inventory/callers.py` (`validate(root, document)`), owned by the callers' inventory;
 - the historical release 2214 list: `conn-hub-api/tests/release-2214.txt`, kept apart from active coverage.
 
-`contracts/gateway-inventory/inventory.json` holds only what has no other owner: the routes admitted without a
+`contracts/hub-inventory/inventory.json` holds only what has no other owner: the routes admitted without a
 peer, the non-API routes, the test probe switches, the parameter-name aliases, which fixture covers which
 operation and who retires each historical gap. Every entry there is checked against the sources above.
 
@@ -39,8 +39,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 API_CRATE = "conn/apps/server/crates/conn-hub-api"
-DATA = "contracts/gateway-inventory/inventory.json"
-CALLERS = "contracts/gateway-inventory/callers.py"
+DATA = "contracts/hub-inventory/inventory.json"
+CALLERS = "contracts/hub-inventory/callers.py"
 SHARED_OPERATIONS = "contracts/hub-shared-operations/src"
 HUB_OPERATIONS = "contracts/hub-operations/src"
 # Where each operation defined in Rust lives, and the owner the inventory names for it.
@@ -307,7 +307,7 @@ def load_callers(root: Path):
     path = root / CALLERS
     if not path.is_file():
         return None
-    spec = importlib.util.spec_from_file_location("gateway_inventory_callers", path)
+    spec = importlib.util.spec_from_file_location("hub_inventory_callers", path)
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)

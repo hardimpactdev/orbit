@@ -1,5 +1,5 @@
 //! The registered route catalogue, read from the real router of the test application, for the Gateway inventory
-//! (`contracts/gateway_inventory.py`). With `ORBIT_ROUTE_EXPORT=<file>` the test writes it there as JSON; without it,
+//! (`contracts/hub_inventory.py`). With `ORBIT_ROUTE_EXPORT=<file>` the test writes it there as JSON; without it,
 //! the test still checks what the export relies on. It changes no route: it reads `catalogue()`, the access scope
 //! `admit_caller` would pick, the idempotency table and, per route, the real router's answer to a request from an
 //! address that is no peer.

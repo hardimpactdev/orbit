@@ -3,7 +3,7 @@
 Each mutation edits a sparse temp copy (`callers.py files`) of the real sources, so the tests prove
 the scanner on today's code, not on a synthetic tree. Run from the repository root:
 
-    python3 -I contracts/gateway-inventory/test_callers.py
+    python3 -I contracts/hub-inventory/test_callers.py
 """
 
 from __future__ import annotations
@@ -148,7 +148,7 @@ BEACON_EXCLUDABLE = {(BEACON_CALLER, "PUT", "/api/v1/conn/me/beacon"): BEACON_OW
 THREAD_START = "conn/crates/conn-orbit/src/thread_start.rs"
 MODULE = "conn/apps/server/crates/conn-server/src/sleeper"
 OPERATIONS = "conn/apps/server/crates/conn-hub-api/operations.txt"
-INVENTORY = "contracts/gateway-inventory/inventory.json"
+INVENTORY = "contracts/hub-inventory/inventory.json"
 
 
 def problems(root: Path) -> list[str]:

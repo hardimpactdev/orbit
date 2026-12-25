@@ -361,15 +361,15 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += [
             Step("api-contract", "operations against docs/openapi.json", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "api-drift"]),
             # Linux only, as CI runs it (conn-checks.yml `api` on ubuntu): dev/cargo.sh, GNU sed -i, sha256sum.
-            Step("api-contract", "contracts/check-gateway-api.sh (served document to generated client, negatives)", ".",
-                 ["contracts/check-gateway-api.sh"], {"CARGO_INCREMENTAL": "0"},
-                 "" if IS_LINUX else "linux (contracts/check-gateway-api.sh, as CI's api job)", "platform"),
+            Step("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)", ".",
+                 ["contracts/check-hub-api.sh"], {"CARGO_INCREMENTAL": "0"},
+                 "" if IS_LINUX else "linux (contracts/check-hub-api.sh, as CI's api job)", "platform"),
         ]
     if sel.contracts:
         steps += cargo_group("contracts", "contracts", None, True)
         if not sel.gateway_api:
             # CI's contracts job runs the exporter's shape proofs; the full local
-            # check-gateway-api.sh (above) already runs them as its step 5g.
+            # check-hub-api.sh (above) already runs them as its step 5g.
             steps += [
                 Step("contracts", "fetch (check-shape.sh is offline)", "contracts", ["cargo", "fetch", "--locked"]),
                 Step("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)", "contracts",
@@ -417,13 +417,13 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         # CI's tooling step: the static inventory, the caller scan and the gate scripts' test names. No
         # build and no catalogue; the API steps above join the real router's.
         steps += [
-            Step("gateway-inventory", "callers", ".", [sys.executable, "-I", "contracts/gateway-inventory/callers.py", "check"]),
+            Step("gateway-inventory", "callers", ".", [sys.executable, "-I", "contracts/hub-inventory/callers.py", "check"]),
             Step("gateway-inventory", "inventory (no catalogue)", ".",
-                 [sys.executable, "-I", "contracts/gateway_inventory.py", "check", "--require-callers"]),
+                 [sys.executable, "-I", "contracts/hub_inventory.py", "check", "--require-callers"]),
             Step("gateway-inventory", "gate test names", ".", [sys.executable, "-I", "tools/ci-plan/gate_names.py", "check"]),
-            Step("gateway-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_gateway_inventory.py",
-                                                          "contracts/gateway-inventory/test_callers.py",
-                                                          "contracts/gateway-inventory/test_production_hub.py"]),
+            Step("gateway-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_hub_inventory.py",
+                                                          "contracts/hub-inventory/test_callers.py",
+                                                          "contracts/hub-inventory/test_production_hub.py"]),
         ]
     if sel.tooling:
         steps += [
@@ -795,7 +795,7 @@ def digest(rel: str) -> str:
 # suites, multi-target/release builds, and negative proofs run on Hosted Draft PR CI's parallel runners
 # (`rust` shards, `nats` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
 TASK_CHECK_DEFERRED = {
-    ("api-contract", "contracts/check-gateway-api.sh"),
+    ("api-contract", "contracts/check-hub-api.sh"),
     ("conn-server", "tools/check.sh --group flows"),
     ("conn-server", "cargo build-musl-release"),
 }
@@ -1114,11 +1114,11 @@ def shared_operation_ids() -> set[str]:
             for m in OPERATION_ID.findall(path.read_text())}
 
 
-INVENTORY = "contracts/gateway_inventory.py"
+INVENTORY = "contracts/hub_inventory.py"
 
 
 def load_inventory_module():
-    spec = importlib.util.spec_from_file_location("gateway_inventory", ROOT / INVENTORY)
+    spec = importlib.util.spec_from_file_location("hub_inventory", ROOT / INVENTORY)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -1129,7 +1129,7 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
 
     Generated and `contract` ids must be served, and `unsupported` ids must not be. Nothing pins the
     whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/hub-shared-operations (the Gateway answers
-    from it and the exporter writes it into the document), so its definition must name that id. contracts/check-gateway-api.sh proves the same
+    from it and the exporter writes it into the document), so its definition must name that id. contracts/check-hub-api.sh proves the same
     from the served bytes; the generator checks each contract's method and path."""
     api = ROOT / "conn/apps/server/crates/conn-hub-api"
     document = ROOT / "docs/openapi.json"
@@ -1168,7 +1168,7 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     problems += [f"contract but not served: {o}" for o in contract if o not in orbit]
     problems += [f"contract but not defined in {SHARED_OPERATIONS}: {o}" for o in contract if o not in defined]
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
-    # The joined inventory of every Gateway operation (contracts/gateway_inventory.py): counts here, the full JSON from
+    # The joined inventory of every Gateway operation (contracts/hub_inventory.py): counts here, the full JSON from
     # its `report`. Without a catalogue it checks the document against the registering source; with the one the
     # Gateway's route export test wrote, against the real router too.
     inventory = load_inventory_module()

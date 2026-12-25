@@ -1,6 +1,6 @@
 {
   "schema": "orbit-gateway-callers/1",
-  "about": "Every HTTP call Conn and Orbit's own clients make to the Orbit Gateway. contracts/gateway-inventory/callers.py scans `roots` and fails on a call no row covers, a row whose call is gone, a supported call the document does not serve, or a gap the document serves. Methods and paths of served routes come from docs/openapi.json; a row says where a call is and what it sends.",
+  "about": "Every HTTP call Conn and Orbit's own clients make to the Orbit Gateway. contracts/hub-inventory/callers.py scans `roots` and fails on a call no row covers, a row whose call is gone, a supported call the document does not serve, or a gap the document serves. Methods and paths of served routes come from docs/openapi.json; a row says where a call is and what it sends.",
   "roots": ["conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "conn/apps/gpui/panels", "conn/apps/ios", "conn/tools", "apps/macos/Sources", "crates/agent/src"],
   "ignored_files": [
     {"file": "conn/apps/server/crates/conn-hub-api/src/ops.rs", "reason": "generated operation definitions; callers use them through rows of their own"},

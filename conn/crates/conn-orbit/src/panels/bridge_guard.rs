@@ -59,7 +59,7 @@ pub struct HubCredentialEndpoint {
 /// has a credential field, under the Hub's own rule for secret answers
 /// (`crates/gateway/src/api/realtime.rs`, `exposes_secret`). The Hub serves each only over HTTP,
 /// never as an MCP tool. Conn Desktop's `api_send_guard_tests` checks this list against
-/// `docs/openapi.json`, which `contracts/gateway-inventory` checks against the Hub's route table.
+/// `docs/openapi.json`, which `contracts/hub-inventory` checks against the Hub's route table.
 pub const HUB_CREDENTIAL_ENDPOINTS: &[HubCredentialEndpoint] = &[
     // `crates/gateway/src/api/conn.rs`: the held Conn Server session, pending (202) or held (200).
     HubCredentialEndpoint {

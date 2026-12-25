@@ -4,7 +4,7 @@
     python3 -I tools/ci-plan/gate_names.py check    # every name defined once, in surfaces.GATE_TEST_FILES
     python3 -I tools/ci-plan/gate_names.py files    # the files that define them, as found now
 
-`contracts/check-gateway-api.sh` and `contracts/check-gateway-negative.sh` run tests by name (Orbit's
+`contracts/check-hub-api.sh` and `contracts/check-hub-negative.sh` run tests by name (Orbit's
 Gateway and Gateway core, the shared operations crate, conn-hub-api, conn-orbit and the iPhone
 app's Gateway mock) and edit source anchors in temp copies. A name that is renamed or removed makes
 the script fail, but only where it runs. This check is the cheap guard: it reads the scripts' own
@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script
 import surfaces  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS = ("contracts/check-gateway-api.sh", "contracts/check-gateway-negative.sh")
+SCRIPTS = ("contracts/check-hub-api.sh", "contracts/check-hub-negative.sh")
 GATEWAY_API = "conn/apps/server/crates/conn-hub-api"
 # The crates whose tests the scripts run by name. A name resolves in exactly one of them. The selector
 # reads the same list, so a `.rs` change below their src/ or tests/ runs this check.

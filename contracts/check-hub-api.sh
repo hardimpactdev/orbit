@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Proves Orbit's Gateway and Conn's Gateway clients agree on the document and the shared fixtures.
 #
-#   contracts/check-gateway-api.sh                 # every step below
-#   contracts/check-gateway-api.sh --no-negative --keep-routes FILE
+#   contracts/check-hub-api.sh                     # every step below
+#   contracts/check-hub-api.sh --no-negative --keep-routes FILE
 #                                                  # steps 0-4, keeping the router catalogue: hosted
 #                                                  # CI's API job, which then runs
-#                                                  # contracts/check-gateway-negative.sh --routes FILE (5j-5o)
+#                                                  # contracts/check-hub-negative.sh --routes FILE (5j-5o)
 #
 # 0. Export, offline, before any Gateway build: orbit-hub-openapi (contracts/hub-openapi)
 #    writes docs/openapi.json's derived slots from the Rust definitions in
@@ -27,8 +27,8 @@
 #    X-Orbit-OpenAPI-SHA256 header is their sha256. No consumer pins the whole document: Conn's
 #    generated src/ is checked against it in step 4, and the TypeScript bridge export, which holds
 #    only the operations a panel may call, in CI's panels lane (`monorepo/check.py typescript`).
-#    2b. Join: contracts/gateway_inventory.py joins that catalogue, the document, the authored
-#    inventory (contracts/gateway-inventory/) and Conn's real callers (callers.py, required): every
+#    2b. Join: contracts/hub_inventory.py joins that catalogue, the document, the authored
+#    inventory (contracts/hub-inventory/) and Conn's real callers (callers.py, required): every
 #    documented operation registered and every registered one documented or marked, each with its
 #    owner, access, audit, idempotency and MCP or HTTP-only status, and every Gateway call in
 #    Conn's sources a documented operation or an evidence-backed gap. Counts come from the tree.
@@ -85,7 +85,7 @@
 #       so the untouched fixture still decodes and only the schema check catches the drift.
 #    Each of b, d-f, h and i: a compile error, any other failing test or a missing diagnostic fails
 #    it.
-#    j-o. contracts/check-gateway-negative.sh on this run's catalogue: a required field omitted
+#    j-o. contracts/check-hub-negative.sh on this run's catalogue: a required field omitted
 #    from conn-me.json, a 200 for the wake's 202, a live route removed from a copy of the real
 #    catalogue, a new unserved call in a production client, the held session's field renamed at
 #    its Rust definition and carried through export and regeneration into the production read,
@@ -103,8 +103,8 @@
 # dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_GATEWAY_API_CARGO=<command>
 # overrides either.
 set -euo pipefail
-# shellcheck source=contracts/check-gateway-lib.sh
-. "$(dirname "${BASH_SOURCE[0]}")/check-gateway-lib.sh"
+# shellcheck source=contracts/check-hub-lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/check-hub-lib.sh"
 target="${CONN_GATEWAY_API_TARGET:-$repo/target/conn-gateway-api}"
 conn_target="${CONN_ROOT_TARGET:-$repo/target/conn-root}"
 contracts_target="${CONTRACTS_TARGET:-$repo/contracts/target}"
@@ -121,7 +121,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/check-gateway-api.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/check-hub-api.XXXXXX")
 trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
 gen() { # gen <crate dir> <target> [generator args...]
@@ -154,7 +154,7 @@ scrub() {
   python3 -I - "$@" <<'EOF'
 import json, sys
 src, out, names = sys.argv[1], sys.argv[2], sys.argv[3:]
-placeholder = {"x-check-gateway-api-scrubbed": True}
+placeholder = {"x-check-hub-api-scrubbed": True}
 doc = json.load(open(src))
 ops = 0
 for item in doc["paths"].values():
@@ -178,7 +178,7 @@ export_doc "$work/probe-base.json" --out "$work/probe.json" >"$work/export.log" 
 mapfile -t derived_schemas < <(python3 -I - "$work/probe.json" <<'EOF'
 import json, sys
 doc = json.load(open(sys.argv[1]))
-placeholder = {"x-check-gateway-api-scrubbed": True}
+placeholder = {"x-check-hub-api-scrubbed": True}
 for item in doc["paths"].values():
     assert placeholder not in item.values(), "a derived operation was not refilled"
 for name, schema in doc["components"]["schemas"].items():
@@ -199,7 +199,7 @@ fresh="$work/export-1.json"
 cmp -s "$fresh" "$work/export-2.json" || fail "two exporter runs from the source base wrote different bytes"
 if ! cmp -s "$fresh" "$repo/docs/openapi.json"; then
   export_doc "$repo/docs/openapi.json" --check || true
-  fail "docs/openapi.json is not the exporter's output: (cd contracts && cargo run --locked -p orbit-hub-openapi -- --write), then dev/regenerate-gateway-api-pins.sh"
+  fail "docs/openapi.json is not the exporter's output: (cd contracts && cargo run --locked -p orbit-hub-openapi -- --write), then dev/regenerate-hub-api-pins.sh"
 fi
 # Running it on its own output changes nothing.
 export_doc "$fresh" --check >>"$work/export.log" 2>&1 || { cat "$work/export.log"; fail "the export is not a fixed point"; }
@@ -261,9 +261,9 @@ done
 say "2b. join the router's catalogue, the document, the inventory and Conn's real callers"
 # Every documented operation is registered and every registered one is documented or marked, with
 # its access, audit and idempotency; every Gateway call in Conn's sources is a documented operation
-# or an evidence-backed gap (contracts/gateway-inventory/). The counts come from the tree, not from
+# or an evidence-backed gap (contracts/hub-inventory/). The counts come from the tree, not from
 # this script.
-python3 -I "$repo/contracts/gateway_inventory.py" check --catalogue "$routes" --require-callers \
+python3 -I "$repo/contracts/hub_inventory.py" check --catalogue "$routes" --require-callers \
   >"$work/inventory.log" 2>&1 || { cat "$work/inventory.log"; fail "the Gateway inventory does not join"; }
 sed 's/^/   /' "$work/inventory.log"
 
@@ -408,7 +408,7 @@ grep -qxF "ok 1 - $ios_name" "$work/ios-gateway.log" && grep -qx '# pass 1' "$wo
 echo "   ok  $ios_name"
 
 [ "$negative" = 1 ] || {
-  say "negative proofs skipped (--no-negative): 5j-5o run on their own with contracts/check-gateway-negative.sh --routes <--keep-routes FILE>"
+  say "negative proofs skipped (--no-negative): 5j-5o run on their own with contracts/check-hub-negative.sh --routes <--keep-routes FILE>"
   say "gateway API contract checks passed"
   exit 0
 }
@@ -659,7 +659,7 @@ fi
 exactly_failed 5i "$work/5i.log" published_conn_me_schema_matches_the_rust_wire_type \
   'CONTRACT ConnMe.profile.settings_version: published as string, Rust takes another type'
 
-say "5j-5o. the real catalogue and Conn's real callers (contracts/check-gateway-negative.sh)"
-"$repo/contracts/check-gateway-negative.sh" --routes "$routes"
+say "5j-5o. the real catalogue and Conn's real callers (contracts/check-hub-negative.sh)"
+"$repo/contracts/check-hub-negative.sh" --routes "$routes"
 
 say "gateway API contract checks passed"

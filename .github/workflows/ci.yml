@@ -880,10 +880,10 @@ jobs:
         if: needs.plan.outputs.gateway_inventory == 'true'
         run: |
           set -o pipefail
-          python3 -I contracts/gateway-inventory/callers.py check
-          python3 -I contracts/gateway_inventory.py check --require-callers | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I contracts/hub-inventory/callers.py check
+          python3 -I contracts/hub_inventory.py check --require-callers | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -I tools/ci-plan/gate_names.py check | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py contracts/gateway-inventory/test_production_hub.py
+          python3 -m unittest contracts/test_hub_inventory.py contracts/hub-inventory/test_callers.py contracts/hub-inventory/test_production_hub.py
 
   conn-gpui:
     name: Conn core and GPUI

@@ -192,7 +192,7 @@ class SelectorTests(unittest.TestCase):
                                  or narrow.gateway_api or narrow.full, docs)
 
     def test_schema_edges(self):
-        for path in ("contracts/conn-me.json", "contracts/conn-session.json", "contracts/check-gateway-api.sh"):
+        for path in ("contracts/conn-me.json", "contracts/conn-session.json", "contracts/check-hub-api.sh"):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertTrue(result.gateway_api)
@@ -367,12 +367,12 @@ class SelectorTests(unittest.TestCase):
     def test_the_gateway_inventory_and_its_gate_run_on_their_inputs_and_stay_light(self):
         # The inventory's own tools and data, and the gate scripts: the API job (the join of the real
         # catalogue, negative proofs l and m) and the light inventory. Their prose: nothing.
-        for path in ("contracts/gateway_inventory.py", "contracts/test_gateway_inventory.py",
-                     "contracts/gateway-inventory/inventory.json", "contracts/gateway-inventory/callers.json",
-                     "contracts/gateway-inventory/callers.py", "contracts/gateway-inventory/test_callers.py",
-                     "contracts/gateway-inventory/test_production_hub.py",
-                     "contracts/gateway-inventory/new_helper.py", "contracts/check-gateway-api.sh",
-                     "contracts/check-gateway-negative.sh", "contracts/check-gateway-lib.sh",
+        for path in ("contracts/hub_inventory.py", "contracts/test_hub_inventory.py",
+                     "contracts/hub-inventory/inventory.json", "contracts/hub-inventory/callers.json",
+                     "contracts/hub-inventory/callers.py", "contracts/hub-inventory/test_callers.py",
+                     "contracts/hub-inventory/test_production_hub.py",
+                     "contracts/hub-inventory/new_helper.py", "contracts/check-hub-api.sh",
+                     "contracts/check-hub-negative.sh", "contracts/check-hub-lib.sh",
                      surfaces.CATALOGUE_EXPORT):
             with self.subTest(path):
                 result = self.select(path)
@@ -380,15 +380,15 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.contracts or result.core or result.server or result.full)
                 self.assertEqual(result.jobs(), {"conn-checks", "tooling"})
                 self.assertFalse(result.conn_jobs()["tooling_checks"])
-        for path in ("contracts/gateway-inventory/README.md", "contracts/gateway-inventory/callers.md",
+        for path in ("contracts/hub-inventory/README.md", "contracts/hub-inventory/callers.md",
                      "contracts/README.md"):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertEqual(result.jobs(), set())
                 self.assertFalse(result.gateway_inventory or result.gateway_api or result.full)
         # Prose beside an inventory change neither narrows nor widens it.
-        alone = self.select("contracts/gateway-inventory/callers.json")
-        mixed = self.select("contracts/gateway-inventory/callers.json", "contracts/gateway-inventory/README.md")
+        alone = self.select("contracts/hub-inventory/callers.json")
+        mixed = self.select("contracts/hub-inventory/callers.json", "contracts/hub-inventory/README.md")
         self.assertEqual((mixed.jobs(), mixed.gateway_api, mixed.gateway_inventory),
                          (alone.jobs(), alone.gateway_api, alone.gateway_inventory))
         # The inventory's other inputs select the light step: the document, the registering crates'
@@ -1031,7 +1031,7 @@ class SelectorTests(unittest.TestCase):
 
         allowed_escapes = {
             # OpenAPI & http_only invariants are also enforced on Linux by
-            # `contracts/test_gateway_inventory.py::CredentialGuard` whenever
+            # `contracts/test_hub_inventory.py::CredentialGuard` whenever
             # `docs/openapi.json`, `crates/*/src/**`, or `conn/**/*.rs` changes.
             "conn/apps/gpui/crates/conn-panel-service/src/api_send_guard_tests.rs",
         }

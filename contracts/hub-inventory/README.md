@@ -3,7 +3,7 @@
 One joined list of every Gateway operation: method, path and operationId, the crate and line that
 registers it, core or extension, MCP tool or HTTP only, access scope, admission, audit,
 idempotency, contract owner, Swamp and fixture evidence, Conn callers, and the release 2214 history
-with each gap's retirement owner. `../gateway_inventory.py` builds it. No route is written down
+with each gap's retirement owner. `../hub_inventory.py` builds it. No route is written down
 here: each fact is read from the file that owns it.
 
 Phase 7 retirements and historical data dispositions: [ADR 0281](../../docs/decisions/0281-phase-7-retirement-inventory.mdx).
@@ -67,19 +67,19 @@ it is a tool, a panel through the bridge. `exercised_by` is Swamp proof evidence
 From the repository root:
 
 ```sh
-python3 -I contracts/gateway_inventory.py check                 # the document, source, Swamp, fixtures, history, callers
-python3 -I contracts/gateway_inventory.py counts                # the summary only
-python3 -I contracts/gateway_inventory.py report --json out.json # the whole inventory as JSON (`-` for stdout)
+python3 -I contracts/hub_inventory.py check                 # the document, source, Swamp, fixtures, history, callers
+python3 -I contracts/hub_inventory.py counts                # the summary only
+python3 -I contracts/hub_inventory.py report --json out.json # the whole inventory as JSON (`-` for stdout)
 python3 -I monorepo/check.py api-drift                          # Conn's list and pin, then the same summary
 ```
 
 To include the real router, export its catalogue first (one Gateway test, the same test binary
-that `contracts/check-gateway-api.sh` step 1 builds):
+that `contracts/check-hub-api.sh` step 1 builds):
 
 ```sh
 ORBIT_ROUTE_EXPORT=/tmp/routes.json dev/cargo.sh test --locked -j2 -p orbit-hub --bins -- \
   --exact api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency
-python3 -I contracts/gateway_inventory.py check --catalogue /tmp/routes.json --require-callers
+python3 -I contracts/hub_inventory.py check --catalogue /tmp/routes.json --require-callers
 python3 -I monorepo/check.py api-drift --catalogue /tmp/routes.json
 ```
 
@@ -97,7 +97,7 @@ and run `check --catalogue <copy>`. It exits `1` with exactly one line:
 `FAIL documented but not registered: GET /api/v1/conn/me (conn-me)`. With the callers joined it
 is still that one line: `callers.py` reads the document, not the catalogue.
 
-**Tests.** `python3 -m unittest contracts/test_gateway_inventory.py` (synthetic trees, one per
+**Tests.** `python3 -m unittest contracts/test_hub_inventory.py` (synthetic trees, one per
 refusal, the caller join's kept evidence and counts, the CLI's exit codes and exact deleted-route
 line, and this checkout read statically and joined with its real callers) and `python3 -m unittest monorepo.test_check.ApiDrift`.
 The export test itself asserts that no method and path shape is registered twice, that every
@@ -105,7 +105,7 @@ idempotency row names a registered route, and that the admission probe is real.
 
 ## Live counts
 
-Run `python3 contracts/gateway_inventory.py check --require-callers` (or `--catalogue <routes.json>` after exporting routes) to read the current operation, path, extension, MCP, and caller counts directly from the tree. This file intentionally avoids duplicating live totals that drift as operations are added or retired.
+Run `python3 contracts/hub_inventory.py check --require-callers` (or `--catalogue <routes.json>` after exporting routes) to read the current operation, path, extension, MCP, and caller counts directly from the tree. This file intentionally avoids duplicating live totals that drift as operations are added or retired.
 
 3L removed the test-only `GET /api/v1/conn/panels` helper (`list_panels`), which only its own
 tests ran and the allowlist refused.

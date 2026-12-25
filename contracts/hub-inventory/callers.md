@@ -13,15 +13,15 @@
 - a call row whose path the scanner could not read (`{dynamic}`, or method `?`) names no calls;
 - a Commander request that Hub does not serve has no decision in `commander` (see [Commander decisions](#commander-decisions)), or a decision is invalid.
 
-The inventory (`../gateway_inventory.py`) joins the result to each operation. You can also run it alone:
+The inventory (`../hub_inventory.py`) joins the result to each operation. You can also run it alone:
 
 ```sh
-python3 -I contracts/gateway-inventory/callers.py check            # exit 0 ok, 1 FAIL lines, 2 unreadable input
-python3 -I contracts/gateway-inventory/callers.py report --json -  # every call record, classified non-call and dev scope
-python3 -I contracts/gateway-inventory/callers.py files            # the files a sparse --root copy needs
-python3 -I contracts/gateway-inventory/callers.py commander        # each Commander request and its decision; exit 1 if one is unresolved
-python3 -I contracts/gateway-inventory/test_callers.py             # the real tree, then mutations of a sparse copy
-python3 -I contracts/gateway-inventory/test_production_hub.py      # new unsupported Commander and Station calls
+python3 -I contracts/hub-inventory/callers.py check            # exit 0 ok, 1 FAIL lines, 2 unreadable input
+python3 -I contracts/hub-inventory/callers.py report --json -  # every call record, classified non-call and dev scope
+python3 -I contracts/hub-inventory/callers.py files            # the files a sparse --root copy needs
+python3 -I contracts/hub-inventory/callers.py commander        # each Commander request and its decision; exit 1 if one is unresolved
+python3 -I contracts/hub-inventory/test_callers.py             # the real tree, then mutations of a sparse copy
+python3 -I contracts/hub-inventory/test_production_hub.py      # new unsupported Commander and Station calls
 ```
 
 ## What counts as a call
@@ -193,4 +193,4 @@ The scanner checks source text, not runtime behavior:
 - `dev_scope` is not checked for calls.
 - Nothing here measures live traffic.
 - A Commander decision's `equivalence` and `lost` compare fields with `docs/openapi.json` and the code that builds the response (for tasks, `crates/ext-tasks/src/tasks.rs`). They are read from source, not from a live Hub. The check proves that each replacement is served, called from its call site and not itself a gap. It does not prove that the meaning is the same.
-- Without `--catalogue`, the router is read statically (`gateway_inventory.py`). Exporting the catalogue needs a Gateway test build.
+- Without `--catalogue`, the router is read statically (`hub_inventory.py`). Exporting the catalogue needs a Gateway test build.

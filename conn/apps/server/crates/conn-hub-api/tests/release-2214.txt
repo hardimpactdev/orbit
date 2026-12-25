@@ -1,7 +1,7 @@
 # The 46 Gateway operations conn-gateway-api listed at release 2214 (nckrtl/conn#227, pin sha256
 # cfb7b3e7…), with the method and path each had then. A regression fixture: frozen, never extended,
 # and never counted as coverage of today's Gateway. tests/pin.rs checks that operations.txt decides each
-# id; contracts/gateway_inventory.py joins it as history. CONTRACT.md maps each id onto Orbit's document.
+# id; contracts/hub_inventory.py joins it as history. CONTRACT.md maps each id onto Orbit's document.
 #
 # <operationId> <method> <path at release 2214>
 conn-environment-cleanup       POST   /api/v1/conn/environments/{environment}/sessions/cleanup

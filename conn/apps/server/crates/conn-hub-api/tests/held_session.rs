@@ -581,7 +581,7 @@ fn refusals_are_terminal_and_kept_apart() {
 }
 
 /// The session's `502 conn.session_failed`, decoded with the Rust definition, ends the read as
-/// [`HoldError::UpstreamFailed`] after one request. `contracts/check-gateway-api.sh` can break the
+/// [`HoldError::UpstreamFailed`] after one request. `contracts/check-hub-api.sh` can break the
 /// 502 decoding and expect this test to fail with `CONTRACT conn-environment-session 502`.
 #[test]
 fn session_failed_502_ends_the_read_as_upstream_failed() {

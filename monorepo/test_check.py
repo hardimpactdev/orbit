@@ -395,7 +395,7 @@ class StrictRun(unittest.TestCase):
                 for s in orbit:
                     self.assertEqual(s.argv[0], "dev/cargo.sh" if linux else "cargo", s.label)
                     self.assertEqual(s.needs, "")
-                (checker,) = [s for s in steps if s.argv == ["contracts/check-gateway-api.sh"]]
+                (checker,) = [s for s in steps if s.argv == ["contracts/check-hub-api.sh"]]
                 self.assertEqual((checker.needs == "", checker.kind), (linux, "platform"))
                 drift = [s for s in steps if s.label == "operations against docs/openapi.json"]
                 self.assertEqual([s.needs for s in drift], [""])
@@ -574,7 +574,7 @@ class ProseOnlyChanges(unittest.TestCase):
 
 
 class StubInventory:
-    """Stands in for contracts/gateway_inventory.py in api-drift's synthetic roots."""
+    """Stands in for contracts/hub_inventory.py in api-drift's synthetic roots."""
 
     class InputError(Exception):
         pass
@@ -922,8 +922,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
     def test_the_shape_proofs_run_once_per_lane(self):
         """CI's contracts job runs check-shape.sh after fetching the locked dependencies (it is
-        offline); the api job runs check-gateway-api.sh --no-negative, so not again. Locally the full
-        check-gateway-api.sh runs it as step 5g, so check.py adds it to the contracts group only
+        offline); the api job runs check-hub-api.sh --no-negative, so not again. Locally the full
+        check-hub-api.sh runs it as step 5g, so check.py adds it to the contracts group only
         when the API contract is not selected."""
         import yaml
         jobs = yaml.safe_load((ROOT / ".github/workflows/conn-checks.yml").read_text())["jobs"]
@@ -933,7 +933,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         script = shape[0][1]
         self.assertLess(script.index("cargo fetch --locked"), script.index("hub-openapi/check-shape.sh"))
         api = " ".join(run for job, run in runs if job == "api")
-        self.assertIn("contracts/check-gateway-api.sh --no-negative", api)
+        self.assertIn("contracts/check-hub-api.sh --no-negative", api)
         label = "exporter shape proofs (hub-openapi/check-shape.sh)"
         steps, _ = selected("contracts/Cargo.lock")
         self.assertIn(("contracts", label), steps)
@@ -1004,7 +1004,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertFalse(result.gpui or result.core or result.gateway_api)
         # Fixtures and the API checker run the Gateway API contract; a fixture conn-orbit's tests
         # read (its production clients' contract tests) runs conn-orbit's own check too, not its users'.
-        for path in ("contracts/conn-profiles.json", "contracts/realtime-auth.json", "contracts/check-gateway-api.sh"):
+        for path in ("contracts/conn-profiles.json", "contracts/realtime-auth.json", "contracts/check-hub-api.sh"):
             with self.subTest(path):
                 result = select(path)
                 self.assertTrue(result.gateway_api)
@@ -1030,7 +1030,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(select(path).contracts)
         self.assertEqual(select("contracts/README.md").jobs(), set())
         for paths in (["contracts/target-notices/src/lib.rs"], ["contracts/conn-me.json"],
-                      ["contracts/check-gateway-api.sh"], ["contracts/check_boundaries.py"],
+                      ["contracts/check-hub-api.sh"], ["contracts/check_boundaries.py"],
                       ["contracts/realtime-auth.json"]):
             with self.subTest(release=paths):
                 orbit, _ = check.selection(paths)
@@ -1657,7 +1657,7 @@ class GatewayInventorySelection(unittest.TestCase):
                     self.assertEqual(check.selection([target])[0].releases, [])
 
     def test_the_caller_scan_mirror_and_every_scanned_file(self):
-        caller_mod = load_module("contracts/gateway-inventory/callers.py")
+        caller_mod = load_module("contracts/hub-inventory/callers.py")
         self.assertEqual(surfaces.CALLER_SUFFIXES, caller_mod.SUFFIXES)
         self.assertEqual(surfaces.CALLER_SKIP_DIRS, caller_mod.SKIP_DIRS)
         data = json.loads((ROOT / surfaces.CALLERS_DATA).read_text())
@@ -1683,7 +1683,7 @@ class GatewayInventorySelection(unittest.TestCase):
     @staticmethod
     @cache
     def real_inventory():
-        # Trace what contracts/gateway_inventory.py and the joined caller scan open on this tree.
+        # Trace what contracts/hub_inventory.py and the joined caller scan open on this tree.
         import builtins
         import pathlib
         opened, sites = set(), set()
@@ -1723,10 +1723,10 @@ class GatewayInventorySelection(unittest.TestCase):
     def test_every_file_the_inventory_opens_selects_it(self):
         _, (_, problems), opened, _ = self.real_inventory()
         self.assertEqual(problems, [])
-        self.assertTrue({"docs/openapi.json", "contracts/gateway-inventory/inventory.json",
+        self.assertTrue({"docs/openapi.json", "contracts/hub-inventory/inventory.json",
                          "conn/apps/server/crates/conn-hub-api/tests/release-2214.txt",
                          "conn/apps/server/crates/conn-hub-api/operations.txt",
-                         "contracts/typescript/export.mjs", "contracts/gateway-inventory/callers.json"} <= opened)
+                         "contracts/typescript/export.mjs", "contracts/hub-inventory/callers.json"} <= opened)
         self.assertTrue(any(p.startswith("swamp/proof/") for p in opened))
         self.assertTrue(any(p.startswith("crates/ext-") for p in opened))
         missed = sorted(p for p in opened if not surfaces.gateway_inventory_input(p, ROOT))
@@ -1734,12 +1734,12 @@ class GatewayInventorySelection(unittest.TestCase):
 
     def test_inventory_and_gate_changes_reach_the_api_job_and_release_nothing(self):
         api = "conn/apps/server/crates/conn-hub-api"
-        for path in ("contracts/gateway_inventory.py", "contracts/test_gateway_inventory.py",
-                     "contracts/gateway-inventory/inventory.json", "contracts/gateway-inventory/callers.json",
-                     "contracts/gateway-inventory/callers.py", "contracts/gateway-inventory/test_callers.py",
-                     "contracts/gateway-inventory/test_production_hub.py",
-                     "contracts/check-gateway-api.sh", "contracts/check-gateway-negative.sh",
-                     "contracts/check-gateway-lib.sh", surfaces.CATALOGUE_EXPORT, f"{api}/tests/release-2214.txt"):
+        for path in ("contracts/hub_inventory.py", "contracts/test_hub_inventory.py",
+                     "contracts/hub-inventory/inventory.json", "contracts/hub-inventory/callers.json",
+                     "contracts/hub-inventory/callers.py", "contracts/hub-inventory/test_callers.py",
+                     "contracts/hub-inventory/test_production_hub.py",
+                     "contracts/check-hub-api.sh", "contracts/check-hub-negative.sh",
+                     "contracts/check-hub-lib.sh", surfaces.CATALOGUE_EXPORT, f"{api}/tests/release-2214.txt"):
             with self.subTest(path):
                 self.assertTrue((ROOT / path).is_file(), path)
                 result = select(path)
@@ -1760,7 +1760,7 @@ class GatewayInventorySelection(unittest.TestCase):
         self.assertIn("orbit-hub", registration.packages)
         self.assertNotEqual(check.selection(["crates/hub/src/api/mod.rs"])[0].releases, [])
         # Steps: the API contract and the light inventory, not the tooling job's own checks.
-        steps, _ = selected("contracts/gateway-inventory/callers.json")
+        steps, _ = selected("contracts/hub-inventory/callers.json")
         groups = {g for g, _ in steps}
         self.assertTrue({"api-contract", "gateway-inventory"} <= groups)
         self.assertNotIn("tooling", groups)
@@ -1784,7 +1784,7 @@ class GatewayInventorySelection(unittest.TestCase):
 
     def test_conn_orbit_negative_proof_readers_run_the_negative_proofs(self):
         orbit = "conn/crates/conn-orbit"
-        negative = (ROOT / "contracts/check-gateway-negative.sh").read_text()
+        negative = (ROOT / "contracts/check-hub-negative.sh").read_text()
         # The conn-orbit tests the proofs run (conn_orbit_fixture_tests), resolved to the files that define
         # them, and the production source the proofs edit (m's fleet.rs).
         tests = gate_names.ARRAY.search(negative[negative.index("conn_orbit_fixture_tests=("):])[2].split()
@@ -1830,7 +1830,7 @@ class GatewayInventorySelection(unittest.TestCase):
                 self.assertFalse(result.full or result.unknown)
                 self.assertEqual(check.selection([path])[0].releases, [])
         steps, _ = selected(f"{orbit}/src/held_session.rs")
-        self.assertIn(("api-contract", "contracts/check-gateway-api.sh (served document to generated client, negatives)"),
+        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)"),
                       steps)
         # Focused: the rest of conn-orbit runs its own checks, not the API job.
         for path in (f"{orbit}/src/board.rs", f"{orbit}/src/tasks.rs", f"{orbit}/src/lib.rs"):
@@ -1840,7 +1840,7 @@ class GatewayInventorySelection(unittest.TestCase):
                 self.assertTrue(result.core)
 
     def test_inventory_prose_stays_scoped(self):
-        for doc in ("contracts/gateway-inventory/README.md", "contracts/gateway-inventory/callers.md",
+        for doc in ("contracts/hub-inventory/README.md", "contracts/hub-inventory/callers.md",
                     "contracts/README.md", "monorepo/README.md"):
             with self.subTest(doc):
                 self.assertTrue((ROOT / doc).is_file(), doc)
@@ -1848,7 +1848,7 @@ class GatewayInventorySelection(unittest.TestCase):
                 self.assertEqual(result.jobs(), set())
                 self.assertFalse(result.full or result.gateway_inventory)
                 self.assertEqual(check.selection([doc])[0].releases, [])
-                for change in ("contracts/gateway-inventory/callers.json", "contracts/conn-session.json"):
+                for change in ("contracts/hub-inventory/callers.json", "contracts/conn-session.json"):
                     alone, mixed = select(change), select(change, doc)
                     self.assertEqual((mixed.jobs(), mixed.core, mixed.gateway_api, mixed.gateway_inventory),
                                      (alone.jobs(), alone.core, alone.gateway_api, alone.gateway_inventory))
@@ -1873,14 +1873,14 @@ class LocalSteps(unittest.TestCase):
         # conn-hub-api is its own workspace, but the generator writes the library that
         # conn-orbit and conn-server build: an input change runs the contract and their checks.
         steps, info = selected("conn/apps/server/crates/conn-hub-api/operations.txt")
-        self.assertIn(("api-contract", "contracts/check-gateway-api.sh (served document to generated client, negatives)"), steps)
+        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)"), steps)
         self.assertIn(("api-contract", "operations against docs/openapi.json"), steps)
         self.assertTrue({"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
                         <= set(info["jobs"]), info["jobs"])
         step = next(s for s in check.plan(["conn/apps/server/crates/conn-hub-api/operations.txt"])[0]
-                    if s.label.startswith("contracts/check-gateway-api.sh"))
+                    if s.label.startswith("contracts/check-hub-api.sh"))
         # The local run keeps the negative proofs; hosted CI passes --no-negative.
-        self.assertEqual((step.cwd, step.argv), (".", ["contracts/check-gateway-api.sh"]))
+        self.assertEqual((step.cwd, step.argv), (".", ["contracts/check-hub-api.sh"]))
 
     def test_mixed_api_change_selects_both_products(self):
         steps, info = selected("docs/openapi.json", "conn/apps/server/crates/conn-hub-api/src/types.rs")
@@ -1935,7 +1935,7 @@ class TaskCheckProfile(unittest.TestCase):
     """--task-check, monorepo/task-check.sh's profile: the steps hosted CI runs on parallel runners are skipped
     with a reason; every other step, and plan and run without the flag, are unchanged."""
 
-    GATEWAY_API = "contracts/check-gateway-api.sh (served document to generated client, negatives)"
+    GATEWAY_API = "contracts/check-hub-api.sh (served document to generated client, negatives)"
     DOCUMENT_DIFF = ("docs/openapi.json", "crates/hub/src/app.rs")
 
     @classmethod
@@ -2153,7 +2153,7 @@ esac
 
     def test_tool_suites_follow_their_own_inputs_and_keep_validators(self):
         for product, tool, suite, validators in (
-            ("crates/hub/src/app.rs", "contracts/gateway-inventory/test_callers.py",
+            ("crates/hub/src/app.rs", "contracts/hub-inventory/test_callers.py",
              "unit tests", {"callers", "inventory (no catalogue)", "gate test names"}),
             ("docs/flows/task/show.mmd", "docs/flows/check.py", "flows unit tests", {"flows check"}),
             ("docs/index.mdx", "tools/sequence-diagram/test/renderer.test.mjs", "flow renderer test", {"flows check"}),
@@ -2423,7 +2423,7 @@ esac
         self.assertIn(("conn-server", "tools/check.sh --group fast-lint"), kept)
 
     def test_a_change_to_only_the_deferred_script_still_runs_checks(self):
-        kept, deferred = self.profiled("contracts/check-gateway-api.sh")
+        kept, deferred = self.profiled("contracts/check-hub-api.sh")
         self.assertEqual(deferred, {("api-contract", self.GATEWAY_API)})
         self.assertIn(("api-contract", "operations against docs/openapi.json"), kept)
 
@@ -2452,7 +2452,7 @@ esac
         # are missing tools (setup failures), never the real 30-minute scripts.
         return [
             check.Step("api-contract", "drift", ".", ["true"]),
-            check.Step("api-contract", "script", "monorepo", ["contracts/check-gateway-api.sh"]),
+            check.Step("api-contract", "script", "monorepo", ["contracts/check-hub-api.sh"]),
             check.Step("conn-server", "rust", ".", ["true"]),
             check.Step("conn-server", "flows", "monorepo", ["tools/check.sh", "--group", "flows"]),
             check.Step("conn-server", "musl", "monorepo", ["cargo", "build-musl-release"], needs="musl-gcc"),

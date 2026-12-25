@@ -116,7 +116,7 @@ fn run() -> Result<()> {
         if !stale.is_empty() {
             return Err(format!(
                 "stale generation: {}. Run `cargo run -p conn-hub-api --features gen`, or \
-                 dev/regenerate-gateway-api-pins.sh from the repository root.",
+                 dev/regenerate-hub-api-pins.sh from the repository root.",
                 stale.join(", ")
             ));
         }

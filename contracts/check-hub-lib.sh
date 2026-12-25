@@ -1,4 +1,4 @@
-# Shared by contracts/check-gateway-api.sh and contracts/check-gateway-negative.sh. Source it, do
+# Shared by contracts/check-hub-api.sh and contracts/check-hub-negative.sh. Source it, do
 # not run it. It sets `repo` and the cargo command, and defines the helpers both scripts use.
 #
 # Cargo: with CI=true (hosted CI) plain `cargo`, jobs left to cargo. Otherwise (Beast, Shark)
@@ -8,7 +8,7 @@
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 crate_rel=conn/apps/server/crates/conn-hub-api
-# shellcheck disable=SC2034 # used by check-gateway-api.sh, which sources this file
+# shellcheck disable=SC2034 # used by check-hub-api.sh, which sources this file
 crate="$repo/$crate_rel"
 
 if [ -n "${CHECK_GATEWAY_API_CARGO:-}" ]; then

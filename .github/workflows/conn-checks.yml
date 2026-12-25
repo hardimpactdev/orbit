@@ -3,7 +3,7 @@ name: Conn checks
 # The Conn checks outside the Cargo workspaces' own jobs, each run only when ci.yml's plan
 # (tools/ci-plan) selects it: the desktop web panels with their pinned Bun and the bundle
 # staging, the panel starter, the annotation overlay browser tests, the Gateway API contract
-# (contracts/check-gateway-api.sh: the candidate Gateway's served document through the generated
+# (contracts/check-hub-api.sh: the candidate Gateway's served document through the generated
 # conn-hub-api and the hand-written conn-orbit clients, against the shared fixtures), the
 # contracts/ workspace with the Cargo dependency boundary check, the decode-check fixture, and the
 # Conn docs, and the TypeScript bridge contract (contracts/typescript/check.sh: offline, on the
@@ -173,7 +173,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends python3-yaml
           fi
       # Steps 0-4 and the 2b join of the router's catalogue, which it keeps for the next step.
-      # Negative proofs 5a-5f, 5h and 5i stay in the full local run (contracts/check-gateway-api.sh
+      # Negative proofs 5a-5f, 5h and 5i stay in the full local run (contracts/check-hub-api.sh
       # without --no-negative); 5g runs in the contracts job.
       - name: Gateway API contract, served document to generated client
         if: inputs.gateway_api
@@ -182,7 +182,7 @@ jobs:
           CI: "true"
         run: |
           set -o pipefail
-          contracts/check-gateway-api.sh --no-negative --keep-routes "$RUNNER_TEMP/routes.json" |
+          contracts/check-hub-api.sh --no-negative --keep-routes "$RUNNER_TEMP/routes.json" |
             tee -a "$GITHUB_STEP_SUMMARY"
       # Negative proof 5l (live route removed from the exported catalogue): Python-only and reads
       # the routes file emitted by the step above. Heavy Rust negative proofs 5j, 5k, 5m, 5n, 5o
@@ -194,7 +194,7 @@ jobs:
           CI: "true"
         run: |
           set -o pipefail
-          contracts/check-gateway-negative.sh --routes "$RUNNER_TEMP/routes.json" --only-routes | tee -a "$GITHUB_STEP_SUMMARY"
+          contracts/check-hub-negative.sh --routes "$RUNNER_TEMP/routes.json" --only-routes | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Operations against docs/openapi.json (report)
         if: inputs.gateway_api
         working-directory: .
@@ -264,7 +264,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mapfile -t revs < <(contracts/check-gateway-negative.sh --list-previous)
+          mapfile -t revs < <(contracts/check-hub-negative.sh --list-previous)
           missing=()
           for rev in "${revs[@]}"; do
             git cat-file -e "$rev^{commit}" 2>/dev/null || missing+=("$rev")
@@ -284,7 +284,7 @@ jobs:
           CI: "true"
         run: |
           set -o pipefail
-          contracts/check-gateway-negative.sh --skip-routes | tee -a "$GITHUB_STEP_SUMMARY"
+          contracts/check-hub-negative.sh --skip-routes | tee -a "$GITHUB_STEP_SUMMARY"
 
   contracts:
     name: Contracts workspace and Cargo boundaries
@@ -341,7 +341,7 @@ jobs:
       # slots; a removed definition stops the export). check-shape.sh sets CARGO_NET_OFFLINE, so
       # the locked dependencies are fetched first: a cold runner has none. It builds the exporter
       # alone in contracts/target/check-shape, not the Gateway. The api job runs
-      # check-gateway-api.sh --no-negative, so this is the only hosted run of these proofs.
+      # check-hub-api.sh --no-negative, so this is the only hosted run of these proofs.
       - name: Exporter shape proofs (contracts/hub-openapi/check-shape.sh)
         working-directory: contracts
         env:

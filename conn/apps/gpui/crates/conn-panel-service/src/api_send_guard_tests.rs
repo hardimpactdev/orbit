@@ -71,7 +71,7 @@ const NAMED: [(&str, &str, &str); 18] = [
 /// Specific non-credential signals the Hub's secret heuristic flags, scoped to the exact field
 /// name and JSON schema type (or `no-store` marker) rather than exempting an entire operation.
 /// Adding a real secret field beside an exempted boolean or changing its type still fails CI.
-/// Also parsed by `contracts/test_gateway_inventory.py` so OpenAPI edits fail fast on Linux.
+/// Also parsed by `contracts/test_hub_inventory.py` so OpenAPI edits fail fast on Linux.
 const NOT_A_CREDENTIAL_SIGNALS: [(&str, &str, &str, &str); 2] = [
     (
         "metrics-task-insights",
@@ -234,7 +234,7 @@ fn each_listed_endpoint_is_named_and_refused_at_its_documented_path() {
 }
 
 /// The list is exactly the Hub's answers that can carry a credential, under the Hub's own rule,
-/// in the document `contracts/gateway-inventory` checks against the Hub's route table.
+/// in the document `contracts/hub-inventory` checks against the Hub's route table.
 #[test]
 fn the_list_is_every_hub_answer_that_can_carry_a_credential() {
     let openapi = read_json("docs/openapi.json");
@@ -345,7 +345,7 @@ fn every_listed_endpoint_is_http_only_in_the_hub_route_table() {
         );
     }
     // The inventory reads the same document; its data file names the routes outside the API.
-    let inventory = read_json("contracts/gateway-inventory/inventory.json");
+    let inventory = read_json("contracts/hub-inventory/inventory.json");
     assert_eq!(inventory["schema"], "orbit-gateway-inventory-data/1");
 }
 

@@ -131,7 +131,7 @@ class GateNames(unittest.TestCase):
         # A new name in a new file: the check names the file the selector does not know.
         rel = "conn/apps/server/crates/conn-hub-api/tests/new_contract.rs"
         (self.copy / rel).write_text("#[test]\nfn a_new_contract_test() {}\n")
-        script = self.copy / "contracts/check-gateway-api.sh"
+        script = self.copy / "contracts/check-hub-api.sh"
         script.write_text(script.read_text().replace("  every_release_2214_operation_is_generated_or_unsupported \\\n",
                                                      "  every_release_2214_operation_is_generated_or_unsupported \\\n"
                                                      "  a_new_contract_test \\\n", 1))
