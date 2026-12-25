@@ -53,7 +53,7 @@
 //! such a socket as [`IpcError::AlreadyRunning`] rather than stealing it.
 
 use super::IpcError;
-use super::auth::{self, PeerIdentity, PeerRequirement};
+use super::auth::{self, AuditToken, PeerIdentity, PeerRequirement, RunningCode};
 use conn_web_proto::{Hello, MAX_MESSAGE_BYTES, Preamble, ShutdownReason};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -626,6 +626,8 @@ impl std::fmt::Debug for Received {
 pub struct Connection {
     stream: UnixStream,
     peer: PeerIdentity,
+    /// The token `peer` was identified by. The socket no longer gives it once the peer closed.
+    token: AuditToken,
     /// The time each send may take, end to end; `None` waits forever.
     write_timeout: Option<Duration>,
     /// `SO_SNDTIMEO` may be set on the socket (the option is shared with every clone).
@@ -651,10 +653,11 @@ impl Connection {
             Err(err) if is_shut_down_both_ways(&err) => {}
             result => result?,
         }
-        let peer = auth::authenticate(stream.as_fd(), requirement)?;
+        let (peer, token) = auth::authenticate(stream.as_fd(), requirement)?;
         Ok(Self {
             stream,
             peer,
+            token,
             write_timeout: None,
             send_timeout_set: false,
             poisoned: Arc::new(AtomicBool::new(false)),
@@ -690,18 +693,27 @@ impl Connection {
         &self.peer
     }
 
-    /// The code directory hash of the code the peer's process runs, as the kernel validated it
-    /// (not as its executable on disk says now, which [`PeerIdentity::cdhash`] reflects: a
-    /// binary rebuilt at the same path changes that one for a process still running the old
-    /// build). Read through the peer's audit token, so it answers only for the authenticated
-    /// process; `None` when it is gone or unsigned.
+    /// The code the peer's process runs, as the kernel validated it (not as its executable on
+    /// disk says now, which [`PeerIdentity::cdhash`] reflects: a binary rebuilt at the same path
+    /// changes that one for a process still running the old build). Asked with the audit token
+    /// the peer was authenticated by, so it answers only for that process, and still does after
+    /// the peer closed the socket.
     #[must_use]
-    pub fn peer_running_cdhash(&self) -> Option<Vec<u8>> {
-        let token = auth::peer_audit_token(self.stream.as_fd()).ok()?;
-        if token.pid() != self.peer.pid {
-            return None;
-        }
-        auth::running_cdhash(&token)
+    pub fn peer_running_code(&self) -> RunningCode {
+        auth::running_code(&self.token)
+    }
+
+    /// Whether the peer closed its end of the socket (its process may still run).
+    #[must_use]
+    pub fn peer_closed(&self) -> bool {
+        let mut poll = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid `pollfd` for an open descriptor; a zero timeout never waits.
+        let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
+        ready > 0 && poll.revents & libc::POLLHUP != 0
     }
 
     /// A second handle on the same connection, for a dedicated receive thread.
@@ -713,6 +725,7 @@ impl Connection {
         Ok(Self {
             stream: self.stream.try_clone()?,
             peer: self.peer.clone(),
+            token: self.token,
             write_timeout: self.write_timeout,
             // The option is shared: the clone cannot know whether it is set.
             send_timeout_set: true,

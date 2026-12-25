@@ -3,7 +3,8 @@
 //! Each side identifies the other through the kernel, never through anything the peer sends:
 //!
 //! 1. `getpeereid` gives the peer's effective user id, which must be this process's.
-//! 2. `LOCAL_PEERTOKEN` gives the peer's `audit_token_t`, captured by the kernel at `connect`.
+//! 2. `LOCAL_PEERTOKEN` gives the peer's `audit_token_t`. It is read once, here, and kept with the
+//!    connection: the kernel stops answering as soon as the peer closes its end.
 //!    `SecCodeCopyGuestWithAttributes` resolves the token to the peer's code object (a token, not
 //!    a pid, so a recycled pid cannot stand in for the peer).
 //! 3. The code object is checked against the [`PeerRequirement`]:
@@ -220,7 +221,7 @@ pub struct PeerIdentity {
     /// framework reported one. Compare it with [`executable_cdhash`] to tell whether the peer
     /// runs exactly a given binary. The framework reads it from the executable on disk, so after
     /// a binary is replaced at the same path it names the new file;
-    /// [`super::Connection::peer_running_cdhash`] asks the kernel instead.
+    /// [`super::Connection::peer_running_code`] asks the kernel instead.
     pub cdhash: Option<Vec<u8>>,
 }
 
@@ -339,11 +340,12 @@ pub fn own_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Authenticates the peer of a connected socket against `requirement`.
+/// Authenticates the peer of a connected socket against `requirement`, and hands back the audit
+/// token it was identified by.
 pub(crate) fn authenticate(
     socket: BorrowedFd<'_>,
     requirement: &PeerRequirement,
-) -> Result<PeerIdentity, PeerRejection> {
+) -> Result<(PeerIdentity, AuditToken), PeerRejection> {
     let expected = own_euid();
     let uid = peer_uid(socket)?;
     let token = peer_audit_token(socket)?;
@@ -378,12 +380,13 @@ pub(crate) fn authenticate(
             }
         }
     };
-    Ok(PeerIdentity {
+    let peer = PeerIdentity {
         pid: token.pid(),
         uid,
         signing_identifier,
         cdhash,
-    })
+    };
+    Ok((peer, token))
 }
 
 /// A signing identifier and code directory hash, as a check found them.
@@ -541,12 +544,18 @@ type CsopsAuditToken = unsafe extern "C" fn(
 ) -> libc::c_int;
 
 /// `csops_audittoken` (`op` into `buffer`) for the process `token` names: a token, not a pid, so
-/// a recycled pid cannot answer. `None` on any error, or when the call is unavailable.
-fn csops(token: &AuditToken, op: libc::c_uint, buffer: &mut [u8]) -> Option<()> {
+/// a recycled pid cannot answer.
+///
+/// # Errors
+///
+/// The `errno` of the call: `ESRCH` once that process exits (from early in its exit, before its
+/// descriptors close), anything else about a process that runs. `ENOSYS` when the call is
+/// unavailable.
+fn csops(token: &AuditToken, op: libc::c_uint, buffer: &mut [u8]) -> Result<(), libc::c_int> {
     // SAFETY: `RTLD_DEFAULT` searches every loaded image; the name is NUL-terminated.
     let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"csops_audittoken".as_ptr()) };
     if symbol.is_null() {
-        return None;
+        return Err(libc::ENOSYS);
     }
     // SAFETY: `csops_audittoken` has this signature on every macOS that exports it.
     let call = unsafe { std::mem::transmute::<*mut libc::c_void, CsopsAuditToken>(symbol) };
@@ -562,20 +571,33 @@ fn csops(token: &AuditToken, op: libc::c_uint, buffer: &mut [u8]) -> Option<()> 
             std::ptr::from_ref(token),
         )
     };
-    (rc == 0).then_some(())
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    }
 }
 
 /// A `u32` operation (`CS_OPS_STATUS`, `CS_OPS_VALIDATION_CATEGORY`).
 fn csops_u32(token: &AuditToken, op: libc::c_uint) -> Option<u32> {
     let mut bytes = [0u8; 4];
-    csops(token, op, &mut bytes)?;
+    csops(token, op, &mut bytes).ok()?;
     Some(u32::from_ne_bytes(bytes))
+}
+
+/// `CS_OPS_CDHASH`; its errors are those of [`csops`].
+fn csops_cdhash(token: &AuditToken) -> Result<[u8; CDHASH_LEN], libc::c_int> {
+    let mut hash = [0u8; CDHASH_LEN];
+    csops(token, CS_OPS_CDHASH, &mut hash)?;
+    Ok(hash)
 }
 
 /// A `cs_blob` operation (`CS_OPS_IDENTITY`, `CS_OPS_TEAMID`), parsed.
 fn csops_blob(token: &AuditToken, op: libc::c_uint) -> Option<String> {
     let mut bytes = vec![0u8; CS_BLOB_HEADER_LEN + CS_BLOB_MAX];
-    csops(token, op, &mut bytes)?;
+    csops(token, op, &mut bytes).ok()?;
     parse_cs_blob(&bytes)
 }
 
@@ -617,10 +639,9 @@ pub(crate) struct CsopsFacts {
 impl CsopsFacts {
     /// Asks the kernel about the process `token` names.
     pub(crate) fn of(token: &AuditToken) -> Self {
-        let mut hash = [0u8; CDHASH_LEN];
-        let cdhash = csops(token, CS_OPS_CDHASH, &mut hash)
-            .filter(|()| hash.iter().any(|byte| *byte != 0))
-            .map(|()| hash);
+        let cdhash = csops_cdhash(token)
+            .ok()
+            .filter(|hash| hash.iter().any(|byte| *byte != 0));
         Self {
             status: csops_u32(token, CS_OPS_STATUS),
             validation_category: csops_u32(token, CS_OPS_VALIDATION_CATEGORY),
@@ -746,14 +767,32 @@ pub(crate) fn evaluate_csops_facts(
     Ok(())
 }
 
-/// The code directory hash of the code the kernel runs in the process `token` names, asked of the
-/// kernel (`csops_audittoken`, `CS_OPS_CDHASH`) rather than read from the executable on disk: a
-/// file replaced after the process started does not change it. `None` when the process is gone
-/// (a token, not a pid, so a recycled pid cannot answer), unsigned, or the call is unavailable.
-pub(crate) fn running_cdhash(token: &AuditToken) -> Option<Vec<u8>> {
-    let mut hash = [0u8; CDHASH_LEN];
-    csops(token, CS_OPS_CDHASH, &mut hash)?;
-    hash.iter().any(|byte| *byte != 0).then(|| hash.to_vec())
+/// The code an authenticated peer's process runs, as the kernel knows it
+/// ([`super::Connection::peer_running_code`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunningCode {
+    /// It runs code with this code directory hash.
+    Cdhash(Vec<u8>),
+    /// It runs code without a code directory hash (unsigned), or the kernel would not say.
+    Unsigned,
+    /// The process exited or is exiting: it runs no code any more.
+    Exited,
+}
+
+/// The code the kernel runs in the process `token` names, asked of the kernel
+/// (`csops_audittoken`, `CS_OPS_CDHASH`) rather than read from the executable on disk: a file
+/// replaced after the process started does not change it, and a recycled pid cannot answer.
+pub(crate) fn running_code(token: &AuditToken) -> RunningCode {
+    classify_cdhash(csops_cdhash(token))
+}
+
+/// Only `ESRCH` means the process is gone; every other failure is about a live one.
+fn classify_cdhash(answer: Result<[u8; CDHASH_LEN], libc::c_int>) -> RunningCode {
+    match answer {
+        Ok(hash) if hash.iter().any(|byte| *byte != 0) => RunningCode::Cdhash(hash.to_vec()),
+        Err(libc::ESRCH) => RunningCode::Exited,
+        Ok(_) | Err(_) => RunningCode::Unsigned,
+    }
 }
 
 /// The signing identifier of this process, as a peer would see it.
@@ -996,15 +1035,16 @@ mod tests {
         use std::os::fd::AsFd as _;
         #[cfg(not(conn_web_official_release))]
         {
-            let peer = authenticate(a.as_fd(), &PeerRequirement::SameUser).expect("same user");
+            let (peer, _) = authenticate(a.as_fd(), &PeerRequirement::SameUser).expect("same user");
             assert_eq!(
                 peer.cdhash.as_deref(),
                 Some(on_disk.as_slice()),
                 "same user"
             );
             let identifier = own_signing_identifier().expect("identifier");
-            let peer = authenticate(a.as_fd(), &PeerRequirement::AdHocIdentifier { identifier })
-                .expect("ad hoc");
+            let (peer, _) =
+                authenticate(a.as_fd(), &PeerRequirement::AdHocIdentifier { identifier })
+                    .expect("ad hoc");
             assert_eq!(peer.cdhash, Some(on_disk), "ad hoc identifier");
         }
         #[cfg(conn_web_official_release)]
@@ -1328,8 +1368,8 @@ mod tests {
         assert_eq!(facts.identity.as_deref(), Some("com.apple.sleep"));
         assert!(facts.cdhash.is_some(), "{facts:?}");
         assert_eq!(
-            running_cdhash(&token),
-            facts.cdhash.map(|hash| hash.to_vec())
+            running_code(&token),
+            RunningCode::Cdhash(facts.cdhash.expect("cdhash").to_vec())
         );
         for requirement in [host(), PeerRequirement::developer_id("com.apple.sleep")] {
             assert!(
@@ -1337,6 +1377,24 @@ mod tests {
                 "platform code is never Developer ID code: {requirement:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_process_that_exited_is_told_apart_from_unsigned_code() {
+        let mut child =
+            Child(spawn_test_child(Command::new("/bin/sleep").arg("30")).expect("/bin/sleep"));
+        let token = audit_token_of(child.0.id());
+        assert!(matches!(running_code(&token), RunningCode::Cdhash(_)));
+        child.0.kill().expect("kill");
+        child.0.wait().expect("reap");
+        assert_eq!(running_code(&token), RunningCode::Exited);
+
+        // Apple silicon runs no unsigned code, so the kernel's answers about it are given here.
+        assert_eq!(classify_cdhash(Err(libc::ESRCH)), RunningCode::Exited);
+        for errno in [libc::EBADEXEC, libc::EINVAL, libc::EPERM, libc::ENOSYS] {
+            assert_eq!(classify_cdhash(Err(errno)), RunningCode::Unsigned);
+        }
+        assert_eq!(classify_cdhash(Ok([0; CDHASH_LEN])), RunningCode::Unsigned);
     }
 
     /// Set in a child of [`a_swapped_bundle_fails_the_disk_check_and_passes_the_kernel_check`]:
@@ -1449,7 +1507,7 @@ mod tests {
             evaluate_csops_facts(&before, &commander).is_err(),
             "an ad-hoc dev.hardimpact.conn is never the Developer ID Commander"
         );
-        let peer = authenticate(stream.as_fd(), &ad_hoc).expect("before the swap");
+        let (peer, _) = authenticate(stream.as_fd(), &ad_hoc).expect("before the swap");
         assert_eq!(
             peer.cdhash,
             before.cdhash.map(|hash| hash.to_vec()),
@@ -1482,7 +1540,7 @@ mod tests {
         let after = CsopsFacts::of(&token);
         assert_eq!(after, before, "the kernel's facts do not change");
         // ... so the peer authenticates on its running code, and never as Developer ID.
-        let peer = authenticate(stream.as_fd(), &ad_hoc).expect("the running-code check");
+        let (peer, _) = authenticate(stream.as_fd(), &ad_hoc).expect("the running-code check");
         assert_eq!(
             peer.signing_identifier.as_deref(),
             Some(COMMANDER_SIGNING_ID)

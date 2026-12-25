@@ -21,7 +21,7 @@ mod transport;
 
 pub use auth::{
     CEF_HOST_SIGNING_ID, COMMANDER_SIGNING_ID, PANEL_SERVICE_SIGNING_ID, PeerIdentity,
-    PeerRejection, PeerRequirement, PeerRole, TEAM_ID, executable_cdhash, own_euid,
+    PeerRejection, PeerRequirement, PeerRole, RunningCode, TEAM_ID, executable_cdhash, own_euid,
     own_signing_identifier,
 };
 pub use process::{ProcessIncarnation, process_incarnation};
