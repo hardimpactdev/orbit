@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
-use orbit_extension::TaskPullRequest;
+use orbit_extension::{
+    TaskPullRequest,
+    task_pull_requests::{PublishingTask, PullRequestRef},
+};
 use serde_json::{Value, json};
 
 use super::{Result, Row, sql};
@@ -81,13 +84,11 @@ pub(super) async fn load(ids: &str) -> Result<HashMap<i64, Card>> {
     .select()
     .await?;
     for row in rows {
-        if let Some(tokens) = agent_tokens(row.try_get::<Option<String>>(1)?.as_deref()) {
-            *cards
-                .entry(row.try_get(0)?)
-                .or_default()
-                .tokens
-                .get_or_insert(0) += tokens;
-        }
+        let usage: Option<String> = row.try_get(1)?;
+        add_tokens(
+            &mut cards.entry(row.try_get(0)?).or_default().tokens,
+            usage.as_deref(),
+        );
     }
 
     // Counted here because the summary does not fetch an ended task's objectives.
@@ -106,6 +107,68 @@ pub(super) async fn load(ids: &str) -> Result<HashMap<i64, Card>> {
         });
     }
     Ok(cards)
+}
+
+/// Adds one recorded usage to a task's tokens. Unknown usage adds nothing, so they stay `None` until something is known.
+fn add_tokens(tokens: &mut Option<u64>, usage: Option<&str>) {
+    if let Some(known) = agent_tokens(usage) {
+        *tokens.get_or_insert(0) += known;
+    }
+}
+
+/// [`orbit_extension::task_pull_requests::TaskPullRequests::published_by`], with the tokens [`load`] sums. The extension's
+/// switch is part of the one query.
+pub(crate) async fn published_by(pulls: &[PullRequestRef]) -> Result<Vec<Option<PublishingTask>>> {
+    let mut tasks = vec![None; pulls.len()];
+    if pulls.is_empty() {
+        return Ok(tasks);
+    }
+    let wanted = serde_json::to_string(pulls)
+        .map_err(|error| laravel::Error::msg(format!("encode pull requests: {error}")))?;
+    let rows = sql(
+        // Each publication's link is read once, not once for every listed pull request.
+        "WITH wanted AS MATERIALIZED (
+             SELECT key AS place, json_extract(value, '$.project') AS project_id,
+                    lower(json_extract(value, '$.url')) AS url
+             FROM json_each(?1)
+         ), links AS MATERIALIZED (
+             SELECT t.id AS task_id, t.project_id, lower(json_extract(l.pull_request, '$.url')) AS url
+             FROM task_publications l JOIN tasks t ON t.id = l.task_id
+             WHERE t.number IS NOT NULL AND t.project_id IN (SELECT project_id FROM wanted)
+                   AND EXISTS (SELECT 1 FROM extension_switches WHERE slug = ?2)
+         ), published AS (
+             SELECT w.place, max(l.task_id) AS task_id
+             FROM wanted w JOIN links l ON l.project_id = w.project_id AND l.url = w.url
+             GROUP BY w.place
+         )
+         SELECT p.place, t.id, t.number, j.code, CASE WHEN c.id IS NULL THEN a.usage ELSE c.usage END
+         FROM published p
+         JOIN tasks t ON t.id = p.task_id
+         JOIN projects j ON j.id = t.project_id
+         LEFT JOIN task_agents a ON a.task_id = t.id
+         LEFT JOIN task_agent_conversations c ON c.agent_id = a.id",
+    )?
+    .bind(&wanted)
+    .bind(crate::SLUG)
+    .select()
+    .await?;
+    for row in rows {
+        let place = usize::try_from(row.try_get::<i64>(0)?).unwrap_or(usize::MAX);
+        let Some(task) = tasks.get_mut(place) else {
+            continue;
+        };
+        let task = task.get_or_insert(PublishingTask {
+            id: row.try_get(1)?,
+            number: row.try_get(2)?,
+            project_code: row.try_get(3)?,
+            tokens: None,
+        });
+        add_tokens(
+            &mut task.tokens,
+            row.try_get::<Option<String>>(4)?.as_deref(),
+        );
+    }
+    Ok(tasks)
 }
 
 impl Card {

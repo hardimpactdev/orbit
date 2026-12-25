@@ -92,7 +92,13 @@ pub mod installation {
           nodes {
             commit {
               oid
-              statusCheckRollup { state }
+              statusCheckRollup {
+                state
+                contexts {
+                  checkRunCountsByState { state count }
+                  statusContextCountsByState { state count }
+                }
+              }
             }
           }
         }
@@ -163,7 +169,13 @@ pub mod installation {
         nodes {
           commit {
             oid
-            statusCheckRollup { state }
+            statusCheckRollup {
+              state
+              contexts {
+                checkRunCountsByState { state count }
+                statusContextCountsByState { state count }
+              }
+            }
           }
         }
       }
@@ -842,6 +854,7 @@ mod tests {
             "StatusState",
             "CheckStatusState",
             "CheckConclusionState",
+            "CheckRunState",
             "DiffSide",
             "ReactionContent",
             "RepositoryPermission",
@@ -1162,7 +1175,17 @@ mod tests {
             TypeKind::Object(&[
                 ("pageInfo", "PageInfo!"),
                 ("nodes", "[StatusCheckRollupContext]"),
+                ("checkRunCountsByState", "[CheckRunStateCount!]"),
+                ("statusContextCountsByState", "[StatusContextStateCount!]"),
             ]),
+        );
+        s.insert(
+            "CheckRunStateCount",
+            TypeKind::Object(&[("state", "CheckRunState!"), ("count", "Int!")]),
+        );
+        s.insert(
+            "StatusContextStateCount",
+            TypeKind::Object(&[("state", "StatusState!"), ("count", "Int!")]),
         );
         s.insert(
             "StatusCheckRollupContext",

@@ -407,6 +407,34 @@ mod tests {
         })
     }
 
+    /// An older Hub sends neither field, and a newer one leaves out what it does not know.
+    #[tokio::test]
+    async fn lists_entries_with_and_without_check_counts_and_task() {
+        let mut full = sample_entry();
+        full["checkCounts"] = json!({"passed": 4, "total": 7});
+        full["task"] = json!({"id": 1238, "number": 12, "projectCode": "OR", "tokens": 1237});
+        let gateway = MockGateway::ok(json!({"data": {
+            "entries": [sample_entry(), full],
+            "truncated": false,
+            "canWrite": false,
+            "sync": {"trackedProjects": 1, "syncedProjects": 1, "degraded": false}
+        }}));
+        let list = OrbitPullRequestsClient::new(gateway)
+            .list_pull_requests(&PullRequestsListQuery::default())
+            .await
+            .unwrap_or_else(|err| panic!("list failed: {err}"));
+        let [plain, full] = &list.entries[..] else {
+            panic!("expected two entries: {:?}", list.entries);
+        };
+        assert_eq!((plain.check_counts, &plain.task), (None, &None));
+        assert_eq!(
+            full.check_counts
+                .map(|counts| (counts.passed, counts.total)),
+            Some((4, 7))
+        );
+        assert_eq!(full.task.as_ref().and_then(|task| task.tokens), Some(1237));
+    }
+
     #[tokio::test]
     async fn lists_looks_up_views_and_refreshes_pull_requests() {
         let list_gw = MockGateway::ok(json!({

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use laravel::http::client::reqwest::{Method, StatusCode};
+use orbit_github_api::ApiError;
 use orbit_github_pr::{
     diff::{contains_file, files_patch, is_sha, parse_diff_page_cursor},
     graphql::{GraphQlOperation, installation},
@@ -23,7 +24,10 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::read_cache::{Permission, ReadCache};
-use super::{BODY_LIMIT, GitHubError, Repository, request_with_accept, send_bounded};
+use super::{
+    BODY_LIMIT, GitHubError, Repository, TokenError, request_with_accept, send_bounded,
+    send_checked,
+};
 use crate::db::pull_requests::UpsertPullRequest;
 
 /// Raw unified diff response cap (8 MiB, matching Conn's `GitHubRest`).
@@ -140,26 +144,47 @@ impl DetailCache {
     }
 }
 
+/// A token for a pull request read. GitHub refuses to mint a grant the installation did not accept, which looks the same
+/// as a repository it does not cover. The next narrower grant tells them apart: the pull requests stay readable, and
+/// what the token cannot see arrives as missing, never as "no checks".
 async fn read_token(
     read_cache: &ReadCache,
     api: &str,
     repository: &Repository,
     permission: Permission,
 ) -> Result<(String, i64), PrReadError> {
-    match read_cache
-        .token_with_installation(api, repository, permission)
-        .await
-    {
-        Ok(pair) => Ok(pair),
-        Err(GitHubError::NotInstalled) if permission == Permission::PullRequests => read_cache
-            .token_with_installation(api, repository, Permission::PullRequestsMinimal)
+    let mut permission = permission;
+    loop {
+        let narrower = match read_cache
+            .token_with_installation(api, repository, permission)
             .await
-            .map_err(map_token_error),
-        Err(err) => Err(map_token_error(err)),
+        {
+            Ok(pair) => return Ok(pair),
+            Err(TokenError::Failed(GitHubError::NotInstalled)) => match permission {
+                Permission::PullRequestDetail => Permission::PullRequests,
+                Permission::PullRequests | Permission::PullRequestContents => {
+                    Permission::PullRequestsMinimal
+                }
+                _ => return Err(map_token_error(GitHubError::NotInstalled.into())),
+            },
+            Err(err) => return Err(map_token_error(err)),
+        };
+        tracing::warn!(
+            owner = %repository.owner,
+            repo = %repository.name,
+            refused = ?permission,
+            next = ?narrower,
+            "GitHub refused a pull request read grant; the App's installation may lack a permission"
+        );
+        permission = narrower;
     }
 }
 
-fn map_token_error(error: GitHubError) -> PrReadError {
+fn map_token_error(error: TokenError) -> PrReadError {
+    let error = match error {
+        TokenError::RateLimited(retry_at) => return PrReadError::RateLimited(Some(retry_at)),
+        TokenError::Failed(error) => error,
+    };
     match error {
         GitHubError::Missing | GitHubError::Key => {
             PrReadError::NotAuthorized("GitHub App is not configured.")
@@ -240,15 +265,27 @@ pub(crate) fn summarize_graphql_errors(errors: &[Value]) -> String {
     format!("{truncated}...")
 }
 
+/// GitHub's usable answer to one GraphQL operation.
+struct GraphQlAnswer {
+    data: Value,
+    installation_id: i64,
+    /// GitHub also reported errors, so a `null` in `data` can be a value it could not resolve.
+    partial: bool,
+}
+
 async fn execute_graphql(
     read_cache: &ReadCache,
     api: &str,
     repository: &Repository,
     operation: GraphQlOperation,
     variables: Value,
-) -> Result<(Value, i64), PrReadError> {
-    let (token, installation_id) =
-        read_token(read_cache, api, repository, Permission::PullRequests).await?;
+) -> Result<GraphQlAnswer, PrReadError> {
+    let permission = match operation {
+        installation::PULL_REQUEST_DETAIL => Permission::PullRequestDetail,
+        installation::PULL_REQUEST_ACTIVITY => Permission::PullRequestContents,
+        _ => Permission::PullRequests,
+    };
+    let (token, installation_id) = read_token(read_cache, api, repository, permission).await?;
     let body = json!({
         "operationName": operation.name,
         "query": operation.query,
@@ -257,10 +294,14 @@ async fn execute_graphql(
     let req = request_with_accept(Method::POST, api, "/graphql", "application/json")
         .header("Authorization", format!("Bearer {token}"))
         .json(&body);
-    let answer = send_bounded(req, BODY_LIMIT)
-        .await
-        .map_err(|_| PrReadError::Unavailable("GitHub GraphQL request failed.".into()))?;
+    let answer = send_checked(req).await.map_err(|error| match error {
+        ApiError::RateLimited(limit) => PrReadError::RateLimited(Some(limit.retry_at)),
+        _ => PrReadError::Unavailable("GitHub GraphQL request failed.".into()),
+    })?;
 
+    if let Some(limit) = answer.rate_limit() {
+        return Err(PrReadError::RateLimited(Some(limit.retry_at)));
+    }
     let status = answer.status();
     if status == StatusCode::TOO_MANY_REQUESTS
         || (status == StatusCode::FORBIDDEN && parse_rate_limit(answer.headers()).is_some())
@@ -282,9 +323,11 @@ async fn execute_graphql(
     let payload: Value = answer
         .json()
         .map_err(|_| PrReadError::Unavailable("Invalid JSON from GitHub GraphQL.".into()))?;
+    let mut partial = false;
     if let Some(errors) = payload.get("errors").and_then(Value::as_array)
         && !errors.is_empty()
     {
+        partial = true;
         let summary_msg = summarize_graphql_errors(errors);
         let is_rate_limited = errors
             .iter()
@@ -350,15 +393,21 @@ async fn execute_graphql(
         .get("data")
         .cloned()
         .ok_or_else(|| PrReadError::Unavailable("Missing data in GitHub GraphQL answer.".into()))?;
-    Ok((data, installation_id))
+    Ok(GraphQlAnswer {
+        data,
+        installation_id,
+        partial,
+    })
 }
 
-/// Converts a GitHub GraphQL pull request summary node into a [`UpsertPullRequest`].
+/// Converts a GitHub GraphQL pull request summary node into a [`UpsertPullRequest`]. `partial` says that its answer
+/// carried errors ([`normalize::head_checks`]).
 pub fn parse_summary_node(
     project_id: i64,
     repository_id: i64,
     repository: &str,
     raw: &Value,
+    partial: bool,
     synced_at: DateTime<Utc>,
 ) -> Option<UpsertPullRequest> {
     let number = raw.get("number").and_then(Value::as_i64)?;
@@ -435,10 +484,7 @@ pub fn parse_summary_node(
             .get("reviewDecision")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        checks_state: norm
-            .get("checksState")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        checks: normalize::head_checks(raw, partial),
         mergeability: norm
             .get("mergeability")
             .and_then(Value::as_str)
@@ -491,7 +537,11 @@ pub async fn fetch_repository_list_page(
         "first": params.first.clamp(1, 50),
         "after": params.after,
     });
-    let (data, installation_id) = execute_graphql(
+    let GraphQlAnswer {
+        data,
+        installation_id,
+        partial,
+    } = execute_graphql(
         read_cache,
         api,
         repository,
@@ -513,7 +563,13 @@ pub async fn fetch_repository_list_page(
     } else {
         repo_name.to_owned()
     };
-    let prs = repo_node.get("pullRequests").unwrap_or(&Value::Null);
+    // Without the connection the page proves nothing, not even that no pull request is open.
+    let prs = repo_node
+        .get("pullRequests")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            PrReadError::Unavailable("Missing pull requests in GitHub answer.".into())
+        })?;
     let items = nodes(prs)
         .iter()
         .filter_map(|node| {
@@ -522,6 +578,7 @@ pub async fn fetch_repository_list_page(
                 repository_id,
                 &canonical_repo,
                 node,
+                partial,
                 params.now,
             )
         })
@@ -550,7 +607,11 @@ pub async fn fetch_pr_summary(
         "name": repository.name,
         "number": number,
     });
-    let (data, installation_id) = execute_graphql(
+    let GraphQlAnswer {
+        data,
+        installation_id,
+        partial,
+    } = execute_graphql(
         read_cache,
         api,
         repository,
@@ -576,8 +637,15 @@ pub async fn fetch_pr_summary(
         .get("pullRequest")
         .filter(|v| !v.is_null())
         .ok_or_else(|| PrReadError::NotFound(format!("Pull request #{number} not found.")))?;
-    let item = parse_summary_node(project_id, repository_id, &canonical_repo, pr_node, now)
-        .ok_or_else(|| PrReadError::Unavailable("Incomplete pull request summary.".into()))?;
+    let item = parse_summary_node(
+        project_id,
+        repository_id,
+        &canonical_repo,
+        pr_node,
+        partial,
+        now,
+    )
+    .ok_or_else(|| PrReadError::Unavailable("Incomplete pull request summary.".into()))?;
     Ok((item, installation_id))
 }
 
@@ -803,7 +871,7 @@ pub async fn fetch_pr_detail(
         "name": repository.name,
         "number": number,
     });
-    let (data, _) = execute_graphql(
+    let GraphQlAnswer { data, .. } = execute_graphql(
         read_cache,
         api,
         repository,
@@ -1086,7 +1154,7 @@ pub async fn fetch_pr_activity(
         "name": repository.name,
         "number": number,
     });
-    let (data, _) = execute_graphql(
+    let GraphQlAnswer { data, .. } = execute_graphql(
         read_cache,
         api,
         repository,
@@ -1137,7 +1205,13 @@ pub async fn fetch_pr_diff(
         return Ok(hit);
     }
 
-    let (token, _) = read_token(read_cache, api, repository, Permission::PullRequests).await?;
+    // One commit's files hang under the commit, a pull request's own files under the pull request.
+    let permission = if commit.is_some() {
+        Permission::PullRequestContents
+    } else {
+        Permission::PullRequestsMinimal
+    };
+    let (token, _) = read_token(read_cache, api, repository, permission).await?;
     let pr_path = format!(
         "/repos/{}/{}/pulls/{number}",
         repository.owner, repository.name
@@ -1247,8 +1321,10 @@ pub async fn fetch_pr_file_contents(
             "old_path and new_path are required.".into(),
         ));
     }
-    let (token, _) =
-        read_token(read_cache, api, repository, Permission::PullRequestContents).await?;
+    let (token, _) = read_cache
+        .token_with_installation(api, repository, Permission::PullRequestContents)
+        .await
+        .map_err(map_token_error)?;
 
     let pr_path = format!(
         "/repos/{}/{}/pulls/{number}",

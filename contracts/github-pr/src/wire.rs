@@ -58,6 +58,31 @@ pub struct PullRequestLabel {
     pub description: Option<String>,
 }
 
+/// How many of the head commit's checks passed, over every check run and commit status in GitHub's rollup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestCheckCounts {
+    /// Checks that ended as success, neutral or skipped.
+    pub passed: i64,
+    /// Every check run and commit status, whatever its state.
+    pub total: i64,
+}
+
+/// The Orbit task that published a pull request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestTask {
+    /// Task ID, the key in Hub routes.
+    pub id: i64,
+    /// The task's permanent number within its Project.
+    pub number: i64,
+    /// The Project's current short code; with `number` it makes the short ID such as `OR-12`.
+    pub project_code: String,
+    /// The tokens the task card shows. Left out when nothing was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
 /// One projected pull request row returned by Orbit Hub's `GET /api/v1/pull-requests` endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +135,12 @@ pub struct HubPullRequestEntry {
     /// Normalized checks rollup (`passing`, `failing`, `pending`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_state: Option<String>,
+    /// Check counts of the head commit. Left out when it has no checks or they are unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_counts: Option<PullRequestCheckCounts>,
+    /// The Orbit task that published this pull request, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<PullRequestTask>,
     /// Normalized mergeability (`mergeable`, `conflicting`, `unknown`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeability: Option<String>,
@@ -217,4 +248,43 @@ pub struct HubPullRequestRefreshResponse {
     pub queued: bool,
     /// Current sync freshness metadata.
     pub sync: HubPullRequestsSyncStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::HubPullRequestEntry;
+
+    /// Hub and client versions differ: an entry without the optional fields and one with them both decode, and an
+    /// unknown value is left out again.
+    #[test]
+    fn an_entry_decodes_with_and_without_check_counts_and_task() -> Result<(), serde_json::Error> {
+        let plain = json!({
+            "projectId": "1", "projectSlug": "shop", "projectTitle": "Shop", "projectCode": "SH",
+            "repositoryId": 5, "host": "github.com", "repository": "acme/shop", "number": 7,
+            "title": "Cart", "url": "https://github.com/acme/shop/pull/7", "state": "open",
+            "isDraft": false, "headBranch": "cart", "headSha": "abc", "baseBranch": "main",
+            "labels": [], "requestedReviewers": [], "requestedTeams": [], "additions": 1,
+            "deletions": 0, "changedFiles": 1, "commentCount": 0, "viewerReviewRequested": false,
+            "createdAt": "2026-12-25T10:00:00Z", "updatedAt": "2026-12-25T10:00:00Z",
+            "syncedAt": "2026-12-25T10:00:00Z"
+        });
+        let entry: HubPullRequestEntry = serde_json::from_value(plain.clone())?;
+        assert_eq!((entry.check_counts, &entry.task), (None, &None));
+        assert_eq!(serde_json::to_value(&entry)?, plain);
+
+        let mut full = plain;
+        full["checkCounts"] = json!({"passed": 4, "total": 7});
+        full["task"] = json!({"id": 1238, "number": 12, "projectCode": "SH", "tokens": 1237});
+        let entry: HubPullRequestEntry = serde_json::from_value(full.clone())?;
+        assert_eq!(serde_json::to_value(&entry)?, full);
+        full["task"] = json!({"id": 1238, "number": 12, "projectCode": "SH"});
+        let entry: HubPullRequestEntry = serde_json::from_value(full)?;
+        assert_eq!(
+            serde_json::to_value(&entry)?.pointer("/task/tokens"),
+            None::<&Value>
+        );
+        Ok(())
+    }
 }

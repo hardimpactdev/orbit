@@ -3,9 +3,10 @@
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
+use orbit_github_pr::normalize::HeadChecks;
 use orbit_github_pr::wire::{
-    HubPullRequestEntry, HubPullRequestsSyncStatus, PullRequestActor, PullRequestLabel,
-    PullRequestState,
+    HubPullRequestEntry, HubPullRequestsSyncStatus, PullRequestActor, PullRequestCheckCounts,
+    PullRequestLabel, PullRequestState,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -76,7 +77,8 @@ pub struct UpsertPullRequest {
     pub requested_reviewers: Vec<String>,
     pub requested_teams: Vec<String>,
     pub review_decision: Option<String>,
-    pub checks_state: Option<String>,
+    /// The head commit's checks. [`HeadChecks::Missing`] keeps the stored ones of the same head commit.
+    pub checks: HeadChecks,
     pub mergeability: Option<String>,
     pub additions: i64,
     pub deletions: i64,
@@ -90,9 +92,14 @@ pub struct UpsertPullRequest {
 }
 
 impl UpsertPullRequest {
-    fn row_hash(&self) -> String {
+    /// Counts join the hash only when known, so a row stored before they existed changes only when it gains some.
+    fn row_hash(
+        &self,
+        checks_state: Option<&str>,
+        counts: Option<PullRequestCheckCounts>,
+    ) -> String {
         let mut hasher = Sha256::new();
-        let fields = serde_json::json!([
+        let mut fields = serde_json::json!([
             self.repository_id,
             self.number,
             self.repository,
@@ -108,7 +115,7 @@ impl UpsertPullRequest {
             self.requested_reviewers,
             self.requested_teams,
             self.review_decision,
-            self.checks_state,
+            checks_state,
             self.mergeability,
             self.additions,
             self.deletions,
@@ -119,6 +126,9 @@ impl UpsertPullRequest {
             self.merged_at,
             self.closed_at,
         ]);
+        if let (Some(counts), Some(fields)) = (counts, fields.as_array_mut()) {
+            fields.push(serde_json::json!([counts.passed, counts.total]));
+        }
         hasher.update(fields.to_string().as_bytes());
         hex_lower(&hasher.finalize())
     }
@@ -241,19 +251,24 @@ pub async fn list_sources() -> Result<Vec<PrSource>> {
     .collect()
 }
 
-/// Finds a tracked PR source by GitHub numeric repository ID.
-pub async fn find_sources_by_repository_id(repository_id: i64) -> Result<Vec<PrSource>> {
+/// Records on a tracked source that GitHub's rate limit pauses it until `retry_after`. Its rows stay.
+pub async fn mark_rate_limited(
+    project_id: i64,
+    retry_after: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<()> {
     sql(
-        "SELECT project_id, installation_id, repository_id, repository, state,
-                retry_after, last_reconciled_at, degraded_reason, updated_at
-         FROM pr_sources WHERE repository_id = ?1 ORDER BY project_id",
+        "UPDATE pr_sources SET state = ?2, retry_after = ?3, degraded_reason = ?4, updated_at = ?5
+         WHERE project_id = ?1",
     )?
-    .bind(repository_id)
-    .select()
-    .await?
-    .iter()
-    .map(source_row)
-    .collect()
+    .bind(project_id)
+    .bind(SourceState::RateLimited.as_str())
+    .bind(ts(retry_after))
+    .bind("GitHub rate limit active; showing cached pull requests.")
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
 }
 
 /// Immediately purges a project's PR source and all projected pull requests (e.g., on uninstall or repo removal).
@@ -280,15 +295,27 @@ pub async fn purge_inactive_installations(active_installation_ids: &[i64]) -> Re
 /// Upserts one pull request row. Returns `Ok(true)` iff the row was newly inserted or its visible
 /// `row_hash` changed (allowing callers to skip no-op invalidation events during check storms).
 pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
-    let hash = pr.row_hash();
-    let existing: Option<String> = sql("SELECT row_hash FROM pull_requests
-         WHERE project_id = ?1 AND repository_id = ?2 AND number = ?3")?
+    let existing = sql(
+        "SELECT row_hash, head_sha, checks_state, checks_passed, checks_total FROM pull_requests
+         WHERE project_id = ?1 AND repository_id = ?2 AND number = ?3",
+    )?
     .bind(pr.project_id)
     .bind(pr.repository_id)
     .bind(pr.number)
-    .scalar()
+    .select_one()
     .await?;
-    let changed = existing.as_deref() != Some(hash.as_str());
+    let (checks_state, counts) = match (&pr.checks, &existing) {
+        (HeadChecks::Known { state, counts }, _) => (state.clone(), *counts),
+        (HeadChecks::Missing, Some(row)) if row.try_get::<String>(1)? == pr.head_sha => {
+            (row.try_get(2)?, check_counts(row, 3)?)
+        }
+        (HeadChecks::Missing, _) => (None, None),
+    };
+    let hash = pr.row_hash(checks_state.as_deref(), counts);
+    let changed = match &existing {
+        Some(row) => row.try_get::<String>(0)? != hash,
+        None => true,
+    };
 
     let author_json = pr
         .author
@@ -308,13 +335,15 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
             head_branch, head_sha, base_branch, author_json, labels_json,
             requested_reviewers_json, requested_teams_json, review_decision, checks_state,
             mergeability, additions, deletions, changed_files, comment_count,
-            created_at, updated_at, merged_at, closed_at, synced_at, row_hash
+            created_at, updated_at, merged_at, closed_at, synced_at, row_hash,
+            checks_passed, checks_total
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22, ?23,
-            ?24, ?25, ?26, ?27, ?28, ?29
+            ?24, ?25, ?26, ?27, ?28, ?29,
+            ?30, ?31
         )
         ON CONFLICT (project_id, repository_id, number) DO UPDATE SET
             node_id = excluded.node_id,
@@ -342,7 +371,9 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
             merged_at = excluded.merged_at,
             closed_at = excluded.closed_at,
             synced_at = excluded.synced_at,
-            row_hash = excluded.row_hash")?
+            row_hash = excluded.row_hash,
+            checks_passed = excluded.checks_passed,
+            checks_total = excluded.checks_total")?
     .bind(pr.project_id)
     .bind(pr.repository_id)
     .bind(pr.number)
@@ -360,7 +391,7 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
     .bind(&requested_reviewers_json)
     .bind(&requested_teams_json)
     .bind(pr.review_decision.as_deref())
-    .bind(pr.checks_state.as_deref())
+    .bind(checks_state.as_deref())
     .bind(pr.mergeability.as_deref())
     .bind(pr.additions)
     .bind(pr.deletions)
@@ -372,6 +403,8 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<bool> {
     .bind(pr.closed_at.as_deref())
     .bind(ts(pr.synced_at))
     .bind(&hash)
+    .bind(counts.map(|counts| counts.passed))
+    .bind(counts.map(|counts| counts.total))
     .statement()
     .await?;
 
@@ -400,6 +433,15 @@ pub async fn find_numbers_by_head_sha(repository_id: i64, head_sha: &str) -> Res
     .select()
     .await?;
     rows.iter().map(|r| r.try_get(0)).collect()
+}
+
+/// The counts in columns `at` (passed) and `at + 1` (total).
+fn check_counts(r: &Row, at: usize) -> Result<Option<PullRequestCheckCounts>> {
+    let passed: Option<i64> = r.try_get(at)?;
+    let total: Option<i64> = r.try_get(at + 1)?;
+    Ok(passed
+        .zip(total)
+        .map(|(passed, total)| PullRequestCheckCounts { passed, total }))
 }
 
 fn entry_from_row(r: &Row) -> Result<HubPullRequestEntry> {
@@ -444,6 +486,8 @@ fn entry_from_row(r: &Row) -> Result<HubPullRequestEntry> {
         requested_teams,
         review_decision: r.try_get(18)?,
         checks_state: r.try_get(19)?,
+        check_counts: check_counts(r, 30)?,
+        task: None,
         mergeability: r.try_get(20)?,
         additions: r.try_get(21)?,
         deletions: r.try_get(22)?,
@@ -470,7 +514,8 @@ pub async fn find_by_repository_and_number(
                 pr.author_json, pr.labels_json, pr.requested_reviewers_json, pr.requested_teams_json,
                 pr.review_decision, pr.checks_state, pr.mergeability,
                 pr.additions, pr.deletions, pr.changed_files, pr.comment_count,
-                pr.created_at, pr.updated_at, pr.merged_at, pr.closed_at, pr.synced_at
+                pr.created_at, pr.updated_at, pr.merged_at, pr.closed_at, pr.synced_at,
+                pr.checks_passed, pr.checks_total
          FROM pull_requests pr
          JOIN projects p ON p.id = pr.project_id
          WHERE pr.repository = ?1 COLLATE NOCASE AND pr.number = ?2
@@ -514,7 +559,8 @@ pub async fn list_pull_requests(filter: &ListFilter) -> Result<ListPage> {
                 pr.author_json, pr.labels_json, pr.requested_reviewers_json, pr.requested_teams_json,
                 pr.review_decision, pr.checks_state, pr.mergeability,
                 pr.additions, pr.deletions, pr.changed_files, pr.comment_count,
-                pr.created_at, pr.updated_at, pr.merged_at, pr.closed_at, pr.synced_at
+                pr.created_at, pr.updated_at, pr.merged_at, pr.closed_at, pr.synced_at,
+                pr.checks_passed, pr.checks_total
          FROM pull_requests pr
          JOIN projects p ON p.id = pr.project_id
          WHERE (?1 IS NULL OR pr.state = ?1)

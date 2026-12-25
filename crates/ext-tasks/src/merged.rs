@@ -44,7 +44,7 @@ use futures::future::BoxFuture;
 use orbit_extension::{
     Host, HostResult, OperationOutput, Refusal,
     task_merge::{MergedPullRequest, PullRequestState},
-    task_pull_requests::TaskPullRequests,
+    task_pull_requests::{PublishingTask, PullRequestRef, TaskPullRequests},
 };
 use orbit_proto::instance_check::Commit;
 
@@ -89,6 +89,13 @@ impl TaskPullRequests for PullRequests {
 
     fn closed_unmerged(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<usize>> {
         Box::pin(closed_unmerged(project, number))
+    }
+
+    fn published_by(
+        &self,
+        pulls: Vec<PullRequestRef>,
+    ) -> BoxFuture<'_, HostResult<Vec<Option<PublishingTask>>>> {
+        Box::pin(async move { Ok(store::card::published_by(&pulls).await?) })
     }
 }
 

@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 
+use crate::wire::PullRequestCheckCounts;
+
 /// Percent-encodes a single URI path or query component (RFC 3986 unreserved bytes pass through).
 #[must_use]
 pub fn encode_component(value: &str) -> String {
@@ -250,6 +252,81 @@ pub fn rollup(statuses: &[&str]) -> Value {
     } else {
         Value::Null
     }
+}
+
+/// The head commit's checks in one GitHub answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadChecks {
+    /// The answer does not say which checks the head commit has.
+    Missing,
+    /// GitHub answered; both are `None` when the head commit has no checks.
+    Known {
+        /// `passing`, `failing` or `pending`.
+        state: Option<String>,
+        /// Passed and total checks.
+        counts: Option<PullRequestCheckCounts>,
+    },
+}
+
+/// Reads the head commit's check rollup from a pull request summary node.
+///
+/// GitHub answers `null` for a commit without checks, and also for a rollup it could not resolve, which it reports in
+/// the answer's `errors`. `partial` says that the answer carried errors, so a `null` rollup proves nothing.
+#[must_use]
+pub fn head_checks(raw: &Value, partial: bool) -> HeadChecks {
+    let Some(commit) = raw
+        .pointer("/commits/nodes/0/commit")
+        .filter(|commit| text(commit, "oid") == text(raw, "headRefOid"))
+    else {
+        return HeadChecks::Missing;
+    };
+    let none = HeadChecks::Known {
+        state: None,
+        counts: None,
+    };
+    let rollup_node = match commit.get("statusCheckRollup") {
+        None => return HeadChecks::Missing,
+        Some(Value::Null) if partial => return HeadChecks::Missing,
+        Some(Value::Null) => return none,
+        Some(node) => node,
+    };
+    let runs = count_states(rollup_node.pointer("/contexts/checkRunCountsByState"));
+    let statuses = count_states(rollup_node.pointer("/contexts/statusContextCountsByState"));
+    let (Some(runs), Some(statuses)) = (runs, statuses) else {
+        return HeadChecks::Missing;
+    };
+    let counts = PullRequestCheckCounts {
+        passed: runs.passed + statuses.passed,
+        total: runs.total + statuses.total,
+    };
+    if counts.total == 0 {
+        return none;
+    }
+    HeadChecks::Known {
+        state: rollup(&[check_status(rollup_node)])
+            .as_str()
+            .map(str::to_owned),
+        counts: Some(counts),
+    }
+}
+
+/// Sums one `…CountsByState` list, or `None` when the list or one of its entries is missing.
+fn count_states(list: Option<&Value>) -> Option<PullRequestCheckCounts> {
+    let mut counts = PullRequestCheckCounts {
+        passed: 0,
+        total: 0,
+    };
+    for entry in list?.as_array()? {
+        let count = entry.get("count")?.as_i64()?;
+        counts.total += count;
+        if matches!(
+            entry.get("state")?.as_str()?,
+            "SUCCESS" | "NEUTRAL" | "SKIPPED"
+        ) {
+            counts.passed += count;
+        }
+    }
+    Some(counts)
 }
 
 /// Deduplicates, disambiguates workflow names, and sorts check runs/status contexts (failures first).
@@ -646,4 +723,91 @@ fn classify(path: &str) -> &'static str {
         return "docs";
     }
     "code"
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{HeadChecks, head_checks};
+    use crate::wire::PullRequestCheckCounts;
+
+    fn node(rollup: &Value) -> Value {
+        json!({"headRefOid": "head", "commits": {"nodes": [
+            {"commit": {"oid": "head", "statusCheckRollup": rollup}}
+        ]}})
+    }
+
+    fn counted(state: &str, runs: &Value, statuses: &Value) -> Value {
+        node(&json!({"state": state, "contexts": {
+            "checkRunCountsByState": runs, "statusContextCountsByState": statuses
+        }}))
+    }
+
+    const NONE: HeadChecks = HeadChecks::Known {
+        state: None,
+        counts: None,
+    };
+
+    #[test]
+    fn head_checks_count_every_check_run_and_commit_status() {
+        let raw = counted(
+            "PENDING",
+            &json!([
+                {"state": "SUCCESS", "count": 3},
+                {"state": "NEUTRAL", "count": 1},
+                {"state": "SKIPPED", "count": 2},
+                {"state": "FAILURE", "count": 1},
+                {"state": "QUEUED", "count": 1},
+                {"state": "IN_PROGRESS", "count": 2}
+            ]),
+            &json!([{"state": "SUCCESS", "count": 1}, {"state": "PENDING", "count": 1}]),
+        );
+        assert_eq!(
+            head_checks(&raw, false),
+            HeadChecks::Known {
+                state: Some("pending".to_owned()),
+                counts: Some(PullRequestCheckCounts {
+                    passed: 7,
+                    total: 12
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn head_checks_tell_no_checks_from_missing_check_data() {
+        assert_eq!(head_checks(&node(&Value::Null), false), NONE);
+        assert_eq!(
+            head_checks(&counted("PENDING", &json!([]), &json!([])), false),
+            NONE
+        );
+        let mut other_commit = counted(
+            "SUCCESS",
+            &json!([{"state": "SUCCESS", "count": 1}]),
+            &json!([]),
+        );
+        other_commit["headRefOid"] = json!("newer");
+        for (raw, partial) in [
+            (node(&Value::Null), true),
+            (counted("SUCCESS", &Value::Null, &json!([])), false),
+            (counted("SUCCESS", &json!([]), &Value::Null), false),
+            (
+                counted("SUCCESS", &json!([{"state": "SUCCESS"}]), &json!([])),
+                false,
+            ),
+            (node(&json!({"state": "SUCCESS"})), false),
+            (
+                json!({"headRefOid": "head", "commits": {"nodes": [{"commit": {"oid": "head"}}]}}),
+                false,
+            ),
+            (
+                json!({"headRefOid": "head", "commits": {"nodes": [null]}}),
+                true,
+            ),
+            (other_commit, false),
+        ] {
+            assert_eq!(head_checks(&raw, partial), HeadChecks::Missing, "{raw}");
+        }
+    }
 }

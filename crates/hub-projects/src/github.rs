@@ -33,7 +33,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use laravel::http::client::{
     self, PendingRequest,
@@ -240,6 +240,8 @@ pub(crate) struct Answer {
     status: StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
+    /// Set when the shared client recognized this answer as a primary or secondary rate limit.
+    rate_limit: Option<orbit_github_api::RateLimit>,
 }
 
 impl Answer {
@@ -255,6 +257,10 @@ impl Answer {
         &self.headers
     }
 
+    pub(crate) fn rate_limit(&self) -> Option<orbit_github_api::RateLimit> {
+        self.rate_limit
+    }
+
     pub(crate) fn json<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
         serde_json::from_slice(&self.body)
     }
@@ -268,6 +274,46 @@ impl Answer {
 /// The body is read as it arrives and the read stops once it passes the limit.
 async fn send(request: PendingRequest) -> Result<Answer> {
     send_bounded(request, BODY_LIMIT).await
+}
+
+/// Why no installation token could be had. Callers that cannot wait for a rate limit read it as a [`GitHubError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenError {
+    /// GitHub's rate limit stops the installation lookup or the mint until this time.
+    RateLimited(DateTime<Utc>),
+    /// Any other failure.
+    Failed(GitHubError),
+}
+
+impl From<GitHubError> for TokenError {
+    fn from(error: GitHubError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<TokenError> for GitHubError {
+    fn from(error: TokenError) -> Self {
+        match error {
+            TokenError::RateLimited(_) => Self::Unavailable,
+            TokenError::Failed(error) => error,
+        }
+    }
+}
+
+/// [`send`] for the steps to an installation token: a rate limit keeps its retry time, whether GitHub answered with it
+/// or the shared client held the request back.
+async fn send_for_token(request: PendingRequest) -> std::result::Result<Answer, TokenError> {
+    let answer = send_checked(request).await.map_err(|error| match error {
+        orbit_github_api::ApiError::RateLimited(limit) => TokenError::RateLimited(limit.retry_at),
+        error => {
+            tracing::warn!(%error, "GitHub request failed");
+            TokenError::Failed(GitHubError::Unavailable)
+        }
+    })?;
+    match answer.rate_limit() {
+        Some(limit) => Err(TokenError::RateLimited(limit.retry_at)),
+        None => Ok(answer),
+    }
 }
 
 /// Sends a request with an explicit response byte cap (e.g. 8 MiB for raw PR diffs, 1 MiB for file expansion),
@@ -288,6 +334,7 @@ pub(super) async fn send_bounded(request: PendingRequest, limit: usize) -> Resul
     Ok(Answer {
         status: response.status(),
         headers: response.headers().clone(),
+        rate_limit: response.rate_limit(),
         body: response.into_body(),
     })
 }
@@ -306,6 +353,7 @@ pub(super) async fn send_checked(
     Ok(Answer {
         status: response.status(),
         headers: response.headers().clone(),
+        rate_limit: response.rate_limit(),
         body: response.into_body(),
     })
 }

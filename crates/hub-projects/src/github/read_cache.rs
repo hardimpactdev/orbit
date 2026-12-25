@@ -9,7 +9,7 @@ use chrono::Utc;
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 use super::{
-    Credentials, GitHubError, Repository, Result,
+    Credentials, GitHubError, Repository, Result, TokenError,
     repository::installation_with_slug,
     token::{CACHE_TTL, CachedToken, Token, mint},
 };
@@ -21,11 +21,15 @@ pub enum Permission {
     Checks,
     /// GitHub Actions runs and jobs, for the Hub's Actions observation.
     Actions,
-    /// Pull request summaries, details, diffs, checks, and commit statuses.
+    /// Pull request summaries with their checks. The check rollup hangs under a commit, and in a private repository
+    /// GitHub resolves a commit only with `contents: read`; `checks` and `statuses` then cover its entries.
     PullRequests,
-    /// Minimal pull-requests-only read fallback when checks/statuses are not granted.
+    /// [`Self::PullRequests`] with `actions: read`, which the workflow name of each check run needs.
+    PullRequestDetail,
+    /// A pull request and its changed files. Also the summaries without their checks, where the installation grants
+    /// less than [`Self::PullRequests`].
     PullRequestsMinimal,
-    /// Pull request file contents expansion (`contents: read` + `pull_requests: read`).
+    /// A pull request with its commits or file contents: activity, one commit's diff and file expansion.
     PullRequestContents,
     /// The Factory merge driver: checks and statuses read, contents and pull requests write.
     MergeQueue,
@@ -37,11 +41,14 @@ impl Permission {
             Self::Contents => BTreeMap::from([("contents".to_owned(), "read".to_owned())]),
             Self::Checks => BTreeMap::from([("checks".to_owned(), "read".to_owned())]),
             Self::Actions => BTreeMap::from([("actions".to_owned(), "read".to_owned())]),
-            Self::PullRequests => BTreeMap::from([
-                ("pull_requests".to_owned(), "read".to_owned()),
-                ("checks".to_owned(), "read".to_owned()),
-                ("statuses".to_owned(), "read".to_owned()),
-            ]),
+            Self::PullRequests => ["pull_requests", "contents", "checks", "statuses"]
+                .map(|name| (name.to_owned(), "read".to_owned()))
+                .into(),
+            Self::PullRequestDetail => {
+                let mut grant = Self::PullRequests.grant();
+                grant.insert("actions".to_owned(), "read".to_owned());
+                grant
+            }
             Self::PullRequestsMinimal => {
                 BTreeMap::from([("pull_requests".to_owned(), "read".to_owned())])
             }
@@ -84,18 +91,19 @@ impl ReadCache {
         repository: &Repository,
         permission: Permission,
     ) -> Result<String> {
-        self.token_with_installation(api, repository, permission)
-            .await
-            .map(|(token, _)| token)
+        Ok(self
+            .token_with_installation(api, repository, permission)
+            .await?
+            .0)
     }
 
-    /// Gets a scoped token together with its resolved GitHub installation ID.
+    /// Gets a scoped token together with its resolved GitHub installation ID. A rate limit keeps its retry time.
     pub async fn token_with_installation(
         &self,
         api: &str,
         repository: &Repository,
         permission: Permission,
-    ) -> Result<(String, i64)> {
+    ) -> std::result::Result<(String, i64), TokenError> {
         self.entry_token(api, repository, permission)
             .await
             .map(|(token, id, _)| (token, id))
@@ -119,7 +127,7 @@ impl ReadCache {
         api: &str,
         repository: &Repository,
         permission: Permission,
-    ) -> Result<(String, i64, Option<String>)> {
+    ) -> std::result::Result<(String, i64, Option<String>), TokenError> {
         let slot = self.slot(key(repository));
         let mut entry = slot.lock().await;
         let credentials = Credentials::stored().await?;
@@ -157,7 +165,7 @@ impl ReadCache {
         let jwt = credentials.jwt()?;
         let token = mint(api, repository, &jwt, installation_id, permission.grant())
             .await
-            .and_then(CachedToken::new);
+            .and_then(|token| Ok(CachedToken::new(token)?));
         match token {
             Ok(token) => {
                 let secret = token.secret().to_owned();

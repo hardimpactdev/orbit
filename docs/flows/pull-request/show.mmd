@@ -17,6 +17,10 @@ sequenceDiagram
     G--xC: 404 not_found · 422 validation.failed
   else authorized Project
     G->>GH: Reuse short-TTL detail cache or fetch via ReadCache (viewer-free)<br/>8 MB diff cap · 1 MB file-contents cap
+    %%> Token, read-only for the one repository:
+    %%> - diff of the pull request: `pull_requests`
+    %%> - activity, diff of one commit, and file contents: `pull_requests` and `contents`
+    %%> - detail: `pull_requests`, `contents`, `checks`, `statuses` and `actions`
     alt GitHub read succeeded
       GH-->>G: Normalized detail, activity, diff, or file contents
       G-->>C: 200 Pull request view

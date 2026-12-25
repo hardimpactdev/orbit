@@ -6223,6 +6223,9 @@ mod linux_placement;
 #[path = "tasks_page_tests.rs"]
 mod page;
 
+#[path = "tasks_pull_request_list_tests.rs"]
+mod pull_request_list;
+
 #[path = "tasks_interactive_tests.rs"]
 mod interactive;
 

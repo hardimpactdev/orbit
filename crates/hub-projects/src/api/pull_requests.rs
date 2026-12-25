@@ -9,9 +9,10 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::container::Inject;
+use orbit_extension::task_pull_requests::{PullRequestRef, TaskPullRequests};
 use orbit_github_pr::wire::{
-    HubPullRequestListResponse, HubPullRequestLookupResponse, HubPullRequestRefreshResponse,
-    HubPullRequestViewResponse,
+    HubPullRequestEntry, HubPullRequestListResponse, HubPullRequestLookupResponse,
+    HubPullRequestRefreshResponse, HubPullRequestViewResponse, PullRequestTask,
 };
 use orbit_hub_core::access::Caller;
 use serde::Deserialize;
@@ -169,6 +170,37 @@ fn map_pr_error(error: PrReadError) -> ApiError {
     }
 }
 
+/// Names the Orbit task that published each entry, in one read for all of them. The core cannot read the Tasks tables:
+/// without the extension, or when its read fails, the entries stay as they are.
+async fn link_tasks(entries: &mut [HubPullRequestEntry]) {
+    let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await else {
+        return;
+    };
+    let pulls = entries
+        .iter()
+        .map(|entry| PullRequestRef {
+            project: entry.project_id.parse().unwrap_or_default(),
+            url: entry.url.clone(),
+        })
+        .collect();
+    match tasks.published_by(pulls).await {
+        Ok(published) => {
+            for (entry, task) in entries.iter_mut().zip(published) {
+                entry.task = task.map(|task| PullRequestTask {
+                    id: task.id,
+                    number: task.number,
+                    project_code: task.project_code,
+                    tokens: task.tokens,
+                });
+            }
+        }
+        Err(error) => tracing::warn!(
+            code = error.code,
+            "Tasks could not name the tasks of listed pull requests"
+        ),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListQuery {
@@ -197,6 +229,7 @@ async fn list(caller: Option<Extension<Caller>>, Query(query): Query<ListQuery>)
         cursor: query.cursor,
     };
     let mut page = store::list_pull_requests(&filter).await?;
+    link_tasks(&mut page.entries).await;
     let sync = store::sync_summary().await?;
     let (viewer_login, can_write, _) =
         caller_viewer_summary(caller.as_ref().map(|Extension(c)| c)).await?;
@@ -259,7 +292,8 @@ async fn lookup(
     })?;
     let canonical = format!("{}/{}", repo.owner, repo.name);
 
-    if let Some(entry) = store::find_by_repository_and_number(&canonical, query.number).await? {
+    if let Some(mut entry) = store::find_by_repository_and_number(&canonical, query.number).await? {
+        link_tasks(std::slice::from_mut(&mut entry)).await;
         return Ok(data(HubPullRequestLookupResponse { entry }));
     }
 
@@ -300,7 +334,7 @@ async fn lookup(
     .await?;
     store::upsert_pr(&item).await?;
 
-    let entry = store::find_by_repository_and_number(&item.repository, item.number)
+    let mut entry = store::find_by_repository_and_number(&item.repository, item.number)
         .await?
         .ok_or_else(|| {
             ApiError::new(
@@ -309,6 +343,7 @@ async fn lookup(
                 "Pull request could not be resolved after sync.",
             )
         })?;
+    link_tasks(std::slice::from_mut(&mut entry)).await;
     Ok(data(HubPullRequestLookupResponse { entry }))
 }
 
@@ -504,17 +539,6 @@ async fn authorize_write(
     Ok((project, repo, resolved.token))
 }
 
-async fn post_write_invalidate(observer: &PrObserver, project_id: i64, number: i64) {
-    observer.detail_cache().invalidate_pr(project_id, number);
-    if let Ok(sources) = store::list_sources().await
-        && let Some(src) = sources.into_iter().find(|s| s.project_id == project_id)
-    {
-        observer.hint_pr(src.repository_id, number);
-        return;
-    }
-    observer.refresh_project(project_id);
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ActionBody {
@@ -542,7 +566,7 @@ async fn pr_action(
     )
     .await
     .map_err(map_write_error)?;
-    post_write_invalidate(&observer, project.id, number).await;
+    observer.refresh_pr(project.id, number);
     Ok(data(res))
 }
 
@@ -563,7 +587,7 @@ async fn pr_comment(
     let res = writes::add_pr_comment(state.github_api.as_ref(), &token, &repo, number, &body.body)
         .await
         .map_err(map_write_error)?;
-    post_write_invalidate(&observer, project.id, number).await;
+    observer.refresh_pr(project.id, number);
     Ok(data(res))
 }
 
@@ -598,7 +622,7 @@ async fn pr_review(
     )
     .await
     .map_err(map_write_error)?;
-    post_write_invalidate(&observer, project.id, number).await;
+    observer.refresh_pr(project.id, number);
     Ok(data(res))
 }
 
@@ -627,7 +651,7 @@ async fn pr_reply(
     )
     .await
     .map_err(map_write_error)?;
-    post_write_invalidate(&observer, project.id, number).await;
+    observer.refresh_pr(project.id, number);
     Ok(data(res))
 }
 
@@ -656,7 +680,7 @@ async fn pr_resolution(
     )
     .await
     .map_err(map_write_error)?;
-    post_write_invalidate(&observer, project.id, number).await;
+    observer.refresh_pr(project.id, number);
     Ok(data(res))
 }
 
@@ -687,7 +711,7 @@ async fn pr_reaction(
     )
     .await
     .map_err(map_write_error)?;
-    post_write_invalidate(&observer, project.id, number).await;
+    observer.refresh_pr(project.id, number);
     Ok(data(res))
 }
 
@@ -718,7 +742,7 @@ async fn pr_edit(
     )
     .await
     .map_err(map_write_error)?;
-    post_write_invalidate(&observer, project.id, number).await;
+    observer.refresh_pr(project.id, number);
     Ok(data(res))
 }
 
@@ -755,16 +779,7 @@ async fn refresh(
                     "number must be positive",
                 ));
             }
-            observer.detail_cache().invalidate_pr(project.id, num);
-            if let Some(src) = store::list_sources()
-                .await?
-                .into_iter()
-                .find(|s| s.project_id == project.id)
-            {
-                observer.hint_pr(src.repository_id, num);
-            } else {
-                observer.refresh_project(project.id);
-            }
+            observer.refresh_pr(project.id, num);
         } else {
             observer.refresh_project(project.id);
         }
@@ -784,4 +799,4 @@ async fn refresh(
 
 #[cfg(test)]
 #[path = "pull_requests_tests.rs"]
-mod tests;
+pub(crate) mod tests;

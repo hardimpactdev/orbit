@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>Conn Desktop · iOS · API client
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>pr_sources · pull_requests · projects
+  participant D as Database<br/>pr_sources · pull_requests · projects · tasks
   C->>G: List projected pull requests<br/>GET /api/v1/pull-requests
   Note over G: Check WireGuard peer, Gateway access & query<br/>403 · 422
   %%> Checks:
@@ -15,4 +15,16 @@ sequenceDiagram
   %%> - accepts `state` (`open|closed|merged|all`), `project`, `q`, `limit` (`1..=100`), and keyset `cursor`
   G->>D: Read projected PRs joined with Orbit Projects<br/>ordered by updated_at DESC, repository_id ASC, number DESC
   D-->>G: Page of pull requests & sync freshness
+  opt Page has pull requests
+    G->>D: Read the tasks that published them<br/>one query for the whole page, the extension's switch included
+    D-->>G: Task ID, number, Project code & tokens
+    %%> What it does:
+    %%> - finds none with the Tasks extension off
+    %%> - matches a task by Project and pull request URL, which names the repository and the number
+    %%> - counts ended and archived tasks too; of several tasks, the highest ID wins
+    %%> - sums tokens as the task card does, and leaves them out when nothing was recorded
+  end
+  %%> Reads:
+  %%> - never asks GitHub; `checksState` and `checkCounts` are as fresh as the last observation
+  %%> - leaves out `checksState`, `checkCounts` and `task` when they are unknown
   G-->>C: 200 Pull request list<br/>entries · truncated · nextCursor · sync

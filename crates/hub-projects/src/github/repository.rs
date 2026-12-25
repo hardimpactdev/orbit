@@ -9,7 +9,7 @@ use laravel::http::client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Credentials, GitHubError, Result, ok_json, request, send};
+use super::{Credentials, GitHubError, Result, TokenError, ok_json, request, send, send_for_token};
 
 /// A repository on github.com: owner and name, each GitHub's own characters only, so they go into a path as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,9 +113,9 @@ pub async fn repository_installation(
     credentials: &Credentials,
     repository: &Repository,
 ) -> Result<i64> {
-    installation_with_slug(api, credentials, repository)
-        .await
-        .map(|(id, _)| id)
+    Ok(installation_with_slug(api, credentials, repository)
+        .await?
+        .0)
 }
 
 /// [`repository_installation`], with the App's slug when GitHub names it for this App.
@@ -123,9 +123,9 @@ pub(super) async fn installation_with_slug(
     api: &str,
     credentials: &Credentials,
     repository: &Repository,
-) -> Result<(i64, Option<String>)> {
+) -> std::result::Result<(i64, Option<String>), TokenError> {
     let jwt = credentials.jwt()?;
-    let response = send(
+    let response = send_for_token(
         request(
             client::reqwest::Method::GET,
             api,
@@ -135,11 +135,11 @@ pub(super) async fn installation_with_slug(
     )
     .await?;
     if response.status() == 404 {
-        return Err(GitHubError::NotInstalled);
+        return Err(GitHubError::NotInstalled.into());
     }
     let installation = ok_json(&response)?;
     if installation["suspended_at"].is_string() {
-        return Err(GitHubError::NotInstalled);
+        return Err(GitHubError::NotInstalled.into());
     }
     let id = installation["id"]
         .as_i64()
