@@ -3198,12 +3198,13 @@ impl Inner {
 
     /// An app's context as a prompt block.
     fn context_block(&self, entry: &conn_provider::AppContextEntry) -> String {
-        let block = format!("<external_{0}>{1}</external_{0}>", entry.key, entry.text);
-        if self.config.flavor.driver == crate::antigravity::DRIVER {
-            prompt::neutralize_slash_tokens(&block)
+        let text = if self.config.flavor.driver == crate::antigravity::DRIVER {
+            // Without the tags, which would join the first and last lines of its code fences.
+            prompt::neutralize_slash_tokens(&entry.text)
         } else {
-            block
-        }
+            entry.text.clone()
+        };
+        format!("<external_{0}>{text}</external_{0}>", entry.key)
     }
 
     async fn image_blocks(&self, attachments: &[Value]) -> ProviderResult<Vec<J>> {

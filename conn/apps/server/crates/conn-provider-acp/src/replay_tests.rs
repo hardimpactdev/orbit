@@ -5785,6 +5785,50 @@ async fn antigravity_keeps_the_old_goal_when_the_agent_is_gone() {
     }
 }
 
+/// The tags around an app's context share a line with its first and last fence. The fenced
+/// commands stay as they are and the prose between them does not, in a prompt and in a steer.
+#[tokio::test(start_paused = true)]
+async fn antigravity_reads_the_fences_of_an_apps_context_without_its_tags() {
+    for (text, sent) in [
+        (
+            "Example:\n```sh\n/plan next\n```",
+            "Example:\n```sh\n/plan next\n```",
+        ),
+        (
+            "```sh\na\n\nb\n```\nUse /goal next\n```\nc\n```",
+            "```sh\na\n\nb\n```\nUse \u{200B}/goal next\n```\nc\n```",
+        ),
+    ] {
+        let context = |key: &str| {
+            vec![conn_provider::AppContextEntry {
+                key: key.into(),
+                text: text.into(),
+            }]
+        };
+        let mut harness = MockAgyHarness::open("1.6.4").await;
+        let input = harness.turn_input("hello", context("first"));
+        harness.session.start_turn(input).await.expect("start turn");
+        assert_eq!(
+            block_texts(&harness.next_outbound().await)[0],
+            format!("<external_first>{sent}</external_first>")
+        );
+        harness
+            .update(json!({"sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "working"}}))
+            .await;
+        let turn = harness.current_provider_turn_id();
+        let steer = harness.steer_input(&turn, "s1", "hi", context("second"));
+        harness.session.steer_turn(steer).await.expect("steer");
+        assert_eq!(
+            block_texts(&harness.next_outbound().await),
+            [
+                format!("<external_second>{sent}</external_second>"),
+                "hi".to_owned()
+            ]
+        );
+    }
+}
+
 /// The server's own `/compact` is a command, not text that mentions one.
 #[tokio::test(start_paused = true)]
 async fn antigravity_still_runs_the_servers_own_compaction() {

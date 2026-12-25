@@ -95,6 +95,23 @@ pub(crate) fn restore_slash_tokens(text: &str) -> String {
     text.replace("\u{200B}/", "/")
 }
 
+/// Whether a code fence can close after `prefix` on its line: indented, quoted (`>`), or in the
+/// numbered lines of a terminal chip (`12 | `).
+fn closes_fence_after(prefix: &str) -> bool {
+    prefix
+        .chars()
+        .all(|c| c.is_whitespace() || c.is_ascii_digit() || matches!(c, '>' | '|'))
+}
+
+/// Whether one can open there: also in a list item, or after a label such as `comment: `.
+fn opens_fence_after(prefix: &str) -> bool {
+    prefix.trim_end().ends_with(':')
+        || prefix.chars().all(|c| {
+            closes_fence_after(c.encode_utf8(&mut [0; 4]))
+                || matches!(c, '-' | '*' | '+' | '.' | ')')
+        })
+}
+
 /// The code spans and fences of `text`, as Markdown pairs them: a fence ends at a line of at
 /// least as many backticks, a span at the next run as long in the same paragraph. An opener
 /// without a partner starts no code.
@@ -102,8 +119,8 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     struct Run {
         start: usize,
         len: usize,
-        starts_line: bool,
-        ends_line: bool,
+        opens_fence: bool,
+        closes_fence: bool,
     }
     let mut runs: Vec<Run> = Vec::new();
     let mut blank_lines = Vec::new();
@@ -119,25 +136,27 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
                 _ => runs.push(Run {
                     start: line_start + at,
                     len: 1,
-                    starts_line: line.get(..at).is_some_and(|s| s.trim().is_empty()),
-                    ends_line: false,
+                    opens_fence: false,
+                    closes_fence: false,
                 }),
             }
         }
-        if let Some(run) = runs.get_mut(first..).and_then(<[Run]>::last_mut) {
-            let end = run.start + run.len - line_start;
-            run.ends_line = line.get(end..).is_some_and(|s| s.trim().is_empty());
+        // Only a line's last run can be a fence: no backtick may follow it.
+        if let Some(run) = runs.get_mut(first..).and_then(<[Run]>::last_mut)
+            && run.len >= 3
+        {
+            let at = run.start - line_start;
+            let prefix = line.get(..at).unwrap_or_default();
+            let rest = line.get(at + run.len..).unwrap_or_default();
+            run.opens_fence = opens_fence_after(prefix);
+            run.closes_fence = closes_fence_after(prefix) && rest.trim().is_empty();
         }
         line_start += line.len();
     }
     // The longest fence end at or after each run, so an open fence costs no search.
     let mut fence_ends = vec![0; runs.len() + 1];
     for (n, run) in runs.iter().enumerate().rev() {
-        let own = if run.starts_line && run.ends_line {
-            run.len
-        } else {
-            0
-        };
+        let own = if run.closes_fence { run.len } else { 0 };
         let later = fence_ends.get(n + 1).copied().unwrap_or(0);
         if let Some(longest) = fence_ends.get_mut(n) {
             *longest = own.max(later);
@@ -147,9 +166,9 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut open = 0;
     while let Some(run) = runs.get(open) {
         let mut rest = runs.iter().enumerate().skip(open + 1);
-        let close = if run.starts_line && run.len >= 3 {
+        let close = if run.opens_fence {
             if fence_ends.get(open + 1).is_some_and(|l| *l >= run.len) {
-                rest.find(|(_, r)| r.starts_line && r.ends_line && r.len >= run.len)
+                rest.find(|(_, r)| r.closes_fence && r.len >= run.len)
             } else {
                 None
             }
@@ -288,6 +307,28 @@ mod tests {
             (
                 "/goal a\n```sh\n/goal b\n\ncd /srv\n```\n/goal c",
                 "\u{200B}/goal a\n```sh\n/goal b\n\ncd /srv\n```\n\u{200B}/goal c",
+            ),
+            // Fences in a list, in a quote and after a label, each with a blank line inside.
+            (
+                "- ```sh\n  /plan a\n\n  b\n  ```\n- Use /goal next\n- ```\n  c\n  ```",
+                "- ```sh\n  /plan a\n\n  b\n  ```\n- Use \u{200B}/goal next\n- ```\n  c\n  ```",
+            ),
+            (
+                "> ```\n> /plan a\n\n> ```\n> /goal b\n> ```\n> c\n> ```",
+                "> ```\n> /plan a\n\n> ```\n> \u{200B}/goal b\n> ```\n> c\n> ```",
+            ),
+            (
+                "comment: ```sh\n/plan a\n\nb\n```\n/goal c\n```\nd\n```",
+                "comment: ```sh\n/plan a\n\nb\n```\n\u{200B}/goal c\n```\nd\n```",
+            ),
+            (
+                "1 | ```\n2 | /plan a\n\n3 | ```\n4 | /goal b",
+                "1 | ```\n2 | /plan a\n\n3 | ```\n4 | \u{200B}/goal b",
+            ),
+            // A span of three backticks on one line opens no fence.
+            (
+                "```run /plan a``` then /goal b\n```\nc\n```",
+                "```run /plan a``` then \u{200B}/goal b\n```\nc\n```",
             ),
             // Stray backticks in two paragraphs are no code span, nor is an open fence.
             (
