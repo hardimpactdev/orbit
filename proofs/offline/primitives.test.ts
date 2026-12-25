@@ -1,3 +1,4 @@
+import "./env";
 import { test, expect } from "bun:test";
 import { bind } from "../diff";
 import { parseInventory } from "../lib/containers";
@@ -86,7 +87,7 @@ test("redaction covers environment, URL, PEM, headers and bare tokens", () => {
 test("diff requires exactly one --chart family/command before reading proof state", async () => {
   const invalid = ["", "create", "/create", "rule/", "rule/a/b", "../create", "rule/..", "rule/a b", "--x/y"];
   for (const chart of invalid)
-    await expect(record("firewall", chart, async () => {})).rejects.toThrow("invalid proof chart");
+    await expect(record("control", chart, async () => {})).rejects.toThrow("invalid proof chart");
   for (const args of [
     [],
     ["--chart"],
@@ -105,11 +106,11 @@ test("diff requires exactly one --chart family/command before reading proof stat
 test("binding checks the expected chart independently of the world, build and process identities", () => {
   const build = {
     build_sha: "b".repeat(40),
-    candidates: { "orbit-hub": "c".repeat(64), "orbit-agent": "d".repeat(64) },
+    candidates: { "orbit-hub": "c".repeat(64), "orbit-agent": "d".repeat(64), "orbit-dns": "f".repeat(64) },
   };
   const w = {
     id: "op123456789abc",
-    topology: "firewall",
+    topology: "control",
     image_fingerprint: "e".repeat(64),
     ips: {} as World["ips"],
     WORLD_API_URL: "",
@@ -157,7 +158,7 @@ test("binding checks the expected chart independently of the world, build and pr
     { passed: false },
     { passed: 1 },
     { world: "other" },
-    { topology: "release" },
+    { topology: "deploy" },
     { chart: undefined },
     { chart: "firewall-rule/" },
     { chart: other },

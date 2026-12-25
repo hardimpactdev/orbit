@@ -1,3 +1,4 @@
+import "./env";
 import { test, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { Events, observe, relayUrl, operationFact, ruleFact } from "../lib/api";
@@ -50,7 +51,7 @@ test("only a PONG and terminal MSG carry realtime evidence, without raw sensitiv
     id,
     kind: "firewall.allow",
     status: "succeeded",
-    node: "app-dev",
+    node: "node-a",
     error: secret,
     result: { token: secret },
     input: { key: secret },

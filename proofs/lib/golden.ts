@@ -1,8 +1,21 @@
 import { createHash } from "node:crypto";
-import { existsSync, globSync, readFileSync, statSync } from "node:fs";
+import { globSync, readFileSync, statSync } from "node:fs";
 import { allVolumes, appDevices, validateStationPin, volumeConfig, volumes, type StationPin } from "./apps";
-import { incus, incusAsync, members, post, scoped, settle, volumePool, type World } from "./incus";
-import { appNodes, type Node, type Topology } from "./topology";
+import {
+  incus,
+  incusAsync,
+  isMachine,
+  members,
+  post,
+  project,
+  running,
+  scoped,
+  settle,
+  sharedPool,
+  volumePool,
+  type World,
+} from "./incus";
+import { appNodes, topologies, type Node, type Topology } from "./topology";
 
 // A golden world is an enrolled world without candidates worth trusting: its
 // guests and volumes are cloned, then every candidate binary is replaced while
@@ -11,13 +24,21 @@ import { appNodes, type Node, type Topology } from "./topology";
 export const enabled = process.env.ORBIT_PROOF_GOLDEN === "1";
 const DAY = 86_400_000;
 export const MAX_AGE = 7 * DAY;
+
+// Templates outlive every run, so they must never land among a host's own instances.
+export function checkHost(on = enabled, name = project, pool = sharedPool) {
+  if (!on) return;
+  if (name === "default") throw Error("golden worlds need their own Incus project, set ORBIT_PROOF_PROJECT");
+  if (!pool) throw Error("golden worlds need ORBIT_PROOF_POOL");
+}
+
 const tag = "user.proof-golden";
 const baked = "user.proof-golden-baked";
 const pinned = "user.proof-golden-station";
 const snapshot = "golden";
 
 export const inputs = [
-  "proofs/lib/{world,apps,topology,golden}.ts",
+  "proofs/lib/{world,apps,topology,golden,warm}.ts",
   "proofs/instance/fixtures.ts",
   "crates/agent/assets/**",
   "crates/agent/src/executor/{roles,node_setup}/**",
@@ -41,11 +62,21 @@ export function digestFiles(patterns: string[], cwd = ".") {
   return total.digest("hex");
 }
 
-export type Recipe = Pick<World, "topology" | "image_fingerprint" | "station" | "cidr">;
+export type Recipe = Pick<World, "topology" | "image_fingerprint" | "machine_fingerprint" | "station" | "cidr">;
 export function recipe(w: Recipe, spec: unknown, source = digestFiles(inputs)) {
   if (!w.cidr) throw Error("a golden world needs a fixed subnet");
   return createHash("sha256")
-    .update(JSON.stringify([w.topology, spec, w.image_fingerprint, w.station?.sha256 ?? null, w.cidr, source]))
+    .update(
+      JSON.stringify([
+        w.topology,
+        spec,
+        w.image_fingerprint,
+        w.machine_fingerprint ?? null,
+        w.station?.sha256 ?? null,
+        w.cidr,
+        source,
+      ]),
+    )
     .digest("hex");
 }
 
@@ -92,48 +123,66 @@ export function stations(w: Pick<World, "topology" | "slot">, found: Inventory):
     .map(([commit, sha256]) => validateStationPin(commit, sha256));
 }
 
-async function remove(old: Inventory) {
-  await settle(old.instances.map((i) => incusAsync("delete", i.name, "--force")), [], "golden cleanup failed");
+type Run = (...args: string[]) => Promise<string>;
+async function remove(old: Inventory, run: Run = incusAsync) {
+  await settle(old.instances.map((i) => run("delete", i.name, "--force")), [], "golden cleanup failed");
   await settle(
-    old.volumes.map((v) => incusAsync("storage", "volume", "delete", v.pool!, v.name)),
+    old.volumes.map((v) => run("storage", "volume", "delete", v.pool!, v.name)),
     [],
     "golden cleanup failed",
   );
 }
 
+// Everything else baked for this topology and slot. The caller holds the slot's only
+// subnet, so no other run can be cloning or baking any of it.
+export function superseded(found: Inventory, base: string): Inventory {
+  const family = base.slice(0, -12);
+  const old = (items: Item[]) =>
+    items.filter((i) => {
+      const key = i.name.slice(family.length);
+      return i.name.startsWith(family) && /^[0-9a-f]{12}-/.test(key) && !i.name.startsWith(base + "-") && i.config[tag];
+    });
+  return { instances: old(found.instances), volumes: old(found.volumes) };
+}
+
 // Turn a freshly enrolled world into the template. Snapshots come before the
 // new names, so a clone inherits the enrolled configuration and not the tags.
-export async function publish(w: World) {
+// The world's own tag goes last. A failure before that leaves every part either to
+// `down`, by its old name and owner, or to pruning, by its new name and golden tag.
+export async function publish(w: World, run: Run = incusAsync, found = inventory()) {
   const base = templateName(w);
   const pool = volumePool(w);
-  const old = inventory();
   const mine = (items: Item[]) => items.filter((i) => i.name.startsWith(base + "-"));
-  await remove({ instances: mine(old.instances), volumes: mine(old.volumes) });
-  await settle(members(w).map((g) => incusAsync("stop", w.id + "-" + g, "--timeout", "60")));
+  await remove({ instances: mine(found.instances), volumes: mine(found.volumes) }, run);
+  await settle(running(w).map((g) => run("stop", w.id + "-" + g, "--timeout", "60")));
   await settle(
     members(w).map(async (g) => {
       const name = w.id + "-" + g;
       const devices = appNodes(w).includes(g as Node) ? Object.keys(appDevices(w, g as Node)) : [];
-      await incusAsync("config", "device", "remove", name, "eth0", ...devices);
-      await incusAsync("snapshot", "create", name, snapshot);
-      await incusAsync("config", "set", name, tag + "=" + w.golden, "user.proof=");
-      await incusAsync("rename", name, base + "-" + g);
+      await run("config", "device", "remove", name, "eth0", ...devices);
+      await run("snapshot", "create", name, snapshot);
+      await run("config", "set", name, tag + "=" + w.golden);
+      await run("rename", name, base + "-" + g);
+      await run("config", "set", base + "-" + g, "user.proof=");
     }),
   );
   await settle(
     allVolumes(w).map(async ({ volume, node, path }) => {
-      await incusAsync("storage", "volume", "snapshot", "create", pool, volume, snapshot);
-      await incusAsync("storage", "volume", "set", pool, volume, tag + "=" + w.golden, "user.proof=");
-      await incusAsync("storage", "volume", "rename", pool, volume, `${base}-${node}-${path}`);
+      const kept = `${base}-${node}-${path}`;
+      await run("storage", "volume", "snapshot", "create", pool, volume, snapshot);
+      await run("storage", "volume", "set", pool, volume, tag + "=" + w.golden);
+      await run("storage", "volume", "rename", pool, volume, kept);
+      await run("storage", "volume", "set", pool, kept, "user.proof=");
     }),
   );
-  await incusAsync(
+  await run(
     "config",
     "set",
     base + "-gateway",
     ...(w.station ? [`${pinned}=${w.station.commit}:${w.station.sha256}`] : []),
     baked + "=" + new Date().toISOString(),
   );
+  await remove(superseded(found, base), run);
 }
 
 // Copy-on-write clones, tagged with their owner by the same call that makes them.
@@ -156,7 +205,7 @@ export async function clone(w: World) {
     members(w).map((g) =>
       post("/1.0/instances", {
         name: w.id + "-" + g,
-        type: "container",
+        type: isMachine(w, g) ? "virtual-machine" : "container",
         profiles: [],
         config: { "user.proof": w.id },
         devices: {
@@ -168,7 +217,10 @@ export async function clone(w: World) {
     ),
   );
   for (const g of members(w))
-    if (incus("config", "get", w.id + "-" + g, "volatile.base_image") !== w.image_fingerprint)
+    if (
+      incus("config", "get", w.id + "-" + g, "volatile.base_image") !==
+      (isMachine(w, g) ? w.machine_fingerprint : w.image_fingerprint)
+    )
       throw Error(g + " base image mismatch");
 }
 
@@ -194,6 +246,8 @@ export function stale(found: Inventory, now = Date.now()) {
       ...[...items.instances, ...items.volumes].map((i) => Date.parse(i.created_at ?? "") || 0),
     );
     if (!time(base) && now - created < DAY / 24) return [];
+    // No run can ask for a topology that is gone.
+    if (!Object.hasOwn(topologies, base.slice("golden-".length, -15))) return [{ base, ...items }];
     if (newest.get(base.slice(0, -13)) === base && now - time(base) < MAX_AGE) return [];
     return [{ base, ...items }];
   });

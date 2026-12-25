@@ -1,3 +1,4 @@
+import "./env";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -101,6 +102,7 @@ test("candidate transport preserves only the locked executable set and original 
     const candidates = {
       "orbit-hub": stage("orbit-hub", build_sha),
       "orbit-agent": stage("orbit-agent", "agent"),
+      "orbit-dns": stage("orbit-dns", "resolver"),
     };
     const release = { commit, sha256: stage("orbit-hub-b", commit) };
     const locked = JSON.stringify({ build_sha, candidates, release });
@@ -112,7 +114,7 @@ test("candidate transport preserves only the locked executable set and original 
     const restore = () => step("proof", "Restore locked candidates", dir, { ...env, DIGEST: digest });
     expect(restore()).toBe(0);
     const dest = env.WORLD_BIN;
-    expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-hub", "orbit-hub-b", manifest]);
+    expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest]);
     for (const name of [...Object.keys(candidates), "orbit-hub-b"])
       expect(statSync(dest + "/" + name).mode & 0o777).toBe(0o755);
     expect(readFileSync(dest + "/" + manifest, "utf8")).toBe(locked);

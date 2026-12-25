@@ -1,4 +1,5 @@
-import { builtCandidates, verifiedBuild } from "../lib/candidates";
+import "./env";
+import { builtCandidates, hash, testStamp, verifiedBuild } from "../lib/candidates";
 import { withAgentPaused } from "../lib/traffic";
 import { test, expect } from "bun:test";
 import { statSync, readFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
@@ -8,12 +9,12 @@ import { members, readWorld, command, volumePool, type World } from "../lib/incu
 import { verifyProcess, disks, down, enroll, manage, runnerForwarding } from "../lib/world";
 
 import { diagnostic, serialize } from "../lib/diagnostics";
-import { apps, spec, subnet, topologies, type Topology } from "../lib/topology";
-import { allVolumes, volumeConfig } from "../lib/apps";
-import { complete, digestFiles, inputs, recipe, stale, stations, templateName, type Inventory } from "../lib/golden";
-import { lanes, leaks, parse as parseRun, runLane } from "../run";
+import { apps, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
+import { allVolumes, nestedSetting, volumeConfig } from "../lib/apps";
+import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, stations, superseded, templateName, type Inventory } from "../lib/golden";
+import { everyProof, lanes, leaks, parse as parseRun, runLane, shard } from "../run";
 import { buildEnv } from "../build";
-const w = { id: "op0123456789ab", topology: "firewall" } as World;
+const w = { id: "op0123456789ab", topology: "control" } as World;
 const guests = members(w);
 
 test("world commands use an explicit state and reject ambiguous arguments", () => {
@@ -37,8 +38,8 @@ test("world commands use an explicit state and reject ambiguous arguments", () =
     ["up", "--topology"],
     ["up", "--topology", "unknown"],
     ["up", "--topology", "constructor"],
-    ["down", "--topology", "release"],
-    ["up", "--topology", "release", "--topology", "deploy"],
+    ["down", "--topology", "control"],
+    ["up", "--topology", "control", "--topology", "deploy"],
     ["up", "--state"],
     ["up", "--x", "a"],
     ["reset", "--state", "--bad"],
@@ -55,10 +56,11 @@ test("incomplete state is cleanup-only and down is idempotent on a missing file"
   try {
     const path = dir + "/state";
     expect(await manage("down", path)).toEqual({ removed: false });
-    writeFileSync(path, JSON.stringify(w));
-    expect(readWorld(path)).toEqual(w);
+    const plain = { ...w, topology: "deploy" };
+    writeFileSync(path, JSON.stringify(plain));
+    expect(readWorld(path)).toEqual(plain as World);
     await expect(manage("reset", path)).rejects.toThrow("incomplete");
-    writeFileSync(path, JSON.stringify({ ...w, project: "elsewhere" }));
+    writeFileSync(path, JSON.stringify({ ...plain, project: "elsewhere" }));
     expect(() => readWorld(path)).toThrow("ORBIT_PROOF_PROJECT");
     writeFileSync(path, '{"id":"default"}');
     expect(() => readWorld(path)).toThrow();
@@ -70,13 +72,16 @@ test("incomplete state is cleanup-only and down is idempotent on a missing file"
 const nestedWorlds = (Object.keys(topologies) as Topology[]).filter((t) => spec({ topology: t }).pools);
 
 test("guests and their volumes stop, snapshot or restore, and start as one paired state", async () => {
-  for (const topology of ["firewall", ...nestedWorlds] as Topology[])
+  for (const topology of nestedWorlds)
     for (const kept of [{}, { pool: "shared", slot: 0, cidr: subnet(topology) }])
       for (const restore of [false, true]) {
         const world = { ...w, topology, ...kept } as World;
         const names = members(world).map((g) => w.id + "-" + g);
+        // The machine is off, so it is only snapshotted and restored.
+        const booted = names.filter((n) => !n.endsWith("-machine"));
         const disk = allVolumes(world).map((v) => v.volume);
-        expect(disk.length > 0).toBe(topology !== "firewall");
+        expect(booted.length).toBe(names.length - (topology === "control" ? 1 : 0));
+        expect(disk.length).toBeGreaterThan(0);
         const phases: Record<string, string[]> = { get: [], stop: [], snapshot: [], start: [] };
         const order: string[] = [];
         let busy = "";
@@ -93,12 +98,12 @@ test("guests and their volumes stop, snapshot or restore, and start as one paire
         });
         expect(order).toEqual(order.toSorted((a, b) => Object.keys(phases).indexOf(a) - Object.keys(phases).indexOf(b)));
         const verb = restore ? "restore" : "create";
-        expect(phases.stop).toEqual(names.map((n) => `stop ${n} ` + (restore ? "--force" : "--timeout 60")));
+        expect(phases.stop).toEqual(booted.map((n) => `stop ${n} ` + (restore ? "--force" : "--timeout 60")));
         expect(phases.snapshot).toEqual([
           ...names.map((n) => `snapshot ${verb} ${n} enrolled`),
           ...disk.map((v) => `storage volume snapshot ${verb} ${volumePool(world)} ${v} enrolled`),
         ]);
-        expect(phases.start).toEqual(names.map((n) => "start " + n));
+        expect(phases.start).toEqual(booted.map((n) => "start " + n));
       }
 });
 
@@ -136,11 +141,13 @@ test("app volumes are named and tagged for one world, and never block volumes on
 test("partial cleanup requires ownership, attempts remaining resources and reports failure", async () => {
   const owned = { name: w.id, config: { "user.proof": w.id } };
   const calls: string[][] = [];
+  const [volume] = allVolumes(w).map((v) => v.volume);
   async function run(...args: string[]) {
     if (args[0] === "query")
       return JSON.stringify([
         owned,
         { ...owned, name: w.id + "-gateway" },
+        { ...owned, name: volume },
         { name: w.id + "-allowed", config: {} },
         { ...owned, name: "unrelated" },
       ]);
@@ -148,11 +155,12 @@ test("partial cleanup requires ownership, attempts remaining resources and repor
     if (args[0] === "delete") throw Error("busy");
     return "";
   }
-  await expect(down(w, run)).rejects.toThrow("incomplete");
+  await expect(down(w, run, () => "")).rejects.toThrow("incomplete");
   expect(calls[0]).toEqual(["delete", w.id + "-gateway", "--force"]);
   expect(calls.slice(1).toSorted()).toEqual([
     ["network", "delete", w.id],
     ["storage", "delete", w.id],
+    ["storage", "volume", "delete", w.id, volume],
   ]);
 });
 
@@ -160,6 +168,8 @@ test("runner forwarding is scoped to the new bridge and unwinds a partial up", a
   const changes: string[][] = [];
   let policy = "-P FORWARD ACCEPT";
   const run = (args: string[]) => {
+    // Looking for leaked loops and mounts needs no root.
+    if (args[0] === "losetup" || args[0] === "findmnt") return "";
     expect(args.slice(0, 5)).toEqual(["sudo", "-n", "iptables", "-w", "5"]);
     if (args[5] === "-S") return policy;
     changes.push(args.slice(5));
@@ -212,7 +222,7 @@ test("a stale world cannot reset a replacement peer", async () => {
       return args[2].endsWith("-denied") ? "other" : w.id;
     }),
   ).rejects.toThrow("ownership mismatch");
-  expect(calls).toEqual(guests.map(() => "config"));
+  expect(calls).toEqual([...guests.map(() => "config"), ...allVolumes(w).map(() => "storage")]);
 });
 
 function stageCandidates(dir: string) {
@@ -220,24 +230,30 @@ function stageCandidates(dir: string) {
   const gateway = "#!/bin/sh\necho orbit-hub " + build_sha + "\n";
   writeFileSync(dir + "/orbit-hub", gateway, { mode: 0o755 });
   writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
+  writeFileSync(dir + "/orbit-dns", "candidate resolver", { mode: 0o755 });
   const output = (name: string) =>
     JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
-  const candidates = builtCandidates(dir, output("orbit-hub") + "\n" + output("orbit-agent"));
-  writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates }));
-  return { build_sha, candidates, gatewayOnly: output("orbit-hub") };
+  const commit = testStamp(build_sha);
+  writeFileSync(dir + "/orbit-hub-b", gateway.replace(build_sha, commit), { mode: 0o755 });
+  const release = { commit, sha256: hash(dir + "/orbit-hub-b") };
+  const candidates = builtCandidates(dir, ["orbit-hub", "orbit-agent", "orbit-dns"].map(output).join("\n"));
+  writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates, release }));
+  return { build_sha, candidates, release, gatewayOnly: output("orbit-hub") };
 }
 
-function up(dir: string, incus: string) {
+function up(dir: string, incus: string, settings: Record<string, string> = {}, topology = "control") {
   writeFileSync(dir + "/incus", "#!/bin/sh\n" + incus, { mode: 0o755 });
   return Bun.spawnSync(
-    [process.execPath, "proofs/world.ts", "up", "--topology", "firewall", "--state", dir + "/state"],
+    [process.execPath, "proofs/world.ts", "up", "--topology", topology, "--state", dir + "/state"],
     {
       env: {
         PATH: dir + ":" + process.env.PATH,
         WORLD_BIN: dir,
         WORLD_IMAGE_FINGERPRINT: "e".repeat(64),
+        WORLD_MACHINE_FINGERPRINT: "f".repeat(64),
         WORLD_RUNNER_FORWARDING: "0",
         WORLD_RECEIPT: dir + "/receipt",
+        ...settings,
       },
       timeout: 4000,
     },
@@ -247,12 +263,12 @@ function up(dir: string, incus: string) {
 test("up rejects an Agent replaced before provisioning even when Gateway reports HEAD", () => {
   const dir = mkdtempSync(tmpdir() + "/proof-");
   try {
-    const { build_sha, candidates, gatewayOnly } = stageCandidates(dir);
+    const { build_sha, candidates, release, gatewayOnly } = stageCandidates(dir);
     expect(() => builtCandidates(dir, gatewayOnly)).toThrow("missing build output for orbit-agent");
     const manifest = dir + "/proof-build.json";
     writeFileSync(manifest, JSON.stringify({ build_sha: "0".repeat(40), candidates }));
     expect(() => verifiedBuild(dir)).toThrow("not for HEAD");
-    writeFileSync(manifest, JSON.stringify({ build_sha, candidates }));
+    writeFileSync(manifest, JSON.stringify({ build_sha, candidates, release }));
     expect(verifiedBuild(dir)).toEqual({ build_sha, candidates });
     writeFileSync(dir + "/orbit-agent", "older, unrelated agent");
     const result = up(dir, 'touch "$WORLD_BIN/contacted"\nexit 1\n');
@@ -269,6 +285,8 @@ test("APT exit 100 fails up and leaves only sanitized setup evidence for upload"
   const dir = mkdtempSync(tmpdir() + "/proof-");
   try {
     const { build_sha } = stageCandidates(dir);
+    // The world's own pool needs room on the host, which this test must not depend on.
+    writeFileSync(dir + "/df", "#!/bin/sh\necho Avail\necho 1099511627776\n", { mode: 0o755 });
     const result = up(
       dir,
       `
@@ -276,8 +294,9 @@ test "$1 $2" = "--project default" || exit 9
 shift 2
 case "$*" in
   "network get "*) echo 10.1.2.1/24 ;;
+  "config get "*'-machine volatile.base_image') echo "$WORLD_MACHINE_FINGERPRINT" ;;
   "config get "*' volatile.base_image') echo "$WORLD_IMAGE_FINGERPRINT" ;;
-  "exec "*' ip -4 addr show eth0') echo 'inet 10.1.2.11/24 inet 10.1.2.12/24 inet 10.1.2.13/24 inet 10.1.2.14/24' ;;
+  "exec "*' ip -4 addr show') echo 'inet 10.1.2.11/24 inet 10.1.2.12/24 inet 10.1.2.13/24 inet 10.1.2.14/24 inet 10.1.2.15/24 inet 10.1.2.16/24' ;;
   "exec "*' apt-get '*' APT::Update::Error-Mode=any update')
     echo 'Failed to fetch http://synthetic:secret@example.invalid' >&2
     exit 100 ;;
@@ -285,7 +304,7 @@ esac`,
     );
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("gateway apt update failed (100)");
-    expect(result.stderr.toString()).toContain("app-dev apt update failed (100)");
+    expect(result.stderr.toString()).toContain("node-a apt update failed (100)");
     expect(result.stderr.toString()).not.toContain("synthetic:secret");
     const receipt = JSON.parse(readFileSync(dir + "/receipt", "utf8"));
     expect(receipt.build_sha).toBe(build_sha);
@@ -293,7 +312,9 @@ esac`,
     expect(receipt.error).toContain("Failed to fetch");
     expect(receipt.error).not.toContain("synthetic:secret");
     expect(statSync(dir + "/state").mode & 0o777).toBe(0o600);
-    expect(readWorld(dir + "/state").attestation_digest).toBeUndefined();
+    const world = readWorld(dir + "/state");
+    expect(world.attestation_digest).toBeUndefined();
+    rmSync(nestedSetting(world), { force: true });
   } finally {
     rmSync(dir, { recursive: true });
   }
@@ -305,7 +326,7 @@ test("sabotage stops the attested process and resumes it even if the probe throw
     const state = () => readFileSync("/proc/" + child.pid + "/status", "utf8").match(/^State:\s+(\w)/m)?.[1];
     // Use a disposable process for the Agent and stub only the PID lookup.
     const run = (_world: World, guest: string, script: string) => {
-      expect(guest).toBe("app-dev");
+      expect(guest).toBe("node-a");
       return command(
         ["bash", "-eu", "-o", "pipefail", "-s"],
         `systemctl() { echo ${child.pid}; }\n${script}`,
@@ -480,7 +501,7 @@ test("a template keeps its own Station pin and only its own slot offers one", ()
   expect(stations({ ...goldenWorld, topology: "transfer-dev" }, found)).toEqual([]);
 });
 
-test("prune removes superseded, expired and abandoned templates but never a current or running bake", () => {
+test("prune removes superseded, expired, abandoned and retired templates but never a current or running bake", () => {
   const now = Date.parse("2026-01-10T00:00:00Z");
   const world = (golden: string, slot = 0) => ({ ...goldenWorld, golden: golden.repeat(64), slot }) as World;
   const sets = {
@@ -491,13 +512,20 @@ test("prune removes superseded, expired and abandoned templates but never a curr
     baking: template(world("5"), "", "2026-01-09T23:50:00Z"),
     abandoned: template(world("6"), "", "2026-01-09T12:00:00Z"),
   };
+  const retired = structuredClone(template(world("8"), "2026-01-09T00:00:00Z"));
+  for (const item of [...retired.instances, ...retired.volumes]) item.name = item.name.replace("golden-deploy-", "golden-retired-");
   const foreign = { name: "golden-deploy-0-" + "7".repeat(12) + "-gateway", config: {} };
   const found = {
-    instances: [...Object.values(sets).flatMap((s) => s.instances), foreign],
-    volumes: Object.values(sets).flatMap((s) => s.volumes),
+    instances: [...Object.values(sets).flatMap((s) => s.instances), foreign, ...retired.instances],
+    volumes: [...Object.values(sets).flatMap((s) => s.volumes), ...retired.volumes],
   };
   const removed = stale(found, now);
-  expect(removed.map((s) => s.base).toSorted()).toEqual(["2", "4", "6"].map((k) => templateName(world(k, k === "4" ? 2 : 0))).toSorted());
+  expect(removed.map((s) => s.base).toSorted()).toEqual(
+    [
+      ...["2", "4", "6"].map((k) => templateName(world(k, k === "4" ? 2 : 0))),
+      "golden-retired-0-" + "8".repeat(12),
+    ].toSorted(),
+  );
   for (const set of removed) {
     expect(set.instances).toHaveLength(members(goldenWorld).length);
     expect(set.volumes).toHaveLength(allVolumes(goldenWorld).length);
@@ -507,7 +535,7 @@ test("prune removes superseded, expired and abandoned templates but never a curr
 test("a lane always tears down, resets between proofs and fails closed", async () => {
   const run = async (fail?: string) => {
     const calls: string[] = [];
-    const lane = await runLane("firewall", lanes.firewall, async (phase) => {
+    const lane = await runLane("control", lanes.control.slice(0, 2), async (phase) => {
       calls.push(phase);
       if (phase === fail) throw Error("synthetic");
       return true;
@@ -516,11 +544,11 @@ test("a lane always tears down, resets between proofs and fails closed", async (
   };
   const all = [
     "up",
-    "test firewall-rule/create",
-    "bind firewall-rule/create",
+    "test node/converge",
+    "bind node/converge",
     "reset",
-    "test firewall-rule/destroy",
-    "bind firewall-rule/destroy",
+    "test node/lifecycle",
+    "bind node/lifecycle",
     "down",
   ];
   expect(await run()).toEqual({ calls: all, ok: true });
@@ -535,13 +563,11 @@ test("the orchestrator covers every live proof and reports only its own leaks", 
   const live = [...new Bun.Glob("proofs/*/*.test.ts").scanSync()].filter((f) => !f.startsWith("proofs/offline/"));
   expect(files.toSorted()).toEqual(live.toSorted());
   for (const [topology, proofs] of Object.entries(lanes))
-    for (const { test: file, chart } of proofs) {
+    for (const { test: file, chart, covers = [], seconds } of proofs) {
       expect(readFileSync(`proofs/${file}.test.ts`, "utf8")).toContain(`record("${topology}", "${chart}"`);
-      expect(existsSync(`docs/flows/${chart}.mmd`)).toBe(true);
+      for (const name of [chart, ...covers]) expect(existsSync(`docs/flows/${name}.mmd`)).toBe(true);
+      expect(seconds).toBeGreaterThan(0);
     }
-  expect(parseRun([]).names).toEqual(Object.keys(lanes) as Topology[]);
-  expect(parseRun(["deploy", "--slot", "2", "--out", "/x"])).toEqual({ names: ["deploy"], slot: "2", out: "/x" });
-  for (const bad of [["nope"], ["deploy", "deploy"], ["--slot", "10"], ["--out"]]) expect(() => parseRun(bad)).toThrow();
   const inventory = () => JSON.stringify([{ name: w.id + "-gateway" }, { name: "opffffffffffff" }]);
   expect(leaks([w.id], inventory, () => "")).toHaveLength(3);
   const kept = (...args: string[]) =>
@@ -553,6 +579,159 @@ test("the orchestrator covers every live proof and reports only its own leaks", 
   expect(leaks([w.id], kept, () => "")).toEqual([w.id + "-app-a-instance-pool"]);
   expect(leaks([w.id], () => "[]", () => `-A FORWARD -i ${w.id} -j ACCEPT`)).toHaveLength(2);
   expect(leaks([], inventory, () => "")).toEqual([]);
+});
+
+const picked = (...args: string[]) =>
+  Object.values(parseRun(args).selected).flatMap((proofs) => proofs.map((p) => p.test));
+
+test("a run selects proofs by topology, world and name", () => {
+  const all = everyProof().map(({ proof }) => proof.test);
+  const control = lanes.control.map((p) => p.test);
+  expect(picked()).toEqual(all);
+  expect(picked("--world", "all")).toEqual(all);
+  expect(parseRun([]).names).toEqual(Object.keys(lanes) as Topology[]);
+  expect(parseRun(["deploy", "--slot", "2", "--out", "/x"])).toEqual({
+    selected: { deploy: lanes.deploy },
+    names: ["deploy"],
+    slot: "2",
+    out: "/x",
+  });
+  for (const name of ["a", "control"]) expect(picked("--world", name)).toEqual(control);
+  expect(picked("control")).toEqual(control);
+  // The three worlds share out every topology once.
+  expect(Object.values(worlds).flat().toSorted()).toEqual(Object.keys(topologies).toSorted() as Topology[]);
+  expect(["a", "b", "c"].flatMap((name) => picked("--world", name)).toSorted()).toEqual(all.toSorted());
+  expect(picked("--only", "vpn/lifecycle")).toEqual(["vpn/lifecycle"]);
+  expect(picked("--only", "transfer,vpn").toSorted()).toEqual(["instance/transfer-dev", "instance/transfer-prod", "vpn/lifecycle"]);
+  expect(picked("--world", "a", "--only", "node/")).toEqual(["node/converge", "node/lifecycle"]);
+  expect(() => parseRun(["--world", "b", "--only", "vpn"])).toThrow('no proof matches "vpn"');
+  expect(() => parseRun(["--only", "vpn,nope"])).toThrow('no proof matches "nope"');
+  for (const bad of [
+    ["nope"],
+    ["deploy", "deploy"],
+    ["--slot", "10"],
+    ["--slot", "1", "--slot", "2"],
+    ["--out"],
+    ["--world"],
+    ["--world", "d"],
+    ["--world", "constructor"],
+    ["deploy", "--world", "a"],
+    ["--only", "vpn,"],
+    ["--shard", "0/2"],
+    ["--shard", "3/2"],
+    ["--shard", "1"],
+    ["--shard", "1/99"],
+  ])
+    expect(() => parseRun(bad)).toThrow();
+});
+
+test("shards split the proofs deterministically, completely and evenly", () => {
+  const all = everyProof();
+  const names = (picks: typeof all) => picks.map(({ proof }) => proof.test);
+  for (let total = 1; total <= all.length; total++) {
+    const parts = Array.from({ length: total }, (_, i) => shard(all, i + 1, total));
+    expect(parts.every((part) => part.length > 0)).toBe(true);
+    // Every proof lands in exactly one shard, whatever order the lanes are written in.
+    expect(parts.flatMap(names).toSorted()).toEqual(names(all).toSorted());
+    expect(Array.from({ length: total }, (_, i) => names(shard(all.toReversed(), i + 1, total)).toSorted())).toEqual(
+      parts.map((part) => names(part).toSorted()),
+    );
+  }
+  // Lanes run side by side, so a shard takes as long as its longest one.
+  const seconds = (part: typeof all) =>
+    Math.max(...Object.values(Object.groupBy(part, (p) => p.topology)).map((lane) => lane!.reduce((sum, p) => sum + p.proof.seconds, 0)));
+  const whole = seconds(all);
+  const halves = [1, 2].map((i) => seconds(shard(all, i, 2)));
+  expect(Math.max(...halves)).toBeLessThan(whole * 0.75);
+  expect(picked("--world", "a", "--shard", "1/2").length + picked("--world", "a", "--shard", "2/2").length).toBe(lanes.control.length);
+  expect(() => shard(all, 1, all.length + 1)).toThrow("shards");
+});
+
+test("golden worlds never land in the host's default project", () => {
+  expect(() => checkHost(true, "default", "pool")).toThrow("ORBIT_PROOF_PROJECT");
+  expect(() => checkHost(true, "orbit-proofs", undefined)).toThrow("ORBIT_PROOF_POOL");
+  checkHost(true, "orbit-proofs", "pool");
+  checkHost(false, "default", undefined);
+  // The command refuses before it writes a state file or talks to Incus.
+  const dir = mkdtempSync(tmpdir() + "/proof-");
+  try {
+    stageCandidates(dir);
+    const result = up(dir, 'touch "$WORLD_BIN/contacted"\nexit 1\n', { ORBIT_PROOF_GOLDEN: "1", ORBIT_PROOF_POOL: "pool" });
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("set ORBIT_PROOF_PROJECT");
+    expect(existsSync(dir + "/state")).toBe(false);
+    expect(existsSync(dir + "/contacted")).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("a template is never out of reach of both teardown and pruning while it is published", async () => {
+  const world = { ...goldenWorld, topology: "control", release: { commit: "a", sha256: "b" } } as World;
+  const base = templateName(world);
+  const none: Inventory = { instances: [], volumes: [] };
+  const guest = w.id + "-node-a";
+  // Follow one guest's name and tags through every call, and fail at each in turn.
+  for (const fail of [undefined, "stop", "snapshot", "rename", "clear"]) {
+    let name = guest;
+    const tags: Record<string, string> = { "user.proof": w.id };
+    const seen: string[] = [];
+    const work = publish(
+      world,
+      async (...args) => {
+        const step = args[0] === "config" && args.at(-1) === "user.proof=" ? "clear" : args[0];
+        const mine = args.includes(guest) || args.includes(base + "-node-a");
+        if (mine && step === fail) throw Error("synthetic " + step);
+        if (mine) seen.push(step);
+        if (mine && args[0] === "rename") name = args[2];
+        if (mine && args[0] === "config" && args[1] === "set")
+          for (const pair of args.slice(3)) tags[pair.slice(0, pair.indexOf("="))] = pair.slice(pair.indexOf("=") + 1);
+        // Teardown looks for the world's own names and owner, pruning for golden ones.
+        const down = name === guest && tags["user.proof"] === w.id;
+        const prune = name.startsWith("golden-") && tags["user.proof-golden"] === world.golden;
+        expect(down || prune).toBe(true);
+        return "";
+      },
+      none,
+    );
+    if (fail) await expect(work).rejects.toThrow();
+    else {
+      await work;
+      expect(seen.indexOf("rename")).toBeLessThan(seen.indexOf("clear"));
+      expect(name).toBe(base + "-node-a");
+      expect(tags["user.proof"]).toBe("");
+    }
+  }
+});
+
+test("publishing removes what it replaces in its own slot, and only after it is complete", async () => {
+  const world = (golden: string, more: object = {}) => ({ ...goldenWorld, golden: golden.repeat(64), ...more }) as World;
+  const day = "2026-01-08T00:00:00Z";
+  const old = template(world("1"), day);
+  const interrupted = template(world("2"), "", day);
+  const kept = [template(world("3", { slot: 1 }), day), template(world("4", { topology: "transfer-dev" }), day)];
+  const foreign = { name: "golden-deploy-0-" + "7".repeat(12) + "-gateway", config: {} };
+  const found = {
+    instances: [...[old, interrupted, ...kept].flatMap((s) => s.instances), foreign],
+    volumes: [old, interrupted, ...kept].flatMap((s) => s.volumes.map((v) => ({ ...v, pool: "pool" }))),
+  };
+  const fresh = world("5");
+  const gone = superseded(found, templateName(fresh));
+  const names = (items: { name: string }[]) => items.map((i) => i.name).toSorted();
+  expect(names(gone.instances)).toEqual(names([...old.instances, ...interrupted.instances]));
+  expect(names(gone.volumes)).toEqual(names([...old.volumes, ...interrupted.volumes]));
+
+  const calls: string[][] = [];
+  await publish(fresh, async (...args) => (calls.push(args), ""), found);
+  const marked = calls.findIndex((args) => args.some((a) => a.startsWith("user.proof-golden-baked=")));
+  const deleted = calls.flatMap((args, i) => (args.includes("delete") ? [{ i, name: args.at(args[0] === "delete" ? 1 : -1)! }] : []));
+  expect(deleted.map((d) => d.name).toSorted()).toEqual([...names(gone.instances), ...names(gone.volumes)].toSorted());
+  expect(Math.min(...deleted.map((d) => d.i))).toBeGreaterThan(marked);
+  // Baking the same recipe again replaces its own earlier attempt first.
+  const again: string[][] = [];
+  await publish(world("1"), async (...args) => (again.push(args), ""), found);
+  expect(again[0][0]).toBe("delete");
+  expect(again[0][1]).toStartWith(templateName(world("1")));
 });
 
 test("incremental candidate builds are opt-in and keep sccache for dependencies", () => {

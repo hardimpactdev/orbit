@@ -27,8 +27,10 @@ export function diagnostic(error: unknown): string {
   if (!(error instanceof Error))
     return error && typeof error === "object" ? serialize(error) : scrub(String(error));
   const causes = error instanceof AggregateError ? error.errors : [];
+  // A matcher's stack can lack the comparison that failed.
+  const stack = error.stack ?? "";
   return [
-    scrub(error.stack || error.message),
+    scrub(stack.includes(error.message) ? stack : error.message + "\n" + stack),
     ...causes.map(diagnostic),
     ...(error.cause ? [diagnostic(error.cause)] : []),
   ].join("\n");
