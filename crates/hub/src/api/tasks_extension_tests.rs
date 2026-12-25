@@ -2285,6 +2285,7 @@ async fn tasks_model_prices_are_effective_dated_over_http_and_mcp(app: Applicati
     price["effective_from"] = json!("2026-01-01T00:00:00Z");
     let (status, duplicate) = call(&state, Method::POST, path, Some(price.clone())).await;
     assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    assert_eq!(duplicate["error"]["code"], "model_price.exists");
     price["effective_from"] = json!("2099-01-01T00:00:00Z");
     price["input"] = json!(10);
     let (status, later) = call(&state, Method::POST, path, Some(price.clone())).await;

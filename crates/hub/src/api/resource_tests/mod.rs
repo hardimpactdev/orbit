@@ -5,6 +5,7 @@ mod github;
 pub(super) mod mailpit;
 mod node_access;
 mod node_settings;
+mod nodes;
 mod processes;
 mod route_publication;
 mod schedules;

@@ -374,6 +374,28 @@ mod tests {
         }
     }
 
+    /// `current_release` of the release automation status is this id of the selected release.
+    #[test]
+    fn the_current_release_names_the_selected_version_through_a_switch_and_its_restoration() {
+        let dir = tempfile::tempdir().unwrap();
+        let [layout, _] = layouts(dir.path(), "orbit");
+        let root = &layout.root;
+        fs::create_dir_all(root).unwrap();
+        assert!(current(&layout).is_err(), "no release is selected yet");
+        let [old, new] = ['a', 'b'].map(|c| c.to_string().repeat(40));
+        for commit in [&old, &new] {
+            artifact(root, commit, b"abc");
+            stage_local(&layout, commit).unwrap();
+        }
+        for selected in [&old, &new, &old] {
+            flip(root, selected).unwrap();
+            let version = current(&layout).unwrap();
+            assert_eq!(&version.commit, selected);
+            assert_eq!(release_id(&version.commit), &selected[..12]);
+            assert_eq!(version.sha256, SHA256_ABC);
+        }
+    }
+
     #[test]
     fn retention_protects_the_current_and_previous_releases_and_counts_only_kept_versions() {
         let dir = tempfile::tempdir().unwrap();

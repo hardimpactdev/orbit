@@ -626,6 +626,35 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
     );
 }
 
+/// The Project does not exist and no GitHub request is faked, so a check that ran before the grant check would answer
+/// another code.
+#[laravel::test(app = crate::app::testing)]
+async fn every_write_refuses_a_device_without_the_grant_before_it_reads_anything(app: Application) {
+    let s = state(&app).await;
+    let _http = client::fake().prevent_stray_requests();
+    for (suffix, body) in [
+        ("actions", json!({"action": "ready_for_review"})),
+        ("comment", json!({"body": "hello"})),
+        ("review", json!({"verdict": "COMMENT", "body": "hello"})),
+        ("reply", json!({"threadId": "PRRT_1", "body": "hello"})),
+        (
+            "resolution",
+            json!({"threadId": "PRRT_1", "resolved": true}),
+        ),
+        (
+            "reaction",
+            json!({"subjectId": "IC_1", "content": "THUMBS_UP", "reacted": true}),
+        ),
+        ("edit", json!({"title": "Updated"})),
+    ] {
+        let uri = format!("/api/v1/pull-requests/missing-project/1/{suffix}");
+        let (status, res) = call(&s, Method::POST, &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{suffix}: {res}");
+        assert_eq!(res["error"]["code"], "github.write_denied", "{suffix}");
+    }
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
 /// Minimal in-memory `tracing::Subscriber` that captures formatted event fields for leakage tests.
 #[derive(Clone, Default)]
 pub(crate) struct CaptureLogs {

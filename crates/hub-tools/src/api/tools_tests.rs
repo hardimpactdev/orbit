@@ -222,6 +222,11 @@ async fn install_refuses_bad_input_with_orbits_codes(app: Application) {
             "tool.repository_missing",
         ),
         (
+            json!({"node": "n1", "manager": "agent", "package": "orbit-agent"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "tool.release_invalid",
+        ),
+        (
             json!({"node": "n1", "manager": "apt", "package": "jq", "version_constraint": 1}),
             StatusCode::UNPROCESSABLE_ENTITY,
             "validation.failed",
@@ -237,6 +242,7 @@ async fn install_refuses_bad_input_with_orbits_codes(app: Application) {
         1,
         "only the agent Tool"
     );
+    assert_eq!(crate::api::tests::operation_count().await, 0);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1155,6 +1161,47 @@ async fn adopt_records_ownership_from_the_newest_report(app: Application) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{offline_reserved}");
     assert_eq!(offline_reserved["error"]["code"], "tool.package_role_owned");
+    let (status, unknown) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "no-such-node", "manager": "apt", "package": "tree"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "not_found");
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_apt_repository_shows_its_record_without_its_login(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    let auth = json!({"login": "deploy", "password": "s3cret-pass"});
+    let repo = tdb::upsert_repository("n1", "github-cli", &definition(), Some(auth), Utc::now())
+        .await
+        .unwrap();
+    let uri = format!("/api/v1/apt-repositories/{}", repo.id);
+    let show = async |uri: &str| call(&state, Method::GET, uri, None).await;
+    let (status, shown) = show(&uri).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["data"]["id"], repo.id);
+    assert_eq!(shown["data"]["node"], "n1");
+    assert_eq!(shown["data"]["name"], "github-cli");
+    assert_eq!(shown["data"]["definition"], definition());
+    assert_eq!(shown["data"]["tool_count"], 0);
+    assert!(shown["data"]["definition"].get("auth").is_none());
+    assert!(!shown.to_string().contains("s3cret-pass"));
+
+    let (status, invalid) = show("/api/v1/apt-repositories/not-an-id").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+    assert_eq!(invalid["error"]["code"], "validation.failed");
+    tdb::delete_repository(repo.id).await.unwrap();
+    for uri in ["/api/v1/apt-repositories/999999", uri.as_str()] {
+        let (status, missing) = show(uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {missing}");
+        assert_eq!(missing["error"]["code"], "not_found", "{uri}");
+    }
+    assert_eq!(crate::api::tests::operation_count().await, 0);
 }
 
 #[laravel::test(app = crate::app::testing)]

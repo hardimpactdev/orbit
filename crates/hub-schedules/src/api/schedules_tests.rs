@@ -75,12 +75,14 @@ async fn create_checks_orbits_schedule_rules(app: Application) {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change} {res}");
         assert_eq!(code(&res), want, "{change}");
     }
-    let (status, _) = post(&s, S, Some(body(i + 99))).await;
+    let (status, res) = post(&s, S, Some(body(i + 99))).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code(&res), "not_found");
     let failed = instance("other", instance_status::FAILED).await;
     let (status, res) = post(&s, S, Some(body(failed))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code(&res), "schedule.target_unavailable");
+    assert_eq!(crate::api::tests::operation_count().await, 0);
 }
 
 #[laravel::test(app = crate::app::testing)]

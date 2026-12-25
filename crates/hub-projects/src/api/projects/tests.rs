@@ -502,6 +502,13 @@ async fn project_processes_round_trip_with_redacted_environment(app: Application
     assert_eq!(d["spec"]["environment"]["REDIS_PASSWORD"], "[REDACTED]");
     assert_eq!(d["spec"]["volumes"][0]["read_only"], false);
     assert!(!body.to_string().contains("s3cret"));
+    let raw: String = db::sql("SELECT spec FROM project_processes")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!raw.contains("s3cret"), "the stored spec is encrypted");
 
     let (status, body) = call(&s, Method::POST, &base, Some(docker_process())).await;
     assert_eq!(

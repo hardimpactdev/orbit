@@ -22,6 +22,9 @@ mod tasks_merge;
 #[path = "extensions_tests/factory_runners.rs"]
 mod factory_runners;
 
+#[path = "extensions_tests/unconfigured.rs"]
+mod unconfigured;
+
 #[path = "extensions_tests/upcloud.rs"]
 mod upcloud;
 
@@ -124,6 +127,8 @@ async fn documents_storage_routes_and_tools_share_the_switch_and_redaction(app: 
     let (status, http) = call(&s, Method::GET, PATH, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(http["data"]["configured"], false);
+    assert_eq!(http["data"]["credentials_configured"], false);
+    assert_eq!(http["data"]["pending_cleanup_count"], 0);
     let (mcp, is_error) = tool(&s, SHOW, json!({})).await;
     assert!(!is_error);
     assert_eq!(mcp, http);

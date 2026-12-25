@@ -51,6 +51,8 @@ fn build(change: fn(&mut AppState), observer: bool) -> Application {
             crate::api::projects::teardown_steps::routes(api);
             crate::api::github::routes(api);
             crate::api::github::public_routes(api);
+            crate::api::github_oauth::callback_routes(api);
+            crate::api::github_oauth::routes(api);
             crate::api::github_token::routes(api);
             crate::api::pull_requests::routes(api);
             crate::api::ci_inventory::routes(api);
