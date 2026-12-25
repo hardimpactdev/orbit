@@ -167,6 +167,28 @@ pub fn store_dir(text: &str) -> Option<String> {
     value_of(text, "store_dir").or_else(|| value_of(text, "storedir"))
 }
 
+/// The users a config's auth callout lets in directly (`auth_users`). `nats-server` refuses to reload a config that
+/// changes them, so a running broker takes another set only on a restart.
+pub fn callout_users(text: &str) -> BTreeSet<String> {
+    let text: String = text
+        .lines()
+        .flat_map(|line| [strip_comment(line), "\n"])
+        .collect();
+    let Some((_, rest)) = text.split_once("auth_users") else {
+        return BTreeSet::new();
+    };
+    let Some((_, list)) = rest.split_once('[') else {
+        return BTreeSet::new();
+    };
+    list.split(']')
+        .next()
+        .unwrap_or("")
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|user| !user.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Whether `token` appears as a whole word outside comments.
 pub fn has_token(text: &str, token: &str) -> bool {
     text.lines().any(|line| {
@@ -471,4 +493,18 @@ pub fn first_certificate(pem: &str) -> Option<&str> {
     let start = pem.find("-----BEGIN CERTIFICATE-----")?;
     let end = pem[start..].find(END)? + start + END.len();
     Some(&pem[start..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callout_users_are_the_auth_users_alone_outside_comments() {
+        let users = |text: &str| callout_users(text).into_iter().collect::<Vec<_>>();
+        let text = "# auth_users: [ UOLD ]\naccounts { ORBIT { users: [ { nkey: UOTHER } ] } }\n\
+             authorization { auth_callout { issuer: A, auth_users: [ UHUB,\n \"UGATEWAY\" ] } }\n";
+        assert_eq!(users(text), ["UGATEWAY", "UHUB"]);
+        assert_eq!(users("listen: 127.0.0.1:4222\n"), [""; 0]);
+    }
 }

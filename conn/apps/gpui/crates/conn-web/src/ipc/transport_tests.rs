@@ -272,19 +272,39 @@ fn the_running_cdhash_comes_from_the_kernel_and_matches_the_signed_binary() {
     let root = tempfile::tempdir().expect("tempdir");
     let (_server, accepted, client) = pair(root.path());
     let exe = std::env::current_exe().expect("exe");
-    let on_disk = super::auth::executable_cdhash(&exe);
-    assert!(
-        on_disk.is_some(),
-        "the test binary is signed (at least by the linker)"
+    let on_disk = RunningCode::Cdhash(
+        super::auth::executable_cdhash(&exe)
+            .expect("the test binary is signed (at least by the linker)"),
     );
     assert_eq!(
-        accepted.peer_running_cdhash(),
+        accepted.peer_running_code(),
         on_disk,
         "the client's, from the kernel"
     );
     assert_eq!(
-        client.peer_running_cdhash(),
+        client.peer_running_code(),
         on_disk,
         "the server's, from the kernel"
+    );
+
+    // The peer closes its end and runs on: the socket gives no token now, the kept one does.
+    assert!(!client.peer_closed(), "still open");
+    drop(accepted);
+    assert!(client.peer_closed(), "closed");
+    assert!(super::auth::peer_audit_token(client.stream.as_fd()).is_err());
+    assert_eq!(client.peer_running_code(), on_disk, "after the close");
+}
+
+#[test]
+fn a_peer_that_closed_before_it_was_identified_has_no_credentials() {
+    let (ours, theirs) = UnixStream::pair().expect("pair");
+    drop(theirs);
+    let result = Connection::authenticated(ours, &PeerRequirement::SameUser);
+    assert!(
+        matches!(
+            result,
+            Err(IpcError::PeerRejected(auth::PeerRejection::Credentials(_)))
+        ),
+        "{result:?}"
     );
 }

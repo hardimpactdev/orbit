@@ -5,7 +5,7 @@ pub(crate) mod agent_assets;
 pub(crate) mod app_delivery;
 pub(crate) mod automation;
 pub(crate) mod backup;
-mod broker_config;
+pub(crate) mod broker_config;
 mod install;
 pub(crate) mod ios_delivery;
 pub(crate) mod macos_signing;
@@ -35,7 +35,7 @@ pub(crate) use install::{Version, is_hex, release_id};
 pub use orbit_hub_core::operations::kinds::GATEWAY_RELEASE as KIND;
 pub(crate) const FAILED: &str = "gateway.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
-pub(crate) use swap::{main as run_helper, serving_unit};
+pub(crate) use swap::{main as run_helper, running_unit, serving_unit, systemctl};
 
 pub(crate) const VERSION: &str = match orbit_hub_core::BUILD_COMMIT {
     Some(commit) => commit,
@@ -48,6 +48,18 @@ pub(crate) struct Health {
     pub version: String,
 }
 
+/// The Hub's health check on its own host, for its `ORBIT_LISTEN`.
+pub(crate) fn health_url(listen: &str) -> Result<String> {
+    let (host, port) = crate::app::listen_address(listen)?;
+    let host = match host.as_str() {
+        "0.0.0.0" => "127.0.0.1".into(),
+        "::" => "[::1]".into(),
+        host if host.contains(':') => format!("[{host}]"),
+        _ => host,
+    };
+    Ok(format!("http://{host}:{port}/health"))
+}
+
 #[derive(Clone)]
 pub(crate) struct Settings {
     layout: &'static Layout,
@@ -58,17 +70,10 @@ pub(crate) struct Settings {
 
 impl Settings {
     pub fn from_config(db: &str, listen: &str, keep: usize) -> Result<Self> {
-        let (host, port) = crate::app::listen_address(listen)?;
-        let host = match host.as_str() {
-            "0.0.0.0" => "127.0.0.1".into(),
-            "::" => "[::1]".into(),
-            host if host.contains(':') => format!("[{host}]"),
-            _ => host,
-        };
         Ok(Self {
             layout: install::running(&LAYOUTS, &std::env::current_exe()?),
             database: std::path::absolute(db)?,
-            health_url: format!("http://{host}:{port}/health"),
+            health_url: health_url(listen)?,
             keep,
         })
     }

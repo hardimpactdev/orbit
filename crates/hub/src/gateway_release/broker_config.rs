@@ -5,7 +5,10 @@
 //! Gateway symlink flips or the new Hub starts.
 //!
 //! Rolling back the Hub does not revert this file: newer broker configs are a superset that the
-//! older Hub accepts.
+//! older Hub accepts. `orbit-hub hub-rename` applies it too, as the Hub's NATS user rotates.
+//!
+//! `nats-server` refuses to reload a config whose auth callout lets in other users, and then takes nothing of it. Such
+//! a change restarts the broker instead; every other one reloads it.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -17,7 +20,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use orbit_hub_core::db::broker::BrokerOwner;
+use orbit_hub_core::db::{broker::BrokerOwner, nats_user::Phase};
 use orbit_hub_core::{EffectiveBroker, nats_auth};
 use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
@@ -42,10 +45,10 @@ pub(super) struct LocalBroker {
 
 /// Outcome of applying the Hub host's broker auth config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
+pub(crate) enum Outcome {
     /// Rendered config matched the live file: no write, no reload.
     Unchanged,
-    /// Rendered config differed, passed validation, was written atomically, and reloaded.
+    /// Rendered config differed, passed validation, was written atomically, and the broker runs on it.
     Updated,
 }
 
@@ -63,6 +66,7 @@ pub(super) trait BrokerHost {
     async fn render(&mut self) -> Result<Rendered>;
     async fn validate(&mut self, main_config: &Path) -> Result<()>;
     async fn reload(&mut self) -> Result<()>;
+    async fn restart(&mut self) -> Result<()>;
 }
 
 /// What makes a local broker the launching Hub's own. A host may also run another fleet's broker
@@ -70,7 +74,8 @@ pub(super) trait BrokerHost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HubIdentity {
     owner: BrokerOwner,
-    /// The public keys this Hub's broker admits, from `ORBIT_NATS_SEED`.
+    /// The issuer and both of the Hub's users, from `ORBIT_NATS_SEED`. Which of the users the broker admits depends
+    /// on how far their rotation is.
     keys: orbit_proto::nats::Authorization,
 }
 
@@ -94,22 +99,22 @@ impl HubIdentity {
         );
         Ok(Self {
             owner: broker.owner(),
-            keys: nats_auth::Keys::from_seed(&seed)?.authorization(),
+            keys: nats_auth::Keys::from_seed(&seed)?.authorization_in(Phase::Admitted),
         })
     }
 
-    /// Whether a live auth config already admits this Hub: its keys are both named outside comments.
+    /// Whether a live auth config already admits this Hub: it names the issuer and one of the Hub's users outside
+    /// comments.
     /// An environment-only Hub counts as its broker's owner wherever that broker runs, so ownership
     /// alone never proves that a local one is its own.
     fn admitted_by(&self, auth: &str) -> bool {
-        [&self.keys.issuer, &self.keys.gateway]
-            .into_iter()
-            .all(|key| {
-                auth.lines().map(strip_comment).any(|line| {
-                    line.split(|c: char| !c.is_ascii_alphanumeric())
-                        .any(|word| word == key)
-                })
+        let named = |key: &str| {
+            auth.lines().map(strip_comment).any(|line| {
+                line.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| word == key)
             })
+        };
+        named(&self.keys.issuer) && self.keys.users().into_iter().any(named)
     }
 }
 
@@ -138,15 +143,18 @@ fn own_broker(hub: &HubIdentity, brokers: Vec<Result<LocalBroker>>) -> Result<Op
 
 /// Renders the Hub host's broker config with `new_binary` (using the running Gateway's
 /// environment), validates any change with the running broker's `nats-server -t -c`, writes the
-/// included `nats-auth.conf` atomically preserving owner and mode, and reloads the broker.
+/// included `nats-auth.conf` atomically preserving owner and mode, and reloads or restarts the broker.
 ///
 /// Returns `Ok(None)` when the Hub host does not run this Hub's own include-based NATS broker (for
 /// example, when the broker lives on a dedicated `nats`-role node, or the local one serves another
 /// fleet). Nothing is rendered, written or reloaded then.
-pub(super) async fn apply_on_host(
+///
+/// `restart` restarts the broker even when its config already matches: the running process may have read an older one.
+pub(crate) async fn apply_on_host(
     new_binary: &Path,
     gateway_pid: u32,
     database: &Path,
+    restart: bool,
 ) -> Result<Option<Outcome>> {
     let bytes = fs::read(format!("/proc/{gateway_pid}/environ"))
         .with_context(|| format!("read environment of running Gateway process {gateway_pid}"))?;
@@ -161,7 +169,7 @@ pub(super) async fn apply_on_host(
         return Ok(None);
     }
     let brokers = discover_local_brokers().await;
-    apply_to_own(&hub, brokers, |broker| SystemBroker {
+    apply_to_own(&hub, brokers, restart, |broker| SystemBroker {
         new_binary: new_binary.to_path_buf(),
         env,
         database: database.to_path_buf(),
@@ -173,6 +181,7 @@ pub(super) async fn apply_on_host(
 async fn apply_to_own<H: BrokerHost>(
     hub: &HubIdentity,
     brokers: Vec<Result<LocalBroker>>,
+    restart: bool,
     host: impl FnOnce(LocalBroker) -> H,
 ) -> Result<Option<Outcome>> {
     let Some(broker) = own_broker(hub, brokers)? else {
@@ -186,6 +195,12 @@ async fn apply_to_own<H: BrokerHost>(
         &mut host,
     )
     .await?;
+    if restart && outcome == Outcome::Unchanged {
+        host.restart()
+            .await
+            .context("restart the Hub's NATS broker")?;
+        return Ok(Some(Outcome::Updated));
+    }
     Ok(Some(outcome))
 }
 
@@ -231,12 +246,27 @@ pub(super) async fn apply(
     if auth_changed {
         write_auth_config(auth_config, &rendered.auth)?;
     }
+    if let Some(live) = live.filter(|live| callout_users(live) != callout_users(&rendered.auth)) {
+        if let Err(err) = host.restart().await {
+            // The whole fleet needs a broker: the one that ran comes back.
+            write_auth_config(auth_config, &live)?;
+            host.restart()
+                .await
+                .context("restart the Hub's NATS broker on its previous config")?;
+            return Err(err.context("restart the Hub's NATS broker; its previous config is back"));
+        }
+        return Ok(Outcome::Updated);
+    }
     // A failed reload intentionally leaves the validated new file in place and fails the release
     // before the Gateway swap so the old Hub keeps running.
     host.reload()
         .await
         .context("reload the Hub's NATS broker")?;
     Ok(Outcome::Updated)
+}
+
+fn callout_users(auth: &[u8]) -> std::collections::BTreeSet<String> {
+    orbit_broker_inspect::callout_users(&String::from_utf8_lossy(auth))
 }
 
 fn write_auth_config(auth_config: &Path, candidate: &[u8]) -> Result<()> {
@@ -573,6 +603,11 @@ impl BrokerHost for SystemBroker {
         }
         Ok(())
     }
+
+    async fn restart(&mut self) -> Result<()> {
+        systemctl(&["restart", &self.broker.unit]).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -586,6 +621,7 @@ mod tests {
         pem_swap: Option<(PathBuf, Vec<u8>)>,
         validate_error: Option<String>,
         reload_error: Option<String>,
+        restart_error: Option<String>,
         events: Vec<String>,
         validated_auth: Option<Vec<u8>>,
         validated_main: Option<String>,
@@ -598,6 +634,7 @@ mod tests {
                 pem_swap: None,
                 validate_error: None,
                 reload_error: None,
+                restart_error: None,
                 events: Vec::new(),
                 validated_auth: None,
                 validated_main: None,
@@ -640,6 +677,13 @@ mod tests {
                 anyhow::bail!("{err}");
             }
             Ok(())
+        }
+
+        async fn restart(&mut self) -> Result<()> {
+            self.events.push("restart".into());
+            self.restart_error
+                .take()
+                .map_or(Ok(()), |err| anyhow::bail!("{err}"))
         }
     }
 
@@ -766,6 +810,45 @@ mod tests {
         assert_eq!(fs::read(&pem).unwrap(), b"renewed-leaf-pem");
     }
 
+    /// `nats-server` rejects the whole reload when the callout's users change, so the rotation of the Hub's user
+    /// restarts the broker, and a restart that fails brings the previous config back.
+    #[tokio::test]
+    async fn other_callout_users_restart_the_broker_and_a_failed_restart_restores_it() {
+        let keys =
+            nats_auth::Keys::from_seed(hub_env(1, "nats://127.0.0.1:4222")[0].1.to_str().unwrap())
+                .unwrap();
+        let render = |phase| orbit_proto::nats::authorization(&keys.authorization_in(phase));
+        let (legacy, both, hub) = (
+            render(Phase::Legacy),
+            render(Phase::Admitted),
+            render(Phase::Retired),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (main, auth) = setup_files(dir.path(), &legacy);
+
+        let mut host = FakeBroker::new(both.clone());
+        host.restart_error = Some("the unit failed".into());
+        let err = apply(&main, &auth, "nats-auth.conf", &mut host)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("the unit failed"), "{err:#}");
+        assert_eq!(host.events, ["render", "validate", "restart", "restart"]);
+        assert_eq!(fs::read_to_string(&auth).unwrap(), legacy);
+
+        for next in [both, hub] {
+            let mut host = FakeBroker::new(next.clone());
+            apply(&main, &auth, "nats-auth.conf", &mut host)
+                .await
+                .unwrap();
+            assert_eq!(host.events, ["render", "validate", "restart"]);
+            assert_eq!(fs::read_to_string(&auth).unwrap(), next);
+            // The broker stays this Hub's own at every step of the rotation.
+            let owner = BrokerOwner::Hub;
+            let keys = keys.authorization_in(Phase::Admitted);
+            assert!(HubIdentity { owner, keys }.admitted_by(&next));
+        }
+    }
+
     /// A Hub's environment with a synthetic seed of `byte`s.
     fn hub_env(byte: u8, nats_url: &str) -> Vec<(OsString, OsString)> {
         use base64::Engine as _;
@@ -809,7 +892,7 @@ mod tests {
         let env = hub_env(2, "nats://10.44.0.9:4222");
         let alt = HubIdentity::read(&env, &database).unwrap();
         assert_eq!(alt.owner, BrokerOwner::Hub);
-        let result = apply_to_own(&alt, vec![Ok(stock.clone())], |_| -> FakeBroker {
+        let result = apply_to_own(&alt, vec![Ok(stock.clone())], false, |_| -> FakeBroker {
             panic!("the other fleet's broker must not be rendered for")
         })
         .await
@@ -852,7 +935,7 @@ mod tests {
         // One broker that cannot be inspected does not hide this Hub's own.
         let brokers = || vec![Err(anyhow::anyhow!("no -c argument")), Ok(stock.clone())];
         let found = brokers().into_iter().chain([Ok(own.clone())]).collect();
-        let result = apply_to_own(&alt, found, |broker| {
+        let result = apply_to_own(&alt, found, false, |broker| {
             assert_eq!(broker, own);
             FakeBroker::new("ping_max: 2\n")
         })

@@ -10,8 +10,9 @@
 //!    ([`ipc::host_lock_holder_pid`]), runs exactly this executable (canonical
 //!    [`process_path`]), and both the code it runs (as the kernel reports it) and this executable
 //!    have a code directory hash. Another
-//!    path, a missing hash or an unsafe lock file is refused at once, never replaced. Then the
-//!    frozen `HELLO`.
+//!    path, a missing hash or an unsafe lock file is refused at once, never replaced. A service
+//!    that exited or closed the connection meanwhile is contention: look again. Then the frozen
+//!    `HELLO`.
 //! 2. **Replace** a service of another protocol version or, in development, another build of the
 //!    same executable (unequal hashes): revalidate it on a fresh authenticated connection, send
 //!    `SHUTDOWN` (`replaced`) as the first frame, take `SHUTDOWN` (`service_exiting`) or the end
@@ -47,7 +48,8 @@ use conn_panel_service_proto::{
 };
 use conn_web::AppChannel;
 use conn_web::ipc::{
-    self, Connection, IpcError, PeerIdentity, PeerRequirement, PeerRole, ReadLimit, ShutdownHandle,
+    self, Connection, IpcError, PeerIdentity, PeerRejection, PeerRequirement, PeerRole, ReadLimit,
+    RunningCode, ShutdownHandle,
 };
 use conn_web::spawn::{Exit, Spawned, SpawnedChild, process_path, spawn_detached};
 use std::ffi::OsString;
@@ -205,12 +207,14 @@ pub struct PanelServiceClient {
 }
 
 /// What a development build knows about the peer beyond its authentication.
+#[derive(Debug, PartialEq, Eq)]
 enum Identity {
     /// This executable, this build.
     Trusted,
     /// This executable's path, another build of it.
     Rebuilt,
-    /// Not decidable yet (the lock's pid is not written, or names another process).
+    /// Not decidable yet (the lock's pid is not written, or names another process), or the
+    /// service is leaving.
     Transient(String),
 }
 
@@ -261,30 +265,31 @@ fn check_identity(
     }
     // What the kernel runs, not what the file says now: a rebuild at the same path changes the
     // file under a service still running the old build.
-    let Some(theirs) = connection.peer_running_cdhash() else {
-        // A service that exited (or let its lock go) since it was authenticated has no running
-        // code to ask about: an exiting service, typically one being replaced, is contention.
-        // Only a live lock holder without a hash is refused.
-        if !alive(peer.pid) || ipc::host_lock_holder_pid(&options.socket_dir)? != Some(peer_pid) {
-            return Ok(Identity::Transient(format!(
-                "the service {peer_pid} is exiting"
-            )));
-        }
-        return Err(ClientError::Untrusted(
+    let expected = ipc::executable_cdhash(&ours).ok_or_else(|| {
+        ClientError::Untrusted(format!("{} has no code directory hash", ours.display()))
+    })?;
+    judge_code(
+        connection.peer_running_code(),
+        &expected,
+        connection.peer_closed(),
+    )
+}
+
+/// [`check_identity`] of the lock holder at this executable's path, by the code it runs. Only a
+/// process that is gone, or a signed one that `closed` the connection, is leaving: unsigned code
+/// in a live process is refused whatever its socket does.
+fn judge_code(code: RunningCode, expected: &[u8], closed: bool) -> Result<Identity, ClientError> {
+    match code {
+        RunningCode::Unsigned => Err(ClientError::Untrusted(
             "the service has no code directory hash".into(),
-        ));
-    };
-    let Some(expected) = ipc::executable_cdhash(&ours) else {
-        return Err(ClientError::Untrusted(format!(
-            "{} has no code directory hash",
-            ours.display()
-        )));
-    };
-    Ok(if theirs == expected {
-        Identity::Trusted
-    } else {
-        Identity::Rebuilt
-    })
+        )),
+        RunningCode::Exited => Ok(Identity::Transient("the service exited".into())),
+        RunningCode::Cdhash(_) if closed => Ok(Identity::Transient(
+            "the service closed the connection".into(),
+        )),
+        RunningCode::Cdhash(theirs) if theirs == expected => Ok(Identity::Trusted),
+        RunningCode::Cdhash(_) => Ok(Identity::Rebuilt),
+    }
 }
 
 /// One look at the socket.
@@ -327,6 +332,9 @@ fn connect(options: &ClientOptions) -> Result<Option<Connection>, ClientError> {
         {
             Ok(None)
         }
+        // It stopped listening before it could be identified: the kernel names no peer for a
+        // closed socket.
+        Err(IpcError::PeerRejected(PeerRejection::Credentials(_))) => Ok(None),
         Err(err) => Err(ClientError::Ipc(err)),
     }
 }
@@ -954,5 +962,60 @@ impl Drop for PanelServiceClient {
         if let Some(child) = self.child.take() {
             child.reap_eventually();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// This test process serves the socket, so it is the lock holder and runs `executable`.
+    #[test]
+    fn a_service_that_closed_the_connection_while_it_holds_the_lock_is_contention() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let options = ClientOptions::with_socket_dir(
+            std::env::current_exe().expect("exe"),
+            root.path().join("ns"),
+            AppChannel::Dev,
+        );
+        let server = ipc::IpcServer::bind(&options.socket_dir, requirement()).expect("bind");
+        let connection = connect(&options).expect("connect").expect("answers");
+        let accepted = server.accept_raw().expect("accept");
+        assert_eq!(
+            check_identity(&options, &connection).expect("open"),
+            Identity::Trusted
+        );
+
+        drop(accepted);
+        assert!(alive(connection.peer().pid), "the service still runs");
+        assert_eq!(
+            ipc::host_lock_holder_pid(&options.socket_dir).expect("lock"),
+            Some(std::process::id()),
+            "and still holds its lock"
+        );
+        let closed = check_identity(&options, &connection);
+        assert!(matches!(closed, Ok(Identity::Transient(_))), "{closed:?}");
+    }
+
+    /// Apple silicon runs no unsigned process, so the kernel's answer about one is given here.
+    #[test]
+    fn only_unsigned_code_in_a_live_service_is_refused() {
+        let ours = [7; 20];
+        for closed in [false, true] {
+            let refused = judge_code(RunningCode::Unsigned, &ours, closed);
+            assert!(
+                matches!(&refused, Err(ClientError::Untrusted(why))
+                    if why == "the service has no code directory hash"),
+                "closed {closed}: {refused:?}"
+            );
+            let exited = judge_code(RunningCode::Exited, &ours, closed);
+            assert!(matches!(exited, Ok(Identity::Transient(_))), "{exited:?}");
+        }
+        let running = |hash: [u8; 20], closed| {
+            judge_code(RunningCode::Cdhash(hash.to_vec()), &ours, closed).expect("signed")
+        };
+        assert_eq!(running(ours, false), Identity::Trusted);
+        assert_eq!(running([8; 20], false), Identity::Rebuilt);
+        assert!(matches!(running([8; 20], true), Identity::Transient(_)));
     }
 }

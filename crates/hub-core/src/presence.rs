@@ -641,7 +641,7 @@ pub async fn purge_node_state(state: &AppState, node: &str) -> anyhow::Result<()
     .map_err(|_| anyhow::anyhow!("NATS node state purge timed out"))?
 }
 
-async fn purge_node_state_on(
+pub(crate) async fn purge_node_state_on(
     nats: &async_nats::Client,
     prefix: &str,
     node: &str,
@@ -771,7 +771,8 @@ impl ConnzConnection {
     }
 }
 
-/// Fetches every live connection in account `ORBIT` from `$SYS.REQ.ACCOUNT.ORBIT.CONNZ`.
+/// Fetches every live connection in account `ORBIT` from `$SYS.REQ.ACCOUNT.ORBIT.CONNZ`: its ID, its user and its client
+/// name, empty for a client that gave none.
 async fn fetch_connz(nats: &async_nats::Client) -> anyhow::Result<Vec<(ConnId, String, String)>> {
     let mut out = Vec::new();
     let mut offset = 0usize;
@@ -802,13 +803,13 @@ async fn fetch_connz(nats: &async_nats::Client) -> anyhow::Result<Vec<(ConnId, S
         };
         let fetched = data.connections.len();
         for conn in data.connections {
-            let (Some(nkey), Some(name)) = (conn.nkey(), conn.name.as_deref()) else {
+            let Some(nkey) = conn.nkey() else {
                 continue;
             };
             out.push((
                 ConnId::new(server_id.clone(), conn.cid),
                 nkey.to_owned(),
-                name.to_owned(),
+                conn.name.clone().unwrap_or_default(),
             ));
         }
         offset += fetched;
@@ -817,6 +818,73 @@ async fn fetch_connz(nats: &async_nats::Client) -> anyhow::Result<Vec<(ConnId, S
         }
     }
     Ok(out)
+}
+
+/// Waits until the main agent connection of `node`, whose nkey is `nats_key`, is live under that name, at most `within`.
+/// It subscribes to the connect advisories before it reads the live connections, so it misses none in between.
+///
+/// # Errors
+/// Fails when the broker does not answer, or the agent does not connect in time.
+pub async fn await_agent(
+    nats: &async_nats::Client,
+    node: &str,
+    nats_key: &str,
+    within: Duration,
+) -> anyhow::Result<()> {
+    let wait = async {
+        let mut connects = nats.subscribe(nats_proto::CONNECT_ADVISORY).await?;
+        nats.flush().await?;
+        loop {
+            if agent_connected(nats, node, nats_key).await? {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                connects.next().await.is_some(),
+                "the NATS connect advisories ended"
+            );
+        }
+    };
+    tokio::time::timeout(within, wait).await.map_err(|_| {
+        anyhow::anyhow!(
+            "the agent did not connect to NATS as {node} within {}s",
+            within.as_secs()
+        )
+    })?
+}
+
+/// Whether the main agent connection of `node`, whose nkey is `nats_key`, is live under that name at the moment.
+///
+/// # Errors
+/// Fails when the broker does not answer.
+pub async fn agent_connected(
+    nats: &async_nats::Client,
+    node: &str,
+    nats_key: &str,
+) -> anyhow::Result<bool> {
+    // The callout names an admitted agent after the node its nkey belongs to.
+    let user = format!("node-{node}");
+    Ok(fetch_connz(nats).await?.iter().any(|(_, admitted, name)| {
+        (*admitted == user || admitted == nats_key) && is_main_agent_connection(node, name)
+    }))
+}
+
+/// The client names of the live connections admitted as the user `nkey`, `(unnamed)` for a client that gave none.
+///
+/// # Errors
+/// Fails when the broker does not answer.
+pub async fn connected_as(nats: &async_nats::Client, nkey: &str) -> anyhow::Result<Vec<String>> {
+    Ok(fetch_connz(nats)
+        .await?
+        .into_iter()
+        .filter(|(_, user, _)| user == nkey)
+        .map(|(_, _, name)| {
+            if name.is_empty() {
+                "(unnamed)".to_owned()
+            } else {
+                name
+            }
+        })
+        .collect())
 }
 
 /// Resolves a `(user, client_name)` pair from a NATS advisory or CONNZ record to a managed node
@@ -2342,6 +2410,74 @@ mod tests {
                 .expect("connect secondary client")
         }
 
+        /// The broker half of `orbit-hub hub-rename`: during the rotation a real `nats-server` lets both of the Hub's
+        /// users in directly, tells which connections still use the former one, sees the Agent under its node's name,
+        /// and forgets a name nothing uses any more. A reload alone never changes the users.
+        #[tokio::test]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_rotates_the_hub_user_and_forgets_a_renamed_node() {
+            use crate::{bus::Bus, db::nats_user::Phase, nats_auth::tests::keys};
+            let connect = async |live: &Live, phase: Phase| {
+                async_nats::ConnectOptions::with_nkey(keys().in_phase(phase).connect_seed())
+                    .name(format!("hub-{}", phase.as_str()))
+                    .connect(&live.url)
+                    .await
+            };
+            let a = KeyPair::new_user();
+            let legacy = Live::start(&[("a", &a)]).await;
+            legacy.reload_authorization(&keys().in_phase(Phase::Admitted).server_config());
+            assert!(connect(&legacy, Phase::Active).await.is_err());
+
+            let both = keys().in_phase(Phase::Admitted).server_config();
+            let live = Live::start_with_authorization(&[("a", &a)], &both).await;
+            let hub = connect(&live, Phase::Active).await.unwrap();
+            let former = connect(&live, Phase::Legacy).await.unwrap();
+            let names = connected_as(&hub, &keys().legacy_user()).await.unwrap();
+            assert!(names.contains(&"hub-legacy".to_owned()), "{names:?}");
+            assert!(!names.contains(&"hub-active".to_owned()), "{names:?}");
+            drop(former);
+
+            let key = a.public_key();
+            let absent = await_agent(&hub, "a", &key, Duration::from_millis(300)).await;
+            assert!(absent.is_err());
+            let (connected, _agent) = tokio::join!(
+                await_agent(&hub, "a", &key, Duration::from_secs(10)),
+                connect_main(&live, "a", &a)
+            );
+            connected.unwrap();
+            // The same Agent under another name is not the renamed one.
+            let other = await_agent(&hub, "b", &key, Duration::from_millis(300)).await;
+            assert!(other.is_err());
+
+            let bus = Bus::new(hub.clone(), "alt");
+            bus.setup().await.unwrap();
+            assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
+            bus.ensure_node("a").await.unwrap();
+            let js = jetstream::new(hub.clone());
+            js.publish(subject::orders("alt", "a"), "order".into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(bus.unfinished_orders("a").await.unwrap(), (1, 0));
+            let out = orbit_proto::object::out_bucket("alt", "a");
+            crate::objects::bucket(&hub, out.clone()).await.unwrap();
+            let state = bucket(&hub, "alt").await.unwrap();
+            for node in ["a", "b"] {
+                state.put(node, "{}".into()).await.unwrap();
+            }
+            for _ in 0..2 {
+                bus.forget_node(&hub, "a").await.unwrap();
+                assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
+                assert!(js.get_object_store(&out).await.is_err());
+                assert!(state.entry("a").await.unwrap().is_none());
+                assert!(state.entry("b").await.unwrap().is_some());
+            }
+            // A node that takes the name later gets none of its orders.
+            bus.ensure_node("a").await.unwrap();
+            assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
+        }
+
         /// The Gateway's state on `live`, with nodes `a` and `b` recorded with their real NATS keys.
         async fn gateway(app: &Application, live: &Live, keys: &[(&str, &KeyPair)]) -> AppState {
             let mut s = (*state(app).await).clone();
@@ -2633,7 +2769,9 @@ mod tests {
                    }}\n\
                  }}\n\
                  authorization {{ auth_callout {{ issuer: {}, account: ORBIT, auth_users: [ {} ] }} }}\n",
-                auth.gateway, auth.issuer, auth.gateway
+                keys.legacy_user(),
+                auth.issuer,
+                keys.legacy_user()
             )
         }
 

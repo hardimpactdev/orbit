@@ -533,11 +533,13 @@ impl AppState {
         }
     }
 
-    /// Connects to NATS as the Gateway's own nkey user.
+    /// Connects to NATS as the Hub's own nkey user, the one its stored rotation phase names ([`db::nats_user`]).
     pub async fn connect(config: &Config) -> anyhow::Result<Self> {
-        let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?;
+        // The broker admits the user of this phase already: `orbit-hub hub-rename` proves it before it stores the phase.
+        let phase = db::nats_user::read_stored(std::path::Path::new(&config.db_path))?;
+        let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?.in_phase(phase);
         let nats_connection = Arc::new(tokio::sync::watch::Sender::new((0_u64, false)));
-        let mut options = async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed())
+        let mut options = async_nats::ConnectOptions::with_nkey(nats_keys.connect_seed())
             .name("orbit-hub")
             .event_callback({
                 let nats_connection = Arc::clone(&nats_connection);

@@ -1,0 +1,82 @@
+sequenceDiagram
+  autonumber
+  %% lane C icon=terminal pill=root tone=gray
+  %% lane H icon=gateway pill=stopped tone=blue
+  %% lane D icon=server pill=records tone=amber
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=node tone=amber
+  participant C as orbit-hub hub-rename<br/>on the Hub's host
+  participant H as Hub<br/>serving unit
+  participant D as Hub database
+  participant B as NATS broker
+  participant A as Agent<br/>on the serving node
+  C->>D: check: read the serving node<br/>and every claim on the name hub
+  %%> Refuses, and changes nothing, when:
+  %%> - a node, Route, VPN peer, private DNS record or other record holds `hub`, or another node holds the Hub's role (`hub_rename.name_taken`)
+  %%> - the host, binary, environment file or Agent is not the serving node's (`hub_rename.other_host`, `other_build`, `no_environment_file`, `no_agent`)
+  %%> - the `nats` role is moving (`hub_rename.broker_moving`)
+  %%> - the serving node is the WireGuard hub (`hub_rename.vpn_hub`): the `vpn` role and `vpn.hub_node` name their node, and stay as they are
+  %%> `node:update` keeps refusing this rename (`409 node.rename_managed`)
+  C->>B: prepare: admit orbit-nats-user:hub<br/>beside orbit-nats-user:gateway
+  %%> What it does:
+  %%> - the broker restarts, because `nats-server` cannot reload the users its auth callout lets in
+  %%> - on another host, a full `node:converge` of the `nats` role does it
+  %%> - a broker that does not start gets its previous config back (`hub_rename.broker_failed`)
+  %%> - asks the running broker whether it admits both, and restarts one whose config matches but which never ran on it
+  C->>B: start: connect as orbit-nats-user:hub
+  %%> Refuses when:
+  %%> - the broker does not admit the new user (`hub_rename.not_prepared`, `hub_rename.nats_not_admitted`)
+  Note over C: Record the journal<br/>before the first change
+  C->>D: Reserve hub and pause Operations<br/>that involve the node
+  %%> What holds until the end of rollback or confirm:
+  %%> - no other node takes the name the serving node does not have (`409 node.name_reserved`)
+  %%> What holds until the node's Agent is back:
+  %%> - no Operation is admitted that is on the node or names it, moves a role or releases the Hub (`409 hub_rename.in_progress`)
+  %%> Refuses, and lifts both, when:
+  %%> - such an Operation is open (`hub_rename.operations_open`)
+  %%> - the Agent has unfinished orders (`hub_rename.orders_open`)
+  C->>H: Stop
+  C->>D: Look for open work again
+  C->>D: Copy the database and verify the copy
+  %%> What it checks:
+  %%> - its SHA-256, `PRAGMA integrity_check`, and that it holds the node under its former name (`hub_rename.snapshot_failed`)
+  C->>D: Rename the node and its role<br/>and select orbit-nats-user:hub
+  %%> What it does:
+  %%> - one transaction over every column that names the node, and the reservation turns to the name it leaves
+  %%> - notes the past Operations of a former node called `hub`, which keep that name on the way back
+  Note over C: Set ORBIT_SERVING_NODE and<br/>the Agent's ORBIT_NODE
+  C->>B: Make the orders consumer of hub
+  C->>H: Start and wait for /health
+  H->>B: Connect as orbit-nats-user:hub
+  C->>A: Restart
+  A->>B: Connect as hub<br/>orbit.agent.hub.*
+  alt the Agent is connected as hub
+    C->>D: Admit Operations again
+    C-->>C: Started, both identities verified
+  else any step failed, or rollback before confirm
+    %%> Refuses, and leaves the Hub serving as hub, when:
+    %%> - an Operation that involves the node is open or the Agent works on an order, under the name the node has by then, checked before and after the Hub stops
+    %%> - the node became the WireGuard hub, or a record names gateway
+    C->>H: Stop
+    C->>D: Give the node and role their former names<br/>and select orbit-nats-user:gateway
+    %%> What it does:
+    %%> - sets each identity to what the journal recorded, from any point the move stopped at
+    %%> - never restores the copy, so nothing the Hub recorded since is lost
+    C->>H: Start and wait for /health
+    C->>A: Restart and wait until it is connected as gateway
+    %%> An Agent that is still connected as gateway may be at work and is not restarted
+    C->>D: Admit Operations again
+    C->>B: Forget hub and free the name
+    %%> When only this fails, the next rollback repeats it alone: the Hub and the Agent keep running
+  end
+  opt confirm
+    C->>B: Check that no connection uses<br/>orbit-nats-user:gateway
+    %%> Refuses when:
+    %%> - one does (`hub_rename.former_user_connected`)
+    C->>B: Admit only orbit-nats-user:hub
+    C->>B: Ask the running broker with both users
+    %%> Stays unconfirmed when:
+    %%> - it does not refuse the former user (`hub_rename.retirement_pending`): a broker on another host takes its users from a full `node:converge` of the `nats` role
+    C->>B: Delete the orders, consumer, buckets<br/>and state of gateway, and free the name
+    Note over C: No way back
+  end

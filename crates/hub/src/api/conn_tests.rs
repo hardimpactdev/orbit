@@ -334,6 +334,37 @@ fn renaming_a_node_revokes_its_held_conn_session() {
     });
 }
 
+/// A name held for the Hub's own node is refused before the rename withdraws anything of the device that asked for it.
+#[test]
+fn a_refused_reserved_name_keeps_the_held_conn_session() {
+    with_agent(answer, async |s, agent| {
+        let id = fleet(&agent).await;
+        operator("phone", PHONE).await;
+        let token = issue_token(&s, PHONE).await;
+        db::hub_rename::begin("sabre", "gateway").await.unwrap();
+
+        for name in ["gateway", "Gateway"] {
+            let (status, body) = call(
+                &s,
+                Method::PATCH,
+                "/api/v1/nodes/phone",
+                Some(json!({"name": name})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "node.name_reserved");
+        }
+        assert!(of(&agent.runs(), action::CONN_SESSION_REVOKE).is_empty());
+        let held = cdb::open(id, "phone").await.unwrap().unwrap();
+        assert_eq!(held.status, cdb::status::HELD);
+        // The same session answers again: nothing was issued anew.
+        let (status, body, _) = get(&s, PHONE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["access_token"], token);
+        assert_eq!(of(&agent.runs(), action::CONN_SESSION_ISSUE).len(), 1);
+    });
+}
+
 #[test]
 fn transferring_a_conn_server_revokes_only_consumers_without_destination_access() {
     with_agent(answer, async |s, agent| {

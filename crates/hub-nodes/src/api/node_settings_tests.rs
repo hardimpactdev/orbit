@@ -193,6 +193,51 @@ async fn a_managed_node_keeps_its_name_and_its_own_key(app: Application) {
     assert!(db::get_node("n1").await.unwrap().is_some());
 }
 
+/// The serving node is refused as any managed node once its agent has connected, and as the serving host without one.
+#[laravel::test(app = crate::app::testing)]
+async fn the_managed_serving_node_answers_rename_managed(app: Application) {
+    use crate::api::tests::SERVING_NODE;
+    let state = state(&app).await;
+    let (_, res) = patch(&state, SERVING_NODE, json!({"name": "hub"})).await;
+    assert_eq!(res["error"]["code"], "node.serving_host", "{res}");
+    crate::presence::test_heartbeat(SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = patch(&state, SERVING_NODE, json!({"name": "hub"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.rename_managed");
+}
+
+/// While `orbit-hub hub-rename` holds a name, no enrollment and no rename gives it to another node.
+#[laravel::test(app = crate::app::testing)]
+async fn a_name_the_hubs_node_may_need_back_is_refused(app: Application) {
+    use crate::api::tests::SERVING_NODE;
+    let state = state(&app).await;
+    node("ipad", &[]).await;
+    db::hub_rename::begin(SERVING_NODE, "hub").await.unwrap();
+    let device =
+        json!({"name": "hub", "agent": false, "platform": "ipados", "wireguard_ip": "10.44.0.77"});
+    let managed = json!({"name": "hub", "host": "10.0.0.7", "wireguard_ip": "10.44.0.78",
+        "ssh_host_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"});
+    for (method, path, body) in [
+        (Method::POST, "/api/v1/nodes", device.clone()),
+        (Method::POST, "/api/v1/nodes", managed),
+        (Method::PATCH, "/api/v1/nodes/ipad", json!({"name": "Hub"})),
+    ] {
+        let (status, res) = call(&state, method, path, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.name_reserved", "{res}");
+    }
+    let refused = crate::operations::record(SERVING_NODE, "tool.install", json!({}))
+        .await
+        .unwrap_err();
+    let refused = crate::api::ApiError::from(refused);
+    assert!(format!("{refused:?}").contains("hub_rename.in_progress"));
+    db::hub_rename::finish().await.unwrap();
+    let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(device)).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn a_managed_node_after_credential_rotation_keeps_its_name_and_platform(app: Application) {
     let state = state(&app).await;

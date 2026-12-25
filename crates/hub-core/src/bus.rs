@@ -275,6 +275,78 @@ impl Bus {
         Ok(())
     }
 
+    /// How many orders `node`'s consumer still has to deliver, and how many its agent took and has not finished. None
+    /// without a consumer.
+    pub async fn unfinished_orders(&self, node: &str) -> Result<(u64, u64), String> {
+        let name = stream::node_consumer(node);
+        let orders = self
+            .js
+            .get_stream(stream::orders(&self.prefix))
+            .await
+            .map_err(|e| format!("orders stream: {e}"))?;
+        match orders.consumer_info(&name).await {
+            Ok(info) => Ok((info.num_pending, info.num_ack_pending as u64)),
+            Err(e) if missing_consumer(&e) => Ok((0, 0)),
+            Err(e) => Err(format!("consumer {name}: {e}")),
+        }
+    }
+
+    /// Deletes the stored orders of `node`, so that no agent takes them any more.
+    pub async fn drop_orders(&self, node: &str) -> Result<(), String> {
+        let subject = subject::orders(&self.prefix, node);
+        self.js
+            .get_stream(stream::orders(&self.prefix))
+            .await
+            .map_err(|e| format!("orders stream: {e}"))?
+            .purge()
+            .filter(&subject)
+            .await
+            .map_err(|e| format!("purge {subject}: {e}"))?;
+        Ok(())
+    }
+
+    /// Deletes what the broker keeps under the name of a node that no longer has it: its orders and their consumer, its
+    /// two object buckets and its reported state. What is not there is skipped; any other failure is reported, so that
+    /// a repeat finishes the rest.
+    pub async fn forget_node(&self, client: &async_nats::Client, node: &str) -> Result<(), String> {
+        let name = stream::node_consumer(node);
+        let orders = self
+            .js
+            .get_stream(stream::orders(&self.prefix))
+            .await
+            .map_err(|e| format!("orders stream: {e}"))?;
+        match orders.consumer_info(&name).await {
+            Ok(_) => {
+                orders
+                    .delete_consumer(&name)
+                    .await
+                    .map_err(|e| format!("delete consumer {name}: {e}"))?;
+            }
+            Err(e) if missing_consumer(&e) => {}
+            Err(e) => return Err(format!("consumer {name}: {e}")),
+        }
+        for bucket in [
+            orbit_proto::object::in_bucket(&self.prefix, node),
+            orbit_proto::object::out_bucket(&self.prefix, node),
+        ] {
+            // The object store's own lookup hides why it failed, so ask for its stream.
+            match self.js.get_stream(format!("OBJ_{bucket}")).await {
+                Ok(_) => {
+                    self.js
+                        .delete_object_store(&bucket)
+                        .await
+                        .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
+                }
+                Err(e) if missing_stream(&e) => {}
+                Err(e) => return Err(format!("object bucket {bucket}: {e}")),
+            }
+        }
+        self.drop_orders(node).await?;
+        crate::presence::purge_node_state_on(client, &self.prefix, node)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
     /// Publishes `order` to `node` and waits up to `wait` for its receipt.
     pub async fn send(
         &self,
@@ -650,6 +722,21 @@ where
 /// resumed job sends its step again after a restart, gets a new one: with the order id alone
 /// JetStream would drop that send as a duplicate of the order the agent already took and
 /// acknowledged, and the agent's journal would never answer it.
+fn missing_stream(error: &jetstream::context::GetStreamError) -> bool {
+    matches!(
+        error.kind(),
+        jetstream::context::GetStreamErrorKind::JetStream(e)
+            if e.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND
+    )
+}
+
+fn missing_consumer(error: &jetstream::context::ConsumerInfoError) -> bool {
+    matches!(
+        error.kind(),
+        jetstream::context::ConsumerInfoErrorKind::NotFound
+    )
+}
+
 fn send_msg_id(order: &str) -> String {
     format!("{order}-{}", uuid::Uuid::new_v4().simple())
 }
@@ -1195,6 +1282,23 @@ pub mod test_nats {
 mod tests {
     use super::{test_nats::Nats, *};
     use serde_json::json;
+
+    /// Cleaning up after a node skips what the broker says is not there. A lookup it does not answer, as on a busy
+    /// broker, may hide a bucket, so it fails and is repeated.
+    #[test]
+    fn only_the_brokers_own_answer_makes_a_bucket_missing() {
+        use jetstream::context::{GetStreamError, GetStreamErrorKind};
+        let answered = |code: u64| {
+            let error = json!({"code": 404, "err_code": code, "description": "d"});
+            let error: jetstream::Error = serde_json::from_value(error).unwrap();
+            missing_stream(&GetStreamError::new(GetStreamErrorKind::JetStream(error)))
+        };
+        assert!(answered(10059), "stream not found");
+        assert!(!answered(10008), "JetStream temporarily unavailable");
+        assert!(!missing_stream(&GetStreamError::new(
+            GetStreamErrorKind::Request
+        )));
+    }
 
     fn nak(verdict: &Verdict) -> Option<Duration> {
         match verdict {

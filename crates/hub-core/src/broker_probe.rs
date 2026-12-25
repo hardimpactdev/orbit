@@ -12,8 +12,8 @@
 //! 3. **endpoint**: the Hub's URL and the agents' URL each admit the Gateway's nkey within a bounded time, answer from
 //!    the same server, and a `tls://` URL is served over TLS.
 //! 4. **config**: the broker listens where agents and the realtime URL expect it, nobody else holds those ports, and
-//!    its authorization names the fleet's issuer and Gateway user (public fingerprints of [`Keys::authorization`]),
-//!    with a WebSocket TLS certificate exactly when `ORBIT_REALTIME_URL` is set.
+//!    its authorization names the fleet's issuer and exactly the Hub users its rotation phase admits (public
+//!    fingerprints of [`Keys::authorization`]), with a WebSocket TLS certificate exactly when `ORBIT_REALTIME_URL` is set.
 //! 5. **jetstream**: the config keeps JetStream at [`nats::STORE_DIR`] owned by `nats`, and the account's orders and
 //!    receipts streams exist on file storage.
 //!
@@ -653,10 +653,12 @@ pub fn check_config(
             format!("another process holds the broker's {}", held.join(", ")),
         ));
     }
-    let want = authorization_fingerprint(
-        &authorization.issuer,
-        std::slice::from_ref(&authorization.gateway),
-    );
+    let users: Vec<String> = authorization
+        .users()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let want = authorization_fingerprint(&authorization.issuer, &users);
     facts.insert("expected_authorization_sha256", json!(want));
     facts.insert("issuer", json!(inspection.issuer));
     facts.insert("users", json!(inspection.users));
@@ -667,7 +669,7 @@ pub fn check_config(
             if have != want {
                 failures.push(fail(
                     "config.authorization",
-                    "the broker's authorization does not name exactly the fleet's issuer and Gateway user",
+                    "the broker's authorization does not name exactly the fleet's issuer and the Hub's users",
                 ));
             }
         }
@@ -772,9 +774,9 @@ pub fn check_jetstream(inspection: &BrokerInspection, js: &Result<JetStream, Str
 
 // ---- the probe --------------------------------------------------------------------------------------------------
 
-/// The bounded, read-only client: the Gateway's nkey, at most [`CONNECT_TIMEOUT`] to connect and one reconnect.
+/// The bounded, read-only client: the nkey the Hub connects with, at most [`CONNECT_TIMEOUT`] to connect and one reconnect.
 async fn connect(inputs: &Inputs, url: &str) -> Result<(async_nats::Client, Endpoint), String> {
-    let mut options = async_nats::ConnectOptions::with_nkey(inputs.keys.gateway_seed())
+    let mut options = async_nats::ConnectOptions::with_nkey(inputs.keys.connect_seed())
         .name("orbit-hub-broker-probe")
         .connection_timeout(CONNECT_TIMEOUT)
         .request_timeout(Some(REQUEST_TIMEOUT))

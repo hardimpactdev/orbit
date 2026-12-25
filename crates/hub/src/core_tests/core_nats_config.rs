@@ -134,7 +134,7 @@ async fn live_nats_realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app
     let ws_url = ports["websocket"][0].as_str().unwrap();
     assert!(ws_url.starts_with("wss://"), "{ws_url}");
     let mut live = (*s).clone();
-    live.nats = ConnectOptions::with_nkey(s.nats_keys.gateway_seed())
+    live.nats = ConnectOptions::with_nkey(s.nats_keys.connect_seed())
         .connect(ports["nats"][0].as_str().unwrap())
         .await
         .unwrap();

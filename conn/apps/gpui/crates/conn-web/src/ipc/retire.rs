@@ -6,7 +6,7 @@
 //! and [`PeerRequirement`] checks its signature exactly as for any peer. Only a process that
 //! passes is signalled. Nothing here widens who a connection is accepted from.
 
-use super::{IpcError, PeerRequirement, connect, process_incarnation};
+use super::{IpcError, PeerRequirement, RunningCode, connect, process_incarnation};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -52,7 +52,9 @@ pub fn retire_server(
     let found = u32::try_from(pid).ok().and_then(process_incarnation);
     // The hash is read through the peer's audit token: it answers only while that very process
     // runs, so `found` is it and no process that reused its id.
-    let Some(server) = found.filter(|_| connection.peer_running_cdhash().is_some()) else {
+    let Some(server) =
+        found.filter(|_| matches!(connection.peer_running_code(), RunningCode::Cdhash(_)))
+    else {
         return Ok(Retired::Stopped);
     };
     if pid <= 1 || server.pid == std::process::id() {

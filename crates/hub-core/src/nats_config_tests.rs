@@ -231,7 +231,7 @@ async fn hub_prepares_the_broker_config_for_the_nats_node(app: laravel::Applicat
         !debug.contains("PRIVATE KEY") && !debug.contains(ws.key.expose()),
         "{debug}"
     );
-    assert!(!debug.contains(&state.nats_keys.gateway_seed()), "{debug}");
+    assert!(!debug.contains(&state.nats_keys.connect_seed()), "{debug}");
     let der = ::pem::parse(&ws.certificate).unwrap();
     let der = rustls_pki_types::CertificateDer::from(der.contents());
     webpki::EndEntityCert::try_from(&der)

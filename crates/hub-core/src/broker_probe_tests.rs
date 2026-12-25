@@ -72,8 +72,8 @@ fn inspection(keys: &Keys) -> BrokerInspection {
         jetstream: true,
         store_dir: Some(nats::STORE_DIR.into()),
         store_owner: Some("nats".into()),
+        users: auth.users().into_iter().map(str::to_owned).collect(),
         issuer: Some(auth.issuer),
-        users: vec![auth.gateway],
         websocket_cert_file: Some("/etc/nats/ws.pem".into()),
         websocket_certificate_sha256: Some("cafe".into()),
         listeners: vec![
@@ -361,7 +361,7 @@ fn config_checks_listeners_authorization_fingerprint_and_websocket_tls() {
     ))
     .unwrap();
     let mut foreign_auth = inspection(&keys);
-    foreign_auth.users.push(other.authorization().gateway);
+    foreign_auth.users.push(other.legacy_user());
     assert_eq!(
         codes(&check_config(&foreign_auth, &expected, &auth)),
         vec!["config.authorization"],
@@ -371,6 +371,27 @@ fn config_checks_listeners_authorization_fingerprint_and_websocket_tls() {
         codes(&check_config(&inspection(&other), &expected, &auth)),
         vec!["config.authorization"]
     );
+
+    // While the Hub's user rotates, the broker names exactly the users of the stored phase.
+    use crate::db::nats_user::Phase;
+    let at = |phase| self::keys().in_phase(phase);
+    for (live, stored, passes) in [
+        (Phase::Admitted, Phase::Active, true),
+        (Phase::Legacy, Phase::Admitted, false),
+        (Phase::Admitted, Phase::Retired, false),
+        (Phase::Retired, Phase::Retired, true),
+    ] {
+        let check = check_config(
+            &inspection(&at(live)),
+            &expected,
+            &at(stored).authorization(),
+        );
+        assert_eq!(
+            check.status == Status::Passed,
+            passes,
+            "{live:?} {stored:?}"
+        );
+    }
 
     let mut no_tls = inspection(&keys);
     no_tls.websocket_certificate_sha256 = None;
@@ -420,7 +441,7 @@ fn jetstream_needs_the_role_store_and_persistent_streams() {
 #[test]
 fn a_failed_check_skips_the_rest_and_the_report_never_prints_secrets() {
     let seed = "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_owned();
-    let gateway_seed = keys().gateway_seed();
+    let gateway_seed = keys().connect_seed();
     let check = Check::new(
         "owner",
         vec![fail(

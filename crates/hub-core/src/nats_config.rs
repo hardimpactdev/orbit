@@ -53,7 +53,9 @@ pub fn from_env(
     tool: fn(&str, Option<WireGuardNetwork>) -> laravel::Application,
     offline_tool: fn(&Path, bool) -> laravel::Application,
 ) -> anyhow::Result<String> {
-    let keys = Keys::from_seed(&crate::state::nats_seed()?)?;
+    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
+    let phase = db::nats_user::read_stored(Path::new(&db_path))?;
+    let keys = Keys::from_seed(&crate::state::nats_seed()?)?.in_phase(phase);
     let Some(url) = realtime_url()? else {
         return Ok(keys.server_config());
     };
@@ -73,7 +75,6 @@ pub fn from_env(
 
     let host = url.host_str().context("missing NATS WebSocket host")?;
     let now = Utc::now();
-    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
     let stored_root = read_stored_root_certificate(Path::new(&db_path));
     if stored_root
         .as_deref()
@@ -183,9 +184,10 @@ fn render_at(
 }
 
 /// The broker configuration the Hub prepares for `node`, the node that holds the `nats` role: the public keys from
-/// `ORBIT_NATS_SEED`, the client listener on the node's WireGuard address, and, with a realtime URL, a WebSocket leaf
-/// the Fleet Root CA signs here. The seed and the CA key stay on the Hub; the leaf's key travels only in the sealed
-/// order. `None` when the node has no WireGuard address yet, so it has nowhere to listen.
+/// `ORBIT_NATS_SEED` that the stored rotation phase admits ([`db::nats_user`]), the client listener on the node's
+/// WireGuard address, and, with a realtime URL, a WebSocket leaf the Fleet Root CA signs here. The seed and the CA key
+/// stay on the Hub; the leaf's key travels only in the sealed order. `None` when the node has no WireGuard address yet,
+/// so it has nowhere to listen.
 pub async fn broker_config(
     state: &AppState,
     node: &db::Node,
@@ -198,6 +200,7 @@ pub async fn broker_config(
         tracing::warn!(node = %node.name, "the nats role's broker config waits for a WireGuard address");
         return Ok(None);
     };
+    let phase = db::nats_user::get().await.map_err(|e| e.to_string())?;
     let transport = state.firewall_ports.transport();
     let websocket = match state.realtime_url.as_deref() {
         None => None,
@@ -221,7 +224,7 @@ pub async fn broker_config(
     Ok(Some(nats::BrokerConfig {
         listen: SocketAddr::new(address, transport.nats.get()),
         store_dir: nats::STORE_DIR.to_owned(),
-        authorization: state.nats_keys.authorization(),
+        authorization: state.nats_keys.authorization_in(phase),
         websocket,
         server: nats::ServerBinary::pinned(),
     }))
