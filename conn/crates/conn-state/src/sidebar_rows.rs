@@ -131,9 +131,7 @@ pub fn row_attention(
     if thread.status == Status::Failed {
         return Some(RowAttention::Failed);
     }
-    if thread.status == Status::Waiting
-        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
-    {
+    if thread.status == Status::Waiting {
         return Some(RowAttention::Waiting);
     }
     if shell_thread_live(thread) {
@@ -589,10 +587,7 @@ impl OpenThreadState {
 fn shell_activity(thread: &ThreadShell) -> OpenActivity {
     if thread.status == Status::Failed {
         OpenActivity::Failed
-    } else if parks_at_idle(thread)
-        || thread.status == Status::Waiting
-        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
-    {
+    } else if parks_at_idle(thread) || thread.status == Status::Waiting {
         OpenActivity::Waiting
     } else if matches!(
         thread.status,
@@ -737,6 +732,30 @@ mod tests {
                 seen.contains(expected),
                 "the fixture never reaches {expected}"
             );
+        }
+    }
+
+    /// Older servers and saved shells still carry `blockedOnThreadWait`. It decodes, is dropped
+    /// and moves no thread; background work the agent waits on still does.
+    #[test]
+    fn a_legacy_thread_wait_is_ignored_while_awaited_work_still_waits() {
+        for legacy in [json!(true), json!(false), json!(null)] {
+            let running = thread("t", "p", |value| {
+                value["status"] = json!("running");
+                value["blockedOnThreadWait"] = legacy.clone();
+            });
+            assert_eq!(row_attention(&running, None), Some(RowAttention::Working));
+            assert_eq!(shell_activity(&running), OpenActivity::Working);
+            let saved = serde_json::to_value(&running).expect("thread encodes");
+            assert!(saved.get("blockedOnThreadWait").is_none(), "{saved}");
+
+            let parked = thread("t", "p", |value| {
+                value["status"] = json!("running");
+                value["blockedOnThreadWait"] = legacy.clone();
+                value["pendingBackgroundTasks"] = json!([{ "kind": "subagent", "taskId": "s" }]);
+            });
+            assert_eq!(row_attention(&parked, None), Some(RowAttention::Waiting));
+            assert_eq!(shell_activity(&parked), OpenActivity::Waiting);
         }
     }
 

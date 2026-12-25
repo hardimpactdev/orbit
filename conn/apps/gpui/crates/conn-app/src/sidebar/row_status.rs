@@ -212,7 +212,6 @@ mod tests {
             .clone();
         thread.pending_runtime_request = None;
         thread.pending_background_tasks = None;
-        thread.blocked_on_thread_wait = None;
         thread.goal = None;
         thread
     }
@@ -430,19 +429,13 @@ mod tests {
         );
         thread.pending_runtime_request = None;
 
-        // A server wait, a thread wait and parked work: the goal still shows.
+        // A server wait and parked work: the goal still shows.
         thread.status = Status::Waiting;
         assert_eq!(
             resolve_row_status(&thread),
             Some(RowStatus::Goal(GoalBadge::Blocked))
         );
         thread.status = Status::Running;
-        thread.blocked_on_thread_wait = Some(true);
-        assert_eq!(
-            resolve_row_status(&thread),
-            Some(RowStatus::Goal(GoalBadge::Blocked))
-        );
-        thread.blocked_on_thread_wait = None;
         thread.pending_background_tasks = Some(Some(vec![
             serde_json::from_value(serde_json::json!({ "kind": "subagent", "taskId": "s" }))
                 .expect("task decodes"),

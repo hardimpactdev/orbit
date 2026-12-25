@@ -5763,10 +5763,6 @@ async fn a_thread_read_shows_pending_background_work_as_the_list_does() {
         let tasks = &read["thread"]["pendingBackgroundTasks"];
         assert_eq!(tasks, &listed["pendingBackgroundTasks"], "{thread}");
         assert_eq!(
-            read["thread"]["blockedOnThreadWait"],
-            listed["blockedOnThreadWait"]
-        );
-        assert_eq!(
             tasks
                 .as_array()
                 .unwrap()

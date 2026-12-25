@@ -455,7 +455,6 @@ pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
         "latestRunStopRequested": false,
         "latestRunBackgroundWake": false,
         "activeRunId": active_run.map_or(Value::Null, |run| run["id"].clone()),
-        "blockedOnThreadWait": false,
         "activityRunStatus": activity_run.map_or(Value::Null, |run| run["status"].clone()),
         "activityRunStartedAt": activity_run.map_or(Value::Null, |run| {
             if run["startedAt"].is_null() { run["requestedAt"].clone() } else { run["startedAt"].clone() }
