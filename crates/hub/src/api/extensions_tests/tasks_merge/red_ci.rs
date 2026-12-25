@@ -1738,3 +1738,76 @@ async fn a_push_that_fails_another_check_is_not_hidden_by_the_old_repair() {
     })
     .await;
 }
+
+/// An approved managed draft bounced into repair solely by a flaky CI check recovers automatically
+/// once a rerun turns green on that same head — clearing `check_failed`, promoting out of draft,
+/// and enqueuing the PR onto the merge queue.
+#[tokio::test]
+async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "on"})).await.0,
+            StatusCode::OK
+        );
+        managed_draft(task, HEAD, DraftReview::Received).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            gh.actions = vec![failure("lint")];
+            gh.logs.insert("lint", Ok("transient flake".into()));
+        }
+        // First reconcile observes red CI on the approved draft and starts a repair round.
+        tick().await;
+        assert_eq!(repairs(&s, task).await.len(), 1);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+
+        // Simulate the implementer re-delivering HEAD unchanged and parking in `check_failed`
+        // (`Step::Checking { commit: HEAD, operation: None }`), matching the live #1241 failure mode.
+        db::sql(
+            "UPDATE task_workflows
+             SET state = json_set(
+                 state,
+                 '$.step',
+                 json_object('Checking', json_object('handoff', 1, 'commit', ?2, 'operation', null))
+             )
+             WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(HEAD)
+        .statement()
+        .await
+        .unwrap();
+        db::sql(
+            "UPDATE tasks
+             SET status = 'running',
+                 attention_reason = 'check_failed',
+                 attention_message = 'Nothing changed since the review.',
+                 attention_since = ?2,
+                 admission_refusal = 'tasks.pr_merge.not_ready'
+             WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+
+        // A rerun turns CI green on the exact same HEAD.
+        github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
+        tick().await;
+
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["status"], "waiting_for_review", "{shown}");
+        assert_eq!(shown["data"]["needs_attention"], json!(false), "{shown}");
+        assert_eq!(github.lock().unwrap().ready_calls, 1);
+        assert!(github.lock().unwrap().enqueues.contains(&61));
+    })
+    .await;
+}

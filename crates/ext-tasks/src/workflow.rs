@@ -290,6 +290,10 @@ struct ReviewRounds {
     /// The commit the reviewer last requested changes on. A delivery that names it again is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rejected: Option<Commit>,
+    /// An approved published commit sent into a repair round solely for red CI.
+    /// If CI reruns green on this exact head before any new work lands, Orbit restores its approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    red_ci_approved: Option<Commit>,
     /// A held implementer turn after `review_limit`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     held: bool,
@@ -2052,6 +2056,9 @@ async fn queue_fixup(
     );
     let mut next = queue(group, Role::Implementer, None, &instruction).await?;
     next.review.restore = workflow.review.draft.take().map(|draft| draft.head);
+    if source == FeedbackSource::Checks(base.clone()).key() {
+        next.review.red_ci_approved = Some(base.clone());
+    }
     next.feedback_base = Some(base);
     next.feedback_source = Some(source);
     next.merge_round = workflow.merge_round.take();
@@ -3181,6 +3188,7 @@ async fn apply_review_with_ci(
             review.count = review.count.saturating_add(1).min(REVIEW_LIMIT);
             review.migrated = None;
             review.rejected = Some(commit.clone());
+            review.red_ci_approved = None;
             review.held = review.count >= REVIEW_LIMIT;
             if review.held {
                 let message = format!(
@@ -3420,6 +3428,7 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
         let items = crate::objective::require(group.objectives.as_deref())?;
         workflow.review.delivery = None;
         workflow.review.restore = None;
+        workflow.review.red_ci_approved = None;
         workflow.review.draft = Some(Draft {
             head: head.clone(),
             needs_evidence: items.iter().any(|o| o.requires_hosted_ci),
@@ -3590,6 +3599,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         }
         if feedback::red_rounds(task).await? >= POST_PUBLISH_LIMIT {
             workflow.review.rejected = Some(head.clone());
+            workflow.review.red_ci_approved = verdict.findings().is_empty().then(|| head.clone());
             workflow.review_approval_id = None;
             workflow.review.held = true;
             queue_repair(&group, &mut workflow, brief.clone()).await?;
@@ -3619,9 +3629,165 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         // correction or conflict already in progress.
         feedback::complete(task, &source.key()).await?;
         workflow.review.rejected = Some(head.clone());
+        workflow.review.red_ci_approved = verdict.findings().is_empty().then(|| head.clone());
         workflow.review_approval_id = None;
         queue_repair(&group, &mut workflow, brief).await?;
     }
+    store::save(task, &workflow).await?;
+    changed(task).await?;
+    Ok(true)
+}
+
+/// An approved published commit currently in a repair round triggered solely by red CI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RedCiRecovery {
+    pub head: Commit,
+    /// False when Orbit never moved the pull request back to draft (`review.restore` still points at `head`),
+    /// so an observed draft came from a human redraft rather than Orbit.
+    pub allows_draft: bool,
+    /// True when no local check or Conn turn is actively running and restoring approval is race-free.
+    pub recoverable: bool,
+}
+
+fn red_ci_candidate(workflow: &Workflow) -> Option<Commit> {
+    if workflow.merge_round.is_some()
+        || workflow.publish_operation.is_some()
+        || workflow.review.draft.is_some()
+        || workflow.review.delivery.is_some()
+    {
+        return None;
+    }
+    if let Some(head) = &workflow.review.red_ci_approved {
+        return Some(head.clone());
+    }
+    let base = workflow.feedback_base.as_ref()?;
+    (workflow.feedback_source.as_deref()
+        == Some(FeedbackSource::Checks(base.clone()).key().as_str()))
+    .then(|| base.clone())
+}
+
+async fn red_ci_idle_for_recovery(workflow: &Workflow, head: &Commit) -> HostResult<bool> {
+    Ok(match &workflow.step {
+        Step::Checking {
+            commit,
+            operation: None,
+            ..
+        } => commit == head,
+        Step::Agent(active) if active.candidate.is_none() => match &active.turn {
+            Turn::Pending { request_id, .. } => {
+                !crate::roles::dispatched(active.id, *request_id).await?
+            }
+            Turn::Accepted { terminal: true, .. } => true,
+            Turn::Accepted {
+                terminal: false, ..
+            } => false,
+        },
+        _ => false,
+    })
+}
+
+/// Reports whether `task` is currently in a red-CI-only repair round for an approved published commit.
+pub(crate) async fn red_ci_recovery(task: i64) -> HostResult<Option<RedCiRecovery>> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(None);
+    };
+    let Some(head) = red_ci_candidate(&workflow) else {
+        return Ok(None);
+    };
+    let group = tasks::find(task).await?;
+    if !tasks::status_of(&group)?.active()
+        || group.ended_at.is_some()
+        || group.merged_at.is_some()
+        || group.objectives.is_none()
+        || editing(&group, Some(&workflow))
+    {
+        return Ok(None);
+    }
+    let allows_draft = workflow.review.restore.as_ref() != Some(&head);
+    let recoverable = red_ci_idle_for_recovery(&workflow, &head).await?
+        && publish::pull_request(task)
+            .await?
+            .is_some_and(|pr| pr.commit == head)
+        && crate::merge::approval(task, &head).await?.is_some();
+    Ok(Some(RedCiRecovery {
+        head,
+        allows_draft,
+        recoverable,
+    }))
+}
+
+/// Whether the live pull request is currently a draft or already ready for review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PullDraftState {
+    Draft,
+    Ready,
+}
+
+/// Restores an approved commit's `Step::Approved` state when a CI rerun turns green on that exact head
+/// while no new work is in flight. Caller holds the task lock and runs this inside a DB transaction.
+pub(crate) async fn recover_green_rerun(
+    task: i64,
+    head: &Commit,
+    draft_state: PullDraftState,
+) -> HostResult<bool> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    if red_ci_candidate(&workflow).as_ref() != Some(head) {
+        return Ok(false);
+    }
+    if draft_state == PullDraftState::Draft && workflow.review.restore.as_ref() == Some(head) {
+        return Ok(false);
+    }
+    let group = tasks::find(task).await?;
+    if !tasks::status_of(&group)?.active()
+        || group.ended_at.is_some()
+        || group.merged_at.is_some()
+        || editing(&group, Some(&workflow))
+        || !red_ci_idle_for_recovery(&workflow, head).await?
+        || !publish::pull_request(task)
+            .await?
+            .is_some_and(|pr| pr.commit == *head)
+        || crate::merge::approval(task, head).await?.is_none()
+    {
+        return Ok(false);
+    }
+    let Ok(items) = crate::objective::require(group.objectives.as_deref()) else {
+        return Ok(false);
+    };
+    let Ok(verdict) = store::review(task, head).await else {
+        return Ok(false);
+    };
+    if !matches!(&verdict, Review::Approved { commit, .. } if commit == head)
+        || verdict.validate_objectives(items).is_err()
+    {
+        return Ok(false);
+    }
+    if let Step::Agent(active) = &workflow.step {
+        store::state(active.id, AgentState::Done).await?;
+    }
+    let checks_key = FeedbackSource::Checks(head.clone()).key();
+    feedback::complete(task, &checks_key).await?;
+    if workflow.feedback_source.as_deref() == Some(checks_key.as_str()) {
+        workflow.feedback_source = None;
+        workflow.feedback_base = None;
+    }
+    tasks_store::clear(task, Utc::now()).await?;
+    tasks_store::clear_admission_refusal(task).await?;
+    workflow.check_failures = 0;
+    workflow.last_failed_check_commit = None;
+    workflow.same_failed_commit_streak = 0;
+    workflow.setup_recoveries = None;
+    workflow.review.restore = None;
+    workflow.review.draft = Some(Draft {
+        head: head.clone(),
+        needs_evidence: false,
+        ci: Some(CiOutcome::Green),
+        reviewed: true,
+        rejection: None,
+        ready: draft_state == PullDraftState::Ready,
+    });
+    apply_review(task, &mut workflow, verdict).await?;
     store::save(task, &workflow).await?;
     changed(task).await?;
     Ok(true)
