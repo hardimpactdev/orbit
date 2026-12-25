@@ -66,6 +66,7 @@ fn turn_input(n: u32, thread: &Value, text: &str, runtime_mode: &str) -> TurnInp
             creation_source: conn_contract::OrchestrationV2CreationSource::Web,
             scheduled_task_id: None,
             sender_thread_id: None,
+            injected: Default::default(),
             message_id: format!("message-{attempt}").as_str().into(),
             text: text.into(),
             attachments: vec![],

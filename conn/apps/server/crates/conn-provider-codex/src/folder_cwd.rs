@@ -194,6 +194,7 @@ fn turn(thread: &ProviderThread, n: u32, cwd: &str) -> TurnInput {
             creation_source: conn_contract::OrchestrationV2CreationSource::Web,
             scheduled_task_id: None,
             sender_thread_id: None,
+            injected: Default::default(),
             message_id: format!("message-{n}").as_str().into(),
             text: "hello".into(),
             attachments: vec![],

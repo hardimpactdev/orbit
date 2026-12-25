@@ -199,6 +199,11 @@ pub(crate) enum CatalogUpdate<'a> {
     AvailableCommands(&'a Value),
 }
 
+/// Whether `agy` refused a prompt because it still works on another.
+fn busy_error(result: &Result<Value, CallError>) -> bool {
+    matches!(result, Err(CallError::Rpc(error)) if error.message.starts_with("Agent is already processing"))
+}
+
 /// Receives [`CatalogUpdate`]s, in the order the agent sent them.
 pub(crate) type Observer = Arc<dyn Fn(CatalogUpdate<'_>) + Send + Sync>;
 
@@ -271,6 +276,8 @@ struct State<E: Env> {
     prompt_settling: Option<Arc<tokio::sync::Notify>>,
     /// Antigravity can ask us to retry an overlapping prompt once its current work is idle.
     retry_prompt: Option<J>,
+    /// The request that carries the running turn's own message, not a steer or a recovery.
+    turn_prompt: Option<i64>,
     /// The running agy process's own log, until its first prompt has waited for the profile's
     /// `mcp_config.json` servers (`waitForAntigravityProfileMcpServers`). Stays when Stop ends
     /// the wait, so the next turn on the same process waits again (T3's `profileMcpChecked`).
@@ -870,6 +877,8 @@ struct Inner {
     #[cfg(test)]
     settlement_gate: std::sync::Mutex<Option<SettlementGate>>,
     pending_background: std::sync::atomic::AtomicBool,
+    /// Whether delegated work will wake the thread; the engine sets it after the open.
+    goal_stop_check: std::sync::Mutex<Option<conn_provider::GoalStopCheck>>,
     state: Mutex<State<DynEnv>>,
     /// The run whose start Stop abandoned (`abandon_turn_start`). Outside `state`, which a
     /// start holds across awaits; one is enough, as a stale id matches no later run.
@@ -1210,6 +1219,8 @@ impl AcpSession {
             && input.message.text.trim().eq_ignore_ascii_case("/compact")
         {
             "/compact".to_owned()
+        } else if flavor.driver == crate::antigravity::DRIVER {
+            prompt::antigravity_text(&input.message)
         } else {
             input.message.text.clone()
         };
@@ -1430,8 +1441,14 @@ impl AcpSession {
                 .collect();
             let mut text_blocks: Vec<String> = app_context
                 .iter()
-                .map(|entry| format!("<external_{0}>{1}</external_{0}>", entry.key, entry.text))
+                .map(|entry| inner.context_block(entry))
                 .collect();
+            blocks.splice(
+                0..0,
+                text_blocks
+                    .iter()
+                    .map(|block| obj().with("type", "text").with("text", block.clone())),
+            );
             let main_block_idx = (!text.is_empty()).then(|| {
                 let idx = text_blocks.len();
                 text_blocks.push(text.clone());
@@ -1440,15 +1457,6 @@ impl AcpSession {
             if send_notes {
                 text_blocks.push(notes.clone());
             }
-            blocks.splice(
-                0..0,
-                app_context.iter().map(|entry| {
-                    obj().with("type", "text").with(
-                        "text",
-                        format!("<external_{0}>{1}</external_{0}>", entry.key, entry.text),
-                    )
-                }),
-            );
             if send_notes {
                 blocks.push(obj().with("type", "text").with("text", notes.clone()));
             }
@@ -1522,6 +1530,7 @@ impl AcpSession {
             // the turn before any reply arrives.
             state.retry_prompt = (flavor.driver == "antigravity").then(|| params.clone());
             state.prompt_request = connection.send("session/prompt", params).await;
+            state.turn_prompt = state.prompt_request;
             if let Some(request_id) = state.prompt_request {
                 state.set_delivery(request_id, pending_delivery);
             }
@@ -1533,10 +1542,11 @@ impl AcpSession {
                 state.retry_prompt = None;
                 state.initial_prompt.clear();
                 state.restart_required = true;
-                let outs = state.mapper.prompt_settled(PromptOutcome::Failed {
+                let mut outs = state.mapper.prompt_rejected();
+                outs.extend(state.mapper.prompt_settled(PromptOutcome::Failed {
                     message: "The ACP agent closed before accepting this prompt.".to_owned(),
                     code: None,
-                });
+                }));
                 inner.deliver_and_unlock(state, outs).await;
                 return Err(ProviderError::SessionStopped);
             }
@@ -1585,6 +1595,7 @@ impl AcpSession {
             #[cfg(test)]
             settlement_gate: std::sync::Mutex::new(None),
             pending_background: std::sync::atomic::AtomicBool::new(false),
+            goal_stop_check: std::sync::Mutex::new(None),
             state: Mutex::new(State {
                 mapper,
                 events: Some(events),
@@ -1610,6 +1621,7 @@ impl AcpSession {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
+                turn_prompt: None,
                 profile_mcp_log: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
@@ -1694,6 +1706,28 @@ impl AcpSession {
         };
         let connection = inner.start_runtime().await?;
         inner.start_session(&connection, &step, session_new).await
+    }
+
+    /// What [`crate::antigravity_goal`] asks about a conversation: whether it is this session's
+    /// own, not a subagent's, and delegated work will wake the thread.
+    pub(crate) fn delegated_work_will_wake(&self) -> crate::antigravity_goal::WillWake {
+        let inner = Arc::downgrade(&self.inner);
+        Arc::new(move |conversation| {
+            let inner = inner.clone();
+            Box::pin(async move {
+                let Some(inner) = inner.upgrade() else {
+                    return false;
+                };
+                if inner.state.lock().await.session_id.as_ref() != Some(&conversation) {
+                    return false;
+                }
+                let check = crate::lock(&inner.goal_stop_check).clone();
+                match check {
+                    Some(check) => check().await,
+                    None => false,
+                }
+            })
+        })
     }
 
     /// The agent's `initialize` result and the session setup result, as last seen.
@@ -2681,11 +2715,13 @@ impl Inner {
                     .filter_map(|c| c["name"].as_str().map(str::to_owned))
                     .collect()
             });
-            state.mapper.native_goals = self.config.flavor.driver == crate::antigravity::DRIVER
+            let native_goals = self.config.flavor.driver == crate::antigravity::DRIVER
                 && state
                     .commands
                     .as_ref()
                     .is_some_and(|c| c.iter().any(|n| n == "goal"));
+            let outs = state.mapper.set_native_goals(native_goals);
+            let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
             self.command_updates.notify_waiters();
             self.observe(state, HeldUpdate::AvailableCommands(commands.clone()));
         }
@@ -2711,11 +2747,12 @@ impl Inner {
             }
             return;
         }
-        let (outs, turn_execution) = state.mapper.session_update_with_activity(params);
+        let (mut outs, turn_execution) = state.mapper.session_update_with_activity(params);
         if kind == "compaction_update" || turn_execution {
             state.retry_prompt = None;
         }
         if turn_execution {
+            outs.extend(state.mapper.show_goal());
             if state.initial_prompt.is_awaiting_evidence() {
                 state.initial_prompt.mark_ready();
             } else if state.steer_evidence(kind != "tool_call_update")
@@ -3143,11 +3180,31 @@ impl Inner {
             attachments.to_vec(),
             self.config.attachments_dir.clone(),
         );
+        let hides_commands = self.config.flavor.driver == crate::antigravity::DRIVER;
         tokio::task::spawn_blocking(move || {
-            conn_provider_support::attachments::prompt_text(&text, &files, dir.as_deref())
+            let full =
+                conn_provider_support::attachments::prompt_text(&text, &files, dir.as_deref());
+            match full.strip_prefix(&text) {
+                // A captured window's text is not the sender's.
+                Some(added) if hides_commands => {
+                    format!("{text}{}", prompt::neutralize_slash_tokens(added))
+                }
+                _ => full,
+            }
         })
         .await
         .map_err(|_| protocol_error("attachment paths"))
+    }
+
+    /// An app's context as a prompt block.
+    fn context_block(&self, entry: &conn_provider::AppContextEntry) -> String {
+        let text = if self.config.flavor.driver == crate::antigravity::DRIVER {
+            // Without the tags, which would join the first and last lines of its code fences.
+            prompt::neutralize_slash_tokens(&entry.text)
+        } else {
+            entry.text.clone()
+        };
+        format!("<external_{0}>{text}</external_{0}>", entry.key)
     }
 
     async fn image_blocks(&self, attachments: &[Value]) -> ProviderResult<Vec<J>> {
@@ -4105,6 +4162,13 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     let _ = waiter.send(result);
                     continue;
                 }
+                if busy_error(&result) {
+                    let mut state = inner.state.lock().await;
+                    if state.generation == generation && state.turn_prompt == Some(id) {
+                        let outs = state.mapper.prompt_rejected();
+                        inner.deliver_and_unlock(state, outs).await;
+                    }
+                }
                 let (id, result, busy_retry, settling) = {
                     let mut state = inner.state.lock().await;
                     if state.generation != generation {
@@ -4337,7 +4401,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     };
                     let busy_retry = inner.config.flavor.driver == "antigravity"
                         && state.retry_prompt.is_some()
-                        && matches!(&result, Err(CallError::Rpc(error)) if error.message.starts_with("Agent is already processing"));
+                        && busy_error(&result);
                     if busy_retry {
                         state.initial_prompt.mark_retrying();
                     }
@@ -4384,6 +4448,8 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                 .await;
                             state.prompt_request = new_request;
                             if let Some(new_id) = new_request {
+                                state.turn_prompt = new_request;
+                                state.mapper.prompt_resent();
                                 state.rekey_delivery(id, new_id);
                                 state.echo_state.reset();
                                 state.echo_message_id = None;
@@ -5150,6 +5216,10 @@ impl Session for AcpSession {
         })
     }
 
+    fn set_goal_stop_check(&self, check: conn_provider::GoalStopCheck) {
+        *crate::lock(&self.inner.goal_stop_check) = Some(check);
+    }
+
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             let run_id = input.run_id.as_str().to_owned();
@@ -5384,9 +5454,12 @@ impl Session for AcpSession {
             };
             let attachments: Vec<_> = input.message.attachments.iter().map(to_json).collect();
             let images = inner.image_blocks(&attachments).await?;
-            let text = inner
-                .attachment_text(&input.message.text, &attachments)
-                .await?;
+            let text = if inner.config.flavor.driver == crate::antigravity::DRIVER {
+                prompt::antigravity_text(&input.message)
+            } else {
+                input.message.text.clone()
+            };
+            let text = inner.attachment_text(&text, &attachments).await?;
             let mut state = inner.state.lock().await;
             if state.mapper.current_provider_turn_id() != Some(input.provider_turn_id.as_str())
                 || state.mapper.turn_interrupted()
@@ -5549,14 +5622,11 @@ impl Session for AcpSession {
                 .app_context
                 .into_iter()
                 .filter(|e| {
-                    !input.message.text.trim_start().starts_with('/')
+                    !text.trim_start().starts_with('/')
                         && !state.effective_context_matches(&e.key, &e.text)
                 })
                 .collect();
-            let notes: Vec<_> = entries
-                .iter()
-                .map(|e| format!("<external_{0}>{1}</external_{0}>", e.key, e.text))
-                .collect();
+            let notes: Vec<_> = entries.iter().map(|e| inner.context_block(e)).collect();
             let mut text_blocks = notes.clone();
             let main_block_idx = (!text.is_empty()).then(|| {
                 let idx = text_blocks.len();
@@ -7322,6 +7392,7 @@ mod drain_tests {
             #[cfg(test)]
             settlement_gate: std::sync::Mutex::new(None),
             pending_background: std::sync::atomic::AtomicBool::new(false),
+            goal_stop_check: std::sync::Mutex::new(None),
             state: Mutex::new(State {
                 mapper,
                 events: Some(tx),
@@ -7350,6 +7421,7 @@ mod drain_tests {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
+                turn_prompt: None,
                 profile_mcp_log: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,

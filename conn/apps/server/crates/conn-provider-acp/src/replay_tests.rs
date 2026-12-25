@@ -1076,10 +1076,10 @@ async fn antigravity_compacts_only_when_the_runtime_advertises_compact() {
     );
 }
 
-/// An `agy` that advertises `goal` runs `/goal` natively: the thread shows the goal while the
-/// prompt runs and drops it when the prompt ends (`supportsNativeGoals`).
+/// An `agy` that advertises `goal` runs `/goal` natively: the thread shows the goal, also after
+/// a prompt that ended without the agent's end marker (`supportsNativeGoals`).
 #[tokio::test(start_paused = true)]
-async fn antigravity_shows_an_active_goal_while_its_prompt_runs() {
+async fn antigravity_shows_a_goal_that_outlives_its_prompt() {
     for (commands, shown) in [(&["goal"][..], true), (&["plan"][..], false)] {
         let run = replay(
             &crate::antigravity::ANTIGRAVITY,
@@ -1095,10 +1095,7 @@ async fn antigravity_shows_an_active_goal_while_its_prompt_runs() {
             .filter_map(|e| e["providerThread"].get("goal").cloned())
             .collect();
         let expected = if shown {
-            vec![
-                json!({"objective": "Count to 3", "status": "active"}),
-                Value::Null,
-            ]
+            vec![json!({"objective": "Count to 3", "status": "active"}); 2]
         } else {
             Vec::new()
         };
@@ -2754,6 +2751,8 @@ struct MockAgyHarness {
     events: Arc<Mutex<Vec<Value>>>,
     session_id: String,
     provider_thread: conn_contract::ProviderThread,
+    /// Closes the agent's stdin, as a dying process does before its exit is seen.
+    close_stdin: Arc<tokio::sync::Notify>,
     #[expect(
         dead_code,
         reason = "retained on MockAgyHarness for stop-kind assertions"
@@ -2777,10 +2776,15 @@ impl MockAgyHarness {
         let session_id = "agy-steer-session".to_owned();
         let sid_for_task = session_id.clone();
 
+        let close_stdin = Arc::new(tokio::sync::Notify::new());
+        let stdin_closed = close_stdin.clone();
         tokio::spawn(async move {
             let mut initialized = false;
             let mut created = false;
-            while let Some(raw) = stdin_rx.recv().await {
+            while let Some(raw) = tokio::select! {
+                raw = stdin_rx.recv() => raw,
+                () = stdin_closed.notified() => None,
+            } {
                 let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
                     continue;
                 };
@@ -2928,6 +2932,7 @@ impl MockAgyHarness {
             events,
             session_id,
             provider_thread,
+            close_stdin,
             stops,
         }
     }
@@ -3033,6 +3038,7 @@ impl MockAgyHarness {
                 creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                 scheduled_task_id: None,
                 sender_thread_id: None,
+                injected: Default::default(),
                 message_id: message_id.into(),
                 text: text.to_owned(),
                 attachments: Vec::new(),
@@ -5464,6 +5470,7 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
             creation_source: conn_contract::OrchestrationV2CreationSource::Web,
             scheduled_task_id: None,
             sender_thread_id: None,
+            injected: Default::default(),
             message_id: msg_id.into(),
             text: text.to_owned(),
             attachments: Vec::new(),
@@ -5506,6 +5513,374 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
     }
     assert!(s2.await.unwrap().is_ok());
     assert!(s1.await.unwrap().is_ok());
+}
+
+/// The prompt blocks' texts of an outbound `session/prompt`.
+fn block_texts(frame: &Value) -> Vec<String> {
+    assert_eq!(frame["method"], "session/prompt", "{frame}");
+    frame["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A slash command reaches `agy` only from the person's own words: a delegated result, a PR
+/// notice and an app's context have theirs hidden, in a prompt and in a steer.
+#[tokio::test(start_paused = true)]
+async fn antigravity_runs_no_slash_command_from_text_conn_wrote() {
+    let context = |text: &str| {
+        vec![conn_provider::AppContextEntry {
+            key: "app".into(),
+            text: text.into(),
+        }]
+    };
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    let mut input = harness.turn_input(
+        "/goal is what the child reported, see `/goal`",
+        context("open /goal now"),
+    );
+    input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Server;
+    harness.session.start_turn(input).await.expect("start turn");
+    let prompt = harness.next_outbound().await;
+    let texts = block_texts(&prompt);
+    assert_eq!(
+        texts[0],
+        "<external_app>open \u{200B}/goal now</external_app>"
+    );
+    assert!(
+        texts[1].contains("\u{200B}/goal is what the child reported, see `/goal`"),
+        "{texts:?}"
+    );
+    harness
+        .emit(
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": harness.session_id, "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Working."}}}}),
+        )
+        .await;
+    harness.drain().await;
+
+    let turn = harness.current_provider_turn_id();
+    let mut notice = harness.steer_input(&turn, "s1", "PR: run /goal x", context("a /plan b"));
+    notice.message.creation_source = conn_contract::OrchestrationV2CreationSource::Server;
+    harness.session.steer_turn(notice).await.expect("steer");
+    assert_eq!(
+        block_texts(&harness.next_outbound().await),
+        [
+            "<external_app>a \u{200B}/plan b</external_app>",
+            "PR: run \u{200B}/goal x"
+        ]
+    );
+
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    let input = harness.turn_input("/goal Ship it", context("open /goal now"));
+    harness.session.start_turn(input).await.expect("start turn");
+    assert_eq!(
+        block_texts(&harness.next_outbound().await),
+        ["/goal Ship it"],
+        "a person's command goes out as typed"
+    );
+}
+
+impl MockAgyHarness {
+    /// The thread's row as the engine stores it.
+    fn stored_thread(&self) -> Value {
+        crate::lock(&self.events)
+            .iter()
+            .rfind(|e| e["type"] == "provider_thread.updated")
+            .map(|e| e["providerThread"].clone())
+            .expect("a provider thread row")
+    }
+
+    /// Starts turn `ordinal` on the stored row, as the engine does; returns its prompt.
+    async fn prompt(&mut self, ordinal: u32, text: &str) -> Value {
+        if ordinal > 1 {
+            self.provider_thread = from_json(self.stored_thread()).unwrap();
+        }
+        let input = self.turn_input_with_ordinal(ordinal, text, Vec::new());
+        self.session.start_turn(input).await.expect("start turn");
+        self.next_outbound().await
+    }
+
+    async fn update(&self, update: Value) {
+        self.emit(json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": self.session_id, "update": update}}))
+            .await;
+        self.drain().await;
+    }
+
+    async fn list_goal(&self) {
+        self.update(json!({"sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": "goal", "description": "Run a goal"}]}))
+            .await;
+    }
+
+    async fn reply(&self, prompt: &Value, text: &str, stop: &str) {
+        self.update(json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text}}))
+            .await;
+        self.emit(json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": stop}}))
+            .await;
+        self.drain().await;
+        self.settled().await;
+    }
+
+    async fn refuse(&self, prompt: &Value) {
+        self.emit(json!({"jsonrpc": "2.0", "id": prompt["id"],
+            "error": {"code": -32603, "message": "Agent is already processing another prompt"}}))
+            .await;
+        self.drain().await;
+    }
+
+    async fn settled(&self) {
+        for _ in 0..200 {
+            if !self.session.has_turn().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the turn did not end");
+    }
+
+    async fn stop(&mut self) {
+        let turn = crate::lock(&self.events)
+            .iter()
+            .rfind(|e| e["type"] == "provider_turn.updated")
+            .and_then(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+            .expect("a provider turn");
+        self.session
+            .interrupt_turn(conn_provider::InterruptInput {
+                provider_thread: self.provider_thread.clone(),
+                provider_turn_id: turn.into(),
+            })
+            .await
+            .expect("interrupt_turn");
+    }
+}
+
+/// `agy` lists its commands only after the first prompt went out, as in the recorded exchange.
+/// The goal of that prompt still shows, and lasts over a wake.
+#[tokio::test(start_paused = true)]
+async fn antigravity_shows_a_first_goal_that_precedes_the_command_list() {
+    let recording = read_golden("antigravity", "turns");
+    let entries = recording["entries"].as_array().unwrap();
+    let at = |found: &dyn Fn(&Value) -> bool| entries.iter().position(found).unwrap();
+    let first_prompt =
+        at(&|e| e["type"] == "expect_outbound" && e["frame"]["method"] == "session/prompt");
+    let listed =
+        at(&|e| e["frame"]["params"]["update"]["sessionUpdate"] == "available_commands_update");
+    assert!(first_prompt < listed, "the recorded order");
+    let list = entries[listed]["frame"]["params"]["update"].clone();
+
+    let active = json!({"objective": "Ship it", "status": "active"});
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    let prompt = harness.prompt(1, "/goal Ship it").await;
+    assert_eq!(harness.stored_thread()["goal"], Value::Null);
+    harness.update(list).await;
+    assert_eq!(harness.stored_thread()["goal"], active);
+    harness.reply(&prompt, "Delegated.", "end_turn").await;
+    assert_eq!(harness.stored_thread()["goal"], active);
+
+    let wake = harness.prompt(2, "The child finished.").await;
+    harness
+        .reply(&wake, "Waiting for another.", "end_turn")
+        .await;
+    assert_eq!(harness.stored_thread()["goal"], active);
+    let wake = harness.prompt(3, "The other finished.").await;
+    harness
+        .reply(&wake, "Done. <!-- GOAL_COMPLETE -->", "end_turn")
+        .await;
+    assert_eq!(harness.stored_thread()["goal"], Value::Null);
+}
+
+/// Stop while a refused `/goal` waits to be sent again: `agy` never got it, so the goal it has
+/// stays. Stop on a `/goal` that `agy` took keeps the new goal, which stays armed there.
+#[tokio::test(start_paused = true)]
+async fn antigravity_keeps_the_goal_agy_has_when_a_goal_turn_is_stopped() {
+    for (message, taken) in [
+        ("/goal New", json!({"objective": "New", "status": "active"})),
+        ("/goal clear", Value::Null),
+    ] {
+        let old = json!({"objective": "Old", "status": "active"});
+        let mut harness = MockAgyHarness::open("1.6.4").await;
+        harness.list_goal().await;
+        let prompt = harness.prompt(1, "/goal Old").await;
+        harness.reply(&prompt, "Waiting.", "end_turn").await;
+
+        let prompt = harness.prompt(2, message).await;
+        harness.refuse(&prompt).await;
+        assert_eq!(harness.stored_thread()["goal"], old, "{message}");
+        harness.stop().await;
+        harness.settled().await;
+        assert_eq!(harness.stored_thread()["goal"], old, "{message}");
+        while let Ok(frame) = harness.outbound.try_recv() {
+            assert_ne!(frame["method"], "session/prompt", "sent after Stop");
+        }
+
+        // Refused once, then taken and stopped.
+        let prompt = harness.prompt(3, message).await;
+        harness.refuse(&prompt).await;
+        let prompt = harness.next_outbound().await;
+        assert_eq!(block_texts(&prompt)[0], message);
+        harness
+            .update(json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "On it."}}))
+            .await;
+        assert_eq!(harness.stored_thread()["goal"], taken, "{message}");
+        let id = prompt["id"].clone();
+        let inbound = harness.inbound.clone();
+        let cancelled = async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "cancelled"}});
+            inbound
+                .send(conn_provider_support::process::ProcEvent::Line(
+                    conn_provider_support::lines::Line::Text(reply.to_string()),
+                ))
+                .await
+                .unwrap();
+        };
+        tokio::join!(harness.stop(), cancelled);
+        harness.settled().await;
+        assert_eq!(harness.stored_thread()["goal"], taken, "{message}");
+    }
+}
+
+/// `agy` ended before it could take a `/goal`.
+#[tokio::test(start_paused = true)]
+async fn antigravity_keeps_the_old_goal_when_the_agent_is_gone() {
+    let old = json!({"objective": "Old", "status": "active"});
+    for refused_first in [false, true] {
+        let mut harness = MockAgyHarness::open("1.6.4").await;
+        harness.list_goal().await;
+        let prompt = harness.prompt(1, "/goal Old").await;
+        harness.reply(&prompt, "Waiting.", "end_turn").await;
+        if refused_first {
+            let prompt = harness.prompt(2, "/goal New").await;
+            harness.refuse(&prompt).await;
+            harness
+                .inbound
+                .send(conn_provider_support::process::ProcEvent::Exited(
+                    conn_provider_support::process::ExitInfo {
+                        code: Some(1),
+                        signal: None,
+                        stderr_tail: String::new(),
+                    },
+                ))
+                .await
+                .unwrap();
+            harness.settled().await;
+        } else {
+            harness.provider_thread = from_json(harness.stored_thread()).unwrap();
+            harness.close_stdin.notify_one();
+            tokio::task::yield_now().await;
+            let input = harness.turn_input_with_ordinal(2, "/goal New", Vec::new());
+            let error = harness.session.start_turn(input).await.unwrap_err();
+            assert_eq!(error, conn_provider::ProviderError::SessionStopped);
+            wait_for_condition("the failed turn", || harness.terminals().len() == 2).await;
+        }
+        assert_eq!(harness.stored_thread()["goal"], old, "{refused_first}");
+    }
+}
+
+/// The tags around an app's context share a line with its first and last fence. The fenced
+/// commands stay as they are and the prose between them does not, in a prompt and in a steer.
+#[tokio::test(start_paused = true)]
+async fn antigravity_reads_the_fences_of_an_apps_context_without_its_tags() {
+    for (text, sent) in [
+        (
+            "Example:\n```sh\n/plan next\n```",
+            "Example:\n```sh\n/plan next\n```",
+        ),
+        (
+            "```sh\na\n\nb\n```\nUse /goal next\n```\nc\n```",
+            "```sh\na\n\nb\n```\nUse \u{200B}/goal next\n```\nc\n```",
+        ),
+    ] {
+        let context = |key: &str| {
+            vec![conn_provider::AppContextEntry {
+                key: key.into(),
+                text: text.into(),
+            }]
+        };
+        let mut harness = MockAgyHarness::open("1.6.4").await;
+        let input = harness.turn_input("hello", context("first"));
+        harness.session.start_turn(input).await.expect("start turn");
+        assert_eq!(
+            block_texts(&harness.next_outbound().await)[0],
+            format!("<external_first>{sent}</external_first>")
+        );
+        harness
+            .update(json!({"sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "working"}}))
+            .await;
+        let turn = harness.current_provider_turn_id();
+        let steer = harness.steer_input(&turn, "s1", "hi", context("second"));
+        harness.session.steer_turn(steer).await.expect("steer");
+        assert_eq!(
+            block_texts(&harness.next_outbound().await),
+            [
+                format!("<external_second>{sent}</external_second>"),
+                "hi".to_owned()
+            ]
+        );
+    }
+}
+
+/// A delegated result that shows Markdown with a quoted code block, mentions `/goal`, then
+/// gives another example: both examples stay as they are and the mention starts no goal.
+#[tokio::test(start_paused = true)]
+async fn antigravity_keeps_a_quoted_fence_inside_a_delegated_results_example() {
+    let result = |goal: &str| {
+        format!(
+            "Delegated task task-1 (Review docs) [completed]:\n```md\n> ```sh\n> echo hello\n> ```\n```\nUse {goal} next\n```sh\npwd\n```"
+        )
+    };
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    let mut input = harness.turn_input(&result("/goal"), Vec::new());
+    input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Server;
+    harness.session.start_turn(input).await.expect("start turn");
+    let sent = block_texts(&harness.next_outbound().await).remove(0);
+    assert!(sent.contains(&result("\u{200B}/goal")), "{sent}");
+}
+
+/// The server's own `/compact` is a command, not text that mentions one.
+#[tokio::test(start_paused = true)]
+async fn antigravity_still_runs_the_servers_own_compaction() {
+    let mut harness = MockAgyHarness::open("1.6.4").await;
+    harness
+        .emit(
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": harness.session_id, "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "compact", "description": "Compact"}]}}}),
+        )
+        .await;
+    harness.drain().await;
+    let mut input = harness.turn_input("/compact", Vec::new());
+    input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Server;
+    harness.session.start_turn(input).await.expect("start turn");
+    assert_eq!(block_texts(&harness.next_outbound().await), ["/compact"]);
+}
+
+/// The goal hook's question reaches the engine's check only for the session's own conversation.
+#[tokio::test(start_paused = true)]
+async fn antigravity_answers_the_goal_hook_for_its_own_conversation() {
+    let harness = MockAgyHarness::open("1.6.4").await;
+    let will_wake = harness.session.delegated_work_will_wake();
+    let own = harness.session_id.clone();
+    assert!(!will_wake(own.clone()).await, "no check installed");
+    for pending in [true, false] {
+        harness
+            .session
+            .set_goal_stop_check(Arc::new(move || Box::pin(async move { pending })));
+        assert_eq!(will_wake(own.clone()).await, pending);
+        assert!(!will_wake("a-subagent".into()).await);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -5824,6 +6199,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
             creation_source: conn_contract::OrchestrationV2CreationSource::Web,
             scheduled_task_id: None,
             sender_thread_id: None,
+            injected: Default::default(),
             message_id: "s1".into(),
             text: "steer".into(),
             attachments: Vec::new(),
@@ -6740,6 +7116,7 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: msg_id.into(),
                     text: text.to_owned(),
                     attachments: Vec::new(),
@@ -7219,6 +7596,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                 creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                 scheduled_task_id: None,
                 sender_thread_id: None,
+                injected: Default::default(),
                 message_id: "s1".into(),
                 text: "steer".into(),
                 attachments: Vec::new(),
@@ -8124,6 +8502,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
                 creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                 scheduled_task_id: None,
                 sender_thread_id: None,
+                injected: Default::default(),
                 message_id: "s1".into(),
                 text: "steer".into(),
                 attachments: Vec::new(),
@@ -8854,6 +9233,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: "s1".into(),
                     text: "steer".into(),
                     attachments: Vec::new(),
@@ -9292,6 +9672,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: "s1".into(),
                     text: "steer".into(),
                     attachments: Vec::new(),
@@ -9662,6 +10043,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: Default::default(),
                     message_id: "s1".into(),
                     text: "steer".into(),
                     attachments: Vec::new(),

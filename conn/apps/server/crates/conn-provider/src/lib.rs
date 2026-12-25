@@ -914,9 +914,37 @@ pub struct TurnMessage {
     pub creation_source: OrchestrationV2CreationSource,
     pub scheduled_task_id: Option<String>,
     pub sender_thread_id: Option<String>,
+    pub injected: InjectedText,
+}
+
+/// The parts of a [`TurnMessage`]'s text that Conn wrote, in bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InjectedText {
+    /// How much handed-over history precedes the sender's words.
+    pub before: usize,
+    /// How much follows them: quoted assistant replies and the contents of context chips.
+    pub after: usize,
+    /// The chips' own labels, such as a thread's title, as ranges of the sender's words.
+    pub labels: Vec<std::ops::Range<usize>>,
 }
 
 impl TurnMessage {
+    /// The text in order: what Conn put before the sender's words, those words, and what it
+    /// put after them. A message Conn Server wrote has no sender's words.
+    pub fn parts(&self) -> (&str, &str, &str) {
+        let text = self.text.as_str();
+        if self.creation_source == OrchestrationV2CreationSource::Server {
+            return (text, "", "");
+        }
+        let split = || {
+            let (before, rest) = text.split_at_checked(self.injected.before)?;
+            let (own, after) =
+                rest.split_at_checked(rest.len().checked_sub(self.injected.after)?)?;
+            Some((before, own, after))
+        };
+        split().unwrap_or(("", text, ""))
+    }
+
     /// A message a person sent from the web client.
     pub fn user(message_id: MessageId, text: String, attachments: Vec<ChatAttachment>) -> Self {
         Self {
@@ -927,6 +955,7 @@ impl TurnMessage {
             creation_source: OrchestrationV2CreationSource::Web,
             scheduled_task_id: None,
             sender_thread_id: None,
+            injected: InjectedText::default(),
         }
     }
 
@@ -1576,6 +1605,7 @@ mod tests {
                     creation_source: conn_contract::OrchestrationV2CreationSource::Web,
                     scheduled_task_id: None,
                     sender_thread_id: None,
+                    injected: InjectedText::default(),
                     message_id: "u1".into(),
                     text: "hi".into(),
                     attachments: vec![],

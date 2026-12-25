@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use conn_provider::InjectedText;
 use conn_support::text::{is_js_space, js_trim, utf16_prefix};
 use serde_json::Value;
 
@@ -556,11 +557,17 @@ fn decode(record: &Value) -> Option<Decoded> {
     })
 }
 
-/// `projectComposerContextForProvider`: the text a provider reads for a user message.
-pub(crate) fn project_for_provider(text: &str, records: &[Value]) -> String {
+/// `projectComposerContextForProvider`: the text a provider reads for a user message, and which
+/// parts of it the user did not type.
+pub(crate) fn project_for_provider(text: &str, records: &[Value]) -> (String, InjectedText) {
     let occurrences = collect(text);
     if occurrences.is_empty() {
-        return citations::expand_for_provider(text);
+        let (text, after) = citations::expand_for_provider(text);
+        let injected = InjectedText {
+            after,
+            ..Default::default()
+        };
+        return (text, injected);
     }
     // Two records with one id are both unavailable: neither payload is chosen.
     let mut by_id: HashMap<String, Option<Decoded>> = HashMap::new();
@@ -575,14 +582,27 @@ pub(crate) fn project_for_provider(text: &str, records: &[Value]) -> String {
     let record = |id: &str| by_id.get(id).and_then(Option::as_ref);
     let mut replaced = String::with_capacity(text.len());
     let mut cursor = 0;
+    let mut markers = Vec::with_capacity(occurrences.len());
     for occurrence in &occurrences {
         replaced.push_str(text.get(cursor..occurrence.start).unwrap_or(""));
         let kind = record(occurrence.context_id).map_or(occurrence.kind, |r| r.kind.as_str());
-        replaced.push_str(&marker(kind, &occurrence.label, occurrence.context_id));
+        let marker = marker(kind, &occurrence.label, occurrence.context_id);
+        replaced.push_str(&marker);
+        markers.push(marker);
         cursor = occurrence.end;
     }
     replaced.push_str(text.get(cursor..).unwrap_or(""));
-    let body = citations::expand_for_provider(&replaced);
+    let (body, quoted) = citations::expand_for_provider(&replaced);
+    // The expansion shortened citations between the markers, so each is found again in order.
+    let mut labels = Vec::with_capacity(markers.len());
+    let mut from = 0;
+    for marker in &markers {
+        if let Some(at) = body.get(from..).and_then(|rest| rest.find(marker)) {
+            let start = from + at;
+            from = start + marker.len();
+            labels.push(start..from);
+        }
+    }
 
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
@@ -602,10 +622,16 @@ pub(crate) fn project_for_provider(text: &str, records: &[Value]) -> String {
             Some(r) => format!("{open}>\n{}\n</context>", escape_payload(&r.body)),
         });
     }
-    format!(
-        "{body}\n\n<t3_context version=\"1\">\n{}\n</t3_context>",
+    let envelope = format!(
+        "\n\n<t3_context version=\"1\">\n{}\n</t3_context>",
         entries.join("\n")
-    )
+    );
+    let injected = InjectedText {
+        before: 0,
+        after: quoted + envelope.len(),
+        labels,
+    };
+    (format!("{body}{envelope}"), injected)
 }
 
 #[cfg(test)]

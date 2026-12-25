@@ -231,10 +231,10 @@ impl Helper {
             }
         }
         let prompt = if agy {
-            format!(
+            crate::prompt::neutralize_slash_tokens(&format!(
                 "Use only the input below. Do not use tools, read or write files, run commands, or ask questions.\nReturn only the requested JSON object.\n\n{}",
                 input.prompt
-            )
+            ))
         } else {
             input.prompt.clone()
         };
@@ -248,7 +248,8 @@ impl Helper {
         if agy && result["stopReason"] == "cancelled" {
             return Err(failed("Antigravity text generation was cancelled."));
         }
-        let text = out.text.trim();
+        // The model may quote the prompt.
+        let text = crate::prompt::restore_slash_tokens(out.text.trim());
         let object = text
             .find('{')
             .and_then(|start| {
@@ -390,11 +391,12 @@ pub(crate) fn profile_allows_generation(profile: &Path) -> bool {
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
             return false;
         };
+        // Conn's own hook does nothing in a process without a thread.
         if !value
             .get(key)
             .unwrap_or(&value)
             .as_object()
-            .is_some_and(|obj| obj.is_empty())
+            .is_some_and(|obj| obj.keys().all(|k| k == crate::antigravity_goal::HOOK_NAME))
         {
             return false;
         }
@@ -630,6 +632,8 @@ mod tests {
             std::env::temp_dir().join(format!("conn-text-profile-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(root.join("config")).unwrap();
         assert!(profile_allows_generation(&root));
+        crate::antigravity_goal::install(&root, "/conn-server").unwrap();
+        assert!(profile_allows_generation(&root), "Conn's own hook");
         for (file, field) in [("hooks.json", "hooks"), ("mcp_config.json", "mcpServers")] {
             let path = root.join("config").join(file);
             std::fs::write(&path, json!({field:{}}).to_string()).unwrap();
