@@ -4252,11 +4252,15 @@ done
         assert_eq!(status, 200);
         let clients: Vec<Value> = serde_json::from_str(&body).unwrap();
         assert_eq!(clients.len(), 3);
-        assert!(
-            clients
-                .iter()
-                .any(|c| c["current"] == true && c["client"]["label"] == "Orbit Gateway")
-        );
+        // The Hub finds its superseded registrations by exactly these fields
+        // (`is_prior_registration` in `crates/hub-core/src/operations/conn.rs`), so the subject is
+        // spelled out here.
+        assert!(clients.iter().any(|c| {
+            c["current"] == true
+                && c["subject"] == "cli-issued-session"
+                && c["sessionId"] == admin.principal.session_id.as_str()
+                && c["client"]["label"] == "Orbit Gateway"
+        }));
 
         // `extend`: the caller's own session without `sessionId`, another's with it.
         let (status, body) = post(

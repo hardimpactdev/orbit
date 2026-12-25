@@ -47,7 +47,9 @@ const HOST_BODY_LIMIT: usize = 1024 * 1024;
 const REGISTRATION_LABELS: [&str; 2] = ["Orbit Gateway", "Orbit Hub"];
 /// Names the label of a deployment that registers under its own, else `ORBIT_GATEWAY_LABEL` does.
 const HUB_LABEL_VAR: &str = "ORBIT_HUB_LABEL";
-const SUBJECT_CLI_SESSION: &str = "cli-session";
+/// The subject Conn Server gives a session its CLI issues without `--subject`, as a Technician issues the Hub's
+/// (`SUBJECT_CLI_SESSION` in Conn Server's `auth.rs`).
+const SUBJECT_CLI_SESSION: &str = "cli-issued-session";
 
 /// Lock key serializing held-session issuance and revocation for one `(serving, consumer)` host node edge.
 pub fn node_session_key(serving: &str, consumer: &str) -> Key {
@@ -1168,15 +1170,20 @@ mod tests {
             ] {
                 let expected = other.starts_with("Orbit ") || label == Some(other);
                 assert_eq!(
-                    counts(other, "cli-session", false),
+                    counts(other, "cli-issued-session", false),
                     expected,
                     "{other:?} under {label:?}"
                 );
-                assert!(!counts(other, "cli-session", true), "the session that asks");
-                assert!(!counts(other, "one-time-token", false));
+                assert!(
+                    !counts(other, "cli-issued-session", true),
+                    "the session that asks"
+                );
+                for subject in ["one-time-token", "orbit-held-session", "orbit-held-1a2b"] {
+                    assert!(!counts(other, subject, false), "{subject}");
+                }
             }
         }
-        let unlabeled = json!({"subject": "cli-session", "client": {"label": ""}});
+        let unlabeled = json!({"subject": "cli-issued-session", "client": {"label": ""}});
         assert!(!is_prior_registration(&unlabeled, Some("")));
     }
 }
