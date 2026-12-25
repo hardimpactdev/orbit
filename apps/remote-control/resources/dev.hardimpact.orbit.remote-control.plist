@@ -4,6 +4,8 @@
   LaunchAgent template for the Remote Control service. `orbit-remote-control install` replaces
   EXECUTABLE_PATH (Orbit Remote Control.app/Contents/MacOS/orbit-remote-control) and LOG_PATH
   (~/Library/Logs/orbit-remote-control.log) and loads it with `launchctl bootstrap gui/<uid>`.
+  CONFIG_PATH is the config.json that holds the screen switch, empty for the standard one. Orbit.app
+  reads it here, so its switch is the one the service uses.
   KeepAlive restarts the service whenever it exits.
 -->
 <plist version="1.0">
@@ -16,7 +18,11 @@
 		<string>serve</string>
 		<!-- HOST_ARGUMENT -->
 	</array>
-	<!-- ENVIRONMENT -->
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>ORBIT_REMOTE_CONTROL_CONFIG_PATH</key>
+		<string>__CONFIG_PATH__</string>
+	</dict>
 	<key>AssociatedBundleIdentifiers</key>
 	<array>
 		<string>dev.hardimpact.orbit.remote-control</string>

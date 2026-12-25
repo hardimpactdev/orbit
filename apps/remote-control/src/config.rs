@@ -71,7 +71,7 @@ impl Paths {
     }
 
     /// Reads the switch from `config`, the value of [`CONFIG_PATH_ENV`], when it is set. Nothing is migrated
-    /// into a file the caller chose.
+    /// into a file the caller chose. Naming the standard file changes nothing.
     ///
     /// # Errors
     /// `config` is not an absolute path.
@@ -84,6 +84,9 @@ impl Paths {
                 "{CONFIG_PATH_ENV} {}: not an absolute path",
                 config.display()
             ));
+        }
+        if crate::watch::same_file(&self.screen, &config) {
+            return Ok(self);
         }
         Ok(Self {
             screen: config,
@@ -390,6 +393,8 @@ mod tests {
         assert_eq!(paths(""), Ok(Paths::under(home)));
         assert_eq!(Paths::under(home).with_config(None), Ok(Paths::under(home)));
         assert!(paths("config.json").is_err());
+        let standard = Paths::under(home);
+        assert_eq!(paths("/h/.orbit/remote-control/config.json"), Ok(standard));
         let custom = paths("/c/remote.json").unwrap();
         assert_eq!(custom.screen, Path::new("/c/remote.json"));
         assert!(custom.legacy_screen.is_empty());

@@ -94,6 +94,11 @@ async fn start_in_mode(setup: Setup, host: bool) -> Harness {
     } else {
         Paths::under(home.path())
     };
+    start_with(setup, home, paths).await
+}
+
+async fn start_with(setup: Setup, home: tempfile::TempDir, paths: Paths) -> Harness {
+    let host = paths.node.is_some();
     let key = key(7);
     crate::config::create_private_dir(paths.default_socket.parent().unwrap()).unwrap();
     crate::config::create_private_dir(paths.hub_key.parent().unwrap()).unwrap();
@@ -1858,6 +1863,33 @@ async fn host_report_pause_closes_the_stream_and_refuses_reconnects() {
     assert!(next(&mut link).await.enabled);
     let _resumed = host.viewer().await;
     assert!(next(&mut link).await.viewer.is_some());
+}
+
+/// Orbit.app saves its switch to the file the installed LaunchAgent names (`RemoteControlTests.swift`,
+/// `switchFollowsTheInstalledServicesConfigPath`). An update without the variable changes neither.
+#[tokio::test]
+async fn host_installed_with_a_config_path_obeys_the_switch_saved_there() {
+    use crate::install::tests::install_host;
+    let root = tempfile::tempdir().unwrap();
+    let custom = root.path().join("custom/remote.json");
+    install_host(root.path(), Some(&custom)).unwrap();
+    let paths = install_host(root.path(), None).unwrap();
+    assert_eq!(paths.screen, custom);
+    // The install turned the switch on.
+    let setup = Setup {
+        enabled: false,
+        ..READY
+    };
+    let host = start_with(setup, root, paths).await;
+    let (_link, _listener) = technician(&host).await;
+    let _helper = FakeHelper::listen(&host.socket_path());
+    let mut viewer = host.viewer().await;
+    replace_atomically(&custom, br#"{"enabled":false}"#);
+    assert_eq!(close_code(&mut viewer).await, CLOSE_SCREEN_DISABLED);
+    assert_eq!(
+        refusal(host.open(Some(&host.token())).await).await,
+        (403, "screen_disabled".into())
+    );
 }
 
 #[tokio::test]

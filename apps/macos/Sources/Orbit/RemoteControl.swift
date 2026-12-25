@@ -2,15 +2,41 @@ import AppKit
 import Darwin
 import OrbitCore
 
+/// The host's Remote Control switch, in the file the installed service reads.
 struct RemoteControlSwitch: Codable {
     let enabled: Bool
 
-    static var file: URL {
-        URL.homeDirectory.appending(path: ".orbit/remote-control/config.json")
+    private struct LaunchAgent: Decodable {
+        let environment: [String: String]?
+
+        enum CodingKeys: String, CodingKey { case environment = "EnvironmentVariables" }
     }
 
-    static func read(from url: URL = file) throws -> Self {
-        try migrate(to: url)
+    private static func standardFile(in home: URL) -> URL {
+        home.appending(path: ".orbit/remote-control/config.json")
+    }
+
+    /// The `config.json` the service's LaunchAgent names, or the standard one. An unreadable LaunchAgent is an
+    /// error: a switch saved to a file the service does not read would show the wrong state.
+    static func file(in home: URL = .homeDirectory) throws -> URL {
+        let agent = home.appending(path: "Library/LaunchAgents/dev.hardimpact.orbit.remote-control.plist")
+        let data: Data
+        do {
+            data = try Data(contentsOf: agent)
+        } catch CocoaError.fileReadNoSuchFile {
+            return standardFile(in: home)
+        }
+        let environment = try PropertyListDecoder().decode(LaunchAgent.self, from: data).environment
+        guard let path = environment?["ORBIT_REMOTE_CONTROL_CONFIG_PATH"], !path.isEmpty else {
+            return standardFile(in: home)
+        }
+        guard path.hasPrefix("/") else { throw CocoaError(.fileReadInvalidFileName) }
+        return URL(filePath: path)
+    }
+
+    static func read(in home: URL = .homeDirectory) throws -> Self {
+        let url = try file(in: home)
+        if url == standardFile(in: home) { try migrate(to: url) }
         return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
     }
 
@@ -27,13 +53,17 @@ struct RemoteControlSwitch: Codable {
         }
     }
 
-    func write(to url: URL = file) throws {
+    func write(in home: URL = .homeDirectory) throws {
+        let url = try Self.file(in: home)
         let directory = url.deletingLastPathComponent()
         let files = FileManager.default
         let privateMode: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
         try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: privateMode)
-        try files.setAttributes(privateMode, ofItemAtPath: directory.path)
-        try Self.migrate(to: url)
+        // Only the standard folder is Orbit's own. A folder someone chose keeps its mode.
+        if url == Self.standardFile(in: home) {
+            try files.setAttributes(privateMode, ofItemAtPath: directory.path)
+            try Self.migrate(to: url)
+        }
 
         // Publish only after the complete file has its final permissions.
         let temporary = directory.appending(path: ".config-\(UUID().uuidString)")

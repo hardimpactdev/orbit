@@ -677,6 +677,10 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.unknown)
         self.assertNotIn("remote-control", self.select("Cargo.lock").jobs())
 
+    def test_the_service_launch_agent_runs_the_orbit_app_tests_that_read_it(self):
+        result = self.select("apps/remote-control/resources/dev.hardimpact.orbit.remote-control.plist")
+        self.assertEqual(result.jobs(), {"remote-control", "macos-ipc"})
+
     def test_screen_helper_follows_the_remote_control_swift_package(self):
         self.assertIn("screen-helpers", surfaces.CHECK_JOBS)
         for name in ("Sources/OrbitRemoteControlHelper/Encoder.swift",

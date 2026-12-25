@@ -70,7 +70,32 @@ pub enum Mode {
     Vm,
 }
 
-/// [`install`] for either mode. `config` is the value of [`CONFIG_PATH_ENV`]: the installed service gets it too.
+/// The value of [`CONFIG_PATH_ENV`] the installed service runs with, if any. Orbit.app reads the same entry.
+///
+/// # Errors
+/// The installed LaunchAgent is unreadable, so nobody knows which switch is in use.
+fn installed_config(agent: &Path) -> Result<Option<PathBuf>, String> {
+    let failed = |e: &dyn std::fmt::Display| {
+        format!(
+            "cannot read the installed {}: {e}. Remove it to install with the standard config.json",
+            agent.display()
+        )
+    };
+    let bytes = match std::fs::read(agent) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(&e)),
+    };
+    let agent: plist::Dictionary = plist::from_bytes(&bytes).map_err(|e| failed(&e))?;
+    Ok(agent
+        .get("EnvironmentVariables")
+        .and_then(|env| env.as_dictionary()?.get(CONFIG_PATH_ENV)?.as_string())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from))
+}
+
+/// [`install`] for either mode. `config` is the value of [`CONFIG_PATH_ENV`], which the installed service gets
+/// too. Without it, the path an earlier install chose stays: the Technician installs updates without it.
 ///
 /// # Errors
 /// What failed, in a sentence.
@@ -109,11 +134,16 @@ pub fn install_mode(
     let service_template = read(app.join(format!("Contents/Resources/{SERVICE_LABEL}.plist")))?;
     let helper_template = read(helper.join(format!("Contents/Resources/{HELPER_LABEL}.plist")))?;
 
-    let paths = match mode {
+    let agents = home.join("Library/LaunchAgents");
+    let standard = match mode {
         Mode::Vm => Paths::under(home),
         Mode::Host => Paths::host(home),
-    }
-    .with_config(config)?;
+    };
+    let installed = installed_config(&agents.join(format!("{SERVICE_LABEL}.plist")))?;
+    let config = config.filter(|path| !path.as_os_str().is_empty());
+    let paths = standard
+        .clone()
+        .with_config(config.or_else(|| installed.clone()))?;
     let (service_template, helper_template) = if mode == Mode::Host {
         // Specialize only the installed plists. The signed templates also serve VM installs.
         let service = service_template.replace("<!-- HOST_ARGUMENT -->", "<string>--host</string>");
@@ -138,35 +168,44 @@ pub fn install_mode(
     } else {
         (service_template, helper_template)
     };
-    let service_template = if paths.screen == Paths::under(home).screen {
-        service_template
-    } else {
-        // launchd passes the service none of this shell's environment.
-        let service = service_template.replace(
-            "<!-- ENVIRONMENT -->",
-            &format!(
-                "<key>EnvironmentVariables</key><dict>\n\t\t<key>{CONFIG_PATH_ENV}</key><string>__CONFIG_PATH__</string></dict>"
-            ),
-        );
-        if service == service_template {
-            return Err(format!(
-                "this LaunchAgent template does not support {CONFIG_PATH_ENV}"
-            ));
-        }
-        service
+    let migrate = |paths: &Paths| {
+        config::migrate(paths).map_err(|e| format!("cannot migrate the screen switch: {e}"))
     };
-    config::migrate(&paths).map_err(|e| format!("cannot migrate the screen switch: {e}"))?;
+    migrate(&paths)?;
+    let missing = |path: &Path| {
+        path.try_exists()
+            .map(|exists| !exists)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    // A host's first switch is on. One that only moves to another file keeps its state.
+    let mut first = config::ScreenConfig {
+        enabled: true,
+        socket_path: None,
+    };
+    if mode == Mode::Host && missing(&paths.screen)? {
+        let before = standard.clone().with_config(installed)?;
+        migrate(&before)?;
+        if !missing(&before.screen)? {
+            first = config::load_screen(&before.screen).map_err(|e| format!("cannot read {e}"))?;
+        }
+    }
     let screen = config::load_screen(&paths.screen).map_err(|e| format!("cannot read {e}"))?;
     let socket = screen
         .socket_path
         .filter(|_| mode == Mode::Vm)
         .unwrap_or_else(|| paths.default_socket.clone());
     let logs = home.join("Library/Logs");
+    // Empty means the standard file, whatever the login session's environment says.
+    let config_entry = if paths.screen == standard.screen {
+        Path::new("")
+    } else {
+        &paths.screen
+    };
     let service_plist = render(
         &service_template,
         &[
             ("__EXECUTABLE_PATH__", &app.join(SERVICE_EXECUTABLE)),
-            ("__CONFIG_PATH__", &paths.screen),
+            ("__CONFIG_PATH__", config_entry),
             ("__LOG_PATH__", &logs.join("orbit-remote-control.log")),
         ],
     )?;
@@ -194,7 +233,6 @@ pub fn install_mode(
         prepare_socket_dir(dir, Some(dir) == paths.default_socket.parent())
             .map_err(write_error(dir))?;
     }
-    let agents = home.join("Library/LaunchAgents");
     for dir in [&logs, &agents] {
         std::fs::create_dir_all(dir).map_err(write_error(dir))?;
     }
@@ -206,10 +244,11 @@ pub fn install_mode(
     };
     if mode == Mode::Host {
         // A switch that exists keeps its state.
+        let first = serde_json::to_vec(&first).map_err(|e| write_error(&paths.screen)(e.into()))?;
         match Publish::new(0o600)
             .create_parent(0o700)
             .no_replace()
-            .write(&paths.screen, br#"{"enabled":true}"#)
+            .write(&paths.screen, &first)
         {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
                 return Err(write_error(&paths.screen)(e));
@@ -234,7 +273,10 @@ pub fn install_mode(
     for (label, plist) in [(HELPER_LABEL, helper_plist), (SERVICE_LABEL, service_plist)] {
         bootout(label)?;
         let path = agents.join(format!("{label}.plist"));
-        std::fs::write(&path, plist).map_err(write_error(&path))?;
+        // Whole or not at all: the next install reads the config path from it.
+        Publish::new(0o644)
+            .write(&path, plist.as_bytes())
+            .map_err(write_error(&path))?;
         let arg = path.to_string_lossy();
         match launchctl(&["bootstrap", &domain, &arg]) {
             Ok(true) => loaded.push(path.display().to_string()),
@@ -261,7 +303,7 @@ fn prepare_socket_dir(dir: &Path, is_default: bool) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
 
     use super::*;
@@ -304,6 +346,7 @@ mod tests {
                     "__EXECUTABLE_PATH__",
                     Path::new("/A & B/orbit-remote-control"),
                 ),
+                ("__CONFIG_PATH__", Path::new("")),
                 ("__LOG_PATH__", Path::new("/l.log")),
             ],
         )
@@ -390,7 +433,8 @@ mod tests {
         assert!(helper.contains(".orbit/remote-control/status.sock"));
         assert!(helper.contains("/Library/Logs/orbit-remote-control-helper.log<"));
         assert!(plist(SERVICE_LABEL).contains("/Library/Logs/orbit-remote-control.log<"));
-        assert!(!plist(SERVICE_LABEL).contains(CONFIG_PATH_ENV));
+        let service = agents.join(format!("{SERVICE_LABEL}.plist"));
+        assert_eq!(installed_config(&service), Ok(None));
     }
 
     #[test]
@@ -417,30 +461,70 @@ mod tests {
         }
     }
 
+    /// Installs a host in `root`'s home, with [`CONFIG_PATH_ENV`] set to `config`.
+    pub(crate) fn install_host(root: &Path, config: Option<&Path>) -> Result<Paths, String> {
+        let home = root.join("home");
+        let app = fake_app(root);
+        let config = config.map(Path::to_path_buf);
+        install_mode(&app, &home, 501, |_| Ok(true), Mode::Host, config)?;
+        // What launchd starts the service with.
+        let agent = home.join(format!("Library/LaunchAgents/{SERVICE_LABEL}.plist"));
+        Paths::host(&home).with_config(installed_config(&agent)?)
+    }
+
     #[test]
-    fn install_hands_the_config_override_to_the_service() {
+    fn install_hands_the_config_override_to_the_service_and_updates_keep_it() {
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        let app = fake_app(root.path());
-        let config = root.path().join("a & b/remote.json");
-        let install = |config: &Path| {
-            install_mode(
-                &app,
-                &home,
-                501,
-                |_| Ok(true),
-                Mode::Host,
-                Some(config.into()),
-            )
+        let standard = Paths::host(&root.path().join("home"));
+        let custom = root.path().join("a & b/remote.json");
+        let install = |config| install_host(root.path(), config);
+        let enabled = |path: &Path| config::load_screen(path).unwrap().enabled;
+
+        assert!(install(Some(Path::new("remote.json"))).is_err());
+        assert_eq!(install(Some(&custom)).unwrap().screen, custom);
+        assert!(enabled(&custom));
+        assert!(!standard.screen.exists());
+
+        // The Technician's update has no such variable. The paused switch stays the one in use.
+        std::fs::write(&custom, r#"{"enabled":false}"#).unwrap();
+        for unset in [None, Some(Path::new(""))] {
+            assert_eq!(install(unset).unwrap().screen, custom);
+            assert!(!enabled(&custom));
+            assert!(!standard.screen.exists());
+        }
+
+        // Moving to a file that does not exist yet keeps the pause, in both directions.
+        assert_eq!(install(Some(&standard.screen)).unwrap(), standard);
+        assert!(!enabled(&standard.screen));
+        std::fs::remove_file(&custom).unwrap();
+        assert_eq!(install(Some(&custom)).unwrap().screen, custom);
+        assert!(!enabled(&custom));
+
+        // An unreadable LaunchAgent does not fall back to another switch.
+        let agent = format!("home/Library/LaunchAgents/{SERVICE_LABEL}.plist");
+        std::fs::write(root.path().join(agent), "<plist>").unwrap();
+        assert!(
+            install(None)
+                .unwrap_err()
+                .contains("cannot read the installed")
+        );
+    }
+
+    #[test]
+    fn naming_the_standard_config_path_still_migrates_a_paused_host() {
+        let root = tempfile::tempdir().unwrap();
+        let standard = Paths::host(&root.path().join("home"));
+        let [old] = standard.legacy_screen.as_slice() else {
+            panic!("one old file")
         };
-        assert!(install(Path::new("remote.json")).is_err());
-        install(&config).unwrap();
-        assert!(config::load_screen(&config).unwrap().enabled);
-        assert!(!Paths::host(&home).screen.exists());
-        let service = home.join(format!("Library/LaunchAgents/{SERVICE_LABEL}.plist"));
-        let service = std::fs::read_to_string(service).unwrap();
-        assert!(service.contains(&format!("<key>{CONFIG_PATH_ENV}</key><string>")));
-        assert!(service.contains("a &amp; b/remote.json</string>"));
+        config::create_private_dir(old.parent().unwrap()).unwrap();
+        std::fs::write(old, r#"{"enabled":false}"#).unwrap();
+        for _ in 0..2 {
+            let paths = install_host(root.path(), Some(&standard.screen)).unwrap();
+            assert_eq!(paths, standard);
+            assert!(!config::load_screen(&paths.screen).unwrap().enabled);
+            assert!(!old.exists());
+        }
     }
 
     #[test]

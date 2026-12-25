@@ -31,6 +31,8 @@ serde_json = "1"
 notify = "8.2"
 # Decodes hub.pub; the same major version orbit-proto uses.
 base64 = "0.23"
+# Reads the config path an installed LaunchAgent names.
+plist = "1"
 # `getuid` for `install` (already in the tree through tokio).
 libc = "0.2"
 # Socket buffer sizes for the UDP carrier and the helper's Unix socket.

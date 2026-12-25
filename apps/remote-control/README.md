@@ -224,7 +224,7 @@ It creates `~/.orbit/remote-control` with mode 0700. It leaves an existing `conf
 | `--gateway <ip>` | VM only. Accept only this peer instead of the looked-up default gateway. |
 | `--home <dir>` | Read the files under another home. Default `$HOME`. |
 
-`ORBIT_REMOTE_CONTROL_CONFIG_PATH` names another `config.json` by absolute path, for `serve` and `install`. `install` writes it into the service's LaunchAgent. Nothing is migrated into that file, and Orbit.app keeps using the standard one.
+`ORBIT_REMOTE_CONTROL_CONFIG_PATH` names another `config.json` by absolute path, for `serve` and `install`. `install` writes it into the service's LaunchAgent, and Orbit.app reads it there, so **Allow Remote Control** always changes the file the service uses. A later `install` without the variable, such as the Technician's on an update, keeps that path. To go back, run `install` with the variable naming `~/.orbit/remote-control/config.json`. On a host, a file that does not exist yet starts with the state of the switch used before. Nothing is migrated from a `screen.json` beside a file you chose. Opting out removes the LaunchAgent and the path with it.
 
 ## Checks
 
