@@ -399,7 +399,7 @@ impl StationPinError {
     }
 
     /// Whether Gateway simply has no verified, floor-satisfying Linux Station release to offer, as
-    /// opposed to a fault reading or signing one. The converge then carries no `station`: existing
+    /// opposed to a fault reading or signing one. The converge then carries no `conn_server`: existing
     /// Instances keep their installed Station and a new Instance fails with
     /// `conn.conn_server_release_missing`.
     pub(crate) fn is_unavailable(&self) -> bool {
@@ -1330,7 +1330,7 @@ where
                 Ok(Some(op)) => {
                     // Operation finished, yet the node is still missing, outdated or failed
                     // against `target_digest` (the converge or an Instance restart failed, or an
-                    // older pre-PR-#363 agent succeeded while ignoring `params.station`). Apply
+                    // older pre-PR-#363 agent succeeded while ignoring the pin). Apply
                     // exponential backoff so Hub never spin-loops converging the node.
                     if op.status == Status::Succeeded {
                         tracing::debug!(
@@ -1686,7 +1686,7 @@ pub(super) mod tests {
         state: &crate::api::tests::TestState,
         node: &str,
         station_digest: Option<String>,
-        station_observation: Option<StationObservation>,
+        conn_server_observation: Option<StationObservation>,
         now: DateTime<Utc>,
     ) {
         state.node_states.record(
@@ -1737,8 +1737,8 @@ pub(super) mod tests {
                 pki: None,
                 runtimes: None,
                 development_mail: None,
-                station: station_digest,
-                station_observation,
+                conn_server: station_digest,
+                conn_server_observation,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: Some(orbit_proto::firewall::FirewallState {
@@ -1908,7 +1908,8 @@ pub(super) mod tests {
             let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
                 action::NODE_CONVERGE => {
                     let station_digest = params
-                        .get("station")
+                        .get("conn_server")
+                        .or_else(|| params.get("station"))
                         .and_then(|v| serde_json::from_value::<StationPin>(v.clone()).ok())
                         .map(|pin| pin.identity.digest());
                     Ok(json!({
@@ -1920,7 +1921,7 @@ pub(super) mod tests {
                             "tools": {},
                             "settings": "s",
                             "role_settings": orbit_proto::RoleSettings::default().digest(),
-                            "station": station_digest,
+                            "conn_server": station_digest,
                         }
                     }))
                 }
@@ -2018,6 +2019,14 @@ pub(super) mod tests {
         let expected_digest = expected_identity.digest();
 
         record_node_state(&state, "dev-drifted", None, now);
+        // Its Agent reads the present names, so its order has them. The other nodes' Agents never said so.
+        state.node_states.record_known_roles(
+            "dev-drifted",
+            orbit_proto::state::KnownRoles {
+                capabilities: vec![orbit_proto::PRESENT_NAMES_CAPABILITY.into()],
+                ..Default::default()
+            },
+        );
         record_node_state(&state, "dev-converged", Some(expected_digest.clone()), now);
         record_node_state(&state, "dev-busy", None, now);
         record_node_state(&state, "dev-offline", None, now);
@@ -2094,7 +2103,7 @@ pub(super) mod tests {
         assert_eq!(done["status"], "succeeded", "{done}");
 
         // Verify the agent received a valid `node.converge` with `roles: ["app-dev"]`, `full: false`,
-        // and a freshly minted 35-minute SigV4 presigned `station` pin!
+        // and a freshly minted 35-minute SigV4 presigned `conn_server` pin!
         let runs = agent.runs();
         let converge_runs: Vec<_> = runs
             .iter()
@@ -2106,7 +2115,7 @@ pub(super) mod tests {
         assert_eq!(converge_runs[0].params["full"], json!(false));
 
         let sent_pin: StationPin =
-            serde_json::from_value(converge_runs[0].params["station"].clone())
+            serde_json::from_value(converge_runs[0].params["conn_server"].clone())
                 .expect("station pin");
         assert_eq!(sent_pin.validate(), Ok(()));
         assert_eq!(sent_pin.identity, expected_identity);
@@ -2342,7 +2351,7 @@ pub(super) mod tests {
                     return Ok(
                         json!({"roles":{}, "provider_cli_problem":"conn.host_station_busy",
                             "state":{"node":node,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
-                                "station_observation":{"install":"missing","provider_cli_pending":true,
+                                "conn_server_observation":{"install":"missing","provider_cli_pending":true,
                                     "host":{"active":"older","healthy":true,"outcome":"ready"}}}
                         }),
                     );
@@ -2368,7 +2377,7 @@ pub(super) mod tests {
                     let outcome = if deferred { "deferred" } else { "ready" };
                     let mut receipt = json!({"roles":roles,"state":{
                         "node":node,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
-                        "station_observation":{"install":"missing",
+                        "conn_server_observation":{"install":"missing",
                             "host":{"active":active,"healthy":true,"outcome":outcome}}
                     }});
                     if deferred {
@@ -2413,17 +2422,24 @@ pub(super) mod tests {
         gateway.hooks.wake_station_rollout = Some(|gateway| {
             Box::pin(async move {
                 let latest = gateway.node_states.latest("solo").unwrap();
-                assert!(latest.station_observation.unwrap().host.unwrap().healthy);
+                assert!(
+                    latest
+                        .conn_server_observation
+                        .unwrap()
+                        .host
+                        .unwrap()
+                        .healthy
+                );
                 COORD.get().unwrap().try_enter();
             })
         });
         let report = |host: Value| -> NodeState {
             let mut observed = json!({
                 "node":"solo","observed_at":now - TimeDelta::seconds(1),"roles":{},"tools":{},"settings":"",
-                "station_observation":{"install":"missing"}
+                "conn_server_observation":{"install":"missing"}
             });
             if !host.is_null() {
-                observed["station_observation"]["host"] = host;
+                observed["conn_server_observation"]["host"] = host;
             }
             serde_json::from_value(observed).unwrap()
         };
@@ -2512,7 +2528,7 @@ pub(super) mod tests {
             .unwrap();
         state.node_states.record(serde_json::from_value(json!({
             "node":"reload","observed_at":now - TimeDelta::seconds(1),"roles":{},"tools":{},"settings":"",
-            "station_observation":{"install":"missing","provider_cli_pending":true,
+            "conn_server_observation":{"install":"missing","provider_cli_pending":true,
                 "host":{"active":"older","healthy":false,"outcome":"unknown"}}
         })).unwrap(), now);
 
@@ -2892,7 +2908,7 @@ pub(super) mod tests {
                             "settings": "s",
                             "role_settings": orbit_proto::RoleSettings::default().digest(),
                             "station": identity.digest(),
-                            "station_observation": {
+                            "conn_server_observation": {
                                 "install": "current",
                                 "active": identity.sha256,
                                 "instances": {"5": {"state": "failed", "target": identity.sha256}},

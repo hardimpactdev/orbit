@@ -26,7 +26,7 @@ use crate::{
     db::{
         databases::{self as ddb, Database, Server},
         instances::{self as idb, Instance, status},
-        websockets::{self as wdb, GATEWAY_APP},
+        websockets::{self as wdb, HUB_APP},
     },
     operations::{
         self, JobResult,
@@ -538,10 +538,10 @@ async fn websocket_add(
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let a = app(&name).await?;
-    if a.name == GATEWAY_APP {
+    if a.name == HUB_APP {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
-            format!("websocket app {name} belongs to the Gateway; create an app for the Instance"),
+            format!("websocket app {name} belongs to the Hub; create an app for the Instance"),
         ));
     }
     super::wait_for_processes(&state, find(&id).await?.id).await?;
@@ -1258,7 +1258,7 @@ mod tests {
         let s = state(&app).await;
         let id = fleet().await;
         let app = {
-            wdb::create("gateway", "gid", "gkey", "gsec", Utc::now())
+            wdb::create("hub", "gid", "gkey", "gsec", Utc::now())
                 .await
                 .unwrap()
                 .unwrap();
@@ -1268,7 +1268,7 @@ mod tests {
                 .unwrap();
             wdb::get("shop").await.unwrap().unwrap()
         };
-        let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/gateway"), None).await;
+        let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/hub"), None).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(code(&res), "websocket.app_reserved");
         let (status, res) = call(&s, Method::DELETE, &uri(id, "websocket-apps/shop"), None).await;

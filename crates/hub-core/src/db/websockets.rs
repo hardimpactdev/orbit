@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 /// Reserved for Orbit's control plane, outside the Project app registry.
-pub const GATEWAY_APP: &str = "gateway";
+pub const HUB_APP: &str = "hub";
 
 /// Orbit's limit on apps in one registry.
 pub const APP_LIMIT: i64 = 10_000;
@@ -294,7 +294,7 @@ async fn snapshot_page(
         let v = version().await?;
         let rows = sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision
                         FROM websocket_apps WHERE name <> ?3 AND (?1 IS NULL OR app_id > ?1) ORDER BY app_id LIMIT ?2")?
-            .bind(after).bind((limit + 1) as i64).bind(GATEWAY_APP).select().await?;
+            .bind(after).bind((limit + 1) as i64).bind(HUB_APP).select().await?;
         let apps: Vec<_> = rows.iter().take(limit).map(|r| row(r).map(|a| a.registry_entry())).collect::<Result<_>>()?;
         let next = if rows.len() > limit { apps.last().map(|a| a.app_id.clone()) } else { None };
         Ok(orbit_proto::websocket_apps::Page { epoch: v.epoch, revision: v.revision, apps, next })

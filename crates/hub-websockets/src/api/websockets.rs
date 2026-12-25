@@ -38,7 +38,7 @@ pub mod kind {
     pub const SYNC: &str = "websocket.sync";
 }
 
-pub use wdb::GATEWAY_APP;
+pub use wdb::HUB_APP;
 /// Orbit's `WebSocketAppIssuer` lengths.
 const IDENTIFIER_LENGTH: usize = 20;
 const SECRET_LENGTH: usize = 40;
@@ -165,8 +165,8 @@ async fn create(
             "name must be 1 to 63 lowercase letters or digits, words joined by single hyphens",
         ));
     }
-    if body.name == GATEWAY_APP {
-        return Err(ApiError::validation("name", "name gateway is reserved"));
+    if body.name == HUB_APP {
+        return Err(ApiError::validation("name", "name hub is reserved"));
     }
     let held = websocket_apps::lock(&state).await;
     let nodes = targets(&state).await?;
@@ -216,10 +216,10 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
     let app_lock = websocket_apps::lock_app(&state, &name).await;
     let registry_lock = websocket_apps::lock(&state).await;
     let app = find(&name).await?;
-    if app.name == GATEWAY_APP {
+    if app.name == HUB_APP {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
-            "the gateway app cannot be removed",
+            "the hub app cannot be removed",
         ));
     }
     if !wdb::attached_instance_ids(app.id).await?.is_empty() {
@@ -258,7 +258,7 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
     let app_lock = websocket_apps::lock_app(&state, &name).await;
     let registry_lock = websocket_apps::lock(&state).await;
     let mut app = find(&name).await?;
-    if app.name == GATEWAY_APP {
+    if app.name == HUB_APP {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
             "the gateway app is reserved",
@@ -591,7 +591,7 @@ mod tests {
         let s = state(&app).await;
         for body in [
             json!({"name": "Chat"}),
-            json!({"name": "gateway"}),
+            json!({"name": "hub"}),
             json!({"name": "a--b"}),
             json!({"name": "chat", "secret": "x"}),
         ] {

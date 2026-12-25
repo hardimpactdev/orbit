@@ -27,7 +27,7 @@ use orbit_proto::macos_app_install::{ApprovedMacApp, MacAppInstallScope};
 use orbit_proto::macos_signing::{
     ApprovedBinary, ApprovedBundle, MACOS_APP_INSTALL_CAPABILITY,
     MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY, MACOS_APP_SIGN_CAPABILITY, is_valid_apple_team_id,
-    is_valid_binary_filename, is_valid_bundle_identifier, is_valid_target_id,
+    is_valid_binary_filename, is_valid_bundle_identifier, is_valid_target_id, same_signing_target,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -417,13 +417,15 @@ impl AppleSigningPolicy {
     /// Looks up a configured bundle signing policy by target ID.
     #[must_use]
     pub(crate) fn bundle(&self, id: &str) -> Option<&SigningBundlePolicy> {
-        self.bundles.iter().find(|b| b.id == id)
+        self.bundles.iter().find(|b| same_signing_target(&b.id, id))
     }
 
     /// Looks up a configured standalone binary signing policy by target ID.
     #[must_use]
     pub(crate) fn binary(&self, id: &str) -> Option<&SigningBinaryPolicy> {
-        self.binaries.iter().find(|b| b.id == id)
+        self.binaries
+            .iter()
+            .find(|b| same_signing_target(&b.id, id))
     }
 }
 
@@ -837,10 +839,13 @@ impl AppInstallPolicy {
         Ok(())
     }
 
-    /// Looks up a configured installable app target by ID.
+    /// Looks up a configured installable app target by ID; a built-in app under either of its names.
     #[must_use]
     pub(crate) fn app(&self, id: &str) -> Option<&AppInstallTargetPolicy> {
-        self.apps.iter().find(|a| a.id == id)
+        let builtin = ApprovedMacApp::from_slug(id);
+        self.apps.iter().find(|a| {
+            a.id == id || (builtin.is_some() && ApprovedMacApp::from_slug(&a.id) == builtin)
+        })
     }
 
     /// Returns whether `bundle_id` satisfies `allowed_bundle_id_prefixes` (all valid bundle IDs
@@ -874,15 +879,16 @@ pub(crate) struct LocalNodeCapabilities {
 }
 
 /// Returns the deduplicated sorted list of opaque signing target IDs advertised by a node with
-/// `apple-signing.toml` (union of configured bundle/binary IDs and legacy built-in targets).
+/// `apple-signing.toml` (union of configured bundle/binary IDs and built-in targets). A built-in target is listed under
+/// its present and its former name: a Hub from before the rename, or one rolled back to it, looks for the latter.
 #[must_use]
 pub(crate) fn advertised_signing_targets(policy: &AppleSigningPolicy) -> Vec<String> {
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for b in ApprovedBundle::ALL {
-        ids.insert(b.wire_name().to_owned());
+        ids.extend([b.wire_name(), b.former_wire_name()].map(str::to_owned));
     }
     for b in ApprovedBinary::ALL {
-        ids.insert(b.wire_name().to_owned());
+        ids.extend([b.wire_name(), b.former_wire_name()].map(str::to_owned));
     }
     for b in &policy.bundles {
         ids.insert(b.id.clone());
@@ -894,13 +900,13 @@ pub(crate) fn advertised_signing_targets(policy: &AppleSigningPolicy) -> Vec<Str
 }
 
 /// Returns the deduplicated sorted list of opaque install target IDs advertised by a node with
-/// `macos.app_install` enabled (union of configured `app-install.toml` app IDs and legacy
-/// built-in targets).
+/// `macos.app_install` enabled (union of configured `app-install.toml` app IDs and built-in
+/// targets, under both names as [`advertised_signing_targets`] lists them).
 #[must_use]
 pub(crate) fn advertised_install_targets(policy: Option<&AppInstallPolicy>) -> Vec<String> {
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for a in ApprovedMacApp::ALL {
-        ids.insert(a.slug().to_owned());
+        ids.extend([a.wire_name(), a.slug()].map(str::to_owned));
     }
     if let Some(policy) = policy {
         for a in &policy.apps {
@@ -3130,9 +3136,21 @@ required = true
         assert_eq!(caps.apple_signing_team_id.as_deref(), Some("TEAM123456"));
         assert!(caps.apple_signing_targets.contains(&"acme-app".to_owned()));
         assert!(caps.apple_signing_targets.contains(&"acme-cli".to_owned()));
-        assert!(caps.apple_signing_targets.contains(&"station".to_owned()));
+        for name in [
+            "conn_server",
+            "station",
+            "darwin_agent",
+            "darwin_technician",
+        ] {
+            assert!(
+                caps.apple_signing_targets.iter().any(|t| t == name),
+                "{name}"
+            );
+        }
         assert!(caps.app_install_targets.contains(&"acme-app".to_owned()));
-        assert!(caps.app_install_targets.contains(&"commander".to_owned()));
+        for name in ["conn", "commander", "conn_server", "station"] {
+            assert!(caps.app_install_targets.iter().any(|t| t == name), "{name}");
+        }
         assert!(
             caps.app_install_targets
                 .contains(&"remote-control".to_owned())

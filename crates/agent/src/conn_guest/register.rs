@@ -8,8 +8,8 @@
 //!
 //! Hub names the caller from its WireGuard peer, so the request leaves from the Node's WireGuard address and trusts
 //! the Fleet Root CA. Only a definitive refusal (4xx) revokes the new session again: after a timeout or a 5xx Hub may
-//! already hold it, and a revoked session there would cut the Node off. Hub revokes its earlier `Orbit Gateway`
-//! sessions on every successful registration, so a kept one does not outlive the next success.
+//! already hold it, and a revoked session there would cut the Node off. Hub revokes its earlier sessions,
+//! also those labeled `Orbit Gateway` from before the rename, on every successful registration, so a kept one does not outlive the next success.
 //!
 //! Only host service descriptors are read, so an Instance's Conn Server is never registered here. Hub keeps the
 //! primary-agent choice as it stands, because the request never names it. A small state file records the last
@@ -29,7 +29,7 @@ use super::host::{ConnServerCli, HostConnServer, HostSystem};
 use super::{Cli, Environment, issue};
 
 /// The client label of the admin session Hub holds, which Hub also uses to find and revoke its earlier ones.
-pub const ADMIN_LABEL: &str = "Orbit Gateway";
+pub const ADMIN_LABEL: &str = "Orbit Hub";
 /// Hub's address on the fleet.
 pub const HUB_URL: &str = "https://hub.orbit";
 /// Hub's registration endpoint.
@@ -37,7 +37,10 @@ pub const REGISTER_PATH: &str = "/api/v1/conn/environments";
 /// How long one request to Hub may take.
 pub const HUB_TIMEOUT: Duration = Duration::from_secs(15);
 /// The state file, in the Technician's state folder, naming the last successful registration.
-pub const STATE_FILE: &str = "host-station-registration.json";
+pub const STATE_FILE: &str = "host-conn-registration.json";
+/// The name [`STATE_FILE`] had before. An updated Agent does not read it, so it registers once under [`ADMIN_LABEL`],
+/// which ends the session it names. It is removed then.
+const FORMER_STATE_FILE: &str = "host-station-registration.json";
 /// How long between checks once registered, absent or current.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// The first retry delay after a failed attempt; each further failure doubles it up to [`MAX_RETRY_DELAY`].
@@ -515,11 +518,19 @@ impl Registrar {
             now,
         )
         .await;
-        if let Ok(Outcome::Registered(registration)) = &result
-            && let Err(e) = registration.save(&self.state_path)
-        {
-            // Hub holds the session; the next tick registers again and Hub revokes this one.
-            result = Err(format!("conn.registration_state: {e}"));
+        if let Ok(Outcome::Registered(registration)) = &result {
+            match registration.save(&self.state_path) {
+                Ok(()) => {
+                    let former = self.state_path.with_file_name(FORMER_STATE_FILE);
+                    if let Err(error) = std::fs::remove_file(&former)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(%error, path = %former.display(), "could not remove the former registration");
+                    }
+                }
+                // Hub holds the session; the next tick registers again and Hub revokes this one.
+                Err(e) => result = Err(format!("conn.registration_state: {e}")),
+            }
         }
         match &result {
             Ok(Outcome::Absent) => {

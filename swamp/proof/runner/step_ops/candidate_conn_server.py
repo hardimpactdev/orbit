@@ -1,7 +1,7 @@
 """`candidate_conn_server`: run a candidate Conn Server built from the clone's own checkout in task copies.
 
 A task copy gets its Conn Server from the Gateway's promoted release manifest: Hub pins the approved
-`station-linux-x86_64` entry to the proof node (`app-dev`), and the agent downloads it, checks its sha256 and size,
+`conn-server-linux-x86_64` entry to the proof node (`app-dev`), and the agent downloads it, checks its sha256 and size,
 installs it under `/opt/orbit-runtime/conn-server/<sha256>/` and records that identity in
 `/var/lib/orbit/agent/conn-server.json`. `conn-server.service` in each Instance runs
 `/opt/orbit-runtime/conn-server/current/conn-server` from the host's read-only runtime mount. The approved build is a
@@ -103,7 +103,7 @@ def approved(text):
     """The manifest-backed Conn Server identity `{'commit', 'sha256', 'bytes'}` from the proof node's `conn-server.json`.
 
     The agent writes that file only after it downloaded, checksummed and activated the Gateway's approved
-    `station-linux-x86_64` entry, so it is the proof identity. Anything missing or malformed fails closed.
+    `conn-server-linux-x86_64` entry, so it is the proof identity. Anything missing or malformed fails closed.
     """
     try:
         identity = json.loads(text)
@@ -111,7 +111,7 @@ def approved(text):
         identity = None
     if not isinstance(identity, dict):
         raise steps.Infra('candidate_conn_server: the proof node holds no approved Conn Server release '
-                          f'({CONN_SERVER_IDENTITY}); promote a release with a station-linux-x86_64 entry first')
+                          f'({CONN_SERVER_IDENTITY}); promote a release with a conn-server-linux-x86_64 entry first')
     commit, sha256, size = identity.get('commit'), identity.get('sha256'), identity.get('bytes')
     if not (isinstance(commit, str) and COMMIT.fullmatch(commit)
             and isinstance(sha256, str) and SHA256.fullmatch(sha256)

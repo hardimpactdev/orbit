@@ -2422,7 +2422,7 @@ async fn host_station_rollout_agent_fleet_isolated_from_provider_and_restart_fai
     gateway.node_states.record(
         serde_json::from_value(json!({
             "node":"prod1", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
-            "station_observation":{"install":"missing","provider_cli_pending":true,
+            "conn_server_observation":{"install":"missing","provider_cli_pending":true,
                 "host":{"active":"older","healthy":true,"outcome":"ready"}}
         }))
         .unwrap(),

@@ -25,12 +25,12 @@ from unittest import mock
 import plan
 import release_selection as rs
 from release_selection import (COMMANDER_IOS, CONN_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
-                               CONN_SERVER_DARWIN, STATION_LINUX, AGENT_DARWIN, TECHNICIAN_LINUX)
+                               CONN_SERVER_DARWIN, CONN_SERVER_LINUX, AGENT_DARWIN, AGENT_LINUX)
 import surfaces
 
 ROOT = Path(__file__).resolve().parents[2]
-HUB_AND_TECHNICIANS = {HUB, TECHNICIAN_LINUX, AGENT_DARWIN}
-STATIONS = {STATION_LINUX, CONN_SERVER_DARWIN}
+HUB_AND_TECHNICIANS = {HUB, AGENT_LINUX, AGENT_DARWIN}
+STATIONS = {CONN_SERVER_LINUX, CONN_SERVER_DARWIN}
 _CACHE: dict = {}
 # The real graph and lockfile regression suite: opt-in, so the always-run plan job stays offline and fast.
 real_graph = unittest.skipUnless(os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
@@ -65,10 +65,10 @@ class InterfaceTests(unittest.TestCase):
     def test_components_name_every_shipped_artifact_by_a_stable_id(self):
         self.assertEqual(COMPONENTS, {
             "hub-linux-x86_64": {"component": "hub", "platform": "linux-x86_64"},
-            "technician-linux-x86_64": {"component": "technician", "platform": "linux-x86_64"},
+            "agent-linux-x86_64": {"component": "agent", "platform": "linux-x86_64"},
             "agent-darwin-arm64": {"component": "agent", "platform": "darwin-arm64"},
             "dns-linux-x86_64": {"component": "dns", "platform": "linux-x86_64"},
-            "station-linux-x86_64": {"component": "station", "platform": "linux-x86_64"},
+            "conn-server-linux-x86_64": {"component": "conn-server", "platform": "linux-x86_64"},
             "conn-server-darwin-arm64": {"component": "conn-server", "platform": "darwin-arm64"},
             "conn-darwin-arm64": {"component": "conn", "platform": "darwin-arm64"},
             "commander-ios-arm64": {"component": "commander", "platform": "ios-arm64"},
@@ -351,7 +351,7 @@ class EmbedDeclarationTests(unittest.TestCase):
         self.assertIsNone(embed.embeds("conn/pkg/x/a"))
 
     def test_cfg_conditions_per_artifact_target(self):
-        mac, linux = rs.RUST_TARGETS[CONN_MACOS][0], rs.RUST_TARGETS[STATION_LINUX][0]
+        mac, linux = rs.RUST_TARGETS[CONN_MACOS][0], rs.RUST_TARGETS[CONN_SERVER_LINUX][0]
         cases = [(None, True, True), ('cfg(not(target_family = "wasm"))', True, True),
                  ('cfg(target_os = "macos")', True, False), ("cfg(windows)", False, False),
                  ('cfg(all(unix, not(target_os = "macos")))', False, True), ('cfg(target_env = "musl")', False, True),
@@ -439,7 +439,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(result["uncertainties"], [], result)
         self.assertEqual(set(result["artifacts"]), set(artifacts), result["artifacts"])
         # conn-server-linux.yml releases the Linux Conn Server on main whenever it is selected (builds-main on).
-        current = set(current) | ({STATION_LINUX} & set(artifacts))
+        current = set(current) | ({CONN_SERVER_LINUX} & set(artifacts))
         self.assertEqual(set(result["current_releases"]), current)
         for reasons in result["artifacts"].values():
             self.assertTrue(reasons and all(isinstance(r, str) for r in reasons))
@@ -570,7 +570,7 @@ class ScenarioTests(unittest.TestCase):
         result = select("conn/apps/server/crates/conn-preview/chrome.json")
         self.assertSelects(result, STATIONS)
         self.assertIn("conn/apps/server/crates/conn-preview/chrome.json: copied into the release folder by "
-                      "release-tarball.mjs", result["artifacts"][STATION_LINUX])
+                      "release-tarball.mjs", result["artifacts"][CONN_SERVER_LINUX])
 
     def test_a_standalone_workspace_lockfile_is_compared_not_dropped(self):
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True,
@@ -609,8 +609,8 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/vpn-zone/src/lib.rs"), {*HUB_AND_TECHNICIANS, DNS_LINUX},
                            {*HUB_AND_TECHNICIANS, DNS_LINUX})
         # The agent's own DNS server and orbit-dns's tests reach no DNS release.
-        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), {TECHNICIAN_LINUX, AGENT_DARWIN},
-                           {TECHNICIAN_LINUX, AGENT_DARWIN})
+        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), {AGENT_LINUX, AGENT_DARWIN},
+                           {AGENT_LINUX, AGENT_DARWIN})
         self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
 
     def test_broker_handoff_selects_the_hub_and_technicians(self):
@@ -668,7 +668,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(result["manifest_simulation"]["artifacts"],
                          {HUB: ["orbit-hub: release input in this diff (plan.py)"]})
         # The recipe is still named past the limit, so its reasons stay attributed.
-        self.assertTrue(any(r.startswith(rs.CORE_YAML) for r in result["artifacts"][TECHNICIAN_LINUX]))
+        self.assertTrue(any(r.startswith(rs.CORE_YAML) for r in result["artifacts"][AGENT_LINUX]))
         self.assertEqual(select(rs.CORE_YAML, *docs)["manifest_simulation"]["artifacts"], {})
 
     def test_the_simulation_recomputes_orbit_without_the_recipe(self):
@@ -714,13 +714,13 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift"), set())
         self.assertSelects(
             select("apps/macos/Resources/Orbit.icns"),
-            {ORBIT_MACOS, TECHNICIAN_LINUX, AGENT_DARWIN},
-            current={TECHNICIAN_LINUX, AGENT_DARWIN},
+            {ORBIT_MACOS, AGENT_LINUX, AGENT_DARWIN},
+            current={AGENT_LINUX, AGENT_DARWIN},
         )
         self.assertSelects(
             select("scripts/package-orbit-agent-app.sh"),
-            {TECHNICIAN_LINUX, AGENT_DARWIN},
-            current={TECHNICIAN_LINUX, AGENT_DARWIN},
+            {AGENT_LINUX, AGENT_DARWIN},
+            current={AGENT_LINUX, AGENT_DARWIN},
         )
 
     def test_manifests_lockfiles_and_release_workflows_need_a_base(self):
@@ -749,7 +749,7 @@ class ScenarioTests(unittest.TestCase):
             expected = [a for b in json.loads(outputs["releases"]) for a in rs.BINARY_ARTIFACTS[b]]
             result = select(*paths, generated_unchanged=True)
             if result["station_linux"]["selected"]:  # conn-server-linux.yml's main release, beside ci.yml's
-                expected.append(STATION_LINUX)
+                expected.append(CONN_SERVER_LINUX)
             self.assertEqual(set(result["current_releases"]), set(expected), paths)
             self.assertEqual(result["checks"], json.loads(outputs["selected"]), paths)
 
@@ -789,7 +789,7 @@ class StationLinuxOfflineTests(unittest.TestCase):
             result = self.station(path)
             self.assertTrue(result["selected"], path)
             self.assertTrue(any(reason.startswith(f"{path}:") for reason in result["reasons"]), result)
-        self.assertEqual(rs.PACKAGING[f"{rs.SERVER}/tools/release/conn-server-verify.sh"][0], (STATION_LINUX,))
+        self.assertEqual(rs.PACKAGING[f"{rs.SERVER}/tools/release/conn-server-verify.sh"][0], (CONN_SERVER_LINUX,))
         for path in (".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml",
                      f"{rs.SERVER}/tools/release/conn-server-verify.sh"):
             self.assertTrue((ROOT / path).exists(), path)
@@ -857,7 +857,7 @@ class RehearsalSwitchTests(unittest.TestCase):
         self.assertEqual(result["uncertainties"], [])
         self.assertTrue(result["station_linux"]["selected"])
         self.assertFalse(result["current_publish"])
-        self.assertNotIn(STATION_LINUX, result["current_releases"])
+        self.assertNotIn(CONN_SERVER_LINUX, result["current_releases"])
 
     def test_the_rehearsal_switch_never_changes_the_production_selection(self):
         for main in (True, False):
@@ -865,7 +865,7 @@ class RehearsalSwitchTests(unittest.TestCase):
                 off, on = self.select_with(main, False), self.select_with(main, True)
                 for key in ("current_releases", "current_publish", "artifacts", "station_linux"):
                     self.assertEqual(off[key], on[key], key)
-                self.assertEqual(STATION_LINUX in on["current_releases"], main)
+                self.assertEqual(CONN_SERVER_LINUX in on["current_releases"], main)
 
 
 @real_graph
@@ -901,12 +901,12 @@ class StationLinuxGraphTests(unittest.TestCase):
             alone, whole = self.agree((path,))
             self.assertTrue(alone["selected"], path)
             # The original omission: a Station-only change released nothing on main.
-            self.assertIn(STATION_LINUX, whole["current_releases"], path)
+            self.assertIn(CONN_SERVER_LINUX, whole["current_releases"], path)
 
     def test_mixed_changes_select_it_beside_the_orbit_binaries(self):
         alone, whole = self.agree(("conn/apps/server/crates/conn-server/src/main.rs", "crates/hub/src/api/gateway.rs"))
         self.assertTrue(alone["selected"])
-        self.assertLessEqual({HUB, STATION_LINUX}, set(whole["current_releases"]))
+        self.assertLessEqual({HUB, CONN_SERVER_LINUX}, set(whole["current_releases"]))
         # Shared contract inputs that conn-server builds select it too.
         alone, _ = self.agree(("contracts/github-pr/src/lib.rs",))
         self.assertTrue(alone["selected"])
@@ -915,7 +915,7 @@ class StationLinuxGraphTests(unittest.TestCase):
         for paths in self.NOT_SELECTED:
             alone, whole = self.agree(paths)
             self.assertFalse(alone["selected"], (paths, alone))
-            self.assertNotIn(STATION_LINUX, whole["current_releases"], paths)
+            self.assertNotIn(CONN_SERVER_LINUX, whole["current_releases"], paths)
 
     def test_deleted_and_renamed_sources_select_it(self):
         # git diff --no-renames gives both endpoints of a rename; a deleted source no longer exists.

@@ -17,9 +17,9 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::macos_signing::{
-    ApprovedBundle, ApprovedHelper, BundleIdentity, HelperIdentity, LEGACY_STATION_HELPERS,
-    SignedCefRuntimeBinding, designated_requirement_for, is_valid_apple_team_id,
-    is_valid_bundle_identifier, is_valid_source_commit,
+    ApprovedBundle, ApprovedHelper, BundleIdentity, HelperIdentity, SignedCefRuntimeBinding,
+    designated_requirement_for, is_valid_apple_team_id, is_valid_bundle_identifier,
+    is_valid_source_commit,
 };
 pub use crate::macos_signing::{TargetId, is_valid_target_id};
 
@@ -109,10 +109,11 @@ pub mod error_code {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedMacApp {
     /// Conn desktop app (`Conn.app`, `dev.hardimpact.conn`). Its identity before the rename,
-    /// `Commander.app` (`com.nckrtl.conn`), stays installable for rollback. The variant keeps its
-    /// historical `commander` wire slug.
+    /// `Commander.app` (`com.nckrtl.conn`), stays installable for rollback.
+    #[serde(rename = "conn", alias = "commander")]
     Commander,
-    /// Conn Agent Station (`Conn Server.app`, `dev.hardimpact.conn.server`).
+    /// Conn Server (`Conn Server.app`, `dev.hardimpact.conn.server`).
+    #[serde(rename = "conn_server", alias = "station")]
     Station,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`).
     Orbit,
@@ -130,19 +131,30 @@ impl ApprovedMacApp {
         Self::RemoteControl,
     ];
 
-    /// Parses a legacy built-in app from its wire slug.
+    /// Parses a built-in app from its wire name or its [`Self::slug`].
     #[must_use]
     pub fn from_slug(slug: &str) -> Option<Self> {
         match slug {
-            "commander" => Some(Self::Commander),
-            "station" => Some(Self::Station),
+            "conn" | "commander" => Some(Self::Commander),
+            "conn_server" | "station" => Some(Self::Station),
             "orbit" => Some(Self::Orbit),
             "remote-control" => Some(Self::RemoteControl),
             _ => None,
         }
     }
 
-    /// Stable lowercase identifier used for ledger rows, local state, and rollback paths.
+    /// Wire name of this app in orders, receipts and the targets a node advertises.
+    #[must_use]
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Commander => "conn",
+            Self::Station => "conn_server",
+            Self::Orbit | Self::RemoteControl => self.slug(),
+        }
+    }
+
+    /// Stable lowercase identifier used for ledger rows, local state, and rollback paths. It is also the wire name an
+    /// agent knows that does not announce [`crate::PRESENT_NAMES_CAPABILITY`].
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
@@ -153,7 +165,7 @@ impl ApprovedMacApp {
         }
     }
 
-    /// Stable lowercase identifier matching `tools.package` (`manager = "orbit"`) and wire serialization.
+    /// Stable lowercase identifier matching `tools.package` (`manager = "orbit"`).
     #[must_use]
     pub const fn id(self) -> &'static str {
         self.slug()
@@ -219,13 +231,10 @@ impl ApprovedMacApp {
         self.bundle().source_commit_plist_key()
     }
 
-    /// Layouts accepted at install or rollback, including older signed Station archives.
+    /// Layouts accepted at install or rollback.
     #[must_use]
     pub const fn helper_layouts(self) -> &'static [&'static [ApprovedHelper]] {
-        match self {
-            Self::Station => &[LEGACY_STATION_HELPERS, &[]],
-            _ => self.bundle().helper_layouts(),
-        }
+        self.bundle().helper_layouts()
     }
 
     /// Bind an installed app and its exact helper inventory to one known identity.
@@ -237,7 +246,7 @@ impl ApprovedMacApp {
         executable: &str,
         helpers: &[ApprovedHelper],
     ) -> Option<(&'static BundleIdentity, Vec<HelperIdentity>)> {
-        let roles = self.bundle().artifact_helper_layout(helpers).ok()?;
+        let roles = self.bundle().helper_layout(helpers).ok()?;
         let identity = self.bundle().outer_identity(name, id, executable)?;
         let helpers = roles
             .iter()
@@ -334,7 +343,7 @@ impl fmt::Display for ApprovedMacApp {
 
 /// Target macOS `.app` identifier for [`AppInstallOrder`] and [`AppInstallReceipt`].
 ///
-/// Serializes identically to legacy [`ApprovedMacApp`] wire strings (`"commander"`, `"station"`,
+/// Serializes identically to built-in [`ApprovedMacApp`] wire strings (`"conn"`, `"conn_server"`,
 /// `"orbit"`) and also accepts arbitrary validated [`TargetId`] strings configured in root-owned
 /// `app-install.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -356,7 +365,7 @@ impl AppInstallTarget {
         }
     }
 
-    /// Returns the canonical wire target string / state slug.
+    /// Returns the ledger and local state slug ([`ApprovedMacApp::slug`]).
     #[must_use]
     pub fn slug(&self) -> &str {
         match self {
@@ -368,7 +377,10 @@ impl AppInstallTarget {
     /// Returns the canonical wire target string.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        self.slug()
+        match self {
+            Self::Builtin(app) => app.wire_name(),
+            Self::Custom(id) => id.as_str(),
+        }
     }
 
     /// Returns the underlying legacy [`ApprovedMacApp`] if this is a built-in app.
@@ -410,7 +422,7 @@ impl PartialEq<ApprovedMacApp> for AppInstallTarget {
 
 impl Serialize for AppInstallTarget {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.slug())
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -969,7 +981,7 @@ mod tests {
         order.validate().expect("valid order");
 
         let wire = serde_json::to_value(&order).expect("serialize");
-        assert_eq!(wire["app"], json!("commander"));
+        assert_eq!(wire["app"], json!("conn"));
         assert_eq!(wire["install_scope"], json!("applications"));
         assert_eq!(wire["restart_if_running"], json!(false));
 
@@ -1283,35 +1295,10 @@ mod tests {
         assert!(app.matches_icon_plist_value("AppIcon.icns"));
         assert!(!app.matches_icon_plist_value("Conn"));
         assert_eq!(app.source_commit_plist_key(), "ConnServerCommit");
-        assert_eq!(
-            app.helper_layouts(),
-            &[&[ApprovedHelper::FactoryPortal][..], &[]]
-        );
-        assert_eq!(
-            app.select_helper_layout(|path| path == "Contents/Helpers/Factory Portal.app"),
-            &[ApprovedHelper::FactoryPortal]
-        );
-        assert!(app.select_helper_layout(|_| false).is_empty());
-        let legacy: Vec<ApprovedHelper> = serde_json::from_str(r#"["factory_portal"]"#).unwrap();
-        let (_, inventory) = app
-            .installed_identity(
-                app.app_name(),
-                app.bundle_id(),
-                app.executable_name(),
-                &legacy,
-            )
-            .unwrap();
-        assert_eq!(inventory[0].identifier, "com.nckrtl.conn-screen");
-        assert!(app.bundle().helper_layout(&legacy).is_err());
-        assert!(
-            app.installed_identity(
-                app.app_name(),
-                app.bundle_id(),
-                app.executable_name(),
-                &[legacy[0], legacy[0]]
-            )
-            .is_none()
-        );
+        // The Factory Portal helper of earlier releases is retired: no layout has it, and its name is no built-in helper.
+        assert_eq!(app.helper_layouts(), &[&[][..]]);
+        assert!(serde_json::from_str::<ApprovedHelper>(r#""factory_portal""#).is_err());
+        assert_eq!(app.wire_name(), "conn_server");
         assert!(!app.allows_cef_runtime());
         assert!(app.allows_restart_if_running());
     }
@@ -1388,7 +1375,14 @@ mod tests {
         station_order.validate().expect("valid station order");
 
         let wire = serde_json::to_value(&station_order).expect("serialize");
-        assert_eq!(wire["app"], json!("station"));
+        assert_eq!(wire["app"], json!("conn_server"));
+        // What an earlier Hub sends, and an earlier Agent answers.
+        let mut former = wire.clone();
+        former["app"] = json!("station");
+        assert_eq!(
+            serde_json::from_value::<AppInstallOrder>(former).expect("former name"),
+            station_order
+        );
         assert!(wire.get("expected_cef_runtime").is_none());
         let decoded: AppInstallOrder = serde_json::from_value(wire).expect("deserialize");
         assert_eq!(decoded, station_order);

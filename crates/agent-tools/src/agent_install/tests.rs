@@ -2278,7 +2278,7 @@ fn a_manifest_pin_of_this_hosts_technician_with_its_executable_digest_is_built_i
     let input = manifest_tool(
         "v2",
         &sha,
-        COMPONENT,
+        COMPONENTS[0],
         &tarball::host_platform(),
         Some(&sha256_of("v2 binary")),
     );
@@ -2308,7 +2308,7 @@ fn a_manifest_pin_of_another_platform_is_refused_before_it_is_downloaded() {
     };
     for platform in [other_os, other_arch] {
         let b = Box_::new();
-        let input = manifest_tool("v2", &sha, COMPONENT, &platform, None);
+        let input = manifest_tool("v2", &sha, COMPONENTS[0], &platform, None);
         let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
         assert_eq!(err.code, "tool.release_platform_mismatch", "{platform}");
         assert_eq!(only_entries(b.root()), ["current", "v1"]);
@@ -2339,7 +2339,7 @@ fn an_executable_that_is_not_the_manifest_digest_is_never_built_in_or_verified()
     let input = manifest_tool(
         "v2",
         &sha,
-        COMPONENT,
+        COMPONENTS[0],
         &tarball::host_platform(),
         Some(&sha256_of("another v2 binary")),
     );
@@ -2359,7 +2359,13 @@ fn a_manifest_digest_is_not_the_archive_digest() {
     let fake = Fake::default();
     let (bytes, sha) = tarball("v2 binary");
     *fake.tarball.borrow_mut() = Some(bytes);
-    let input = manifest_tool("v2", &sha, COMPONENT, &tarball::host_platform(), Some(&sha));
+    let input = manifest_tool(
+        "v2",
+        &sha,
+        COMPONENTS[0],
+        &tarball::host_platform(),
+        Some(&sha),
+    );
     let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
     assert_eq!(err.code, "tool.release_binary_checksum_mismatch");
     assert_eq!(only_entries(b.root()), ["current", "v1"]);
@@ -2374,7 +2380,7 @@ fn a_manifest_pin_still_runs_the_platform_signature_check() {
     let input = manifest_tool(
         "v2",
         &sha,
-        COMPONENT,
+        COMPONENTS[0],
         &tarball::host_platform(),
         Some(&sha256_of("v2 binary")),
     );

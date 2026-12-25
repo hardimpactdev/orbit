@@ -115,13 +115,20 @@ pub struct NodeState {
     /// container uses it and the node's own Mailpit is gone. `None` before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub development_mail: Option<String>,
-    /// The [`crate::station::StationIdentity::digest`] of the active Station installed on this node, when pinned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub station: Option<String>,
-    /// The host Station install state, its actual active release and each running Instance's reconciliation outcome,
-    /// from a Technician that reports them. [`Self::station`] stays the digest of the verified active release.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub station_observation: Option<crate::station::StationObservation>,
+    /// The [`crate::station::StationIdentity::digest`] of the active Conn Server installed on this node, when pinned.
+    ///
+    /// Written as `conn_server` only. `station` is read too, here and as `station_observation` below: an Agent that has
+    /// not updated yet reports it, and so do the last reports of nodes that are offline.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "station")]
+    pub conn_server: Option<String>,
+    /// The host Conn Server install state, its actual active release and each running Instance's reconciliation outcome,
+    /// from a Technician that reports them. [`Self::conn_server`] stays the digest of the verified active release.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "station_observation"
+    )]
+    pub conn_server_observation: Option<crate::station::StationObservation>,
     /// The provider CLIs this machine holds and runs, from an Agent that takes them from the Hub
     /// ([`crate::provider_cli`]). `None` on an earlier Agent and on a machine that runs no provider CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,8 +448,8 @@ mod tests {
             pki: None,
             runtimes: None,
             development_mail: None,
-            station: None,
-            station_observation: None,
+            conn_server: None,
+            conn_server_observation: None,
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
@@ -737,10 +744,10 @@ mod tests {
     }
 
     #[test]
-    fn station_digest_is_optional_in_node_state() {
+    fn conn_server_digest_is_optional_in_node_state() {
         let mut s = state();
         let older = serde_json::to_value(&s).unwrap();
-        assert!(older.get("station").is_none());
+        assert!(older.get("conn_server").is_none());
         assert_eq!(serde_json::from_value::<NodeState>(older).unwrap(), s);
 
         let id = crate::station::StationIdentity {
@@ -748,10 +755,11 @@ mod tests {
             sha256: "b".repeat(64),
             bytes: 1024,
         };
-        s.station = Some(id.digest());
+        s.conn_server = Some(id.digest());
         let report = serde_json::to_value(&s).unwrap();
-        assert_eq!(report["station"], id.digest());
-        assert!(report.get("station_observation").is_none());
+        assert_eq!(report["conn_server"], id.digest());
+        assert!(report.get("station").is_none());
+        assert!(report.get("conn_server_observation").is_none());
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
 
         // An older Technician's report: `station` but no `station_observation`, `known_roles` or `capabilities`.
@@ -764,8 +772,31 @@ mod tests {
             "station": id.digest(),
         }))
         .unwrap();
-        assert_eq!(older.station.as_deref(), Some(id.digest().as_str()));
-        assert_eq!(older.station_observation, None);
+        assert_eq!(older.conn_server.as_deref(), Some(id.digest().as_str()));
+        assert_eq!(older.conn_server_observation, None);
+    }
+
+    /// An Agent that has not updated yet reports the former names: the same Conn Server, so no drift.
+    #[test]
+    fn a_report_under_the_former_names_reads_the_same() {
+        let mut s = state();
+        s.conn_server = Some("d".repeat(64));
+        s.conn_server_observation =
+            Some(serde_json::from_value(serde_json::json!({"install": "current"})).unwrap());
+        let mut report = serde_json::to_value(&s).unwrap();
+        let members = report.as_object_mut().unwrap();
+        for (present, former) in [
+            ("conn_server", "station"),
+            ("conn_server_observation", "station_observation"),
+        ] {
+            let value = members.remove(present).expect(present);
+            assert!(members.insert(former.into(), value).is_none());
+        }
+        // That Agent says so by what it does not announce.
+        members.remove("capabilities");
+        let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
+        assert!(!known.supports(crate::PRESENT_NAMES_CAPABILITY));
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
     }
 
     #[test]
@@ -775,7 +806,7 @@ mod tests {
         };
 
         let mut s = state();
-        s.station_observation = Some(StationObservation {
+        s.conn_server_observation = Some(StationObservation {
             host: None,
             provider_cli_pending: false,
             install: StationInstall::Mismatched,
@@ -798,9 +829,9 @@ mod tests {
             ]),
         });
         let mut report = serde_json::to_value(&s).unwrap();
-        assert_eq!(report["station_observation"]["install"], "mismatched");
+        assert_eq!(report["conn_server_observation"]["install"], "mismatched");
         assert_eq!(
-            report["station_observation"]["instances"]["7"],
+            report["conn_server_observation"]["instances"]["7"],
             serde_json::json!({"state": "deferred_busy", "target": "0.7.7"})
         );
         assert_eq!(
@@ -809,10 +840,10 @@ mod tests {
         );
 
         // States a newer Technician adds decode as unknown instead of failing the whole report.
-        report["station_observation"]["install"] = "quarantined".into();
-        report["station_observation"]["instances"]["7"]["state"] = "draining".into();
+        report["conn_server_observation"]["install"] = "quarantined".into();
+        report["conn_server_observation"]["instances"]["7"]["state"] = "draining".into();
         let back = serde_json::from_value::<NodeState>(report).unwrap();
-        let observation = back.station_observation.unwrap();
+        let observation = back.conn_server_observation.unwrap();
         assert_eq!(observation.install, StationInstall::Unknown);
         assert_eq!(
             observation.instances[&7].state,

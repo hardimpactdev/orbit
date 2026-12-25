@@ -133,6 +133,7 @@ sequenceDiagram
     %%> Requirements:
     %%> - a release lives in `/opt/<prefix>-hub` as `bin/orbit-hub` with `<prefix>-hub.service`, or in `/opt/<prefix>-gateway` as `bin/orbit-gateway` with `<prefix>-gateway.service`; `<prefix>` is `ORBIT_NAME_PREFIX`, `orbit` by default
     %%> - the running binary's path selects the serving layout; a staged pair or retained version selects its own, and a download installs into the serving one
+    %%> - a manual deploy or a rollback may start a Hub from before the rename, which reads receipts from the durable consumer `gateway-receipts` and cannot start while `hub-receipts` holds the work queue. The launching Hub moves the receipts back there first, and fails the release as `hub.release_prepare_failed` when it cannot
     %%> - a backup holds the database as `hub.db`. It restores from `hub.db` or `gateway.db`, and never when it holds both
     alt Preparation or journal failure
       %% outcome: prepare-failed | G | failed | hub.release_prepare_failed | Preparation failed before switching.
@@ -154,6 +155,7 @@ sequenceDiagram
         %% outcome: automatic-deploy | U | succeeded | verified | The automatically selected Hub serves after restart.
         U-->>G: Verified
         G->>D: Settle and keep the previous version
+        %%> - the Hub that serves once the release ended, the target or the one it switched back to, moves the receipts from `gateway-receipts` to `hub-receipts` when it finds them there. When that fails it keeps reading them, and its next start or release tries again
       else Unhealthy or switch failed
         %% outcome: unhealthy-switch-back | U | failed | hub.release_switched_back | The previous Hub serves again after the candidate fails health checks.
         %% outcome: swap-failed | U | failed | hub.release_swap_failed | The updater cannot complete the switch.

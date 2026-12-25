@@ -867,7 +867,7 @@ cases:
           cmd: |
             set -eu
             test "$(systemctl show -p User --value conn-server)" = station-proof
-            registration=/var/lib/orbit/agent/host-station-registration.json
+            registration=/var/lib/orbit/agent/host-conn-registration.json
             if test -e "$registration"; then
               python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["environment_id"] != open(sys.argv[2]).read().strip()' \
                 "$registration" /var/lib/station-proof/state/environment-id

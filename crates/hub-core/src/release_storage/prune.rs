@@ -56,7 +56,7 @@ pub struct PruneOptions<'a> {
     pub grace_window: Duration,
     /// Reference UTC clock (defaults to `Utc::now()`; injectable for deterministic tests).
     pub now: DateTime<Utc>,
-    /// Optional live node-state store used to trace reported `NodeState.station` digests back to
+    /// Optional live node-state store used to trace reported `NodeState.conn_server` digests back to
     /// `release_publications` rows so max-`N` S3 pruning never deletes a Linux Conn Server revision
     /// still active on any known host.
     pub node_states: Option<&'a crate::converge::NodeStates>,
@@ -112,10 +112,10 @@ pub(crate) struct ProtectedPins {
     /// Protected archive SHA-256 digests referenced by tools/nodes/operations.
     pub archive_sha256s: BTreeSet<String>,
     /// Protected [`orbit_proto::station::StationIdentity::digest`] values reported by live/known
-    /// nodes (`NodeState.station`).
+    /// nodes (`NodeState.conn_server`).
     pub station_digests: BTreeSet<String>,
     /// Host Station release IDs (a pinned release's archive SHA-256) live/known nodes report
-    /// running or reconciling against (`NodeState.station_observation`).
+    /// running or reconciling against (`NodeState.conn_server_observation`).
     pub station_releases: BTreeSet<String>,
     /// A possibly running standalone host has no known release to protect.
     pub station_unresolved: bool,
@@ -622,8 +622,8 @@ pub(crate) async fn collect_protected_pins(
         }
     }
 
-    // Node-reported Station digests (`NodeState.station`) and the host releases nodes actually run
-    // (`NodeState.station_observation`), traced back to `linux/conn-server` and `linux/station`
+    // Node-reported Station digests (`NodeState.conn_server`) and the host releases nodes actually run
+    // (`NodeState.conn_server_observation`), traced back to `linux/conn-server` and `linux/station`
     // publications during pruning so no revision active on any known host is ever deleted.
     if let Some(node_states) = options.node_states {
         pins.station_digests

@@ -71,7 +71,7 @@ cases:
       - api:
           method: POST
           path: websocket-apps
-          body: {name: gateway}
+          body: {name: hub}
           expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST

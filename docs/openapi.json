@@ -10568,7 +10568,7 @@
                     "minLength": 1,
                     "maxLength": 63,
                     "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                    "description": "Unique lowercase kebab app name (`gateway` is reserved).",
+                    "description": "Unique lowercase kebab app name (`hub` is reserved).",
                     "example": "acme-dev"
                   }
                 }

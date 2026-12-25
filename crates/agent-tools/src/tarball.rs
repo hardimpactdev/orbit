@@ -41,7 +41,7 @@ pub struct ReleaseInput {
 /// Tool that knows which one it installs.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ManifestIdentity {
-    /// The manifest entry's component, such as `technician`.
+    /// The manifest entry's component, such as `agent`.
     pub component: String,
     /// The manifest entry's platform, such as `linux-x86_64` or `darwin-arm64`.
     pub platform: String,
@@ -149,21 +149,25 @@ impl ReleaseInput {
     }
 
     /// Refuses the pin unless its manifest entry, when it names one, is the `platform` build (this host's
-    /// [`host_platform`]) of `component` (`None` for a Tool that pins any component). Nothing is downloaded first.
+    /// [`host_platform`]) of one of `components` (`None` for a Tool that pins any component). Nothing is downloaded first.
     pub(crate) fn check_manifest(
         &self,
-        component: Option<&str>,
+        components: Option<&[&str]>,
         platform: &str,
     ) -> Result<(), ToolError> {
         let Some(manifest) = &self.manifest else {
             return Ok(());
         };
-        if let Some(component) = component
-            && manifest.component != component
+        if let Some(components) = components
+            && !components.contains(&manifest.component.as_str())
         {
             return Err(ToolError::new(
                 "tool.release_component_mismatch",
-                format!("the pin is a {} build, not {component}", manifest.component),
+                format!(
+                    "the pin is a {} build, not {}",
+                    manifest.component,
+                    components.join(" or ")
+                ),
             ));
         }
         if manifest.platform != platform {

@@ -41,7 +41,7 @@ cases:
                 - sessionId: admin-current
                   subject: cli-issued-session
                   current: true
-                  client: {label: Orbit Gateway}
+                  client: {label: Orbit Hub}
             "POST /api/auth/clients/revoke":
               status: 200
               body: {ok: true}

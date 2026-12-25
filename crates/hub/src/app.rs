@@ -406,6 +406,9 @@ pub fn serve(
                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
+            laravel::task::spawn(crate::gateway_release::settle_receipts_at_start(
+                (*state).clone(),
+            ));
             operations::resume(&state).await?;
             if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
                 tracing::warn!(%error, "could not check the Macs' settings at startup");
@@ -1662,6 +1665,44 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(redirect, Some(1));
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Orbit's own WebSocket app takes the name `hub`. A Project app that has it stops the release instead of silently
+    /// leaving the registry.
+    #[test]
+    fn orbits_websocket_app_is_renamed_unless_a_project_app_has_the_name() {
+        let (dir, app) = scratch("hub-websocket-app");
+        let run = async |statement: &'static str| {
+            crate::db::sql(statement)
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+        };
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            run("DELETE FROM migrations WHERE migration = '2026_12_25_200000_hub_websocket_app'")
+                .await;
+            for name in ["gateway", "hub"] {
+                crate::db::websockets::create(name, name, name, "secret", chrono::Utc::now())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let error = migrate().await.unwrap_err().to_string();
+            assert!(error.contains("a Project app already has it"), "{error}");
+            run("DELETE FROM websocket_apps WHERE name = 'hub'").await;
+            migrate().await.unwrap();
+            let kept = crate::db::websockets::get("hub").await.unwrap().unwrap();
+            assert_eq!(kept.app_id, "gateway");
+            assert!(
+                crate::db::websockets::get("gateway")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

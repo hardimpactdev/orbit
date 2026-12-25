@@ -50,7 +50,7 @@ use orbit_proto::macos_signing::{
     MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent,
     Sha256Hex, SignHelperTarget, TargetId, is_valid_binary_filename, is_valid_bundle_identifier,
-    is_valid_release_version, is_valid_source_commit,
+    is_valid_release_version, is_valid_source_commit, same_signing_target,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -5897,7 +5897,11 @@ pub(crate) async fn check_generic_signing_fleet_ready(
         });
     }
     let known = gateway.node_states.known_roles(&signing_node);
-    if !known.apple_signing_targets.iter().any(|t| t == target_id) {
+    if !known
+        .apple_signing_targets
+        .iter()
+        .any(|t| same_signing_target(t, target_id))
+    {
         return Ok(SigningFleetReadiness::NotConfigured {
             code: error_code::POLICY_VIOLATION,
             message: format!(

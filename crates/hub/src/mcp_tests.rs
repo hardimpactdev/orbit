@@ -392,7 +392,7 @@ async fn initialize_negotiates_versions_and_describes_the_gateway(app: Applicati
     assert_eq!(reply["id"], 1);
     let result = &reply["result"];
     assert_eq!(result["protocolVersion"], "2025-06-18");
-    assert_eq!(result["serverInfo"]["name"], "Orbit Gateway");
+    assert_eq!(result["serverInfo"]["name"], "Orbit Hub");
     assert_eq!(
         result["capabilities"],
         json!({"tools": {"listChanged": false}})

@@ -270,7 +270,7 @@ async fn a_registration_posts_the_conn_server_and_records_when_its_session_ends(
             "session",
             "issue",
             "--label",
-            "Orbit Gateway",
+            "Orbit Hub",
             "--json"
         ]]
     );
@@ -657,6 +657,12 @@ async fn the_registrar_records_no_secret_and_backs_off_on_failure() {
     let host = conn_server_host(&["serve"]);
     let documents = Documents::new(ENV, Some("nick"));
 
+    // What the Agent recorded before the rename names a session under the former label. It is not read, so the Conn Server
+    // is registered again, which ends that session.
+    let former = path.with_file_name("host-station-registration.json");
+    let recorded = last(Some("2027-01-18T12:00:00Z"), "2026-12-19T00:00:00Z");
+    recorded.save(&former).unwrap();
+
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
     let mut registrar = Registrar::new(path.clone(), WG, hub_client(&fake.base));
     let script = Script::default();
@@ -670,6 +676,8 @@ async fn the_registrar_records_no_secret_and_backs_off_on_failure() {
         .await;
     assert!(matches!(result, Ok(Outcome::Registered(_))), "{result:?}");
     assert_eq!(delay, CHECK_INTERVAL);
+    assert_eq!(script.issued(), 1);
+    assert!(path.ends_with("host-conn-registration.json") && !former.exists());
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains(TOKEN), "{text}");
     assert!(!text.contains("admin_session\""), "{text}");

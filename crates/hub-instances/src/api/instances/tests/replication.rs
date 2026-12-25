@@ -717,7 +717,9 @@ async fn replica_nested_pair_requires_convergence_and_both_verifications(app: Ap
         .iter()
         .find(|r| r.kind == action::INSTANCE_CREATE)
         .unwrap();
-    assert_eq!(order.params["nested"], json!(fleet));
+    let nested: orbit_proto::nested_fleet::NestedFleet =
+        serde_json::from_value(order.params["nested"].clone()).unwrap();
+    assert_eq!(nested, fleet);
     assert_eq!(
         order.params["source"]["replica"]["identity"]["inner"],
         "a".repeat(64)

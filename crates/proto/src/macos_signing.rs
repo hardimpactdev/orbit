@@ -671,7 +671,8 @@ pub const COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBundle {
-    /// Station (`Conn Server.app`, `dev.hardimpact.conn.server`) — operable `.app` signing target.
+    /// Conn Server (`Conn Server.app`, `dev.hardimpact.conn.server`) — operable `.app` signing target.
+    #[serde(rename = "conn_server", alias = "station")]
     Station,
     /// Standalone Orbit Remote Control service.
     RemoteControl,
@@ -719,14 +720,9 @@ pub enum ApprovedHelper {
     /// main executable `conn-cef-host`, `dev.hardimpact.conn.cef-host`, hardened runtime, 0
     /// entitlements). Signed after [`Self::ConnCefHostHelper`] and [`Self::ConnCefHostRenderer`].
     ConnCefHost,
-    /// Retired Station helper retained for verifying old receipts and installing signed archives.
-    FactoryPortal,
     /// Screen helper sealed inside Orbit Remote Control.app.
     RemoteControlHelper,
 }
-
-/// Only for reading signed Station artifacts produced before the standalone service.
-pub(crate) const LEGACY_STATION_HELPERS: &[ApprovedHelper] = &[ApprovedHelper::FactoryPortal];
 
 impl ApprovedHelper {
     /// Wire snake_case identifier for this legacy built-in helper.
@@ -741,7 +737,6 @@ impl ApprovedHelper {
             Self::ConnCefHostHelper => "conn_cef_host_helper",
             Self::ConnCefHostRenderer => "conn_cef_host_renderer",
             Self::ConnCefHost => "conn_cef_host",
-            Self::FactoryPortal => "factory_portal",
             Self::RemoteControlHelper => "remote_control_helper",
         }
     }
@@ -758,7 +753,6 @@ impl ApprovedHelper {
             "conn_cef_host_helper" => Some(Self::ConnCefHostHelper),
             "conn_cef_host_renderer" => Some(Self::ConnCefHostRenderer),
             "conn_cef_host" => Some(Self::ConnCefHost),
-            "factory_portal" => Some(Self::FactoryPortal),
             "remote_control_helper" => Some(Self::RemoteControlHelper),
             _ => None,
         }
@@ -780,7 +774,6 @@ impl ApprovedHelper {
                 "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-renderer"
             }
             Self::ConnCefHost => "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-host",
-            Self::FactoryPortal => "Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
             Self::RemoteControlHelper => {
                 "Contents/Helpers/Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper"
             }
@@ -800,7 +793,6 @@ impl ApprovedHelper {
             | Self::ConnCefHostHelper
             | Self::ConnCefHostRenderer => None,
             Self::ConnCefHost => Some(COMMANDER_CEF_HOST_BUNDLE_PATH),
-            Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app"),
             Self::RemoteControlHelper => Some("Contents/Helpers/Orbit Remote Control Helper.app"),
         }
     }
@@ -820,7 +812,6 @@ impl ApprovedHelper {
             | Self::ConnCefRenderer
             | Self::ConnPanelService
             | Self::ConnCefHost
-            | Self::FactoryPortal
             | Self::RemoteControlHelper => None,
         }
     }
@@ -843,7 +834,6 @@ impl ApprovedHelper {
             Self::ConnCefRenderer | Self::ConnCefHostRenderer => "dev.hardimpact.conn.cef-renderer",
             Self::ConnPanelService => "dev.hardimpact.conn.panel-service",
             Self::ConnCefHost => "dev.hardimpact.conn.cef-host",
-            Self::FactoryPortal => "com.nckrtl.conn-screen",
             Self::RemoteControlHelper => "dev.hardimpact.orbit.remote-control.helper",
         }
     }
@@ -862,7 +852,6 @@ impl ApprovedHelper {
             | Self::ConnPanelService
             | Self::ConnCefHostHelper
             | Self::ConnCefHost
-            | Self::FactoryPortal
             | Self::RemoteControlHelper => &[],
             Self::ConnCefRenderer | Self::ConnCefHostRenderer => &[ALLOW_JIT_ENTITLEMENT],
         }
@@ -1134,11 +1123,11 @@ impl ApprovedBundle {
         Self::Orbit,
     ];
 
-    /// Wire snake_case identifier for this legacy built-in bundle.
+    /// Wire snake_case identifier for this built-in bundle.
     #[must_use]
     pub const fn wire_name(self) -> &'static str {
         match self {
-            Self::Station => "station",
+            Self::Station => "conn_server",
             Self::RemoteControl => "remote_control",
             Self::ConnGpui => "conn_gpui",
             Self::OrbitAgent => "orbit_agent",
@@ -1146,11 +1135,21 @@ impl ApprovedBundle {
         }
     }
 
-    /// Parses a legacy built-in bundle from its wire snake_case name.
+    /// The wire name before the rename. An agent that does not announce [`crate::PRESENT_NAMES_CAPABILITY`] knows no
+    /// other, and the fingerprint of a signing request keeps it, so a request already signed is recognized.
+    #[must_use]
+    pub const fn former_wire_name(self) -> &'static str {
+        match self {
+            Self::Station => "station",
+            _ => self.wire_name(),
+        }
+    }
+
+    /// Parses a built-in bundle from its wire snake_case name, present or former.
     #[must_use]
     pub fn from_wire_name(name: &str) -> Option<Self> {
         match name {
-            "station" => Some(Self::Station),
+            "conn_server" | "station" => Some(Self::Station),
             "remote_control" => Some(Self::RemoteControl),
             "conn_gpui" => Some(Self::ConnGpui),
             "orbit_agent" => Some(Self::OrbitAgent),
@@ -1436,21 +1435,6 @@ impl ApprovedBundle {
             })
     }
 
-    /// Match a previously signed artifact, including Station releases with the retired helper.
-    /// New signing orders must use [`Self::helper_layout`].
-    ///
-    /// # Errors
-    /// Rejects any unknown, mixed or duplicate layout.
-    pub fn artifact_helper_layout(
-        self,
-        helpers: &[ApprovedHelper],
-    ) -> Result<&'static [ApprovedHelper], String> {
-        if self == Self::Station && helpers == LEGACY_STATION_HELPERS {
-            return Ok(LEGACY_STATION_HELPERS);
-        }
-        self.helper_layout(helpers)
-    }
-
     /// Pairs of flat helper executables that must have identical pre-sign bytes (sourced from a
     /// single standalone `conn-web` binary before per-helper signing), across all layouts. Use
     /// [`Self::identical_presign_helper_pairs_in`] for the pairs of one layout.
@@ -1533,7 +1517,8 @@ impl ApprovedBundle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBinary {
-    /// Darwin Technician standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit.agent`).
+    /// Darwin Agent standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit.agent`).
+    #[serde(rename = "darwin_agent", alias = "darwin_technician")]
     DarwinTechnician,
 }
 
@@ -1541,19 +1526,27 @@ impl ApprovedBinary {
     /// All legacy built-in standalone binaries.
     pub const ALL: &'static [Self] = &[Self::DarwinTechnician];
 
-    /// Wire snake_case identifier for this legacy built-in standalone binary.
+    /// Wire snake_case identifier for this built-in standalone binary.
     #[must_use]
     pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::DarwinTechnician => "darwin_agent",
+        }
+    }
+
+    /// The wire name before the rename, kept as [`ApprovedBundle::former_wire_name`] is.
+    #[must_use]
+    pub const fn former_wire_name(self) -> &'static str {
         match self {
             Self::DarwinTechnician => "darwin_technician",
         }
     }
 
-    /// Parses a legacy built-in standalone binary from its wire snake_case name.
+    /// Parses a built-in standalone binary from its wire snake_case name, present or former.
     #[must_use]
     pub fn from_wire_name(name: &str) -> Option<Self> {
         match name {
-            "darwin_technician" => Some(Self::DarwinTechnician),
+            "darwin_agent" | "darwin_technician" => Some(Self::DarwinTechnician),
             _ => None,
         }
     }
@@ -1848,7 +1841,7 @@ pub struct InputArchive {
 
 /// Target `.app` bundle identifier for [`AppSignOrder`] and [`AppSignReceipt`].
 ///
-/// Serializes identically to legacy [`ApprovedBundle`] wire strings (`"station"`, `"conn_gpui"`,
+/// Serializes identically to built-in [`ApprovedBundle`] wire strings (`"conn_server"`, `"conn_gpui"`,
 /// `"orbit"`, `"orbit_agent"`, `"remote_control"`) and also accepts arbitrary validated
 /// [`TargetId`] strings configured in root-owned `apple-signing.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1952,6 +1945,19 @@ impl<'de> Deserialize<'de> for SignBundleTarget {
     }
 }
 
+/// Whether two signing target IDs name one target. A built-in target has a present and a former name, and a node's
+/// `apple-signing.toml`, its reports and a release pipeline may each use either.
+#[must_use]
+pub fn same_signing_target(a: &str, b: &str) -> bool {
+    a == b
+        || SignBundleTarget::parse(a).is_some_and(|target| {
+            target.as_builtin().is_some() && SignBundleTarget::parse(b) == Some(target)
+        })
+        || SignBinaryTarget::parse(a).is_some_and(|target| {
+            target.as_builtin().is_some() && SignBinaryTarget::parse(b) == Some(target)
+        })
+}
+
 /// Target nested helper identifier for [`AppSignOrder`] and [`AppSignReceipt`].
 ///
 /// Serializes identically to legacy [`ApprovedHelper`] wire strings and also accepts arbitrary
@@ -2041,7 +2047,7 @@ impl<'de> Deserialize<'de> for SignHelperTarget {
 /// Target standalone macOS arm64 binary identifier for [`BinarySignOrder`] and
 /// [`BinarySignReceipt`].
 ///
-/// Serializes identically to legacy [`ApprovedBinary`] wire strings (`"darwin_technician"`) and
+/// Serializes identically to legacy [`ApprovedBinary`] wire strings (`"darwin_agent"`) and
 /// also accepts arbitrary validated [`TargetId`] strings configured in root-owned
 /// `apple-signing.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2341,8 +2347,8 @@ impl AppSignReceipt {
                             .ok_or_else(|| "receipt contains non-builtin helper".to_owned())
                     })
                     .collect::<Result<_, _>>()?;
-                let requested = bundle.artifact_helper_layout(&order_helpers)?;
-                if bundle.artifact_helper_layout(&receipt_helpers)? != requested {
+                let requested = bundle.helper_layout(&order_helpers)?;
+                if bundle.helper_layout(&receipt_helpers)? != requested {
                     return Err("receipt signed_helpers do not match approved helpers".into());
                 }
                 match (
@@ -3888,13 +3894,6 @@ mod tests {
                 ApprovedHelper::ConnCefHostRenderer,
                 ApprovedHelper::ConnCefHost,
             ],
-            vec![
-                ApprovedHelper::ConnBrowserPanel,
-                ApprovedHelper::ConnDatabaseHelper,
-                ApprovedHelper::ConnCefHelper,
-                ApprovedHelper::ConnCefRenderer,
-                ApprovedHelper::FactoryPortal,
-            ],
             vec![],
             vec![
                 ApprovedHelper::ConnBrowserPanel,
@@ -3939,14 +3938,6 @@ mod tests {
                 ApprovedHelper::ConnCefHostRenderer,
                 ApprovedHelper::ConnCefHost,
             ],
-            vec![
-                ApprovedHelper::ConnBrowserPanel,
-                ApprovedHelper::ConnDatabaseHelper,
-                ApprovedHelper::ConnCefHelper,
-                ApprovedHelper::ConnCefRenderer,
-                ApprovedHelper::ConnPanelService,
-                ApprovedHelper::FactoryPortal,
-            ],
         ] {
             let order = AppSignOrder {
                 helpers: wrap_helpers(&incomplete),
@@ -3984,10 +3975,7 @@ mod tests {
         };
         assert!(dup_panel_service.validate().is_err());
         let station_panel_service = AppSignOrder {
-            helpers: wrap_helpers(&[
-                ApprovedHelper::FactoryPortal,
-                ApprovedHelper::ConnPanelService,
-            ]),
+            helpers: wrap_helpers(&[ApprovedHelper::ConnPanelService]),
             ..station_order()
         };
         assert!(station_panel_service.validate().is_err());
@@ -4110,14 +4098,14 @@ mod tests {
         let mut legacy_wire = serde_json::to_value(&receipt).unwrap();
         legacy_wire["signed_helpers"] = serde_json::json!(["factory_portal"]);
         let legacy: AppSignReceipt = serde_json::from_value(legacy_wire).unwrap();
-        legacy
-            .validate_against(&legacy_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
-            .unwrap();
-        assert!(
-            legacy
-                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
-                .is_err()
-        );
+        for order in [&legacy_order, &order] {
+            assert!(
+                legacy
+                    .validate_against(order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                    .is_err(),
+                "the retired helper is approved nowhere"
+            );
+        }
 
         // Station receipt carrying signed_cef_runtime is rejected.
         let mut bad_station_receipt = receipt;
@@ -4272,6 +4260,44 @@ mod tests {
         }
     }
 
+    /// A stored receipt, a policy file or the other side of a rolling update may still use the former names. They parse to
+    /// the same target and are written back under the present one; the retired helper is no built-in any more.
+    #[test]
+    fn former_target_names_are_read_and_never_written() {
+        for (former, present) in [
+            ("station", "conn_server"),
+            ("conn_gpui", "conn_gpui"),
+            ("orbit_agent", "orbit_agent"),
+        ] {
+            let bundle: ApprovedBundle = serde_json::from_value(json!(former)).unwrap();
+            assert_eq!(serde_json::to_value(bundle).unwrap(), json!(present));
+            assert_eq!(
+                (bundle.wire_name(), bundle.former_wire_name()),
+                (present, former)
+            );
+            let target: SignBundleTarget = serde_json::from_value(json!(former)).unwrap();
+            assert_eq!(serde_json::to_value(&target).unwrap(), json!(present));
+            assert!(same_signing_target(former, present));
+        }
+        let binary: SignBinaryTarget = serde_json::from_value(json!("darwin_technician")).unwrap();
+        assert_eq!(
+            serde_json::to_value(&binary).unwrap(),
+            json!("darwin_agent")
+        );
+        assert!(same_signing_target("darwin_technician", "darwin_agent"));
+        assert!(same_signing_target("acme-app", "acme-app"));
+        assert!(!same_signing_target("acme-app", "acme-cli"));
+        assert!(!same_signing_target("conn_server", "conn_gpui"));
+
+        let retired = SignHelperTarget::parse("factory_portal").unwrap();
+        assert_eq!(retired.as_builtin(), None);
+        let order = AppSignOrder {
+            helpers: vec![retired],
+            ..station_order()
+        };
+        assert!(order.validate().is_err());
+    }
+
     #[test]
     fn darwin_technician_policy_and_designated_requirement_match_contract() {
         assert_eq!(
@@ -4372,7 +4398,7 @@ mod tests {
         binary.validate().expect("binary order valid");
         let wire = serde_json::to_value(SignOrder::Binary(binary.clone()))
             .expect("serialize binary order");
-        assert_eq!(wire["binary"], json!("darwin_technician"));
+        assert_eq!(wire["binary"], json!("darwin_agent"));
         assert_eq!(
             wire["expected_identifier"],
             json!("dev.hardimpact.orbit.agent")

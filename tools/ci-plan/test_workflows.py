@@ -4766,7 +4766,7 @@ class StationWorkflowTests(unittest.TestCase):
         # The selector maps a Station-only change to a main-push release of the Linux Conn Server.
         import release_selection as rs
         self.assertIn(".github/workflows/conn-server-linux.yml", rs.PACKAGING)
-        self.assertEqual(rs.PACKAGING[".github/workflows/conn-server-linux.yml"][0], (rs.STATION_LINUX,))
+        self.assertEqual(rs.PACKAGING[".github/workflows/conn-server-linux.yml"][0], (rs.CONN_SERVER_LINUX,))
 
     # ---- triggers, trust and permissions -------------------------------------------------------
 
@@ -4868,7 +4868,7 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual(set(build["jobs"]), {"archive"})
         archive_job = build["jobs"]["archive"]
         upload = self.steps(archive_job)["Upload verified pair for publication"]
-        self.assertEqual(upload["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
+        self.assertEqual(upload["with"]["name"], "conn-server-linux-x86_64-attempt-${{ github.run_attempt }}")
         for value in (True, False):
             self.assertEqual(evaluate(upload["if"], {"inputs.upload": value}), value)
         self.assertEqual(self.station()["jobs"]["build"]["with"], {"upload": True})
@@ -5032,7 +5032,7 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertNotEqual(status, 0)
         # Only this attempt's artifact is downloaded and published.
         download = next(s for s in jobs["publish"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
-        self.assertEqual(download["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
+        self.assertEqual(download["with"]["name"], "conn-server-linux-x86_64-attempt-${{ github.run_attempt }}")
         upload = self.steps(jobs["publish"])["Upload the Linux Conn Server pair to builds-main"]
         self.assertIn("set -euo pipefail", upload["run"])
         self.assertIn('github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256"', upload["run"])

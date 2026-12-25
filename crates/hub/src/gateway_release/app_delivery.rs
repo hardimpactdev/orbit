@@ -43,7 +43,7 @@ use orbit_proto::{
         is_valid_public_download_host, is_valid_release_version, redact_download_url,
     },
     macos_signing::{
-        MACOS_APP_INSTALL_CAPABILITY, MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY,
+        ApprovedBundle, MACOS_APP_INSTALL_CAPABILITY, MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY,
         MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY, SignedCefRuntimeBinding,
         is_valid_bundle_identifier, is_valid_source_commit,
     },
@@ -121,12 +121,7 @@ fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
 }
 
 const fn signing_bundle_wire_for(app: ApprovedMacApp) -> &'static str {
-    match app {
-        ApprovedMacApp::Commander => "conn_gpui",
-        ApprovedMacApp::Station => "station",
-        ApprovedMacApp::Orbit => "orbit",
-        ApprovedMacApp::RemoteControl => "remote_control",
-    }
+    app.bundle().wire_name()
 }
 
 /// Single-flight coalescer ensuring at most one background reconcile loop runs at a time,
@@ -293,7 +288,11 @@ async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
         let (target_id, scope, node_selector, restart_if_running, has_delivery_config) =
             match pipeline.delivery {
                 Some(delivery) => {
-                    let target_id = delivery.target_id.as_str().to_owned();
+                    // A built-in app is known here by its ledger slug, whichever name the pipeline uses.
+                    let target_id = delivery.target_id.as_str();
+                    let target_id = ApprovedMacApp::from_slug(target_id)
+                        .map_or(target_id, |app| app.slug())
+                        .to_owned();
                     if !delivery.enabled {
                         // Allow a config row with the same target_id to disable a built-in app's delivery.
                         specs.retain(|spec| {
@@ -935,13 +934,18 @@ async fn resolve_app_metadata(
         return Some(meta);
     }
 
-    // 2. Fallback: latest succeeded `macos.app_sign` operation for this bundle at this commit.
+    // 2. Fallback: latest succeeded `macos.app_sign` operation for this bundle at this commit, also one recorded under
+    //    the bundle's former name.
+    let former_bundle = ApprovedBundle::from_wire_name(&spec.signing_bundle_wire)
+        .map_or(spec.signing_bundle_wire.as_str(), |bundle| {
+            bundle.former_wire_name()
+        });
     if let Ok(q) = db::sql(
         "SELECT params
          FROM operations
          WHERE kind = ?1
            AND status = 'succeeded'
-           AND json_extract(params, '$.bundle') IN (?2, ?3)
+           AND json_extract(params, '$.bundle') IN (?2, ?3, ?5)
            AND json_extract(params, '$.source_commit') = ?4
          ORDER BY rowid DESC
          LIMIT 1",
@@ -950,6 +954,7 @@ async fn resolve_app_metadata(
         .bind(&spec.signing_bundle_wire)
         .bind(&spec.target_id)
         .bind(&publication.revision)
+        .bind(former_bundle)
         .select_one()
         .await
         && let Ok(params_raw) = row.try_get::<String>(0)
@@ -1051,7 +1056,7 @@ fn node_matches_app_spec(
                 && known
                     .app_install_targets
                     .iter()
-                    .any(|t| t == &spec.target_id)
+                    .any(|t| ApprovedMacApp::from_slug(t) == spec.builtin)
         }
     } else {
         known.supports(MACOS_APP_INSTALL_CAPABILITY)

@@ -245,7 +245,7 @@ mod tests {
             Some("run-1".into()),
         );
         let report = doctor_report(&ctx, |_, _| Ok(Some("run-1".into())));
-        let instances = report.station_observation.unwrap().instances;
+        let instances = report.conn_server_observation.unwrap().instances;
         assert_eq!(instances[&4].state, InstanceStationState::DeferredBusy);
     }
 }

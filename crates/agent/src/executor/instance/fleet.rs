@@ -375,7 +375,7 @@ fn version_commit(text: &str) -> Option<&str> {
 
 fn runtime_commit(sh: &mut impl Inside, fleet: &NestedFleet) -> Option<String> {
     let text = sh
-        .in_guest(&fleet.gateway, 30, &["cat", RUNTIME_VERSION])
+        .in_guest(&fleet.hub, 30, &["cat", RUNTIME_VERSION])
         .unwrap_or_default();
     version_commit(&text).map(str::to_owned)
 }
@@ -476,7 +476,7 @@ fn first_word(out: &str) -> Option<String> {
 fn api_get(sh: &mut impl Inside, fleet: &NestedFleet, path: &str) -> Result<Value, String> {
     let url = format!("{}/api/v1{path}", fleet.api);
     let out = sh.in_guest(
-        &fleet.gateway,
+        &fleet.hub,
         40,
         &[
             "curl",
@@ -814,7 +814,7 @@ fn switch_agents(
     budget: &Budget,
 ) -> Result<String, ActionError> {
     let secs = budget.secs(sh, budget::AGENTS, "agent")?;
-    let mut argv = vec!["sh", "-c", SWITCH, "sh", fleet.gateway.as_str(), wanted];
+    let mut argv = vec!["sh", "-c", SWITCH, "sh", fleet.hub.as_str(), wanted];
     argv.extend(behind.iter().map(|(n, _)| *n));
     let output = sh.outer(secs, &argv).map_err(|e| unhealthy("agent", e))?;
     let fallback = sh.wall();
@@ -867,7 +867,7 @@ fn trim_agents(
     let valid =
         |id: &str| id.len() == 12 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
     for node in &fleet.nodes {
-        if node == &fleet.gateway {
+        if node == &fleet.hub {
             continue;
         }
         let prefix = format!("published {node} ");
@@ -918,7 +918,7 @@ pub fn converge(
         .into_iter()
         .filter_map(|(g, state)| (state != "Running").then_some(g))
         .collect();
-    start(sh, &fleet.gateway, &started)?;
+    start(sh, &fleet.hub, &started)?;
 
     let start_ms = lap(sh.now());
     // 2. The runtime for the commit, kept or published, and the Gateway's guest then holding and running it.
@@ -1002,7 +1002,7 @@ pub fn converge(
     let wanted = if rt.expected.is_none() && !before.agent.is_empty() {
         Some(before.agent)
     } else {
-        agent_digest(sh, &fleet.gateway)
+        agent_digest(sh, &fleet.hub)
     }
     .ok_or_else(|| {
         unhealthy(
@@ -1164,7 +1164,7 @@ pub fn converge(
 
 /// What the Gateway's guest holds and runs ([`runtime::Identity`]); empty members where a read fails.
 fn identity(sh: &mut impl Inside, fleet: &NestedFleet) -> runtime::Identity {
-    sh.in_guest(&fleet.gateway, 60, &["sh", "-c", runtime::IDENTITY])
+    sh.in_guest(&fleet.hub, 60, &["sh", "-c", runtime::IDENTITY])
         .map(|out| runtime::Identity::parse(&out))
         .unwrap_or_default()
 }
@@ -1180,7 +1180,7 @@ fn short(digest: &str) -> &str {
 
 /// The id of the runtime the inner Gateway's guest runs (`readlink /opt/orbit-runtime/current`).
 fn runtime_id(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<String, String> {
-    sh.in_guest(&fleet.gateway, 30, &["readlink", RUNTIME_CURRENT])
+    sh.in_guest(&fleet.hub, 30, &["readlink", RUNTIME_CURRENT])
         .map(|id| id.trim().to_owned())
 }
 
@@ -1192,7 +1192,7 @@ pub fn stop(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>, Ac
         .filter(|(_, s)| s == "Running")
         .map(|(g, _)| g)
         .collect();
-    stop_running(sh, &fleet.gateway, running).map_err(|e| {
+    stop_running(sh, &fleet.hub, running).map_err(|e| {
         ActionError::coded(
             "instance.container_seed_failed",
             format!("stop the inner fleet: {e}"),
@@ -1230,7 +1230,7 @@ fn stop_present(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>
             }
         }
     }
-    stop_running(sh, &fleet.gateway, running).map_err(|e| unhealthy("guests", format!("stop {e}")))
+    stop_running(sh, &fleet.hub, running).map_err(|e| unhealthy("guests", format!("stop {e}")))
 }
 
 fn stop_running(
@@ -1946,7 +1946,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     fn fleet() -> NestedFleet {
         NestedFleet {
             api: "http://10.232.2.11:8080".into(),
-            gateway: "gateway".into(),
+            hub: "gateway".into(),
             nodes: vec!["app-dev".into(), "app-prod".into()],
             inner_size: None,
             memory: None,

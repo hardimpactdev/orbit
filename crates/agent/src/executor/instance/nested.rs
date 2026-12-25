@@ -841,7 +841,7 @@ mod tests {
     fn fleet() -> NestedFleet {
         NestedFleet {
             api: "http://10.232.2.11:8080".into(),
-            gateway: "gateway".into(),
+            hub: "gateway".into(),
             nodes: vec!["app-dev".into(), "app-prod".into()],
             inner_size: Some("64GiB".into()),
             memory: None,

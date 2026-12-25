@@ -2078,7 +2078,7 @@ fi
                 name: &self.name,
             }
             .session(),
-            self.nested.as_ref().map_or("", |f| &f.gateway),
+            self.nested.as_ref().map_or("", |f| &f.hub),
             &guests.iter().map(String::as_str).collect::<Vec<_>>(),
         );
         let units = self.start_units_again(units);

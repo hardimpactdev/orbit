@@ -885,8 +885,8 @@ async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Applic
         pki: None,
         runtimes: None,
         development_mail: None,
-        station: None,
-        station_observation: None,
+        conn_server: None,
+        conn_server_observation: None,
         bridge_address: None,
         firewall: Some(orbit_proto::firewall::FirewallState {
             mode: orbit_proto::firewall::PolicyMode::Enforce,

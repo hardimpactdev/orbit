@@ -1666,7 +1666,7 @@ def run_signing_pipeline(
 
         receipt: dict[str, Any] = {
             "schema_version": RECEIPT_SCHEMA_VERSION,
-            "target": "commander-cef-runtime-darwin-arm64",
+            "target": "conn-cef-runtime-darwin-arm64",
             "cache_key": f"{policy.cef_version}-{CEF_PLATFORM}",
             "package_root_name": policy.package_root_name,
             "team_id": validated_team_id,
