@@ -1753,8 +1753,8 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
         {
             let mut gh = github.lock().unwrap();
             gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
-            gh.actions = vec![failure("macos-flake")];
-            gh.logs.insert("macos-flake", Ok("transient flake".into()));
+            gh.actions = vec![failure("lint")];
+            gh.logs.insert("lint", Ok("transient flake".into()));
         }
         // First reconcile observes red CI on the approved draft and starts a repair round.
         tick().await;
@@ -1795,7 +1795,7 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
         .unwrap();
 
         // A rerun turns CI green on the exact same HEAD.
-        github.lock().unwrap().actions = vec![("macos-flake", "completed", Some("success"))];
+        github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
         tick().await;
 
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
