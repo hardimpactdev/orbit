@@ -135,7 +135,7 @@ else
   exit 2
 fi
 cd "$server"
-/usr/bin/cp --parents --no-dereference tools/upkeep/codex-proof.mjs tools/sealed-env.mjs crates/conn-mcp/tools/mcp-client.mjs "$input"
+/usr/bin/cp --parents --no-dereference tools/upkeep/codex-proof.mjs tools/model-catalog.mjs tools/sealed-env.mjs crates/conn-mcp/tools/mcp-client.mjs "$input"
 
 # No input paths or archive bytes reach a privileged extractor. The only host
 # mounts in the new root are the null and random devices. PID 1 owns the proof.

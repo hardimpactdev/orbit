@@ -103,7 +103,7 @@ A Project that chooses the Conn Server then gets `ExecStart=/opt/orbit-agent/cur
 serve --host=0.0.0.0 --port=3773 --no-browser` in `t3.service`, and Orbit's `t3 ...` CLI calls
 become `conn-server ...`. The Orbit side of the choice is not built.
 
-**Node.** The SDK host asks for Node 24.10 or newer (`engines`); the Claude Agent SDK 0.3.321
+**Node.** The SDK host asks for Node 24.10 or newer (`engines`); the Claude Agent SDK 0.3.358
 asks for 18.14. The T3 server allows `^22.16 || ^23.11 || >=24.10` (`apps/server/package.json`),
 but its release `t3-0.1.7-linux-x64` embeds Node 26.12.1 and runs the SDK there. In Orbit the
 Conn Server runs the SDK on the runtime folder's Node 24.22.1. CI and the checks run the SDK

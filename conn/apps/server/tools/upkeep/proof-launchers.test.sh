@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise staging failures without entering the privileged sandbox.
+# Exercise staging and its failures without entering the privileged sandbox.
 set -euo pipefail
 cd "$(dirname "$0")"
 scratch=$(mktemp -d)
@@ -23,4 +23,16 @@ for provider in codex claude; do
   [[ -L $src/tools/upkeep/$provider-proof.mjs && -d $scratch/outside && ! -w $scratch/outside ]]
   [[ ! -w $src/tools && ! -w $src/tools/upkeep ]]
   echo "PASS: $provider setup failure preserved exit 2 and cleaned only its stage"
+done
+
+# The private root holds only what a launcher stages, so a proof must import nothing else.
+server=$(cd ../.. && pwd)
+for provider in codex claude; do
+  imports=$(sed -n 's/^import .* from "\(\.[^"]*\)";$/\1/p' "$provider-proof.mjs")
+  [[ -n $imports ]]
+  while read -r import; do
+    file=$(realpath --relative-to="$server" "$import")
+    grep -qE "(^| )$file( |\$)" "$provider-proof.sh" || { echo "$provider-proof.sh does not stage $file" >&2; exit 1; }
+  done <<< "$imports"
+  echo "PASS: $provider launcher stages every module its proof imports"
 done

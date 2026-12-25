@@ -1,7 +1,7 @@
 # conn-provider-claude
 
 The Claude provider for the Conn Server. It runs Claude through Anthropic's official Agent SDK
-(`@anthropic-ai/claude-agent-sdk` 0.3.321) in the SDK host (`helpers/sdk-host`, driver
+(`@anthropic-ai/claude-agent-sdk` 0.3.358) in the SDK host (`helpers/sdk-host`, driver
 `claude`). It implements `Provider` and `Session` from `conn-provider`. The SDK starts the
 `claude` CLI and speaks its protocol. This crate builds the `query()` options and maps the
 SDK's messages to events.

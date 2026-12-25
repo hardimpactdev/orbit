@@ -201,7 +201,7 @@ cases:
     timeout: 900
     covers:
       - "With a client key, AI Router forwarding writes /etc/codex/config.toml into a development Instance: the bridge forwarder as Codex's provider, authenticated by an auth.command that prints ROUTER_TOKEN (no env_key, no token in the file)"
-      - "The app-dev runtime folder gives every container the pinned Codex package: the Conn Server's PATH resolves codex to /opt/orbit-runtime/codex/0.179.0/bin/codex, with the Code Mode host codex-code-mode-host beside it"
+      - "The app-dev runtime folder gives every container the pinned Codex package: the Conn Server's PATH resolves codex to /opt/orbit-runtime/codex/0.180.0/bin/codex, with the Code Mode host codex-code-mode-host beside it"
       - "Codex in the Conn Server's environment fetches GET /v1/models?client_version=<version> through the bridge forwarder and the Gateway relay, and lists the router's catalogue entries (models[].slug)"
     summary: >-
       Configure AI Router against a stub that serves Codex's catalogue, create a development Instance, and run the
@@ -212,7 +212,7 @@ cases:
           as: cliproxy
           on: gateway
           routes:
-            "GET /v1/models?client_version=0.179.0":
+            "GET /v1/models?client_version=0.180.0":
               status: 200
               body: {"models": [{"slug": "proof-codex-model", "display_name": "Proof Codex Model", "visibility": "list", "supported_in_api": true, "priority": 1, "shell_type": "shell_command", "support_verbosity": false, "truncation_policy": {"mode": "tokens", "limit": 10000}, "supported_reasoning_levels": [{"effort": "medium", "description": "Balanced"}], "experimental_supported_tools": [], "model_messages": {"instructions_template": "You are a proof model.", "instructions_variables": null}}]}
             "GET /v1/models": {status: 200, body: {"object": "list", "data": [{"id": "proof-codex-model"}]}}
@@ -254,9 +254,9 @@ cases:
               codex debug models 2>/dev/null) || echo codex-models-failed
             printf '%s\n' "$models" | grep -o '"slug":"proof-codex-model"' | head -n 1
           contains:
-            - codex-resolved=/opt/orbit-runtime/codex/0.179.0/bin/codex
+            - codex-resolved=/opt/orbit-runtime/codex/0.180.0/bin/codex
             - code-mode-host=present
-            - codex-version=codex-cli 0.179.0
+            - codex-version=codex-cli 0.180.0
             - '"slug":"proof-codex-model"'
           lacks:
             - codex-missing
@@ -278,7 +278,7 @@ cases:
           on: gateway
           cmd: curl -s --noproxy '*' "http://127.0.0.1:${cliproxy.port}/__stub/requests"
           contains:
-            - /v1/models?client_version=0.179.0
+            - /v1/models?client_version=0.180.0
 
   - id: forwarding-binds-each-placeholder-to-its-own-container
     batch: prod-fleet
