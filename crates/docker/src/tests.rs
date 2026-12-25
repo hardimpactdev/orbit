@@ -147,6 +147,9 @@ fn healthcheck_command_overrides_docker_test_while_inheriting_image_timing() {
         command: Some(vec![
             "--listen_ip=10.44.0.3".into(),
             "--port=19102".into(),
+            "--enable_metrics=cpu,memory".into(),
+            "--store_container_labels=false".into(),
+            "--docker_only=true".into(),
         ]),
         host_network: true,
         host_inspection: Some(HostInspection::Cgroups),
@@ -162,6 +165,16 @@ fn healthcheck_command_overrides_docker_test_while_inheriting_image_timing() {
     })
     .expect("cadvisor container spec");
     let wire = serde_json::to_value(body).expect("Docker request JSON");
+    assert_eq!(
+        wire["Cmd"],
+        serde_json::json!([
+            "--listen_ip=10.44.0.3",
+            "--port=19102",
+            "--enable_metrics=cpu,memory",
+            "--store_container_labels=false",
+            "--docker_only=true"
+        ])
+    );
     assert_eq!(
         wire["Healthcheck"],
         serde_json::json!({

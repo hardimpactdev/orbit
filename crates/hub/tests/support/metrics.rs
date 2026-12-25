@@ -1643,7 +1643,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
     initial.assert_status(202);
     settled(&app, &initial.json()["data"], "metrics.exporter_enable").await;
 
-    // Rewrite the stored cAdvisor process spec to the pre-fix shape (no healthcheck_command).
+    // Rewrite the stored cAdvisor process spec to the pre-fix shape (no --docker_only=true or healthcheck_command).
     let owner = db::processes::Owner::Node(EXPORTER.into());
     let cadvisor = db::processes::list_processes(&owner, None, 10)
         .await
@@ -1651,7 +1651,20 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         .into_iter()
         .find(|p| p.name.starts_with("metrics-cadvisor-"))
         .expect("managed cadvisor process");
-    let mut legacy_spec = cadvisor.spec.clone();
+    let expected_command = json!([
+        "--listen_ip=127.0.0.1",
+        "--port=19102",
+        "--enable_metrics=cpu,memory",
+        "--store_container_labels=false",
+        "--docker_only=true",
+    ]);
+    assert_eq!(cadvisor.spec["startup"]["command"], expected_command);
+    let mut all_cgroups_spec = cadvisor.spec.clone();
+    all_cgroups_spec["startup"]["command"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|arg| arg != "--docker_only=true");
+    let mut legacy_spec = all_cgroups_spec.clone();
     legacy_spec["startup"]
         .as_object_mut()
         .unwrap()
@@ -1720,6 +1733,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         .unwrap()
         .unwrap();
     assert_eq!(after_rollback.status, "active");
+    assert_eq!(after_rollback.spec, legacy_spec);
     assert!(
         after_rollback.spec["startup"]
             .get("healthcheck_command")
@@ -1734,10 +1748,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        updated.spec["startup"]["healthcheck_command"],
-        expected_healthcheck
-    );
+    assert_eq!(updated.spec, cadvisor.spec);
 
     let runs = agent.runs();
     let recent = &runs[before..];
@@ -1749,6 +1760,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
     for run in &process_updates {
         assert_eq!(run.node, EXPORTER);
         assert_eq!(run.params["process_id"], json!(cadvisor.id));
+        assert_eq!(run.params["startup"]["command"], expected_command);
         assert_eq!(
             run.params["startup"]["healthcheck_command"],
             expected_healthcheck
@@ -1773,7 +1785,8 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         "converged cadvisor must not be recreated or updated again: {repeat_runs:?}"
     );
 
-    // Explicit docker-mode enable also reconciles a running legacy cAdvisor in-place and is idempotent.
+    // Explicit docker-mode enable also reconciles a running cAdvisor in-place, here one that lacks only
+    // --docker_only=true, and is idempotent.
     let put_docker = || {
         app.request(Method::PUT, EXPORTERS)
             .json(json!({"mode": "docker"}))
@@ -1781,7 +1794,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
     let switched = put_docker().await;
     switched.assert_status(202);
     settled(&app, &switched.json()["data"], "metrics.exporter_enable").await;
-    db::processes::set_spec(cadvisor.id, &legacy_spec, Utc::now())
+    db::processes::set_spec(cadvisor.id, &all_cgroups_spec, Utc::now())
         .await
         .unwrap();
 
@@ -1803,6 +1816,10 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
     assert_eq!(docker_updates[0].node, EXPORTER);
     assert_eq!(docker_updates[0].params["process_id"], json!(cadvisor.id));
     assert_eq!(
+        docker_updates[0].params["startup"]["command"],
+        expected_command
+    );
+    assert_eq!(
         docker_updates[0].params["startup"]["healthcheck_command"],
         expected_healthcheck
     );
@@ -1815,8 +1832,8 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
             .await
             .unwrap()
             .unwrap()
-            .spec["startup"]["healthcheck_command"],
-        expected_healthcheck
+            .spec,
+        cadvisor.spec
     );
 
     let after_docker_reconcile = agent.runs().len();
