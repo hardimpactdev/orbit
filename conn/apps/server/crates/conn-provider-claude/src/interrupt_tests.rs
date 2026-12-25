@@ -1539,7 +1539,7 @@ async fn an_unavailable_conn_server_is_reconnected_once() {
         vec![conn_provider::McpServer {
             desktop: Default::default(),
             device_tools: false,
-            name: crate::launch::T3_MCP_SERVER.into(),
+            name: crate::launch::CONN_MCP_SERVER.into(),
             url: "http://127.0.0.1:9/mcp".into(),
             headers: vec![],
         }],

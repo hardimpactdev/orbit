@@ -6,7 +6,7 @@
 //! says "not authenticated" and no API key is set), `grok inspect --json` in the workspace
 //! (4 s) for skills, and an ACP `initialize` on `grok agent stdio` (20 s) for models and slash
 //! commands. It never sends `authenticate` or `session/new`. A timeout may be lengthened
-//! with `T3CODE_GROK_PROBE_TIMEOUT_MS`, never shortened.
+//! with `CONN_GROK_PROBE_TIMEOUT_MS`, never shortened.
 //!
 //! Not ported, on purpose: `readGrokAccount` (it reads Grok's credentials file and calls
 //! xAI's billing API, which this server must never do) and the version advisory (it asks a
@@ -114,7 +114,7 @@ fn probe_timeout(default: Duration, environment: &[(String, String)]) -> Duratio
     let default_ms = u64::try_from(default.as_millis()).unwrap_or(u64::MAX);
     environment
         .iter()
-        .find(|(k, _)| k == "T3CODE_GROK_PROBE_TIMEOUT_MS")
+        .find(|(k, _)| k == "CONN_GROK_PROBE_TIMEOUT_MS")
         .and_then(|(_, v)| v.parse::<u64>().ok())
         .filter(|ms| *ms > default_ms && *ms <= 2_147_483_647)
         .map_or(default, Duration::from_millis)

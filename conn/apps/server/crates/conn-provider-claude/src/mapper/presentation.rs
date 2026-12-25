@@ -14,18 +14,9 @@ pub(crate) struct Presentation {
     pub source: Option<Value>,
 }
 
-/// T3's own `/mcp` server names (`T3_MCP_SERVER_ALIASES`). T3 shows its own tools with
-/// labels of their own (`resolveT3McpToolDefinition`), so they get no presentation here.
-const T3_SERVERS: &[&str] = &[
-    "conn",
-    "conn-direct",
-    "conn_direct",
-    "t3-code",
-    "t3_code",
-    "t3code",
-    "t3-code-direct",
-    "t3_code_direct",
-];
+/// Conn's own `/mcp` server names. Clients show Conn's tools with labels of their own, so they
+/// get no presentation here.
+const CONN_SERVERS: &[&str] = &["conn", "conn-direct", "conn_direct"];
 
 const WEB_FETCH_SNIPPET_MAX_CHARS: usize = 8_000;
 
@@ -86,7 +77,7 @@ pub(crate) fn mcp_presentation(tool_name: &str, meta: Option<&Value>) -> Present
         160,
     );
     if let (Some(server), Some(_)) = (&server, &tool)
-        && T3_SERVERS.contains(&server.to_lowercase().as_str())
+        && CONN_SERVERS.contains(&server.to_lowercase().as_str())
     {
         return Presentation::default();
     }

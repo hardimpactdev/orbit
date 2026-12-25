@@ -34,7 +34,7 @@ use crate::app::{ConnApp, register_keybindings};
 
 const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 1100.0;
-const LIGHT: &str = "t3-code-light";
+const LIGHT: &str = "conn-light";
 const THEMES: [&str; 2] = ["dark-ocean", LIGHT];
 
 fn headless() -> HeadlessAppContext {

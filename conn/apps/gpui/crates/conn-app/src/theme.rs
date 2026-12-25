@@ -35,7 +35,7 @@ mod tests {
 
     #[test]
     fn a_disabled_primary_button_keeps_a_non_transparent_primary_fill() {
-        for (theme_id, fill_alpha) in [("dark-ocean", 0.40), ("t3-code-light", 0.35)] {
+        for (theme_id, fill_alpha) in [("dark-ocean", 0.40), ("conn-light", 0.35)] {
             let tokens = tokens_of(theme_id);
             let (fill, label) = disabled_primary_colors(&tokens);
             // The fill is the primary colour itself at reduced opacity, never fully clear.
@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn a_disabled_primary_button_is_lighter_than_an_enabled_one() {
-        for theme_id in ["dark-ocean", "t3-code-light"] {
+        for theme_id in ["dark-ocean", "conn-light"] {
             let tokens = tokens_of(theme_id);
             let (fill, label) = disabled_primary(&tokens);
             assert!(fill.a < hsla(tokens.primary).a, "{theme_id}");

@@ -100,10 +100,10 @@ pub struct ClaudeConfig {
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// T3's `DEFAULT_MAX_IDLE_PIN_MS`.
 pub const DEFAULT_IDLE_MAX_HOLD: Duration = Duration::from_secs(4 * 60 * 60);
-/// The MCP server name whose tools T3 allows without asking.
-pub const T3_MCP_SERVER: &str = "conn";
+/// The MCP server name whose tools are allowed without asking.
+pub const CONN_MCP_SERVER: &str = "conn";
 /// `CLAUDE_T3_MCP_TOOL_WILDCARD`.
-pub const T3_MCP_WILDCARD: &str = "mcp__conn__*";
+pub const CONN_MCP_WILDCARD: &str = "mcp__conn__*";
 pub const REVIEW_TOOLS: [&str; 2] = [
     "mcp__conn__orbit_review_receipt",
     "mcp__conn__orbit_review_read",
@@ -111,7 +111,7 @@ pub const REVIEW_TOOLS: [&str; 2] = [
 /// `CLAUDE_READ_ONLY_ALLOWED_TOOLS`.
 pub const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
 /// `CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS`: the `conn` tools annotated read-only.
-pub const READ_ONLY_T3_MCP_TOOLS: &[&str] = &[
+pub const READ_ONLY_CONN_MCP_TOOLS: &[&str] = &[
     "mcp__conn__orchestrator_capabilities",
     "mcp__conn__list_scheduled_tasks",
     "mcp__conn__conn_background_wait",
@@ -476,20 +476,20 @@ pub fn query_policy(policy: &PolicyInput<'_>, availability: BypassAvailability) 
 /// `claudeMcpQueryOverrides`: the MCP pre-approvals added to `allowedTools`.
 pub fn mcp_allowed_tools(
     policy: &QueryPolicy,
-    t3_mcp: bool,
+    conn_mcp: bool,
     read_only: bool,
 ) -> Option<Vec<String>> {
-    if !t3_mcp {
+    if !conn_mcp {
         return policy.allowed_tools.clone();
     }
     let mut tools = policy.allowed_tools.clone().unwrap_or_default();
     let extra: Vec<String> = if read_only {
-        READ_ONLY_T3_MCP_TOOLS
+        READ_ONLY_CONN_MCP_TOOLS
             .iter()
             .map(|s| s.to_string())
             .collect()
     } else {
-        vec![T3_MCP_WILDCARD.to_string()]
+        vec![CONN_MCP_WILDCARD.to_string()]
     };
     for tool in extra {
         if !tools.contains(&tool) {
@@ -526,7 +526,7 @@ pub struct QueryInput {
     pub resume_at: Option<String>,
     pub title: Option<String>,
     /// The session has the `conn` MCP server (its servers go in by `setMcpServers`).
-    pub t3_mcp: bool,
+    pub conn_mcp: bool,
     /// That server offers the device tools: T3's device text follows the MCP text, and
     /// subagents get it at their start.
     pub device_tools: bool,
@@ -538,7 +538,7 @@ pub struct QueryInput {
 
 /// The device text when the session has the device tools (`deviceInstructions`).
 pub fn device_text<'a>(config: &'a ClaudeConfig, input: &QueryInput) -> Option<&'a str> {
-    (input.t3_mcp && input.device_tools)
+    (input.conn_mcp && input.device_tools)
         .then_some(config.device_instructions.as_deref())
         .flatten()
 }
@@ -705,7 +705,7 @@ pub fn query_options(
     }
     options.insert("env".into(), Value::Object(env));
     let mut append = config.append_system_prompt.clone().unwrap_or_default();
-    if input.t3_mcp {
+    if input.conn_mcp {
         append.push_str(config.mcp_instructions.as_deref().unwrap_or_default());
         if let Some(device) = device_text(config, input) {
             append.push('\n');
@@ -1058,7 +1058,7 @@ mod tests {
             cwd: Some("/workspace".into()),
             resume_at: None,
             title: Some("A thread".into()),
-            t3_mcp: false,
+            conn_mcp: false,
             device_tools: false,
             allowed_tools: None,
             prompt_suggestions: false,
@@ -1247,7 +1247,7 @@ mod tests {
     #[test]
     fn mcp_text_follows_t3() {
         let mut with_mcp = input(false);
-        with_mcp.t3_mcp = true;
+        with_mcp.conn_mcp = true;
         let config = ClaudeConfig {
             mcp_instructions: Some("\n\nMCP".into()),
             ..config()

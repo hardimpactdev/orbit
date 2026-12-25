@@ -6,7 +6,7 @@
 use conn_contract::TerminalAttachStreamEvent as Event;
 
 /// Random per-run tokens keep script output from spoofing completion.
-const SENTINEL_PREFIX: &str = "__T3_SETUP_DONE__";
+const SENTINEL_PREFIX: &str = "__CONN_SETUP_DONE__";
 /// Canonical TTY input (before a line editor reads) caps a line below 1 KiB on Linux.
 const POSIX_MAX_LINE_BYTES: usize = 1_023;
 const POSIX_APPEND: &str = "__t3_command=\"$__t3_command\"";

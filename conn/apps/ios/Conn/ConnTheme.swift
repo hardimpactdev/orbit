@@ -4,12 +4,12 @@ struct ConnTheme: Sendable, Equatable {
     let themeId: String
     let tokens: FfiThemeTokens
 
-    static func resolve(for colorScheme: ColorScheme, preferredDark: String = "dark-ocean", preferredLight: String = "t3-code-light") -> ConnTheme {
+    static func resolve(for colorScheme: ColorScheme, preferredDark: String = "dark-ocean", preferredLight: String = "conn-light") -> ConnTheme {
         let id = colorScheme == .dark ? preferredDark : preferredLight
         if let tokens = themeTokens(themeId: id) {
             return ConnTheme(themeId: id, tokens: tokens)
         }
-        if let fallback = themeTokens(themeId: colorScheme == .dark ? "dark-ocean" : "t3-code-light") {
+        if let fallback = themeTokens(themeId: colorScheme == .dark ? "dark-ocean" : "conn-light") {
             return ConnTheme(themeId: id, tokens: fallback)
         }
         fatalError("Built-in Conn theme tokens unavailable")

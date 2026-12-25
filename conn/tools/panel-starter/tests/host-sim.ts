@@ -18,7 +18,7 @@ export function hostToolCallJs(
 (${JSON.stringify(tool)}, ${JSON.stringify(args)}, ${JSON.stringify(invokeKey)}, ${JSON.stringify(expectedOrigin)})`;
 }
 
-/** The T3 Code Light payload shape `theme_payload` produces (values abbreviated). */
+/** The Conn Light payload shape `theme_payload` produces (values abbreviated). */
 export const LIGHT_THEME = {
   appearance: "light",
   vars: {

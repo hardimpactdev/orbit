@@ -2,23 +2,23 @@ import darkOcean from "../../../../../crates/conn-theme/themes/dark-ocean.json";
 import darkMono from "../../../../../crates/conn-theme/themes/dark-mono.json";
 import {
   BUILT_IN_THEMES,
-  T3_CODE_LIGHT_THEME_COLORS,
-  T3_CODE_DARK_THEME_COLORS,
+  CONN_LIGHT_THEME_COLORS,
+  CONN_DARK_THEME_COLORS,
 } from "../../../lab-shared/themePalettes";
 export const themes = [
   { id: "dark-mono", ...darkMono },
   { id: "dark-ocean", ...darkOcean },
   {
-    id: "t3-code-light",
-    name: "T3 Code Light",
+    id: "conn-light",
+    name: "Conn Light",
     appearance: "light",
-    colors: T3_CODE_LIGHT_THEME_COLORS,
+    colors: CONN_LIGHT_THEME_COLORS,
   },
   {
-    id: "t3-code-dark",
-    name: "T3 Code Dark",
+    id: "conn-dark",
+    name: "Conn Dark",
     appearance: "dark",
-    colors: T3_CODE_DARK_THEME_COLORS,
+    colors: CONN_DARK_THEME_COLORS,
   },
   ...BUILT_IN_THEMES.flatMap((t) => [
     { id: t.id, name: t.label, appearance: t.appearance, colors: t.colors },

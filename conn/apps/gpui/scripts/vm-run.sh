@@ -3,7 +3,7 @@
 # conn-app with automation, bundles it, and opens it against the VM's disposable
 # conn-server at a fixed window frame for side-by-side captures with real Conn.
 #
-#   scripts/vm-run.sh [theme]      # default theme t3-code-light
+#   scripts/vm-run.sh [theme]      # default theme conn-light
 #   scripts/vm-run.sh stop
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -24,7 +24,7 @@ if [[ "${1:-}" == "stop" ]]; then
   exit 0
 fi
 
-THEME="${1:-t3-code-light}"
+THEME="${1:-conn-light}"
 stop
 (cd "$ROOT/../.." && cargo build -p conn-browser-panel 2>&1 | tail -1)
 (cd "$ROOT" && cargo build -p conn-app --features automation 2>&1 | tail -1)

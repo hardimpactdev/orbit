@@ -535,7 +535,7 @@ pub fn acp_mcp_call(args: &[String]) -> i32 {
     let mut client = McpClient::new(origin, "");
     client.authorization = authorization;
     let result = client
-        .initialize("t3-code-acp-cli")
+        .initialize("conn-acp-cli")
         .and_then(|()| client.request("tools/call", json!({"name":tool, "arguments":arguments})));
     client.terminate();
     let Some(token) = client.authorization.split_ascii_whitespace().nth(1) else {

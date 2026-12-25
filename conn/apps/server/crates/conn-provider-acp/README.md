@@ -53,7 +53,7 @@ write is built from `ordered::J`, which keeps T3's key order.
   from 2^30 counting up, as T3's Effect RPC client writes them; the trace ids are random per
   request on both sides. Replies to agent requests: `{"jsonrpc","id","result"}`.
 - **Handshake:** `initialize` (protocol 2, the negotiating v2+v1 shape, `clientInfo`
-  `t3-code` `0.0.0`, Grok's `_meta.clientType: extension`), then `session/new` with `cwd` and
+  `conn` `0.0.0`, Grok's `_meta.clientType: extension`), then `session/new` with `cwd` and
   `mcpServers`, then `session/set_model` when the selection names another model than the
   session's or an effort was chosen (`_meta.reasoningEffort`). Unlike T3, a refusal fails the
   turn with Grok's own words; the switch is not sent again without the effort.
@@ -146,9 +146,9 @@ debounced 200 ms, as T3's `ws.ts`). The periodic probe follows T3's managed prov
   instance's entries, `MISE_OFFLINE=1` and `GROK_DISABLE_AUTOUPDATER=1`, stdin an open pipe:
   `grok --version` (10 s), `grok models` (10 s; once more after "not authenticated" when no
   `XAI_API_KEY` is set), `grok inspect --json` in the server's workspace (4 s, skills), and
-  `grok agent stdio` with one `initialize` as client `t3-code-provider-probe` without the
+  `grok agent stdio` with one `initialize` as client `conn-provider-probe` without the
   elicitation capability (20 s, models and slash commands), ended with SIGKILL to its group.
-  A timeout sends SIGTERM to the group and SIGKILL after 1 s. `T3CODE_GROK_PROBE_TIMEOUT_MS`
+  A timeout sends SIGTERM to the group and SIGKILL after 1 s. `CONN_GROK_PROBE_TIMEOUT_MS`
   only lengthens a timeout.
 - **Results:** a missing executable: installed `false`, "Grok CLI (`grok`) is not installed or
   not on PATH."; any other spawn failure: "Failed to execute Grok CLI health check."; a hang:
@@ -345,7 +345,7 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   unreadable, no conversation in that app-data folder is pruned or removed on its own; one linked,
   unreadable or contradictory entry in a list defers only the conversations it ties together. Without a turn store (`CONN_TURN_STORE=0`) only
   deleted threads and the logs are swept.
-- **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; unlike T3, no version is
+- **Wire:** `initialize` as client `conn` with `fs.readTextFile`; unlike T3, no version is
   refused here, so an old agent's own error reaches the user; `authenticate` with the configured
   method before `session/new`; `session/new` with `additionalDirectories: [attachments]` and the
   pull request linking text as `_meta.antigravity.systemPrompt.append` when the agent offers it

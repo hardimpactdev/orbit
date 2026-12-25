@@ -1238,7 +1238,7 @@ pub(crate) fn conn_mcp_call(tool: &ToolState) -> Option<(String, Value)> {
                 .unwrap_or(title);
             (name.to_owned(), arguments("arguments"))
         };
-    let resolved = conn_provider::tool_output::resolve_t3_mcp_tool_id(&name)?.to_owned();
+    let resolved = conn_provider::tool_output::resolve_conn_mcp_tool_id(&name)?.to_owned();
     let input = input.or(raw_input).cloned().unwrap_or_else(|| json!({}));
     Some((resolved, input))
 }

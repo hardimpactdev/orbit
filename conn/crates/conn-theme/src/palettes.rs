@@ -6,9 +6,9 @@ use serde::Deserialize;
 
 use crate::color::parse_color;
 use crate::palette_data::{
-    EMBER_DARK_ROLES, EMBER_LIGHT_ROLES, GROVE_DARK_ROLES, GROVE_LIGHT_ROLES, IRIS_DARK_ROLES,
-    IRIS_LIGHT_ROLES, OCEAN_DARK_ROLES, OCEAN_LIGHT_ROLES, T3_CHAT_DARK_ROLES, T3_CHAT_LIGHT_ROLES,
-    T3_CODE_DARK_ROLES, T3_CODE_LIGHT_ROLES,
+    CONN_DARK_ROLES, CONN_LIGHT_ROLES, EMBER_DARK_ROLES, EMBER_LIGHT_ROLES, GROVE_DARK_ROLES,
+    GROVE_LIGHT_ROLES, IRIS_DARK_ROLES, IRIS_LIGHT_ROLES, OCEAN_DARK_ROLES, OCEAN_LIGHT_ROLES,
+    T3_CHAT_DARK_ROLES, T3_CHAT_LIGHT_ROLES,
 };
 use crate::{Appearance, Rgba, ThemeDefinition, ThemeError};
 
@@ -116,7 +116,7 @@ pub(crate) fn default_roles_for_appearance(appearance: Appearance) -> BTreeMap<S
     parse_static_roles(table)
 }
 
-/// Every built-in theme: Dark Mono (Nick's default dark), Dark Ocean, T3 Code Light, then the rest.
+/// Every built-in theme: Dark Mono (Nick's default dark), Dark Ocean, Conn Light, then the rest.
 #[must_use]
 pub fn builtin_themes() -> Vec<ThemeDefinition> {
     let mut themes = Vec::with_capacity(14);
@@ -130,17 +130,12 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
 
     let static_themes: &[(&str, &str, Appearance, &[(&str, &str)])] = &[
         (
-            "t3-code-light",
-            "T3 Code Light",
+            "conn-light",
+            "Conn Light",
             Appearance::Light,
-            T3_CODE_LIGHT_ROLES,
+            CONN_LIGHT_ROLES,
         ),
-        (
-            "t3-code-dark",
-            "T3 Code Dark",
-            Appearance::Dark,
-            T3_CODE_DARK_ROLES,
-        ),
+        ("conn-dark", "Conn Dark", Appearance::Dark, CONN_DARK_ROLES),
         ("t3-chat", "T3 Chat", Appearance::Light, T3_CHAT_LIGHT_ROLES),
         (
             "t3-chat-dark",

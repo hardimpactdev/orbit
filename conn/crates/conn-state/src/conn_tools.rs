@@ -2,8 +2,8 @@
 //!
 //! Providers spell a tool call many ways: `mcp__conn__conn_thread_send` (Claude),
 //! `conn.conn_thread_send` or `conn:conn_thread_send` (Codex, ACP), `conn-<thread>_conn_thread_send`
-//! (OpenCode) or the bare tool name. Threads recorded before PR #223 used the server `t3-code` and
-//! `t3_*` tool names; those still resolve. The table mirrors `T3_MCP_TOOLS` in web's
+//! (OpenCode) or the bare tool name. `/mcp` still takes a tool's older `t3_*` name, so those resolve
+//! too. The table mirrors `T3_MCP_TOOLS` in web's
 //! `packages/shared/src/t3McpToolPresentation.ts`: the label is web's `displayName`.
 
 use std::borrow::Cow;
@@ -301,18 +301,9 @@ const TOOLS: &[(&str, ConnToolIcon, &str)] = &[
     ),
 ];
 
-/// Servers Conn's agent MCP tools are registered under. `t3-code` is the name before the
-/// rename (PR #223); Codex adds `-direct` for tools kept out of Code Mode.
-const SERVERS: &[&str] = &[
-    "conn",
-    "conn-direct",
-    "conn_direct",
-    "t3-code",
-    "t3_code",
-    "t3code",
-    "t3-code-direct",
-    "t3_code_direct",
-];
+/// Servers Conn's agent MCP tools are registered under. Codex adds `-direct` for tools kept out
+/// of Code Mode.
+const SERVERS: &[&str] = &["conn", "conn-direct", "conn_direct"];
 
 fn is_conn_server(server: &str) -> bool {
     SERVERS.iter().any(|s| s.eq_ignore_ascii_case(server))
@@ -465,7 +456,7 @@ pub fn conn_tool_presentation(title: &str) -> Option<ConnToolPresentation> {
     }
 
     // `mcp_conn_conn_thread_read`: some providers join server and tool with a single underscore,
-    // and turn the `-` of `t3-code` into `_`. `mcp_call` and `mcp_connect` are Conn tools too, so
+    // and turn the `-` of `conn-direct` into `_`. `mcp_call` and `mcp_connect` are Conn tools too, so
     // a miss here falls through to the bare-name check below.
     if let Some(tool) = single_underscore_tool(label) {
         return Some(presentation(tool));
@@ -481,7 +472,7 @@ pub fn conn_tool_presentation(title: &str) -> Option<ConnToolPresentation> {
     }
 
     // OpenCode prefixes the tool with its server and thread: `conn-<thread>_<tool>`.
-    if has_prefix(label, "conn-") || has_prefix(label, "t3-code-") {
+    if has_prefix(label, "conn-") {
         return label
             .match_indices('_')
             .map(|(index, _)| &label[index + 1..])
@@ -601,23 +592,19 @@ mod tests {
                 format!("Mcp__conn__{name}"),
                 format!("MCP__CONN__{name}"),
                 format!("mcp__conn-direct__{name}"),
-                format!("mcp__t3-code__{name}"),
                 format!("conn.{name}"),
                 format!("conn:{name}"),
                 format!("conn/{name}"),
                 format!("conn · {name}"),
                 format!("conn-direct.{name}"),
-                format!("t3-code.{name}"),
                 format!("conn-my_thread_{name}"),
-                format!("t3-code-abc_{name}"),
                 format!("mcp__conn__{name} completed"),
                 format!("mcp__conn__{name} complete"),
                 (*name).to_owned(),
             ];
             if let Some(legacy) = legacy {
-                titles.push(format!("mcp__t3-code__{legacy}"));
                 titles.push(format!("mcp__conn__{legacy}"));
-                titles.push(format!("t3-code.{legacy}"));
+                titles.push(format!("conn.{legacy}"));
                 titles.push(legacy);
             }
             for title in titles {
@@ -792,17 +779,13 @@ mod tests {
                 "Fill a saved login",
                 Credential,
             ),
-            // Before the rename.
+            // The tools' older names.
             (
-                "mcp__t3-code__t3_thread_send",
+                "mcp__conn__t3_thread_send",
                 "Send to a Conn thread",
                 ConnMark,
             ),
-            (
-                "mcp__t3-code__t3_preview_list",
-                "List preview tabs",
-                Browser,
-            ),
+            ("mcp__conn__t3_preview_list", "List preview tabs", Browser),
             ("t3_thread_list", "List Conn threads", ConnMark),
             // Other providers.
             ("conn.conn_thread_read", "Read a Conn thread", ConnMark),
@@ -811,12 +794,8 @@ mod tests {
                 "Merge a pull request",
                 PullRequest,
             ),
-            (
-                "t3-code:device_list",
-                "List simulators and emulators",
-                Device,
-            ),
-            ("t3-code · t3_thread_list", "List Conn threads", ConnMark),
+            ("conn:device_list", "List simulators and emulators", Device),
+            ("conn · t3_thread_list", "List Conn threads", ConnMark),
             ("conn_thread_send", "Send to a Conn thread", ConnMark),
             ("pull_request_read", "Read a pull request", PullRequest),
         ];
@@ -832,7 +811,7 @@ mod tests {
             ("Brand new tool".to_owned(), ConnMark)
         );
         assert_eq!(
-            resolved("mcp__t3-code__t3_shiny_thing"),
+            resolved("mcp__conn__t3_shiny_thing"),
             ("Shiny thing".to_owned(), ConnMark)
         );
         assert_eq!(
@@ -854,6 +833,11 @@ mod tests {
         for title in [
             "mcp__github__create_issue",
             "mcp__other__t3_thread_send",
+            // The server's retired name.
+            "mcp__t3-code__conn_thread_send",
+            "t3-code.conn_thread_send",
+            "t3-code-abc_conn_thread_send",
+            "mcp_t3_code_conn_thread_send",
             "mcp__conn__",
             "mcp__conn",
             "other.conn_thread_send",
@@ -904,7 +888,7 @@ mod tests {
                 "Open a pull request",
                 PullRequest,
             ),
-            ("mcp_t3_code_t3_thread_list", "List Conn threads", ConnMark),
+            ("mcp_conn_t3_thread_list", "List Conn threads", ConnMark),
             (
                 "mcp_conn_direct_preview_open",
                 "Open a page in the preview browser",

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Map, Value};
 
-use crate::tool_output::resolve_t3_mcp_tool_id;
+use crate::tool_output::resolve_conn_mcp_tool_id;
 
 /// `MAX_KEPT_TOOL_RESULTS`.
 pub const MAX_KEPT_PER_THREAD: usize = 64;
@@ -129,7 +129,7 @@ impl State {
 pub struct McpToolResults(Arc<Mutex<State>>);
 
 fn canonical(tool_name: &str) -> &str {
-    resolve_t3_mcp_tool_id(tool_name).unwrap_or(tool_name)
+    resolve_conn_mcp_tool_id(tool_name).unwrap_or(tool_name)
 }
 
 impl McpToolResults {

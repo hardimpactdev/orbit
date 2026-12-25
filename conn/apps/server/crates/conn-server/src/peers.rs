@@ -772,7 +772,7 @@ impl PeerLinks {
                     token,
                     &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
                         "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                        "clientInfo": {"name": "t3code-peer", "version": "1"},
+                        "clientInfo": {"name": "conn-peer", "version": "1"},
                     }}),
                     std::slice::from_ref(limit),
                 )

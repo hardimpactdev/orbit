@@ -310,8 +310,8 @@ mod tests {
             "bold red uses bright red"
         );
 
-        let Some(light) = theme_by_id("t3-code-light") else {
-            panic!("t3-code-light theme must exist");
+        let Some(light) = theme_by_id("conn-light") else {
+            panic!("conn-light theme must exist");
         };
         let light_palette = TerminalPalette::from_tokens(&Tokens::derive(&light));
         assert_ne!(

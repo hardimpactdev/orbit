@@ -27,7 +27,7 @@ fn render_pngs(dir: &Path) {
         std::sync::Arc::new(crate::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
-    for (theme_id, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         for (case, x, y) in CASES {
             let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
             let tokens = Tokens::derive(&theme);

@@ -697,7 +697,7 @@ mod tests {
             std::sync::Arc::new(conn_assets::superhero::AppAssets),
             gpui_kit::platform::current_headless_renderer,
         );
-        for (theme_id, look) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+        for (theme_id, look) in [("dark-ocean", "dark"), ("conn-light", "light")] {
             let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
             let tokens = conn_theme::Tokens::derive(&theme);
             for (name, key) in [("history", "shots-history"), ("empty", "shots-empty")] {

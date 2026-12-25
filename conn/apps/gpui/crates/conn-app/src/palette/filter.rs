@@ -415,8 +415,8 @@ mod tests {
                     swatch_accent: Rgba::hex(0x253f63),
                 },
                 PaletteTheme {
-                    id: "t3-code-light".into(),
-                    name: "T3 Code Light".into(),
+                    id: "conn-light".into(),
+                    name: "Conn Light".into(),
                     appearance: Appearance::Light,
                     is_current: false,
                     swatch_bg: Rgba::hex(0xfcfcfc),

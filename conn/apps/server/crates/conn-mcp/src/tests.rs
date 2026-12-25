@@ -1719,7 +1719,7 @@ async fn brief_proposal_tool_checks_and_returns_without_writing() {
             json!({"name": BRIEF_PROPOSAL_TOOL, "arguments": brief_proposal_args(2)}),
         )
         .await;
-    let compact = conn_contract::tool_output::compact_t3_mcp_tool_output(
+    let compact = conn_contract::tool_output::compact_conn_mcp_tool_output(
         "mcp__conn__propose_orbit_task_brief",
         &reply["result"],
     )

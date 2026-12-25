@@ -1762,7 +1762,7 @@ mod tests {
 
     #[test]
     fn the_light_tray_is_filled_and_slightly_darker_than_the_composer() {
-        let tokens = tokens_for("t3-code-light");
+        let tokens = tokens_for("conn-light");
         assert_eq!(tokens.appearance, Appearance::Light);
         let (fill, composer, page) = (tray_fill(&tokens), composer_fill(&tokens), page(&tokens));
         assert!(gap(fill, page) > 0.01, "fill {fill:?} is the page {page:?}");
@@ -1796,7 +1796,7 @@ mod tests {
     #[test]
     fn a_hovered_row_is_the_composer_plus_some_foreground_and_clearly_lighter_than_the_tray() {
         // Nick, 2026-12-06: composer fill plus 8% foreground in dark, 6% in light.
-        for (theme_id, lift) in [("dark-ocean", 0.08_f32), ("t3-code-light", 0.06)] {
+        for (theme_id, lift) in [("dark-ocean", 0.08_f32), ("conn-light", 0.06)] {
             let tokens = tokens_for(theme_id);
             let (composer, fg) = (composer_fill(&tokens), tokens.foreground);
             let row = row_hover_fill(&tokens);
@@ -1828,7 +1828,7 @@ mod tests {
     fn a_hovered_button_is_the_composer_plus_more_foreground_than_its_row() {
         // Nick, 2026-12-06: composer fill plus 14% foreground in dark, 12% in light, so the
         // button reads raised on its hovered row.
-        for (theme_id, lift) in [("dark-ocean", 0.14_f32), ("t3-code-light", 0.12)] {
+        for (theme_id, lift) in [("dark-ocean", 0.14_f32), ("conn-light", 0.12)] {
             let tokens = tokens_for(theme_id);
             let (composer, fg) = (composer_fill(&tokens), tokens.foreground);
             let button = button_hover_fill(&tokens);
@@ -1855,7 +1855,7 @@ mod tests {
             button > row + 4.0 / 255.0,
             "dark: button hover {button} is not lighter than the row hover {row}"
         );
-        let tokens = tokens_for("t3-code-light");
+        let tokens = tokens_for("conn-light");
         let (row, button) = (
             luma(row_hover_fill(&tokens)),
             luma(button_hover_fill(&tokens)),

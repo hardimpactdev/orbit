@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use conn_provider::McpToolResults;
 use conn_provider::mcp_results::hash_tool_input;
-use conn_provider::tool_output::{compact_dynamic_tool_output, compact_t3_mcp_tool_output};
+use conn_provider::tool_output::{compact_conn_mcp_tool_output, compact_dynamic_tool_output};
 use serde_json::{Map, Value, json};
 
 use crate::tools::{self, ToolState};
@@ -101,7 +101,7 @@ impl TurnRecovery {
         let reported = |output: &Option<Value>| -> Option<Map<String, Value>> {
             output
                 .as_ref()
-                .and_then(|o| compact_t3_mcp_tool_output(&resolved, o))
+                .and_then(|o| compact_conn_mcp_tool_output(&resolved, o))
         };
         if status == "completed" && is_error {
             let envelope = error_envelope(output.take(), raw_result);

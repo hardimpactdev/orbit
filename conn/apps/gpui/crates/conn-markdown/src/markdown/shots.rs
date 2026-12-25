@@ -150,7 +150,7 @@ fn render_markdown_preview_screenshots() {
         ("code", CODE_CLOSE_UP, 640.0, 340.0),
         ("table", TABLE_CLOSE_UP, 640.0, 150.0),
     ];
-    for (theme_id, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
         let tokens = Tokens::derive(&theme);
         for (name, markdown, width, height) in shots {

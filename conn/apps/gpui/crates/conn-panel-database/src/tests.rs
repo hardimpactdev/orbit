@@ -973,7 +973,7 @@ fn render_design_screenshots() {
         std::sync::Arc::new(conn_assets::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
-    for (theme, label) in [("dark-ocean", "dark-ocean"), ("t3-code-light", "light")] {
+    for (theme, label) in [("dark-ocean", "dark-ocean"), ("conn-light", "light")] {
         let tokens = tokens_for(theme);
         let (window, panel) = ctx.update(|cx| {
             gpui_kit::init(cx);
@@ -1085,7 +1085,7 @@ fn render_connection_menu_screenshots() {
         std::sync::Arc::new(conn_assets::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
-    for (theme, label) in [("dark-ocean", "dark-ocean"), ("t3-code-light", "light")] {
+    for (theme, label) in [("dark-ocean", "dark-ocean"), ("conn-light", "light")] {
         let tokens = tokens_for(theme);
         let (window, panel) = ctx.update(|cx| {
             gpui_kit::init(cx);
@@ -1295,7 +1295,7 @@ fn render_lab_parity_screenshots() {
         std::sync::Arc::new(conn_assets::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
-    for (theme, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let tokens = tokens_for(theme);
         let (window, frame) = ctx.update(|cx| {
             gpui_kit::init(cx);

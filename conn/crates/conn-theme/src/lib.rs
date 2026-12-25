@@ -98,7 +98,7 @@ pub struct ThemeDefinition {
     pub roles: BTreeMap<String, Rgba>,
 }
 
-/// A built-in theme by id (`dark-mono`, `dark-ocean`, `t3-code-light`, `t3-code-dark`, ...).
+/// A built-in theme by id (`dark-mono`, `dark-ocean`, `conn-light`, `conn-dark`, ...).
 #[must_use]
 pub fn theme_by_id(id: &str) -> Option<ThemeDefinition> {
     builtin_themes().into_iter().find(|t| t.id == id)
@@ -367,7 +367,7 @@ mod tests {
         );
         assert_eq!(themes[0].id, "dark-mono", "Dark Mono must be first");
         assert_eq!(themes[1].id, "dark-ocean", "Dark Ocean second");
-        assert_eq!(themes[2].id, "t3-code-light", "T3 Code Light third");
+        assert_eq!(themes[2].id, "conn-light", "Conn Light third");
 
         for theme in &themes {
             let tokens = Tokens::derive(theme);
@@ -519,87 +519,77 @@ mod tests {
     }
 
     #[test]
-    fn golden_t3_code_dark_tokens() {
-        let Some(theme) = theme_by_id("t3-code-dark") else {
-            panic!("t3-code-dark theme must exist");
+    fn golden_conn_dark_tokens() {
+        let Some(theme) = theme_by_id("conn-dark") else {
+            panic!("conn-dark theme must exist");
         };
         let t = Tokens::derive(&theme);
-        assert_eq!(t.appearance, Appearance::Dark, "t3-code-dark appearance");
-        assert_rgba_near(t.sidebar, "#111111", 1.0, "t3-code-dark.sidebar");
-        assert_rgba_near(t.shell_card, "#111111", 1.0, "t3-code-dark.shell_card");
-        assert_rgba_near(t.shell_fill, "#202020", 0.60, "t3-code-dark.shell_fill");
+        assert_eq!(t.appearance, Appearance::Dark, "conn-dark appearance");
+        assert_rgba_near(t.sidebar, "#111111", 1.0, "conn-dark.sidebar");
+        assert_rgba_near(t.shell_card, "#111111", 1.0, "conn-dark.shell_card");
+        assert_rgba_near(t.shell_fill, "#202020", 0.60, "conn-dark.shell_fill");
         assert_rgba_near(
             t.shell_inner_fill,
             "#111111",
             0.76,
-            "t3-code-dark.shell_inner_fill",
+            "conn-dark.shell_inner_fill",
         );
     }
 
     #[test]
-    fn golden_t3_code_light_tokens() {
+    fn golden_conn_light_tokens() {
         // Expected hex+alpha values computed independently in Python using the CSS Color 4/5
-        // formulas applied to `T3_CODE_LIGHT_THEME_COLORS` and `index.css` (`html.electron-macos`).
-        let Some(theme) = theme_by_id("t3-code-light") else {
-            panic!("t3-code-light theme must exist");
+        // formulas applied to `CONN_LIGHT_THEME_COLORS` and `index.css` (`html.electron-macos`).
+        let Some(theme) = theme_by_id("conn-light") else {
+            panic!("conn-light theme must exist");
         };
         let t = Tokens::derive(&theme);
-        assert_eq!(t.appearance, Appearance::Light, "t3-code-light appearance");
+        assert_eq!(t.appearance, Appearance::Light, "conn-light appearance");
 
-        assert_rgba_near(t.background, "#fcfcfc", 1.0, "t3-code-light.background");
-        assert_rgba_near(t.foreground, "#27272a", 1.0, "t3-code-light.foreground");
-        assert_rgba_near(t.sidebar, "#fafafa", 1.0, "t3-code-light.sidebar");
-        assert_rgba_near(t.shell_fill, "#fafafa", 0.60, "t3-code-light.shell_fill");
-        assert_rgba_near(t.shell_card, "#fbfbfb", 1.0, "t3-code-light.shell_card");
+        assert_rgba_near(t.background, "#fcfcfc", 1.0, "conn-light.background");
+        assert_rgba_near(t.foreground, "#27272a", 1.0, "conn-light.foreground");
+        assert_rgba_near(t.sidebar, "#fafafa", 1.0, "conn-light.sidebar");
+        assert_rgba_near(t.shell_fill, "#fafafa", 0.60, "conn-light.shell_fill");
+        assert_rgba_near(t.shell_card, "#fbfbfb", 1.0, "conn-light.shell_card");
         assert_rgba_near(
             t.shell_inner_fill,
             "#fbfbfb",
             0.76,
-            "t3-code-light.shell_inner_fill",
+            "conn-light.shell_inner_fill",
         );
-        assert_rgba_near(
-            t.shell_divider,
-            "#e2e2e3",
-            1.0,
-            "t3-code-light.shell_divider",
-        );
+        assert_rgba_near(t.shell_divider, "#e2e2e3", 1.0, "conn-light.shell_divider");
         assert_rgba_near(
             t.shell_divider_header,
             "#d4d4d5",
             1.0,
-            "t3-code-light.shell_divider_header",
+            "conn-light.shell_divider_header",
         );
-        assert_rgba_near(
-            t.shell_control,
-            "#fafafa",
-            1.0,
-            "t3-code-light.shell_control",
-        );
-        assert_rgba_near(t.shell_field, "#fafafa", 0.40, "t3-code-light.shell_field");
-        assert_rgba_near(t.switch_on, "#2145a1", 1.0, "t3-code-light.switch_on");
+        assert_rgba_near(t.shell_control, "#fafafa", 1.0, "conn-light.shell_control");
+        assert_rgba_near(t.shell_field, "#fafafa", 0.40, "conn-light.shell_field");
+        assert_rgba_near(t.switch_on, "#2145a1", 1.0, "conn-light.switch_on");
         assert_rgba_near(
             t.shell_inner_border,
             "#000000",
             0.08,
-            "t3-code-light.shell_inner_border",
+            "conn-light.shell_inner_border",
         );
         assert_rgba_near(
             t.sidebar_row_hover,
             "#000000",
             0.03,
-            "t3-code-light.sidebar_row_hover",
+            "conn-light.sidebar_row_hover",
         );
         assert_rgba_near(
             t.sidebar_row_selected,
             "#000000",
             0.05,
-            "t3-code-light.sidebar_row_selected",
+            "conn-light.sidebar_row_selected",
         );
         assert_rgba_near(
             t.sidebar_row_active,
             "#000000",
             0.07,
-            "t3-code-light.sidebar_row_active",
+            "conn-light.sidebar_row_active",
         );
     }
 

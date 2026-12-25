@@ -1,4 +1,4 @@
-//! Shared T3 tool-name resolution and bounded result metadata (`packages/shared/src/toolOutput.ts`).
+//! Shared Conn tool-name resolution and bounded result metadata (`packages/shared/src/toolOutput.ts`).
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 
@@ -24,7 +24,7 @@ const MAX_RESOURCE_URI_LENGTH: usize = 4096;
 /// then it loses it whole: a proposal is kept entire or not at all, never cut.
 const MAX_PROPOSAL_PARSED_BYTES: usize = 4 * MAX_BRIEF_PROPOSAL_BYTES;
 
-pub fn resolve_t3_mcp_tool_id(name: &str) -> Option<&str> {
+pub fn resolve_conn_mcp_tool_id(name: &str) -> Option<&str> {
     let name = js_trim(name);
     let name = name
         .rsplit_once(js_whitespace)
@@ -43,32 +43,12 @@ pub fn resolve_t3_mcp_tool_id(name: &str) -> Option<&str> {
     if let Some(rest) = name.get(5..).filter(|_| lower.starts_with("mcp__"))
         && let Some((server, tool)) = rest.split_once("__")
     {
-        return [
-            "conn",
-            "conn-direct",
-            "conn_direct",
-            "t3-code",
-            "t3_code",
-            "t3code",
-            "t3-code-direct",
-            "t3_code_direct",
-        ]
-        .contains(&server.to_ascii_lowercase().as_str())
-        .then(|| current(tool))
-        .flatten();
+        return ["conn", "conn-direct", "conn_direct"]
+            .contains(&server.to_ascii_lowercase().as_str())
+            .then(|| current(tool))
+            .flatten();
     }
-    for prefix in [
-        "conn-direct",
-        "conn_direct",
-        "conn",
-        "t3-code-direct",
-        "t3_code_direct",
-        "t3_code-direct",
-        "t3-code_direct",
-        "t3-code",
-        "t3_code",
-        "t3code",
-    ] {
+    for prefix in ["conn-direct", "conn_direct", "conn"] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let suffix = name.get(name.len() - rest.len()..).unwrap_or_default();
             let tool = suffix.strip_prefix(['.', ':', '/']).or_else(|| {
@@ -93,21 +73,19 @@ pub fn resolve_t3_mcp_tool_id(name: &str) -> Option<&str> {
             (count > 0).then(|| s.get(count..)).flatten()
         })
         .unwrap_or(&lower);
-    for prefix in ["conn", "t3-code", "t3_code", "t3 code", "t3code"] {
-        if let Some(suffix) = rest.strip_prefix(prefix) {
-            let original = name.get(name.len() - suffix.len()..).unwrap_or_default();
-            let tool = original
-                .strip_prefix("__")
-                .or_else(|| original.strip_prefix(['-', '_', '.', ':', '/', ' ']));
-            if let Some(tool) = tool.and_then(current) {
-                return Some(tool);
-            }
+    if let Some(suffix) = rest.strip_prefix("conn") {
+        let original = name.get(name.len() - suffix.len()..).unwrap_or_default();
+        let tool = original
+            .strip_prefix("__")
+            .or_else(|| original.strip_prefix(['-', '_', '.', ':', '/', ' ']));
+        if let Some(tool) = tool.and_then(current) {
+            return Some(tool);
         }
     }
     if let Some(tool) = current(name) {
         return Some(tool);
     }
-    if !lower.starts_with("conn-") && !lower.starts_with("t3-code-") {
+    if !lower.starts_with("conn-") {
         return None;
     }
     let ends_with = |suffix: &str| {
@@ -624,7 +602,7 @@ pub fn html_render_from_tool_item(item: &Value) -> Option<Value> {
 }
 
 pub fn html_render_reference(name: &str, output: &Value) -> Option<Value> {
-    if name != "execute" && resolve_t3_mcp_tool_id(name) != Some("html_render") {
+    if name != "execute" && resolve_conn_mcp_tool_id(name) != Some("html_render") {
         return None;
     }
     let mut output = compact_dynamic_tool_output(output)?;
@@ -638,7 +616,7 @@ pub fn html_render_reference(name: &str, output: &Value) -> Option<Value> {
 /// for the agent.
 pub fn preview_recording_id_from_tool_item(item: &Value) -> Option<String> {
     let name = item.get("toolName")?.as_str()?;
-    if resolve_t3_mcp_tool_id(name) != Some("preview_recording_stop") {
+    if resolve_conn_mcp_tool_id(name) != Some("preview_recording_stop") {
         return None;
     }
     let mut budget = Budget::default();
@@ -652,8 +630,8 @@ pub fn preview_recording_id_from_tool_item(item: &Value) -> Option<String> {
 
 /// `compactT3McpToolOutput`: the compact result a Conn MCP tool carries on its turn item, with
 /// every field clients, summaries and attachment retention read. `None` for another tool.
-pub fn compact_t3_mcp_tool_output(tool_name: &str, value: &Value) -> Option<Map<String, Value>> {
-    let resolved = resolve_t3_mcp_tool_id(tool_name)?;
+pub fn compact_conn_mcp_tool_output(tool_name: &str, value: &Value) -> Option<Map<String, Value>> {
+    let resolved = resolve_conn_mcp_tool_id(tool_name)?;
     let mut compact = compact_dynamic_tool_output(value);
     let failed = compact
         .as_ref()
@@ -915,13 +893,13 @@ mod tests {
             "propose_orbit_task_brief",
         ] {
             assert_eq!(
-                resolve_t3_mcp_tool_id(name),
+                resolve_conn_mcp_tool_id(name),
                 Some(BRIEF_PROPOSAL_TOOL),
                 "{name}"
             );
         }
         assert_eq!(
-            resolve_t3_mcp_tool_id("mcp__orbit__propose_orbit_task_brief"),
+            resolve_conn_mcp_tool_id("mcp__orbit__propose_orbit_task_brief"),
             None
         );
     }
@@ -930,28 +908,28 @@ mod tests {
     fn compact_conn_mcp_output_keeps_metadata_and_a_recording_id() {
         let output = json!({"sentMessage": "Draft", "message": "Shown to the user."}).to_string();
         assert_eq!(
-            json!(compact_t3_mcp_tool_output(
+            json!(compact_conn_mcp_tool_output(
                 "conn.send_to_user",
                 &json!(output)
             )),
             json!({"sentMessage": "Draft"})
         );
         assert_eq!(
-            json!(compact_t3_mcp_tool_output(
+            json!(compact_conn_mcp_tool_output(
                 "conn.preview_recording_stop",
                 &json!({"structuredContent": {"id": "thread-rec-1", "path": "/tmp/rec.webm"}})
             )),
             json!({"id": "thread-rec-1"})
         );
         assert_eq!(
-            json!(compact_t3_mcp_tool_output(
+            json!(compact_conn_mcp_tool_output(
                 "conn.preview_recording_stop",
                 &json!({"isError": true, "id": "ignored"})
             )),
             json!({"isError": true})
         );
         assert_eq!(
-            compact_t3_mcp_tool_output("other.send_to_user", &json!(output)),
+            compact_conn_mcp_tool_output("other.send_to_user", &json!(output)),
             None
         );
     }
@@ -985,7 +963,7 @@ mod tests {
         let output = json!({"htmlRender":{"attachmentId":"page", "title":" Page ", "height":1}});
         for name in [
             "mcp__conn__html_render",
-            "t3-code-thread_1_html_render",
+            "conn-thread_1_html_render",
             "execute",
         ] {
             assert_eq!(
@@ -1012,12 +990,38 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            resolve_t3_mcp_tool_id("conn-thread_opencode2-adapter_delegate_task"),
+            resolve_conn_mcp_tool_id("conn-thread_opencode2-adapter_delegate_task"),
             Some("delegate_task")
         );
         assert_eq!(
-            resolve_t3_mcp_tool_id("mcp__another-server__delegate_task"),
+            resolve_conn_mcp_tool_id("mcp__another-server__delegate_task"),
             None
         );
+    }
+
+    #[test]
+    fn the_retired_server_names_do_not_resolve() {
+        for name in [
+            "mcp__conn__html_render",
+            "conn.html_render",
+            "mcp_conn_html_render",
+            "conn-thread_1_html_render",
+        ] {
+            assert_eq!(
+                resolve_conn_mcp_tool_id(name),
+                Some("html_render"),
+                "{name}"
+            );
+        }
+        for name in [
+            "mcp__t3-code__html_render",
+            "mcp__t3_code_direct__html_render",
+            "t3-code.html_render",
+            "t3code:html_render",
+            "mcp_t3_code_html_render",
+            "t3-code-thread_1_html_render",
+        ] {
+            assert_eq!(resolve_conn_mcp_tool_id(name), None, "{name}");
+        }
     }
 }

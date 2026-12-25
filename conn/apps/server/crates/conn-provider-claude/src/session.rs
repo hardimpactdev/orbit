@@ -33,7 +33,7 @@ use crate::catalog;
 use crate::helper::{DeltaKind, Helper, QueryEnd, QueryEvent, QueryHandle};
 use crate::ids::{self, Env, SystemEnv};
 use crate::launch::{
-    self, BypassAvailability, ClaudeConfig, PolicyInput, QueryInput, QueryPolicy, T3_MCP_SERVER,
+    self, BypassAvailability, CONN_MCP_SERVER, ClaudeConfig, PolicyInput, QueryInput, QueryPolicy,
 };
 use crate::mapper::{AutoDisabledBy, AutoFallback, Mapper, Out};
 use crate::protocol::{
@@ -493,8 +493,8 @@ struct Live {
     selection_settings: Map<String, Value>,
     /// The MCP servers this query got; a different list needs `setMcpServers`.
     mcp_servers: Vec<McpServer>,
-    /// `allowedTools` is a launch option: gaining or losing the T3 server needs a new query.
-    t3_mcp: bool,
+    /// `allowedTools` is a launch option: gaining or losing the Conn server needs a new query.
+    conn_mcp: bool,
     /// The device text is part of the system prompt: a change needs a new query.
     device_tools: bool,
     restart_needed: bool,
@@ -891,19 +891,21 @@ impl Inner {
         }
         // A Claude session loads its servers once: without `conn` the thread would keep no
         // conn tools. One reconnect per registration, so a failure never loops.
-        if failed.iter().any(|name| name == T3_MCP_SERVER) {
+        if failed.iter().any(|name| name == CONN_MCP_SERVER) {
             let reconnected = self
                 .call(
                     "reconnectMcpServer",
-                    json!([T3_MCP_SERVER]),
+                    json!([CONN_MCP_SERVER]),
                     MCP_REGISTRATION_TIMEOUT,
                 )
                 .await;
             match reconnected {
-                Ok(_) => eprintln!("conn-provider-claude: MCP server {T3_MCP_SERVER} reconnected"),
+                Ok(_) => {
+                    eprintln!("conn-provider-claude: MCP server {CONN_MCP_SERVER} reconnected")
+                }
                 Err(ProviderError::SessionStopped) => return Err(ProviderError::SessionStopped),
                 Err(_) => eprintln!(
-                    "conn-provider-claude: MCP server {T3_MCP_SERVER} is still unavailable"
+                    "conn-provider-claude: MCP server {CONN_MCP_SERVER} is still unavailable"
                 ),
             }
         }
@@ -2274,11 +2276,11 @@ impl ClaudeSession {
             if state.closed {
                 return Err(ProviderError::SessionStopped);
             }
-            let t3_mcp = state.mcp_servers.iter().any(|s| s.name == T3_MCP_SERVER);
+            let conn_mcp = state.mcp_servers.iter().any(|s| s.name == CONN_MCP_SERVER);
             let device_tools = state
                 .mcp_servers
                 .iter()
-                .any(|s| s.name == T3_MCP_SERVER && s.device_tools);
+                .any(|s| s.name == CONN_MCP_SERVER && s.device_tools);
             let reusable = state.live.as_ref().is_some_and(|l| {
                 (!extended || state.mapper.has_pending_background_work())
                     && l.query.is_open()
@@ -2286,7 +2288,7 @@ impl ClaudeSession {
                     && l.native_thread_id == native
                     && l.cwd == cwd
                     && l.policy == policy
-                    && l.t3_mcp == t3_mcp
+                    && l.conn_mcp == conn_mcp
                     && l.device_tools == device_tools
                     && (same_selection(l, &model, &effort, &selection_settings)
                         // canApplyClaudeSelectionLive, and a model change only when the CLI
@@ -2325,12 +2327,12 @@ impl ClaudeSession {
                     model: model.clone(),
                     effort: effort.clone(),
                     selection_settings: selection_settings.clone(),
-                    allowed_tools: launch::mcp_allowed_tools(&policy, t3_mcp, read_only),
+                    allowed_tools: launch::mcp_allowed_tools(&policy, conn_mcp, read_only),
                     policy: policy.clone(),
                     cwd: cwd.clone(),
                     resume_at: conversation_head(&thread),
                     title: title.clone(),
-                    t3_mcp,
+                    conn_mcp,
                     device_tools,
                     prompt_suggestions: false,
                 };
@@ -2834,7 +2836,7 @@ impl ClaudeSession {
                 effort: input.effort.clone(),
                 selection_settings: input.selection_settings.clone(),
                 mcp_servers: Vec::new(),
-                t3_mcp: input.t3_mcp,
+                conn_mcp: input.conn_mcp,
                 device_tools: input.device_tools,
                 restart_needed: false,
                 last_activity: Instant::now(),
@@ -3600,10 +3602,10 @@ impl Session for ClaudeSession {
             let live_update = {
                 let mut state = self.inner.lock();
                 state.mcp_servers = servers.clone();
-                let t3 = servers.iter().any(|s| s.name == T3_MCP_SERVER);
+                let conn_mcp = servers.iter().any(|s| s.name == CONN_MCP_SERVER);
                 match &mut state.live {
-                    // The T3 allow rule is a launch option; a change waits for a new query.
-                    Some(live) if live.t3_mcp != t3 => {
+                    // The Conn allow rule is a launch option; a change waits for a new query.
+                    Some(live) if live.conn_mcp != conn_mcp => {
                         live.restart_needed = true;
                         false
                     }

@@ -341,7 +341,7 @@ fn badge_glyph(
 #[test]
 fn badges_draw_their_glyphs_in_their_colours_in_light_and_dark() {
     let dashed = "superhero/circle-dashed-dot.svg";
-    for theme_id in ["dark-ocean", "t3-code-light"] {
+    for theme_id in ["dark-ocean", "conn-light"] {
         let tokens = Tokens::derive(&conn_theme::theme_by_id(theme_id).expect("a built-in theme"));
         let scenes = [
             (
@@ -884,7 +884,7 @@ fn render_working_thread_screenshots() {
     };
     let dir = std::path::PathBuf::from(dir);
     std::fs::create_dir_all(&dir).expect("an output folder");
-    for (theme_id, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let dir = dir.clone();
         std::thread::spawn(move || {
             let (mut ctx, window, _app) = mount_working_in(theme_id, 0);
@@ -929,7 +929,7 @@ fn render_agent_sidebar_screenshots() {
     let Some(dir) = std::env::var_os("CONN_RENDER_SHOTS_DIR") else {
         return;
     };
-    for (theme, name) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme, name) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let dir = std::path::PathBuf::from(&dir);
         std::thread::spawn(move || {
             let (mut ctx, window, app) = mount_thread_in(
@@ -1294,7 +1294,7 @@ fn a_maximized_panel_clears_the_tray_glyph() {
 
 #[test]
 fn agent_badges_have_a_hollow_gap_and_surface_ring_in_light_and_dark() {
-    for theme in ["dark-ocean", "t3-code-light"] {
+    for theme in ["dark-ocean", "conn-light"] {
         let tokens = Tokens::derive(&conn_theme::theme_by_id(theme).unwrap());
         let (mut ctx, window, app) = mount_thread_in(
             theme,

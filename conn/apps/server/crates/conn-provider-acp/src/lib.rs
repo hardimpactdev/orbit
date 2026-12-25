@@ -133,7 +133,7 @@ async fn stop_process(mut process: Process, kind: session::StopKind) {
 
 /// The ACP `initialize` probe of a flavor (Grok's `discoverGrokMetadataViaAcpInitialize`): starts
 /// `<binary> agent stdio` in `cwd` with the probe environment, sends `initialize` as client
-/// `t3-code-provider-probe`, and ends the agent as the runtime's scope does (SIGKILL to its
+/// `conn-provider-probe`, and ends the agent as the runtime's scope does (SIGKILL to its
 /// process group). `None` when the agent cannot start, fails or misses the timeout.
 pub(crate) async fn initialize_probe(
     flavor: &Flavor,
@@ -173,7 +173,7 @@ async fn initialize_probe_in(
         connection::Connection::start(spawned.writer, spawned.events, session::EVENT_CAPACITY);
     // Nothing is served during the probe; agent frames are read and dropped.
     let drain = tokio::spawn(async move { while incoming.recv().await.is_some() {} });
-    let params = session::initialize_params(flavor, "t3-code-provider-probe", "0.0.0", false);
+    let params = session::initialize_params(flavor, "conn-provider-probe", "0.0.0", false);
     let result = tokio::time::timeout(timeout, connection.call("initialize", params)).await;
     // The connection holds the writer: dropped, it lets the stop end the agent's input first,
     // as T3's writer stream completes before the scope closes.

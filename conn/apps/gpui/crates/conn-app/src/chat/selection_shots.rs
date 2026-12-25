@@ -86,7 +86,7 @@ fn render_selection_screenshots() {
     });
     for theme_id in [
         "dark-ocean",
-        "t3-code-light",
+        "conn-light",
         "dark-mono",
         "ember",
         "iris-dark",
@@ -178,7 +178,7 @@ fn render_selection_menu_screenshots() {
         crate::fonts::register(cx);
         register_keybindings(cx);
     });
-    for (theme_id, name) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, name) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
         let tokens = Tokens::derive(&theme);
         let (window, app) = ctx.update(|cx| {

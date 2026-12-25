@@ -14,7 +14,7 @@ use super::picker_settings_shots::headless_context;
 
 const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 720.0;
-const THEMES: [(&str, &str); 2] = [("dark-ocean", "dark"), ("t3-code-light", "light")];
+const THEMES: [(&str, &str); 2] = [("dark-ocean", "dark"), ("conn-light", "light")];
 const THREAD: &str = "thread-selected";
 /// A pixel is ink when it differs from the tray's fill by more than this on some channel.
 const INK_THRESHOLD: i32 = 40;

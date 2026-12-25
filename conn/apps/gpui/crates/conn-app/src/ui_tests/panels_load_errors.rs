@@ -352,7 +352,7 @@ async fn a_failed_page_gets_no_bridge_context_or_tool_calls_until_a_retry_loads(
                 },
                 cx,
             );
-            let light = conn_theme::theme_by_id("t3-code-light").expect("the Light theme");
+            let light = conn_theme::theme_by_id("conn-light").expect("the Light theme");
             host.set_tokens(conn_theme::Tokens::derive(&light), cx);
         });
     });
@@ -488,7 +488,7 @@ fn render_panel_load_error_screenshots() {
     std::fs::create_dir_all(dir).expect("an output folder");
     let temp = tempfile::tempdir().expect("temp dir");
     let _user = set_test_panels_dir(temp.path().join("user-panels"));
-    for (theme_id, theme_label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+    for (theme_id, theme_label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
         for (case, keyboard) in [("refused", false), ("404", false), ("certificate", true)] {
             let mut ctx = super::headless_shot_context();
             let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");

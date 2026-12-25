@@ -11,7 +11,7 @@ use crate::instructions::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InstructionState {
     pub plan_mode: bool,
-    pub has_t3_mcp: bool,
+    pub has_conn_mcp: bool,
     pub has_device_tools: bool,
 }
 
@@ -25,11 +25,11 @@ pub(crate) fn wrap(
         return prompt.to_owned();
     }
     // Device tools only count with the MCP server, as in the TS list.
-    let device = state.has_t3_mcp && state.has_device_tools;
+    let device = state.has_conn_mcp && state.has_device_tools;
     let prefix = PROMPT_PREFIXES
         .iter()
         .find(|(plan, mcp, dev, _)| {
-            *plan == state.plan_mode && *mcp == state.has_t3_mcp && *dev == device
+            *plan == state.plan_mode && *mcp == state.has_conn_mcp && *dev == device
         })
         .map_or("", |entry| entry.3);
     format!("{prefix}{prompt}{PROMPT_SUFFIX}")
@@ -69,7 +69,7 @@ mod tests {
     fn state(value: &Value) -> InstructionState {
         InstructionState {
             plan_mode: value["interactionMode"] == "plan",
-            has_t3_mcp: value["hasT3Mcp"] == true,
+            has_conn_mcp: value["hasT3Mcp"] == true,
             has_device_tools: value["hasDeviceTools"] == true,
         }
     }
@@ -117,7 +117,7 @@ mod tests {
             for has_device_tools in [false, true] {
                 let state = InstructionState {
                     plan_mode,
-                    has_t3_mcp: true,
+                    has_conn_mcp: true,
                     has_device_tools,
                 };
                 let text = wrap("hi", state, None);

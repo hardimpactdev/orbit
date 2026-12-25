@@ -4565,7 +4565,7 @@ pub(crate) mod tests {
                                 "mode": "dark",
                                 "contrast": 50,
                                 "themes": {
-                                    "light": { "id": "t3-code", "source": "stock" },
+                                    "light": { "id": "conn", "source": "stock" },
                                     "dark": { "id": "dark-ocean", "source": "builtin" }
                                 },
                                 "customThemes": [{
@@ -4644,7 +4644,7 @@ pub(crate) mod tests {
             "appearance mode mapped"
         );
         assert_eq!(
-            appearance.light_theme_id, "t3-code-light",
+            appearance.light_theme_id, "conn-light",
             "stock light slot normalized"
         );
         assert_eq!(

@@ -149,7 +149,7 @@ pub fn orbit_task_create_row(tool_name: &str, output: &Value) -> Option<Value> {
 /// Whether a tool is Conn's own `propose_orbit_task_brief`, in any spelling a provider gives it.
 #[must_use]
 pub fn is_brief_proposal_tool(name: &str) -> bool {
-    conn_contract::tool_output::resolve_t3_mcp_tool_id(name)
+    conn_contract::tool_output::resolve_conn_mcp_tool_id(name)
         == Some(conn_contract::brief_proposal::BRIEF_PROPOSAL_TOOL)
 }
 

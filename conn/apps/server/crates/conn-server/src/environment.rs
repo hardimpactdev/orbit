@@ -27,10 +27,9 @@ use crate::{
     settings::SettingsStore,
 };
 
-/// The `apps/server` version at the pinned Conn commit (generated into `conn-contract`).
-/// Clients compare it with their own version; a lower one shows a "server is behind" hint. The
-/// Codex provider sends the same value in `initialize`, as the T3 server does.
-pub const CONTRACT_SERVER_VERSION: &str = conn_contract::T3_SERVER_VERSION;
+/// The server version the contract follows. Clients compare it with their own version; a lower
+/// one shows a "server is behind" hint. The Codex provider sends the same value in `initialize`.
+pub use conn_contract::CONTRACT_SERVER_VERSION;
 
 pub use conn_support::inert;
 
@@ -496,7 +495,7 @@ mod tests {
         assert!(descriptor["capabilities"].get("serverRestart").is_none());
         let typed: ExecutionEnvironmentDescriptor =
             conn_contract::from_json(descriptor.clone()).unwrap();
-        assert_eq!(typed.server_version, conn_contract::T3_SERVER_VERSION);
+        assert_eq!(typed.server_version, conn_contract::CONTRACT_SERVER_VERSION);
         let mut advertised: Vec<&String> = descriptor["capabilities"]
             .as_object()
             .unwrap()

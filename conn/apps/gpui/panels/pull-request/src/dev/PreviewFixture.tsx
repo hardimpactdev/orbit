@@ -4,7 +4,7 @@
 // side.
 //
 // Parameters:
-//   theme=light            T3 Code Light (the lab's `theme=light`); default Dark Ocean.
+//   theme=light            Conn Light (the lab's `theme=light`); default Dark Ocean.
 //   view=detail            Detail view of #140; `tab=description|checks|timeline|code`.
 //   state=open|all|…       Inbox `pullRequests.list` state (default open, the lab's default).
 //   inbox=list|none|signed-out|no-cli|no-server|loading   Inbox data state.
@@ -30,7 +30,7 @@ const labCaps = params.get("caps") === "lab";
 const fullActivity = params.get("activity") === "full";
 const inboxMode = params.get("inbox") ?? "list";
 
-/* The host's `theme_payload` for Dark Ocean and T3 Code Light, from their theme roles. */
+/* The host's `theme_payload` for Dark Ocean and Conn Light, from their theme roles. */
 const DARK_OCEAN_VARS: Record<string, string> = {
   background: "oklch(0.2154 0.0096 250)",
   foreground: "oklch(0.9903 0.0025 250)",
@@ -62,7 +62,7 @@ const DARK_OCEAN_VARS: Record<string, string> = {
   "shell-divider": "color-mix(in oklab, oklch(0.2154 0.0096 250) 89%, oklch(0.9903 0.0025 250))",
 };
 
-const T3_LIGHT_VARS: Record<string, string> = {
+const CONN_LIGHT_VARS: Record<string, string> = {
   background: "color-mix(in oklab, #fafafa 40%, #fcfcfc)",
   foreground: "#27272a",
   muted: "#fafafa",
@@ -95,7 +95,7 @@ const T3_LIGHT_VARS: Record<string, string> = {
 
 applyTheme(
   params.get("theme") === "light"
-    ? { appearance: "light", vars: T3_LIGHT_VARS }
+    ? { appearance: "light", vars: CONN_LIGHT_VARS }
     : { appearance: "dark", vars: DARK_OCEAN_VARS },
 );
 

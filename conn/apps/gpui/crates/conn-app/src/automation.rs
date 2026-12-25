@@ -13,7 +13,7 @@
 //! - `{"cmd":"painted"}`: the chat items painted from the viewport top, with window Y and text.
 //! - `{"cmd":"screenshot","path":"..png"}`: the window's latest frame, flattened onto the
 //!   theme background (GPUI's capture has no desktop blur behind the translucent frame).
-//! - `{"cmd":"theme","id":"t3-code-light"}`
+//! - `{"cmd":"theme","id":"conn-light"}`
 //! - `{"cmd":"select","title":"..."}` or `{"cmd":"select","id":"..."}`
 //! - `{"cmd":"send","text":"..."}` (to the selected thread), `{"cmd":"stop"}`
 //! - `{"cmd":"palette"}`, `{"cmd":"settings"}`: toggle the overlays

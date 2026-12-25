@@ -461,7 +461,7 @@ impl<'a> ResultCapture<'a> {
         let output = if result["isError"] == true {
             Some(Map::from_iter([("isError".to_owned(), json!(true))]))
         } else {
-            conn_contract::tool_output::compact_t3_mcp_tool_output(self.tool, result)
+            conn_contract::tool_output::compact_conn_mcp_tool_output(self.tool, result)
         };
         if let Some(output) = output {
             self.results.record(

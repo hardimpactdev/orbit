@@ -54,7 +54,7 @@ fn first_model_row_icon_lines_up_with_first_provider_icon() {
         .expect("the first provider has a model");
 
     let mut ctx = headless_context();
-    for theme_id in ["dark-ocean", "t3-code-light"] {
+    for theme_id in ["dark-ocean", "conn-light"] {
         let window = open_picker(
             &mut ctx,
             theme_id,

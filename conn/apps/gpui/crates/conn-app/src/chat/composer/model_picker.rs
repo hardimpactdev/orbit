@@ -931,7 +931,7 @@ mod family_tests {
 
     #[test]
     fn model_family_version_is_muted_in_both_themes() {
-        for theme in ["dark-ocean", "t3-code-light"] {
+        for theme in ["dark-ocean", "conn-light"] {
             let tokens = Tokens::derive(&conn_theme::theme_by_id(theme).expect("built-in theme"));
             let mut version = version_label("5.5".into(), &tokens);
             assert_eq!(

@@ -687,7 +687,7 @@ mod tests {
     /// light and dark; every glyph ships.
     #[test]
     fn each_badge_has_its_glyph_and_colour_in_light_and_dark() {
-        for theme_id in ["dark-ocean", "t3-code-light"] {
+        for theme_id in ["dark-ocean", "conn-light"] {
             let tokens = Tokens::derive(&conn_theme::theme_by_id(theme_id).expect("a theme"));
             let dashed = "superhero/circle-dashed-dot.svg";
             for (status, label, glyph, color) in [

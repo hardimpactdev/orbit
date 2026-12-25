@@ -123,12 +123,7 @@ fn read_receipt(thread: &str, name: &str, output: &Value, depth: u8) -> Option<F
     }
     if matches!(
         name,
-        "html_render"
-            | "conn.html_render"
-            | "t3-code.html_render"
-            | "mcp__conn__html_render"
-            | "mcp__t3-code__html_render"
-            | "execute"
+        "html_render" | "conn.html_render" | "mcp__conn__html_render" | "execute"
     ) {
         let html = output.get("htmlRender")?;
         return Some(FeedDetail::Html {

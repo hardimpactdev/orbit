@@ -93,7 +93,7 @@ None is a Conn Server defect.
 
 6. **Orbit: the Conn launch path will refuse a Conn Server.** `t3_copy_rpc.mjs`
    `launchIdentity` accepts only `serverVersion === "0.1.7"`; the Conn Server reports its
-   contract version, `0.1.10` (`conn_contract::T3_SERVER_VERSION`). Conn's launch through
+   contract version, `0.1.10` (`conn_contract::CONTRACT_SERVER_VERSION`). Conn's launch through
    Orbit (`inspect-launch`, `launch`) would answer `conn.launch_server_changed` on Project 20.
    Task groups do not use this path. Read in code; not run.
 

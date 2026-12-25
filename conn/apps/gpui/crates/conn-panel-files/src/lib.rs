@@ -3933,7 +3933,7 @@ mod tests {
             ("explorer", 760.0, 360.0, &[Shot::OpenFile]),
             ("breadcrumb", 420.0, 140.0, &[Shot::OpenFile]),
         ];
-        for (theme_id, theme_label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+        for (theme_id, theme_label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
             for (name, width, height, shots) in scenes {
                 let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
                 let tokens = Tokens::derive(&theme);

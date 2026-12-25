@@ -15,8 +15,8 @@ use serde_json::{Map, Value, json};
 pub const MAX_SCRIPT_ID_CHARS: usize = 24;
 /// The most actions a `t3.json` may declare (`T3_PROJECT_FILE_MAX_SCRIPTS`).
 pub const MAX_FILE_SCRIPTS: usize = 50;
-/// The file whose actions can be imported (`T3_PROJECT_FILE_NAME`).
-pub const T3_PROJECT_FILE_NAME: &str = "t3.json";
+/// The file whose actions can be imported.
+pub const PROJECT_FILE_NAME: &str = "t3.json";
 
 const ENV_MODE_KEY: &str = "defaultThreadEnvMode";
 const SCRIPTS_KEY: &str = "defaultProjectScripts";

@@ -25,7 +25,7 @@ pub const LAUNCH_ARGS_ENV: &str = "T3CODE_CODEX_LAUNCH_ARGS";
 pub const AGENT_THREAD_ENV: &str = "T3CODE_THREAD_ID";
 /// The `version` sent in `initialize`: the T3 server sends its own package version, so this is
 /// the pinned `apps/server` version, the one Conn Server reports as its server version.
-pub const CLIENT_VERSION: &str = conn_contract::T3_SERVER_VERSION;
+pub const CLIENT_VERSION: &str = conn_contract::CONTRACT_SERVER_VERSION;
 
 /// T3's `CODEX_STOP_CONFIRM_TIMEOUT_MS`.
 pub const STOP_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1133,7 +1133,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
     }
 
     #[test]
-    fn t3_code_splits_its_wait_tool_onto_a_direct_server() {
+    fn conn_splits_its_wait_tool_onto_a_direct_server() {
         let server = McpServer {
             desktop: Default::default(),
             device_tools: false,
