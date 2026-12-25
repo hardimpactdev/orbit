@@ -442,6 +442,40 @@ mod tests {
         })
     }
 
+    fn silent_agent() -> laravel::Application {
+        crate::app::testing_with(|s| {
+            let agent = Agent::new(|kind, _| panic!("unexpected order {kind}"));
+            s.bus =
+                Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        })
+    }
+
+    #[laravel::test(app = silent_agent)]
+    async fn maintenance_refuses_an_unmanaged_node_and_orders_nothing(app: laravel::Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        // An operator device has no agent; an iPad has no maintenance even with one.
+        db::access::insert_operator_node("phone", "10.44.0.40", "ios", Utc::now())
+            .await
+            .unwrap();
+        node(&agent, "ipad", "ipados").await;
+        for name in ["phone", "ipad"] {
+            let path = format!("/api/v1/nodes/{name}/maintenance/run");
+            let (status, response) = call(&s, Method::POST, &path, None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{name}: {response}");
+            assert_eq!(response["error"]["code"], "node.maintenance_unmanaged");
+            assert_eq!(query(&s, name).await, json!([]));
+        }
+        for (method, action) in [(Method::POST, "run"), (Method::GET, "receipts")] {
+            let path = format!("/api/v1/nodes/no-such-node/maintenance/{action}");
+            let (status, response) = call(&s, method, &path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{action}: {response}");
+            assert_eq!(response["error"]["code"], "not_found");
+        }
+        assert_eq!(crate::api::tests::operation_count().await, 0);
+        assert!(agent.runs().is_empty());
+    }
+
     #[test]
     fn maintenance_serializes_each_node_and_keeps_pinned_tools_unchanged() {
         let dir = tempfile::tempdir().unwrap();

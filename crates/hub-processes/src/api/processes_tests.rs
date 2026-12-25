@@ -30,6 +30,17 @@ fn body() -> Value {
     })
 }
 
+/// The Process's spec as the database holds it.
+async fn raw_spec(id: i64) -> String {
+    db::sql("SELECT spec FROM processes WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 async fn wait(s: &TestState, id: &str) -> Value {
     for _ in 0..100 {
         let (_, b) = call(s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
@@ -52,6 +63,13 @@ async fn create_records_the_process_without_secrets_in_the_operation(app: Applic
     assert!(!op.to_string().contains("hunter2"));
     crate::api::tests::assert_operations_hold_none_of(&["hunter2"]).await;
     let id = op["input"]["process"].as_i64().unwrap();
+    let stored = db::processes::get_process(id).await.unwrap().unwrap();
+    assert_eq!(stored.spec["environment"]["API_KEY"], "hunter2hunter2");
+    let raw = raw_spec(id).await;
+    assert!(
+        !raw.contains("hunter2") && !raw.contains("API_KEY"),
+        "the stored spec is encrypted"
+    );
 
     // The node never sent a heartbeat, so the create fails and the Process is failed.
     let done = wait(&s, op["id"].as_str().unwrap()).await;
@@ -593,6 +611,17 @@ async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: App
     assert_eq!(p.spec["environment_file"], "/srv/workspace/.env");
     // The replaced value stays a secret to redact from logs written before the update, and never shows.
     assert_eq!(p.spec["retired_secrets"], json!(["hunter2hunter2"]));
+    let raw = raw_spec(id).await;
+    assert!(
+        !raw.contains("hunter2") && !raw.contains("s3cr3t"),
+        "the stored spec is encrypted"
+    );
+    let (_, shown) = call(&s, Method::GET, &uri, None).await;
+    assert_eq!(
+        shown["data"]["runtime_config"]["environment"]["API_KEY"],
+        "[REDACTED]"
+    );
+    assert!(!shown.to_string().contains("s3cr3t"), "{shown}");
     let (_, list) = call(
         &s,
         Method::GET,
@@ -600,6 +629,7 @@ async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: App
         None,
     )
     .await;
+    assert!(!list.to_string().contains("s3cr3t"), "{list}");
     assert!(!list.to_string().contains("hunter2"), "{list}");
     assert!(!list.to_string().contains("retired"), "{list}");
     crate::api::tests::assert_operations_hold_none_of(&["hunter2", "s3cr3t"]).await;

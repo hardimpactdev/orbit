@@ -521,7 +521,8 @@ mod tests {
             .await
             .assert_ok()
             .assert_json_path("data.enabled", false)
-            .assert_json_path("data.paused", false);
+            .assert_json_path("data.paused", false)
+            .assert_json_path("data.current_release", json!(null));
         app.post(format!("{AUTOMATION}/enable"))
             .await
             .assert_ok()

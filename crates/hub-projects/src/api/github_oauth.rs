@@ -459,3 +459,130 @@ async fn set_project_pr_actor(
         "pr_actor": actor,
     })))
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{Method, StatusCode};
+    use laravel::{Application, http::client};
+    use serde_json::{Value, json};
+
+    use crate::api::tests::{call, operation_count, state};
+    use crate::db;
+
+    /// Every row the OAuth, personal auth, grant and PR actor routes can write.
+    async fn auth_rows() -> i64 {
+        db::sql(
+            "SELECT (SELECT COUNT(*) FROM github_app_oauth) + (SELECT COUNT(*) FROM github_oauth_states)
+                  + (SELECT COUNT(*) FROM github_user_tokens) + (SELECT COUNT(*) FROM github_personal_tokens)
+                  + (SELECT COUNT(*) FROM github_node_grants) + (SELECT COUNT(*) FROM projects)",
+        )
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_fresh_gateway_answers_every_auth_route_without_a_write_or_an_operation(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let _http = client::fake().prevent_stray_requests();
+        let before = auth_rows().await;
+        for (method, path, body, want, expected) in [
+            (
+                Method::GET,
+                "github/oauth/status",
+                None,
+                StatusCode::OK,
+                json!({"connected": false, "oauthConnected": false, "personalAuthConfigured": false,
+                       "appOauthConfigured": false, "nodeWriteGranted": false, "canWrite": false}),
+            ),
+            // The chart and docs/openapi.json answer 409 here.
+            (
+                Method::POST,
+                "github/oauth/start",
+                Some(json!({})),
+                StatusCode::CONFLICT,
+                json!("github.oauth_unconfigured"),
+            ),
+            (
+                Method::GET,
+                "github/oauth/callback?code=invalid&state=invalid",
+                None,
+                StatusCode::BAD_REQUEST,
+                json!("github.oauth_state_invalid"),
+            ),
+            (
+                Method::GET,
+                "github/oauth/callback",
+                None,
+                StatusCode::BAD_REQUEST,
+                json!("github.oauth_invalid"),
+            ),
+            (
+                Method::PUT,
+                "github/app/oauth",
+                Some(json!({"client_id": "", "client_secret": ""})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!("validation.failed"),
+            ),
+            (
+                Method::DELETE,
+                "github/oauth",
+                None,
+                StatusCode::OK,
+                json!({"disconnected": false}),
+            ),
+            (
+                Method::PUT,
+                "github/personal-auth",
+                Some(json!({"value": ""})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!("validation.failed"),
+            ),
+            (
+                Method::DELETE,
+                "github/personal-auth",
+                None,
+                StatusCode::OK,
+                json!({"removed": false}),
+            ),
+            (
+                Method::GET,
+                "github/node-grants",
+                None,
+                StatusCode::OK,
+                json!({"grants": []}),
+            ),
+            (
+                Method::PUT,
+                "github/node-grants/missing-node",
+                Some(json!({"can_write_github": false})),
+                StatusCode::NOT_FOUND,
+                json!("not_found"),
+            ),
+            (
+                Method::PUT,
+                "projects/missing-project/pr-actor",
+                Some(json!({"pr_actor": "github_app"})),
+                StatusCode::NOT_FOUND,
+                json!("not_found"),
+            ),
+        ] {
+            let (status, res) = call(&s, method, &format!("/api/v1/{path}"), body).await;
+            assert_eq!(status, want, "{path}: {res}");
+            if let Some(fields) = expected.as_object() {
+                for (field, value) in fields {
+                    assert_eq!(&res["data"][field], value, "{path} {field}: {res}");
+                }
+            } else {
+                assert_eq!(res["error"]["code"], expected, "{path}: {res}");
+                assert_eq!(res["data"], Value::Null, "{path}: {res}");
+            }
+        }
+        assert_eq!(auth_rows().await, before);
+        assert_eq!(operation_count().await, 0);
+    }
+}

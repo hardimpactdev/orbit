@@ -2786,6 +2786,116 @@ mod tests {
         assert!(!res.to_string().contains("user-secret"));
     }
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn connection_and_server_lists_show_their_records_and_no_password(app: Application) {
+        let s = state(&app).await;
+        let agent = crate::bus::fake::Agent::new(|kind, _| panic!("unexpected order {kind}"));
+        let server = active_agent_pg_server(&agent).await;
+        let id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "shop",
+                driver: "pgsql",
+                server_id: server,
+                database: "shop_main",
+                locale: None,
+                username: "shop_owner",
+                password: "shop-secret",
+                acl_rules: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(id, "active", Utc::now())
+            .await
+            .unwrap();
+
+        let (status, connections) =
+            call(&s, Method::GET, "/api/v1/database-connections", None).await;
+        assert_eq!(status, StatusCode::OK, "{connections}");
+        assert_eq!(connections["data"].as_array().unwrap().len(), 1);
+        let connection = &connections["data"][0];
+        for (field, expected) in [
+            ("id", json!(id)),
+            ("slug", json!("shop")),
+            ("driver", json!("pgsql")),
+            ("server", json!("pg")),
+            ("node", json!("db")),
+            ("database", json!("shop_main")),
+            ("username", json!("shop_owner")),
+            ("status", json!("active")),
+            ("has_password", json!(true)),
+            ("users_count", json!(0)),
+        ] {
+            assert_eq!(connection[field], expected, "{field}: {connection}");
+        }
+
+        let (status, servers) = call(&s, Method::GET, "/api/v1/database-servers", None).await;
+        assert_eq!(status, StatusCode::OK, "{servers}");
+        assert_eq!(servers["data"].as_array().unwrap().len(), 1);
+        let listed = &servers["data"][0];
+        for (field, expected) in [
+            ("slug", json!("pg")),
+            ("driver", json!("pgsql")),
+            ("node", json!("db")),
+            ("tag", json!("18")),
+            ("port", json!(5432)),
+            ("address", json!("10.0.0.5")),
+            ("bridge_address", json!("10.253.0.1")),
+            ("databases_count", json!(1)),
+            ("status", json!("active")),
+        ] {
+            assert_eq!(listed[field], expected, "{field}: {listed}");
+        }
+
+        for (record, list) in [(connection, &connections), (listed, &servers)] {
+            for field in ["password", "admin_password", "root_password"] {
+                assert!(record.get(field).is_none(), "{field}: {record}");
+            }
+            for secret in ["shop-secret", "pg-admin-secret"] {
+                assert!(!list.to_string().contains(secret), "{list}");
+            }
+        }
+        assert_eq!(crate::api::tests::operation_count().await, 0);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_connection_without_a_test_pool_refuses_show_and_lease(app: Application) {
+        let s = state(&app).await;
+        orbit_hub_test_support::databases::active_database().await;
+        let pool = "/api/v1/database-connections/shop/test-pool";
+        let lease = format!("{pool}/lease");
+        for (method, uri, body, want, code) in [
+            (
+                Method::GET,
+                pool,
+                None,
+                StatusCode::CONFLICT,
+                "database.test_pool_missing",
+            ),
+            (
+                Method::POST,
+                lease.as_str(),
+                Some(json!({"ttl_seconds": 5})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+            ),
+            (
+                Method::POST,
+                lease.as_str(),
+                Some(json!({})),
+                StatusCode::CONFLICT,
+                "database.test_pool_missing",
+            ),
+        ] {
+            let (status, res) = call(&s, method, uri, body).await;
+            assert_eq!(status, want, "{uri}: {res}");
+            assert_eq!(res["error"]["code"], code, "{uri}");
+        }
+        assert_eq!(crate::api::tests::operation_count().await, 0);
+    }
+
     #[laravel::test(app = ok_db_agent_app)]
     async fn mysql_and_valkey_servers_coexist_and_follow_engine_rules(app: Application) {
         let s = state(&app).await;
@@ -3421,6 +3531,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{pool_view}");
         assert_eq!(pool_view["data"]["total_slots"], 2);
         assert_eq!(pool_view["data"]["free_slots"], 2);
+        assert_eq!(pool_view["data"]["active_leases"], 0);
 
         let (status, lease1) = call(
             &s,
@@ -3531,6 +3642,18 @@ mod tests {
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(done["result"]["reclaimed"], 1);
         assert_eq!(done["result"]["cleaned"], json!(["shop_main_test_test_2"]));
+        let (status, cleaned) = call(
+            &s,
+            Method::GET,
+            "/api/v1/database-connections/shop-main/test-pool",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cleaned}");
+        assert_eq!(cleaned["data"]["active_leases"], 0);
+        assert_eq!(cleaned["data"]["expired_leases"], 0);
+        assert_eq!(cleaned["data"]["free_slots"], 2);
+        assert_eq!(cleaned["data"]["leases"], json!([]));
 
         // Destroy shop-main: shared owner stays (drop_owner=false) because shop-billing still uses it.
         let (status, del1) = call(

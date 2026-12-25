@@ -804,11 +804,13 @@ mod tests {
 
         app.get(path(&pin.url))
             .await
-            .assert_status(StatusCode::FORBIDDEN);
+            .assert_status(StatusCode::FORBIDDEN)
+            .assert_json_path("error.code", "gateway.agent_asset_forbidden");
         app.get(path(&signed.url))
             .with_ip([192, 0, 2, 1])
             .await
-            .assert_status(StatusCode::FORBIDDEN);
+            .assert_status(StatusCode::FORBIDDEN)
+            .assert_json_path("error.code", "gateway.agent_asset_forbidden");
         // Only a signed request from a WireGuard peer reaches release retrieval.
         app.get(path(&signed.url))
             .with_ip(SERVING_IP)
@@ -924,14 +926,16 @@ mod tests {
             app.get(path(&url))
                 .with_ip(nick_ip)
                 .await
-                .assert_status(StatusCode::FORBIDDEN);
+                .assert_status(StatusCode::FORBIDDEN)
+                .assert_json_path("error.code", "gateway.agent_asset_forbidden");
         }
         // Another WireGuard peer cannot use nick's node-bound grant.
         for wrong_peer in [mini_ip, [10, 44, 0, 1]] {
             app.get(path(&darwin.url))
                 .with_ip(wrong_peer)
                 .await
-                .assert_status(StatusCode::FORBIDDEN);
+                .assert_status(StatusCode::FORBIDDEN)
+                .assert_json_path("error.code", "gateway.agent_asset_forbidden");
         }
         // A valid node-bound macOS grant reaches retained signed lookup and fails closed when missing.
         app.get(path(&darwin.url))

@@ -398,4 +398,46 @@ pub(super) mod tests {
         assert_eq!(status, StatusCode::OK, "{res}");
         assert_eq!(res["data"]["tables"], json!(["orders"]));
     }
+
+    fn refusing_write_agent() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| {
+                assert_eq!(kind, action::DATABASE_WRITE);
+                assert_eq!(params["sql"], TWO_STATEMENTS);
+                Err("database.sql_multiple_statements: Send one SQL statement.".into())
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    const TWO_STATEMENTS: &str = "INSERT INTO hidden_items VALUES (2); DELETE FROM hidden_items";
+
+    #[laravel::test(app = refusing_write_agent)]
+    async fn a_multi_statement_write_fails_with_the_agents_code_and_never_records_its_sql(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop/query",
+            Some(json!({"sql": TWO_STATEMENTS, "write": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "database.write");
+        let input = res["data"]["input"].as_object().unwrap();
+        assert!(!input.contains_key("sql") && !input.contains_key("password"));
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let error = done["error"].as_str().unwrap();
+        assert!(
+            error.contains("database.sql_multiple_statements"),
+            "{error}"
+        );
+        crate::api::tests::assert_operations_hold_none_of(&["hidden_items", "shop-secret"]).await;
+    }
 }

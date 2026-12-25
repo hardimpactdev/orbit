@@ -895,6 +895,56 @@ async fn cancel_queued_exclusive_and_tx_rollback_release_slot_without_mutating_p
     );
 }
 
+fn cancelled_converge_app() -> Application {
+    use orbit_proto::rpc::{self, Call};
+
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+            action::NODE_CONVERGE => Err(rpc::cancelled()),
+            rpc::CancelOrder::KIND => Ok(json!(rpc::CancelOrderReply::Signaled)),
+            _ => Ok(json!({})),
+        });
+        agent.hold_kind(action::NODE_CONVERGE);
+        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+#[laravel::test(app = cancelled_converge_app)]
+async fn a_cancelled_converge_keeps_its_id_and_its_wait_hint_until_it_ends(app: Application) {
+    let s = state(&app).await;
+    setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
+    let (st, started) = call(&s, Method::POST, "/api/v1/nodes/beast/converge", None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+    let id = started["data"]["id"].as_str().unwrap();
+    let path = format!("/api/v1/operations/{id}");
+    let cancel = format!("{path}/cancel");
+    wait_for_order(&s, "beast", action::NODE_CONVERGE).await;
+
+    let (st, accepted) = call(&s, Method::POST, &cancel, None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{accepted}");
+    let (_, shown) = call(&s, Method::GET, &path, None).await;
+    for pending in [&accepted["data"], &shown["data"]] {
+        assert_eq!(pending["id"], id);
+        assert_eq!(pending["status"], "running", "{pending}");
+        let wait = pending["poll_after_seconds"].as_u64().unwrap();
+        assert!((2..=15).contains(&wait), "{pending}");
+    }
+
+    s.bus.release_held();
+    let done = finished(&s, id).await;
+    assert_eq!(done["id"], id);
+    assert_eq!(done["status"], "cancelled", "{done}");
+    assert_eq!(done["poll_after_seconds"], Value::Null);
+    let (st, repeated) = call(&s, Method::POST, &cancel, None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{repeated}");
+    assert_eq!(repeated["error"]["code"], "operation.already_finished");
+    let unknown = "/api/v1/operations/00000000-0000-4000-8000-000000000099/cancel";
+    let (st, unknown) = call(&s, Method::POST, unknown, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "not_found");
+    assert_eq!(crate::api::tests::operation_count().await, 1);
+}
+
 /// Restart recovery (`operations::resume`) replays open operations in persisted SQLite `rowid`
 /// order, preserving FIFO sequencing and deferred fleet pins across a Gateway restart.
 #[laravel::test(app = fifo_app)]

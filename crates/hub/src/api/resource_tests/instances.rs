@@ -185,13 +185,18 @@ async fn a_rollback_is_history_that_pauses_auto_deploy_and_blocks_the_rolled_awa
         .await
         .unwrap_err();
     assert_eq!(err.0, "deployment.paused");
-    call(
+    let (st, resumed) = call(
         &s,
         Method::POST,
         &format!("/api/v1/instances/{id}/auto-deploy/enable"),
         None,
     )
     .await;
+    assert_eq!(st, StatusCode::OK, "{resumed}");
+    assert_eq!(
+        resumed["data"]["auto_deploy"]["resumed_after"], rows[0]["id"],
+        "the resume starts after the rollback"
+    );
     let err = crate::operations::auto_deploy::admit(&s, id, &c2)
         .await
         .unwrap_err();

@@ -93,6 +93,81 @@ async fn project_schedules_are_named_specs_with_hidden_commands_in_lists(app: Ap
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn project_schedules_list_by_name_replace_their_spec_and_refuse_a_taken_name(
+    app: Application,
+) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let url = "/api/v1/projects/shop/schedules";
+    let def = |name: &str, command: &str, calendar: &str| {
+        json!({"name": name, "environments": ["development"],
+               "spec": {"command": command, "calendar": calendar, "timeout_seconds": 120}})
+    };
+    for (name, command) in [("nightly-b", "echo two"), ("hourly-a", "echo one")] {
+        let (status, res) = post(&s, url, Some(def(name, command, "daily"))).await;
+        assert_eq!(status, StatusCode::CREATED, "{res}");
+    }
+    let (status, listed) = call(&s, Method::GET, url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    for (at, name) in ["hourly-a", "nightly-b"].into_iter().enumerate() {
+        assert_eq!(listed["data"][at]["name"], name);
+        assert_eq!(
+            listed["data"][at]["spec"],
+            json!({"calendar": "daily", "timeout_seconds": 120}),
+            "a list leaves the command out"
+        );
+    }
+
+    let (status, res) = call(
+        &s,
+        Method::PUT,
+        &format!("{url}/hourly-a"),
+        Some(def("nightly-b", "echo clash", "hourly")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "project_schedule.name_taken");
+    let (_, shown) = call(&s, Method::GET, &format!("{url}/hourly-a"), None).await;
+    assert_eq!(
+        shown["data"]["spec"],
+        json!({"command": "echo one", "calendar": "daily", "timeout_seconds": 120}),
+        "a refused rename changes nothing"
+    );
+
+    let mut replaced = def("hourly-a", "echo updated", "hourly");
+    replaced["environments"] = json!(["development", "production"]);
+    replaced["spec"]["timeout_seconds"] = json!(600);
+    let (status, res) = call(
+        &s,
+        Method::PUT,
+        &format!("{url}/hourly-a"),
+        Some(replaced.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let (_, shown) = call(&s, Method::GET, &format!("{url}/hourly-a"), None).await;
+    for field in ["name", "environments", "spec"] {
+        assert_eq!(shown["data"][field], replaced[field], "{field}");
+    }
+
+    let valid = || Some(def("renamed", "true", "daily"));
+    let missing = format!("{url}/no-such-schedule");
+    let no_project = "/api/v1/projects/no-such-project/schedules";
+    for (method, uri, body) in [
+        (Method::GET, missing.as_str(), None),
+        (Method::PUT, missing.as_str(), valid()),
+        (Method::DELETE, missing.as_str(), None),
+        (Method::GET, no_project, None),
+        (Method::POST, no_project, valid()),
+    ] {
+        let (status, res) = call(&s, method.clone(), uri, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {res}");
+        assert_eq!(code(&res), "not_found", "{method} {uri}");
+    }
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn dev_deploy_steps_follow_orbits_list_rules(app: Application) {
     let s = state(&app).await;
     instance("shop", instance_status::ACTIVE).await;

@@ -7,7 +7,7 @@ use chrono::Utc;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use crate::api::tests::{TestState, call, state};
+use crate::api::tests::{GatewayRequests, TestState, call, state};
 use crate::db::{self, firewall as fdb};
 
 async fn node(name: &str, roles: &[&str]) {
@@ -137,12 +137,44 @@ async fn update_validates_its_fields(app: Application) {
         json!({"dns_server_override": 5}),
         json!({"dns_server_override": "not-an-ip"}),
         json!({"dns_server_override": "8.8.8.8"}),
+        json!({"nested_fleet": true}),
+        json!({"settings": {"nested_memory_cap_gib": 1025}}),
+        json!({"settings": {"task_slots": 0}}),
+        json!({"settings": {"task_slots": 65}}),
     ] {
         let (status, res) = patch(&state, "n1", body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed", "{body}");
     }
-    let (status, _) = patch(&state, "zz", json!({"platform": "linux"})).await;
+    let (status, res) = patch(&state, "zz", json!({"platform": "linux"})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(res["error"]["code"], "not_found");
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_wireguard_key_change_needs_gateway_authority(app: Application) {
+    let state = state(&app).await;
+    node("mac", &[]).await;
+    db::access::insert_operator_node("phone", "10.44.0.40", "ios", Utc::now())
+        .await
+        .unwrap();
+    db::access::add_grant("phone", "mac", Utc::now())
+        .await
+        .unwrap();
+    let before = db::get_node("mac").await.unwrap().unwrap();
+    let refused = state
+        .app
+        .request(Method::PATCH, "/api/v1/nodes/mac")
+        .with_ip([10, 44, 0, 40])
+        .json(json!({"wireguard_public_key": key(7)}))
+        .await;
+    refused.assert_status(StatusCode::FORBIDDEN);
+    let refused: Value = serde_json::from_str(&refused.text()).unwrap();
+    assert_eq!(refused["error"]["code"], "node_access.required");
+    let after = db::get_node("mac").await.unwrap().unwrap();
+    assert_eq!(after.wireguard_public_key, before.wireguard_public_key);
+    assert_eq!(crate::api::tests::operation_count().await, 0);
 }
 
 #[laravel::test(app = crate::app::testing)]
