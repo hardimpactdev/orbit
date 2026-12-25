@@ -66,6 +66,21 @@ async fn an_agents_wait_on_its_own_running_delegate_returns_at_once_with_next() 
         assert_eq!(ended["status"], "completed", "{ended}");
         assert_eq!(ended["timedOut"], false, "{ended}");
         assert!(ended.get("next").is_none(), "{ended}");
+
+        // A follow-up on the child is its own task: the finished run still answers for itself.
+        let sent = agent
+            .ok(
+                "conn_thread_send",
+                json!({"threadId": child, "message": "hang"}),
+            )
+            .await;
+        let waited = at_once(&mut agent, json!({"threadId": child})).await;
+        assert_eq!(waited["runId"], sent["runId"], "{waited}");
+        assert_eq!(waited["next"], RUNNING_TASK_NEXT, "{waited}");
+        let first = json!({"threadId": child, "runId": task["childRunId"]});
+        let ended = at_once(&mut agent, first).await;
+        assert_eq!(ended["status"], "completed", "{ended}");
+        assert!(ended.get("next").is_none(), "{ended}");
     }
     f.service.config.engine.shutdown().await;
 }

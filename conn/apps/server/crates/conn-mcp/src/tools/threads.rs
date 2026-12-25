@@ -1701,27 +1701,31 @@ pub(super) async fn wait_for_run(
     }
 }
 
-/// `conn_thread_wait`. An agent never blocks on its own running delegate: the completion wakes
-/// it, so the call only looks and says so in `next`. A caller with no thread just waits.
+/// `conn_thread_wait`. An agent never blocks on its own open delegate: the completion wakes
+/// it, so the call only looks and says so in `next`. That holds after the child's turn ended
+/// too, while the task still waits on the child's own work. A caller with no thread just waits.
 pub(super) async fn wait(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = thread_id(args);
     // `loadTargetThread` and `threadNotFound`: T3's text for this tool, with a hint when the
     // id names an MCP-made thread without its `mcp:` prefix.
-    if let Err(error) = cx.projection(id).await {
-        let ToolError::Failure { code, .. } = &error else {
-            return Err(error);
-        };
-        if *code != "thread_not_found" {
-            return Err(error);
+    let child = match cx.projection(id).await {
+        Ok(projection) => projection,
+        Err(error) => {
+            let ToolError::Failure { code, .. } = &error else {
+                return Err(error);
+            };
+            if *code != "thread_not_found" {
+                return Err(error);
+            }
+            let prefixed = format!("mcp:{id}");
+            let message = if cx.projection(&prefixed).await.is_ok() {
+                format!("Thread {id} was not found. Did you mean `{prefixed}`?")
+            } else {
+                format!("Thread {id} was not found.")
+            };
+            return Err(fail("thread_not_found", message));
         }
-        let prefixed = format!("mcp:{id}");
-        let message = if cx.projection(&prefixed).await.is_ok() {
-            format!("Thread {id} was not found. Did you mean `{prefixed}`?")
-        } else {
-            format!("Thread {id} was not found.")
-        };
-        return Err(fail("thread_not_found", message));
-    }
+    };
     let timeout = args
         .get("timeoutMs")
         .and_then(Value::as_f64)
@@ -1731,30 +1735,31 @@ pub(super) async fn wait(cx: &Cx<'_>, args: &Args) -> ToolResult {
     } else {
         Until::Ended
     };
-    let wakes = super::tasks::waking_task(cx, |row| row["childThreadId"] == id)
-        .await?
-        .is_some();
-    let timeout = if wakes { 0 } else { timeout };
-    let (run, unfinished, result_run) = wait_for_run(
-        cx,
-        id,
-        str_arg(args, "runId"),
-        Duration::from_millis(timeout),
-        until,
-    )
-    .await?;
+    let tasks = super::tasks::waking_tasks(cx, |row| row["childThreadId"] == id).await?;
+    let delegate = !tasks.is_empty();
+    let timeout = if delegate { 0 } else { timeout };
+    let named = str_arg(args, "runId");
+    let (run, unfinished, result_run) =
+        wait_for_run(cx, id, named, Duration::from_millis(timeout), until).await?;
+    // A named run that ended is an answer of its own, unless its task is one still open.
+    let wakes = delegate
+        && (unfinished
+            || named.is_none()
+            || run.as_ref().is_some_and(|run| {
+                tasks
+                    .iter()
+                    .any(|task| super::tasks::owns_run(task, &child["thread"], run))
+            }));
     let mut out = json!({
         "threadId": id,
         "runId": run.as_ref().map_or(Value::Null, |r| r["id"].clone()),
         "status": run.as_ref().map_or(json!("idle"), |r| r["status"].clone()),
         "timedOut": unfinished && !wakes,
     });
-    if unfinished && matches!(cx.caller, Caller::Thread(_)) {
-        out["next"] = json!(if wakes {
-            super::tasks::RUNNING_TASK_NEXT
-        } else {
-            super::tasks::TIMED_OUT_WAIT_NEXT
-        });
+    if wakes {
+        out["next"] = json!(super::tasks::RUNNING_TASK_NEXT);
+    } else if unfinished && matches!(cx.caller, Caller::Thread(_)) {
+        out["next"] = json!(super::tasks::TIMED_OUT_WAIT_NEXT);
     }
     if let Some(result) = result_run {
         out["resultRun"] = json!({"runId": result["id"], "status": result["status"]});

@@ -26,7 +26,7 @@ use conn_contract::{ThreadId, from_json};
 use serde_json::{Map, Value, json};
 
 use crate::peers::{PeerCall, PeerFailure, PeerLimits, PeerSender, scope_request};
-use crate::tools::tasks::{RUNNING_TASK_NEXT, TIMED_OUT_WAIT_NEXT, waking_task};
+use crate::tools::tasks::{RUNNING_TASK_NEXT, TIMED_OUT_WAIT_NEXT, waking_tasks};
 use crate::tools::{Args, Cx, ToolError, ToolResult, fail};
 use crate::{Caller, McpService};
 
@@ -1878,32 +1878,38 @@ pub(crate) async fn read_task(
 }
 
 /// `conn_thread_wait` for a thread in `environment`. As for a local one, an agent never blocks
-/// on its own running delegate there: its row here answers, and the completion wakes it. The
+/// on its own open delegate there: its row here answers, and the completion wakes it. Follow-ups
+/// queued on one thread are a task each: the row of the named run answers, else the newest. The
 /// follower's own waits ([`McpService::there`]) do not come through here.
 pub(crate) async fn wait(cx: &Cx<'_>, environment: String, mut args: Args) -> ToolResult {
-    let task = waking_task(cx, |row| {
+    let tasks = waking_tasks(cx, |row| {
         row["remoteChild"]["environmentId"] == environment.as_str()
             && Some(&row["remoteChild"]["threadId"]) == args.get("threadId")
     })
     .await?;
-    if let Some(row) = &task {
+    let task = match args.get("runId") {
+        Some(run) => tasks.iter().find(|row| row["remoteChild"]["runId"] == *run),
+        None => tasks.last(),
+    };
+    if let Some(row) = task {
         let remote = &row["remoteChild"];
-        if args.get("runId").is_none_or(|run| *run == remote["runId"]) {
-            return Ok(json!({
-                "threadId": remote["threadId"],
-                "runId": remote["runId"],
-                "status": if remote["pendingRequest"].is_object() { "waiting" } else { "running" },
-                "timedOut": false,
-                "next": RUNNING_TASK_NEXT,
-            }));
-        }
+        return Ok(json!({
+            "threadId": remote["threadId"],
+            "runId": remote["runId"],
+            "status": if remote["pendingRequest"].is_object() { "waiting" } else { "running" },
+            "timedOut": false,
+            "next": RUNNING_TASK_NEXT,
+        }));
+    }
+    let delegate = !tasks.is_empty();
+    if delegate {
         // Another run of that thread may have ended already: look there without waiting.
         args.insert("timeoutMs".into(), json!(1));
     }
     let mut waited = cx.forward("conn_thread_wait", args, environment).await?;
     if waited["timedOut"] == true && matches!(cx.caller, Caller::Thread(_)) {
-        waited["timedOut"] = json!(task.is_none());
-        waited["next"] = json!(if task.is_some() {
+        waited["timedOut"] = json!(!delegate);
+        waited["next"] = json!(if delegate {
             RUNNING_TASK_NEXT
         } else {
             TIMED_OUT_WAIT_NEXT

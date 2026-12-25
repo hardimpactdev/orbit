@@ -2254,3 +2254,41 @@ async fn a_running_remote_task_tells_its_parent_to_end_its_turn() {
         f.service.stop_remote_tasks().await;
     }
 }
+
+/// Two follow-ups open on one thread there are two tasks: the parent's wait answers for the
+/// run it names, else for the newest, from the tasks here. Nothing is asked there.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wait_on_overlapping_remote_follow_ups_answers_for_the_right_run() {
+    let (f, peers, parent) = attachment_fixture("remote-overlap", remote_read("first")).await;
+    let original = remote_task(&f, &parent, "original").await;
+    f.service.config.engine.remote_task(json!({
+        "type":"delegated_task.remote.complete","commandId":"original-ended","threadId":parent,
+        "parentThreadId":parent,"taskId":original,"status":"completed","result":"Original report",
+        "stoppedThere":"ran-out"
+    })).await.unwrap();
+    remote_task(&f, &parent, "first").await;
+    remote_task(&f, &parent, "second").await;
+    let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+    for (named, answered) in [
+        (Value::Null, "second"),
+        (json!("second"), "second"),
+        (json!("first"), "first"),
+    ] {
+        let waited = agent
+            .ok(
+                "conn_thread_wait",
+                json!({"environmentId": "env-peer", "threadId": "shared", "runId": named}),
+            )
+            .await;
+        assert_eq!(
+            waited,
+            json!({"threadId": "shared", "runId": answered, "status": "running",
+                "timedOut": false, "next": crate::tools::tasks::RUNNING_TASK_NEXT})
+        );
+    }
+    assert!(
+        crate::lock(&peers.calls).is_empty(),
+        "no wait reached the peer"
+    );
+    f.service.stop_remote_tasks().await;
+}

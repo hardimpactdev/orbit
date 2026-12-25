@@ -123,7 +123,9 @@ Where they differ, because the engine does not do it yet:
 - `conn_thread_wait` ends on `waiting` too, as Orbit's driver expects; no restart chains, since the
   engine ends a run on restart. An agent never blocks on its own delegate, local or remote, whose
   end wakes it (`conn_engine::task_will_wake`): the call returns at once with the running task's
-  `next`. An agent's wait that times out on any other thread returns a `next` that points to
+  `next`, also after the child's own turn ended while its task still waits on the child's work.
+  With several open follow-ups on one thread, the named run's task answers, else the newest. An
+  agent's wait that times out on any other thread returns a `next` that points to
   `attach_subagent`. Callers with no thread (Conn CLI, Orbit's driver, a linked server's
   follower) wait as asked and get no `next`.
 - `conn_thread_update`: `rename` only.

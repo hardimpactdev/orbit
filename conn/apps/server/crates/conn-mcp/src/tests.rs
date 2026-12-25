@@ -5422,6 +5422,20 @@ async fn a_child_waiting_on_its_own_delegate_holds_its_result() {
     assert_eq!(status["status"], "running", "{status}");
     assert_eq!(status["workState"], "waiting_for_children");
     assert!(status["summary"].is_null());
+    // The child's turn ended but its task did not: the parent's wait still says it is woken.
+    for run in [Value::Null, child["childRunId"].clone()] {
+        let waited = parent_agent
+            .ok(
+                "conn_thread_wait",
+                json!({"threadId": child_id, "runId": run}),
+            )
+            .await;
+        assert_eq!(waited["runId"], child["childRunId"], "{waited}");
+        assert_eq!(waited["status"], "completed", "{waited}");
+        assert_eq!(waited["timedOut"], false, "{waited}");
+        assert_eq!(waited["next"], status["next"], "{waited}");
+        assert!(waited["next"].is_string(), "{waited}");
+    }
     let row = &projection_of(&f, &parent).await["subagents"][0];
     assert_eq!(row["status"], "running", "{row}");
     assert!(row["result"].is_null());
@@ -5437,6 +5451,11 @@ async fn a_child_waiting_on_its_own_delegate_holds_its_result() {
         )
         .await;
     assert_eq!(settled["timedOut"], false, "{settled}");
+    let waited = parent_agent
+        .ok("conn_thread_wait", json!({"threadId": child_id}))
+        .await;
+    assert_eq!(waited["status"], "completed", "{waited}");
+    assert!(waited.get("next").is_none(), "the task ended: {waited}");
     let status = parent_agent
         .ok("task_status", json!({"taskId": child["taskId"]}))
         .await;
