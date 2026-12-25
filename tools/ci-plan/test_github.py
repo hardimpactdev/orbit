@@ -1803,19 +1803,52 @@ class StationPublisherTests(unittest.TestCase):
         starters = [dict(r, state="starter") if r["name"].endswith(".sha256") else r for r in rows]
         self.assertEqual(list(github.station_prunable(starters, history, set())), [])
 
-    def test_retention_counts_a_commit_once_across_both_names(self):
+    def test_retention_keeps_older_builds_that_have_only_the_old_name(self):
         history = [f"{i:040x}" for i in range(25, 0, -1)]  # newest first
-        renamed = set(history[:12]) | {history[21]}  # published under both names; the rest only under the old one
+        renamed = set(history[:12])  # published under both names; the rest only under the old one
         rows = [{"id": 0, "name": name, "state": "uploaded", "created_at": "2026-12-01"}
                 for commit in history for pair in github.station_pairs(commit)
                 if commit in renamed or pair == github.station_names(commit, "orbit-station") for name in pair]
         for ident, row in enumerate(rows):
             row["id"] = ident + 1
         pruned = [[asset["name"] for asset in pair] for pair in github.station_prunable(rows, history, {history[0]})]
-        expected = [[sidecar, archive] for commit in history[github.KEEP_BUILDS:]
-                    for archive, sidecar in github.station_pairs(commit)
-                    if commit in renamed or archive.startswith("orbit-station-")]
+        expected = [list(reversed(github.station_names(commit, "orbit-station")))
+                    for commit in history[github.KEEP_BUILDS:]]
         self.assertEqual(pruned, expected)
+
+    def test_an_upload_interrupted_between_the_names_costs_no_rollback_pair(self):
+        # Newest first: the next successful publish, the interrupted one, then 20 commits under both names.
+        history = [f"{i:040x}" for i in range(github.KEEP_BUILDS + 2, 0, -1)]
+        latest, interrupted, previous = history[0], history[1], history[2:]
+        for member in (0, 1):  # the old name's archive, then its sidecar
+            with self.subTest(member=member):
+                release = FakeRelease()
+                for commit in previous:
+                    for name in (name for pair in github.station_pairs(commit) for name in pair):
+                        release.add(name, b"x")
+
+                def publish(commit):
+                    folder, _ = self.stage(sha=commit)
+                    with patch.dict(os.environ, {"GITHUB_SHA": commit}):
+                        github.station_publish(folder, commit)
+
+                with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets), \
+                        patch.object(github, "first_parent_history", lambda sha: history):
+                    failed = github.station_names(interrupted, "orbit-station")[member]
+                    release.fail_upload.add(failed)
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        publish(interrupted)
+                    publish(latest)
+                    with patch.dict(os.environ, {"GITHUB_SHA": latest}):
+                        removed = github.station_prune(latest)
+
+                # Only the oldest commit leaves, under both names, beside the upload GitHub never finished.
+                oldest = [name for pair in github.station_pairs(previous[-1]) for name in pair]
+                self.assertCountEqual(removed, [*oldest, failed])
+                for commit in [latest, *previous[:-1]]:  # 20 whole pairs under the old name, none without the new
+                    for pair in github.station_pairs(commit):
+                        self.assertLessEqual(set(pair), set(release.names()))
+                self.assertLessEqual(set(github.station_names(interrupted)), set(release.names()))
 
     def test_prune_deletes_only_station_assets_under_the_lock(self):
         history = [f"{i:040x}" for i in range(25, 0, -1)]

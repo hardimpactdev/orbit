@@ -19,7 +19,7 @@ name: Linux Conn Server
 #   off in tools/ci-plan/publishing.json. Verified bytes are immutable.
 # - Verify Linux Conn Server archive: a clean read-only job downloads both pairs anonymously, checks
 #   the conn-server one (tools/release/conn-server-verify.sh) and that the other holds the same bytes. Only this job's success makes the commit consumable.
-# - Prune: after that verification only, keep both pairs of the newest 20 published commits by main history.
+# - Prune: after that verification only, keep each name's newest 20 complete pairs by main history.
 #
 # Each job's summary names the commit and its failing stage. This workflow is separate from ci.yml:
 # no ci.yml job needs it, so a red Conn Server build never blocks, skips or cancels an Orbit build,

@@ -1086,11 +1086,14 @@ def station_publish(directory, sha, *, expected=None, environ=None, channel=MAIN
 
 
 def station_prunable(rows, history, protected, *, now=None):
-    """The Conn Server pairs of the commits past the newest KEEP_BUILDS published ones by main's
-    first-parent history, sidecar first, plus stale orphaned `starter` Station assets for unprotected commits. `history`
-    is newest first. A commit counts once, with a complete pair under either name, so a build from
-    before the second name keeps its place in the window. A commit not in it (a later push, or history this run cannot see) and every
-    `protected` commit is never pruned as a complete pair."""
+    """The Conn Server pairs of the commits outside every name's window, sidecar first, plus stale
+    orphaned `starter` Station assets for unprotected commits.
+
+    `history` is main's first-parent history, newest first. Each name's window is its own newest
+    KEEP_BUILDS complete pairs by that history, so an upload interrupted between the names never
+    costs the other name a rollback pair. A commit in either window keeps both its names. A commit
+    not in `history` (a later push, or history this run cannot see) and every `protected` commit is
+    never pruned as a complete pair."""
     if now is None:
         now = time.time()
     published = defaultdict(dict)
@@ -1106,9 +1109,12 @@ def station_prunable(rows, history, protected, *, now=None):
     rank = {commit: index for index, commit in enumerate(history)}
     complete = {commit: [pair for pair in station_pairs(commit) if all(name in found for name in pair)]
                 for commit, found in published.items() if commit in rank}
-    window = sorted((commit for commit, pairs in complete.items() if pairs), key=rank.get)
-    for commit in window[KEEP_BUILDS:]:
-        if commit not in protected:
+    ranked = sorted(complete, key=rank.get)
+    kept = set(protected)
+    for product in STATION_PRODUCTS:
+        kept.update([commit for commit in ranked if station_names(commit, product) in complete[commit]][:KEEP_BUILDS])
+    for commit in ranked:
+        if commit not in kept:
             for archive, sidecar in complete[commit]:
                 yield [published[commit][sidecar], published[commit][archive]]
     for asset in stale_starters:
@@ -1124,7 +1130,7 @@ def first_parent_history(sha):
 
 
 def station_prune(sha, *, environ=None, channel=MAIN):
-    """Retention after the verified download: keep the pairs of KEEP_BUILDS published commits on
+    """Retention after the verified download: keep KEEP_BUILDS complete pairs under each name on
     the channel's own release."""
     require_channel(channel)
     station_trusted_run(sha, environ)
