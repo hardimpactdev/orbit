@@ -6,7 +6,7 @@ import { statSync, readFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSy
 import { tmpdir } from "node:os";
 import { parse } from "../world";
 import { members, readWorld, command, volumePool, type World } from "../lib/incus";
-import { verifyProcess, disks, down, enroll, manage, runnerForwarding } from "../lib/world";
+import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding } from "../lib/world";
 
 import { diagnostic, serialize } from "../lib/diagnostics";
 import { apps, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
@@ -169,7 +169,7 @@ test("runner forwarding is scoped to the new bridge and unwinds a partial up", a
   let policy = "-P FORWARD ACCEPT";
   const run = (args: string[]) => {
     // Looking for leaked loops and mounts needs no root.
-    if (args[0] === "losetup" || args[0] === "findmnt") return "";
+    if (args[0].endsWith("losetup") || args[0] === "findmnt") return "";
     expect(args.slice(0, 5)).toEqual(["sudo", "-n", "iptables", "-w", "5"]);
     if (args[5] === "-S") return policy;
     changes.push(args.slice(5));
@@ -396,7 +396,7 @@ test("nested worlds remove only owned volumes before a disposable pool and check
             world,
             async () => "[]",
             (args) => {
-              if (!args.includes(leak)) return "";
+              if (!args[0].endsWith(leak)) return "";
               return leak === "losetup"
                 ? "/var/lib/incus/disks/" + w.id + ".img"
                 : "/var/lib/incus/storage-pools/" + w.id;
@@ -664,6 +664,43 @@ test("golden worlds never land in the host's default project", () => {
   } finally {
     rmSync(dir, { recursive: true });
   }
+});
+
+test("pruning refuses the default project whatever else is set, and needs no pool", () => {
+  const dir = mkdtempSync(tmpdir() + "/proof-");
+  try {
+    writeFileSync(dir + "/incus", '#!/bin/sh\necho "$*" >>"$CALLS"\necho "[]"\n', { mode: 0o755 });
+    const prune = (settings: Record<string, string>) =>
+      Bun.spawnSync([process.execPath, "proofs/world.ts", "prune-golden"], {
+        env: { PATH: dir + ":" + process.env.PATH, CALLS: dir + "/calls", ...settings },
+        timeout: 4000,
+      });
+    const wrong: Record<string, string>[] = [
+      {},
+      { ORBIT_PROOF_PROJECT: "default" },
+      { ORBIT_PROOF_GOLDEN: "1", ORBIT_PROOF_POOL: "pool" },
+    ];
+    for (const settings of wrong) {
+      const refused = prune(settings);
+      expect(refused.exitCode).not.toBe(0);
+      expect(refused.stderr.toString()).toContain("set ORBIT_PROOF_PROJECT");
+      expect(existsSync(dir + "/calls")).toBe(false);
+    }
+    const pruned = prune({ ORBIT_PROOF_PROJECT: "orbit-proofs" });
+    expect(pruned.stderr.toString()).toBe("");
+    expect(JSON.parse(pruned.stdout.toString())).toEqual({ removed: [] });
+    expect(readFileSync(dir + "/calls", "utf8")).toContain("project=orbit-proofs");
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("teardown finds losetup without sbin on PATH", () => {
+  const nowhere = () => null;
+  expect(losetup(() => "/opt/bin/losetup", () => true)).toBe("/opt/bin/losetup");
+  expect(losetup(nowhere, () => true)).toBe("/usr/sbin/losetup");
+  expect(losetup(nowhere, (path) => path === "/sbin/losetup")).toBe("/sbin/losetup");
+  expect(losetup(nowhere, () => false)).toBe("losetup");
 });
 
 test("a template is never out of reach of both teardown and pruning while it is published", async () => {

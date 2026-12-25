@@ -26,10 +26,11 @@ const DAY = 86_400_000;
 export const MAX_AGE = 7 * DAY;
 
 // Templates outlive every run, so they must never land among a host's own instances.
-export function checkHost(on = enabled, name = project, pool = sharedPool) {
+// Pruning deletes them again, with or without the setting that makes a run use them.
+export function checkHost(on = enabled, name = project, pool = sharedPool, requirePool = true) {
   if (!on) return;
   if (name === "default") throw Error("golden worlds need their own Incus project, set ORBIT_PROOF_PROJECT");
-  if (!pool) throw Error("golden worlds need ORBIT_PROOF_POOL");
+  if (requirePool && !pool) throw Error("golden worlds need ORBIT_PROOF_POOL");
 }
 
 const tag = "user.proof-golden";

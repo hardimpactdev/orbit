@@ -586,6 +586,11 @@ async function resume(w: World) {
     if (installedStation(w, node) !== w.station!.sha256) throw Error("Station install mismatch");
 }
 
+// Listing loop devices needs no root, but the tool lives in sbin, which a service's
+// PATH can lack.
+export const losetup = (which = Bun.which, exists = existsSync) =>
+  which("losetup") ?? ["/usr/sbin/losetup", "/sbin/losetup"].find((path) => exists(path)) ?? "losetup";
+
 // Only delete tagged resources. The initial state predates even the first create.
 export async function down(
   w: World,
@@ -652,7 +657,7 @@ export async function down(
     // Even a failed create may have left a loop or mount. Report both
     // without detaching anything or masking earlier deletion errors.
     for (const [args, path] of [
-      [["losetup", "--list", "--noheadings", "--output", "BACK-FILE"], "/" + w.id + ".img"],
+      [[losetup(), "--list", "--noheadings", "--output", "BACK-FILE"], "/" + w.id + ".img"],
       [["findmnt", "--raw", "--noheadings", "--output", "TARGET"], "/storage-pools/" + w.id],
     ] as const) {
       try {
@@ -668,7 +673,7 @@ export async function down(
 
 export async function manage(action: string, path: string, topology?: Topology, slot = 0) {
   if (action === "prune-golden") {
-    golden.checkHost();
+    golden.checkHost(true, project, sharedPool, false);
     return golden.prune();
   }
   if (action === "down" && !existsSync(path)) return { removed: false };
