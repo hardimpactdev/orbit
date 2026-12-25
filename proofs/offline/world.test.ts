@@ -337,10 +337,9 @@ esac`,
     expect(receipt.error).toContain("Failed to fetch");
     expect(receipt.error).not.toContain("synthetic:secret");
     expect(statSync(dir + "/state").mode & 0o777).toBe(0o600);
-    const world = readWorld(dir + "/state");
-    expect(world.attestation_digest).toBeUndefined();
-    rmSync(nestedSetting(world), { force: true });
+    expect(readWorld(dir + "/state").attestation_digest).toBeUndefined();
   } finally {
+    if (existsSync(dir + "/state")) rmSync(nestedSetting(readWorld(dir + "/state")), { force: true });
     rmSync(dir, { recursive: true });
   }
 });
@@ -846,6 +845,28 @@ test("a template is never out of reach of both teardown and pruning while it is 
       expect(tags["user.proof"]).toBe("");
     }
   }
+});
+
+test("a rename that only lost another world's bridge still publishes, and no other failure does", async () => {
+  const world = { ...goldenWorld, topology: "control", release: { commit: "a", sha256: "b" } } as World;
+  const lost = 'incus rename failed (1): Error: Failed to load network "default" in project "op00000000000a" for dnsmasq update: Network not found';
+  const attempt = async (message: string, renamed: boolean) => {
+    const cleared: string[] = [];
+    await publish(
+      world,
+      async (...args) => {
+        if (args[0] === "rename") throw Error(message);
+        if (args[1] === "show" && !renamed) throw Error("Instance not found");
+        if (args[0] === "config" && args.at(-1) === "user.proof=") cleared.push(args[2]);
+        return "";
+      },
+      { instances: [], volumes: [] },
+    );
+    return cleared;
+  };
+  expect((await attempt(lost, true)).toSorted()).toEqual(members(world).map((g) => templateName(world) + "-" + g).toSorted());
+  await expect(attempt(lost, false)).rejects.toThrow();
+  await expect(attempt("incus rename failed (1): Error: Network not found", true)).rejects.toThrow();
 });
 
 test("publishing removes what it replaces in its own slot, and only after it is complete", async () => {
