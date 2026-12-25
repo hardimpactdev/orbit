@@ -1962,8 +1962,8 @@ async fn a_remote_childs_question_or_approval_wakes_its_parent_once() {
             assert_eq!(wakes[0].1, "queued");
             let text = wakes[0].0["text"].as_str().unwrap();
             assert!(
-                text.contains("[Remote spike](orbit://thread/env-peer/shared)")
-                    || text.contains("orbit://thread/env-peer/shared"),
+                text.contains("[Remote spike](conn://thread/env-peer/shared)")
+                    || text.contains("conn://thread/env-peer/shared"),
                 "{text}"
             );
             if kind == "user_input" {

@@ -41,9 +41,12 @@ pub enum DeepLink {
     },
     /// `conn://open-workspace?path=<abs-path>` or `conn://workspace-root?path=<abs-path>`.
     WorkspaceRoot(String),
-    /// `conn://document/<project>/<entry>` (also `conn-dev://`, `orbit://`, `orbit-dev://`): an
+    /// `orbit://document/<project>/<entry>` (also `orbit-dev://`, `conn://`, `conn-dev://`): an
     /// Orbit Project document to open read-only in the Files panel.
     Document(DocumentLink),
+    /// `orbit://task/<id>` (also `orbit-dev://`, `conn://`, `conn-dev://`): an Orbit task to open
+    /// in Mission Control. Hub writes these links (`[Title](orbit://task/42)`).
+    Task(i64),
 }
 
 /// An Orbit Project document a link names: `<scheme>://document/<project>/<entry>`, where the
@@ -192,12 +195,12 @@ pub fn is_thread_link_terminator(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '<' | '>' | ')' | '"' | '\'')
 }
 
-/// Whether links copied from this process carry the development scheme
+/// Whether links copied from this process carry a development scheme
 /// ([`copy_development_links`]).
 static COPIES_DEVELOPMENT_LINKS: AtomicBool = AtomicBool::new(false);
 
-/// Makes [`copied_thread_link`] write `conn-dev://`, for a bundle that answers that scheme and
-/// not `conn://`. The app decides once, at launch.
+/// Makes [`copied_thread_link`] and [`copied_link`] write `conn-dev://` and `orbit-dev://`, for a
+/// bundle that answers those schemes and not the production ones. The app decides once, at launch.
 pub fn copy_development_links() {
     COPIES_DEVELOPMENT_LINKS.store(true, Ordering::Relaxed);
 }
@@ -214,12 +217,38 @@ pub fn format_thread_link(environment_id: &str, thread_id: &str) -> String {
 /// development build ([`copy_development_links`]), so opening the link leads back to this app.
 #[must_use]
 pub fn copied_thread_link(environment_id: &str, thread_id: &str) -> String {
-    let scheme = if COPIES_DEVELOPMENT_LINKS.load(Ordering::Relaxed) {
-        "conn-dev"
-    } else {
-        "conn"
+    let development = COPIES_DEVELOPMENT_LINKS.load(Ordering::Relaxed);
+    thread_link_in(own_scheme(false, development), environment_id, thread_id)
+}
+
+/// What "Copy Link" writes for a link in a message: a thread in Conn's own scheme, a document or a
+/// task in Orbit's, each in its development form in a development build. The rest of the link, and
+/// any other link, stays as written.
+#[must_use]
+pub fn copied_link(link: &str) -> String {
+    copied_link_in(link, COPIES_DEVELOPMENT_LINKS.load(Ordering::Relaxed))
+}
+
+fn copied_link_in(link: &str, development: bool) -> String {
+    let orbit_object = match parse_deep_link(link) {
+        Some(DeepLink::Document(_) | DeepLink::Task(_)) => true,
+        Some(DeepLink::Thread { .. }) => false,
+        _ => return link.to_owned(),
     };
-    thread_link_in(scheme, environment_id, thread_id)
+    link.trim().split_once("://").map_or_else(
+        || link.to_owned(),
+        |(_, rest)| format!("{}://{rest}", own_scheme(orbit_object, development)),
+    )
+}
+
+/// The scheme links are written in: Orbit's for the Hub's objects, Conn's for threads.
+const fn own_scheme(orbit_object: bool, development: bool) -> &'static str {
+    match (orbit_object, development) {
+        (true, true) => "orbit-dev",
+        (true, false) => "orbit",
+        (false, true) => "conn-dev",
+        (false, false) => "conn",
+    }
 }
 
 fn thread_link_in(scheme: &str, environment_id: &str, thread_id: &str) -> String {
@@ -325,6 +354,15 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
                 thread_id,
                 environment_id: env,
             })
+        }
+        "task" => {
+            let id = parsed.path().strip_prefix('/')?;
+            let id = id.strip_suffix('/').unwrap_or(id);
+            let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+            (digits && !id.starts_with('0'))
+                .then(|| id.parse().ok())
+                .flatten()
+                .map(DeepLink::Task)
         }
         "open-workspace" | "workspace-root" => {
             let path = query_param(&parsed, &["workspaceRoot", "path"])?;
@@ -1032,6 +1070,61 @@ mod tests {
         assert_eq!(parse_deep_link("orbit://thread/env-1/thr-9"), expected);
     }
 
+    #[test]
+    fn reads_a_task_link_in_every_scheme() {
+        for raw in [
+            "orbit://task/42",
+            "orbit-dev://task/42/",
+            "conn://task/42?tab=brief",
+            "ORBIT://task/42",
+        ] {
+            assert_eq!(parse_deep_link(raw), Some(DeepLink::Task(42)), "{raw}");
+        }
+        for raw in [
+            "orbit://task",
+            "orbit://task/",
+            "orbit://task/0",
+            "orbit://task/042",
+            "orbit://task/-4",
+            "orbit://task/42/agents",
+            "orbit://task/abc",
+            "orbit://task/99999999999999999999",
+            "https://task/42",
+        ] {
+            assert_eq!(parse_deep_link(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn copied_links_carry_the_scheme_of_what_they_name() {
+        for (link, production, development) in [
+            (
+                "orbit://thread/env-1/thr-9",
+                "conn://thread/env-1/thr-9",
+                "conn-dev://thread/env-1/thr-9",
+            ),
+            (
+                "conn://document/orbit/341?version=2#L10",
+                "orbit://document/orbit/341?version=2#L10",
+                "orbit-dev://document/orbit/341?version=2#L10",
+            ),
+            (
+                "conn-dev://task/42",
+                "orbit://task/42",
+                "orbit-dev://task/42",
+            ),
+            (
+                "conn://workspace/x",
+                "conn://workspace/x",
+                "conn://workspace/x",
+            ),
+            ("https://a.test/x", "https://a.test/x", "https://a.test/x"),
+        ] {
+            assert_eq!(copied_link_in(link, false), production);
+            assert_eq!(copied_link_in(link, true), development);
+        }
+    }
+
     fn thread(environment_id: Option<&str>, thread_id: &str) -> Option<DeepLink> {
         Some(DeepLink::Thread {
             thread_id: thread_id.to_owned(),
@@ -1152,7 +1245,7 @@ mod tests {
         // A route no parser knows is no deep link, but stays an in-app scheme: it never goes to
         // the system.
         for raw in [
-            "orbit://task/42",
+            "orbit://tasks/42",
             "orbit-dev://app/welcome",
             "ORBIT://nothing",
         ] {

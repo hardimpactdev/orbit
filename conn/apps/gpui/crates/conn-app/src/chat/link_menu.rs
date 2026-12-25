@@ -9,7 +9,9 @@ use conn_contract::{
     OrchestrationV2Command, OrchestrationV2CommandThreadPullRequestLink,
     OrchestrationV2CommandThreadPullRequestUnlink, ThreadPullRequestLinkSource, lit,
 };
-use conn_desktop::control::{is_conn_scheme, is_web_url, parse_deep_link, parse_document_link};
+use conn_desktop::control::{
+    copied_link, is_conn_scheme, is_web_url, parse_deep_link, parse_document_link,
+};
 use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -501,7 +503,9 @@ impl ChatView {
                 }
             }
             LinkMenuAction::OpenInApp => cx.emit(ChatEvent::OpenDeepLink(href)),
-            LinkMenuAction::CopyLink => cx.write_to_clipboard(ClipboardItem::new_string(href)),
+            LinkMenuAction::CopyLink => {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied_link(&href)));
+            }
             LinkMenuAction::LinkToThread => self.update_thread_pull_request_link(&href, true, cx),
             LinkMenuAction::UnlinkFromThread => {
                 self.update_thread_pull_request_link(&href, false, cx);
@@ -861,6 +865,7 @@ mod tests {
             "conn-dev://workspace/",
             "orbit-dev://workspace/x",
             "orbit://thread/env-1/thr-1",
+            "orbit://task/42",
         ] {
             assert_eq!(
                 conn_link_menu_items(href),
@@ -875,7 +880,7 @@ mod tests {
         for href in [
             "conn://app/welcome",
             "conn-dev://nothing",
-            "orbit://task/42",
+            "orbit://tasks/42",
         ] {
             assert_eq!(
                 conn_link_menu_items(href),

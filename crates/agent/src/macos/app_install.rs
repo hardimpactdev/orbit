@@ -62,9 +62,13 @@ use uuid::Uuid;
 use zip::read::{ArchiveOffset, Config as ZipConfig, ZipArchive};
 
 #[cfg(all(test, not(target_os = "macos")))]
+use crate::mac_app_forwarder as app_forwarder;
+#[cfg(all(test, not(target_os = "macos")))]
 use crate::mac_app_sign as app_sign;
 #[cfg(all(test, not(target_os = "macos")))]
 use crate::mac_policy_config as policy_config;
+#[cfg(target_os = "macos")]
+use crate::macos::app_forwarder;
 #[cfg(target_os = "macos")]
 use crate::macos::app_sign;
 #[cfg(target_os = "macos")]
@@ -129,6 +133,9 @@ pub(crate) struct InstallEnv {
     /// Test-only switch allowing unprivileged temp-dir `app-install.toml` fixtures.
     #[cfg(test)]
     pub(crate) require_root_policy: bool,
+    /// Test-only: treats the rollback directory as another volume, which a temp dir cannot be.
+    #[cfg(test)]
+    pub(crate) rollback_on_other_mount: bool,
 }
 
 impl InstallEnv {
@@ -148,6 +155,8 @@ impl InstallEnv {
             trusted_team_ids_override: None,
             #[cfg(test)]
             require_root_policy: true,
+            #[cfg(test)]
+            rollback_on_other_mount: false,
         }
     }
 
@@ -297,6 +306,15 @@ impl InstallEnv {
         self.state_dir
             .join("app-installs")
             .join(format!("{}.json", target.slug()))
+    }
+
+    /// Whether an app on device `app_dev` can be renamed into a rollback slot on `rollback_dev`.
+    fn shares_rollback_mount(&self, app_dev: u64, rollback_dev: u64) -> bool {
+        #[cfg(test)]
+        if self.rollback_on_other_mount {
+            return false;
+        }
+        app_dev == rollback_dev
     }
 
     fn staging_root(&self) -> PathBuf {
@@ -1490,6 +1508,7 @@ async fn execute_install(
             // Guard against silently replacing an unrelated app occupying the destination path.
             if pre_spec.guard_unrelated_destination
                 && is_real_directory(&pre_live_path)
+                && !app_forwarder::is_forwarder(&pre_live_path)
                 && existing_record
                     .as_ref()
                     .is_none_or(|rec| rec.install_path != pre_live_str)
@@ -1704,18 +1723,33 @@ async fn execute_install(
             verifier.as_ref(),
             &post_controls,
         );
+        remove_spent_forwarders(&dest_dir, &live_app_path, &post_spec, verifier.as_ref());
         let restarted = swap_with_rollback(
             &post_env,
             &dest_dir,
             &staged_app_path,
             &live_app_path,
-            retired_app_path.as_deref(),
+            retired_app_path.as_ref().map(|(path, _)| path.as_path()),
             &post_order,
             &post_spec,
             user_owner,
             verifier.as_ref(),
             &post_controls,
         )?;
+        // A Commander still running only ever looks at the path it was launched from. The install
+        // stands without this: it then offers no update until Commander is quit by hand.
+        if let Some((path, bundle_id)) = &retired_app_path
+            && bundle_id == app_forwarder::COMMANDER_BUNDLE_ID
+            && verifier.is_app_running(&[app_forwarder::COMMANDER_EXECUTABLE.to_owned()])
+            && let Err(err) = app_forwarder::write(
+                path,
+                &post_order.source_commit,
+                &post_order.release_version,
+                |staged| user_owner.map_or(Ok(()), |(uid, gid)| lchown_tree(staged, uid, gid)),
+            )
+        {
+            tracing::warn!(error = %err, "could not leave a forwarder for the running Commander");
+        }
 
         // Step 7: Atomically persist local install record (0600) and return sanitized receipt.
         let receipt_path = post_env.receipt_path(post_order.app.clone());
@@ -1818,7 +1852,7 @@ fn retired_apps<'a>(
 /// is a real directory this Technician installed (its install record names that exact path) and it
 /// still verifies as the identity approved for that name, which may carry another bundle ID than
 /// the order (`Commander.app` is `com.nckrtl.conn`, `Conn.app` is `dev.hardimpact.conn`). Such a
-/// bundle is retired atomically by [`swap_with_rollback`].
+/// bundle is retired atomically by [`swap_with_rollback`]. Returns its path and bundle ID.
 ///
 /// Anything else at such a path (symlink, unmanaged copy, or a foreign app) is left untouched.
 fn managed_retired_app_path(
@@ -1828,7 +1862,7 @@ fn managed_retired_app_path(
     spec: &ResolvedInstallSpec,
     verifier: &dyn BundleVerifier,
     controls: &RunControls,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, String)> {
     if spec.retired_apps.is_empty() {
         return None;
     }
@@ -1847,8 +1881,34 @@ fn managed_retired_app_path(
                 verifier,
                 controls,
             ))
-        .then_some(path)
+        .then(|| (path, bundle_id.clone()))
     })
+}
+
+/// Removes the forwarders earlier installs left ([`app_forwarder`]) once Commander no longer runs,
+/// and the one at `live_app_path` always: this install puts the app itself there.
+fn remove_spent_forwarders(
+    dest_dir: &Path,
+    live_app_path: &Path,
+    spec: &ResolvedInstallSpec,
+    verifier: &dyn BundleVerifier,
+) {
+    let forwarders: Vec<PathBuf> = spec
+        .retired_apps
+        .iter()
+        .map(|(name, _)| dest_dir.join(name))
+        .chain([live_app_path.to_path_buf()])
+        .filter(|path| app_forwarder::is_forwarder(path))
+        .collect();
+    if forwarders.is_empty() {
+        return;
+    }
+    let running = verifier.is_app_running(&[app_forwarder::COMMANDER_EXECUTABLE.to_owned()]);
+    for path in forwarders {
+        if path == live_app_path || !running {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// Verifies a staged or live `.app` bundle against every policy requirement in `order` and `spec`:
@@ -4163,8 +4223,10 @@ impl Drop for SiblingDirGuard {
 /// never leaves `/Applications/Conn.app` missing.
 ///
 /// When `retired_app_path` names a verified managed bundle under another approved name (see
-/// [`managed_retired_app_path`]), it is moved aside right after the new bundle lands, restored if
-/// that move or post-swap verification fails, and retained as the rollback copy on success.
+/// [`managed_retired_app_path`]), its rollback copy is secured before it stops being installed: on
+/// the rollback volume it moves straight into the slot, and on another volume it is copied there
+/// before anything is touched. A failure leaves or puts it back where it was and withdraws the new
+/// bundle.
 #[allow(clippy::too_many_arguments)]
 fn swap_with_rollback(
     env: &InstallEnv,
@@ -4222,74 +4284,75 @@ fn swap_with_rollback(
         stage_path
     };
 
-    // 2. Prepare rollback for any existing live bundle without ever leaving `live_app_path` empty
-    //    during a slow cross-mount copy.
+    // 2. Prepare the rollback slot, and every copy it needs from another mount, while each
+    //    installed app stays where it is.
+    let device = |path: &Path| fs::symlink_metadata(path).ok().map(|meta| meta.dev());
+    let live_dev = device(live_app_path);
     let mut rollback_slot_dir: Option<PathBuf> = None;
     let mut same_mount_backup: Option<PathBuf> = None;
     let mut sibling_old: Option<SiblingDirGuard> = None;
+    let mut retired: Option<RetiredApp<'_>> = None;
 
-    if let Ok(live_meta) = fs::symlink_metadata(live_app_path) {
-        let live_dev = live_meta.dev();
-        ensure_private_dir(&rollback_app_root, error_code::SWAP_FAILED)?;
-        let prev_id = format!(
-            "{:016}-{:.8}",
-            Utc::now().timestamp_millis().max(0),
-            Uuid::new_v4().simple()
-        );
-        let slot_dir = rollback_app_root.join(prev_id);
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&slot_dir)
-            .map_err(|_| {
-                ActionError::coded(
-                    error_code::SWAP_FAILED,
-                    "failed to create local rollback directory",
-                )
-            })?;
-        let rollback_dev = fs::symlink_metadata(&slot_dir)
-            .map_err(|_| {
-                let _ = fs::remove_dir_all(&slot_dir);
-                ActionError::coded(
-                    error_code::SWAP_FAILED,
-                    "failed to inspect local rollback directory",
-                )
-            })?
-            .dev();
-        let rollback_app = slot_dir.join(&spec.primary_app_name);
-
-        if live_dev == rollback_dev {
-            // Instantaneous same-mount move directly into the rollback slot.
-            if let Err(err) = fs::rename(live_app_path, &rollback_app) {
-                let _ = fs::remove_dir_all(&slot_dir);
-                return Err(ActionError::coded(
-                    error_code::SWAP_FAILED,
-                    format!("failed to move existing app into rollback slot: {err}"),
-                ));
+    if live_dev.is_some() || retired_app_path.is_some() {
+        let (slot_dir, rollback_dev) = create_rollback_slot(&rollback_app_root)?;
+        let abandon = |err: String| {
+            let _ = fs::remove_dir_all(&slot_dir);
+            ActionError::coded(error_code::SWAP_FAILED, err)
+        };
+        if let Some(path) = retired_app_path {
+            let name = path
+                .file_name()
+                .ok_or_else(|| abandon("retired app path has no name".into()))?;
+            let slot_copy = slot_dir.join(name);
+            let same_mount =
+                device(path).is_some_and(|dev| env.shares_rollback_mount(dev, rollback_dev));
+            if !same_mount {
+                copy_dir_preserving_symlinks(path, &slot_copy).map_err(|err| {
+                    abandon(format!(
+                        "failed to copy the retired app into rollback slot: {err}"
+                    ))
+                })?;
             }
-            rollback_slot_dir = Some(slot_dir);
-            same_mount_backup = Some(rollback_app);
-        } else {
-            // Cross-mount rollback: copy live app into rollback slot FIRST while live app stays
-            // intact, then instantaneously rename live app to a same-mount sibling.
-            if let Err(err) = copy_dir_preserving_symlinks(live_app_path, &rollback_app) {
-                let _ = fs::remove_dir_all(&slot_dir);
-                return Err(ActionError::coded(
-                    error_code::SWAP_FAILED,
-                    format!("failed to copy existing app into rollback slot: {err}"),
-                ));
-            }
-            let old_sibling_path =
-                dest_dir.join(format!(".orbit-app-old-{}", Uuid::new_v4().simple()));
-            if let Err(err) = fs::rename(live_app_path, &old_sibling_path) {
-                let _ = fs::remove_dir_all(&slot_dir);
-                return Err(ActionError::coded(
-                    error_code::SWAP_FAILED,
-                    format!("failed to move existing app aside for swap: {err}"),
-                ));
-            }
-            rollback_slot_dir = Some(slot_dir);
-            sibling_old = Some(SiblingDirGuard::new(old_sibling_path));
+            // Where it goes once the new bundle has landed: the slot itself, or a sibling that is
+            // deleted once the copy in the slot is the one that counts.
+            let moved_to = if same_mount {
+                slot_copy
+            } else {
+                dest_dir.join(format!(".orbit-app-legacy-{}", Uuid::new_v4().simple()))
+            };
+            retired = Some(RetiredApp {
+                path,
+                moved_to,
+                in_slot: same_mount,
+            });
         }
+        if let Some(live_dev) = live_dev {
+            let rollback_app = slot_dir.join(&spec.primary_app_name);
+            if env.shares_rollback_mount(live_dev, rollback_dev) {
+                // Instantaneous same-mount move directly into the rollback slot.
+                fs::rename(live_app_path, &rollback_app).map_err(|err| {
+                    abandon(format!(
+                        "failed to move existing app into rollback slot: {err}"
+                    ))
+                })?;
+                same_mount_backup = Some(rollback_app);
+            } else {
+                // Cross-mount rollback: copy live app into rollback slot FIRST while live app
+                // stays intact, then instantaneously rename live app to a same-mount sibling.
+                copy_dir_preserving_symlinks(live_app_path, &rollback_app).map_err(|err| {
+                    abandon(format!(
+                        "failed to copy existing app into rollback slot: {err}"
+                    ))
+                })?;
+                let old_sibling_path =
+                    dest_dir.join(format!(".orbit-app-old-{}", Uuid::new_v4().simple()));
+                fs::rename(live_app_path, &old_sibling_path).map_err(|err| {
+                    abandon(format!("failed to move existing app aside for swap: {err}"))
+                })?;
+                sibling_old = Some(SiblingDirGuard::new(old_sibling_path));
+            }
+        }
+        rollback_slot_dir = Some(slot_dir);
     }
 
     // 3. Instantaneous same-mount rename of verified bundle into `live_app_path`.
@@ -4316,37 +4379,39 @@ fn swap_with_rollback(
         guard.disarm();
     }
 
-    // 3b. Rename transition: move the verified managed legacy bundle aside (same directory, so an
-    //     instantaneous rename). On failure undo step 3 so the legacy app stays the only install.
-    let mut legacy_aside: Option<SiblingDirGuard> = None;
-    if let Some(legacy) = retired_app_path {
-        let aside = dest_dir.join(format!(".orbit-app-legacy-{}", Uuid::new_v4().simple()));
-        if let Err(err) = fs::rename(legacy, &aside) {
-            let failed_sibling =
-                dest_dir.join(format!(".orbit-app-failed-{}", Uuid::new_v4().simple()));
-            let _failed_guard = SiblingDirGuard::new(failed_sibling.clone());
-            if fs::rename(live_app_path, &failed_sibling).is_err() {
-                let _ = fs::remove_dir_all(live_app_path);
-            }
-            let restored = restore_same_mount_backup(
-                sibling_old.as_mut(),
-                same_mount_backup.as_deref(),
-                rollback_slot_dir.as_deref(),
-                live_app_path,
-            );
-            return Err(ActionError::coded(
-                error_code::SWAP_FAILED,
-                format!(
-                    "failed to retire legacy app bundle ({err}); {}",
-                    if restored {
-                        "new install withdrawn and legacy app left in place"
-                    } else {
-                        "rollback restoration failed"
-                    }
-                ),
-            ));
+    // Withdraws the new bundle and puts the previous one back.
+    let mut withdraw = |rollback_slot_dir: Option<&Path>| {
+        let failed_sibling =
+            dest_dir.join(format!(".orbit-app-failed-{}", Uuid::new_v4().simple()));
+        let _failed_guard = SiblingDirGuard::new(failed_sibling.clone());
+        if fs::rename(live_app_path, &failed_sibling).is_err() {
+            let _ = fs::remove_dir_all(live_app_path);
         }
-        legacy_aside = Some(SiblingDirGuard::new(aside));
+        restore_same_mount_backup(
+            sibling_old.as_mut(),
+            same_mount_backup.as_deref(),
+            rollback_slot_dir,
+            live_app_path,
+        )
+    };
+
+    // 3b. Rename transition: retire the verified managed bundle. On failure undo step 3, so it
+    //     stays the only install.
+    if let Some(retired) = &retired
+        && let Err(err) = fs::rename(retired.path, &retired.moved_to)
+    {
+        let restored = withdraw(rollback_slot_dir.as_deref());
+        return Err(ActionError::coded(
+            error_code::SWAP_FAILED,
+            format!(
+                "failed to retire legacy app bundle ({err}); {}",
+                if restored {
+                    "new install withdrawn and legacy app left in place"
+                } else {
+                    "rollback restoration failed"
+                }
+            ),
+        ));
     }
 
     // 4. Post-swap deep signature re-verification; restore previous app instantaneously on failure.
@@ -4359,28 +4424,11 @@ fn swap_with_rollback(
         });
 
     if let Err(verify_err) = post_verify {
-        let legacy_restored = match (legacy_aside.as_mut(), retired_app_path) {
-            (Some(guard), Some(legacy)) => {
-                let restored = fs::rename(guard.path(), legacy).is_ok();
-                // Never delete the aside copy: if it could not move back it is the only legacy
-                // install left and must survive for manual recovery.
-                guard.disarm();
-                restored
-            }
-            _ => true,
-        };
-        let failed_sibling =
-            dest_dir.join(format!(".orbit-app-failed-{}", Uuid::new_v4().simple()));
-        let _failed_guard = SiblingDirGuard::new(failed_sibling.clone());
-        if fs::rename(live_app_path, &failed_sibling).is_err() {
-            let _ = fs::remove_dir_all(live_app_path);
-        }
-        let restored = restore_same_mount_backup(
-            sibling_old.as_mut(),
-            same_mount_backup.as_deref(),
-            rollback_slot_dir.as_deref(),
-            live_app_path,
-        );
+        // The retired app first: until it is back, the slot may hold its only copy and stays.
+        let legacy_restored = retired
+            .as_ref()
+            .is_none_or(|retired| fs::rename(&retired.moved_to, retired.path).is_ok());
+        let restored = withdraw(rollback_slot_dir.as_deref().filter(|_| legacy_restored));
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
             format!(
@@ -4395,20 +4443,10 @@ fn swap_with_rollback(
         ));
     }
 
-    // 4b. Rename transition: retain the retired legacy bundle as this install's rollback copy,
-    //     beside a replaced copy already at the new name. Whatever is not moved into a rollback
-    //     slot is removed when the guard drops.
-    if let (Some(guard), Some(legacy_name)) = (
-        legacy_aside.as_ref(),
-        retired_app_path.and_then(Path::file_name),
-    ) {
-        if let Some(slot) = &rollback_slot_dir {
-            let _ = fs::rename(guard.path(), slot.join(legacy_name));
-        } else {
-            retain_legacy_rollback_copy(&rollback_app_root, guard.path(), legacy_name);
-        }
+    // 4b. The slot holds the retired app now. A sibling left by a cross-mount copy is spent.
+    if let Some(retired) = retired.filter(|retired| !retired.in_slot) {
+        let _ = fs::remove_dir_all(&retired.moved_to);
     }
-    drop(legacy_aside);
 
     // 4c. When requested and permitted by local policy, restart configured running LaunchAgents
     //     pointing into this bundle and confirm the replacement runs the new executable BEFORE
@@ -4531,26 +4569,47 @@ fn reload_launch_agents_if_running(
     Ok(restarted_required)
 }
 
-/// Moves a retired legacy bundle into a fresh rollback slot under its legacy directory name.
-/// Best effort: the new install is already verified, so a failure (including a cross-mount
-/// rollback root) only drops the legacy rollback copy.
-fn retain_legacy_rollback_copy(rollback_app_root: &Path, aside: &Path, legacy_name: &OsStr) {
-    if ensure_private_dir(rollback_app_root, error_code::SWAP_FAILED).is_err() {
-        return;
-    }
+/// A verified managed bundle under another approved name, on its way out.
+struct RetiredApp<'a> {
+    /// Where it is installed.
+    path: &'a Path,
+    /// Where it moves once the new bundle has landed.
+    moved_to: PathBuf,
+    /// Whether that is the rollback slot itself. Otherwise the slot already holds a copy.
+    in_slot: bool,
+}
+
+/// Creates an empty rollback slot and returns it with its device.
+fn create_rollback_slot(rollback_app_root: &Path) -> Result<(PathBuf, u64), ActionError> {
+    ensure_private_dir(rollback_app_root, error_code::SWAP_FAILED)?;
     let slot_dir = rollback_app_root.join(format!(
         "{:016}-{:.8}",
         Utc::now().timestamp_millis().max(0),
         Uuid::new_v4().simple()
     ));
-    if fs::DirBuilder::new().mode(0o700).create(&slot_dir).is_err() {
-        return;
-    }
-    if fs::rename(aside, slot_dir.join(legacy_name)).is_err() {
-        let _ = fs::remove_dir_all(&slot_dir);
-    }
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&slot_dir)
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::SWAP_FAILED,
+                "failed to create local rollback directory",
+            )
+        })?;
+    let device = fs::symlink_metadata(&slot_dir)
+        .map_err(|_| {
+            let _ = fs::remove_dir_all(&slot_dir);
+            ActionError::coded(
+                error_code::SWAP_FAILED,
+                "failed to inspect local rollback directory",
+            )
+        })?
+        .dev();
+    Ok((slot_dir, device))
 }
 
+/// Puts the app a swap displaced back at `live_app_path` and deletes the now empty slot. Without
+/// a displaced app only the slot goes.
 fn restore_same_mount_backup(
     sibling_old: Option<&mut SiblingDirGuard>,
     same_mount_backup: Option<&Path>,
@@ -4575,6 +4634,9 @@ fn restore_same_mount_backup(
             return true;
         }
         return false;
+    }
+    if let Some(slot) = rollback_slot_dir {
+        let _ = fs::remove_dir_all(slot);
     }
     true
 }
@@ -5345,6 +5407,7 @@ mod tests {
             primary_user_ids: Some((uid, gid)),
             trusted_team_ids_override: Some(vec![TRUSTED_TEAM_ID.to_owned()]),
             require_root_policy: false,
+            rollback_on_other_mount: false,
         }
     }
 
@@ -8429,6 +8492,203 @@ mod tests {
         let slots = rollback_slots(&env);
         assert_eq!(slots.len(), 1);
         assert!(main_exec_text(&slots[0].join("Conn.app")).contains(COMMIT_V2));
+        server.abort();
+    }
+
+    /// Without a secured rollback copy Commander is never retired, whichever way securing it fails;
+    /// and with the rollback directory on another volume it is copied there.
+    #[tokio::test]
+    async fn commander_is_retired_only_once_its_rollback_copy_is_secured() {
+        let cef = sample_cef_binding();
+        let (zip, sha) = build_commander_zip_rooted(
+            "Conn.app",
+            "0.5.0",
+            COMMIT_V2,
+            Some(&cef),
+            false,
+            COMMANDER_FLAT_CEF_HELPERS,
+        );
+        let zip_len = zip.len() as u64;
+        let (fetcher, _requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
+        let order = make_order("0.5.0", COMMIT_V2, zip_len, &sha, Some(cef), "v2.zip");
+        let params = serde_json::to_value(&order).unwrap();
+
+        // The slot cannot be created; the copy to another volume fails half way; or the copy is
+        // fine and the new bundle fails its check.
+        for case in ["no slot", "copy fails", "verify fails"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut env = test_env(&tmp);
+            let commander = seed_managed_legacy_install(&env, COMMIT_V1);
+            let conn = env.system_applications_dir.join("Conn.app");
+            let verifier = Arc::new(FakeVerifier::new(conn.clone()));
+            let rollback_root = env.rollback_app_root(ApprovedMacApp::Commander);
+            fs::create_dir_all(&rollback_root).unwrap();
+            let locked = match case {
+                "no slot" => Some(rollback_root.clone()),
+                "copy fails" => Some(commander.join("Contents/Resources")),
+                _ => None,
+            };
+            env.rollback_on_other_mount = case != "no slot";
+            verifier
+                .fail_live_verify_after_swap
+                .store(case == "verify fails", Ordering::SeqCst);
+            if let Some(dir) = &locked {
+                let mode = if case == "no slot" { 0o500 } else { 0o000 };
+                fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let result =
+                run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default()).await;
+            if let Some(dir) = &locked {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let err = result.expect_err(case);
+            let code = if case == "verify fails" {
+                error_code::VERIFY_FAILED
+            } else {
+                error_code::SWAP_FAILED
+            };
+            assert_eq!(err.code(), code, "{case}: {err:?}");
+            assert!(main_exec_text(&commander).contains(COMMIT_V1), "{case}");
+            assert!(commander.join("Contents/Resources/Conn.icns").is_file());
+            assert!(!conn.exists(), "{case}: the new app is withdrawn");
+            assert_eq!(
+                read_record(&env).install_path,
+                commander.to_str().unwrap(),
+                "{case}"
+            );
+            assert!(rollback_slots(&env).is_empty(), "{case}");
+            assert!(hidden_siblings(&env.system_applications_dir).is_empty());
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.rollback_on_other_mount = true;
+        let commander = seed_managed_legacy_install(&env, COMMIT_V1);
+        let conn = env.system_applications_dir.join("Conn.app");
+        let verifier = Arc::new(FakeVerifier::new(conn.clone()));
+        run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+            .await
+            .expect("installs across volumes");
+        assert!(main_exec_text(&conn).contains(COMMIT_V2));
+        assert!(!commander.exists());
+        let slots = rollback_slots(&env);
+        assert_eq!(slots.len(), 1);
+        assert!(main_exec_text(&slots[0].join(LEGACY_APP)).contains(COMMIT_V1));
+        assert!(hidden_siblings(&env.system_applications_dir).is_empty());
+        server.abort();
+    }
+
+    /// The same upgrade with the state directory on a volume of its own, named by
+    /// `ORBIT_TEST_ROLLBACK_VOLUME`: `rename(2)` really refuses to cross it.
+    #[tokio::test]
+    async fn retires_commander_across_a_real_volume() {
+        let Some(volume) = std::env::var_os("ORBIT_TEST_ROLLBACK_VOLUME") else {
+            return;
+        };
+        let cef = sample_cef_binding();
+        let (zip, sha) = build_commander_zip_rooted(
+            "Conn.app",
+            "0.5.0",
+            COMMIT_V2,
+            Some(&cef),
+            false,
+            COMMANDER_FLAT_CEF_HELPERS,
+        );
+        let zip_len = zip.len() as u64;
+        let (fetcher, _requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
+        let order = make_order("0.5.0", COMMIT_V2, zip_len, &sha, Some(cef), "v2.zip");
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir_in(volume).unwrap();
+        let mut env = test_env(&tmp);
+        env.state_dir = state.path().to_path_buf();
+        fs::set_permissions(&env.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_ne!(
+            fs::metadata(&env.state_dir).unwrap().dev(),
+            fs::metadata(&env.system_applications_dir).unwrap().dev()
+        );
+        let commander = seed_managed_legacy_install(&env, COMMIT_V1);
+        let conn = env.system_applications_dir.join("Conn.app");
+        run_with_deps(
+            &env,
+            &fetcher,
+            Arc::new(FakeVerifier::new(conn.clone())),
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("installs across volumes");
+        assert!(!commander.exists() && main_exec_text(&conn).contains(COMMIT_V2));
+        let slots = rollback_slots(&env);
+        assert_eq!(slots.len(), 1);
+        assert!(main_exec_text(&slots[0].join(LEGACY_APP)).contains(COMMIT_V1));
+        server.abort();
+    }
+
+    /// A running Commander gets a forwarder at the path it watches. The next install drops it once
+    /// Commander is gone, and a rollback puts the real app back over it.
+    #[tokio::test]
+    async fn a_running_commander_gets_a_forwarder_until_it_is_gone() {
+        let cef = sample_cef_binding();
+        let zip = |root: &str, version: &str, commit: &str| {
+            build_commander_zip_rooted(
+                root,
+                version,
+                commit,
+                Some(&cef),
+                false,
+                COMMANDER_FLAT_CEF_HELPERS,
+            )
+        };
+        let (v2, v2_sha) = zip("Conn.app", "0.5.0", COMMIT_V2);
+        let (v3, v3_sha) = zip("Conn.app", "0.6.0", COMMIT_V3);
+        let (old, old_sha) = zip(LEGACY_APP, "0.4.0", COMMIT_V1);
+        let order = |version, commit, bytes: &Vec<u8>, sha: &str, file| {
+            let len = bytes.len() as u64;
+            make_order(version, commit, len, sha, Some(cef.clone()), file)
+        };
+        let to_v2 = order("0.5.0", COMMIT_V2, &v2, &v2_sha, "v2.zip");
+        let to_v3 = order("0.6.0", COMMIT_V3, &v3, &v3_sha, "v3.zip");
+        let mut back = order("0.4.0", COMMIT_V1, &old, &old_sha, "old.zip");
+        back.expected_bundle_id = "com.nckrtl.conn".into();
+        let (fetcher, _requests, server) =
+            serve_release_zips(vec![("/v2.zip", v2), ("/v3.zip", v3), ("/old.zip", old)]).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let commander = seed_managed_legacy_install(&env, COMMIT_V1);
+        let conn = env.system_applications_dir.join("Conn.app");
+        let verifier = Arc::new(FakeVerifier::new(conn.clone()));
+        let install = async |order: &AppInstallOrder, running: bool| {
+            verifier.running.store(running, Ordering::SeqCst);
+            run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: {err:?}", order.release_version));
+        };
+        let forwarded = || app_forwarder::is_forwarder(&commander);
+        let commit = || fs::read_to_string(commander.join("Contents/Info.plist")).unwrap();
+
+        install(&to_v2, true).await;
+        assert!(forwarded() && commit().contains(COMMIT_V2));
+        assert!(main_exec_text(&rollback_slots(&env)[0].join(LEGACY_APP)).contains(COMMIT_V1));
+        install(&to_v3, true).await;
+        assert!(forwarded(), "Commander still runs");
+        install(&back, true).await;
+        assert!(!forwarded() && main_exec_text(&commander).contains(COMMIT_V1));
+        assert!(!conn.exists());
+
+        install(&to_v2, true).await;
+        assert!(forwarded());
+        install(&to_v3, false).await;
+        assert!(!commander.exists(), "nothing left to forward");
+        install(&back, false).await;
+        install(&to_v2, false).await;
+        assert!(!commander.exists(), "no forwarder without a Commander");
         server.abort();
     }
 

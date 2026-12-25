@@ -243,7 +243,7 @@ impl From<conn_contract::VcsStatusResult> for FfiVcsSummary {
     }
 }
 
-/// The `orbit://thread/<environmentId>/<threadId>` link "Copy thread link" writes.
+/// The `conn://thread/<environmentId>/<threadId>` link "Copy thread link" writes.
 #[uniffi::export]
 #[must_use]
 pub fn thread_link(environment_id: String, thread_id: String) -> String {
@@ -260,10 +260,10 @@ mod tests {
 
     /// The iPhone's "Copy thread link" writes the Orbit form through the shared emitter.
     #[test]
-    fn thread_link_writes_the_orbit_thread_link() {
+    fn thread_link_writes_the_conn_thread_link() {
         assert_eq!(
             thread_link("env-1".to_owned(), "thread-2".to_owned()),
-            "orbit://thread/env-1/thread-2"
+            "conn://thread/env-1/thread-2"
         );
     }
 

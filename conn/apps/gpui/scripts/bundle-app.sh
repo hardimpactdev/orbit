@@ -20,7 +20,9 @@
 # `orbit-dev` and `conn-dev`; `conn` stays declared so older links keep opening. With
 # `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed
 # bundle to `/Applications/<bundle>`, a regular, fully launched GUI app that Vault can verify on
-# disk. Override signing with `CONN_DEV_SIGNING_IDENTITY`
+# disk. It replaces only a real folder whose Info.plist states the same bundle id, and refuses
+# anything else before it builds. `CONN_INSTALL_DIR` names another folder than `/Applications`.
+# Override signing with `CONN_DEV_SIGNING_IDENTITY`
 # (`-` forces ad-hoc signing).
 #
 # Unsigned release assembly (`--unsigned-release` or `release --unsigned`) builds a clean,
@@ -243,6 +245,29 @@ BUNDLE_NAME="${DISPLAY_NAME}.app"
 APP="$ROOT/target/$PROFILE/$BUNDLE_NAME"
 
 [[ -x "$BIN" ]] || { echo "missing $BIN; build conn-app first" >&2; exit 1; }
+
+# Refuses to install over anything but this app: a link, a file, a folder with no bundle id or
+# another app's (an older development bundle at `/Applications/Conn.app`, say) stays.
+DEST="${CONN_INSTALL_DIR:-/Applications}/$BUNDLE_NAME"
+check_install_dest() {
+  local id=""
+  if [[ -L "$DEST" ]]; then
+    die "$DEST is a symlink; remove the link so a real bundle can take its place"
+  elif [[ ! -e "$DEST" ]]; then
+    return 0
+  elif [[ ! -d "$DEST" ]]; then
+    die "$DEST exists and is not a folder"
+  fi
+  # Only read the id of a plist that exists: PlistBuddy prints to stdout for a missing one.
+  if [[ -f "$DEST/Contents/Info.plist" ]]; then
+    id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEST/Contents/Info.plist" 2>/dev/null || true)"
+  fi
+  [[ "$id" == "$BUNDLE_ID" ]] \
+    || die "$DEST is ${id:-a folder with no bundle id}, not $BUNDLE_ID; move it away first"
+}
+if [[ "$INSTALL" == "1" ]]; then
+  check_install_dest
+fi
 
 find_helper_bin() {
   local name="$1"
@@ -648,9 +673,14 @@ fi
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP"
 
 if [[ "$INSTALL" == "1" ]]; then
-  DEST="/Applications/$BUNDLE_NAME"
+  # Copied beside the destination first, so a failed copy leaves what is installed. The build took
+  # a while: look again at what would be removed.
+  STAGED_INSTALL="$DEST.installing.$$"
+  trap 'rm -rf "$STAGED_INSTALL"' EXIT
+  ditto "$APP" "$STAGED_INSTALL"
+  check_install_dest
   rm -rf "$DEST"
-  ditto "$APP" "$DEST"
+  mv "$STAGED_INSTALL" "$DEST"
   echo "$DEST"
 else
   echo "$APP"

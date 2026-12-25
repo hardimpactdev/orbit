@@ -570,6 +570,12 @@ async fn last_activity_at_is_the_latest_change_of_the_task_and_its_subtasks(app:
         .map(|s| s["id"].as_i64().unwrap())
         .collect();
     assert_eq!(body["data"]["last_activity_at"], body["data"]["updated_at"]);
+    let link = format!(
+        "[{}](orbit://task/{})",
+        body["data"]["title"].as_str().expect("title"),
+        body["data"]["id"]
+    );
+    assert_eq!(body["data"]["link"], link);
     let set = |task: i64, at: &'static str| async move {
         db::sql("UPDATE tasks SET updated_at = ?2 WHERE id = ?1")
             .unwrap()
@@ -2616,7 +2622,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(record["scope"], "per_task_group");
             assert_eq!(
                 record["conn"]["link"],
-                format!("orbit://thread/env-{instance}/agent-{instance}")
+                format!("conn://thread/env-{instance}/agent-{instance}")
             );
             let (listed, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
             assert!(!error, "{listed}");

@@ -137,9 +137,12 @@ pub(crate) fn scan_installed_orbit_apps_in(
             names.push("Station.app");
         }
         for app_name in names {
-            if let Some(version) =
-                read_app_version(&system_apps_dir.join(app_name), commit_key, None)
-            {
+            let path = system_apps_dir.join(app_name);
+            // It names the release it forwards to, but is no install of it.
+            if super::app_forwarder::is_forwarder(&path) {
+                continue;
+            }
+            if let Some(version) = read_app_version(&path, commit_key, None) {
                 found.insert(slug.to_owned(), version);
                 break;
             }

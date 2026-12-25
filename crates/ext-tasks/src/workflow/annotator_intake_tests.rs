@@ -118,7 +118,7 @@ async fn queued_task_edit_annotator_promotes_once_without_verdict(_app: Applicat
     assert_eq!(row.title, "Annotations: Fix the footer.");
     assert_eq!(
         draft::view(task, draft::SourceLink::Shown).await.unwrap()["source_link"],
-        "orbit://thread/env-ok/thread-7"
+        "conn://thread/env-ok/thread-7"
     );
     assert_eq!(
         draft::view(task, draft::SourceLink::Hidden).await.unwrap()["source_link"],

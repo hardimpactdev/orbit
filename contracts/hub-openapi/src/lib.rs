@@ -252,6 +252,7 @@ pub fn assemble(
             "start_waiting",
             "start_requested_at",
             "title",
+            "link",
             "status",
             "mode",
             "issue",

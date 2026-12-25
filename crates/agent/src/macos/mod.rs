@@ -2,6 +2,7 @@
 //! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
 
 mod ai_forwarder;
+pub(crate) mod app_forwarder;
 pub(crate) mod app_install;
 pub(crate) mod app_permissions;
 pub(crate) mod app_scan;

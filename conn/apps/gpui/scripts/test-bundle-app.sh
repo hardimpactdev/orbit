@@ -420,8 +420,8 @@ run_bundle() {
     STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
     STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
     STUB_CARGO_CREATES="$creates" CONN_DEV_SIGNING_IDENTITY=- \
-    CONN_WEB_OFFICIAL_RELEASE=1 \
-    "$repo/apps/gpui/scripts/bundle-app.sh" "$profile" > "$repo/out.log" 2>&1
+    CONN_WEB_OFFICIAL_RELEASE=1 CONN_INSTALL_DIR="$repo/Applications" \
+    "$repo/apps/gpui/scripts/bundle-app.sh" "$profile" "${@:4}" > "$repo/out.log" 2>&1
 }
 
 run_unsigned() {
@@ -563,6 +563,55 @@ for profile in debug release; do
   elif ! diff -r "$WORK/before-$profile" "$app" > "$repo/diff.log" 2>&1 \
     || grep -q new "$app/Contents/MacOS/conn"; then
     fail "$profile: a failed rebuild changed the working bundle: $(cat "$repo/diff.log")"
+  fi
+
+  # `--install` replaces its own app and nothing else at that path.
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    repo="$(setup "install-$profile")"
+    mkdir -p "$repo/Applications"
+    dest="$repo/Applications/$bundle"
+    for round in first again; do
+      if ! run_bundle "$repo" "$profile" 1 --install; then
+        fail "$profile: $round install failed: $(cat "$repo/out.log")"
+      elif [[ "$(tail -n 1 "$repo/out.log")" != "$dest" || ! -x "$dest/Contents/MacOS/conn" ]]; then
+        fail "$profile: $round install did not put the app at $dest"
+      fi
+    done
+    for foreign in com.nckrtl.conn.dev com.example.other none file link; do
+      rm -rf "$dest" "$repo/kept" "$repo/cargo.log"
+      case "$foreign" in
+        file) echo mine > "$dest" ;;
+        link) mkdir "$repo/kept"; ln -s "$repo/kept" "$dest" ;;
+        *)
+          mkdir -p "$dest/Contents"
+          echo mine > "$dest/Contents/keep"
+          [[ "$foreign" == "none" ]] || /usr/libexec/PlistBuddy \
+            -c "Add :CFBundleIdentifier string $foreign" "$dest/Contents/Info.plist" > /dev/null
+          ;;
+      esac
+      if run_bundle "$repo" "$profile" 1 --install; then
+        fail "$profile: --install replaced an unrelated destination ($foreign)"
+      fi
+      [[ ! -s "$repo/cargo.log" ]] || fail "$profile: built before refusing ($foreign)"
+      case "$foreign" in
+        file) [[ "$(cat "$dest")" == "mine" ]] ;;
+        link) [[ -L "$dest" ]] ;;
+        *) [[ "$(cat "$dest/Contents/keep")" == "mine" ]] ;;
+      esac || fail "$profile: the unrelated destination changed ($foreign)"
+      [[ -z "$(find "$repo/Applications" -name '*.installing.*')" ]] \
+        || fail "$profile: staging left behind ($foreign)"
+    done
+    # It turns up while the build runs: found again right before anything is removed.
+    rm -rf "$dest"
+    printf '#!/bin/sh\nmkdir -p "%s/Contents" && echo mine > "%s/Contents/keep"\nexec "%s" "$@"\n' \
+      "$dest" "$dest" "$repo/stubs/ditto.real" > "$repo/stubs/ditto.late"
+    mv "$repo/stubs/ditto" "$repo/stubs/ditto.real"
+    mv "$repo/stubs/ditto.late" "$repo/stubs/ditto"
+    chmod 755 "$repo/stubs/ditto"
+    if run_bundle "$repo" "$profile" 1 --install; then
+      fail "$profile: --install replaced a folder that turned up during the build"
+    fi
+    [[ "$(cat "$dest/Contents/keep")" == "mine" ]] || fail "$profile: the late folder changed"
   fi
 
 done

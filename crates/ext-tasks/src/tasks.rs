@@ -270,6 +270,20 @@ fn last_activity_at(r: &Row, data: &Summary) -> DateTime<Utc> {
         .map_or(r.updated_at, |time| time.max(r.updated_at))
 }
 
+/// A verbatim Markdown link (`[Title](orbit://task/<id>)`) that opens the task in Conn. The label's
+/// brackets and backslashes are escaped, so a title reads as written.
+fn task_link(id: i64, title: &str) -> String {
+    let mut label = String::with_capacity(title.len());
+    for ch in title.trim().chars() {
+        match ch {
+            '\\' | '[' | ']' => label.extend(['\\', ch]),
+            '\r' | '\n' => label.push(' '),
+            _ => label.push(ch),
+        }
+    }
+    format!("[{label}](orbit://task/{id})")
+}
+
 /// A task as `task:show` and the default `task:list` show it: its Project, status, attention, own deliverables, subtasks,
 /// readiness while in `backlog`, and times.
 fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Result<Value, Refusal> {
@@ -319,6 +333,7 @@ fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Resu
         "start_waiting": start_waiting(data),
         "start_requested_at": time(data.start.as_ref().and_then(|i| i.requested_at)),
         "title": r.title,
+        "link": task_link(r.id, &r.title),
         "brief": r.brief,
         "status": r.status,
         "mode": r.mode,
@@ -661,6 +676,7 @@ fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal
         "start_waiting": start_waiting(data),
         "start_requested_at": data.start.as_ref().and_then(|s| s.requested_at),
         "title": r.title,
+        "link": task_link(r.id, &r.title),
         "status": r.status,
         "mode": r.mode,
         "issue": r.issue,

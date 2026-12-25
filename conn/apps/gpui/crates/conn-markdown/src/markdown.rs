@@ -4628,6 +4628,7 @@ mod tests {
             "conn://open-thread?threadId=thr-9&node=nick",
             "conn-dev://workspace/",
             "orbit://workspace/Desktop%20apps",
+            "orbit://task/42",
             "conn://thread/env-1/thr(1)",
         ] {
             for markdown in [format!("[x]({url})"), format!("[`x`](<{url}>)")] {
@@ -4645,7 +4646,7 @@ mod tests {
         for url in [
             "conn://app/welcome",
             "conn-dev://nothing/here",
-            "orbit://task/42",
+            "orbit://tasks/42",
             "ORBIT://x",
         ] {
             assert_eq!(

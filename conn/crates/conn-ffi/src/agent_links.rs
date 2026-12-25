@@ -9,7 +9,7 @@
 //! - [`FfiAgentLinkDisposition::Live`], [`FfiAgentLinkDisposition::History`] and
 //!   [`FfiAgentLinkDisposition::Revoked`] are [`AgentLinkDisposition`]'s outcomes.
 //! - [`FfiAgentLinkDisposition::NotTaskAgent`]: the link names no task (a bare
-//!   `orbit://thread/{environment}/{thread}`). It stays an ordinary thread link. The resolver only
+//!   `conn://thread/{environment}/{thread}`). It stays an ordinary thread link. The resolver only
 //!   resolves links whose task is known, so nothing is sent to Hub and no environment-to-task
 //!   lookup is made.
 //! - [`FfiAgentLinkError`] mirrors [`AgentLinkError`]: never a revocation, never a reason to wake,
@@ -567,7 +567,7 @@ mod tests {
     }
 
     fn conn(env: &str, thread: &str) -> Value {
-        json!({ "environment_id": env, "thread_id": thread, "link": format!("orbit://thread/{env}/{thread}") })
+        json!({ "environment_id": env, "thread_id": thread, "link": format!("conn://thread/{env}/{thread}") })
     }
 
     fn agents() -> Value {

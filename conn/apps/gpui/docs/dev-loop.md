@@ -75,7 +75,7 @@ start the supervisor again when you are done.
 
 ## Unsigned release assembly (`macos.app_sign`)
 
-Default `scripts/bundle-app.sh [debug|release] [--install]` keeps its local dev-signing behavior
+`--install` replaces only a bundle with the same id. Default `scripts/bundle-app.sh [debug|release] [--install]` keeps its local dev-signing behavior
 (signs with `--timestamp=none` and no hardened runtime so on-demand CEF works locally). Vault's
 Connected Apps XPC service answers such a development-signed bundle only from a Debug Vault build,
 and a production Vault requires Hardened Runtime with Developer ID, so a dev bundle shows Vault as

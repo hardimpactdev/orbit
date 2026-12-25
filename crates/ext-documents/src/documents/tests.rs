@@ -237,7 +237,7 @@ async fn writes_and_restores_preserve_verified_version_history() {
             assert_eq!(body["data"]["content_text"], expected);
             assert_eq!(
                 body["data"]["link"],
-                format!("[notes.txt](conn://document/orbit/{id})")
+                format!("[notes.txt](orbit://document/orbit/{id})")
             );
             assert_eq!(
                 body["data"]["version"]["sha256"],
@@ -627,7 +627,7 @@ async fn nested_file_round_trip_and_project_cleanup() {
         assert_eq!(response["data"]["content_text"], "winter plan");
         assert_eq!(
             response["data"]["link"],
-            format!("[café.txt](conn://document/orbit/{})", saved.id)
+            format!("[café.txt](orbit://document/orbit/{})", saved.id)
         );
         let mut entry = entries::show(&db, 1, saved.id).await.unwrap();
         let version = entries::version(&db, &mut entry, None).await.unwrap();
@@ -643,7 +643,7 @@ async fn nested_file_round_trip_and_project_cleanup() {
         assert_eq!(json["data"]["content_base64"], "d2ludGVyIHBsYW4=");
         assert_eq!(
             json["data"]["link"],
-            format!("[café.txt](conn://document/orbit/{})", saved.id)
+            format!("[café.txt](orbit://document/orbit/{})", saved.id)
         );
 
         let object_path = format!("/documents/{storage_key}");
@@ -785,15 +785,15 @@ async fn refuses_collisions_cycles_stale_updates_and_aborts_unpublished_upload()
 fn document_link_formats_canonical_uri_and_escapes_brackets() {
     assert_eq!(
         document_link("orbit", 341, "Migration orchestrator guide.md"),
-        "[Migration orchestrator guide.md](conn://document/orbit/341)"
+        "[Migration orchestrator guide.md](orbit://document/orbit/341)"
     );
     assert_eq!(
         document_link("orbit", 42, "Report [2026] \\ final.md"),
-        "[Report \\[2026\\] \\\\ final.md](conn://document/orbit/42)"
+        "[Report \\[2026\\] \\\\ final.md](orbit://document/orbit/42)"
     );
     assert_eq!(
         document_link("orbit", 7, "   "),
-        "<conn://document/orbit/7>"
+        "<orbit://document/orbit/7>"
     );
 }
 
@@ -805,7 +805,7 @@ async fn entry_response_emits_link_for_files_and_omits_it_for_folders() {
         assert!(dir_json.get("link").is_none());
 
         let file = create_test_file(&db, &mock).await;
-        let expected_link = format!("[notes.txt](conn://document/orbit/{})", file.id);
+        let expected_link = format!("[notes.txt](orbit://document/orbit/{})", file.id);
         let file_json = serde_json::to_value(EntryResponse::new(file, "orbit")).unwrap();
         assert_eq!(file_json["link"], expected_link);
     })

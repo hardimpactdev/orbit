@@ -53,6 +53,10 @@ mod site_metrics;
 mod mac_ai_forwarder;
 #[cfg(all(test, not(target_os = "macos")))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "macos/app_forwarder.rs"]
+mod mac_app_forwarder;
+#[cfg(all(test, not(target_os = "macos")))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[path = "macos/app_install.rs"]
 mod mac_app_install;
 #[cfg(all(test, not(target_os = "macos")))]
