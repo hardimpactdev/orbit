@@ -518,6 +518,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         devices: None,
         device_settings: None,
         vm_templates: Vec::new(),
+        vm_template_clis: None,
         lan_addresses: Vec::new(),
         agent: None,
         boot_id: None,
@@ -631,6 +632,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         devices: None,
         device_settings: None,
         vm_templates: Vec::new(),
+        vm_template_clis: None,
         lan_addresses: Vec::new(),
         agent: None,
         boot_id: None,
@@ -740,6 +742,7 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         devices: None,
         device_settings: None,
         vm_templates: Vec::new(),
+        vm_template_clis: None,
         lan_addresses: Vec::new(),
         agent: None,
         boot_id: None,
@@ -774,13 +777,14 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         apt_repositories: Default::default(),
         firewall: None,
     };
-    let approved = orbit_hub_core::converge::approved_provider_clis();
+    let approved = orbit_proto::provider_cli::ApprovedSet::core();
     let gateway = app.resolve::<crate::AppState>().await;
     let mut report = observed;
     let mut active = approved.versions();
     active.insert("claude".into(), "0.0.1".into());
     report.provider_clis = Some(Report {
         approved: Some(approved.digest()),
+        held: None,
         active: active.clone(),
         failed: Some(INSTALL_FAILED.into()),
         host: Some(orbit_proto::provider_cli::HostUse::Managed),
@@ -1000,6 +1004,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         devices: None,
         device_settings: None,
         vm_templates: Vec::new(),
+        vm_template_clis: None,
         lan_addresses: Vec::new(),
         agent: None,
         boot_id: None,

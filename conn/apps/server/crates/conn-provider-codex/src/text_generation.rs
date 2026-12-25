@@ -145,7 +145,7 @@ fn mcp_server_off_flags(names: &[String]) -> Vec<String> {
 
 /// The launch args: `T3CODE_CODEX_LAUNCH_ARGS` of the instance or the server, else the
 /// setting (`resolveCodexLaunchArgs` over the merged environment).
-fn launch_args(config: &CodexConfig) -> String {
+pub(crate) fn launch_args(config: &CodexConfig) -> String {
     let from_instance = config
         .instance_env
         .iter()

@@ -141,6 +141,9 @@ fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResu
 
 pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
     let target = target(call.instance_id).await?;
+    if starts_agent(&call.target) {
+        require_approved_clis(state, &target.node).await?;
+    }
     let retry = crate::operations::call_retry_window(state, &target.node);
     if matches!(call.target, rpc::TaskTurnTarget::Review { .. }) {
         review_support(
@@ -169,6 +172,49 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
         thread_id: reply.thread_id,
         run_id: reply.run_id,
     })
+}
+
+/// Whether a turn picks the provider its thread runs on. A running thread keeps the CLI it has.
+fn starts_agent(target: &rpc::TaskTurnTarget) -> bool {
+    match target {
+        rpc::TaskTurnTarget::Review { target, .. } => starts_agent(target),
+        rpc::TaskTurnTarget::New { .. } | rpc::TaskTurnTarget::Configure { .. } => true,
+        rpc::TaskTurnTarget::Existing { .. } => false,
+    }
+}
+
+/// Refuses a turn that starts an agent on a Linux node that does not hold the provider CLIs the Hub approves for it
+/// now. Such a node missed a rollout: its Agent compares only with the set it holds, and starts the withdrawn CLI. The
+/// Agent then checks that the set is active. A VM on a Mac runs its template's CLIs, which a task start checks.
+async fn require_approved_clis(state: &AppState, node: &str) -> HostResult<()> {
+    let linux = db::get_node(node)
+        .await
+        .map_err(api::ApiError::from)?
+        .is_some_and(|node| node.platform == "linux");
+    if !linux {
+        return Ok(());
+    }
+    // Before the Hub knows its baseline no order carries a set, so there is none to hold.
+    let Some(approved) = db::provider_approval::of(node)
+        .await
+        .map_err(api::ApiError::from)?
+    else {
+        return Ok(());
+    };
+    // The state bucket keeps the last report of a node that was away. Only a node that never reported has none, and its
+    // Agent then decides alone.
+    let Some(report) = state.node_states.latest(node) else {
+        return Ok(());
+    };
+    let held = report.provider_clis.and_then(|clis| clis.approved);
+    if held == Some(approved.digest()) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        format!("conn.provider_cli_missing: {node} does not hold the approved provider CLIs yet"),
+    ))
 }
 
 /// The longest Conn Server refusal text relayed, in UTF-8 bytes, counted before the code is added.

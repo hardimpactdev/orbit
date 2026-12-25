@@ -66,23 +66,43 @@ impl<S> GatewayHost<S> {
     /// The facts of `nodes`, in one query for all of them.
     async fn node_facts(&self, nodes: Vec<db::Node>) -> HostResult<Vec<NodeFacts>> {
         let vms = instances::task_vm_counts().await.map_err(db_error)?;
+        let templates = db::provider_approval::load()
+            .await
+            .map_err(db_error)?
+            .templates()
+            .map(orbit_proto::provider_cli::ApprovedSet::digest);
         Ok(nodes
             .into_iter()
             .map(|node| {
                 let vms = vms.get(&node.name).copied().unwrap_or(0);
-                self.facts_of(node, vms)
+                self.facts_of(node, vms, templates.as_deref())
             })
             .collect())
     }
 
-    fn facts_of(&self, node: db::Node, vms: usize) -> NodeFacts {
+    /// `templates` is the digest a template must be verified for once a rollout reached the templates.
+    fn facts_of(&self, node: db::Node, vms: usize, templates: Option<&str>) -> NodeFacts {
+        let (vm_templates, verified) = self
+            .state
+            .node_states
+            .reported(&node.name)
+            .map(|state| (state.vm_templates, state.vm_template_clis))
+            .unwrap_or_default();
+        // Only a Mac in the task pool gets template refreshes, so no other one needs their evidence. Unknown evidence is
+        // none: an older agent clones whatever it is told to.
+        let ready_templates = templates
+            .filter(|_| node.settings.task_instances == Some(true))
+            .map(|approved| {
+                verified
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(_, clis)| clis == approved)
+                    .map(|(name, _)| name)
+                    .collect()
+            });
         NodeFacts {
-            vm_templates: self
-                .state
-                .node_states
-                .reported(&node.name)
-                .map(|state| state.vm_templates)
-                .unwrap_or_default(),
+            vm_templates,
+            ready_templates,
             task_priority: node.settings.task_priority.unwrap_or_default(),
             task_vm_count: if node.platform == "macos" { vms } else { 0 },
             online: self.state.presence.is_online(&node.name),
@@ -1168,7 +1188,9 @@ impl<S: Resources> Host for GatewayHost<S> {
                     continue;
                 }
                 // A node an app-dev relocation empties takes no task copy: it counts as offline until the move ends.
+                // So does one that could not activate its approved provider CLIs, until it does.
                 let online = self.state.presence.is_online(&node.name)
+                    && !self.state.node_states.provider_clis_failed(&node.name)
                     && !db::role_relocation_running("app-dev", Some(&node.name))
                         .await
                         .map_err(db_error)?;

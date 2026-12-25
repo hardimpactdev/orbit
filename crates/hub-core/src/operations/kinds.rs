@@ -17,6 +17,9 @@ pub const INSTANCE_SETUP: &str = "instance.setup";
 pub const NODE_SERVICE_ATTACH: &str = "instance.node_service_attach";
 pub const NODE_SERVICE_DETACH: &str = "instance.node_service_detach";
 pub const GATEWAY_RELEASE: &str = "gateway.release";
+/// The rollout of merged AI Router, provider CLI and model versions. It holds no node: each machine's change is an
+/// Operation of its own in that node's queue.
+pub const PROVIDER_ROLLOUT: &str = "provider.rollout";
 /// Bounded opt-in GitHub Actions Organization Scale Set single-job proof (`ci:scaleset:proof`).
 pub const CI_SCALESET_PROOF: &str = "ci.scaleset_proof";
 /// Guarded cleanup-only reconciliation for a terminal failed, quarantined private Sabre pre-JIT
@@ -33,6 +36,8 @@ pub const MACOS_APP_INSTALL: &str = orbit_proto::action::MACOS_APP_INSTALL;
 pub const MACOS_IOS_DELIVERY: &str = orbit_proto::action::MACOS_IOS_DELIVERY;
 /// `websocket:app:rotate`: holds the Instances it rolls the new credentials out to ([`websocket_rotate_keys`]).
 pub const WEBSOCKET_APP_ROTATE: &str = "websocket.app_rotate";
+/// The step a Mac template refresh records just before it sends its order.
+pub const PROVIDER_TEMPLATE_DISPATCH: &str = "provider-template-dispatch";
 /// The `node` an Operation over several nodes records; no node can have this name.
 pub const CONVERGE_MANY: &str = "*";
 

@@ -295,3 +295,30 @@ so the Technician can retry after a timeout or restart.
 | 404 | `{"reason":"annotation_not_found"}` | Hub no longer shows this annotation to the owner. |
 | 409 | `{"reason":"environment_mismatch"}` | The delivery names another Factory. |
 | 502 | `{"reason":"hub_unavailable"}` | The Factory could not read from Hub. |
+
+## 6. Rollout message
+
+Before an Orbit rollout gives other machines a new AI Router, CLI or model version, the Technician sends
+`POST /api/orbit/message` to the first machine's own Conn Server, with the same session and scope as an annotation
+delivery.
+
+```json
+{"environmentId":"env-1","driver":"codex","model":"gpt-6.2-sol","router":"http://services.orbit:8317"}
+```
+
+Conn runs one short prompt through that driver's standard provider instance and its CLI, as it does for a generated
+thread title. No thread starts, and the CLI works in an empty temporary folder. `model` is an exact model ID.
+
+The answer must prove the machine's managed CLI and its path through the AI Router. Conn sends nothing when the provider
+is off, has an executable, `PATH` or launch arguments of its own, or when its effective endpoint has another origin than
+`router`. The endpoint comes from the environment and settings the CLI is launched with: for Claude, the config folder of
+the standard instance, which its `CLAUDE_CONFIG_DIR` or `HOME` names, and not the one of the server's account. A
+provider that would refuse before it starts its CLI, such as Antigravity with global hooks or MCP servers in its
+profile, sends nothing either.
+
+| HTTP status | Body | Meaning |
+| --- | --- | --- |
+| 200 | `{"answered":true}` | The model answered. |
+| 200 | `{"answered":false,"sent":true,"reason":"..."}` | The CLI was asked and gave no answer within 120 seconds. The reason is redacted and at most 300 characters. |
+| 200 | `{"answered":false,"sent":false,"reason":"..."}` | Nothing was sent: this provider cannot prove the versions. |
+| 409 | `{"reason":"environment_mismatch"}` | The request names another Conn Server. |

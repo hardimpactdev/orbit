@@ -46,6 +46,23 @@ pub fn is_panel_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+/// The approved model ID per family, by provider and family, as Core YAML names them.
+pub type ApprovedModels =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+/// One approved model version its family does not run yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedModel {
+    /// The AI Router provider, such as `codex`.
+    pub provider: String,
+    /// The family key, such as `astra`.
+    pub family: String,
+    /// The exact model ID.
+    pub model: String,
+    /// Whether the model can be released now: the AI Router offers it.
+    pub offered: bool,
+}
+
 /// An Orbit panel's current Project binding: its `orbitProject` slug and, when the row carries one, its
 /// `orbitProjectId`. Both are as stored; neither has been checked against the Projects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +328,32 @@ pub trait Extension: Send + Sync + 'static {
     /// for the hook in a background task, so it may wait for the extension's own locks.
     fn copy_admission_may_have_reopened(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// The VM templates new VMs of this extension are cloned from. The Gateway keeps them on the approved provider
+    /// CLIs.
+    fn vm_templates(&self) -> BoxFuture<'_, HostResult<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// The approved versions of `models` (by provider, then family) that this extension has not released, in order.
+    /// `None` when it serves no models now: it is not set up, or keeps none.
+    fn unreleased_models<'a>(
+        &'a self,
+        _models: &'a ApprovedModels,
+    ) -> BoxFuture<'a, HostResult<Option<Vec<ApprovedModel>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// The URL of the AI Router whose models this extension serves. `None` without a configured one.
+    fn ai_router_url(&self) -> BoxFuture<'_, HostResult<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Releases one approved version for its family. An operator's pin stays in effect. Answers false while the
+    /// version is not offered, and asks for a fresh list then.
+    fn release_model<'a>(&'a self, _model: &'a ApprovedModel) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async { Ok(false) })
     }
 
     /// Whether the queued template refresh `operation` has reached its turn in the Mac FIFO.

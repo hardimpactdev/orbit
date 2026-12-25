@@ -1023,9 +1023,17 @@ async fn record_state(
     let was_on_lan = lan_ip.is_some_and(|ip| state.node_states.has_lan_address(&node.name, ip));
     let now_on_lan = lan_ip.is_some_and(|ip| observed.lan_addresses.contains(&ip));
     let templates_changed = node.platform == "macos"
-        && previous
+        && previous.as_ref().is_none_or(|before| {
+            before.vm_templates != observed.vm_templates
+                || before.vm_template_clis != observed.vm_template_clis
+        });
+    let clis_failed = |state: &NodeState| {
+        state
+            .provider_clis
             .as_ref()
-            .is_none_or(|before| before.vm_templates != observed.vm_templates);
+            .is_some_and(|report| report.failed.is_some())
+    };
+    let clis_recovered = !clis_failed(&observed) && previous.as_ref().is_some_and(clis_failed);
     let wake_station = queue_events
         && node.agent
         && node.platform == "linux"
@@ -1051,6 +1059,12 @@ async fn record_state(
             && let Err(error) = crate::extensions::vm_capacity_raised(&node.name).await
         {
             tracing::warn!(%error, "could not signal Mac template change");
+        }
+        if clis_recovered
+            && node.platform == "linux"
+            && let Err(error) = crate::extensions::linux_task_capacity_changed().await
+        {
+            tracing::warn!(%error, "could not signal a node's recovered provider CLIs");
         }
         node_updated(&node.name).await;
     }
@@ -1651,6 +1665,7 @@ mod tests {
             devices: None,
             device_settings: None,
             vm_templates: Vec::new(),
+            vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent,
             boot_id,

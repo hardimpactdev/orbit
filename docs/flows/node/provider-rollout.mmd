@@ -1,0 +1,107 @@
+sequenceDiagram
+  %% kind: provider.rollout
+  autonumber
+  %% lane O icon=workflow pill=trigger tone=gray
+  %% lane G icon=gateway pill=decides tone=blue
+  %% lane R icon=server pill=router tone=amber
+  %% lane F icon=terminal pill=proves tone=green
+  %% lane N icon=server pill=follows tone=green
+  participant O as Hub<br/>core.yaml of this build
+  participant G as provider.rollout<br/>one Operation · node *
+  participant R as AI Router host<br/>orbit-agent
+  participant F as First machine<br/>orbit-agent · Conn Server
+  participant N as Other machines<br/>and Mac templates
+  O->>G: Compare the approved versions with what runs
+  %%> - looks at start and then every minute: the AI Router, CLI and model versions of `crates/core-yaml/core.yaml` against the AI Router Tool's confirmed version, the recorded approved CLI set and the released model versions
+  %%> - `core.yaml` is the only source of these versions. The recorded set (`provider_approval`) is what every converge, role install, template refresh and task start uses, and only this Operation changes it
+  %%> - a Hub that has no record yet for an existing fleet first reads what the machines hold: the set most online machines report. Until that is known, no order carries CLIs, every machine keeps its own, and no rollout starts. An older Agent names only the digest or nothing, so the Hub waits for its update when it cannot read that. A new fleet, or one that runs no provider CLI yet, starts from `core.yaml`
+  %%> - machines that never got a set (they skipped the first build that sent one) name only the versions they run. When those are the versions of `core.yaml`, that is the baseline. When they are others, no report names their downloads, so there is nothing to go back to: the Hub keeps waiting and raises one alert, `provider_rollout_unknown_baseline`, that names the machines and versions. A build whose `core.yaml` names those versions settles it, and the next one rolls out
+  %%> - there is no route or MCP tool to start one. Follow it with `operation:show` and stop it with `operation:cancel`
+  alt nothing differs, or these versions stopped before
+    G-->>O: No Operation, no message
+    %%> - versions a rollout stopped on, or that a person cancelled, are not tried again until `core.yaml` names others
+  else a Hub release is still running
+    G-->>O: Look again later<br/>the new Hub may still go back
+  else versions differ
+    Note over G: Record the target and the previous versions<br/>running · holds no node
+    %%> - the Operation holds no node, so it delays no other Operation and no Hub release while it waits. Each change is an Operation of its own in its node's normal queue
+    %%> - progress phases: `ai-router`, `first-machine`, `messages`, `machines`, `models`, plus `machine:<node>` and `template:<node>/<name>` for each one that has to change, and `restore` when it goes back
+    Note over G,R: 1. AI Router
+    opt the AI Router differs
+      G->>R: tool.update with the approved version and digest<br/>waits while the host is offline or busy
+      %%> - the AI Router is the release Tool whose pin is a CLIProxyAPI archive. Its Agent checks the digest, restarts the linked Process, checks its health and puts the old version back on failure
+      %%> - `node.maintenance` never changes this Tool (`skipped_core`)
+      R-->>G: Receipt with the active version<br/>any other version is a failure
+    end
+    Note over G,F: 2. CLIs on one Linux machine
+    opt a CLI changed or a model is new
+      G->>F: node.converge with the new set, for this machine only
+      %%> - an online Linux machine whose own Conn Server is registered. The Hub's own host and the AI Router's host come last, then the name decides. Without one the rollout waits
+      %%> - when it cannot send a message, the next such machine takes its place
+      %%> - running threads and processes keep their CLI, and stopped Instances stay stopped. A busy Conn Server takes the new CLIs when it is idle, and the rollout waits for that
+      %%> - when the machine goes offline another one takes its place, and it returns to the set of the fleet
+      F-->>G: Node state: approved digest, active versions<br/>a finished converge alone is no proof
+      %%> - after three orders that did not activate the set: `provider.first_machine_failed`
+      Note over G,F: 3. One short real message for each new model and each changed CLI
+      loop each message, one after the other
+        G->>F: conn.message (cli, model, router)<br/>its Conn Server starts the CLI
+        %%> - the Hub does no inference. It names the AI Router's URL, and Conn Server sends only through a provider that is on, runs the machine's managed CLI without a path or launch arguments of its own, and has that URL's origin as its endpoint. It reads the endpoint from the environment and settings the CLI is launched with, such as Claude's own config folder. A provider that would refuse before it starts a CLI, such as an Antigravity profile with MCP servers, counts as unable to send. Anything else would prove nothing
+        %%> - the list is made once. A model that becomes available later is not released here: the next rollout starts with its message
+        %%> - a new model is sent through its provider's CLI. That also proves the CLI. A changed CLI without a new model sends an approved model of its provider
+        %%> - the order keeps its ID, so a restarted Hub gets the journaled answer and sends nothing twice
+        F-->>G: Receipt: answered
+        %%> - no answer, a refusal or more than 120 seconds: `provider.message_failed`
+        %%> - an answer that got lost, or that a lost connection or a timeout leaves open, is a failure too: the message may have gone out, and it is never sent again
+        %%> - only the Agent's own answer that nothing was sent (`conn.message_unavailable`, or an Agent without this action), or a machine that is offline before the order, says nothing about the versions. The next machine takes over. When none can send, alert `provider_rollout_no_sender` says why, and the Hub asks again up to an hour apart
+      end
+    end
+    Note over G,N: 4. Every other machine and the Mac templates
+    Note over G: Approve the set for the whole fleet<br/>one write
+    par each online machine
+      G->>N: node.converge in that node's queue
+      N-->>G: Node state: approved digest, active versions
+    and each template a runner names, on each Mac with task_instances
+      G->>N: Template refresh in the Mac queue<br/>see node/converge
+      %%> - from here on no new task starts from a template that is not verified for the set, also when only a model is new. The rollout waits until the Mac's tasks end, and other Macs with the same template go on
+      %%> - a Mac that could not read its templates, has an older Agent or is swapping one counts as not verified, never as a Mac without templates
+      N-->>G: Node state: set verified in that template
+    end
+    %%> - an offline machine does not hold up the rollout. It gets the set when it returns: `instance.create` and `instance.deploy` converge it first. When it still does not run the approved versions, they refuse with `conn.provider_install_failed`, new task copies go elsewhere or wait. A turn that starts a thread or changes its model waits too: the Hub sends it only to a Linux node that reports the set approved for it now, and that node's Agent only while the set is active. Running threads go on
+    opt a machine cannot activate the set
+      Note over G: The others go on · the models wait<br/>one alert names the machines
+      %%> - alert `provider_rollout_blocked`. The machine keeps getting orders, 2 minutes to 1 hour apart. Once it reports the set, the rollout goes on
+    end
+    Note over G: 5. Models
+    G->>G: Release each new version whose message was answered<br/>see ai-router/model-release
+    %%> - only now, when every online machine and every template above reports the approved versions, and the AI Router offers every new model. Alert `provider_rollout_not_offered` names one it still does not list after 15 minutes
+    %%> - an operator's pin stays in effect. A family of a provider without an account waits for one
+    %%> - a cancel is checked once more right before. From the first release on it no longer goes back: the remaining versions are released too
+    alt every version is released
+      G-->>O: succeeded<br/>versions and the machines that were offline
+    else the AI Router or the first machine failed, a message got no answer, or operation:cancel
+      Note over G: Record why, raise one alert, then put the previous versions back
+      %%> - alert `provider_rollout_stopped`, once, with the reason. A cancel raises none
+      %%> - alerts are a `release:alert` Activity and the release alert webhook
+      %%> - the recorded set goes back first, so a Hub restart, a converge or an Agent update in between brings nothing new back
+      G->>R: tool.update to the previous version
+      G->>F: node.converge with the previous set
+      opt cancelled in step 4
+        G->>N: node.converge with the previous set
+        %%> - each online machine that already changed goes back too. A template that holds the withdrawn set takes no new task until it is refreshed
+      end
+      F-->>G: Node state: previous versions active
+      G--xO: failed with the code · or cancelled
+      %%> - orders that are still out settle first, a slow download included. Then each machine that had an Operation meanwhile answers `node.doctor` afresh, and the Operation ends when all online machines report the previous versions. Alert `provider_rollout_not_restored` names what could not go back
+      %%> - codes: the `tool.update` code, `provider.first_machine_failed`, `provider.message_failed`, `operation.cancelled`
+    end
+  end
+  opt the Hub restarts meanwhile
+    alt the new Hub approves the same versions
+      O->>G: Continue where it stopped
+      %%> - it compares the record and the reports again, so finished steps are not repeated. Answered messages, a started release, the reason of a stop and raised alerts are recorded steps
+      %%> - a `tool.update` that was running ends as interrupted and runs again to the same version
+    else a newer merge approves others
+      G--xO: cancelled<br/>a new rollout takes over
+      %%> - the new rollout goes back to the last versions whose messages were answered, never to ones that were still being tested
+    end
+  end

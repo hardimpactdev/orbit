@@ -979,6 +979,65 @@ async fn task_review_boundary_agent_restart_retries_readiness_before_one_prompt(
     .await;
 }
 
+/// A node that was away during a rollout still holds the withdrawn set, and its own Agent finds that set complete.
+#[tokio::test]
+async fn a_new_agent_waits_until_a_returning_node_holds_the_approved_clis() {
+    use orbit_proto::provider_cli::{ApprovedSet, Report};
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (_, instance) = feedback_task(&s, &github).await;
+        db::sql("UPDATE nodes SET platform = 'linux' WHERE name = ?1")
+            .unwrap()
+            .bind(BUILD_NODE)
+            .update()
+            .await
+            .unwrap();
+        let holds = |set: &ApprovedSet| {
+            let report = Report {
+                approved: Some(set.digest()),
+                held: Some(Box::new(set.clone())),
+                active: set.versions(),
+                ..Report::default()
+            };
+            let state = json!({"node": BUILD_NODE, "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "s",
+                "role_settings": orbit_proto::RoleSettings::default().digest(), "provider_clis": report});
+            s.node_states.record(serde_json::from_value(state).unwrap(), Utc::now());
+        };
+        let turn = async |target| {
+            let call = rpc::TaskTurn {
+                instance_id: instance as u64,
+                request_id: uuid::Uuid::now_v7(),
+                target,
+                prompt: REQUEST.into(),
+            };
+            crate::conn_relay::turn(&s, &call).await.map(|_| ()).map_err(|e| e.message)
+        };
+        let model = || rpc::TaskTurnModel { instance_id: "codex".into(), model: "gpt-9-sol".into(), effort: None };
+        let new = || rpc::TaskTurnTarget::New { title: "Implementer agent".into(), model: model() };
+        let configure = || rpc::TaskTurnTarget::Configure { thread_id: "implementer".into(), model: model() };
+        let agent = s.bus.agent().unwrap();
+        let before = agent.runs().len();
+
+        let mut withdrawn = ApprovedSet::core();
+        withdrawn.claude.version = "0.0.1".into();
+        holds(&withdrawn);
+        for target in [new(), configure()] {
+            let error = turn(target).await.unwrap_err();
+            assert!(error.starts_with("conn.provider_cli_missing:"), "{error}");
+        }
+        assert_eq!(agent.runs().len(), before, "nothing reached the node");
+        turn(rpc::TaskTurnTarget::Existing { thread_id: "implementer".into() }).await.unwrap();
+
+        holds(&ApprovedSet::core());
+        for target in [new(), configure()] {
+            turn(target).await.unwrap();
+        }
+    })
+    .await;
+}
+
 async fn feedback_task(s: &TestState, github: &MockGitHub) -> (i64, i64) {
     let [(task, instance), ..] = group(s, github, Some(SECRET)).await;
     build_node_online(s).await;

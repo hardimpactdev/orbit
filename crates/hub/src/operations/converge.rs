@@ -75,8 +75,10 @@ impl Target {
 }
 
 /// Converges `node`'s app roles when the PHP and Bun minors it last reported differ from the ones its Instances run
-/// ([`crate::converge::runtimes`]) and `arriving` runs, so an Instance create, deploy or transfer finds every minor it
-/// selects. A node that reports the same set, or holds no app role, gets nothing.
+/// ([`crate::converge::runtimes`]) and `arriving` runs, or when it holds another set of provider CLIs than the approved
+/// one, so an Instance create, deploy or transfer finds every minor it selects and starts no agent on withdrawn CLIs:
+/// a machine that was offline during a rollout may get work before its own converge. When it still does not run them
+/// afterwards, the work is refused. A node that reports the same sets, or holds no app role, gets nothing.
 pub fn converge_runtimes<'a>(
     state: &'a AppState,
     node: &'a str,
@@ -98,7 +100,16 @@ pub fn converge_runtimes<'a>(
             .is_online(node)
             .then(|| state.node_states.latest(node))
             .flatten();
-        if !needs_runtime_converge(observed.as_ref(), &digest) {
+        let approved = db::provider_approval::of(node).await.map_err(db_err)?;
+        // A report without provider CLIs comes from an agent that manages none.
+        let serves = |report: Option<&NodeState>| {
+            report
+                .and_then(|report| report.provider_clis.as_ref())
+                .zip(approved.as_ref())
+                .is_none_or(|(clis, set)| clis.serves(set))
+        };
+        let clis_due = !serves(observed.as_ref());
+        if !needs_runtime_converge(observed.as_ref(), &digest) && !clis_due {
             return Ok(json!({"runtimes": "unchanged"}));
         }
         let roles: Vec<String> = n
@@ -121,12 +132,11 @@ pub fn converge_runtimes<'a>(
         )
         .await?;
         params["runtimes"] = json!(runtimes);
+        // A rollout that goes back waits for this order: until its answer the last report proves nothing.
+        db::provider_approval::sent(node).await?;
         let res = super::send_action(state, node, action::NODE_CONVERGE, params).await?;
-        if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
-            && fresh.node == node
-        {
-            state.node_states.record_receipt(fresh, Utc::now());
-        }
+        record_converge_receipt(state, node, &res);
+        db::provider_approval::settled(node).await?;
         for role in &roles {
             let outcome = &res["roles"][role];
             if outcome["status"] == "failed" {
@@ -139,6 +149,15 @@ pub fn converge_runtimes<'a>(
                     None,
                 ));
             }
+        }
+        // A failed download keeps the earlier CLIs and fails no role, so only the report tells.
+        if clis_due && !serves(state.node_states.latest(node).as_ref()) {
+            return Err(JobError::coded(
+                orbit_proto::provider_cli::INSTALL_FAILED,
+                format_args!(
+                    "node {node} does not run the approved provider CLIs, so it takes no new work yet"
+                ),
+            ));
         }
         Ok(json!({"runtimes": "converged", "roles": res["roles"]}))
     })
@@ -634,7 +653,9 @@ async fn prepare(
         mail: development_mail::target().await.map_err(db_err)?,
         station: station.as_ref().map(|pin| pin.digest()),
         host_station: station.filter(|_| standalone).map(|pin| pin.sha256),
-        provider_clis: Some(orbit_hub_core::converge::approved_provider_clis().clone()),
+        provider_clis: db::provider_approval::of(&target.node)
+            .await
+            .map_err(db_err)?,
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
@@ -799,7 +820,7 @@ async fn apply(
             params["mail_target"] = json!(mail);
         }
         if work.provider_cli || work.host_station {
-            params["provider_clis"] = json!(orbit_hub_core::converge::approved_provider_clis());
+            attach_provider_clis(&mut params, &target.node).await?;
         }
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
@@ -876,11 +897,15 @@ async fn converge_mac_host(
     let settings = &node.settings;
     let report = state.node_states.latest(&node.name);
     // A Mac that hosts Conn or runs CLIs reports them, and holds the approved set it reports.
-    let approved = crate::converge::approved_provider_clis();
-    let clis = report.as_ref().filter(|s| s.provider_clis.is_some());
+    let approved = db::provider_approval::of(&node.name)
+        .await
+        .map_err(db_err)?;
+    let clis = report
+        .as_ref()
+        .filter(|s| s.provider_clis.is_some() && approved.is_some());
     let clis_outdated = clis.is_some_and(|s| {
         Desired {
-            provider_clis: Some(approved.clone()),
+            provider_clis: approved.clone(),
             ..Desired::default()
         }
         .provider_clis_outdated(s)
@@ -993,7 +1018,12 @@ async fn record_node_outcome(
     }
     // What the node holds and runs after this order, failures included: readable per machine.
     if let Some(report) = receipt["state"].get("provider_clis") {
-        out["provider_clis"] = report.clone();
+        let mut report = report.clone();
+        // The digest names the set; its downloads are no outcome.
+        if let Some(report) = report.as_object_mut() {
+            report.remove("held");
+        }
+        out["provider_clis"] = report;
     }
     let problems: Vec<_> = ["provider_cli_problem", "host_station_problem"]
         .into_iter()
@@ -1058,7 +1088,7 @@ pub(crate) async fn role_params(
             r.status != "removing" && orbit_hub_core::converge::APP_ROLES.contains(&r.role.as_str())
         })
     {
-        params["provider_clis"] = json!(orbit_hub_core::converge::approved_provider_clis());
+        attach_provider_clis(&mut params, &target.node).await?;
     }
     if let Some(pem) = fleet_root_ca {
         params["fleet_root_ca"] = json!(pem);
@@ -1109,6 +1139,15 @@ pub(crate) async fn role_params(
         }
     }
     Ok(params)
+}
+
+/// The provider CLIs the Hub approves for `node` now. Before the fleet's baseline is known the order names none, and the
+/// machine keeps the ones it has.
+async fn attach_provider_clis(params: &mut Value, node: &str) -> Result<(), String> {
+    if let Some(set) = db::provider_approval::of(node).await.map_err(db_err)? {
+        params["provider_clis"] = json!(set);
+    }
+    Ok(())
 }
 
 async fn attach_station(params: &mut Value, node: &str, github_api: &str) -> Result<(), String> {

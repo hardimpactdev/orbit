@@ -872,11 +872,23 @@ async fn vm_create_params(
         crate::github::source_token(&state.github_api, p, crate::github::Access::Read)
             .await?
             .map(|t| t.token);
+    // A Mac outside the task pool gets no template refresh, so its template needs no evidence.
+    let pooled = crate::operations::load_node(&i.node)
+        .await?
+        .is_some_and(|node| node.settings.task_instances == Some(true));
+    let approval = crate::db::provider_approval::load().await.map_err(db_err)?;
+    let verified_clis = approval
+        .templates()
+        .filter(|_| pooled)
+        .map(orbit_proto::provider_cli::ApprovedSet::digest);
     Ok(json!({
         "instance_id": i.id,
         "instance_name": i.name,
         "branch": i.branch,
-        "vm_template": orbit_proto::instance::VmTemplate { name: template },
+        "vm_template": orbit_proto::instance::VmTemplate {
+            name: template,
+            provider_clis: verified_clis,
+        },
         "repository_url": repository_url,
         "source_token": source_token,
         "base_branch": base_branch,

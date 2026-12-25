@@ -480,7 +480,12 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
     // An app role installs the PHP and Bun minors the node's Instances run, and the approved provider CLIs before its
     // first agent work.
     if orbit_hub_core::converge::APP_ROLES.contains(&role) {
-        params["provider_clis"] = json!(orbit_hub_core::converge::approved_provider_clis());
+        if let Some(set) = orbit_hub_core::db::provider_approval::of(node)
+            .await
+            .map_err(|e| format!("role {role}: {e}"))?
+        {
+            params["provider_clis"] = json!(set);
+        }
         params["runtimes"] = json!(
             orbit_hub_core::db::instances::node_runtimes(node)
                 .await

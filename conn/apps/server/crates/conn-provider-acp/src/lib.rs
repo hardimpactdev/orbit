@@ -132,6 +132,30 @@ async fn stop_process(mut process: Process, kind: session::StopKind) {
 }
 
 /// The ACP `initialize` probe of a flavor (Grok's `discoverGrokMetadataViaAcpInitialize`): starts
+/// The [`conn_provider::TextRoute`] of a CLI that takes its endpoint from the variable `base_url`.
+pub(crate) fn env_route(
+    managed: bool,
+    environment: &conn_provider_support::instance::InstanceEnv,
+    base_url: &str,
+) -> conn_provider::TextRoute {
+    conn_provider::TextRoute {
+        own_setup: if !managed {
+            Some("uses its own executable")
+        } else if environment.get("PATH").is_some() {
+            Some("sets its own PATH")
+        } else {
+            None
+        },
+        endpoint: environment
+            .get(base_url)
+            .map(str::to_owned)
+            .or_else(|| {
+                conn_support::login_env::var_os(base_url).and_then(|url| url.into_string().ok())
+            })
+            .and_then(|url| conn_provider_support::endpoint::origin(&url)),
+    }
+}
+
 /// `<binary> agent stdio` in `cwd` with the probe environment, sends `initialize` as client
 /// `t3-code-provider-probe`, and ends the agent as the runtime's scope does (SIGKILL to its
 /// process group). `None` when the agent cannot start, fails or misses the timeout.
@@ -520,6 +544,16 @@ impl Provider for AcpProvider {
         })
     }
 
+    fn text_route(&self) -> BoxFuture<'_, conn_provider::TextRoute> {
+        let settings = self.settings();
+        let route = env_route(
+            settings.binary_path == "grok",
+            &settings.environment,
+            "GROK_MODELS_BASE_URL",
+        );
+        Box::pin(async move { route })
+    }
+
     fn open_session(
         &self,
         input: OpenSessionInput,
@@ -676,6 +710,26 @@ pub mod testing {
             model_selection: field(&v["modelSelection"]),
             runtime_policy: field(&v["runtimePolicy"]),
         }
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use conn_provider_support::instance::InstanceEnv;
+
+    #[test]
+    fn a_route_names_its_endpoint_and_any_setup_of_its_own() {
+        let route = |managed, env: &[(&str, &str)]| {
+            let env = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+            super::env_route(managed, &env.collect::<InstanceEnv>(), "CONN_TEST_BASE_URL")
+        };
+        let base = ("CONN_TEST_BASE_URL", "HTTP://Router.test:80/v1");
+        let managed = route(true, &[base]);
+        assert_eq!(managed.endpoint.as_deref(), Some("http://router.test"));
+        assert_eq!(managed.own_setup, None);
+        assert!(route(false, &[base]).own_setup.is_some());
+        assert!(route(true, &[base, ("PATH", "/own")]).own_setup.is_some());
+        assert_eq!(route(true, &[]).endpoint, None);
     }
 }
 

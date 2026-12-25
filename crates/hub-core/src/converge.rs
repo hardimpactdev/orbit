@@ -269,6 +269,14 @@ impl NodeStates {
             .map(|report| report.state.as_ref().clone())
     }
 
+    /// Whether `node` last failed to activate its approved provider CLIs, so it takes no new agent work.
+    #[must_use]
+    pub fn provider_clis_failed(&self, node: &str) -> bool {
+        self.latest(node)
+            .and_then(|state| state.provider_clis)
+            .is_some_and(|report| report.failed.is_some())
+    }
+
     /// The node's newest state and when it arrived, however old.
     pub fn newest(&self, node: &str) -> Option<(Observation, DateTime<Utc>)> {
         let Received { state, at, .. } = self
@@ -423,6 +431,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         #[serde(skip_serializing_if = "Option::is_none")]
         device_settings: Option<&'a str>,
         vm_templates: &'a [String],
+        vm_template_clis: Option<&'a std::collections::BTreeMap<String, String>>,
         agent: Option<&'a AgentState>,
     }
 
@@ -463,6 +472,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         devices,
         device_settings,
         vm_templates,
+        vm_template_clis,
         agent,
         boot_id: _,
         seq: _,
@@ -517,6 +527,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         device_settings: device_settings.as_deref(),
         vm_observations,
         vm_templates,
+        vm_template_clis: vm_template_clis.as_ref(),
         agent: agent.as_ref(),
     };
     let bytes = serde_json::to_vec(&input).expect("NodeState digest input serializes");
@@ -1069,7 +1080,7 @@ pub struct Desired {
     pub station: Option<String>,
     /// Archive SHA-256 of that same pin for the independent host service.
     pub host_station: Option<String>,
-    /// The provider CLI releases every machine that runs CLIs should hold and run ([`approved_provider_clis`]). A
+    /// The provider CLI releases the machine should hold and run ([`db::provider_approval`]). A
     /// machine reporting another set needs it: its app roles converge, and a host Conn service gets provider work.
     /// `None` compares nothing, and neither does an Agent that reports no provider CLIs.
     pub provider_clis: Option<orbit_proto::provider_cli::ApprovedSet>,
@@ -1159,15 +1170,6 @@ pub fn runtimes_match(desired: Option<&str>, reported: Option<&str>) -> bool {
         (Some(desired), Some(reported)) => desired == reported,
         _ => true,
     }
-}
-
-/// The provider CLI releases the Hub approves for every machine. For now they follow the Core YAML compiled into this
-/// Hub, so a Hub release carries its CLI versions and setting the Hub back sets the machines back.
-#[must_use]
-pub fn approved_provider_clis() -> &'static orbit_proto::provider_cli::ApprovedSet {
-    static SET: std::sync::LazyLock<orbit_proto::provider_cli::ApprovedSet> =
-        std::sync::LazyLock::new(orbit_proto::provider_cli::ApprovedSet::core);
-    &SET
 }
 
 /// The roles whose install serves Instances, and so the node's PHP and Bun minors.
@@ -1347,8 +1349,14 @@ pub fn station_rollout(target: &str, observed: Option<&NodeState>) -> StationRol
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
-/// it records. The PKI is compared only by a converge, which can issue it.
-pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option<&str>) -> Desired {
+/// it records. The PKI is compared only by a converge, which can issue it. `provider_clis` is the set the Hub approves
+/// for this node now ([`db::provider_approval::Approval::of`]).
+pub fn desired(
+    node: &db::Node,
+    tools: &[db::tools::Tool],
+    fleet_root_ca: Option<&str>,
+    provider_clis: Option<&orbit_proto::provider_cli::ApprovedSet>,
+) -> Desired {
     Desired {
         roles: node
             .roles
@@ -1363,7 +1371,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option
         mail: None,
         station: None,
         host_station: None,
-        provider_clis: Some(approved_provider_clis().clone()),
+        provider_clis: provider_clis.cloned(),
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
         agent_roles: KnownRoles::default(),
@@ -1823,7 +1831,7 @@ mod tests {
     #[test]
     fn a_machine_holding_another_provider_set_gets_the_approved_one() {
         use orbit_proto::provider_cli::{INSTALL_FAILED, Report};
-        let approved = approved_provider_clis().clone();
+        let approved = orbit_proto::provider_cli::ApprovedSet::core();
         let desired = Desired {
             roles: vec!["app-dev".into(), "database".into()],
             provider_clis: Some(approved.clone()),
@@ -1843,6 +1851,7 @@ mod tests {
         for held in [None, Some(earlier.digest())] {
             state.provider_clis = Some(Report {
                 approved: held,
+                held: None,
                 ..Report::default()
             });
             let work = plan(&desired, Some(&state), None, false);
@@ -1851,6 +1860,7 @@ mod tests {
         }
         let current = Report {
             approved: Some(approved.digest()),
+            held: None,
             active: approved.versions(),
             failed: None,
             host: None,
@@ -1887,6 +1897,7 @@ mod tests {
         // It runs outside the Station release tree, so the Station observation names no host.
         state.provider_clis = Some(Report {
             approved: Some(earlier.digest()),
+            held: None,
             host: Some(orbit_proto::provider_cli::HostUse::Managed),
             ..Report::default()
         });
@@ -2048,6 +2059,7 @@ mod tests {
             devices: None,
             device_settings: None,
             vm_templates: Vec::new(),
+            vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,

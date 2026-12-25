@@ -126,6 +126,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         // checks, then stopped promotion. Cleanup may need two VM stops.
         action::PROVIDER_TEMPLATE_REFRESH => Duration::from_mins(120),
         action::PROVIDER_TEMPLATE_RECONCILE => Duration::from_mins(15),
+        action::CONN_MESSAGE => orbit_proto::conn::MESSAGE_TIMEOUT + ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY
         | action::INSTANCE_SPLIT_WORKER_PREPARE
         | action::INSTANCE_SPLIT_WEB_DEPLOY
@@ -532,12 +533,14 @@ async fn record_with_status(
     Ok(op)
 }
 
-/// Whether `op` is a Mac template refresh that waits for its turn in the Mac FIFO. It holds
-/// nothing yet, so its Mac is free for other work.
-pub fn waits_for_mac_turn(op: &Operation) -> bool {
-    op.kind == kind::NODE_CONVERGE
-        && op.status == Status::Queued
+/// Whether `op` is a Mac template refresh that still waits, for its turn in the Mac FIFO or for its Mac's tasks to end.
+/// It has sent nothing and holds nothing, so its Mac is free for other node work.
+pub async fn waits_for_mac(op: &Operation) -> crate::db::Result<bool> {
+    Ok(op.kind == kind::NODE_CONVERGE
         && op.input["provider_template"].is_object()
+        && db::operation_step(op.id, kinds::PROVIDER_TEMPLATE_DISPATCH)
+            .await?
+            .is_none())
 }
 
 /// The Hub FIFO node ownership `(mode, target_nodes)` of `op`, if any.
@@ -1183,7 +1186,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 12] = [
+pub const DURABLE: [&str; 13] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -1192,6 +1195,7 @@ pub const DURABLE: [&str; 12] = [
     kind::NODE_CONVERGE,
     kinds::ROLE_RELOCATE,
     kinds::GATEWAY_RELEASE,
+    kinds::PROVIDER_ROLLOUT,
     kinds::CI_SCALESET_PROOF,
     kinds::CI_SCALESET_MACOS_NATIVE,
     kinds::MACOS_IOS_DELIVERY,

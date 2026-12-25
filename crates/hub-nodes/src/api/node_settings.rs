@@ -1101,6 +1101,7 @@ async fn update_node(
                 conn: conn.as_ref(),
                 detail: false,
                 fleet_root_ca: fleet_root_ca.as_deref(),
+                approval: &db::provider_approval::load().await?,
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
                 gateway_destination: crate::vpn::gateway_destination(state).await?,

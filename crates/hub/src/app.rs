@@ -806,6 +806,18 @@ pub fn testing_on_changed(
     bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
     change: fn(&mut AppState),
 ) -> Application {
+    testing_on_builder(path, key, agent, bootstrap, change).create()
+}
+
+/// [`testing_on_changed`] before it is created, for a test that adds services of its own.
+#[cfg(test)]
+pub(crate) fn testing_on_builder(
+    path: &std::path::Path,
+    key: &str,
+    agent: Arc<crate::bus::fake::Agent>,
+    bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
+    change: fn(&mut AppState),
+) -> ApplicationBuilder {
     initialize_test_database(path);
     let env = Env::from_iter([
         ("APP_ENV", "testing".to_owned()),
@@ -837,7 +849,6 @@ pub fn testing_on_changed(
             }
         });
     })
-    .create()
 }
 
 #[cfg(test)]
@@ -1164,6 +1175,7 @@ mod tests {
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
             "DROP TABLE tool_preferences".to_owned(),
+            "DROP TABLE provider_approval".to_owned(),
             "ALTER TABLE tools DROP COLUMN for_devices".to_owned(),
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
@@ -1965,6 +1977,8 @@ mod tests {
                 "ALTER TABLE nodes DROP COLUMN lan_ip",
                 "DROP TABLE tool_preferences",
                 "DELETE FROM migrations WHERE migration = '2026_12_24_120000_tool_preferences'",
+                "DROP TABLE provider_approval",
+                "DELETE FROM migrations WHERE migration = '2026_12_24_180000_provider_approval'",
                 "ALTER TABLE tools DROP COLUMN confirmed_intent",
                 "ALTER TABLE projects DROP COLUMN mail",
                 "ALTER TABLE routes DROP COLUMN mailpit",

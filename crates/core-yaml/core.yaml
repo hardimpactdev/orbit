@@ -1,5 +1,5 @@
-# What a merged provider audit approved, for the rollout to release. Until the rollout reads it,
-# no machine installs or applies anything here, and the nightly updater never changes it.
+# What a merged provider audit approved. After the merge the Hub rolls these versions out by itself, step by step
+# (docs/flows/node/provider-rollout.mmd). The nightly updater never changes them.
 # The approved CLI versions are the claude-code, codex, agy and grok pins under packages.
 approved:
   # The AI Router (CLIProxyAPI) Linux amd64 release. The SHA-256 is the release's checksums.txt entry.

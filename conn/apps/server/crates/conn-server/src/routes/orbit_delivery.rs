@@ -47,7 +47,7 @@ impl IntoResponse for Failure {
     }
 }
 
-async fn authorize_agent(
+pub(super) async fn authorize_agent(
     state: &AppState,
     headers: &HeaderMap,
     environment_id: &str,

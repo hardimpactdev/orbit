@@ -1,4 +1,6 @@
-use super::super::{CONN_READY_SCRIPT, GUEST_INSTANCE_FILE, NOT_SIGNED_APP, vm_templates};
+use super::super::{
+    CONN_READY_SCRIPT, GUEST_INSTANCE_FILE, NOT_SIGNED_APP, Templates, vm_templates,
+};
 use super::*;
 use crate::macos::vmpal::Ports;
 use crate::macos::vmpal::fake::{exit_error, ok};
@@ -15,7 +17,8 @@ struct Disk {
     id: Uuid,
     running: bool,
     shared: bool,
-    installed: bool,
+    /// The digest of the set its CLIs come from.
+    installed: Option<String>,
     scrubbed: bool,
 }
 
@@ -26,6 +29,8 @@ struct Mac {
     exe: PathBuf,
     disks: RefCell<HashMap<String, Disk>>,
     events: RefCell<Vec<String>>,
+    /// What the Hub approves now.
+    approved: RefCell<ApprovedSet>,
     fault: Cell<&'static str>,
     /// How often VMPal's list was read.
     lists: Cell<u32>,
@@ -124,6 +129,7 @@ impl Mac {
                 },
             )])),
             events: RefCell::default(),
+            approved: RefCell::new(approved()),
             fault: Cell::new(""),
             lists: Cell::new(0),
             cancel: AtomicBool::new(false),
@@ -148,13 +154,20 @@ impl Mac {
             cancel: &self.cancel,
         }
     }
+    fn templates(&self) -> Templates {
+        vm_templates(self, self.dir.path()).unwrap()
+    }
+    /// The digest of the set the template is verified for.
+    fn verified(&self) -> Option<String> {
+        self.templates().verified.remove(GOLD)
+    }
     fn request(&self) -> Inspect {
         Inspect {
             operation_id: Uuid::new_v4(),
             target: Template {
                 node: "nick".into(),
                 name: GOLD.into(),
-                install: Install::ProviderClis(Box::new(approved())),
+                install: Install::ProviderClis(Box::new(self.approved.borrow().clone())),
                 recipe_revision: "current".into(),
                 max_concurrent_vms: 2,
             },
@@ -241,7 +254,7 @@ impl Host for Mac {
                 assert!(vms.values().all(|d| !d.running));
                 let mut disk = vms[template].clone();
                 if template != GOLD {
-                    assert!(disk.scrubbed && disk.installed);
+                    assert!(disk.scrubbed && disk.installed.is_some());
                     event("inherit");
                 }
                 disk.id = Uuid::new_v4();
@@ -309,10 +322,9 @@ impl Host for Mac {
                             .iter()
                             .find_map(|arg| arg.strip_prefix(PROVIDER_CLIS)?.strip_prefix('='))
                             .expect("the approved provider CLIs");
-                        assert_eq!(
-                            serde_json::from_str::<ApprovedSet>(set).unwrap(),
-                            approved()
-                        );
+                        let set: ApprovedSet = serde_json::from_str(set).unwrap();
+                        assert_eq!(set, *self.approved.borrow());
+                        let digest = Some(set.digest());
                         let [.., agent, mode, phase] = command.as_slice() else {
                             panic!("no guest agent");
                         };
@@ -341,11 +353,11 @@ impl Host for Mac {
                                 "cancel" => self.cancel.store(true, Ordering::Release),
                                 _ => {}
                             }
-                            let changed = !disk.installed;
-                            disk.installed = true;
+                            let changed = disk.installed != digest;
+                            disk.installed = digest;
                             return ok(if changed { "updated" } else { "verified" });
                         }
-                        assert!(disk.installed && disk.scrubbed);
+                        assert!(disk.installed == digest && disk.scrubbed);
                         return if fault == "version" {
                             exit(ProviderFailure::Version.code().into())
                         } else {
@@ -704,10 +716,13 @@ fn mac_provider_template_promotes_after_clean_fresh_boot_and_repeat_is_unchanged
     let mac = Mac::new();
     let profile = mac.dir.path().join(".zshenv");
     fs::write(&profile, "export OWN=1\n").unwrap();
+    assert_eq!(mac.verified(), None);
     let r = mac.admit();
     let result = mac.refresh(&r);
     assert!(result.ok, "{result:?}");
     assert_eq!(result.output["verified_and_promoted"], true);
+    let approved = approved().digest();
+    assert_eq!(mac.verified(), Some(approved.clone()));
     assert_eq!(result.output["cleanup_confirmed"], true);
     assert_eq!(
         mac.events.take(),
@@ -716,7 +731,7 @@ fn mac_provider_template_promotes_after_clean_fresh_boot_and_repeat_is_unchanged
             "unpack", "codesign", "verify", "remove", "stop", "delete", "rename", "rename"
         ]
     );
-    assert_eq!(vm_templates(&mac).unwrap(), [GOLD]);
+    assert_eq!(mac.templates().names, [GOLD]);
     let replay = mac.reconcile(&r);
     assert!(replay.ok);
     assert_eq!(replay.output, result.output);
@@ -734,6 +749,23 @@ fn mac_provider_template_promotes_after_clean_fresh_boot_and_repeat_is_unchanged
     assert_eq!(mac.disks.borrow().len(), 2);
     assert_eq!(fs::read_to_string(&profile).unwrap(), "export OWN=1\n");
     assert!(!mac.events.borrow().iter().any(|s| s == "rename"));
+    assert_eq!(mac.verified(), Some(approved.clone()));
+
+    // The Hub goes back to an earlier set. A failed refresh proves nothing for it, a verified one does.
+    let mut earlier = ApprovedSet::core();
+    earlier.claude.version = "0.0.1".into();
+    mac.approved.replace(earlier.clone());
+    mac.fault.set("install");
+    assert!(!mac.refresh(&mac.admit()).ok);
+    assert_eq!(mac.verified(), Some(approved));
+    assert_eq!(mac.disks.borrow()[GOLD].id, active);
+    mac.fault.set("");
+    let result = mac.refresh(&mac.admit());
+    assert!(result.ok, "{result:?}");
+    assert_eq!(mac.verified(), Some(earlier.digest()));
+    let disks = mac.disks.borrow();
+    assert_ne!(disks[GOLD].id, active);
+    assert_eq!(disks[GOLD].installed, Some(earlier.digest()));
 }
 
 #[test]
@@ -998,7 +1030,7 @@ fn mac_provider_template_recovers_both_rename_boundaries_without_boot() {
                 run.refresh.template_id
             }
         );
-        assert_eq!(vm_templates(&mac).unwrap(), [GOLD]);
+        assert_eq!(mac.templates().names, [GOLD]);
         assert!(!mac.events.borrow().iter().any(|s| s == "boot"));
     }
 }

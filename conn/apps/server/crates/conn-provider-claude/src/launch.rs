@@ -855,9 +855,61 @@ pub fn config_dir(config: &ClaudeConfig, env: &Map<String, Value>) -> PathBuf {
         .map(str::trim)
     {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => expand_home("~/.claude"),
+        _ => default_config_dir(env),
     }
 }
+
+/// `~/.claude` as the CLI resolves it: in the home of the environment it is launched with, which an instance can set.
+fn default_config_dir(env: &Map<String, Value>) -> PathBuf {
+    env.get("HOME").and_then(Value::as_str).map_or_else(
+        || expand_home("~/.claude"),
+        |home| Path::new(home).join(".claude"),
+    )
+}
+
+/// What a CLI that [`process_environment`] launches would run and where it would send inference: the values of the
+/// config folder that CLI reads and of the managed settings win over its environment. Blocking file reads.
+pub fn text_route(
+    config: &ClaudeConfig,
+    host: impl IntoIterator<Item = (String, String)>,
+) -> conn_provider::TextRoute {
+    let env = query_env(config, "", false, host, None);
+    let config_dir = config_dir(config, &env);
+    let get = |name: &str| {
+        settings_env_value(&config_dir, name)
+            .or_else(|| env.get(name)?.as_str().map(str::to_owned))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let elsewhere = CLOUD_ACCOUNTS
+        .iter()
+        .any(|name| get(name).is_some_and(|v| v != "0" && v != "false"));
+    conn_provider::TextRoute {
+        own_setup: if config.binary.as_os_str() != "claude" {
+            Some("uses its own executable")
+        } else if config.instance_env.get("PATH").is_some() {
+            Some("sets its own PATH")
+        } else if !config.launch_args.trim().is_empty() {
+            Some("uses its own launch arguments")
+        } else if !config_dir.is_absolute() {
+            // It means another folder in each working directory.
+            Some("uses a relative config folder")
+        } else if elsewhere {
+            Some("uses a cloud account")
+        } else {
+            None
+        },
+        endpoint: get("ANTHROPIC_BASE_URL")
+            .and_then(|url| conn_provider_support::endpoint::origin(&url)),
+    }
+}
+
+/// The switches that send Claude's inference to a cloud account, whatever the base URL says.
+const CLOUD_ACCOUNTS: [&str; 3] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
 
 /// `workflowFilesRoot`: `<CLAUDE_CONFIG_DIR>/projects` from the query's environment, a relative
 /// value resolved from the session cwd, else `~/.claude/projects`.
@@ -868,7 +920,7 @@ pub fn workflow_files_root(env: &Map<String, Value>, cwd: Option<&Path>) -> Path
         .map(str::trim)
     {
         Some(dir) if !dir.is_empty() => cwd.map_or_else(|| PathBuf::from(dir), |cwd| cwd.join(dir)),
-        _ => expand_home("~/.claude"),
+        _ => default_config_dir(env),
     };
     config.join("projects")
 }
@@ -938,6 +990,72 @@ pub fn expand_home(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The machine's default profile points at the AI Router. The instance runs with another one.
+    #[test]
+    fn a_route_comes_from_the_profile_the_cli_is_launched_with() {
+        const ROUTER: &str = "http://router.test:8317";
+        let root =
+            std::env::temp_dir().join(format!("conn-claude-route-{}", conn_support::uuid_v4()));
+        let profile = |name: &str, env: Value| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("settings.json"), json!({"env": env}).to_string()).unwrap();
+            dir.to_string_lossy().into_owned()
+        };
+        let routed = profile("routed", json!({"ANTHROPIC_BASE_URL": ROUTER}));
+        let direct = profile("direct", json!({}));
+        let cloud = profile(
+            "cloud",
+            json!({"ANTHROPIC_BASE_URL": ROUTER, "CLAUDE_CODE_USE_BEDROCK": "1"}),
+        );
+        let route = |host: &str, instance: Option<&str>| {
+            let mut config = ClaudeConfig::default();
+            if let Some(dir) = instance {
+                config
+                    .instance_env
+                    .0
+                    .push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
+            }
+            text_route(&config, [("CLAUDE_CONFIG_DIR".to_owned(), host.to_owned())])
+        };
+        let managed = route(&routed, None);
+        assert_eq!(managed.endpoint.as_deref(), Some(ROUTER));
+        assert_eq!(managed.own_setup, None);
+        assert_eq!(route(&routed, Some(&direct)).endpoint, None);
+        assert_eq!(
+            route(&direct, Some(&routed)).endpoint.as_deref(),
+            Some(ROUTER)
+        );
+        assert!(route(&routed, Some(&cloud)).own_setup.is_some());
+        assert!(route(&routed, Some("profiles/work")).own_setup.is_some());
+
+        // Without a config folder the CLI reads the one in its own home, not in the server account's.
+        let home = |name: &str, env: Value| {
+            profile(&format!("{name}/.claude"), env);
+            root.join(name).to_string_lossy().into_owned()
+        };
+        let server = home("server", json!({"ANTHROPIC_BASE_URL": ROUTER}));
+        let child = home("child", json!({}));
+        let from_home = |host: &str, instance: Option<&str>| {
+            let mut config = ClaudeConfig::default();
+            if let Some(dir) = instance {
+                config.instance_env.0.push(("HOME".into(), dir.into()));
+            }
+            text_route(&config, [("HOME".to_owned(), host.to_owned())])
+        };
+        assert_eq!(from_home(&server, None).endpoint.as_deref(), Some(ROUTER));
+        assert_eq!(from_home(&server, Some(&child)).endpoint, None);
+        assert_eq!(
+            from_home(&child, Some(&server)).endpoint.as_deref(),
+            Some(ROUTER)
+        );
+        // An empty or relative home means another folder in each working directory.
+        for home in ["", "child"] {
+            assert!(from_home(&server, Some(home)).own_setup.is_some());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// T3's `ClaudeAdapterV2`: a native CLI runs behind the scope's launcher through
     /// `executableArgs`; a script entry is left to node.

@@ -901,6 +901,7 @@ async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Applic
         devices: None,
         device_settings: None,
         vm_templates: Vec::new(),
+        vm_template_clis: None,
         lan_addresses: Vec::new(),
         agent: None,
         boot_id: None,

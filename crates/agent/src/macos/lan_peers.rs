@@ -2682,6 +2682,7 @@ mod tests {
             devices: None,
             device_settings: None,
             vm_templates: Vec::new(),
+            vm_template_clis: None,
             lan_addresses,
             agent: None,
             boot_id: None,

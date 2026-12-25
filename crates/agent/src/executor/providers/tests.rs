@@ -766,7 +766,11 @@ fn provider_cli_host_waits_for_an_order_before_it_uses_published_releases() {
     roles::Run::default()
         .providers(&host.root, &host.cache, host.pins.as_ref().unwrap())
         .unwrap();
-    host.pins = None;
+    let published = host
+        .pins
+        .take()
+        .unwrap()
+        .map(|pin| (pin.cli.folder().to_owned(), pin.version));
     for marked in [false, true] {
         if marked {
             fs::write(&host.pending, "pending\n").unwrap();
@@ -778,7 +782,9 @@ fn provider_cli_host_waits_for_an_order_before_it_uses_published_releases() {
         }
         let report = host.report_clis(&state, false).unwrap();
         assert_eq!(report.host, Some(HostUse::Pending));
-        assert!(report.active.is_empty() && report.approved.is_none());
+        // The Hub reads its baseline from them.
+        assert!(report.approved.is_none());
+        assert_eq!(report.active, published.clone().into());
     }
     assert!(!f.dir.path().join("system").exists() && !f.dir.path().join("user").exists());
     assert_eq!((f.restarts.get(), f.reloads.get()), (0, 0));

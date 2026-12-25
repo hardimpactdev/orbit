@@ -35,6 +35,7 @@ pub mod node_settings;
 pub mod pki;
 pub mod processes;
 pub mod projects;
+pub mod provider_approval;
 pub mod pull_requests;
 pub mod replicas;
 pub mod routes;
@@ -705,12 +706,14 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
 /// already owns or waits on `node` (as its target, as a `node.role_relocate` source, or inside a
 /// multi-node `node.converge` batch).
 pub async fn has_running_node_operation(node: &str) -> Result<bool> {
-    // A Mac template refresh waiting in the Mac FIFO holds nothing until its turn. `IS` keeps the
-    // test true or false for every other Operation, whose params have no such key.
+    // A Mac template refresh that waits, for its turn or for its Mac's tasks to end, changes nothing yet: the Mac's
+    // own Conn Server may get its CLIs meanwhile. It counts from the step it records before it sends the refresh.
+    // `IS` keeps the test true or false for every other Operation, whose params have no such key.
     Ok(sql("SELECT 1 FROM operations
          WHERE status IN ('queued', 'running')
-           AND NOT (status = 'queued' AND kind = 'node.converge'
-                AND json_type(params, '$.provider_template') IS 'object')
+           AND NOT (kind = 'node.converge' AND json_type(params, '$.provider_template') IS 'object'
+                AND NOT EXISTS (SELECT 1 FROM operation_steps
+                    WHERE operation = operations.id AND step = ?2))
            AND (
              (kind IN (
                  'node.add', 'node.remove', 'node.agent_remove', 'node.role_add', 'node.role_remove',
@@ -723,6 +726,7 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
            )
          LIMIT 1")?
     .bind(node)
+    .bind(crate::operations::kinds::PROVIDER_TEMPLATE_DISPATCH)
     .scalar::<i64>()
     .await?
     .is_some())

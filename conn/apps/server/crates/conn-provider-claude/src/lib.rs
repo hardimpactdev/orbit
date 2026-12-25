@@ -278,6 +278,19 @@ impl Provider for ClaudeProvider {
         })
     }
 
+    fn text_route(&self) -> BoxFuture<'_, conn_provider::TextRoute> {
+        let config = self.config.clone();
+        Box::pin(async move {
+            let host = conn_support::login_env::child_env();
+            tokio::task::spawn_blocking(move || launch::text_route(&config, host))
+                .await
+                .unwrap_or(conn_provider::TextRoute {
+                    own_setup: Some("could not be checked"),
+                    endpoint: None,
+                })
+        })
+    }
+
     /// `checkClaudeProviderStatus` with this instance's settings: `claude --version`, then
     /// the capabilities probe in the SDK host (which starts for it and stops again).
     fn refresh_status(&self, instance: Option<Value>) -> BoxFuture<'_, ()> {

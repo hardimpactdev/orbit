@@ -963,7 +963,7 @@ async fn macos_node_busy_with(
     for (_, op) in db::open_operations_ordered().await? {
         if Some(op.id) == except_op
             || op.kind == operations::kinds::MACOS_IOS_DELIVERY
-            || operations::waits_for_mac_turn(&op)
+            || operations::waits_for_mac(&op).await?
         {
             continue;
         }

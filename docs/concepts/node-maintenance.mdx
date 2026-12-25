@@ -18,7 +18,7 @@ Both tracks are opt-in until enabled for your fleet. You can run Track B on dema
 
 The machine recipe at `crates/core-yaml/core.yaml` pins the runtime downloads and container images that Orbit roles install. Each package entry declares the targeted `proofs` that validate a change to that package.
 
-The `approved` section of the same file records what a merged provider audit approved: the AI Router release and one model per family. It is not part of the machine recipe. No node installs it, the nightly updater never changes it, and changing it does not change the recipe digest that the Hub and a Mac compare before a template refresh.
+The `approved` section of the same file records what a merged provider audit approved: the AI Router release and one model per family. Together with the four provider CLI pins, it feeds the [provider rollout](#provider-rollout). The nightly updater never changes it.
 
 ### Dependency-to-proof mapping
 
@@ -86,6 +86,40 @@ Every maintenance run persists a structured receipt in the Gateway database, rea
 - `errors`: phase-scoped failure codes (`prepare`, `os`, `doctor`, or `interrupted`)
 
 If the Gateway stops while a maintenance Operation is running, startup recovery closes the open receipt as `failed` with `phase: "interrupted"` and `code: "operation.interrupted"`.
+
+## Provider rollout
+
+After a merge changes the approved AI Router, provider CLI or model versions in `core.yaml`, the Hub that carries them rolls them out by itself. `core.yaml` is the only place that names these versions. The rollout is one `provider.rollout` Operation on node `*`. Follow it with [`operation:show`](/api/operation/show) and stop it with [`operation:cancel`](/api/operation/cancel).
+
+The steps always run in this order, and each has its own progress phase:
+
+| Phase | What happens | Done when |
+| --- | --- | --- |
+| `ai-router` | A normal [`tool:update`](/api/tool/update) of the AI Router Tool. | The Tool's machine confirmed the approved version. |
+| `first-machine` | One Linux machine with its own Conn Server gets the new CLIs. | It reports every approved version as active. |
+| `messages` | That Conn Server sends one short real message for each new model and each changed CLI, with the managed CLI and through the AI Router. | Every message got an answer. |
+| `machines` | Every other machine converges, and each Mac template that tasks use is refreshed. | All online machines and templates report the approved versions. |
+| `models` | The new models whose message was answered are [released](/api/ai-router/model-release) for their families. | Every family has its approved version. An operator pin stays in effect. |
+
+If nothing differs, there is no Operation. A step with nothing to do is `skipped`.
+
+When you upgrade a fleet to the first Hub with this rollout, the Hub first reads from the machines which CLIs they run, also if you skipped Hub releases. Until it knows, it changes no CLI. An older Agent may have to update first. If the machines run versions that neither they nor `core.yaml` can name in full, the Hub has nothing to go back to. It then raises one alert with the machines and versions, and waits for a release whose `core.yaml` names those versions.
+
+The first machine needs an online Linux host with a registered Conn Server of its own whose providers are on, use the managed CLIs and point at the AI Router. If a machine cannot send the message, the next one does. If none can, one alert tells you why and the versions wait.
+
+<div className="flow-at" data-chart="node/provider-rollout"></div>
+
+**Waiting.** The rollout holds no node. Each change waits in its own node's queue, so a busy Mac or a stopped machine delays no other Operation and no Hub release. An offline machine does not hold up the rollout. It gets the approved CLIs when it returns, at the latest when an Instance is created or deployed on it. A machine that cannot activate them takes no new Instance until it does. A turn that starts a thread or changes its model waits until the machine reports the approved CLIs. Running threads and processes keep going, and stopped Instances stay stopped.
+
+**Failure.** If the AI Router, the first machine or a message fails, or the answer to a message gets lost, the Hub puts the previous AI Router version and the first machine's CLIs back, raises one alert and stops. No other machine or family has changed by then. The same versions are not tried again until `core.yaml` names others. If a later machine cannot update, the others go on, but no model is released until it reports the approved versions. One alert names it, and the Hub keeps trying.
+
+**Cancel.** A cancelled rollout puts the previous versions back on every machine it changed, and does not start again for the same versions. Once the first model is released, the rollout finishes instead.
+
+**Restart and newer merges.** After a Hub restart the rollout continues with the first step that is not done. If the new Hub approves other versions, it replaces the open rollout with its own.
+
+A changed approved set also withdraws the Mac templates that hold the old one. New tasks wait for the refresh, and a Mac that is done takes them while others are still busy.
+
+Nightly maintenance never changes the AI Router (`skipped_core`), and the fleet automation still handles Agent releases only.
 
 ## Kernel status
 

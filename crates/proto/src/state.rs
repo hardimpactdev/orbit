@@ -171,6 +171,12 @@ pub struct NodeState {
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vm_templates: Vec<String>,
+    /// The approved provider CLI set, by its digest ([`crate::provider_cli::ApprovedSet::digest`]), that a refresh
+    /// last verified in each of `vm_templates`. A template no refresh verified, or whose disk was replaced since, is
+    /// missing. `None` means unknown: from a Mac whose agent could not read its templates yet, which then lists none in
+    /// `vm_templates` either, or predates this evidence. Linux nodes report none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_template_clis: Option<BTreeMap<String, String>>,
     /// Current non-loopback LAN IPv4 addresses assigned to a macOS node's interfaces.
     ///
     /// Hub includes a macOS Cluster member in other members' `lan_peers` only while its latest
@@ -445,6 +451,7 @@ mod tests {
             devices: None,
             device_settings: None,
             vm_templates: Vec::new(),
+            vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
@@ -609,15 +616,18 @@ mod tests {
     fn vm_templates_are_optional_in_node_state() {
         let mut state = state();
         let older = serde_json::to_value(&state).unwrap();
-        assert!(older.get("vm_templates").is_none());
+        assert!(older.get("vm_templates").is_none() && older.get("vm_template_clis").is_none());
         assert_eq!(serde_json::from_value::<NodeState>(older).unwrap(), state);
 
         state.vm_templates = vec!["mac-base".into(), "orbit-macos-abc123".into()];
+        // An agent that verified nothing yet still tells the Hub that it keeps this evidence.
+        state.vm_template_clis = Some(BTreeMap::new());
         let report = serde_json::to_value(&state).unwrap();
         assert_eq!(
             report["vm_templates"],
             serde_json::json!(["mac-base", "orbit-macos-abc123"])
         );
+        assert_eq!(report["vm_template_clis"], serde_json::json!({}));
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), state);
     }
 

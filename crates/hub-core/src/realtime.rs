@@ -229,6 +229,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'offline_since', n.offline_since,
     'created_at', n.created_at, 'platform', n.platform,
     'wireguard_ip', n.wireguard_ip, 'lan_ip', n.lan_ip, 'agent', n.agent,
+    'approval', json((SELECT record FROM provider_approval WHERE id = 1)),
     'devices', json_extract(n.settings, '$.devices'),
     'roles', json(COALESCE(
         (SELECT json_group_array(json_object('role', role, 'status', status, 'created_at', created_at))
@@ -534,6 +535,7 @@ struct StoredNode {
     wireguard_ip: Option<String>,
     lan_ip: Option<String>,
     agent: i64,
+    approval: db::provider_approval::Approval,
     /// The `devices` setting, SQLite's 0 or 1.
     #[serde(default)]
     devices: Option<i64>,
@@ -734,7 +736,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             };
             let newest = state.node_states.newest(&n.name);
             let items = converge::items(
-                &converge::desired(&db_node, &[], None),
+                &converge::desired(&db_node, &[], None, n.approval.of(&n.name)),
                 newest.as_ref().map(|(s, _)| s),
                 None,
             );

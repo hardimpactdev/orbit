@@ -59,6 +59,9 @@ pub struct NodeFacts {
     pub roles: Vec<String>,
     /// Exact VM template names from the last accepted report.
     pub vm_templates: Vec<String>,
+    /// Those of `vm_templates` a refresh verified with the provider CLIs the Hub approves now: only these take new
+    /// work. `None` while no rollout reached the templates, and on a Mac outside the task pool, which gets no refresh.
+    pub ready_templates: Option<Vec<String>>,
     /// Higher priorities fill first in the Mac pool.
     pub task_priority: i32,
     /// Number of active or creating non-production `VMPal` clones on this Mac.

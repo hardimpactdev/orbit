@@ -499,6 +499,7 @@ impl Host for Fake {
                 } else {
                     Vec::new()
                 },
+                ready_templates: None,
                 task_priority: 0,
                 task_vm_count: 0,
                 max_concurrent_vms: 2,

@@ -16,6 +16,7 @@ pub mod agent_scope;
 pub mod attachments;
 pub mod cli_args;
 pub mod elicitation;
+pub mod endpoint;
 pub mod host_files;
 pub mod ids;
 pub mod instance;

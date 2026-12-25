@@ -99,6 +99,7 @@ sequenceDiagram
         %%> What it does:
         %%> - use the task's runner or the Project's runner. A pooled Mac must be online with `task_instances: true` and report the exact `vm_template` name in `vm_templates`
         %%> - `runner.node` is an optional hint. The named online Mac can also qualify without opting in or with an empty template list. A nonempty list must include the exact name. Other matching Macs remain eligible
+        %%> - the Mac must also report the template verified for the provider CLIs the Hub approves now, so no first turn runs on a CLI a rollout withdrew. After a change of the approved set, or a failed refresh, the start waits here while the Hub refreshes the template (see `node/converge`). The wait's message says so. A hinted Mac without `task_instances` gets no refresh and needs no evidence. Neither does any Mac before the first rollout reached the fleet. A pooled Mac whose Agent reports no evidence waits for its Agent's update
         %%> - older starts have first claim on Macs they can use. Among the remaining Macs below `max_concurrent_vms` (default `2`), fill the highest `task_priority` first (default `0`). Break ties by more held slots, then higher VM limit, then ascending node name
         %%> - the Gateway selects the Mac and claims its slot in one transaction. A running VM keeps its slot until it parks or is destroyed (see `task/slot-release`)
         alt no matching slot available to this start
@@ -116,9 +117,9 @@ sequenceDiagram
           %%> - records `queued_at` as the admission time, so a start that is requeued later by `instance.vm_limit_reached` still sorts ahead of every start that queued after it
           G->>I: Create the copy<br/>instance.create · typed vm_template · reserved name
           %%> What it does:
-          %%> - the selected Mac clones the named VMPal template for the reserved `task-{id}-{uuid}` name. The request carries a typed `vm_template` (`{ name }`). The Project's default seed is not involved
+          %%> - the selected Mac clones the named VMPal template for the reserved `task-{id}-{uuid}` name. The request carries a typed `vm_template` (`{ name, provider_clis }`), where `provider_clis` is the digest of the approved set the template must hold. The Project's default seed is not involved
           loop local capacity refusal and another matching Mac has room
-            I--xG: conn.port_unavailable · instance.vm_limit_reached<br/>no VM created
+            I--xG: conn.port_unavailable · instance.vm_limit_reached · instance.vm_template_unverified<br/>no VM created
             G->>D: Move the slot to an untried Mac<br/>same start · same queued_at
             G->>I: Retry instance.create there<br/>try each Mac at most once per attempt
           end
@@ -169,6 +170,7 @@ sequenceDiagram
               %%> - the Gateway saves the implementer's pending turn with its `request_id` before it asks; `orbit-agent` on the task Instance's node then asks that Instance's Conn Server to launch the implementer's thread with the task's model and effort (`conn_thread_launch`) and queues the first prompt on it (`conn_thread_send`, mode `queue`), both with the turn's `request_id` as `clientRequestId`
               %%> - the same steps start the first turn on a Linux runner below
               %%> - on a Linux runner, `orbit-agent` holds a turn that starts a thread or changes its model while the node lacks the approved CLI of the turn's provider, such as after a failed download. It answers `conn.provider_cli_missing` before anything reaches the Conn Server, and the turn takes the generic path below: it stays pending and Orbit sends it again automatically, while the Hub retries the install (see `node/converge`). A provider with the user's own executable, a disabled provider and a provider whose CLI is installed are not held
+              %%> - before that, the Hub itself holds such a turn while the Linux node does not report the provider CLI set the Hub approves for it now, whichever provider it names: a node that missed a rollout still finds its withdrawn set complete. It gives the same `conn.provider_cli_missing` without asking the node, and the same path sends the turn again (see `node/provider-rollout`)
               %%> - Use the same task, Project, Hub and built-in order for both roles. See task/model-set for dispatch and replay.
               %%> - The Gateway freezes the launch selection when it builds the request and records it for the agent’s launch and first turn.
               %%> - the Gateway and `orbit-agent` pass the provider instance, the model and a neutral effort and no driver option; the Conn Server maps the effort to the option its driver uses, by the driver of the instance and not by its ID, sends no effort option when none was chosen, and refuses a model or effort it does not advertise

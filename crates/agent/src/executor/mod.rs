@@ -16,6 +16,7 @@ pub(crate) mod instance;
 mod instance_lock;
 pub(crate) use crate::journal;
 pub mod logs;
+mod message;
 mod metrics;
 pub mod node_remove;
 pub(crate) mod node_setup;
@@ -126,6 +127,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             crate::host_maintenance::upgrade(&req.params).map_err(ActionError::from)
         }
         action::NODE_CONVERGE => converge::converge(ctx, &req.params).map_err(ActionError::from),
+        action::CONN_MESSAGE => message::send(ctx, &req.params),
         action::PKI_RENEW => pki::renew(ctx, &req.params).map_err(ActionError::from),
         action::CLUSTER_ROUTER_PREPARE => pki::prepare(ctx, &req.params).map_err(ActionError::from),
         action::CLUSTER_CADDY_CONFIGURE => {

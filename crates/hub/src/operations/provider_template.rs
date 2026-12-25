@@ -20,7 +20,7 @@ use crate::{
     db::{self, Operation, Status},
 };
 
-const DISPATCH: &str = "provider-template-dispatch";
+use super::kinds::PROVIDER_TEMPLATE_DISPATCH as DISPATCH;
 
 /// The Mac is online and reports exactly one VM template `name`.
 pub(crate) fn reported(state: &AppState, node: &str, name: &str) -> bool {
@@ -156,6 +156,12 @@ pub(crate) async fn run(state: AppState, target: Target) -> JobResult {
     if !pool_check(&state, id, &target, false).await? {
         return Err(failed("the Mac became busy before the refresh started"));
     }
+    // The wait can outlast a rollout that went back.
+    let op = db::get_operation(id)
+        .await
+        .map_err(super::db_err)?
+        .ok_or_else(|| failed("its Operation is gone"))?;
+    let target = take_approved(&op, target).await?;
     refresh(&state, id, target).await
 }
 
@@ -232,14 +238,20 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
     outcome(reconcile(state, &refresh).await, error)
 }
 
-/// A refresh that sent nothing yet installs what this Hub approves now, whatever the Hub that recorded it approved
-/// then: a withdrawn set never reaches a template. Recording it first keeps a repeated request on this Operation.
+/// A refresh that sent nothing yet installs what the Hub approves now, whatever it approved when the refresh was
+/// recorded: a withdrawn set never reaches a template. Recording it first keeps a repeated request on this Operation.
 async fn take_approved(op: &Operation, mut target: Target) -> Result<Target, JobError> {
-    let approved = orbit_hub_core::converge::approved_provider_clis();
-    if target.provider_clis() == Some(approved) {
+    let Some(approved) = db::provider_approval::load()
+        .await
+        .map_err(super::db_err)?
+        .clis
+    else {
+        return Ok(target);
+    };
+    if target.provider_clis() == Some(&approved) {
         return Ok(target);
     }
-    target.install = Install::ProviderClis(Box::new(approved.clone()));
+    target.install = Install::ProviderClis(Box::new(approved));
     target.recipe_revision = crate::gateway_release::VERSION.to_owned();
     db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")
         .map_err(super::db_err)?

@@ -282,6 +282,73 @@ async fn provider_template_passes_an_older_start_its_mac_cannot_run(_app: Applic
 }
 
 #[laravel::test(app = app)]
+async fn provider_template_not_verified_for_the_approved_set_only_waits_for_its_refresh(
+    _app: Application,
+) {
+    let node = NodeFacts {
+        ready_templates: Some(Vec::new()),
+        ..fixture().await
+    };
+    let nodes = std::slice::from_ref(&node);
+    let earlier = requested(1).await;
+    assert_eq!(
+        admit(earlier, nodes, 1).await,
+        Admission::Queued { position: 1 }
+    );
+    assert_eq!(next(nodes).await, None);
+    // The start cannot use this disk, so it does not hold back the refresh that replaces it.
+    request("nick", "refresh", 2).await;
+    assert!(turn(&node, "refresh").await);
+    settle("refresh", "failed").await;
+    assert_eq!(next(nodes).await, None);
+
+    let runner = runner::Runner::from_columns(None, Some("base".into())).unwrap();
+    assert!(
+        runner
+            .waits_for(nodes)
+            .ends_with("the approved provider CLIs")
+    );
+
+    let refreshed = NodeFacts {
+        ready_templates: Some(vec!["base".into()]),
+        ..node
+    };
+    assert_eq!(next(&[refreshed]).await, Some(earlier));
+}
+
+/// A Mac whose template a rollout withdrew takes no new task, so refreshing it costs none. It never waits for the task
+/// that still runs or is parked on another Mac with that template.
+#[laravel::test(app = app)]
+async fn provider_template_withdrawn_on_two_macs_refreshes_the_free_one_beside_a_busy_one(
+    _app: Application,
+) {
+    let withdrawn = NodeFacts {
+        ready_templates: Some(Vec::new()),
+        ..fixture().await
+    };
+    let other = NodeFacts {
+        name: "mini".into(),
+        ..withdrawn.clone()
+    };
+    request("nick", "busy", 1).await;
+    request("mini", "free", 2).await;
+    let nodes = [withdrawn.clone(), other.clone()];
+    assert!(turn_among(&nodes, "busy").await);
+    assert!(store::provider_template_turn(&nodes, "free").await.unwrap());
+
+    // While both still take tasks, one of them stays available as before.
+    let usable = nodes.map(|node| NodeFacts {
+        ready_templates: Some(vec!["base".into()]),
+        ..node
+    });
+    assert!(
+        !store::provider_template_turn(&usable, "free")
+            .await
+            .unwrap()
+    );
+}
+
+#[laravel::test(app = app)]
 async fn provider_template_refreshes_of_one_mac_keep_their_order(_app: Application) {
     let node = NodeFacts {
         vm_templates: vec!["base".into(), "other".into()],

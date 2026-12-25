@@ -412,3 +412,76 @@ async fn model_family_relay_rejects_stale_denied_and_unsafe_replies_without_echo
         super::CATALOG_UNAVAILABLE
     );
 }
+
+/// Only a message that went out and got no reply says something about the versions a rollout tests.
+#[tokio::test]
+async fn a_rollout_message_tells_a_failed_reply_from_one_never_sent() {
+    use orbit_proto::conn::{MESSAGE_FAILED, MESSAGE_UNAVAILABLE};
+    let http = orbit_http::hardened_client(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(5),
+    )
+    .build()
+    .unwrap();
+    let ask = async |status: StatusCode, body: Value| {
+        let router = Router::new().route(
+            "/api/orbit/message",
+            post(
+                move |headers: HeaderMap, Json(request): Json<Value>| async move {
+                    assert!(headers["authorization"] == format!("Bearer {TOKEN}"));
+                    assert_eq!(
+                        request,
+                        json!({"environmentId":"env-1","driver":"codex","model":"gpt-6.2-sol","router":"http://router.test"})
+                    );
+                    (status, Json(body))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let host = Station {
+            origin,
+            posts: Arc::default(),
+        };
+        host.prompt()
+            .unwrap()
+            .message(&http, "env-1", "codex", "gpt-6.2-sol", "http://router.test")
+            .await
+    };
+    ask(StatusCode::OK, json!({"answered":true})).await.unwrap();
+    for (status, body, code) in [
+        (
+            StatusCode::OK,
+            json!({"answered":false,"reason":format!("refused Bearer {TOKEN}")}),
+            MESSAGE_FAILED,
+        ),
+        (
+            StatusCode::OK,
+            json!({"answered":false,"sent":true,"reason":"no reply"}),
+            MESSAGE_FAILED,
+        ),
+        (
+            StatusCode::OK,
+            json!({"answered":false,"sent":false,"reason":"turned off"}),
+            MESSAGE_UNAVAILABLE,
+        ),
+        (StatusCode::OK, json!({}), MESSAGE_FAILED),
+        (StatusCode::INTERNAL_SERVER_ERROR, json!({}), MESSAGE_FAILED),
+        (StatusCode::NOT_FOUND, json!({}), MESSAGE_UNAVAILABLE),
+        (StatusCode::CONFLICT, json!({}), MESSAGE_UNAVAILABLE),
+    ] {
+        let error = ask(status, body).await.unwrap_err();
+        assert_eq!(error.code(), code, "{status}");
+        assert!(!error.message().contains(TOKEN));
+    }
+    let gone = Session::new(
+        "http://127.0.0.1:9".into(),
+        zeroize::Zeroizing::new(TOKEN.into()),
+    );
+    let error = gone
+        .message(&http, "env-1", "codex", "gpt-6.2-sol", "http://router.test")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), MESSAGE_UNAVAILABLE);
+}

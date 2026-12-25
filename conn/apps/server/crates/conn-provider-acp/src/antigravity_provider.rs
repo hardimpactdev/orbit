@@ -795,6 +795,31 @@ impl Provider for AntigravityProvider {
         })
     }
 
+    fn text_route(&self) -> BoxFuture<'_, conn_provider::TextRoute> {
+        let mut route = crate::env_route(
+            self.settings.binary_path.is_empty(),
+            &self.settings.environment,
+            "GOOGLE_GEMINI_BASE_URL",
+        );
+        // Every other method sends inference to Google, whatever the base URL says.
+        if self.settings.auth_method != "gemini-api-key" {
+            route.own_setup = Some("signs in at Google instead of with a key");
+        }
+        let profile = self.dirs.profile.clone();
+        Box::pin(async move {
+            // `generate_text` refuses such a profile before it starts a CLI.
+            let allowed = tokio::task::spawn_blocking(move || {
+                crate::text_generation::profile_allows_generation(&profile)
+            })
+            .await
+            .unwrap_or(false);
+            if !allowed {
+                route.own_setup = Some("has a profile with global hooks or MCP servers");
+            }
+            route
+        })
+    }
+
     fn generate_text(
         &self,
         request: conn_provider::TextGenerationRequest,
@@ -1940,6 +1965,26 @@ done
             },
             Some(&json!({"enabled": true, "config": config})),
         )
+    }
+
+    /// `generate_text` refuses such a profile before it starts a CLI, so the route says so before anything is sent.
+    #[tokio::test]
+    async fn a_profile_with_mcp_servers_has_a_setup_of_its_own() {
+        let root = fresh("route");
+        let provider = configured(
+            &root,
+            json!({"authMethod": "gemini-api-key", "apiKey": "synthetic"}),
+        );
+        assert_eq!(provider.text_route().await.own_setup, None);
+        let config = provider.dirs.profile.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("mcp_config.json"),
+            json!({"mcpServers": {"fixture": {"command": "true"}}}).to_string(),
+        )
+        .unwrap();
+        assert!(provider.text_route().await.own_setup.is_some());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn no_abort() -> CredentialCheck {

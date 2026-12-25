@@ -49,7 +49,6 @@ use orbit_hub_core::presets;
 use orbit_hub_core::realtime;
 #[cfg(test)]
 use orbit_hub_core::redact;
-#[cfg(test)]
 use orbit_hub_core::release_alerts;
 use orbit_hub_schedules::schedule_runs;
 mod task_publish;

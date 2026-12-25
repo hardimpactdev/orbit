@@ -21,14 +21,14 @@ Three values decide what a family runs:
 | Value | Meaning |
 | --- | --- |
 | `latest` | The newest release the router offers. Each successful collection compares version components numerically, ignoring dates and effort suffixes. |
-| Released version | The version the Hub has released for the family. It changes only when someone [releases another one](/api/ai-router/model-release). |
+| Released version | The version the Hub has released for the family. It changes when the [provider rollout](/concepts/node-maintenance#provider-rollout) or someone [releases another one](/api/ai-router/model-release). |
 | `effective` | The version that runs: the operator pin, else the released version. |
 
-A newer model does not move its family. When Astra 6.10 appears alongside a released 6.3, `latest` becomes `gpt-6.10-astra` and `effective` stays `gpt-6.3-astra`. Astra 6.10 is listed, and you can use it by its exact ID. This gives you time to update the CLIs on your machines, because an older CLI refuses a model it does not know. Then release 6.10 to move the family everywhere at once. Models with no known version, such as `gemini-helium`, omit `version`.
+A newer model does not move its family. When Astra 6.10 appears alongside a released 6.3, `latest` becomes `gpt-6.10-astra` and `effective` stays `gpt-6.3-astra`. Astra 6.10 is listed, and you can use it by its exact ID. This gives you time to update the CLIs on your machines, because an older CLI refuses a model it does not know. When a merge approves 6.10, the [provider rollout](/concepts/node-maintenance#provider-rollout) updates the machines first and then releases it for the family. Models with no known version, such as `gemini-helium`, omit `version`.
 
 A family that appears for the first time has no released version. Its name is unavailable until you release one. After an upgrade from a Hub without released versions, each family keeps the version that was in effect.
 
-An operator can [pin a release](/api/ai-router/model-pin) to hold `effective` at a specific ID. A pin always wins, and releasing a version never changes it. Clearing the pin returns the family to its released version.
+An operator can [pin a release](/api/ai-router/model-pin) to hold `effective` at a specific ID. A pin always wins, and releasing a version never changes it. To hold a family on another version than the approved one, use a pin: the Hub brings a version you released by hand back to the approved one. Clearing the pin returns the family to its released version.
 
 If the pinned or released model disappears from the router, the family becomes unavailable instead of moving to another version. It works again when the model returns.
 

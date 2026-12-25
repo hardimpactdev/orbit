@@ -1040,6 +1040,10 @@ fn mac_provider_host_waits_for_an_order_before_it_uses_published_releases() {
         )
         .unwrap();
     }
+    let published = f
+        .pins
+        .each_ref()
+        .map(|pin| (pin.cli.folder().to_owned(), pin.version.clone()));
     for marked in [false, true] {
         if marked {
             fs::write(state.join("pending"), "pending\n").unwrap();
@@ -1054,7 +1058,9 @@ fn mac_provider_host_waits_for_an_order_before_it_uses_published_releases() {
         assert_eq!(f.restarts.get(), 0);
         let report = f.report();
         assert_eq!(report.host, Some(HostUse::Pending));
-        assert!(report.active.is_empty());
+        // The Hub reads its baseline from them.
+        assert!(report.approved.is_none());
+        assert_eq!(report.active, published.clone().into());
     }
     let approved = ApprovedSet::core();
     provider_cli::save_approved(&state, &approved).unwrap();
