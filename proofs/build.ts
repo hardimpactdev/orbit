@@ -16,6 +16,7 @@ import { command } from "./lib/incus";
 const RELEASE_PACKAGES = {
   "orbit-hub": "orbit-hub",
   "orbit-agent": "orbit-agent",
+  "orbit-dns": "orbit-dns",
 };
 type Binary = keyof typeof RELEASE_PACKAGES;
 
@@ -74,7 +75,7 @@ if (import.meta.main) {
   const path = dir + "/" + manifest;
   if (!args.length) {
     try {
-      // Rehashes all three binaries and runs both Gateways' --version.
+      // Rehashes every binary and runs both Gateways' --version.
       verifiedBuild(dir, true);
       console.error("Candidates already match " + build_sha);
       process.exit(0);
@@ -82,7 +83,7 @@ if (import.meta.main) {
   }
   rmSync(path, { force: true });
 
-  const candidates = builtCandidates(dir, build(build_sha, ["orbit-hub", "orbit-agent"]));
+  const candidates = builtCandidates(dir, build(build_sha, ["orbit-hub", "orbit-agent", "orbit-dns"]));
   // Cargo uses the same output name for both builds. Keep A and Agent at the
   // paths used by the firewall proof. Only B has a synthetic version stamp.
   const gateway = dir + "/orbit-hub";

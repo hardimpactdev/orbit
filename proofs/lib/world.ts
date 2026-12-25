@@ -7,8 +7,10 @@ import {
   exec,
   execAsync,
   guestStep,
+  isMachine,
   members,
   nested,
+  running,
   incus,
   incusAsync,
   installPackages,
@@ -39,7 +41,8 @@ import {
 import { api, get, observe, Events, uuid } from "./api";
 import * as golden from "./golden";
 import { originRepository, originServer } from "../instance/fixtures";
-import { appNodes, devNodes, spec, subnet, type Node, type Topology } from "./topology";
+import { warmNodes } from "./warm";
+import { appNodes, devNodes, hosts, spec, subnet, type Node, type Topology } from "./topology";
 
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
@@ -76,6 +79,7 @@ export function identityDigest(w: World, processes: unknown) {
         w.ips,
         w.release,
         w.golden,
+        w.machine_fingerprint,
       ]),
     )
     .digest("hex");
@@ -102,7 +106,7 @@ export async function attest(w: World) {
   const digest = identityDigest(w, processes);
   const memory_bytes = Object.fromEntries(
     await settle(
-      members(w).map(async (g) => {
+      running(w).map(async (g) => {
         const state = JSON.parse(
           await incusAsync("query", scoped("/1.0/instances/" + w.id + "-" + g + "/state")),
         );
@@ -163,6 +167,12 @@ async function stageCandidates(w: World, guests: readonly Guest[]) {
   );
 }
 
+// Where a managed Gateway looks for GitHub and publishes its own downloads. Nothing
+// listens at either until a proof starts proofs/fixtures/outside.py.
+const external = (ip: string) => `ORBIT_GITHUB_API_URL=http://127.0.0.1:8099
+ORBIT_HUB_RELEASE_URL=https://${ip}:8445
+ORBIT_TRUSTED_PROXIES=127.0.0.1`;
+
 async function configure(w: World, cidr: string) {
   const gateway = gatewayDir(w);
   const unit = readFileSync("crates/agent/assets/systemd/nats-server.service", "utf8");
@@ -182,7 +192,9 @@ ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/hub
   );
   await stageCandidates(w, ["gateway"]);
   const pub = exec(w, "gateway", ["cat", "/etc/orbit/ssh/hub.pub"]);
-  for (const node of appNodes(w)) {
+  // A managed Gateway can adopt its own host, and a proof can enroll the plain peer.
+  // Both admit the Hub's key as well.
+  for (const node of [...appNodes(w), ...(managed ? (["gateway", "denied"] as const) : [])]) {
     script(w, node, "install -d -m700 /root/.ssh; ssh-keygen -A; systemctl enable --now ssh");
     exec(w, node, ["tee", "/root/.ssh/authorized_keys"], pub + "\n");
   }
@@ -197,7 +209,7 @@ ORBIT_NATS_SEED=base64:$(openssl rand -base64 32)
 ORBIT_DB=/var/lib/orbit/hub.db
 ORBIT_DOMAIN_SUFFIX=test
 ORBIT_LISTEN=0.0.0.0:8080
-${managed ? "ORBIT_GITHUB_API_URL=http://127.0.0.1:1" : ""}
+${managed ? external(ip) : ""}
 ORBIT_NATS_URL=nats://127.0.0.1:4222
 ORBIT_AGENT_NATS_URL=nats://${ip}:4222
 ORBIT_SUBJECT_PREFIX=orbit
@@ -257,7 +269,7 @@ async function ready(w: World, enrolled: boolean) {
         const node = get(w, "/nodes/" + name);
         return (
           node.online === true &&
-          (!nested(w) || node.roles.some((r: any) => r.role === spec(w).roles[name] && r.status === "active"))
+          (!spec(w).roles[name] || node.roles.some((r: any) => r.role === spec(w).roles[name] && r.status === "active"))
         );
       });
 }
@@ -268,9 +280,11 @@ export async function disks(
   w: World,
   restore: boolean,
   run: (...args: string[]) => Promise<string> = incusAsync,
-  running = true,
+  started = true,
 ) {
   const names = members(w).map((g) => w.id + "-" + g);
+  // A proof that starts a machine stops it again, so there is never one to stop here.
+  const booted = running(w).map((g) => w.id + "-" + g);
   const disks = allVolumes(w).map((v) => v.volume);
   const pool = volumePool(w);
   const all = (work: Promise<string>[]) => settle(work, [], restore ? "world reset failed" : "snapshot failed");
@@ -281,13 +295,13 @@ export async function disks(
     ...disks.map((v) => run("storage", "volume", "get", pool, v, "user.proof")),
   ]);
   if (owners.some((owner) => owner !== w.id)) throw Error("guest ownership mismatch");
-  if (running) await all(names.map((n) => run("stop", n, ...(restore ? ["--force"] : ["--timeout", "60"]))));
+  if (started) await all(booted.map((n) => run("stop", n, ...(restore ? ["--force"] : ["--timeout", "60"]))));
   const verb = restore ? "restore" : "create";
   await all([
     ...names.map((n) => run("snapshot", verb, n, "enrolled")),
     ...disks.map((v) => run("storage", "volume", "snapshot", verb, pool, v, "enrolled")),
   ]);
-  await all(names.map((n) => run("start", n)));
+  await all(booted.map((n) => run("start", n)));
 }
 
 export function forwardDropped(run = command) {
@@ -328,7 +342,8 @@ function admitNode(w: World, name: Node): string {
   console.error("Enrolling", name);
   const reply = api(w, "/nodes", "POST", {
     name,
-    ...(nested(w) && { roles: [spec(w).roles[name]] }),
+    // A managed world adds its roles below, on every Node at once.
+    ...(spec(w).roles[name] && !w.release && { roles: [spec(w).roles[name]] }),
     host,
     wireguard_ip: host,
     ssh_host_fingerprint: fingerprint,
@@ -406,31 +421,34 @@ async function createGuests(w: World) {
   if (nested(w)) createPool(w);
   else if (!w.pool) incus("storage", "create", w.id, "dir", "user.proof=" + w.id);
   const limits = spec(w).memory;
-  // At most five guests, one subprocess per guest. Pool and bridge creation
+  // At most six guests, one subprocess per guest. Pool and bridge creation
   // precede the fan-out.
   const guests = members(w).map(async (g) => {
     console.error("Creating", g);
     const name = w.id + "-" + g;
+    const machine = isMachine(w, g);
     await guestStep(
       g,
       "init",
       client(
         "init",
-        "local:proof-base",
+        machine ? "local:proof-machine" : "local:proof-base",
         name,
         "--no-profiles",
+        // A machine's disk is a block device, which must stay off the shared ZFS pool.
+        ...(machine ? ["--vm", "-d", "root,size=8GiB"] : []),
         "-s",
-        poolOf(w),
+        machine ? volumePool(w) : poolOf(w),
         "-c",
         "user.proof=" + w.id,
         "-c",
-        "security.nesting=true",
+        machine ? "security.secureboot=false" : "security.nesting=true",
         "-c",
         "limits.memory=" + limits[g] + "MiB",
       ),
       240,
     );
-    if (incus("config", "get", name, "volatile.base_image") !== w.image_fingerprint)
+    if (incus("config", "get", name, "volatile.base_image") !== imageOf(w, g))
       throw Error(g + " base image mismatch");
     incus(
       "config",
@@ -448,50 +466,79 @@ async function createGuests(w: World) {
     await guestStep(g, "start", client("start", name), 240);
     await until(
       g + " address",
-      90,
+      machine ? 180 : 90,
       () => {
-        return exec(w, g, ["ip", "-4", "addr", "show", "eth0"]).includes("inet " + w.ips[g] + "/");
+        return exec(w, g, ["ip", "-4", "addr", "show"]).includes("inet " + w.ips[g] + "/");
       },
       true,
     );
     if (app) prepareApp(w, app);
-    if (nested(w) || g === "gateway" || g === "app-dev") {
+    const packages = packagesOf(w, g);
+    if (packages.length) {
       console.error("Installing packages on", g);
-      const packages =
-        g === "gateway"
-          ? [
-              "curl",
-              "openssh-client",
-              "openssl",
-              "socat",
-              ...(w.release ? ["jq"] : []),
-              ...(nested(w) ? ["git", "apache2"] : []),
-            ]
-          : g === "allowed"
-            ? ["curl", "ca-certificates"]
-            : [
-                "openssh-server",
-                "nftables",
-                "socat",
-                ...(nested(w) ? ["curl", "ca-certificates", "git"] : []),
-              ];
       await installPackages(w, g, packages);
     }
+    if (machine) await prepareMachine(w, g);
   });
   await settle(guests);
+}
+
+const imageOf = (w: World, g: Guest) => (isMachine(w, g) ? w.machine_fingerprint : w.image_fingerprint);
+
+export function packagesOf(w: World, g: Guest): string[] {
+  const inside = nested(w);
+  const { managed } = spec(w);
+  if (g === "gateway")
+    return [
+      "curl",
+      "openssh-client",
+      "openssl",
+      "socat",
+      ...(managed ? ["jq", "openssh-server", "nftables", "python3"] : []),
+      ...(hosts(w) ? ["git", "apache2"] : []),
+    ];
+  if (g === "machine") return ["openssh-server", "curl", "ca-certificates", "btrfs-progs", "incus-base", "incus-client"];
+  if (g === "denied") return managed ? ["openssh-server", "wireguard-tools", "curl", "python3"] : [];
+  if (g === "allowed") return inside ? ["curl", "ca-certificates"] : [];
+  return [
+    "openssh-server",
+    "nftables",
+    "socat",
+    ...(inside ? ["curl", "ca-certificates", "git"] : []),
+    ...(managed ? ["wireguard-tools", "iproute2", "docker.io", "btrfs-progs", "zstd", "python3"] : []),
+  ];
+}
+
+// The machine holds one small Incus pool in a loop file, the only kind an Agent grows.
+async function prepareMachine(w: World, g: Guest) {
+  script(
+    w,
+    g,
+    `
+systemctl enable --now ssh
+incus admin waitready --timeout 60
+incus storage create proof-pool btrfs size=1GiB
+`,
+    120,
+  );
+  await incusAsync("stop", w.id + "-" + g, "--timeout", "60");
 }
 
 // Everything a golden template keeps: packages, keys, configuration and enrollment.
 async function enrolledWorld(w: World) {
   await timed(w, "guests", () => createGuests(w));
-  if (nested(w)) {
+  if (hosts(w)) {
     await originServer(w);
     for (const node of devNodes(w)) stageStation(w, node);
   }
   console.error("Configuring Gateway and NATS");
-  await configure(w, w.ips.gateway.replace(/\.\d+$/, ".0/24"));
+  // A managed world keeps its bridge a small part of the WireGuard network, so that a
+  // Node's address on the tunnel can differ from the one on the bridge.
+  const [a, b, c] = w.ips.gateway.split(".");
+  await configure(w, w.release ? `${a}.${b}.0.0/16` : `${a}.${b}.${c}.0/24`);
   await ready(w, false);
   await timed(w, "enroll", () => enroll(w));
+  if (w.release) await timed(w, "roles", () => warmNodes(w));
   await ready(w, true);
 }
 
@@ -531,13 +578,18 @@ async function provision(w: World) {
 // Work a restored or cloned world repeats, because it names this world or this start.
 async function resume(w: World) {
   await timed(w, "ready", () => ready(w, true));
-  if (!nested(w)) return;
+  if (!hosts(w)) return;
   await timed(w, "origin", async () => {
     w.commits = await originRepository(w);
   });
   for (const node of devNodes(w))
     if (installedStation(w, node) !== w.station!.sha256) throw Error("Station install mismatch");
 }
+
+// Listing loop devices needs no root, but the tool lives in sbin, which a service's
+// PATH can lack.
+export const losetup = (which = Bun.which, exists = existsSync) =>
+  which("losetup") ?? ["/usr/sbin/losetup", "/sbin/losetup"].find((path) => exists(path)) ?? "losetup";
 
 // Only delete tagged resources. The initial state predates even the first create.
 export async function down(
@@ -605,7 +657,7 @@ export async function down(
     // Even a failed create may have left a loop or mount. Report both
     // without detaching anything or masking earlier deletion errors.
     for (const [args, path] of [
-      [["sudo", "-n", "losetup", "--list", "--noheadings", "--output", "BACK-FILE"], "/" + w.id + ".img"],
+      [[losetup(), "--list", "--noheadings", "--output", "BACK-FILE"], "/" + w.id + ".img"],
       [["findmnt", "--raw", "--noheadings", "--output", "TARGET"], "/storage-pools/" + w.id],
     ] as const) {
       try {
@@ -620,7 +672,10 @@ export async function down(
 }
 
 export async function manage(action: string, path: string, topology?: Topology, slot = 0) {
-  if (action === "prune-golden") return golden.prune();
+  if (action === "prune-golden") {
+    golden.checkHost(true, project, sharedPool, false);
+    return golden.prune();
+  }
   if (action === "down" && !existsSync(path)) return { removed: false };
   if (action === "up") {
     if (!topology) throw Error("missing topology");
@@ -628,7 +683,10 @@ export async function manage(action: string, path: string, topology?: Topology, 
     const image_fingerprint = process.env.WORLD_IMAGE_FINGERPRINT;
     if (!image_fingerprint || !/^[0-9a-f]{64}$/.test(image_fingerprint))
       throw Error("missing or invalid proof image fingerprint");
-    if (golden.enabled && !sharedPool) throw Error("golden worlds need ORBIT_PROOF_POOL");
+    golden.checkHost();
+    const machine_fingerprint = process.env.WORLD_MACHINE_FINGERPRINT;
+    if (spec({ topology }).machines && !/^[0-9a-f]{64}$/.test(machine_fingerprint ?? ""))
+      throw Error("missing or invalid proof machine fingerprint");
     const forwarding = process.env.WORLD_RUNNER_FORWARDING;
     writeFileSync(
       path,
@@ -636,6 +694,7 @@ export async function manage(action: string, path: string, topology?: Topology, 
         id: "op" + randomBytes(6).toString("hex"),
         ...build,
         image_fingerprint,
+        ...(spec({ topology }).machines && { machine_fingerprint }),
         topology,
         ips: {},
         runner_forwarding: forwarding ? forwarding === "1" : forwardDropped(),

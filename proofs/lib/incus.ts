@@ -6,10 +6,14 @@ import { scrub } from "./diagnostics";
 export type { Guest };
 export const nested = (w: World) => !!spec(w).pools;
 export const members = (w: World) => Object.keys(spec(w).memory) as Guest[];
+export const isMachine = (w: World, guest: Guest) => !!spec(w).machines?.includes(guest);
+// A machine is made, cloned and reset with its world, but only a proof ever starts it.
+export const running = (w: World) => members(w).filter((g) => !isMachine(w, g));
 export type World = {
   id: string;
   build_sha: string;
   image_fingerprint: string;
+  machine_fingerprint?: string;
   candidates: Record<string, string>;
   topology: Topology;
   commits?: Record<import("../instance/fixtures").Revision, string>;

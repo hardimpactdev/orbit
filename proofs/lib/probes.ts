@@ -3,7 +3,7 @@ import { root } from "./world";
 
 // Keep both PID samples. A restart during hashing invalidates the observation.
 export function processSample(w: World, service: "orbit-agent" | "orbit-hub") {
-  const guest = service === "orbit-agent" ? "app-dev" : "gateway";
+  const guest = service === "orbit-agent" ? "node-a" : "gateway";
   const [pid, sha256, after] = script(
     w,
     guest,

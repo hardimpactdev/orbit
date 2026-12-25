@@ -1,4 +1,4 @@
-name: Firewall, Gateway and Instance proof spikes
+name: Control plane and Instance proof spikes
 on:
   workflow_dispatch:
 
@@ -89,7 +89,7 @@ jobs:
         shell: bash
         run: |
           tar -cf "$RUNNER_TEMP/candidates.tar" -C "${CARGO_TARGET_DIR:-target}/debug" \
-            orbit-hub orbit-hub-b orbit-agent proof-build.json
+            orbit-hub orbit-hub-b orbit-agent orbit-dns proof-build.json
           digest=$(sha256sum "$RUNNER_TEMP/candidates.tar" | cut -d' ' -f1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        topology: [firewall, release, deploy, transfer-dev, transfer-prod]
+        topology: [control, deploy, transfer-dev, transfer-prod]
     env:
       WORLD_IMAGE_FINGERPRINT: ${{ needs.image.outputs.fingerprint }}
       WORLD_STATION_COMMIT: ${{ needs.build.outputs.station_commit }}
@@ -172,7 +172,9 @@ jobs:
           # Reclaim the unused Android SDK on this disposable hosted runner.
           sudo rm -rf /usr/local/lib/android/sdk
           sudo apt-get -o Acquire::Languages=none update
-          sudo apt-get install -y incus incus-client btrfs-progs uidmap
+          # The control world also starts one virtual machine.
+          sudo apt-get install -y incus incus-client btrfs-progs uidmap qemu-system-x86 ovmf
+          sudo chmod 0666 /dev/kvm
           sudo modprobe btrfs
           sudo usermod -aG incus-admin "$USER"
           for kind in uid gid; do

@@ -1,10 +1,10 @@
+import "./env";
 import { test, expect } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { cargoArgs } from "../build";
 import { builtGateway, hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
-import { command } from "../lib/incus";
 import { layout, root } from "../lib/world";
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const build_sha = sha();
@@ -12,10 +12,10 @@ const binary = (commit: string) => "#!/bin/sh\necho orbit-hub " + commit + "\n";
 const stamp = testStamp(build_sha);
 const a = { commit: build_sha, sha256: digest(binary(build_sha)) };
 const b = { commit: stamp, sha256: digest(binary(stamp)) };
-const candidates = { "orbit-hub": a.sha256, "orbit-agent": digest("Agent") };
+const candidates = { "orbit-hub": a.sha256, "orbit-agent": digest("Agent"), "orbit-dns": digest("Resolver") };
 
 test("proof builds select Cargo packages independently of emitted binaries", () => {
-  const packages = { "orbit-hub": "orbit-hub", "orbit-agent": "orbit-agent" };
+  const packages = { "orbit-hub": "orbit-hub", "orbit-agent": "orbit-agent", "orbit-dns": "orbit-dns" };
   expect(cargoArgs(["orbit-hub", "orbit-agent"], packages)).toEqual([
     "-p",
     "orbit-hub",
@@ -28,10 +28,11 @@ test("proof builds select Cargo packages independently of emitted binaries", () 
   ]);
 });
 
-test("candidate package selectors match both Cargo manifests", () => {
+test("candidate package selectors match every Cargo manifest", () => {
   for (const [crate, binary] of [
     ["hub", "orbit-hub"],
     ["agent", "orbit-agent"],
+    ["dns", "orbit-dns"],
   ] as const) {
     const manifest = readFileSync(`crates/${crate}/Cargo.toml`, "utf8");
     const { package: pkg } = Bun.TOML.parse(manifest) as { package: { name: string } };
@@ -46,6 +47,7 @@ test("managed staging keeps A selected and B raw with a bare digest and distinct
     writeFileSync(gateway, binary(build_sha), { mode: 0o755 });
     writeFileSync(gateway + "-b", binary(b.commit), { mode: 0o755 });
     writeFileSync(dir + "/orbit-agent", "Agent");
+    writeFileSync(dir + "/orbit-dns", "Resolver");
     const release = { commit: b.commit, sha256: hash(gateway + "-b") };
     const locked = { ...candidates, "orbit-hub": hash(gateway) };
     const build = { build_sha, candidates: locked, release };

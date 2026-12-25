@@ -12,6 +12,7 @@ function binaryHashes(dir: string) {
   return {
     "orbit-hub": hash(dir + "/orbit-hub"),
     "orbit-agent": hash(dir + "/orbit-agent"),
+    "orbit-dns": hash(dir + "/orbit-dns"),
   };
 }
 
@@ -29,7 +30,7 @@ function artifacts(dir: string, cargoOutput: string, names: string[]) {
 }
 
 export function builtCandidates(dir: string, cargoOutput: string) {
-  artifacts(dir, cargoOutput, ["orbit-hub", "orbit-agent"]);
+  artifacts(dir, cargoOutput, ["orbit-hub", "orbit-agent", "orbit-dns"]);
   return binaryHashes(dir);
 }
 

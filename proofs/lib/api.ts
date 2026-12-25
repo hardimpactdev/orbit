@@ -1,37 +1,75 @@
-import { exec, type World } from "./incus";
+import { exec, type Guest, type World } from "./incus";
 import { protect } from "./diagnostics";
 import { appNodes } from "./topology";
 export const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
-export function api(w: World, path: string, method = "GET", body?: object, key?: string) {
+export type Request = {
+  // The guest that sends the request. The Gateway tells callers apart by address.
+  as?: Guest;
+  // The caller's source address, when the guest has more than one.
+  source?: string;
+  key?: string;
+  headers?: string[];
+  seconds?: number;
+};
+
+// The reply as it came: status, headers by lowercase name, and the body's text.
+export function request(w: World, path: string, method = "GET", body?: object, options: Request = {}) {
+  const { as = "gateway", source, key, headers = [], seconds = 8 } = options;
   const raw = exec(
     w,
-    "gateway",
+    as,
     [
       "curl",
       "-sS",
       "--max-time",
-      "8",
+      String(seconds),
       "--noproxy",
       "*",
-      "--interface",
-      w.ips.gateway,
+      ...(source || as === "gateway" ? ["--interface", source ?? w.ips.gateway] : []),
       "-X",
       method,
-      "-w",
-      "\\n%{http_code}",
+      "-D",
+      "-",
       ...(key ? ["-H", "Idempotency-Key: " + key] : []),
+      ...headers.flatMap((header) => ["-H", header]),
       ...(body ? ["-H", "Content-Type: application/json", "--data-binary", "@-"] : []),
-      w.WORLD_API_URL + path,
+      path.startsWith("http") ? path : w.WORLD_API_URL + path,
     ],
     JSON.stringify(body),
+    seconds + 10,
   );
-  const split = raw.lastIndexOf("\n");
+  // An interim reply (100 Continue) comes with a header block of its own.
+  let rest = raw;
+  for (;;) {
+    const blank = /\r?\n\r?\n/.exec(rest);
+    const [first, ...lines] = rest.slice(0, blank?.index ?? rest.length).split(/\r?\n/);
+    const status = Number(/^HTTP\/[\d.]+ (\d{3})/.exec(first)?.[1]);
+    if (!status) throw Error(`invalid HTTP reply to ${method} ${path}`);
+    rest = blank ? rest.slice(blank.index + blank[0].length) : "";
+    if (status < 200) continue;
+    const headers: Record<string, string> = {};
+    for (const line of lines) {
+      const colon = line.indexOf(":");
+      headers[line.slice(0, colon).toLowerCase()] = line.slice(colon + 1).trim();
+    }
+    return { status, headers, text: rest };
+  }
+}
+
+export function api(w: World, path: string, method = "GET", body?: object, options: Request | string = {}) {
+  const { status, text } = request(
+    w,
+    path,
+    method,
+    body,
+    typeof options === "string" ? { key: options } : options,
+  );
   try {
-    const { data, error, meta } = JSON.parse(raw.slice(0, split));
-    return { status: Number(raw.slice(split)), data, code: error?.code, meta };
+    const { data, error, meta, credentials } = JSON.parse(text);
+    return { status, data, code: error?.code, meta, credentials };
   } catch {
-    throw Error(`invalid Gateway reply to ${method} ${path} (HTTP ${Number(raw.slice(split))})`);
+    throw Error(`invalid Gateway reply to ${method} ${path} (HTTP ${status})`);
   }
 }
 
@@ -41,7 +79,7 @@ export function get(w: World, path: string) {
   return reply.data;
 }
 
-const terminal = (status: string) => ["succeeded", "failed"].includes(status);
+const terminal = (status: string) => ["succeeded", "failed", "cancelled"].includes(status);
 
 // NATS records may span WebSocket frames, and a frame can contain several records.
 export type Update = {
