@@ -1,5 +1,6 @@
 import "./env";
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { allVolumes } from "../lib/apps";
 import { inputs, templateName } from "../lib/golden";
 import { gate, members, nested, running, volumePool, type World } from "../lib/incus";
@@ -81,4 +82,11 @@ test("a command waits for its first line of input, inside a container as on the 
   expect(run.stdout.toString()).toBe("the script\n");
   // Without that line nothing starts at all.
   expect(Bun.spawnSync([...gate, "echo", "ran"], { stdin: Buffer.from("") }).stdout.toString()).toBe("");
+});
+
+test("only the gated helpers reach into a guest or into a container on one", () => {
+  const files = [...new Bun.Glob("proofs/**/*.{ts,py}").scanSync()].filter((file) => !file.startsWith("proofs/offline/"));
+  const reaching = files.filter((file) => /["'`]incus["'`],\s*["'`]exec["'`]|client\(\s*["'`]exec["'`]|\bincus (--\S+ )*exec\b/.test(readFileSync(file, "utf8")));
+  expect(reaching.toSorted()).toEqual(["proofs/fixtures/php-bridge/php_bridge_http_fixture.py", "proofs/lib/incus.ts", "proofs/lib/instances.ts"]);
+  for (const file of reaching) expect(readFileSync(file, "utf8")).toMatch(/"-T"|'-T'/);
 });

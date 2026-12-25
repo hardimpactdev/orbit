@@ -189,7 +189,7 @@ SQL`,
           refuse([[409, "instance.lifecycle_busy", "POST", `${servers}/${name}/transfer`, { node: destination }]], () => server(name));
           return op.id;
         });
-        expect((await wait(sleeping, 120)).status).toBe("succeeded");
+        expect(await wait(sleeping, 120)).toMatchObject({ status: "succeeded", error: null });
         expect(server(name)).toMatchObject({ node: source, status: "active" });
         await power(instance.id, "wake");
 
@@ -206,7 +206,7 @@ SQL`,
           );
           return op.id;
         });
-        expect((await wait(moving, 300)).status).toBe("succeeded");
+        expect(await wait(moving, 300)).toMatchObject({ status: "succeeded", error: null });
         expect(server(name)).toMatchObject({ node: destination, status: "active" });
         expect(digest(name, destination)).toBe(content);
         retired(name, source);

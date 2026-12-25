@@ -237,6 +237,9 @@ test(
         expect(all.output).not.toContain("x".repeat(256 * 1024 + 1));
         facts.push({ logs: { few: few.output.length, all: all.output.length, truncated: all.truncated } });
 
+        // A Schedule goes only between its runs, and this one runs every other second.
+        await change(id, "disable");
+        await until("the last timed run to end", 10, () => ["inactive", "failed"].includes(place.sh(`systemctl is-active ${unit}.service || true`)));
         for (const gone of [id, failing, broken.id, loud]) {
           const op = await run("DELETE", `${path}/${gone}`, undefined, { kind: "schedule.destroy", node });
           expect(op.result.removed).toBe(gone !== broken.id);

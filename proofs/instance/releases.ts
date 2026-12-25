@@ -2,7 +2,7 @@ import { expect } from "bun:test";
 import { inventory, snapshots } from "../lib/containers";
 import { protect, withCleanup } from "../lib/diagnostics";
 import type { Observations } from "../lib/evidence";
-import { startPeer, type Sample } from "../lib/https";
+import { interruptions, startPeer, type Sample } from "../lib/https";
 import { exec, script, until, type World } from "../lib/incus";
 import { inside, instances, production, records } from "../lib/instances";
 import { agentPid } from "../lib/lifecycle";
@@ -282,8 +282,11 @@ export function releases(w: World, observations: Observations, slug: string, sou
       expect(show(instance.id).status).toBe("failed");
       expect(ok("GET", "/routes/" + route.id).data).toMatchObject({ status: "active", instance_id: instance.id });
     };
+    const moves: { start: number; end: number }[] = [];
     const move = async (to: any) => {
+      const start = Date.now();
       const op = await run("PUT", path, { instance_id: to.id }, { kind: "route.target_set", node: dev, seconds: 60 });
+      moves.push({ start, end: Date.now() });
       expect(op.result).toMatchObject({ route_id: route.id, changed: true });
       expect(ok("GET", "/routes/" + route.id).data).toMatchObject({ id: route.id, domain: host, instance_id: to.id, status: "active" });
     };
@@ -305,14 +308,13 @@ export function releases(w: World, observations: Observations, slug: string, sou
     });
     // The Route switches first. The Instance then learns its new address, and that restarts its
     // web server: for a moment, and only right after a switch, visitors get a 502.
-    const pages = trace.filter((p) => p.status === 200);
-    continuous(pages, ["first", "second", "first"].map(digest));
-    const switches = pages.filter((p, i) => i && p.body_sha256 !== pages[i - 1].body_sha256).map((p) => p.start);
-    const missed = trace.filter((p) => p.status !== 200);
-    facts.push({ switches, missed: missed.map((p) => ({ status: p.status, after: Math.round(p.start - switches.findLast((at) => at <= p.start)!) })) });
-    for (const p of missed) {
-      expect([p.exit, p.status]).toEqual([0, 502]);
-      expect(switches.some((at) => p.start >= at && p.end <= at + 2000)).toBe(true);
+    continuous(trace.filter((p) => p.status === 200), ["first", "second", "first"].map(digest));
+    const missed = interruptions(trace, moves);
+    facts.push({ moves, missed });
+    expect(missed.stray).toEqual([]);
+    for (const { statuses, ms } of missed.changes) {
+      expect(statuses.filter((status) => status !== 502)).toEqual([]);
+      expect(ms).toBeLessThanOrEqual(2000);
     }
     outcomes.push({ id: "route-target", lane: "N", status: "active", code: "moved_and_returned" });
   }

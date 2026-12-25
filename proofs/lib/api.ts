@@ -19,6 +19,7 @@ export type Body = object | string;
 // The reply as it came: status, headers by lowercase name, and the body's text.
 export function request(w: World, path: string, method = "GET", body?: Body, options: Request = {}) {
   const { as = "gateway", source, key, headers = [], seconds = 8 } = options;
+  const start = Date.now();
   const raw = exec(
     w,
     as,
@@ -57,12 +58,13 @@ export function request(w: World, path: string, method = "GET", body?: Body, opt
       const colon = line.indexOf(":");
       headers[line.slice(0, colon).toLowerCase()] = line.slice(colon + 1).trim();
     }
+    // Here and not in `api`, so that no way of asking leaves an Operation out of the receipt.
+    if (status === 202) admitted(accepted(rest), start);
     return { status, headers, text: rest };
   }
 }
 
 export function api(w: World, path: string, method = "GET", body?: Body, options: Request | string = {}) {
-  const start = Date.now();
   const { status, text } = request(
     w,
     path,
@@ -72,7 +74,6 @@ export function api(w: World, path: string, method = "GET", body?: Body, options
   );
   try {
     const { data, error, meta, credentials } = JSON.parse(text);
-    if (status === 202) admitted(data, start);
     return { status, data, code: error?.code, meta, credentials };
   } catch {
     throw Error(`invalid Gateway reply to ${method} ${path} (HTTP ${status})`);
@@ -101,6 +102,14 @@ export type Timing = {
 const timings = new Map<string, Timing & { start: number }>();
 export const resetTimings = () => timings.clear();
 export const operationTimings = (): Timing[] => [...timings.values()].map(({ start: _, ...timing }) => timing);
+
+const accepted = (text: string) => {
+  try {
+    return JSON.parse(text).data;
+  } catch {
+    // Whoever asked reads the reply and says what is wrong with it.
+  }
+};
 
 // A repeated request can name an Operation that is known already. The first one admitted it.
 export function admitted(op: any, start: number, now = Date.now()) {

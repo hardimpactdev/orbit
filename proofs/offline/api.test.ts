@@ -1,6 +1,8 @@
 import "./env";
 import { test, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { admitted, Events, observe, operationFact, operationTimings, relayUrl, resetTimings, ruleFact, stepCount } from "../lib/api";
 
 test("discovery accepts the Gateway's serialized WSS URL and only its address", () => {
@@ -109,4 +111,44 @@ test("an Operation's own report decides its step count", () => {
   expect(stepCount({ progress: [{}, {}], result: { phases: [{}] } })).toBe(2);
   expect(stepCount({ progress: [], result: { phases: [{}, {}, {}] } })).toBe(3);
   for (const none of [{}, { progress: [] }, { result: null }, { progress: null, result: { phases: {} } }]) expect(stepCount(none)).toBeNull();
+});
+
+test("an Operation is on the receipt however its request was sent", () => {
+  const dir = mkdtempSync(tmpdir() + "/proof-");
+  try {
+    // The client answers with the body it is sent, under the status the path names.
+    writeFileSync(
+      dir + "/incus",
+      `#!/bin/sh
+read -r _
+for last; do :; done
+printf 'HTTP/1.1 %s Reply\\r\\n\\r\\n%s' "\${last##*/}" "$(cat)"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      dir + "/ask.ts",
+      `import { api, operationTimings, request } from "${process.cwd()}/proofs/lib/api";
+const w = { id: "op0123456789ab", topology: "control", ips: { gateway: "192.0.2.1" }, WORLD_API_URL: "http://192.0.2.1" } as any;
+const operation = (id: string) => ({ data: { id, kind: "tool.apt_repository_add", node: "node-a", status: "running" } });
+const [raw, plain, read] = Bun.argv.slice(2);
+const seen = [request(w, "/202", "POST", operation(raw)).status, api(w, "/202", "POST", operation(plain)).data.id === plain];
+// Neither a reply of another status nor one that is no JSON admits an Operation.
+seen.push(api(w, "/200", "POST", operation(read)).status, request(w, "/202", "POST", "later").text);
+console.log(JSON.stringify({ seen, operations: operationTimings() }));
+`,
+    );
+    const [raw, plain, read] = [randomUUID(), randomUUID(), randomUUID()];
+    const run = Bun.spawnSync([process.execPath, dir + "/ask.ts", raw, plain, read], {
+      env: { PATH: dir + ":" + process.env.PATH },
+      timeout: 4000,
+    });
+    expect(run.stderr.toString()).toBe("");
+    const { seen, operations } = JSON.parse(run.stdout.toString());
+    expect(seen).toEqual([202, true, 200, "later"]);
+    const entry = { kind: "tool.apt_repository_add", node: "node-a", status: "running", admission_ms: expect.any(Number), terminal_ms: null, steps: null };
+    expect(operations).toEqual([{ id: raw, ...entry }, { id: plain, ...entry }]);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 });

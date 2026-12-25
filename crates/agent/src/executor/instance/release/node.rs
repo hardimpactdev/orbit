@@ -1519,10 +1519,12 @@ fn refresh_environment_commands(
         .map_err(|_| failed("cannot rebuild the release configuration cache"))?;
     }
     if role != ReleaseRole::Worker {
-        run(
-            "/",
+        // The web unit has no `ExecReload=`, so this restarts it and counts as a start.
+        attach::restart_changed(
+            "reload-or-restart",
             limits::WEB_RELOAD.as_secs(),
-            &["systemctl", "reload-or-restart", web_unit],
+            &[web_unit.to_owned()],
+            |secs, argv| run("/", secs, argv),
         )
         .map_err(|_| failed("cannot reload the release web server"))?;
     }
@@ -3277,11 +3279,15 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(
-                calls.iter().any(|c| {
-                    c == &vec!["systemctl", "reload-or-restart", "orbit-frankenphp.service"]
-                }),
-                "{role:?} must reload FrankenPHP: {calls:?}"
+            // The start count goes first here too: the web unit cannot reload, so systemd restarts it.
+            let web = "orbit-frankenphp.service";
+            assert_eq!(
+                calls,
+                [
+                    ["systemctl", "reset-failed", "--", web],
+                    ["systemctl", "reload-or-restart", "--", web],
+                ],
+                "{role:?} must reload FrankenPHP"
             );
         }
     }
