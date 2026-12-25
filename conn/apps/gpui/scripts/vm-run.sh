@@ -5,6 +5,8 @@
 #
 #   scripts/vm-run.sh [theme]      # default theme conn-light
 #   scripts/vm-run.sh stop
+#
+# Drafts, browser profile and control socket are the app's own, as with run-app.sh.
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,6 +35,8 @@ open -n "$APP" ${EXTRA[@]+"${EXTRA[@]}"} \
   --env CONN_GPUI_WINDOW=20,41,1440,900 \
   --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
   --env CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}" \
+  --env CONN_GPUI_CEF_DIR="${CONN_GPUI_CEF_DIR:-$DEV/cef}" \
+  --env CONN_GPUI_CONTROL_STATE_DIR="${CONN_GPUI_CONTROL_STATE_DIR:-$DEV/state}" \
   --env CONN_GPUI_THEME="$THEME" \
   --stdout "$DEV/app.log" --stderr "$DEV/app.log"
 record_app "$APP"

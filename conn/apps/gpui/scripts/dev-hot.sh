@@ -36,6 +36,15 @@ for arg in "$@"; do
   esac
 done
 
+if [[ "$SANDBOX" == "1" ]]; then
+  # An installed Conn may run beside the sandbox. With its drafts the app would yield to it; with its
+  # browser profile it would replace its host and close its pages; with its control state directory
+  # it would take over its control socket.
+  export CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}"
+  export CONN_GPUI_CEF_DIR="${CONN_GPUI_CEF_DIR:-$DEV/cef}"
+  export CONN_GPUI_CONTROL_STATE_DIR="${CONN_GPUI_CONTROL_STATE_DIR:-$DEV/state}"
+fi
+
 # One CEF host per browser profile, shared by every Commander on it. A persistent
 # `conn-cef-host` holding the profile is expected: the app dx starts attaches to it (or replaces
 # it when it is another build). Another Conn app holding the profile itself (an older build with
@@ -76,8 +85,6 @@ if [[ "$SANDBOX" == "1" ]]; then
   rm -f "$CONN_GPUI_AUTOMATION"
   CONN_DEV_CONNECT_WAIT=6000 "$ROOT/scripts/connect-dev-server.sh" "$CONN_GPUI_AUTOMATION" \
     "http://127.0.0.1:$PORT" "$DEV/bearer" &
-  # Its own drafts and session: with the default ones the app yields to an installed Conn that runs.
-  export CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}"
   export CONN_GPUI_ORBIT_SYNC="${CONN_GPUI_ORBIT_SYNC:-0}"
   export CONN_GPUI_THEME="${CONN_GPUI_THEME:-dark-mono}"
   FEATURES="$FEATURES automation"

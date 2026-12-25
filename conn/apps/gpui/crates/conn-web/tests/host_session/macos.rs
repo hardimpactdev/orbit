@@ -156,6 +156,10 @@ const TESTS: &[(&str, fn())] = &[
         a_cdhash_mismatch_is_replaced_and_restaged,
     ),
     (
+        "a_debug_build_with_its_own_cef_root_leaves_the_daily_host_alone",
+        a_debug_build_with_its_own_cef_root_leaves_the_daily_host_alone,
+    ),
+    (
         "imposters_are_refused_and_never_replaced",
         imposters_are_refused_and_never_replaced,
     ),
@@ -1425,6 +1429,72 @@ fn a_cdhash_mismatch_is_replaced_and_restaged() {
     );
     let pid = session.pid();
     session.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+}
+
+/// The daily app with a page open, and another build beside it as `run-app.sh` and the other
+/// automation launchers start it: with `CONN_GPUI_CEF_DIR`. Without it that build replaces the host.
+fn a_debug_build_with_its_own_cef_root_leaves_the_daily_host_alone() {
+    let root = tempfile::tempdir_in("/tmp").expect("tempdir");
+    let fx = fixture();
+    let home = root.path().join("home");
+    // Where a development build with this environment keeps its profile, socket and staged host.
+    let options = |cef_dir: Option<&Path>| {
+        let env = |name: &str| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            "CONN_GPUI_CEF_DIR" => cef_dir.map(|dir| dir.as_os_str().to_owned()),
+            _ => None,
+        };
+        let mut options = fx.persist(&[]);
+        options.profile_dir = AppChannel::Dev.profile_dir_with(env).expect("profile");
+        options.stage_dir = Some(AppChannel::Dev.staged_host_dir_with(env).expect("staging"));
+        options.socket_dir = conn_web::host_runtime::commander_socket_dir(
+            AppChannel::Dev,
+            root.path(),
+            &options.profile_dir,
+            conn_web::ipc::own_euid(),
+        )
+        .expect("socket");
+        options
+    };
+    let (daily, ..) = bundled_command(&root.path().join("daily"));
+    let (debug, ..) = bundled_command(&root.path().join("debug"));
+    let signed = Command::new("/usr/bin/codesign")
+        .args([
+            "--force",
+            "--sign",
+            "-",
+            "--identifier",
+            "com.example.debug",
+        ])
+        .arg(debug.exe())
+        .output()
+        .expect("codesign");
+    assert!(signed.status.success(), "another build");
+
+    let page = connect(&daily, &options(None)).expect("the daily host");
+    let cef_dir = root.path().join("dev/cef");
+    let beside = connect(&debug, &options(Some(&cef_dir))).expect("the debug host");
+    assert!(!beside.is_attached(), "a host of its own");
+    let pid = beside.pid();
+    beside.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+    assert_eq!(page.state(), WebRuntimeState::Running, "still connected");
+    assert!(alive(page.pid()), "the page's host lives on");
+
+    let shared = connect(&debug, &options(None)).expect("the debug host");
+    let pid = shared.pid();
+    assert_ne!(
+        pid,
+        page.pid(),
+        "on the shared profile it replaces the host"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while page.state() == WebRuntimeState::Running {
+        assert!(Instant::now() < deadline, "and the page is lost");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    shared.shutdown();
     wait_reaped(pid, Duration::from_secs(5));
 }
 

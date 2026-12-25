@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Builds conn-app with the automation hook and runs it against the disposable dev server
 # (scripts/dev-server.sh). Writes the app PID to $DEV/app.pid; stop with `scripts/run-app.sh stop`.
-# The app keeps its drafts and session in $DEV/config, apart from an installed Conn that runs beside
-# it; CONN_GPUI_CONFIG_DIR names another folder.
+# An installed Conn may run beside the app: it keeps its drafts and session in $DEV/config, and its
+# browser profile and host in $DEV/cef, where the first run downloads Chromium again. Sharing the
+# profile would replace the other app's browser host and close its pages. CONN_GPUI_CONFIG_DIR and
+# CONN_GPUI_CEF_DIR name other folders.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV="${CONN_GPUI_DEV:-/tmp/conn-gpui-dev}"
@@ -30,6 +32,7 @@ rm -f "$DEV/automation-port" "$DEV/app.pid" "$DEV/app.process"
 open -n "$APP_PATH" \
   --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
   --env CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}" \
+  --env CONN_GPUI_CEF_DIR="${CONN_GPUI_CEF_DIR:-$DEV/cef}" \
   --env CONN_GPUI_CONTROL_STATE_DIR="${CONN_GPUI_CONTROL_STATE_DIR:-$DEV/state}" \
   --env CONN_GPUI_ORBIT_SYNC="${CONN_GPUI_ORBIT_SYNC:-0}" \
   --env CONN_GPUI_THEME="${CONN_GPUI_THEME:-dark-mono}" \

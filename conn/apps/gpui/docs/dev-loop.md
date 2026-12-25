@@ -62,7 +62,10 @@ a time. Opening one while the other runs, `dev-hot.sh` included, brings the runn
 passes on the `conn://` or `orbit://` link it was opened with, and ends. `dev-daily.sh --run` waits
 instead and opens the app once the other one has quit. To run two side by side, give one its own
 files with `CONN_GPUI_CONFIG_DIR`, as the automation launchers (`run-app.sh`, `vm-run.sh`,
-`vm-parity.sh`, `dev-hot.sh --sandbox`) do. A release `Conn.app` still never runs beside a release
+`vm-parity.sh`, `dev-hot.sh --sandbox`) do. They also set `CONN_GPUI_CEF_DIR` and
+`CONN_GPUI_CONTROL_STATE_DIR`: two development builds on one browser profile replace each other's
+browser host, which closes its pages, and the last one started takes over a shared control socket. A
+release `Conn.app` still never runs beside a release
 `Commander.app`, whose browser profile and panel service it needs.
 `dev-hot.sh` builds into the installed bundle through its link and replaces the daily build in
 place. Run `dev-daily.sh` again afterwards to put the daily build back.
