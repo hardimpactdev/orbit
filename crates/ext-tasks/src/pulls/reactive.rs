@@ -15,8 +15,8 @@ use super::{
     Author, Ci, Error, Host, HostLock, HostResult, PullRequest, QueueState, Refusal, Repository,
     TASKS, TRUSTED_AUTHOR_ID, TaskReviews, admissible, auto_merge, auto_merge_enabled,
     auto_merge_projects, check_direct_merge_base, ci_not_green, conflicted, connected_repository,
-    default_branch, dependency_group, direct_merge, enqueue, github_error, merge_queue_unavailable,
-    outside_author, outside_task, queue_state,
+    default_branch, dependency_group, direct_merge, enqueue, github_error, outside_author,
+    outside_task, queue_state,
     red_ci::{Checked, Red, RedCi, TrustedReviewers},
     resolve_services, state,
     state::FirstCi,
@@ -432,7 +432,7 @@ async fn reconcile_project_after(
         .list_open_pulls()
         .await
         .map_err(github_error)?;
-    // Only authors the queue may admit cost further reads.
+    // Only authors whose pull requests may be admitted cost further reads.
     for pull in pulls.iter().filter(|pull| {
         !published.iter().any(|&(_, number)| number == pull.number)
             && ((pull.user.kind == "User" && pull.user.id == TRUSTED_AUTHOR_ID)
@@ -454,8 +454,9 @@ async fn reconcile_project_after(
 
 /// Reconciles pull request `number` of Project `project` with what GitHub shows now. `task` is the top-level task that
 /// published it, or `None` for a pull request no task published. Idempotent: a duplicate webhook or a tick that finds
-/// nothing new changes nothing. Answers whether it started something: a queue admission, a conflict or a red CI round.
-/// `named` is a red check a delivery named on a commit: it is recorded only when that commit is the live head.
+/// nothing new changes nothing. Answers whether it started something: a queue admission, a direct merge, a conflict or
+/// a red CI round. `named` is a red check a delivery named on a commit: it is recorded only when that commit is the
+/// live head.
 pub(super) async fn reconcile_pull(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -1208,9 +1209,10 @@ impl Admission<'_> {
     }
 }
 
-/// A pull request no task published: with `auto_merge` on, the queue admits it only when its live author is
-/// [`TRUSTED_AUTHOR_ID`], whose own pull requests count as reviewed, or the Project's GitHub App with a trusted
-/// reviewer's approval of the exact head. Every other check matches a task's. Nothing is recorded on a task.
+/// A pull request no task published: with `auto_merge` on, it is queued, or squash-merged where the default branch has
+/// no merge queue, only when its live author is [`TRUSTED_AUTHOR_ID`], whose own pull requests count as reviewed, or the
+/// Project's GitHub App with a trusted reviewer's approval of the exact head. Every other check matches a task's.
+/// Nothing is recorded on a task.
 async fn reconcile_standalone(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -1269,25 +1271,22 @@ async fn reconcile_standalone(
             project,
             pr = number,
             code,
-            "The pull request is not admitted to the queue"
+            "The pull request is not admitted"
         );
         return Ok(false);
     }
-    match queue_state(repository, &pull, &head).await? {
+    let queue = queue_state(repository, &pull, &head).await?;
+    match queue {
         QueueState::Queued => return Ok(false),
-        QueueState::Unavailable => {
-            tracing::debug!(
-                project,
-                pr = number,
-                code = merge_queue_unavailable().code,
-                "The pull request is not admitted to the queue"
-            );
-            return Ok(false);
-        }
-        QueueState::Available => {}
+        // GitHub has not computed it yet: the next event or tick reads it again.
+        QueueState::Unavailable if pull.mergeable.is_none() => return Ok(false),
+        QueueState::Unavailable | QueueState::Available => {}
     }
     if !enabled(&**host, project).await? {
         return Ok(false);
+    }
+    if queue == QueueState::Unavailable {
+        return merge_standalone(&**host, repository, &pull, &head).await;
     }
     // GitHub checks the expected head as part of the mutation, including pushes after the reads.
     repository
@@ -1304,6 +1303,38 @@ async fn reconcile_standalone(
         "Queued a pull request no task published"
     );
     Ok(true)
+}
+
+/// Squash-merges an admitted pull request no task published. A refusal holds the head, so it is logged only once.
+async fn merge_standalone(
+    host: &dyn Host,
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<bool> {
+    let (project, pr) = (repository.project, pull.number);
+    match direct_merge(host, repository, pull, head).await {
+        Ok(()) => {
+            tracing::info!(
+                project,
+                pr,
+                head = head.as_str(),
+                "Merged a pull request no task published"
+            );
+            Ok(true)
+        }
+        Err(refusal) if RECORDED.contains(&refusal.code) => {
+            tracing::warn!(
+                project,
+                pr,
+                head = head.as_str(),
+                code = refusal.code,
+                "Could not merge a pull request no task published"
+            );
+            Ok(false)
+        }
+        Err(refusal) => Err(refusal),
+    }
 }
 
 /// Whether a trusted reviewer approved exactly `head`, and no trusted reviewer's latest review requests changes.

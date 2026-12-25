@@ -236,32 +236,182 @@ async fn a_409_or_server_error_records_no_refusal_and_leaves_no_hold() {
     .await;
 }
 
+/// Pull request 70, which no task published, opened by `user` on a default branch without a merge queue. GitHub
+/// confirms that it can be merged.
+async fn standalone_without_a_queue(s: &TestState, github: &MockGitHub, user: Value) {
+    auto_merge_project(s).await;
+    let mut pull = standalone(70, user);
+    pull["mergeable"] = json!(true);
+    let mut github = github.lock().unwrap();
+    github.pulls.insert(70, pull);
+    github.no_merge_queue = true;
+}
+
+/// A signed delivery about pull request 70, then a tick. `scheduled` says whether the delivery itself merged it.
+async fn delivered(s: &TestState, action: &str, scheduled: bool) {
+    let payload = json!({"action": action, "pull_request": {"number": 70, "head": {"sha": HEAD}}});
+    let handled = if scheduled { "scheduled" } else { "ignored" };
+    accepted(s, "pull_request", &payload, handled).await;
+    tick().await;
+}
+
 #[tokio::test]
-async fn a_standalone_pull_request_is_left_alone_until_github_enables_the_merge_queue() {
+async fn a_standalone_pull_request_merges_its_checked_head_once_without_a_queue() {
     let github = MockGitHub::default();
     let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
-        auto_merge_project(&s).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        // Unknown mergeability waits, and the tick finds GitHub's later answer without an event.
+        github.lock().unwrap().pulls.get_mut(&70).unwrap()["mergeable"] = Value::Null;
+        delivered(&s, "opened", false).await;
+        no_writes(&github);
+        github.lock().unwrap().pulls.get_mut(&70).unwrap()["mergeable"] = json!(true);
+        tick().await;
+        assert_eq!(merges(&github), [(70, HEAD.to_owned())]);
+        delivered(&s, "synchronize", false).await;
+        assert_eq!(merges(&github).len(), 1);
+        assert!(enqueues(&github).is_empty());
+        assert!(operations("tasks.pr_merge").await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_standalone_pull_request_is_only_enqueued_where_a_queue_exists() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        github.lock().unwrap().no_merge_queue = false;
+        delivered(&s, "opened", true).await;
+        assert_eq!(enqueues(&github), [70]);
+        assert!(merges(&github).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn without_a_queue_a_standalone_app_pull_request_needs_a_trusted_approval_of_its_head() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, app_bot()).await;
+        let approval =
+            |head: &str| json!([{"user": owner(), "state": "APPROVED", "commit_id": head}]);
+        delivered(&s, "opened", false).await;
+        github.lock().unwrap().reviews.insert(70, approval(MOVED));
+        delivered(&s, "opened", false).await;
+        no_writes(&github);
+        github.lock().unwrap().reviews.insert(70, approval(HEAD));
+        delivered(&s, "opened", true).await;
+        assert_eq!(merges(&github), [(70, HEAD.to_owned())]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn without_a_queue_an_ineligible_standalone_pull_request_never_merges() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        let eligible = github.lock().unwrap().pulls[&70].clone();
+        for (pointer, value) in [
+            ("/draft", json!(true)),
+            ("/base/ref", json!("release")),
+            ("/user", json!({"id": 19, "login": "alice", "type": "User"})),
+            ("/mergeable", json!(false)),
+            // Its commit status is still pending.
+            ("/head/sha", json!(PENDING)),
+        ] {
+            let mut pull = eligible.clone();
+            *pull.pointer_mut(pointer).unwrap() = value;
+            github.lock().unwrap().pulls.insert(70, pull);
+            delivered(&s, "opened", false).await;
+            no_writes(&github);
+        }
+        github.lock().unwrap().pulls.insert(70, eligible);
+
+        github.lock().unwrap().failing_ci = true;
+        delivered(&s, "opened", false).await;
+        no_writes(&github);
         {
             let mut github = github.lock().unwrap();
-            github.pulls.insert(70, standalone(70, owner()));
-            github.no_merge_queue = true;
+            github.failing_ci = false;
+            github.check_page = Some(json!({"total_count": 0, "check_runs": []}));
+            github.status_page = Some(json!({"sha": HEAD, "total_count": 0, "statuses": []}));
         }
-        let opened =
-            json!({"action": "opened", "pull_request": {"number": 70, "head": {"sha": HEAD}}});
-        accepted(&s, "pull_request", &opened, "ignored").await;
-        tick().await;
-        assert!(enqueues(&github).is_empty());
-        assert!(merges(&github).is_empty());
-
-        github.lock().unwrap().no_merge_queue = false;
-        github.lock().unwrap().actions = vec![(REQUIRED, "completed", Some("neutral"))];
-        accepted(&s, "pull_request", &opened, "ignored").await;
+        delivered(&s, "opened", false).await;
         no_writes(&github);
-        github.lock().unwrap().actions = vec![PASS];
-        accepted(&s, "pull_request", &opened, "scheduled").await;
-        assert_eq!(github.lock().unwrap().queued, [70]);
+        {
+            let mut github = github.lock().unwrap();
+            github.check_page = None;
+            github.status_page = None;
+        }
+
+        let auto_merge = async |value: &str| {
+            let (status, body) = patch_project(&s, json!({"auto_merge": value})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        auto_merge("off").await;
+        delivered(&s, "opened", false).await;
+        no_writes(&github);
+        auto_merge("on").await;
+
+        // Taken out of a queue by hand: the head is held until the pull request is reopened.
+        accepted(
+            &s,
+            "pull_request",
+            &json!({
+                "action": "dequeued", "reason": "MANUAL",
+                "pull_request": {"number": 70, "head": {"sha": HEAD}}
+            }),
+            "ignored",
+        )
+        .await;
+        delivered(&s, "synchronize", false).await;
+        no_writes(&github);
+
+        // Nothing but those reasons kept it out.
+        delivered(&s, "reopened", true).await;
+        assert_eq!(merges(&github), [(70, HEAD.to_owned())]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_standalone_merge_holds_only_that_head() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        github.lock().unwrap().merge_status = StatusCode::METHOD_NOT_ALLOWED;
+        delivered(&s, "opened", false).await;
+        let reason: Option<String> =
+            db::sql("SELECT dequeued_reason FROM task_pull_state WHERE pull_request = 70")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(reason.as_deref(), Some("DIRECT_MERGE_REFUSED"));
+        github.lock().unwrap().merge_status = StatusCode::OK;
+        delivered(&s, "synchronize", false).await;
+        assert_eq!(merges(&github), [(70, HEAD.to_owned())]);
+        {
+            let mut github = github.lock().unwrap();
+            github.moved_green = true;
+            github.pulls.get_mut(&70).unwrap()["head"]["sha"] = json!(MOVED);
+        }
+        delivered(&s, "synchronize", true).await;
+        assert_eq!(
+            merges(&github),
+            [(70, HEAD.to_owned()), (70, MOVED.to_owned())]
+        );
     })
     .await;
 }
