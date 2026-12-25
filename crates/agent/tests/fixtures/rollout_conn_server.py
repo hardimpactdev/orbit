@@ -1,4 +1,4 @@
-"""A stand-in for a machine's own Conn Server in the provider rollout proof (`provider-rollout.cases.yaml`).
+"""A stand-in for a machine's own Conn Server in the provider rollout proof (`node/provider-rollout`).
 
 It serves what the Orbit Agent asks of a host Conn Server and nothing else: health, environment, sessions, thread
 activity, the provider refresh over WebSocket, and the rollout's one message. No provider CLI runs a model. The CLI

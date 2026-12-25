@@ -16,15 +16,15 @@ From the monorepo root on a dedicated Linux x86_64 Orbit feature Instance, as an
 
 ```sh
 # Offline unit tests of the check itself (no sudo, no network, no router release)
-python3 -m unittest discover -s swamp/proof/ai-router-release -v
+python3 -m unittest discover -s tools/provider-proofs/ai-router-release -v
 
-swamp/proof/ai-router-release/check.sh \
+tools/provider-proofs/ai-router-release/check.sh \
   --control-archive "${ARCHIVES:?}/CLIProxyAPI_${CONTROL:?}_linux_amd64.tar.gz" \
   --candidate-version "${CANDIDATE:?}" --candidate-sha256 "${SHA256:?}" \
   --candidate-archive "$ARCHIVES/CLIProxyAPI_${CANDIDATE}_linux_amd64.tar.gz"
 ```
 
-[`check.sh`](../../../../swamp/proof/ai-router-release/check.sh) verifies both archives on the host. It then runs [`check.py`](../../../../swamp/proof/ai-router-release/check.py) in a private root as UID 60001, with `NoNewPrivs`, no capabilities and a loopback-only network. Inside, it starts four stand-in vendor services: Anthropic Messages, Codex Responses, xAI Responses and Antigravity `v1internal`. It runs the control and then the candidate against them, each with fresh stand-ins and state, synthetic upstream keys and a synthetic client key. For each side it:
+[`check.sh`](../../../../tools/provider-proofs/ai-router-release/check.sh) verifies both archives on the host. It then runs [`check.py`](../../../../tools/provider-proofs/ai-router-release/check.py) in a private root as UID 60001, with `NoNewPrivs`, no capabilities and a loopback-only network. Inside, it starts four stand-in vendor services: Anthropic Messages, Codex Responses, xAI Responses and Antigravity `v1internal`. It runs the control and then the candidate against them, each with fresh stand-ins and state, synthetic upstream keys and a synthetic client key. For each side it:
 
 - extracts only the regular `cli-proxy-api` file and requires the running process's `/proc/<pid>/exe` to match it;
 - lists models the way each CLI asks, and reads the field that CLI reads: Claude and Grok `GET /v1/models` (`data[].id`), Codex `GET /v1/models?client_version=<codex pin>` (`models[].slug`), Antigravity `GET /v1beta/models` (`models[].name`). Every model under check of that provider must be there;
@@ -38,7 +38,7 @@ The JSON report names each side's failures, the client versions, every client ve
 Add `--model PROVIDER=MODEL_ID[:LEVEL,LEVEL...]` once per proposed model. Without a candidate release, the approved router is the candidate:
 
 ```sh
-swamp/proof/ai-router-release/check.sh \
+tools/provider-proofs/ai-router-release/check.sh \
   --control-archive "${ARCHIVES:?}/CLIProxyAPI_${CONTROL:?}_linux_amd64.tar.gz" \
   --model "claude=${MODEL:?}:low,medium,high,xhigh,max"
 ```

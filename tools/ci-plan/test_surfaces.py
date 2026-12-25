@@ -712,6 +712,14 @@ class SelectorTests(unittest.TestCase):
                 self.assertIn("tooling", result.jobs())
                 self.assertTrue(result.conn_jobs()["static_php"])
                 self.assertFalse(result.full)
+        for path in ("tools/provider-proofs/managed-cli/check.py", "tools/provider-proofs/ai-router-release/test_check.py",
+                     "crates/core-yaml/core.yaml"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertIn("tooling", result.jobs())
+                self.assertTrue(result.conn_jobs()["provider_proofs"])
+                self.assertFalse(result.full or result.conn_jobs()["tooling_checks"])
+        self.assertFalse(self.select("tools/static-php/build.py").provider_proofs)
         # The called workflow is trusted (proof reuse disabled via github.TRUSTED), and scoped to
         # its own check job (cold) plus tooling (workflow invariant tests).
         self.assertIn(".github/workflows/macos-ipc.yml", surfaces.TRUSTED_PREFIXES)

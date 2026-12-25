@@ -1254,7 +1254,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             self.assertEqual(part.full, [], part.unknown[:5])
             union.core |= part.core
             for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
-                         "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "screen_helper", "static_php"):
+                         "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "screen_helper", "static_php", "provider_proofs"):
                 setattr(union, name, getattr(union, name) or getattr(part, name))
             union.panels |= part.panels
         reference = surfaces.everything(ROOT, "reference")
@@ -1263,7 +1263,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual("" in union.core, "" in reference.core)
         self.assertTrue(set(reference.panels) <= union.panels)
         for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
-                     "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "screen_helper", "static_php"):
+                     "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "screen_helper", "static_php", "provider_proofs"):
             self.assertEqual(getattr(union, name), getattr(reference, name), name)
 
     def test_checkout_attributes_run_every_conn_check_but_not_every_orbit_check(self):
@@ -1490,6 +1490,13 @@ class SelectorOnRealGraphs(unittest.TestCase):
                     self.assertTrue(out["conn_server_release"])
                 steps, _ = check.plan([path], graphs=GRAPHS, workspace=WORKSPACE)
                 self.assertEqual([s.label for s in steps if "provider-releases" in s.argv], ["clippy", "test"])
+
+    def test_provider_proofs_plan_every_suite_in_their_folder(self):
+        suites = {p.parent.name for p in (ROOT / "tools/provider-proofs").glob("*/test_check.py")}
+        self.assertEqual(suites, set(check.PROVIDER_PROOF_SUITES))
+        steps, _ = check.plan(["tools/provider-proofs/managed-cli/check.py"])
+        self.assertEqual({(s.group, s.argv[-1]) for s in steps},
+                         {("provider-proofs", f"tools/provider-proofs/{name}") for name in suites})
 
     def test_swift_ipc_static_php_and_the_nightly_updater_plan_their_checks(self):
         """Real graphs: each path plans its own check, locally as in CI, and nothing unrelated."""
@@ -2084,6 +2091,7 @@ esac
                 "gateway-inventory": ("tooling", "gateway_inventory"),
                 "orbit-docs": ("docs", "docs"),
                 "orbit-swamp": ("swamp", "swamp"),
+                "provider-proofs": ("tooling", "provider_proofs"),
                 "conn-core": ("conn-gpui", "conn_core"),
                 "conn-server": (("conn-server-ci", "conn_server_release") if step.label == "musl release build"
                                 else ("conn-server-checks", "conn_server")),
@@ -2158,6 +2166,9 @@ esac
             ("docs/flows/task/show.mmd", "docs/flows/check.py", "flows unit tests", {"flows check"}),
             ("docs/index.mdx", "tools/sequence-diagram/test/renderer.test.mjs", "flow renderer test", {"flows check"}),
             ("swamp/proof/example.yml", "swamp/proof/runner/tests/test_runner.py", "runner unit tests", {"proof coverage"}),
+            ("swamp/proof/example.yml", "proofs/fixtures/php-bridge/laravel-app/composer.lock", "runner unit tests", {"proof coverage"}),
+            ("crates/core-yaml/core.yaml", "tools/provider-proofs/managed-cli/check.py", "managed-cli unit tests", {"clippy"}),
+            ("crates/core-yaml/core.yaml", "tools/provider-proofs/ai-router-release/check.sh", "ai-router-release unit tests", {"clippy"}),
             ("conn/apps/ios/Conn/App.swift", "conn/apps/ios/scripts/check_project.py", "iOS script tests", {"project references"}),
         ):
             with self.subTest(suite=suite):

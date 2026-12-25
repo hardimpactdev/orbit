@@ -626,6 +626,12 @@ class WorkflowTests(unittest.TestCase):
                                                        "python3 -m unittest discover -s tools/static-php -p 'test_*.py'"])
         self.assertNotIn("gh ", step["run"])
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["static_php"], "${{ steps.plan.outputs.static_php }}")
+        # Provider package checks: their offline suites, one process each because both name their module `check`.
+        step = steps["Provider package check tests"]
+        self.assertEqual(step["if"], "needs.plan.outputs.provider_proofs == 'true'")
+        self.assertEqual(step["run"].split("\n")[:2], [
+            f"python3 -m unittest discover -s tools/provider-proofs/{name}" for name in ("ai-router-release", "managed-cli")])
+        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["provider_proofs"], "${{ steps.plan.outputs.provider_proofs }}")
         # Core YAML nightly: clippy in rust-clippy, tests in rust; package steps need packages.
         rust_clippy = {s.get("name"): s for s in self.jobs["rust-clippy"]["steps"]}
         rust = {s.get("name"): s for s in self.jobs["rust"]["steps"]}
@@ -689,13 +695,17 @@ class WorkflowTests(unittest.TestCase):
         for name in ("Install actionlint", "Lint every workflow", "Monorepo checks"):
             for value, runs in (("true", True), ("false", False), ("", False)):
                 self.assertEqual(evaluate(steps[name]["if"], {"needs.plan.outputs.tooling_checks": value}), runs, name)
-        yaml_step = steps["Ensure PyYAML is available for the Gateway inventory"]
+        yaml_step = steps["Ensure PyYAML is available for the provider checks and the Gateway inventory"]
         inventory = steps["Gateway inventory, callers and gate test names (static)"]
         names = list(steps)
         self.assertLess(names.index(yaml_step["name"]), names.index(inventory["name"]))
-        for step in (yaml_step, inventory):
-            for value, runs in (("true", True), ("false", False), ("", False)):
-                self.assertEqual(evaluate(step["if"], {"needs.plan.outputs.gateway_inventory": value}), runs)
+        provider = steps["Provider package check tests"]
+        self.assertLess(names.index(yaml_step["name"]), names.index(provider["name"]))
+        for value, runs in (("true", True), ("false", False), ("", False)):
+            on = {"needs.plan.outputs.gateway_inventory": value, "needs.plan.outputs.provider_proofs": "false"}
+            self.assertEqual((evaluate(yaml_step["if"], on), evaluate(inventory["if"], on)), (runs, runs))
+            on = {"needs.plan.outputs.gateway_inventory": "false", "needs.plan.outputs.provider_proofs": value}
+            self.assertEqual((evaluate(yaml_step["if"], on), evaluate(provider["if"], on)), (runs, runs))
         run = inventory["run"]
         for command in ("python3 -I contracts/hub-inventory/callers.py check",
                         "python3 -I contracts/hub_inventory.py check --require-callers",
@@ -719,6 +729,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("tooling", selection.jobs())
             self.assertEqual(selection.conn_jobs()["gateway_inventory"], inventory_on)
             self.assertEqual(selection.conn_jobs()["tooling_checks"], checks_on)
+        self.assertEqual(surfaces.Selection(provider_proofs=True).jobs(), {"tooling"})
         self.assertNotIn("tooling", surfaces.Selection().jobs())
 
     def test_tooling_uses_shallow_checkout(self):
