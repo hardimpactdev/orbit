@@ -4,9 +4,9 @@
 approved:
   # The AI Router (CLIProxyAPI) Linux amd64 release. The SHA-256 is the release's checksums.txt entry.
   ai-router:
-    version: "8.1.36"
-    url: https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.36/CLIProxyAPI_8.1.36_linux_amd64.tar.gz
-    sha256: def5fbd8a5f95e25430ec98f886ee792751cddce994f7469bd7587c963713632
+    version: "8.1.37"
+    url: https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.37/CLIProxyAPI_8.1.37_linux_amd64.tar.gz
+    sha256: e63e89304a3be3a43351acc6a204b6a84b54759ce220fae53e7e99fda5548044
   # One approved model ID per AI Router family, by provider. A family left out has none approved.
   models:
     claude:
@@ -192,36 +192,36 @@ packages:
   # npm latest platform tarballs, verified against npm SHA-512. Install package/claude.
   claude-code:
     proofs: [agent-execution]
-    version: "2.1.355"
+    version: "2.1.358"
     artifacts:
       CLAUDE_CODE:
-        url: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.355.tgz
-        sha256: b117921a1b74f2c6a3f97325ec3ca185cdc0180ab8d83eeba8441947632f831f
+        url: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.358.tgz
+        sha256: 2da49c7c61ec87f27789f9f2e0cbd40b39a1dffa156f10df74c3e674cd83368a
       CLAUDE_CODE_DARWIN_ARM64:
-        url: https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-2.1.355.tgz
-        sha256: 3a1317cfc29fb9b3877f9c1489e87fff40a80cb868127a075e782e86cc6430c7
+        url: https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-2.1.358.tgz
+        sha256: bb345530426aaeb2bf1b40647c33735f4f14af0ba16f0ff03e4e618aa07310ee
   # Keep the complete codex-package.json tree, including helpers and voice resources.
   codex:
     proofs: [agent-execution]
-    version: "0.179.0"
+    version: "0.180.0"
     artifacts:
       CODEX:
-        url: https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-package-x86_64-unknown-linux-musl.tar.gz
-        sha256: 415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf
+        url: https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-package-x86_64-unknown-linux-musl.tar.gz
+        sha256: 2cb8bcc392ab7d5a18e767bbd7350fbd88d499ada25d6ba7baaf33dc10b70cb2
       CODEX_DARWIN_ARM64:
-        url: https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-package-aarch64-apple-darwin.tar.gz
-        sha256: f5ddaf7d46079c0129c96a7f338aaa45720dc01ff0c27354c211e7beeecc9333
+        url: https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-package-aarch64-apple-darwin.tar.gz
+        sha256: 5f97f7d00c22de7823bfd2da5561a0f76c444749b7b0917fd6ffaa33831934b1
   # Google manifest SHA-512 checked. Install antigravity as agy.
   agy:
     proofs: [agent-execution]
-    version: "1.6.2"
+    version: "1.6.4"
     artifacts:
       AGY:
-        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/linux-x64/cli_linux_x64.tar.gz
-        sha256: 5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a
+        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz
+        sha256: 67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0
       AGY_DARWIN_ARM64:
-        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/darwin-arm/cli_mac_arm64.tar.gz
-        sha256: 4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a
+        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/darwin-arm/cli_mac_arm64.tar.gz
+        sha256: 3efb2d78bd8f0d22fa8114b04c915b242511fe7c857ebba16ab70a7126fa5ad8
   # xAI Unified standalone agent-host, checked against its named .sha256 file.
   grok:
     proofs: [agent-execution]

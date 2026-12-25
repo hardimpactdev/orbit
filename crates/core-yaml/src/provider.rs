@@ -117,9 +117,9 @@ mod tests {
     fn shipped_clis_require_exact_pairs() {
         let recipe = Recipe::parse(SOURCE).unwrap();
         for (name, key, version) in [
-            ("claude-code", "CLAUDE_CODE", "2.1.355"),
-            ("codex", "CODEX", "0.179.0"),
-            ("agy", "AGY", "1.6.2"),
+            ("claude-code", "CLAUDE_CODE", "2.1.358"),
+            ("codex", "CODEX", "0.180.0"),
+            ("agy", "AGY", "1.6.4"),
             ("grok", "GROK", "2.0.25"),
         ] {
             let package = &recipe.packages[name];

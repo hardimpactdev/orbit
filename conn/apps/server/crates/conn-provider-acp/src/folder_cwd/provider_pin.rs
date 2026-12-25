@@ -32,7 +32,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   const reply = result => console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
   record({method, methodId: params?.methodId, modelId: params?.modelId});
   if (method === "initialize") return reply({
-    protocolVersion: 1, agentInfo: {version: agy ? "1.6.2" : "2.0.25"},
+    protocolVersion: 1, agentInfo: {version: agy ? "1.6.4" : "2.0.25"},
     agentCapabilities: {mcpCapabilities: {http: true}},
     authMethods: external ? [{id:"grok.com", _meta:{external_provider:true}}] : [{id:"grok.com"}]
   });

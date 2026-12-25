@@ -2,7 +2,7 @@
 
 A small Node program that runs vendor SDKs for the Conn Server the way the T3 server runs them.
 Today it has one driver, `claude` (`drivers/claude.mjs`): Anthropic's official
-`@anthropic-ai/claude-agent-sdk`, pinned to 0.3.321 as the T3 server pins it. The SDK starts the
+`@anthropic-ai/claude-agent-sdk`, pinned to 0.3.358 in `package.json`. The SDK starts the
 `claude` CLI and talks to it; the Rust server talks to this host. Protocol: `PROTOCOL.md`.
 Other SDK drivers the T3 server uses (Cursor, OpenCode, Muse) can join as further modules.
 

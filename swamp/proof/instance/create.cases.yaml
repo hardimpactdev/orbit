@@ -262,7 +262,7 @@ cases:
     batch: service-fleet
     exclusive: true
     covers:
-      - "The app-dev runtime folder holds the pinned Claude Code as a root-owned release at /opt/orbit-runtime/claude/2.1.355/claude, linked by claude/current and bin/claude"
+      - "The app-dev runtime folder holds the pinned Claude Code as a root-owned release at /opt/orbit-runtime/claude/2.1.358/claude, linked by claude/current and bin/claude"
       - "Conn Server inherits both cases of the bridge proxy URL and private domain bypass list"
       - "A fresh feature copy's Conn Server environment (PATH php/<minor>/bin, then /opt/orbit-runtime/bin) resolves claude to that pinned release and runs it, with nothing installed in the container"
       - "Both runtime PATH shapes, a container's own selection (/opt/orbit-runtime/bin) and the default profile's (/opt/orbit-runtime/current/bin), resolve claude to the same pinned release; none resolves under /usr/local"
@@ -306,12 +306,12 @@ cases:
             '
             xargs -0 -a "/proc/$pid/environ" sh -c 'exec env -i "$@" setpriv --reuid=agent --regid=agent --init-groups sh -c "$0"' "$INNER"
           contains:
-            - "conn-resolved=/opt/orbit-runtime/claude/2.1.355/claude"
-            - "conn-version=2.1.355 (Claude Code)"
-            - "bin-resolved=/opt/orbit-runtime/claude/2.1.355/claude"
-            - "bin-version=2.1.355 (Claude Code)"
-            - "current-resolved=/opt/orbit-runtime/claude/2.1.355/claude"
-            - "current-version=2.1.355 (Claude Code)"
+            - "conn-resolved=/opt/orbit-runtime/claude/2.1.358/claude"
+            - "conn-version=2.1.358 (Claude Code)"
+            - "bin-resolved=/opt/orbit-runtime/claude/2.1.358/claude"
+            - "bin-version=2.1.358 (Claude Code)"
+            - "current-resolved=/opt/orbit-runtime/claude/2.1.358/claude"
+            - "current-version=2.1.358 (Claude Code)"
             - local-claude=absent
           lacks:
             - "-missing"
@@ -320,10 +320,10 @@ cases:
     expect:
       - node_sh:
           on: app-dev
-          cmd: stat -c '%U %a %n' /opt/orbit-runtime/claude/2.1.355/claude; readlink /opt/orbit-runtime/claude/current /opt/orbit-runtime/bin/claude
+          cmd: stat -c '%U %a %n' /opt/orbit-runtime/claude/2.1.358/claude; readlink /opt/orbit-runtime/claude/current /opt/orbit-runtime/bin/claude
           contains:
-            - root 755 /opt/orbit-runtime/claude/2.1.355/claude
-            - "2.1.355"
+            - root 755 /opt/orbit-runtime/claude/2.1.358/claude
+            - "2.1.358"
             - ../claude/current/claude
 
   - id: attach-on-create-invalid-databases-refused
@@ -633,17 +633,17 @@ cases:
                 p=$(command -v $t) && echo "$t-resolved=$(readlink -f "$p")" || echo $t-missing
               done
               codex=$(readlink -f "$(command -v codex)")
-              [ "$codex" = /opt/orbit-runtime/codex/0.179.0/bin/codex ] || echo codex-wrong-path
+              [ "$codex" = /opt/orbit-runtime/codex/0.180.0/bin/codex ] || echo codex-wrong-path
               [ -x "$(dirname "$codex")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing
               echo "codex-version=$(codex --version)"
             '
             GUEST
             done
           contains:
-            - claude-resolved=/opt/orbit-runtime/claude/2.1.355/claude
-            - codex-resolved=/opt/orbit-runtime/codex/0.179.0/bin/codex
+            - claude-resolved=/opt/orbit-runtime/claude/2.1.358/claude
+            - codex-resolved=/opt/orbit-runtime/codex/0.180.0/bin/codex
             - code-mode-host=present
-            - codex-version=codex-cli 0.179.0
+            - codex-version=codex-cli 0.180.0
           lacks:
             - -missing
             - codex-wrong-path
