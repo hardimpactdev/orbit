@@ -27,6 +27,7 @@ mod extension_host;
 mod extensions;
 mod gateway_release;
 mod hub_backup;
+mod hub_rename;
 mod hub_restore;
 use orbit_hub_core::lan;
 use orbit_hub_core::locks;
@@ -109,6 +110,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    // `orbit-hub hub-rename` moves the serving node from `gateway` to `hub` and rotates the Hub's NATS user, on the Hub's
+    // own host.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_rename::COMMAND)) {
+        return hub_rename::main(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     // `orbit-hub nats-config` renders NATS authorization and the optional WSS listener.
     if std::env::args().nth(1).as_deref() == Some("nats-config") {
@@ -358,9 +364,9 @@ fn broker_probe(
     let seed = zeroize::Zeroizing::new(
         std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?,
     );
-    let keys = nats_auth::Keys::from_seed(&seed)?;
     let db_path =
         std::path::PathBuf::from(std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()));
+    let keys = nats_auth::Keys::from_seed(&seed)?.in_phase(db::nats_user::read_stored(&db_path)?);
     let broker = orbit_hub_core::EffectiveBroker::resolve(
         &db_path,
         std::env::var("ORBIT_NATS_URL").ok(),
@@ -372,7 +378,7 @@ fn broker_probe(
         orbit_proto::is_subject_token(&subject_prefix),
         "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
     );
-    let secrets = vec![seed.to_string(), keys.gateway_seed()];
+    let secrets = vec![seed.to_string(), keys.connect_seed()];
     let inputs = Inputs {
         db_path,
         broker,

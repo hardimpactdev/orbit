@@ -605,6 +605,24 @@ pub(crate) async fn serving_unit() -> Result<&'static str> {
     unit_of(&LAYOUTS, main_pids, std::process::id())
 }
 
+/// The one Hub unit that runs on this host and its main process, for a command that is not the Hub itself.
+pub(crate) async fn running_unit() -> Result<(&'static str, u32)> {
+    let mut running = Vec::new();
+    for layout in LAYOUTS.iter() {
+        if let Some(pid) = service_pid(layout).await {
+            running.push((layout.service.as_str(), pid));
+        }
+    }
+    ensure!(
+        running.len() == 1,
+        "expected {} or {} to run on this host, found {} running",
+        LAYOUTS[0].service,
+        LAYOUTS[1].service,
+        running.len()
+    );
+    Ok(running[0])
+}
+
 fn unit_of(layouts: &[Layout; 2], main_pids: [Option<u32>; 2], pid: u32) -> Result<&str> {
     layouts
         .iter()
@@ -630,7 +648,7 @@ async fn systemctl_output(args: &[&str]) -> Result<Output> {
     command_output(command, SYSTEMCTL_TIMEOUT).await
 }
 
-async fn systemctl(args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) async fn systemctl(args: &[&str]) -> Result<Vec<u8>> {
     let output = systemctl_output(args).await?;
     ensure!(
         output.status.success(),

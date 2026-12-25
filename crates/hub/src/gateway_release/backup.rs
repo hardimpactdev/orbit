@@ -194,6 +194,7 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     }
     copy_fleet_rollout(&tx)?;
     copy_webhook_events(&tx)?;
+    copy_nats_user(&tx)?;
     tx.commit()?;
     conn.close().map_err(|(_, err)| err)?;
     Ok(())
@@ -245,6 +246,27 @@ fn copy_webhook_events(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         tx.execute_batch(
             "UPDATE github_app SET webhook_events = live_app.webhook_events
              FROM live.github_app AS live_app WHERE github_app.app_id = live_app.app_id;",
+        )?;
+    }
+    Ok(())
+}
+
+/// A restore does not turn the broker back, so the Hub keeps the NATS user the broker admits now.
+fn copy_nats_user(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let has = |schema: &str| {
+        tx.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {schema}.sqlite_schema WHERE name = 'hub_nats_user')"
+            ),
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if has("live")? && has("main")? {
+        tx.execute_batch(
+            "DELETE FROM main.hub_nats_user;
+             INSERT INTO main.hub_nats_user (id, phase, updated_at)
+             SELECT id, phase, updated_at FROM live.hub_nats_user;",
         )?;
     }
     Ok(())
@@ -375,6 +397,36 @@ mod tests {
         gateway_release::records::{Admission, Trigger},
         operations,
     };
+
+    /// The broker is not restored with the database, so the Hub keeps the NATS user the broker admits.
+    #[test]
+    fn a_restore_keeps_the_live_phase_of_the_nats_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = |name: &str, phase: &str| {
+            let path = dir.path().join(name);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(orbit_hub_core::db::nats_user::CREATE_TABLE)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO hub_nats_user (id, phase, updated_at) VALUES (1, ?1, 't')",
+                [phase],
+            )
+            .unwrap();
+            path
+        };
+        let live = database("live.db", "retired");
+        let mut staged = Connection::open(database("staged.db", "admitted")).unwrap();
+        staged
+            .execute("ATTACH DATABASE ?1 AS live", [live.to_str().unwrap()])
+            .unwrap();
+        let tx = staged.transaction().unwrap();
+        copy_nats_user(&tx).unwrap();
+        tx.commit().unwrap();
+        let phase: String = staged
+            .query_row("SELECT phase FROM main.hub_nats_user", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(phase, "retired");
+    }
 
     const FIRST: &str = "1111111111111111111111111111111111111111";
     const SECOND: &str = "2222222222222222222222222222222222222222";

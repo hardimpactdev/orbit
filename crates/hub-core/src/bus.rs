@@ -275,6 +275,56 @@ impl Bus {
         Ok(())
     }
 
+    /// How many orders `node`'s consumer still has to deliver or have acknowledged. None without a consumer.
+    pub async fn unfinished_orders(&self, node: &str) -> Result<u64, String> {
+        let name = stream::node_consumer(node);
+        let orders = self
+            .js
+            .get_stream(stream::orders(&self.prefix))
+            .await
+            .map_err(|e| format!("orders stream: {e}"))?;
+        match orders.consumer_info(&name).await {
+            Ok(info) => Ok(info.num_pending + info.num_ack_pending as u64),
+            Err(e) if missing_consumer(&e) => Ok(0),
+            Err(e) => Err(format!("consumer {name}: {e}")),
+        }
+    }
+
+    /// Deletes what the broker keeps under the name of a node that no longer has it: its orders consumer, its two
+    /// object buckets and its reported state. Whatever is not there is skipped.
+    pub async fn forget_node(&self, client: &async_nats::Client, node: &str) -> Result<(), String> {
+        let name = stream::node_consumer(node);
+        let orders = self
+            .js
+            .get_stream(stream::orders(&self.prefix))
+            .await
+            .map_err(|e| format!("orders stream: {e}"))?;
+        match orders.consumer_info(&name).await {
+            Ok(_) => {
+                orders
+                    .delete_consumer(&name)
+                    .await
+                    .map_err(|e| format!("delete consumer {name}: {e}"))?;
+            }
+            Err(e) if missing_consumer(&e) => {}
+            Err(e) => return Err(format!("consumer {name}: {e}")),
+        }
+        for bucket in [
+            orbit_proto::object::in_bucket(&self.prefix, node),
+            orbit_proto::object::out_bucket(&self.prefix, node),
+        ] {
+            if self.js.get_object_store(&bucket).await.is_ok() {
+                self.js
+                    .delete_object_store(&bucket)
+                    .await
+                    .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
+            }
+        }
+        crate::presence::purge_node_state_on(client, &self.prefix, node)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
     /// Publishes `order` to `node` and waits up to `wait` for its receipt.
     pub async fn send(
         &self,
@@ -650,6 +700,13 @@ where
 /// resumed job sends its step again after a restart, gets a new one: with the order id alone
 /// JetStream would drop that send as a duplicate of the order the agent already took and
 /// acknowledged, and the agent's journal would never answer it.
+fn missing_consumer(error: &jetstream::context::ConsumerInfoError) -> bool {
+    matches!(
+        error.kind(),
+        jetstream::context::ConsumerInfoErrorKind::NotFound
+    )
+}
+
 fn send_msg_id(order: &str) -> String {
     format!("{order}-{}", uuid::Uuid::new_v4().simple())
 }

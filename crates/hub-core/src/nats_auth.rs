@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{AppState, access, db};
+use crate::{AppState, access, db, db::nats_user::Phase};
 
 /// The account the Gateway and every node user join: the one that holds the streams.
 pub const ACCOUNT: &str = orbit_proto::nats::ACCOUNT;
@@ -38,12 +38,15 @@ pub const LIFETIME_SECS: i64 = 3600;
 
 const REALTIME_GRANT_SECS: i64 = 15 * 60;
 
-/// The Gateway's NATS keys, all derived from `ORBIT_NATS_SEED`: the callout issuer (an account
-/// key), the Gateway's own user, the realtime grant signing key and the Remote Control connect token
-/// signing key ([`crate::remote_control`]).
+/// The Hub's NATS keys, all derived from `ORBIT_NATS_SEED`: the callout issuer (an account
+/// key), the Hub's own user and the one it replaces, the realtime grant signing key and the Remote Control connect
+/// token signing key ([`crate::remote_control`]). The stored [`Phase`] decides which user connects and which ones the
+/// broker admits.
 pub struct Keys {
     issuer: KeyPair,
+    hub: KeyPair,
     gateway: KeyPair,
+    phase: Phase,
     realtime_grant: [u8; 32],
     pub(crate) remote_control: ed25519_dalek::SigningKey,
 }
@@ -52,13 +55,16 @@ impl std::fmt::Debug for Keys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Keys")
             .field("issuer", &self.issuer.public_key())
+            .field("hub", &self.hub.public_key())
             .field("gateway", &self.gateway.public_key())
+            .field("phase", &self.phase)
             .finish()
     }
 }
 
 impl Keys {
-    /// The keys from `ORBIT_NATS_SEED`: `base64:` and 32 random bytes, made like `APP_KEY`.
+    /// The keys from `ORBIT_NATS_SEED`: `base64:` and 32 random bytes, made like `APP_KEY`. They start in
+    /// [`Phase::Legacy`]; [`Self::in_phase`] sets the stored one.
     pub fn from_seed(seed: &str) -> anyhow::Result<Self> {
         let raw = seed
             .strip_prefix("base64:")
@@ -72,7 +78,9 @@ impl Keys {
         };
         Ok(Self {
             issuer: nkey("orbit-nats-account:issuer", KeyPairType::Account)?,
+            hub: nkey("orbit-nats-user:hub", KeyPairType::User)?,
             gateway: nkey("orbit-nats-user:gateway", KeyPairType::User)?,
+            phase: Phase::Legacy,
             realtime_grant: derive("orbit-nats-realtime:grant:v1"),
             remote_control: ed25519_dalek::SigningKey::from_bytes(&derive(
                 crate::remote_control::KEY_LABEL,
@@ -80,17 +88,40 @@ impl Keys {
         })
     }
 
-    /// The Gateway's own nkey seed, to connect with.
-    pub fn gateway_seed(&self) -> String {
-        self.gateway.seed().expect("a derived key has its seed")
+    /// The same keys at `phase` of the user's rotation ([`db::nats_user`]).
+    #[must_use]
+    pub fn in_phase(self, phase: Phase) -> Self {
+        Self { phase, ..self }
+    }
+
+    /// The nkey seed of the user the Hub connects as.
+    pub fn connect_seed(&self) -> String {
+        let user = if self.phase.connects_as_hub() {
+            &self.hub
+        } else {
+            &self.gateway
+        };
+        user.seed().expect("a derived key has its seed")
     }
 
     /// The public keys a broker's authorization names.
     pub fn authorization(&self) -> orbit_proto::nats::Authorization {
+        self.authorization_in(self.phase)
+    }
+
+    /// The public keys a broker's authorization names at `phase`. The running Hub keeps the phase it started with, so
+    /// a broker it configures takes the stored one.
+    pub fn authorization_in(&self, phase: Phase) -> orbit_proto::nats::Authorization {
         orbit_proto::nats::Authorization {
             issuer: self.issuer.public_key(),
-            gateway: self.gateway.public_key(),
+            hub: phase.admits_hub().then(|| self.hub.public_key()),
+            gateway: phase.admits_legacy().then(|| self.gateway.public_key()),
         }
+    }
+
+    /// The public key of the former user, `orbit-nats-user:gateway`.
+    pub fn legacy_user(&self) -> String {
+        self.gateway.public_key()
     }
 
     /// The authorization part of `nats.conf`: public keys only ([`orbit_proto::nats::authorization`]).
@@ -885,7 +916,7 @@ pub mod tests {
             );
         }
     }
-    pub(crate) const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    pub const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
     #[test]
     fn server_config_renders_through_orbit_proto_byte_for_byte() {
@@ -900,7 +931,7 @@ pub mod tests {
             orbit_proto::nats::authorization(&keys.authorization())
         );
         let debug = format!("{keys:?}");
-        assert!(!debug.contains(&keys.gateway_seed()), "{debug}");
+        assert!(!debug.contains(&keys.connect_seed()), "{debug}");
     }
 
     pub fn keys() -> Keys {
@@ -1031,7 +1062,7 @@ pub mod tests {
                 .to_owned();
             let mut gateway = None;
             for _ in 0..50 {
-                if let Ok(c) = async_nats::ConnectOptions::with_nkey(keys().gateway_seed())
+                if let Ok(c) = async_nats::ConnectOptions::with_nkey(keys().connect_seed())
                     .connect(&url)
                     .await
                 {
@@ -1722,10 +1753,29 @@ mod unit_tests {
         let conf = a.server_config();
         assert!(conf.contains(&a.issuer.public_key()));
         assert!(conf.contains(&a.gateway.public_key()));
-        assert!(!conf.contains(&a.gateway_seed()));
+        assert!(!conf.contains(&a.connect_seed()));
         assert!(!conf.contains(SEED.trim_start_matches("base64:")));
         assert!(Keys::from_seed("base64:AAAA").is_err());
         assert!(Keys::from_seed("plain").is_err());
+    }
+
+    #[test]
+    fn a_rotation_admits_the_new_user_before_it_connects_and_the_former_until_it_is_retired() {
+        let legacy = keys();
+        let (hub, gateway) = (legacy.hub.public_key(), legacy.gateway.public_key());
+        assert_ne!(hub, gateway);
+        for (phase, users, connects) in [
+            (Phase::Legacy, vec![&gateway], &gateway),
+            (Phase::Admitted, vec![&hub, &gateway], &gateway),
+            (Phase::Active, vec![&hub, &gateway], &hub),
+            (Phase::Retired, vec![&hub], &hub),
+        ] {
+            let keys = keys().in_phase(phase);
+            assert_eq!(keys.authorization().users(), users, "{phase:?}");
+            let user = KeyPair::from_seed(&keys.connect_seed()).unwrap();
+            assert_eq!(&user.public_key(), connects, "{phase:?}");
+            assert_eq!(keys.authorization().issuer, legacy.issuer.public_key());
+        }
     }
 
     #[test]

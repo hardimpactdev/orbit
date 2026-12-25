@@ -238,7 +238,7 @@ fn switch_step(m: &Movement) -> HubSwitchStep {
 /// The handoff's operation key: HMAC-SHA256 of the Operation id under the Gateway's seed. Never stored or logged; a
 /// resumed job derives the same key, so a replayed stage is recognized.
 fn handoff_key(m: &Movement) -> HandoffKey {
-    let seed = zeroize::Zeroizing::new(m.state.nats_keys.gateway_seed());
+    let seed = zeroize::Zeroizing::new(m.state.nats_keys.connect_seed());
     let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(seed.as_bytes())
         .expect("HMAC takes any key length");
     mac.update(b"orbit broker handoff v1:");
@@ -458,7 +458,7 @@ async fn retire(m: &Movement) -> JobResult {
             } else {
                 host.destination_accepts(
                     settings.hub_url().to_owned(),
-                    m.state.nats_keys.gateway_seed(),
+                    m.state.nats_keys.connect_seed(),
                     deadline().await?,
                 )
                 .await

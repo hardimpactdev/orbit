@@ -72,13 +72,32 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// The public nkeys the broker's authorization names. Both come from `ORBIT_NATS_SEED` on the Hub.
+/// The public nkeys the broker's authorization names. All come from `ORBIT_NATS_SEED` on the Hub.
+///
+/// The Hub's own users ([`Self::users`]) are the only ones the broker admits directly. It has two during a rotation:
+/// both stay allowlisted from before the Hub connects with the new one until it can no longer need the old one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authorization {
     /// The auth callout's issuer (an account public key, `A…`).
     pub issuer: String,
-    /// The Gateway's own user (a user public key, `U…`), the only user the broker admits directly.
-    pub gateway: String,
+    /// The Hub's user `orbit-nats-user:hub` (a user public key, `U…`), once its rotation began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<String>,
+    /// The Hub's former user `orbit-nats-user:gateway`, until it is retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+}
+
+impl Authorization {
+    /// The Hub's allowlisted users, the new one first. A usable authorization has at least one.
+    #[must_use]
+    pub fn users(&self) -> Vec<&str> {
+        [&self.hub, &self.gateway]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 /// The broker's WebSocket listener and its Fleet Root CA leaf.
@@ -147,9 +166,17 @@ fn quote(value: &str) -> String {
     serde_json::to_string(value).expect("a string serializes")
 }
 
-/// The authorization part of `nats.conf`: public keys only.
+/// The authorization part of `nats.conf`: public keys only. `nats-server` refuses to reload a config whose
+/// `auth_users` changed, so a running broker takes another set of users only on a restart.
 pub fn authorization(keys: &Authorization) -> String {
-    let (issuer, gateway) = (&keys.issuer, &keys.gateway);
+    let issuer = &keys.issuer;
+    let auth_users = keys.users().join(", ");
+    let users = keys
+        .users()
+        .iter()
+        .map(|user| format!("{{ nkey: {user}, allowed_connection_types: [ STANDARD ] }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed\n\
          # stays in the Gateway's environment (ORBIT_NATS_SEED).\n\
@@ -164,7 +191,7 @@ pub fn authorization(keys: &Authorization) -> String {
              {{ stream: \"{CONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
              {{ stream: \"{DISCONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
            ] }}\n\
-           {ACCOUNT} {{ jetstream: enabled, users: [ {{ nkey: {gateway}, allowed_connection_types: [ STANDARD ] }} ]\n\
+           {ACCOUNT} {{ jetstream: enabled, users: [ {users} ]\n\
              imports: [\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.CONNZ\" }} }}\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.KICK\" }} }}\n\
@@ -175,7 +202,7 @@ pub fn authorization(keys: &Authorization) -> String {
            }}\n\
          }}\n\
          # The Gateway admits node nkeys and short-lived realtime WebSocket grants.\n\
-         authorization {{ auth_callout {{ issuer: {issuer}, account: {ACCOUNT}, auth_users: [ {gateway} ] }} }}\n"
+         authorization {{ auth_callout {{ issuer: {issuer}, account: {ACCOUNT}, auth_users: [ {auth_users} ] }} }}\n"
     )
 }
 
@@ -200,7 +227,8 @@ mod tests {
     fn keys() -> Authorization {
         Authorization {
             issuer: "AISSUER".into(),
-            gateway: "UGATEWAY".into(),
+            hub: None,
+            gateway: Some("UGATEWAY".into()),
         }
     }
 
@@ -258,6 +286,27 @@ mod tests {
         assert!(text.contains("{ service: \"$SYS.REQ.ACCOUNT.ORBIT.CONNZ\", accounts: [ORBIT] }"));
         assert!(text.contains("{ stream: \"$SYS.ACCOUNT.ORBIT.CONNECT\", accounts: [ORBIT] }"));
         assert!(text.contains("{ stream: \"$SYS.ACCOUNT.ORBIT.DISCONNECT\", accounts: [ORBIT] }"));
+    }
+
+    #[test]
+    fn a_rotation_allowlists_both_hub_users_and_then_only_the_new_one() {
+        let mut keys = keys();
+        assert_eq!(
+            serde_json::to_value(&keys).unwrap(),
+            serde_json::json!({"issuer": "AISSUER", "gateway": "UGATEWAY"}),
+            "an Agent from before the rotation reads the same order"
+        );
+        keys.hub = Some("UHUB".into());
+        let both = authorization(&keys);
+        assert!(both.contains("auth_users: [ UHUB, UGATEWAY ] }"), "{both}");
+        for user in ["UHUB", "UGATEWAY"] {
+            let user = format!("{{ nkey: {user}, allowed_connection_types: [ STANDARD ] }}");
+            assert!(both.contains(&user), "{both}");
+        }
+        keys.gateway = None;
+        let hub = authorization(&keys);
+        assert!(hub.contains("auth_users: [ UHUB ] }"), "{hub}");
+        assert!(!hub.contains("UGATEWAY"), "{hub}");
     }
 
     #[test]

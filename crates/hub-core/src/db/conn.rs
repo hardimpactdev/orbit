@@ -232,16 +232,6 @@ pub async fn release_orphaned_node_ports() -> Result<()> {
     Ok(())
 }
 
-/// Updates the node name on any held transfer port reservations when a node is renamed.
-pub async fn rename_node_ports(old: &str, new: &str) -> Result<()> {
-    sql("UPDATE conn_port_reservations SET node = ?2 WHERE node = ?1")?
-        .bind(old)
-        .bind(new)
-        .statement()
-        .await?;
-    Ok(())
-}
-
 /// The ports the Instance's transfers hold, as `(node, port)`.
 pub async fn held_ports(instance_id: i64) -> Result<Vec<(String, u16)>> {
     sql("SELECT node, port FROM conn_port_reservations WHERE instance_id = ?1 ORDER BY node, port")?

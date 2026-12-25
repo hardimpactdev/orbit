@@ -110,7 +110,8 @@
               "guides/first-project-and-instance",
               "guides/follow-an-operation",
               "guides/adopt-a-github-app",
-              "guides/restore-a-hub"
+              "guides/restore-a-hub",
+              "guides/rename-the-hub-node"
             ]
           },
           {

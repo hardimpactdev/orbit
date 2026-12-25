@@ -214,8 +214,8 @@ pub(crate) fn adopt(args: &[String]) -> anyhow::Result<AdoptOutcome> {
     let seed = zeroize::Zeroizing::new(
         std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?,
     );
-    let keys = nats_auth::Keys::from_seed(&seed)?;
-    let secrets = vec![seed.to_string(), keys.gateway_seed()];
+    let keys = nats_auth::Keys::from_seed(&seed)?.in_phase(db::nats_user::read_stored(&db_path)?);
+    let secrets = vec![seed.to_string(), keys.connect_seed()];
     let effective = EffectiveBroker::resolve(
         &db_path,
         std::env::var("ORBIT_NATS_URL").ok(),

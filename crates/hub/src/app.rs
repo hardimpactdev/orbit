@@ -1237,6 +1237,7 @@ mod tests {
             "DROP TABLE release_publications".to_owned(),
             "DROP TABLE release_artifact_storage".to_owned(),
             "DROP TABLE hub_backup_status".to_owned(),
+            "DROP TABLE hub_nats_user".to_owned(),
             "DROP TABLE hub_broker_handoff".to_owned(),
             "DROP TABLE hub_broker_settings".to_owned(),
             "DROP INDEX node_roles_single_nats".to_owned(),
