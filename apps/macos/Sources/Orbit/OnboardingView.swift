@@ -4,7 +4,7 @@ import SwiftUI
 enum SetupStep: Int {
     case join = 0
     case check = 1
-    case allow = 2
+    case enroll = 2
     case done = 3
 }
 
@@ -22,8 +22,8 @@ struct OnboardingView: View {
 
     private var visibleSteps: [(SetupStep, String)] {
         needsJoin
-            ? [(.join, "Join"), (.check, "Check"), (.allow, "Allow")]
-            : [(.check, "Check"), (.allow, "Allow")]
+            ? [(.join, "Join"), (.check, "Check"), (.enroll, "Enroll")]
+            : [(.check, "Check"), (.enroll, "Enroll")]
     }
 
     var body: some View {
@@ -84,8 +84,8 @@ struct OnboardingView: View {
                     joinBody
                 case .check:
                     checkBody
-                case .allow:
-                    allowBody
+                case .enroll:
+                    enrollBody
                 case .done:
                     doneBody
                 }
@@ -211,13 +211,13 @@ struct OnboardingView: View {
         }
     }
 
-    private var allowBody: some View {
+    private var enrollBody: some View {
         VStack(spacing: 8) {
             hero(
                 icon: .lock,
                 iconColor: .orbitSecondary,
-                title: "Allow Orbit to run in the background",
-                detail: "Orbit Agent runs before you log in, so Orbit can keep this Mac up to date. macOS asks you to allow it in System Settings."
+                title: "Enroll this Mac",
+                detail: "Orbit Agent runs before you log in, so Orbit can keep this Mac up to date."
             )
             if let actionError {
                 Text(actionError)
@@ -267,7 +267,7 @@ struct OnboardingView: View {
             importedFile == nil ? "Waiting for gateway.orbit…" : ""
         case .check:
             state.gatewayReachable == true ? "Connected to gateway.orbit" : "Checking gateway.orbit…"
-        case .allow, .done:
+        case .enroll, .done:
             ""
         }
     }
@@ -312,7 +312,7 @@ struct OnboardingView: View {
         case .check:
             if state.whoami != nil {
                 primaryButton("Continue") {
-                    withAnimation(Kit.Motion.base) { step = .allow }
+                    withAnimation(Kit.Motion.base) { step = .enroll }
                 }
             } else {
                 secondaryButton(busy ? "Checking…" : "Try Again", disabled: busy) {
@@ -320,16 +320,16 @@ struct OnboardingView: View {
                 }
             }
 
-        case .allow:
+        case .enroll:
             secondaryButton("Back", disabled: busy) {
                 withAnimation(Kit.Motion.base) { step = .check }
             }
-            primaryButton("Allow", disabled: busy) {
+            primaryButton("Enroll", disabled: busy) {
                 Task {
                     busy = true
                     defer { busy = false }
                     do {
-                        try await state.enrollAndStartDaemon()
+                        try await state.enroll()
                         actionError = nil
                         withAnimation(Kit.Motion.base) { step = .done }
                     } catch {

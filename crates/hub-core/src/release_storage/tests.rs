@@ -1231,7 +1231,7 @@ fn write_retained_dir(
     let receipt = SignReceipt::Binary(BinarySignReceipt {
         binary: ApprovedBinary::DarwinTechnician.into(),
         binary_name: "orbit-agent".into(),
-        identifier: "dev.hardimpact.orbit-agent".into(),
+        identifier: "dev.hardimpact.orbit.agent".into(),
         team_id: TRUSTED_TEAM_ID.into(),
         source_commit: source_commit.into(),
         binary_sha256: Sha256Hex::parse(&bin_sha).expect("bin sha"),

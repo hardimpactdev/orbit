@@ -7944,7 +7944,7 @@ mod tests {
   <key>CFBundleDisplayName</key>
   <string>Orbit</string>
   <key>CFBundleExecutable</key>
-  <string>OrbitApp</string>
+  <string>Orbit</string>
 {icon_block}  <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -7997,7 +7997,7 @@ mod tests {
             )
             .unwrap();
 
-            zip.start_file("Orbit.app/Contents/MacOS/OrbitApp", exec_opts)
+            zip.start_file("Orbit.app/Contents/MacOS/Orbit", exec_opts)
                 .unwrap();
             zip.write_all(format!("#!/bin/sh\necho orbit-{commit}\n").as_bytes())
                 .unwrap();
@@ -8093,8 +8093,8 @@ mod tests {
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
         verifier.running.store(true, Ordering::SeqCst);
 
-        // 1. Fresh install of Orbit.app (v1) reports running_relaunch_needed (pgrep -x OrbitApp).
-        assert_eq!(ApprovedMacApp::Orbit.executable_name(), "OrbitApp");
+        // 1. Fresh install of Orbit.app (v1) reports running_relaunch_needed (pgrep -x Orbit).
+        assert_eq!(ApprovedMacApp::Orbit.executable_name(), "Orbit");
         let order_v1 = make_orbit_order(
             "0.1.0",
             COMMIT_V1,
@@ -8119,7 +8119,7 @@ mod tests {
         assert!(receipt_v1.running_relaunch_needed);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-        assert!(live_app.join("Contents/MacOS/OrbitApp").is_file());
+        assert!(live_app.join("Contents/MacOS/Orbit").is_file());
         assert_eq!(
             fs::read(live_app.join("Contents/Resources/Orbit.icns")).unwrap(),
             b"icns-orbit-v1"

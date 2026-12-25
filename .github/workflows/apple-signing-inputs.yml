@@ -1048,7 +1048,7 @@ jobs:
               plist = plistlib.loads(zf.read("Orbit Agent.app/Contents/Info.plist"))
               version = plist.get("CFBundleShortVersionString")
               if (
-                  plist.get("CFBundleIdentifier") != "dev.hardimpact.orbit-agent"
+                  plist.get("CFBundleIdentifier") != "dev.hardimpact.orbit.agent"
                   or plist.get("CFBundleName") != "Orbit Agent"
                   or plist.get("CFBundleDisplayName") != "Orbit Agent"
                   or plist.get("CFBundleExecutable") != "orbit-agent"
@@ -1276,7 +1276,7 @@ jobs:
               plist = plistlib.loads(zf.read("Orbit Agent.app/Contents/Info.plist"))
               version = plist.get("CFBundleShortVersionString")
               if (
-                  plist.get("CFBundleIdentifier") != "dev.hardimpact.orbit-agent"
+                  plist.get("CFBundleIdentifier") != "dev.hardimpact.orbit.agent"
                   or plist.get("CFBundleName") != "Orbit Agent"
                   or plist.get("CFBundleDisplayName") != "Orbit Agent"
                   or plist.get("CFBundleExecutable") != "orbit-agent"

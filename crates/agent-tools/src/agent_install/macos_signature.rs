@@ -978,7 +978,7 @@ pub(super) mod test_support {
     pub(super) fn valid_details(binary: &Path) -> String {
         format!(
             "Executable={}\n\
-Identifier=dev.hardimpact.orbit-agent\n\
+Identifier=dev.hardimpact.orbit.agent\n\
 Format=Mach-O thin (arm64)\n\
 CodeDirectory v=20500 size=4096 flags=0x10000(runtime) hashes=120+2 location=embedded\n\
 Signature size=9028\n\
@@ -1249,7 +1249,7 @@ mod tests {
     fn adhoc_signature_is_rejected_even_in_detail_and_requirement_parsers() {
         let binary = Path::new("/tmp/orbit-agent");
         let adhoc_details = "Executable=/tmp/orbit-agent\n\
-Identifier=dev.hardimpact.orbit-agent\n\
+Identifier=dev.hardimpact.orbit.agent\n\
 CodeDirectory v=20400 size=420 flags=0x2(adhoc) hashes=7+2 location=embedded\n\
 Signature=adhoc\n\
 TeamIdentifier=not set\n";
@@ -1360,7 +1360,7 @@ TeamIdentifier=not set\n";
         let expected_id = ApprovedBinary::DarwinTechnician.identifiers();
 
         let wrong_id = base.replace(
-            "Identifier=dev.hardimpact.orbit-agent",
+            "Identifier=dev.hardimpact.orbit.agent",
             "Identifier=dev.hardimpact.other-agent",
         );
         let err = verify_signature_details(&wrong_id, expected_id, TEST_TEAM_ID).unwrap_err();
@@ -1368,7 +1368,7 @@ TeamIdentifier=not set\n";
         assert!(err.detail.contains("Identifier"), "{err}");
 
         // Duplicate Identifier lines are refused.
-        let dup_id = format!("{base}Identifier=dev.hardimpact.orbit-agent\n");
+        let dup_id = format!("{base}Identifier=dev.hardimpact.orbit.agent\n");
         assert_eq!(
             verify_signature_details(&dup_id, expected_id, TEST_TEAM_ID)
                 .unwrap_err()
@@ -1380,7 +1380,7 @@ TeamIdentifier=not set\n";
         let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
         let wrong_id_req = format!(
             "designated => {}\n",
-            expected_req.replace("dev.hardimpact.orbit-agent", "orbit-agent")
+            expected_req.replace("dev.hardimpact.orbit.agent", "orbit-agent")
         );
         assert_eq!(
             verify_designated_requirement(&wrong_id_req, &expected_req)
@@ -1391,7 +1391,7 @@ TeamIdentifier=not set\n";
 
         // Default broadened requirement with Mac App Store OR branch is refused.
         let broadened = format!(
-            r#"designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = {TEST_TEAM_ID})"#
+            r#"designated => anchor apple generic and identifier "dev.hardimpact.orbit.agent" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = {TEST_TEAM_ID})"#
         );
         assert_eq!(
             verify_designated_requirement(&broadened, &expected_req)
@@ -1515,7 +1515,7 @@ TeamIdentifier=not set\n";
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit-agent</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit.agent</string>
   <key>CFBundleExecutable</key><string>orbit-agent</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleName</key><string>Orbit Agent</string>
@@ -1530,14 +1530,14 @@ TeamIdentifier=not set\n";
 
     #[test]
     fn technician_requires_one_consistent_approved_identity() {
-        const OLD: &str = "dev.hardimpact.orbit-agent";
-        const NEW: &str = "dev.hardimpact.orbit.agent";
+        const CURRENT: &str = "dev.hardimpact.orbit.agent";
+        const RETAINED: &str = "dev.hardimpact.orbit-agent";
         const UNKNOWN: &str = "synthetic-untrusted-value";
         let binary = Path::new("/tmp/orbit-agent");
         for (id, requirement, valid) in [
-            (NEW, NEW, true),
-            (NEW, OLD, false),
-            (OLD, NEW, false),
+            (RETAINED, RETAINED, true),
+            (RETAINED, CURRENT, false),
+            (CURRENT, RETAINED, false),
             (UNKNOWN, UNKNOWN, false),
         ] {
             let mut runner = valid_runner(binary, "");
@@ -1552,8 +1552,8 @@ TeamIdentifier=not set\n";
                     );
                 }
                 let mut output = runner(args)?;
-                output.stderr = output.stderr.replace(OLD, id);
-                output.stdout = output.stdout.replace(OLD, requirement);
+                output.stderr = output.stderr.replace(CURRENT, id);
+                output.stdout = output.stdout.replace(CURRENT, requirement);
                 Ok(output)
             });
             assert_eq!(result.is_ok(), valid);
@@ -1563,14 +1563,16 @@ TeamIdentifier=not set\n";
         }
 
         for (plist, signed, requirement, valid) in [
-            (NEW, NEW, NEW, true),
-            (NEW, OLD, NEW, false),
-            (OLD, NEW, OLD, false),
-            (NEW, NEW, OLD, false),
+            (RETAINED, RETAINED, RETAINED, true),
+            (RETAINED, CURRENT, RETAINED, false),
+            (CURRENT, RETAINED, CURRENT, false),
+            (RETAINED, RETAINED, CURRENT, false),
             (UNKNOWN, UNKNOWN, UNKNOWN, false),
         ] {
-            let root =
-                make_test_app_bundle(&valid_app_plist("Orbit").replace(OLD, plist), Some(b"icon"));
+            let root = make_test_app_bundle(
+                &valid_app_plist("Orbit").replace(CURRENT, plist),
+                Some(b"icon"),
+            );
             let app = root.join("Orbit Agent.app");
             let mut runner = valid_app_bundle_runner(&app, "");
             let result = verify_app_bundle_with(&app, TEST_TEAM_ID, |args| {
@@ -1584,8 +1586,8 @@ TeamIdentifier=not set\n";
                     );
                 }
                 let mut output = runner(args)?;
-                output.stderr = output.stderr.replace(OLD, signed);
-                output.stdout = output.stdout.replace(OLD, requirement);
+                output.stderr = output.stderr.replace(CURRENT, signed);
+                output.stdout = output.stdout.replace(CURRENT, requirement);
                 Ok(output)
             });
             fs::remove_dir_all(root).unwrap();
@@ -1662,11 +1664,11 @@ TeamIdentifier=not set\n";
         for (label, bad_plist) in [
             (
                 "duplicate bundle id",
-                base.replace("<dict>", "<dict><key>CFBundleIdentifier</key><string>dev.hardimpact.orbit.agent</string>"),
+                base.replace("<dict>", "<dict><key>CFBundleIdentifier</key><string>dev.hardimpact.orbit-agent</string>"),
             ),
             (
                 "wrong bundle id",
-                base.replace("dev.hardimpact.orbit-agent", "dev.hardimpact.other"),
+                base.replace("dev.hardimpact.orbit.agent", "dev.hardimpact.other"),
             ),
             (
                 "wrong display name",

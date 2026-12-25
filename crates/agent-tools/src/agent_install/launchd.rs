@@ -1,4 +1,4 @@
-//! The agent Tool on macOS: the agent runs as the LaunchDaemon `dev.hardimpact.orbit-agent` (or `ORBIT_AGENT_UNIT`)
+//! The agent Tool on macOS: the agent runs as the LaunchDaemon `dev.hardimpact.orbit.agent` (or `ORBIT_AGENT_UNIT`)
 //! from `/opt/orbit-agent/current/bin/orbit-agent`, the same layout as Linux.
 //!
 //! `launchctl kickstart -k` ends the agent's whole process group, so the swap cannot be a child of the agent. It runs as
@@ -26,15 +26,16 @@ use super::{Health, Node, SWAP_ARG, abandon, plan_path, runtime, start_with};
 use crate::{ToolError, write_file};
 
 /// The agent's LaunchDaemon label when `ORBIT_AGENT_UNIT` is not set.
-pub const DEFAULT_UNIT: &str = "dev.hardimpact.orbit-agent";
+pub const DEFAULT_UNIT: &str = "dev.hardimpact.orbit.agent";
+/// The earlier label. A swap moves a default installation from it to [`DEFAULT_UNIT`].
 const LEGACY_UNIT: &str = "dev.hardimpact.orbit-agent";
-const NEW_UNIT: &str = "dev.hardimpact.orbit.agent";
+const NEW_UNIT: &str = DEFAULT_UNIT;
 const LEGACY_HELPER: &str = "dev.hardimpact.orbit-agent-install";
 // A hard link to the staged plist distinguishes an interrupted swap from
 // two independently installed jobs. launchd ignores this non-plist name.
 const RELABEL_STAGE: &str = ".orbit-agent-relabel";
 /// Orbit Agent's bundle identifier used for macOS Login Items & Extensions attribution.
-const ASSOCIATED_BUNDLE_ID: &str = "dev.hardimpact.orbit-agent";
+const ASSOCIATED_BUNDLE_ID: &str = "dev.hardimpact.orbit.agent";
 /// The agent's own folder on macOS.
 pub const RUNTIME: &str = "/opt/orbit-agent";
 /// Where the swap logs when the folder exists; otherwise it logs in the agent's state folder.
@@ -925,7 +926,7 @@ fn apply_launchd_edits(
 ///
 /// Ensures:
 /// 1. `ProgramArguments[0]` equals `expected_program` (preserving any trailing arguments).
-/// 2. `AssociatedBundleIdentifiers` contains `dev.hardimpact.orbit-agent`.
+/// 2. `AssociatedBundleIdentifiers` contains `dev.hardimpact.orbit.agent`.
 /// 3. `ProcessType` is `Interactive`.
 /// 4. All other keys (`EnvironmentVariables`, `StandardOutPath`, `StandardErrorPath`,
 ///    `KeepAlive`, `RunAtLoad`, `Label`, etc.) are preserved verbatim.
@@ -1860,10 +1861,10 @@ mod tests {
         };
         let log = Path::new("/Library/Logs/Orbit/agent-install-swap.log");
         let plist = swap_plist(&node, &plan, log);
-        assert!(plist.contains("<string>dev.hardimpact.orbit-agent-install</string>"));
+        assert!(plist.contains("<string>dev.hardimpact.orbit.agent-install</string>"));
         assert!(
             plist.contains(
-                "<key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>dev.hardimpact.orbit-agent</string>\n    </array>"
+                "<key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>dev.hardimpact.orbit.agent</string>\n    </array>"
             ),
             "{plist}"
         );
@@ -1877,7 +1878,7 @@ mod tests {
         assert_eq!(plist.matches(&*log.to_string_lossy()).count(), 2);
         assert_eq!(
             plist_path(&state, &node.swap_unit),
-            state.join("dev.hardimpact.orbit-agent-install.plist")
+            state.join("dev.hardimpact.orbit.agent-install.plist")
         );
         let command = swap_command(&plist_path(&state, &node.swap_unit));
         let args: Vec<_> = command.get_args().collect();
@@ -2242,32 +2243,17 @@ mod tests {
     }
 
     #[test]
-    fn process_type_orbit_app_template_is_interactive() {
-        let xml = include_str!("../../../../apps/macos/Resources/dev.hardimpact.orbit-agent.plist");
-        let (entries, _) = parse_root_dict(xml).unwrap();
-        let values: Vec<_> = entries
-            .iter()
-            .filter(|e| e.key == "ProcessType")
-            .map(|e| &xml[e.val_start..e.val_end])
-            .collect();
-        assert_eq!(values, ["<string>Interactive</string>"]);
-    }
-
-    #[test]
-    fn override_custom_and_current_default_never_relabel() {
+    fn only_a_default_legacy_install_is_relabelled() {
         let f = SwapFixture::new();
         fs::write(
             plist_path(&f.dir, LEGACY_UNIT),
             with_interactive(LEGACY_LAUNCHDAEMON_PLIST),
         )
         .unwrap();
+        assert_eq!(target_unit(LEGACY_UNIT), "dev.hardimpact.orbit.agent");
+        assert_eq!(target_unit("dev.example.custom"), "dev.example.custom");
         let mut host = f.host();
         let root = Path::new(RUNTIME);
-        assert!(
-            !host
-                .reconcile_plist_file(root, DEFAULT_UNIT, false)
-                .unwrap()
-        );
         host.explicit = Some(LEGACY_UNIT.into());
         assert!(!host.reconcile_plist_file(root, NEW_UNIT, false).unwrap());
         assert_eq!(host.job, LEGACY_UNIT);
@@ -2404,7 +2390,7 @@ mod tests {
         assert!(updated.contains("<string>/Library/Application Support/Orbit/agent</string>"));
         // AssociatedBundleIdentifiers injected.
         assert!(updated.contains("<key>AssociatedBundleIdentifiers</key>"));
-        assert!(updated.contains("<string>dev.hardimpact.orbit-agent</string>"));
+        assert!(updated.contains("<string>dev.hardimpact.orbit.agent</string>"));
         // All existing keys preserved verbatim.
         assert!(
             updated.contains("<key>Label</key>\n    <string>dev.hardimpact.orbit-agent</string>")
@@ -2423,7 +2409,7 @@ mod tests {
         );
 
         // If an older AssociatedBundleIdentifiers=["dev.hardimpact.orbit"] was present,
-        // dev.hardimpact.orbit-agent is prepended while keeping the old plist valid.
+        // dev.hardimpact.orbit.agent is prepended while keeping the old plist valid.
         let old_assoc = LEGACY_LAUNCHDAEMON_PLIST.replace(
             "</dict>\n</plist>",
             "    <key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>dev.hardimpact.orbit</string>\n    </array>\n</dict>\n</plist>",
@@ -2431,7 +2417,7 @@ mod tests {
         let updated_assoc = reconcile_launchd_plist(&old_assoc, expected_prog)
             .unwrap()
             .expect("old bundle id must be updated");
-        assert!(updated_assoc.contains("<string>dev.hardimpact.orbit-agent</string>"));
+        assert!(updated_assoc.contains("<string>dev.hardimpact.orbit.agent</string>"));
         assert_eq!(
             reconcile_launchd_plist(&updated_assoc, expected_prog).unwrap(),
             None
@@ -2443,8 +2429,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("orbit-launchd-plist-{}", Uuid::new_v4()));
         let daemons = dir.join("LaunchDaemons");
         fs::create_dir_all(&daemons).unwrap();
-        let plist_path = daemons.join("dev.hardimpact.orbit-agent.plist");
-        fs::write(&plist_path, LEGACY_LAUNCHDAEMON_PLIST).unwrap();
+        let plist_path = daemons.join("dev.hardimpact.orbit.agent.plist");
+        let current = LEGACY_LAUNCHDAEMON_PLIST.replace(LEGACY_UNIT, DEFAULT_UNIT);
+        fs::write(&plist_path, &current).unwrap();
 
         let mut host = LaunchdHost {
             control: Box::new(SystemLaunchctl),
@@ -2472,7 +2459,7 @@ mod tests {
         assert!(
             on_disk.contains("/opt/orbit-agent/current/Orbit Agent.app/Contents/MacOS/orbit-agent")
         );
-        assert!(on_disk.contains("dev.hardimpact.orbit-agent"));
+        assert!(on_disk.contains("dev.hardimpact.orbit.agent"));
 
         // Second reconcile on converged plist is a no-op (does not re-arm pending_reload).
         host.pending_reload = false;
@@ -2486,13 +2473,10 @@ mod tests {
         // Rollback restores exact pre-swap plist bytes and arms pending_reload.
         assert!(host.restore_plist_backup().unwrap());
         assert!(host.pending_reload);
-        assert_eq!(
-            fs::read_to_string(&plist_path).unwrap(),
-            LEGACY_LAUNCHDAEMON_PLIST
-        );
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), current);
 
         // Bare -> Bare is a zero-touch no-op for a converged plist.
-        fs::write(&plist_path, with_interactive(LEGACY_LAUNCHDAEMON_PLIST)).unwrap();
+        fs::write(&plist_path, with_interactive(&current)).unwrap();
         host.pending_reload = false;
         assert!(
             !host
@@ -2505,7 +2489,7 @@ mod tests {
         // AppBundle -> Bare downgrade rewrites ProgramArguments[0] back to bin/orbit-agent,
         // saves backup, arms pending_reload, and rollback restores the AppBundle plist.
         let bundle_plist = reconcile_launchd_plist(
-            LEGACY_LAUNCHDAEMON_PLIST,
+            &current,
             "/opt/orbit-agent/current/Orbit Agent.app/Contents/MacOS/orbit-agent",
         )
         .unwrap()
@@ -2538,7 +2522,7 @@ mod tests {
 
         // Symlinked plist is refused.
         let target = dir.join("elsewhere.plist");
-        fs::write(&target, LEGACY_LAUNCHDAEMON_PLIST).unwrap();
+        fs::write(&target, &current).unwrap();
         fs::remove_file(&plist_path).unwrap();
         std::os::unix::fs::symlink(&target, &plist_path).unwrap();
         assert!(

@@ -15,7 +15,7 @@ private func offlineClient() -> AgentClient {
     """
     let status = try JSONDecoder().decode(AgentStatus.self, from: Data(json.utf8))
     let client = offlineClient()
-    var effects = DaemonEffects.system(client: client, plistName: OrbitState.daemonPlistName)
+    var effects = DaemonEffects.system(client: client)
     effects.status = { status }
     let state = OrbitState(client: client, daemonEffects: effects, sync: false)
 

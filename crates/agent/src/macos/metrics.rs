@@ -23,7 +23,7 @@ use super::{host, nats::MacContext};
 const FORMULA: &str = "node_exporter";
 const HOMEBREW_LABEL: &str = "homebrew.mxcl.node_exporter";
 const LABEL: &str = "dev.hardimpact.orbit.node-exporter";
-const ASSOCIATED_BUNDLE_ID: &str = "dev.hardimpact.orbit-agent";
+const ASSOCIATED_BUNDLE_ID: &str = "dev.hardimpact.orbit.agent";
 const PLIST: &str = "dev.hardimpact.orbit.node-exporter.plist";
 const STDOUT_LOG: &str = "node-exporter.log";
 const STDERR_LOG: &str = "node-exporter.err.log";
@@ -440,7 +440,7 @@ mod tests {
             system.contains("<key>Label</key><string>dev.hardimpact.orbit.node-exporter</string>")
         );
         assert!(system.contains(
-            "<key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>dev.hardimpact.orbit-agent</string>\n  </array>"
+            "<key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>dev.hardimpact.orbit.agent</string>\n  </array>"
         ));
         assert!(
             system.contains("/some &lt;brew&gt; &amp; &quot;user&apos;s&quot;/bin/node_exporter")
@@ -455,7 +455,7 @@ mod tests {
         let user = plist_contents(&input, binary, Path::new("/state & logs"), None);
         assert!(!user.contains("<key>UserName</key>"));
         assert!(user.contains(
-            "<key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>dev.hardimpact.orbit-agent</string>\n  </array>"
+            "<key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>dev.hardimpact.orbit.agent</string>\n  </array>"
         ));
         assert!(user.contains("/state &amp; logs/node-exporter.err.log"));
     }

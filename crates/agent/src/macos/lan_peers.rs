@@ -1139,7 +1139,7 @@ mod darwin {
                         release: None,
                         copy_description: None,
                     };
-                    let Some(name) = cf_string("dev.hardimpact.orbit-agent.lan-peers") else {
+                    let Some(name) = cf_string("dev.hardimpact.orbit.agent.lan-peers") else {
                         let _ = ready_tx.send(Err("could not allocate CFString name".into()));
                         return;
                     };

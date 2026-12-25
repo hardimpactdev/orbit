@@ -370,7 +370,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(orbit.bundle, ApprovedBundle::Orbit);
     assert_eq!(orbit.bundle_name(), "Orbit.app");
     assert_eq!(orbit.bundle_id(), "dev.hardimpact.orbit");
-    assert_eq!(orbit.executable_name(), "OrbitApp");
+    assert_eq!(orbit.executable_name(), "Orbit");
     assert_eq!(orbit.source_commit_plist_key(), "OrbitAppCommit");
     assert_eq!(orbit.helper_layouts, &[&[][..]]);
     assert!(orbit.allowed_entitlements().is_empty());
@@ -1724,7 +1724,7 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
     assert_eq!(tech.certificate_class, "Developer ID Application");
     assert_eq!(tech.binary, ApprovedBinary::DarwinTechnician);
     assert_eq!(tech.binary_name(), "orbit-agent");
-    assert_eq!(tech.identifier(), "dev.hardimpact.orbit-agent");
+    assert_eq!(tech.identifier(), "dev.hardimpact.orbit.agent");
     assert!(tech.is_release_signing_enabled());
     assert!(BinaryTarget::DarwinTechnician.is_release_signing_enabled());
     tech.verify_requirements()
@@ -1732,7 +1732,7 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
     assert_eq!(
         tech.designated_requirement(TRUSTED_TEAM_ID),
         format!(
-            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}""#
+            r#"anchor apple generic and identifier "dev.hardimpact.orbit.agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}""#
         )
     );
 
@@ -1747,7 +1747,7 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
     assert_eq!(ok.source_commit(), SAMPLE_COMMIT);
     assert_eq!(ok.expected_input_sha256(), &digest);
 
-    let id = "dev.hardimpact.orbit.agent";
+    let id = "dev.hardimpact.orbit-agent";
     assert!(ok.clone().with_identifier("dev.hardimpact.orbit").is_err());
     let artifact = ApprovedArtifact::Binary(ok.with_identifier(id).unwrap());
     let input = InputArchive {
@@ -1842,7 +1842,7 @@ async fn darwin_technician_ephemeral_signing_verifies_receipt_rejects_wrong_form
     assert_eq!(signed.operation.node, SIGNING_HOST);
     assert_eq!(signed.operation.kind, action::MACOS_APP_SIGN);
     assert_eq!(signed.archive, SIGNED_TAR_GZ);
-    assert_eq!(signed.identifier(), "dev.hardimpact.orbit-agent");
+    assert_eq!(signed.identifier(), "dev.hardimpact.orbit.agent");
     assert_eq!(signed.team_id(), TRUSTED_TEAM_ID);
     assert_eq!(signed.sha256(), &sha256_hex(SIGNED_TAR_GZ));
     assert_eq!(signed.bytes(), SIGNED_TAR_GZ.len() as u64);
@@ -1859,7 +1859,7 @@ async fn darwin_technician_ephemeral_signing_verifies_receipt_rejects_wrong_form
     assert_eq!(sent_params["binary"], json!("darwin_technician"));
     assert_eq!(
         sent_params["expected_identifier"],
-        json!("dev.hardimpact.orbit-agent")
+        json!("dev.hardimpact.orbit.agent")
     );
     assert!(sent_params.get("bundle").is_none());
     assert!(sent_params.get("release_version").is_none());
@@ -1930,7 +1930,7 @@ async fn darwin_technician_bad_receipts_and_non_gzip_output_are_rejected_and_cle
         let mut receipt = json!({
             "binary": bin.binary,
             "binary_name": "orbit-agent",
-            "identifier": "dev.hardimpact.orbit-agent",
+            "identifier": "dev.hardimpact.orbit.agent",
             "team_id": TRUSTED_TEAM_ID,
             "source_commit": bin.source_commit,
             "binary_sha256": sha256_hex(SIGNED_AGENT_BIN),
@@ -2532,7 +2532,7 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
         let receipt = SignReceipt::Binary(BinarySignReceipt {
             binary: ApprovedBinary::DarwinTechnician.into(),
             binary_name: "orbit-agent".into(),
-            identifier: "dev.hardimpact.orbit-agent".into(),
+            identifier: "dev.hardimpact.orbit.agent".into(),
             team_id: TRUSTED_TEAM_ID.into(),
             source_commit: SAMPLE_COMMIT.into(),
             binary_sha256: sha256_hex(SIGNED_AGENT_BIN),
@@ -2858,7 +2858,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
     let forged_receipt = SignReceipt::Binary(BinarySignReceipt {
         binary: ApprovedBinary::DarwinTechnician.into(),
         binary_name: "orbit-agent".into(),
-        identifier: "dev.hardimpact.orbit-agent".into(),
+        identifier: "dev.hardimpact.orbit.agent".into(),
         team_id: TRUSTED_TEAM_ID.into(),
         source_commit: SAMPLE_COMMIT.into(),
         binary_sha256: sha256_hex(b"attacker-binary"),
@@ -4065,7 +4065,7 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
     let policy = found.binary_policy().expect("legacy binary policy");
     assert_eq!(policy.binary, ApprovedBinary::DarwinTechnician);
     assert_eq!(policy.binary_name(), "orbit-agent");
-    assert_eq!(policy.identifier(), "dev.hardimpact.orbit-agent");
+    assert_eq!(policy.identifier(), "dev.hardimpact.orbit.agent");
     assert_eq!(policy.certificate_class, APPROVED_CERTIFICATE_CLASS);
     assert_eq!(policy.developer_id_ca_oid, APPROVED_DEVELOPER_ID_CA_OID);
     assert_eq!(
@@ -4214,7 +4214,7 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
             "policy": "darwin-technician",
             "binary": "darwin_technician",
             "binary_name": "orbit-agent",
-            "identifier": "dev.hardimpact.orbit-agent",
+            "identifier": "dev.hardimpact.orbit.agent",
             "team_id": TRUSTED_TEAM_ID,
             "repository": APPROVED_REPOSITORY,
             "source_commit": SAMPLE_COMMIT,

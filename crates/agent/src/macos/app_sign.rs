@@ -10335,7 +10335,7 @@ mod tests {
 
     #[test]
     fn signs_both_agent_forms_under_the_ordered_identity() {
-        let id = "dev.hardimpact.orbit.agent";
+        let id = "dev.hardimpact.orbit-agent";
         let tar = darwin_technician_tar_gz();
         let mut binary = binary_order_json(&tar);
         binary["expected_identifier"] = id.into();
@@ -10832,7 +10832,7 @@ mod tests {
             &FakeObjects::with_input("sign-in-00000009", tar_gz),
             &FakeRunner::with_faults(Faults {
                 override_requirement: Some(
-                    "designated => identifier \"dev.hardimpact.orbit-agent\"\n".into(),
+                    "designated => identifier \"dev.hardimpact.orbit.agent\"\n".into(),
                 ),
                 ..Faults::default()
             }),
@@ -11054,7 +11054,7 @@ mod tests {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit-agent</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit.agent</string>
   <key>CFBundleExecutable</key><string>orbit-agent</string>
   <key>CFBundleIconFile</key><string>Orbit</string>
   <key>CFBundleName</key><string>Orbit Agent</string>
@@ -11135,7 +11135,7 @@ mod tests {
         );
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
         assert_eq!(receipt.bundle, ApprovedBundle::OrbitAgent);
-        assert_eq!(receipt.bundle_id, "dev.hardimpact.orbit-agent");
+        assert_eq!(receipt.bundle_id, "dev.hardimpact.orbit.agent");
         assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert!(receipt.signed_helpers.is_empty());
         assert!(receipt.signed_cef_runtime.is_none());

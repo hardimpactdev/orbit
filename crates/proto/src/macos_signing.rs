@@ -201,10 +201,11 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 32_768;
 pub const ORBIT_AGENT_BINARY_NAME: &str = "orbit-agent";
 
 /// Primary launchd and code-signing identifier for the Darwin Technician.
-pub const ORBIT_AGENT_IDENTIFIER: &str = "dev.hardimpact.orbit-agent";
+pub const ORBIT_AGENT_IDENTIFIER: &str = "dev.hardimpact.orbit.agent";
 
-/// Also accepted for both the standalone Technician and the Orbit Agent bundle.
-const HARMONIZED_AGENT_IDENTIFIER: &str = "dev.hardimpact.orbit.agent";
+/// The earlier identifier of the standalone Technician and the Orbit Agent bundle, still accepted
+/// for upgrades and rollback.
+const RETAINED_AGENT_IDENTIFIER: &str = "dev.hardimpact.orbit-agent";
 
 /// Maximum compressed `tar.gz` size accepted for input or produced for output (256 MiB).
 pub const MAX_BINARY_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -679,7 +680,7 @@ pub enum ApprovedBundle {
     /// `conn_gpui` wire name. `Commander.app` (`com.nckrtl.conn`), its identity before the rename,
     /// stays approved for rollback.
     ConnGpui,
-    /// Orbit Agent Darwin Technician bundle (`Orbit Agent.app`, `dev.hardimpact.orbit-agent`) —
+    /// Orbit Agent Darwin Technician bundle (`Orbit Agent.app`, `dev.hardimpact.orbit.agent`) —
     /// operable `.app` signing target (zero helpers, zero entitlements).
     OrbitAgent,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
@@ -1205,7 +1206,7 @@ impl ApprovedBundle {
                 BundleIdentity {
                     bundle: Self::OrbitAgent,
                     names: &["Orbit Agent.app"],
-                    identifier: HARMONIZED_AGENT_IDENTIFIER,
+                    identifier: RETAINED_AGENT_IDENTIFIER,
                     executable: ORBIT_AGENT_BINARY_NAME,
                     executable_path: "Contents/MacOS/orbit-agent",
                 },
@@ -1215,15 +1216,15 @@ impl ApprovedBundle {
                     bundle: Self::Orbit,
                     names: &["Orbit.app"],
                     identifier: "dev.hardimpact.orbit",
-                    executable: "OrbitApp",
-                    executable_path: "Contents/MacOS/OrbitApp",
+                    executable: "Orbit",
+                    executable_path: "Contents/MacOS/Orbit",
                 },
                 BundleIdentity {
                     bundle: Self::Orbit,
                     names: &["Orbit.app"],
                     identifier: "dev.hardimpact.orbit",
-                    executable: "Orbit",
-                    executable_path: "Contents/MacOS/Orbit",
+                    executable: "OrbitApp",
+                    executable_path: "Contents/MacOS/OrbitApp",
                 },
             ],
             Self::RemoteControl => &[BundleIdentity {
@@ -1292,13 +1293,14 @@ impl ApprovedBundle {
     }
 
     /// The identifier of a release whose published manifest does not record one. Such manifests
-    /// predate the current identifiers of the desktop app and Station, so for those this is not the
-    /// primary identity.
+    /// predate the current identifiers of the desktop app, Station and Orbit Agent, so for those this
+    /// is not the primary identity.
     #[must_use]
     pub const fn unrecorded_bundle_id(self) -> &'static str {
         match self {
             Self::ConnGpui => RETAINED_COMMANDER_IDENTIFIER,
             Self::Station => RETAINED_STATION_IDENTIFIER,
+            Self::OrbitAgent => RETAINED_AGENT_IDENTIFIER,
             _ => self.bundle_id(),
         }
     }
@@ -1531,7 +1533,7 @@ impl ApprovedBundle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBinary {
-    /// Darwin Technician standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit-agent`).
+    /// Darwin Technician standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit.agent`).
     DarwinTechnician,
 }
 
@@ -1568,7 +1570,7 @@ impl ApprovedBinary {
     #[must_use]
     pub const fn identifiers(self) -> &'static [&'static str] {
         match self {
-            Self::DarwinTechnician => &[ORBIT_AGENT_IDENTIFIER, HARMONIZED_AGENT_IDENTIFIER],
+            Self::DarwinTechnician => &[ORBIT_AGENT_IDENTIFIER, RETAINED_AGENT_IDENTIFIER],
         }
     }
 
@@ -3327,9 +3329,14 @@ mod tests {
             ApprovedBundle::Station.unrecorded_bundle_id(),
             "com.nckrtl.conn-server"
         );
-        for other in [ApprovedBundle::OrbitAgent, ApprovedBundle::Orbit] {
-            assert_eq!(other.unrecorded_bundle_id(), other.bundle_id());
-        }
+        assert_eq!(
+            ApprovedBundle::Orbit.unrecorded_bundle_id(),
+            ApprovedBundle::Orbit.bundle_id()
+        );
+        assert_eq!(
+            ApprovedBundle::OrbitAgent.unrecorded_bundle_id(),
+            "dev.hardimpact.orbit-agent"
+        );
         for other in [
             ApprovedBundle::Station,
             ApprovedBundle::OrbitAgent,
@@ -3342,10 +3349,10 @@ mod tests {
 
         assert_eq!(ApprovedBundle::Orbit.bundle_name(), "Orbit.app");
         assert_eq!(ApprovedBundle::Orbit.bundle_id(), "dev.hardimpact.orbit");
-        assert_eq!(ApprovedBundle::Orbit.executable_name(), "OrbitApp");
+        assert_eq!(ApprovedBundle::Orbit.executable_name(), "Orbit");
         assert_eq!(
             ApprovedBundle::Orbit.main_executable_path(),
-            "Contents/MacOS/OrbitApp"
+            "Contents/MacOS/Orbit"
         );
         assert_eq!(
             ApprovedBundle::Orbit.source_commit_plist_key(),
@@ -4273,12 +4280,12 @@ mod tests {
         );
         assert_eq!(
             ApprovedBinary::DarwinTechnician.identifier(),
-            "dev.hardimpact.orbit-agent"
+            "dev.hardimpact.orbit.agent"
         );
         assert!(ApprovedBinary::DarwinTechnician.is_release_signing_enabled());
         assert_eq!(
             ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID),
-            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
+            r#"anchor apple generic and identifier "dev.hardimpact.orbit.agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
     }
 
@@ -4368,7 +4375,7 @@ mod tests {
         assert_eq!(wire["binary"], json!("darwin_technician"));
         assert_eq!(
             wire["expected_identifier"],
-            json!("dev.hardimpact.orbit-agent")
+            json!("dev.hardimpact.orbit.agent")
         );
         assert!(wire.get("bundle").is_none());
         assert!(wire.get("chromium").is_none());
@@ -4542,21 +4549,21 @@ mod tests {
         receipt
             .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("valid binary receipt");
-        let harmonized = BinarySignOrder {
-            expected_identifier: "dev.hardimpact.orbit.agent".into(),
+        let retained = BinarySignOrder {
+            expected_identifier: "dev.hardimpact.orbit-agent".into(),
             ..order.clone()
         };
-        harmonized.validate().unwrap();
+        retained.validate().unwrap();
         let signed = BinarySignReceipt {
-            identifier: harmonized.expected_identifier.clone(),
+            identifier: retained.expected_identifier.clone(),
             ..receipt.clone()
         };
         signed
-            .validate_against(&harmonized, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+            .validate_against(&retained, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .unwrap();
         assert!(
             receipt
-                .validate_against(&harmonized, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                .validate_against(&retained, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
         assert!(
@@ -4723,7 +4730,7 @@ mod tests {
     fn orbit_agent_bundle_policy_order_and_receipt_match_contract() {
         let bundle = ApprovedBundle::OrbitAgent;
         assert_eq!(bundle.bundle_name(), "Orbit Agent.app");
-        assert_eq!(bundle.bundle_id(), "dev.hardimpact.orbit-agent");
+        assert_eq!(bundle.bundle_id(), "dev.hardimpact.orbit.agent");
         assert_eq!(bundle.executable_name(), "orbit-agent");
         assert_eq!(bundle.main_executable_path(), "Contents/MacOS/orbit-agent");
         assert_eq!(bundle.icon_name(), "Orbit");
@@ -4744,7 +4751,7 @@ mod tests {
         assert!(bundle.is_release_signing_enabled());
         assert_eq!(
             bundle.designated_requirement(TEST_TEAM_ID),
-            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
+            r#"anchor apple generic and identifier "dev.hardimpact.orbit.agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
 
         let order = orbit_agent_order();
@@ -4788,21 +4795,21 @@ mod tests {
         receipt
             .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("orbit_agent receipt valid");
-        let harmonized = AppSignOrder {
-            expected_bundle_id: "dev.hardimpact.orbit.agent".into(),
+        let retained = AppSignOrder {
+            expected_bundle_id: "dev.hardimpact.orbit-agent".into(),
             ..order.clone()
         };
-        harmonized.validate().unwrap();
+        retained.validate().unwrap();
         let signed = AppSignReceipt {
-            bundle_id: harmonized.expected_bundle_id.clone(),
+            bundle_id: retained.expected_bundle_id.clone(),
             ..receipt.clone()
         };
         signed
-            .validate_against(&harmonized, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+            .validate_against(&retained, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .unwrap();
         assert!(
             receipt
-                .validate_against(&harmonized, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                .validate_against(&retained, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
         assert!(
