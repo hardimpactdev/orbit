@@ -717,15 +717,30 @@ mod tests {
         let broker = params(&["nats"]).await.unwrap();
         assert_eq!(broker["listen"], "10.44.0.9:4222");
         assert_eq!(
-            broker["authorization"]["gateway"],
-            state.nats_keys.authorization().gateway
+            broker["authorization"],
+            json!({"issuer": state.nats_keys.authorization().issuer, "gateway": state.nats_keys.legacy_user()})
+        );
+        // Once the rotation admits the new user, a converge carries both to the broker, whatever this Hub started with.
+        db::nats_user::set(db::nats_user::Phase::Admitted)
+            .await
+            .unwrap();
+        let both = params(&["nats"]).await.unwrap();
+        assert_eq!(
+            both["authorization"]["gateway"],
+            state.nats_keys.legacy_user()
+        );
+        assert!(
+            both["authorization"]["hub"]
+                .as_str()
+                .unwrap()
+                .starts_with('U')
         );
         assert_eq!(
             broker["server"]["version"],
             orbit_proto::nats::NATS_SERVER_VERSION
         );
         assert_eq!(broker["websocket"], Value::Null);
-        assert!(!broker.to_string().contains(&state.nats_keys.gateway_seed()));
+        assert!(!broker.to_string().contains(&state.nats_keys.connect_seed()));
     }
 
     /// An app-dev converge carries each active development Instance's recorded address, so the agent pins a running

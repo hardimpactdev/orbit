@@ -24,6 +24,7 @@ orbit-hub-instances = { path = "../hub-instances" }
 orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
 orbit-proto = { path = "../proto", features = ["macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
+orbit-broker-inspect = { path = "../broker-inspect" }
 orbit-redact = { path = "../redact" }
 orbit-hub-shared-operations.workspace = true
 orbit-hub-operations.workspace = true

@@ -129,32 +129,125 @@ pub async fn has_running_operation(node: &str) -> Result<bool> {
     )
 }
 
-/// Renames a node in the caller's transaction: the node itself, every column whose foreign key names `nodes`, and the
-/// node of its Operations. The foreign keys are checked when the transaction commits, so the order of the updates does
-/// not matter. The columns come from the schema, so a table added later follows without a change here.
+/// The tables that keep what a node did after the node is gone. Each has an `id` and names the node in `node`.
+const HISTORY: [&str; 2] = ["operations", "upcloud_changes"];
+
+/// Every column outside `nodes` that names a node, as `(table, column)`: each one whose foreign key leads to
+/// `nodes.name`, also through another table's key, and each one called `node` or `*_node`, because placements such as
+/// the metrics stack's declare no key. `private_dns_records.requester` is the node an imported answer is for. The activity log is history and keeps the names it recorded. The columns come
+/// from the schema, so a table added later follows without a change here.
+async fn naming_columns() -> Result<Vec<(String, String)>> {
+    sql("WITH RECURSIVE
+           keys (tbl, col, parent, target) AS (
+             SELECT m.name, p.\"from\", p.\"table\", p.\"to\"
+             FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) p WHERE m.type = 'table'),
+           named (tbl, col) AS (
+             VALUES ('nodes', 'name')
+             UNION
+             SELECT keys.tbl, keys.col FROM keys JOIN named ON keys.parent = named.tbl AND keys.target = named.col)
+         SELECT tbl, col FROM named WHERE tbl <> 'nodes'
+         UNION
+         SELECT m.name, c.name FROM sqlite_master m JOIN pragma_table_info(m.name) c
+         WHERE m.type = 'table' AND m.name <> 'activities' AND (c.name = 'node' OR c.name LIKE '%\\_node' ESCAPE '\\'
+                OR (m.name = 'private_dns_records' AND c.name = 'requester'))
+         ORDER BY 1, 2")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
+/// `column` or `table` as an SQL identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The history tables this database has: an extension may have made none.
+async fn history_tables() -> Result<Vec<&'static str>> {
+    let columns = naming_columns().await?;
+    Ok(HISTORY
+        .into_iter()
+        .filter(|table| columns.iter().any(|(name, _)| name == table))
+        .collect())
+}
+
+/// Calls `keep` with the table and `id` of every record in the node history of `name`.
+pub(crate) async fn history_of(
+    name: &str,
+    keep: impl AsyncFn(&str, &str) -> Result<()>,
+) -> Result<()> {
+    for table in history_tables().await? {
+        let ids = laravel::db::default_connection()?
+            .query(AssertSqlSafe(format!(
+                "SELECT CAST(id AS TEXT) FROM {table} WHERE node = ?1"
+            )))
+            .bind(name)
+            .select()
+            .await?;
+        for id in &ids {
+            keep(table, &id.try_get::<String>(0)?).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives the records `hub_rename_history` lists back to the former node `name`.
+pub(crate) async fn restore_history(name: &str) -> Result<()> {
+    for table in history_tables().await? {
+        laravel::db::default_connection()?
+            .query(AssertSqlSafe(format!(
+                "UPDATE {table} SET node = ?1 WHERE CAST(id AS TEXT) IN
+                     (SELECT record FROM hub_rename_history WHERE source = '{table}')"
+            )))
+            .bind(name)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+/// The tables that hold a record of the node `name`, whether or not `nodes` has it, other than history.
+pub async fn tables_naming(name: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for (table, column) in naming_columns().await? {
+        if HISTORY.contains(&table.as_str()) || found.contains(&table) {
+            continue;
+        }
+        let statement = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE {} = ?1)",
+            quoted(&table),
+            quoted(&column)
+        );
+        if laravel::db::default_connection()?
+            .query(AssertSqlSafe(statement))
+            .bind(name)
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false)
+        {
+            found.push(table);
+        }
+    }
+    Ok(found)
+}
+
+/// Renames a node in the caller's transaction: the node itself and every column that names it ([`naming_columns`]),
+/// such as its roles, grants, Operations and, when it is the WireGuard hub, `vpn.hub_node`. The foreign keys are checked
+/// when the transaction commits, so the order of the updates does not matter.
 pub async fn rename(old: &str, new: &str) -> Result<()> {
     sql("PRAGMA defer_foreign_keys = ON")?.statement().await?;
-    let references = sql(
-        "SELECT m.name, p.\"from\" FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) p
-         WHERE m.type = 'table' AND p.\"table\" = 'nodes' ORDER BY m.name",
-    )?
-    .select()
-    .await?;
+    let references = naming_columns().await?;
     realtime::deleted(Record::Node(old)).await?;
     sql("UPDATE nodes SET name = ?2 WHERE name = ?1")?
         .bind(old)
         .bind(new)
         .statement()
         .await?;
-    for r in &references {
-        let (table, column): (String, String) = (r.try_get(0)?, r.try_get(1)?);
+    for (table, column) in &references {
         // Both names come from the schema; quoting keeps them identifiers.
-        let statement = format!(
-            "UPDATE \"{}\" SET \"{}\" = ?2 WHERE \"{}\" = ?1",
-            table.replace('"', "\"\""),
-            column.replace('"', "\"\""),
-            column.replace('"', "\"\"")
-        );
+        let (table, column) = (quoted(table), quoted(column));
+        let statement = format!("UPDATE {table} SET {column} = ?2 WHERE {column} = ?1");
         laravel::db::default_connection()?
             .query(AssertSqlSafe(statement))
             .bind(old)
@@ -162,12 +255,6 @@ pub async fn rename(old: &str, new: &str) -> Result<()> {
             .statement()
             .await?;
     }
-    sql("UPDATE operations SET node = ?2 WHERE node = ?1")?
-        .bind(old)
-        .bind(new)
-        .statement()
-        .await?;
-    super::conn::rename_node_ports(old, new).await?;
     // Clients hear of the node under its new name and of each record that moved with it.
     realtime::updated(Record::Node(new)).await?;
     for (query, record) in [
@@ -183,11 +270,6 @@ pub async fn rename(old: &str, new: &str) -> Result<()> {
             realtime::updated(record(r.try_get(0)?)).await?;
         }
     }
-    sql("UPDATE vpn SET hub_node = ?2 WHERE hub_node = ?1")?
-        .bind(old)
-        .bind(new)
-        .statement()
-        .await?;
     for id in super::clusters::referencing_node(new).await? {
         super::clusters::touch(id, chrono::Utc::now()).await?;
         if let Some(cluster) = super::clusters::get(id).await? {

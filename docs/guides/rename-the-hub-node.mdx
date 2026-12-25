@@ -1,0 +1,88 @@
+---
+title: "Rename the Hub's node"
+description: "Move the Hub's serving node from the name gateway to hub and give the Hub its new NATS user with orbit-hub hub-rename, check the result, and roll back or confirm."
+---
+
+`orbit-hub hub-rename` gives the Hub's serving node the name `hub` when it is called `gateway`, and moves the Hub's NATS user from `orbit-nats-user:gateway` to `orbit-nats-user:hub`. Agents and the message bus know the Hub by both, so [`node:update`](/api/node/update) refuses the rename with `node.rename_managed` and you run this command on the Hub's host instead.
+
+The node keeps its roles, grants, address, keys and records. A serving node with any other name keeps that name, and only the NATS user changes.
+
+<div className="flow-at" data-chart="gateway/hub-rename"></div>
+
+## Before you start
+
+- Every node runs an Agent from the same release as the Hub, and the Hub is not in the middle of a release.
+- No node, Route, VPN peer or private DNS record is called `hub`. The command names whatever holds it.
+- Another node is the WireGuard hub. The command never changes the `vpn` role or its settings, and both name their node, so it refuses a serving node that holds the role. [Move `vpn`](/api/node/role-relocate) to another node first.
+- You can afford two short restarts of the NATS broker and one of the Hub. Agents reconnect on their own, and running Instances and sites are not affected.
+- You are root on the Hub's host. Run each step with the Hub's own binary and environment, for example:
+
+```bash
+systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/orbit/hub.env \
+  /opt/orbit-hub/current/bin/orbit-hub hub-rename check
+```
+
+`systemd-run` keeps a step running when your terminal disconnects.
+
+<Steps>
+  <Step title="Check the host" titleSize="h2">
+    `hub-rename check` reads everything that can stop the move and changes nothing. It ends with the step to run next.
+  </Step>
+
+  <Step title="Let the broker admit both users" titleSize="h2">
+    `hub-rename prepare` adds the new NATS user beside the current one. When the Hub's host runs the broker, the command checks the new configuration, restarts the broker and asks it whether it admits both users. A broker that does not start on it goes back to its previous configuration.
+
+    When another node holds the `nats` role, `prepare` tells you to converge that role in full, which restarts its broker:
+
+    ```bash
+    curl -X POST https://hub.orbit/api/v1/nodes/<nats-node>/converge \
+      -H 'Content-Type: application/json' -d '{"roles": ["nats"], "full": true}'
+    ```
+  </Step>
+
+  <Step title="Move the Hub" titleSize="h2">
+    `hub-rename start` makes the change. It refuses while the broker does not admit the new user. Then it:
+
+    1. Reserves the name `hub` and admits no more Operations that involve the node. If one is still queued or running, or the Agent has unfinished orders, the command stops here and lifts both.
+    2. Stops the Hub, copies the database to `hub-rename/` beside it, and verifies the copy.
+    3. Renames the node and its role in one transaction, and sets `ORBIT_SERVING_NODE` and the Agent's `ORBIT_NODE`.
+    4. Starts the Hub with the new NATS user, restarts the node's Agent, and waits until the Agent is connected as `hub`. Only then does the Hub admit Operations on the node again.
+
+    When any of this fails, the command gives everything its former name, starts the Hub and the Agent again, and reports why. Until then, an Operation that involves the node answers `409 hub_rename.in_progress`.
+  </Step>
+
+  <Step title="Check the fleet" titleSize="h2">
+    Converge the node `hub` so its Agent records the role under its new name. Then check that [`node:list`](/api/node/list) shows every node online and that `hub.orbit` answers.
+
+    Until you confirm, `hub-rename rollback` returns the node, its role and the NATS user to what they were. It keeps everything the Hub recorded since, and refuses while an Operation that involves the node is open or its Agent works on an order. When only the cleanup afterwards fails, run it again: the Hub and the Agent keep running. No other node can take the name `gateway` in the meantime (`409 node.name_reserved`). Do not deploy or roll back a Hub release in between.
+  </Step>
+
+  <Step title="Confirm" titleSize="h2">
+    `hub-rename confirm` retires `orbit-nats-user:gateway`, once no connection uses it, and deletes what the broker kept under the name `gateway`. The broker restarts once more, and the command is done when the running broker refuses that user. When another node holds the `nats` role, the first run ends with `hub_rename.retirement_pending`: converge that role in full again, as for `prepare`, and run `confirm` once more.
+
+    <Warning>There is no way back once `confirm` begins. A Hub release from before this command connects as the retired user, so the Hub cannot roll back to one.</Warning>
+
+    The database copy stays in `hub-rename/`. It holds the same secrets as the database, so delete it when you no longer need it.
+  </Step>
+</Steps>
+
+## Errors
+
+Each refusal starts with one of these codes and changes nothing, unless the table says otherwise.
+
+| Code | Meaning |
+| --- | --- |
+| `hub_rename.name_taken` | Something listed in the message already uses the name, or another node holds the Hub's role. |
+| `hub_rename.vpn_hub` | The serving node is also the WireGuard hub. |
+| `hub_rename.operations_open` | The listed Operations involve the node, move a role, or release the Hub. |
+| `hub_rename.orders_open` | The Agent has not finished every order it was sent. |
+| `hub_rename.broker_moving` | The `nats` role is moving to another node. |
+| `hub_rename.not_prepared`, `hub_rename.nats_not_admitted` | The broker does not admit the new NATS user yet. |
+| `hub_rename.broker_failed` | The broker did not take its new configuration. Run the same step again. |
+| `hub_rename.retirement_pending` | The running broker still admits the former user. Converge the `nats` role in full, then run `confirm` again. |
+| `hub_rename.other_host`, `hub_rename.other_build`, `hub_rename.no_agent`, `hub_rename.no_environment_file`, `hub_rename.no_serving_node` | This is not the Hub's host, binary or environment, or the Agent's or Hub's environment file does not name the node. |
+| `hub_rename.snapshot_failed` | The database copy could not be made or verified. `start` puts everything back. |
+| `hub_rename.rolled_back` | `start` failed and the Hub serves under its former name again. |
+| `hub_rename.rollback_failed`, `hub_rename.interrupted` | A move stopped halfway. Run `hub-rename rollback`, which works from any point once no Operation on the node is open. |
+| `hub_rename.former_user_connected` | The listed connections still use the former NATS user. |
+| `hub_rename.started`, `hub_rename.not_started`, `hub_rename.confirming`, `hub_rename.confirmed`, `hub_rename.rotated` | The step does not fit how far the move is. |
