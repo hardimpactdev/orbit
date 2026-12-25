@@ -61,6 +61,7 @@ case "$cmd" in
     open -n "$APP_PATH" \
       --env CONN_GPUI_WINDOW=20,41,1440,900 \
       --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
+      --env CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}" \
       --env CONN_GPUI_CONTROL_STATE_DIR="$DEV/state" \
       --env CONN_GPUI_ORBIT_SYNC=0 \
       --env CONN_GPUI_THEME="$THEME" \

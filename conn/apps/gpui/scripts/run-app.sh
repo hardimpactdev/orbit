@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Builds conn-app with the automation hook and runs it against the disposable dev server
 # (scripts/dev-server.sh). Writes the app PID to $DEV/app.pid; stop with `scripts/run-app.sh stop`.
+# The app keeps its drafts and session in $DEV/config, apart from an installed Conn that runs beside
+# it; CONN_GPUI_CONFIG_DIR names another folder.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV="${CONN_GPUI_DEV:-/tmp/conn-gpui-dev}"
 PORT="${CONN_GPUI_PORT:-3891}"
+source "$ROOT/scripts/automation-app.sh"
 if [[ "${1:-}" == "stop" ]]; then
-  if [[ -f "$DEV/app.pid" ]] && kill -0 "$(cat "$DEV/app.pid")" 2>/dev/null; then
-    kill "$(cat "$DEV/app.pid")"; echo "stopped app $(cat "$DEV/app.pid")"
-  fi
-  rm -f "$DEV/app.pid"; exit 0
+  stop_app
+  exit 0
 fi
 "$ROOT/scripts/dev-server.sh" start >/dev/null
 BIN_SERVER="$ROOT/target-conn-server/release/conn-server"
@@ -25,21 +26,16 @@ if [[ "${1:-}" == "--applications" || "${CONN_INSTALL_APPLICATIONS:-0}" == "1" ]
   BUNDLE_ARGS+=(--install)
 fi
 APP_PATH="$("$ROOT/scripts/bundle-app.sh" "${BUNDLE_ARGS[@]}" | tail -n 1)"
-rm -f "$DEV/automation-port"
+rm -f "$DEV/automation-port" "$DEV/app.pid" "$DEV/app.process"
 open -n "$APP_PATH" \
   --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
+  --env CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}" \
   --env CONN_GPUI_CONTROL_STATE_DIR="${CONN_GPUI_CONTROL_STATE_DIR:-$DEV/state}" \
   --env CONN_GPUI_ORBIT_SYNC="${CONN_GPUI_ORBIT_SYNC:-0}" \
   --env CONN_GPUI_THEME="${CONN_GPUI_THEME:-dark-mono}" \
   --env CONN_GPUI_BROWSER_URL="${CONN_GPUI_BROWSER_URL:-}" \
   --stdout "$DEV/app.log" --stderr "$DEV/app.log"
-for _ in $(seq 1 100); do [[ -s "$DEV/automation-port" ]] && break; sleep 0.1; done
-AUTO_PORT="$(cat "$DEV/automation-port" 2>/dev/null || true)"
-if [[ -n "$AUTO_PORT" ]]; then
-  lsof -nP -ti "TCP:127.0.0.1:$AUTO_PORT" -sTCP:LISTEN | head -1 > "$DEV/app.pid"
-else
-  pgrep -x conn | tail -1 > "$DEV/app.pid"
-fi
+record_app "$APP_PATH"
 # The app has no direct-connect env var: connect the window through the automation hook.
 "$ROOT/scripts/connect-dev-server.sh" "$DEV/automation-port" "http://127.0.0.1:$PORT" "$DEV/bearer"
-echo "app pid $(cat "$DEV/app.pid"), automation port $AUTO_PORT"
+echo "app pid $(cat "$DEV/app.pid"), automation port $(cat "$DEV/automation-port")"

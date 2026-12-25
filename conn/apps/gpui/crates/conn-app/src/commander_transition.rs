@@ -14,11 +14,16 @@
 //!   that stays (a dialog holds it, say) keeps the state, as for a plain open.
 //! - **A supervised start** ([`WAIT_FLAG`]) waits, without a window, until no other one runs.
 //!
-//! An app with a `CONN_GPUI_CONFIG_DIR` of its own shares nothing and takes no part. The apps from
-//! before the rename cannot learn any of this: one opened after Conn still writes beside it.
+//! An app with a `CONN_GPUI_CONFIG_DIR` of its own has its own drafts and session and takes no part,
+//! with one exception: the release `Conn.app` and `Commander.app` also share the browser profile and
+//! the panel service's socket, which that folder does not move. So a release never starts beside a
+//! running Commander, wherever either keeps its drafts.
 //!
-//! Commander's helpers, which an update restart leaves running, are stopped once Conn owns the
-//! state ([`conn_panel_browser::commander_helpers`]).
+//! The apps from before the rename cannot learn any of this: one opened after Conn still writes
+//! beside it.
+//!
+//! Commander's helpers, which an update restart leaves running, are stopped only once no Commander
+//! runs ([`conn_panel_browser::commander_helpers`]): they hold the pages of one that does.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -66,16 +71,17 @@ pub(crate) enum Step {
 }
 
 /// Returns once this process alone may keep the saved state; ends the process when another app
-/// keeps it. A binary outside the app's bundles, or one with its own config directory, returns at
-/// once.
+/// keeps it. A binary outside the app's bundles, or a development one with its own config directory,
+/// returns at once.
 ///
 /// Call it on a launch that is no handover, before any state is read.
 pub(crate) fn own_the_state() {
     let Some(shared) = default_state_dir() else {
         return;
     };
-    let own = std::env::var_os(CONFIG_DIR);
-    if !update_check::runs_from_the_app() || own.is_some_and(|dir| Path::new(&dir) != shared) {
+    let own_dir = std::env::var_os(CONFIG_DIR).is_some_and(|dir| Path::new(&dir) != shared);
+    let release = conn_web::AppChannel::for_build() == conn_web::AppChannel::Release;
+    if !update_check::runs_from_the_app() || own_dir && !release {
         return;
     }
     let wait = std::env::args().any(|arg| arg == WAIT_FLAG);
@@ -85,9 +91,11 @@ pub(crate) fn own_the_state() {
     let mut me = handover::identity_of(std::process::id()).filter(|_| !wait);
     let mut noted = None;
     loop {
-        let running = siblings(&shared);
-        let owner = match step(&running, me.take(), update_from) {
-            Step::Own => break,
+        let running = siblings(release, |pid| {
+            own_dir || process_has_its_own_state(pid, &shared)
+        });
+        let owner = match open_beside(&running, me.take(), update_from, retire_helpers) {
+            Step::Own => return,
             Step::Quit(apps) => {
                 handover::note(format_args!("update_from pids={:?}", pids(&apps)));
                 let quit = |app: &Sibling| handover::quit_app(app.app.pid);
@@ -110,7 +118,7 @@ pub(crate) fn own_the_state() {
                 "quit it, then open this app again"
             };
             eprintln!(
-                "conn: {} (pid {}) runs and uses the same drafts and session; {then}",
+                "conn: {} (pid {}) runs and uses the same files; {then}",
                 owner.id, owner.app.pid
             );
         }
@@ -129,9 +137,26 @@ pub(crate) fn own_the_state() {
             pass_on_links_and_exit(owner);
         }
     }
+}
+
+fn retire_helpers() {
     conn_panel_browser::commander_helpers::retire(Instant::now() + HELPER_PATIENCE, |line| {
         handover::note(line);
     });
+}
+
+/// [`step`], and `retire_helpers` when it is [`Step::Own`]: only then does no Commander use them.
+fn open_beside(
+    running: &[Sibling],
+    me: Option<Started>,
+    update_from: Option<u32>,
+    retire_helpers: impl FnOnce(),
+) -> Step {
+    let step = step(running, me, update_from);
+    if step == Step::Own {
+        retire_helpers();
+    }
+    step
 }
 
 /// Where the app keeps its state unless [`CONFIG_DIR`] names another folder.
@@ -139,8 +164,9 @@ fn default_state_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/conn-gpui"))
 }
 
-/// The running apps that keep their state in `shared`, this process left out.
-fn siblings(shared: &Path) -> Vec<Sibling> {
+/// The running apps this one may not run beside, this process left out: those that keep their state
+/// in the same files, so not `apart`, and for a `release` every Commander.
+fn siblings(release: bool, apart: impl Fn(u32) -> bool) -> Vec<Sibling> {
     update_check::BUNDLE_IDS
         .into_iter()
         .flat_map(|id| {
@@ -148,8 +174,13 @@ fn siblings(shared: &Path) -> Vec<Sibling> {
                 .into_iter()
                 .map(move |app| Sibling { id, app })
         })
-        .filter(|sibling| !process_has_its_own_state(sibling.app.pid, shared))
+        .filter(|sibling| in_the_way(*sibling, release, &apart))
         .collect()
+}
+
+/// Whether [`siblings`] counts `sibling`.
+fn in_the_way(sibling: Sibling, release: bool, apart: impl Fn(u32) -> bool) -> bool {
+    release && sibling.id == update_check::COMMANDER_BUNDLE.1 || !apart(sibling.app.pid)
 }
 
 /// Whether the process `pid` was started with a [`CONFIG_DIR`] other than `shared`. One whose
@@ -455,6 +486,43 @@ mod tests {
                 "{environment}"
             );
         }
+    }
+
+    /// Conn opened by itself while a Commander with its own config directory runs, whose helper holds
+    /// an open page: a release leaves both alone, and stops the helper once that Commander is gone.
+    #[test]
+    fn a_commander_with_its_own_config_dir_keeps_its_helpers() {
+        let mut helper = Command::new("/bin/sleep").arg("60").spawn().expect("spawn");
+        let helper_id = handover::identity_of(helper.id()).expect("its start time");
+        let stop = || {
+            handover::terminate(helper_id, false);
+        };
+        let shared = Path::new("/Users/a/Library/Application Support/conn-gpui");
+        let apart = |_| names_its_own_state("conn-app CONN_GPUI_CONFIG_DIR=/tmp/x A=b", shared);
+        let running = |running: &[Sibling], release| -> Vec<Sibling> {
+            let counts = |sibling: &Sibling| in_the_way(*sibling, release, apart);
+            running.iter().copied().filter(counts).collect()
+        };
+        let me = Some(Started {
+            pid: 30,
+            start_time: 300,
+        });
+
+        let commander = sibling(COMMANDER, 9, 100);
+        let beside = running(&[commander, sibling(CONN, 10, 110)], true);
+        assert_eq!(beside, [commander], "another app's own drafts are its own");
+        assert_eq!(
+            open_beside(&beside, me, None, stop),
+            Step::Yield(commander),
+            "this launch ends"
+        );
+        assert!(handover::process_matches(helper_id), "the page lives on");
+        // A development build has its own profile and socket, and no use for these helpers.
+        assert_eq!(running(&[commander], false), []);
+
+        assert_eq!(open_beside(&running(&[], true), me, None, stop), Step::Own);
+        let status = helper.wait().expect("wait");
+        assert!(!status.success(), "stopped once Commander is gone");
     }
 
     /// Commander's update click, with a draft it has not saved yet.

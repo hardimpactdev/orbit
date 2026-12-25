@@ -76,6 +76,8 @@ if [[ "$SANDBOX" == "1" ]]; then
   rm -f "$CONN_GPUI_AUTOMATION"
   CONN_DEV_CONNECT_WAIT=6000 "$ROOT/scripts/connect-dev-server.sh" "$CONN_GPUI_AUTOMATION" \
     "http://127.0.0.1:$PORT" "$DEV/bearer" &
+  # Its own drafts and session: with the default ones the app yields to an installed Conn that runs.
+  export CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}"
   export CONN_GPUI_ORBIT_SYNC="${CONN_GPUI_ORBIT_SYNC:-0}"
   export CONN_GPUI_THEME="${CONN_GPUI_THEME:-dark-mono}"
   FEATURES="$FEATURES automation"

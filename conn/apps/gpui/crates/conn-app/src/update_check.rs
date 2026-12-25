@@ -38,7 +38,7 @@ const PLIST_KEY_BUNDLE_VERSION: &str = "CFBundleVersion";
 const CONN_BUNDLE: (&str, &str) = ("Conn.app", "dev.hardimpact.conn");
 
 /// The same before the rename, honored only for the one-time upgrade.
-const COMMANDER_BUNDLE: (&str, &str) = ("Commander.app", "com.nckrtl.conn");
+pub(crate) const COMMANDER_BUNDLE: (&str, &str) = ("Commander.app", "com.nckrtl.conn");
 
 /// `CFBundleIdentifier` of the daily development app (`Conn Dev.app`), and what it was before the
 /// rename, installed as `Conn.app`.

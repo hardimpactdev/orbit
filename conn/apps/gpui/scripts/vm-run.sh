@@ -8,24 +8,17 @@
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEV=/tmp/conn-gpui-dev
+DEV="${CONN_GPUI_DEV:-/tmp/conn-gpui-dev}"
 APP="$ROOT/target/debug/Conn Dev.app"
-
-stop() {
-  if [[ -f "$DEV/app.pid" ]] && kill -0 "$(cat "$DEV/app.pid")" 2>/dev/null; then
-    kill "$(cat "$DEV/app.pid")"
-    sleep 1
-  fi
-  rm -f "$DEV/app.pid"
-}
+source "$ROOT/scripts/automation-app.sh"
 
 if [[ "${1:-}" == "stop" ]]; then
-  stop
+  stop_app
   exit 0
 fi
 
 THEME="${1:-conn-light}"
-stop
+stop_app
 (cd "$ROOT/../.." && cargo build -p conn-browser-panel 2>&1 | tail -1)
 (cd "$ROOT" && cargo build -p conn-app --features automation 2>&1 | tail -1)
 "$ROOT/scripts/bundle-app.sh" debug >/dev/null
@@ -39,10 +32,10 @@ open -n "$APP" ${EXTRA[@]+"${EXTRA[@]}"} \
   --env CONN_GPUI_FRAME_LOG=1 \
   --env CONN_GPUI_WINDOW=20,41,1440,900 \
   --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
+  --env CONN_GPUI_CONFIG_DIR="${CONN_GPUI_CONFIG_DIR:-$DEV/config}" \
   --env CONN_GPUI_THEME="$THEME" \
   --stdout "$DEV/app.log" --stderr "$DEV/app.log"
-for _ in $(seq 1 100); do [[ -s "$DEV/automation-port" ]] && break; sleep 0.1; done
-pgrep -f "Conn Dev.app/Contents/MacOS/conn" | tail -1 > "$DEV/app.pid"
+record_app "$APP"
 # The app has no direct-connect env var: connect the window through the automation hook.
 "$ROOT/scripts/connect-dev-server.sh" "$DEV/automation-port" "http://127.0.0.1:3891" "$DEV/bearer"
 echo "conn-gpui pid $(cat "$DEV/app.pid"), automation port $(cat "$DEV/automation-port" 2>/dev/null)"
