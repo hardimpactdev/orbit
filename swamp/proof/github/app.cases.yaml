@@ -129,7 +129,7 @@ cases:
               path: github/app/install
               body:
                 name: Orbit Proof App
-                gateway_url: "https://gateway.${gateway.domain_suffix}"
+                hub_url: "https://gateway.${gateway.domain_suffix}"
               save:
                 data.url: register_url
               expect:
@@ -184,7 +184,7 @@ cases:
           path: github/app/install
           body:
             name: "-invalid-name-"
-            gateway_url: "https://gateway.${gateway.domain_suffix}"
+            hub_url: "https://gateway.${gateway.domain_suffix}"
           expect:
             status: 422
             code: validation.failed

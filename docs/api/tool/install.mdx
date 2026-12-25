@@ -86,7 +86,7 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 | `409` | `tool.package_protected` | Orbit protects this package on its hosts. |
 | `409` | `tool.constraint_conflict` | The Tool already has another `version_constraint`. |
 | `409` | `tool.state_invalid` | The Tool's removal failed; run [`tool:remove`](/api/tool/remove) again first. |
-| `409` | `gateway.agent_asset_not_ready` | No verified retained signed `darwin-arm64` build is ready for the macOS `agent` Tool commit (`details` gives `platform`, `reason`, and `retryable`). |
+| `409` | `hub.agent_asset_not_ready` | No verified retained signed `darwin-arm64` build is ready for the macOS `agent` Tool commit (`details` gives `platform`, `reason`, and `retryable`). |
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | The body is not a JSON object, or has a missing or unknown field. |
 | `422` | `tool.manager_unsupported` | The Tool Manager cannot write packages on this node. |
@@ -97,8 +97,8 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 | `422` | `tool.repository_invalid` | A `repository` is named for a non-apt Tool. |
 | `422` | `tool.repository_missing` | The node has no repository with this name. |
 | `500` | `internal` | Internal database error. |
-| `502` | `gateway.agent_asset_unavailable` | The Gateway could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
-| `503` | `gateway.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while admitting a macOS `agent` Tool pin. |
+| `502` | `hub.agent_asset_unavailable` | The Gateway could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
+| `503` | `hub.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while admitting a macOS `agent` Tool pin. |
 
 The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored on the Tool. Common codes:
 

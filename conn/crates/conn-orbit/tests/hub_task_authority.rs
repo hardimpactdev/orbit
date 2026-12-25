@@ -101,7 +101,7 @@ fn expected_hub(actions: &[&str], approval: Option<&str>) -> Value {
     json!({
         "power": "awake",
         "setup": "ready",
-        "station": "usable",
+        "conn_server": "usable",
         "available_actions": actions,
         "review_approval_id": approval,
     })
@@ -328,7 +328,7 @@ fn older_task_responses_decode_as_before() {
     let mut no_approval = review_task();
     no_approval["id"] = json!(7340);
     no_approval["hub"] = json!({
-        "power": "awake", "setup": "ready", "station": "usable",
+        "power": "awake", "setup": "ready", "conn_server": "usable",
         "available_actions": ["complete", "cancel"]
     });
     // Simulate the same running task before Hub state existed.

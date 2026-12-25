@@ -160,7 +160,7 @@ async fn registered_routes_export_with_admission_and_idempotency(app: Applicatio
     // The probe is real: an unknown address is refused on an ordinary route and admitted to the health probe.
     let by_name = |name: &str| catalogue.iter().find(|op| op.name == name).unwrap();
     assert_eq!(admission(&app, by_name("node:list")).await, "peer");
-    assert_eq!(admission(&app, by_name("gateway:health")).await, "open");
+    assert_eq!(admission(&app, by_name("hub:health")).await, "open");
 
     routes.sort_by(|a, b| {
         (a["path"].as_str(), a["method"].as_str()).cmp(&(b["path"].as_str(), b["method"].as_str()))

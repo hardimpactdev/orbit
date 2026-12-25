@@ -24,7 +24,7 @@ The MCP tool is `node-role-relocate`. Set `force` to `true`. Give the source Nod
 | `vpn` | The WireGuard hub. The destination becomes the hub at its own WireGuard address, and every managed peer moves to it. The source keeps its `dns` role and resolver. |
 | `dns` | The private DNS server, `orbit-dns.service`, and the zone it answers. Every managed peer resolves private names at the destination. The VPN hub stays where it is. |
 
-Hub (`gateway`) stays on its serving host. A request to relocate `gateway` returns `422 validation.failed`, even with `force: true`, the same refusal as any other role that cannot move. Orbit creates no Operation for it, and Hub keeps its address, grants, DNS, roles, and workloads.
+`hub` stays on its serving host. A request to relocate it returns `422 validation.failed`, even with `force: true`, the same refusal as any other role that cannot move. Orbit creates no Operation for it, and Hub keeps its address, grants, DNS, roles, and workloads.
 
 ## Move ingress
 
@@ -81,7 +81,7 @@ If a server fails to move, the relocation stops there. A server that failed befo
 - A Node that runs no managed Linux Technician, such as an operator Mac or a Conn device, has a WireGuard key and address and so is a hub peer (`vpn.unmanaged_peers_present`). Orbit can't restage its configuration either. Remove its WireGuard key or the Node first.
 - The VPN isn't configured and converged (`vpn.hub_missing`), or the source isn't its one active hub (`vpn.hub_ambiguous`).
 - The source, the destination or a managed peer is offline (`node.offline`, `vpn.peer_unavailable`), or a peer has no WireGuard key or address.
-- A Node runs a different Technician version from the destination (`vpn.technician_incompatible`).
+- A Node runs a different Technician version from the destination (`vpn.agent_incompatible`).
 - Another VPN change is running (`operation.target_busy`).
 - The destination has no WireGuard address in the VPN subnet or no key (`validation.failed`).
 
@@ -125,7 +125,7 @@ The VPN hub, `gateway.orbit`, the serving host and the NATS broker don't change.
 
 ## Track the Operation
 
-Use [`operation:show`](/api/operation/show) with the returned ID. Wait for `poll_after_seconds` between requests. Orbit holds both Nodes through the handoff and resumes an unfinished relocation after a Gateway restart. This includes a `gateway` relocation that Orbit admitted before it stopped accepting new ones: it finishes instead of failing.
+Use [`operation:show`](/api/operation/show) with the returned ID. Wait for `poll_after_seconds` between requests. Orbit holds both Nodes through the handoff and resumes an unfinished relocation after a Gateway restart. This includes a `hub` relocation that Orbit admitted before it stopped accepting new ones: it finishes instead of failing.
 
 If preparation fails, the source stays active and Orbit marks the destination role failed. If source retirement fails after the handoff, the destination continues serving. Check the Operation error before removing the source role.
 
@@ -156,7 +156,7 @@ Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the sam
 | `409` | `vpn.imported_peers_present` | `vpn`: the VPN has imported peers that are not Orbit Nodes. |
 | `409` | `vpn.unmanaged_peers_present` | `vpn`: a Node without a managed Linux Technician, such as an operator device, is a hub peer. |
 | `409` | `vpn.hub_missing`, `vpn.hub_ambiguous`, `vpn.hub_address_mismatch`, `vpn.hub_address_invalid` | `vpn`: the VPN isn't converged, or its settings don't name the source as the one active hub at its address. |
-| `409` | `node.offline`, `vpn.peer_unavailable`, `vpn.technician_incompatible`, `vpn.endpoint_unreachable` | `vpn`: a Node is offline, a peer can't move, a Node runs another Technician version, or peers can't reach the destination's endpoint. |
+| `409` | `node.offline`, `vpn.peer_unavailable`, `vpn.agent_incompatible`, `vpn.endpoint_unreachable` | `vpn`: a Node is offline, a peer can't move, a Node runs another Technician version, or peers can't reach the destination's endpoint. |
 | `409` | `dns.owner_missing`, `dns.owner_ambiguous` | `dns`: the source isn't the one active `dns` Node. |
 | `409` | `dns.override_pinned` | `dns`: a Node's `dns_server_override` names the source's WireGuard address or `lan_ip`. |
 | `409` | `dns.agent_unsupported`, `dns.pin_missing`, `dns.peer_unavailable` | `dns`: a Technician can't run `dns.converge`, Orbit has no verified `orbit-dns` build for the destination, or a managed peer is offline. |
@@ -164,5 +164,5 @@ Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the sam
 | `409` | `node.has_routes` | The source has other Routes that need an active Caddy role. |
 | `422` | `node.role_conflict` | The destination already has a conflicting role or runs the serving Gateway and is taking ingress. |
 | `422` | `operation.kind_unavailable` | One of the Nodes does not run a managed Linux agent. |
-| `422` | `validation.failed` | The role cannot be relocated (such as `gateway`, even with `force: true`), a request field is invalid, the ingress source or destination failed validation, a `database` destination has no private IPv4 address, a `vpn` or `dns` destination has no WireGuard address in the VPN subnet, or a `dns` destination shares an address with the source. See `error.details`. |
+| `422` | `validation.failed` | The role cannot be relocated (such as `hub`, even with `force: true`), a request field is invalid, the ingress source or destination failed validation, a `database` destination has no private IPv4 address, a `vpn` or `dns` destination has no WireGuard address in the VPN subnet, or a `dns` destination shares an address with the source. See `error.details`. |
 | `429` | `instance.task_capacity_reached` | `app-dev`: the destination's `task_slots` can't hold the source's sleeping task copies. |

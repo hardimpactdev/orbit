@@ -4,7 +4,7 @@ sequenceDiagram
   %% command: github:webhook
   %% kind: github.webhook
   %% not built yet: passing on a `pull_request` `closed` without a merge
-  %% internal: task pull request events go to the tasks extension's merge queue (`TaskMergeQueue`, `crates/ext-tasks/src/pulls.rs`), the only consumer of each delivery, for each Project that uses the App for that repository, whether or not the `factory` extension is on
+  %% internal: task pull request events go to the tasks extension's merge queue (`TaskMergeQueue`, `crates/ext-tasks/src/pulls.rs`), the only consumer of each delivery, for each Project that uses the App for that repository
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue

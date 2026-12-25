@@ -12,7 +12,7 @@ The HTTP API (`/api/v1`) and MCP server (`POST /mcp`) identify callers by their 
 
 Access is controlled by node grants (`node:access:add` / `node:access:remove`):
 
-- **Control-plane and Gateway authority**: A node with an active `gateway` role, the Gateway's serving host, or a node with a grant to the Gateway node reaches every node and every route.
+- **Control-plane and Gateway authority**: A node with an active `hub` role, the Gateway's serving host, or a node with a grant to the Gateway node reaches every node and every route.
 - **Scoped grants**: A node without Gateway authority can read top-level collections (`GET /api/v1/nodes`, `instances`, `projects`, `operations`, `processes`, `routes`, `schedules`, `tools`, `firewall-rules`, `database-servers`, `database-connections`) if it holds at least one grant, and can act on a node (`/api/v1/nodes/{node}...`) or an Instance (`/api/v1/instances/{instance}...`) when it holds a grant to that serving node. Changing grants, issuing NATS credentials, assigning or relocating roles, fleet-wide converge, transferring Instances, `POST /mcp`, and all other `/api/v1` routes require Gateway authority.
 - **Browser origin check**: Cross-origin browser requests (`Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin` header that does not match the Gateway's scheme and host) are refused.
 
@@ -155,7 +155,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
-| [`gateway:status`](/api/gateway/status) | `GET /api/v1/gateway/status` | Show Gateway health, uptime, NATS state, database health, and node counts. |
+| [`hub:status`](/api/hub/status) | `GET /api/v1/hub/status` | Show Gateway health, uptime, NATS state, database health, and node counts. |
 | [`realtime:show`](/api/realtime/show) | `GET /api/v1/realtime` | Return the live-events WebSocket URL, NATS subject, and event types. |
 | [`realtime:auth`](/api/realtime/auth) | `POST /api/v1/realtime/auth` | Mint a 15-minute peer-bound scoped NATS WebSocket grant for live events. |
 

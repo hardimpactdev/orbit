@@ -321,7 +321,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
     assert_eq!(grafana.password(), password);
     assert_eq!(
         runs[2].params["sites"][0]["authorization"],
-        json!({"gateway": "10.44.0.7:8080", "path": AUTHORIZE})
+        json!({"hub": "10.44.0.7:8080", "path": AUTHORIZE})
     );
     assert_operations_hold_none_of(&[&password]).await;
 

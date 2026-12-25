@@ -18,7 +18,7 @@ sequenceDiagram
   %% path: main
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
-  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`hub`, `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, `ingress`, or `nats`) and optional per-node `settings` patch
+  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`hub`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, `ingress`, or `nats`) and optional per-node `settings` patch
   Note over GW: Check recorded state<br/>WireGuard peer · role · settings · lock
   %%> Requirements:
   %%> - checks WireGuard peer identity and node access (`403`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
@@ -26,8 +26,8 @@ sequenceDiagram
   %%> - refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` in `settings` while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)
   %%> - refuses protected roles `vpn` and `nats` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`); both can still be given at `node:add`, and `nats` moves only through dedicated broker adoption and relocation (later work)
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
-  %%> - checks singleton ownership (`hub` or `gateway`, `vpn`, `websocket`, `nats` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
-  %%> - `hub` and `gateway` name one role: adding one to the node that holds the other renames it, and is refused (`409 node_role.claim_busy`) while the held name is `pending` or `removing`; a rename that fails, or that a Hub restart interrupts, leaves only the name the node held
+  %%> - checks singleton ownership (`hub`, `vpn`, `websocket`, `nats` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
+  %%> - the Hub's role is `hub` in every request and answer, and `gateway` is refused as unknown (`422 validation.failed`): adding `hub` to a node that recorded it as `gateway` renames the record, and is refused (`409 node_role.claim_busy`) while the held name is `pending` or `removing`; a rename that fails, or that a Hub restart interrupts, leaves only the name the node held
   %%> - claims the node lock and verifies no running node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`) holds the node (`409 operation.target_busy`)
   %%> - returns `500` (`internal`) on a database error
   alt caller refused

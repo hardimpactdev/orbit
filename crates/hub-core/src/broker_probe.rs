@@ -346,7 +346,7 @@ pub fn check_owner(
                 [hub] => Some(hub.clone()),
                 holders => {
                     failures.push(fail(
-                        "owner.no_single_gateway",
+                        "owner.no_single_hub",
                         format!(
                             "a legacy co-located broker runs on the single gateway node, but {} nodes hold gateway",
                             holders.len()

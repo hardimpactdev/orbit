@@ -293,14 +293,10 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/metrics/credentials/reset",
         "metrics.credentials_reset",
     ),
+    endpoint("POST", "/api/v1/hub/releases", crate::gateway_release::KIND),
     endpoint(
         "POST",
-        "/api/v1/gateway/releases",
-        crate::gateway_release::KIND,
-    ),
-    endpoint(
-        "POST",
-        "/api/v1/gateway/releases/{}/rollback",
+        "/api/v1/hub/releases/{}/rollback",
         crate::gateway_release::KIND,
     ),
     // Nodes & roles & converge & Caddy & firewall

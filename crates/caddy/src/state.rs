@@ -155,6 +155,27 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+
+        // A site stored before the rename loads, and is written back under the current name.
+        let site = |member: &str| {
+            serde_json::json!({"sites": {"3": {"id": 3, "domain": "grafana.orbit", "publication": "private",
+                "upstream": "http://127.0.0.1:3000",
+                "authorization": {member: "10.44.0.7:8080", "path": "/api/v1/example/authorize"}}}})
+        };
+        std::fs::write(&path, site("gateway").to_string()).unwrap();
+        let loaded = State::read(&path).unwrap();
+        assert_eq!(
+            loaded.sites[&3].authorization.as_ref().unwrap().hub,
+            "10.44.0.7:8080".parse().unwrap()
+        );
+        loaded.write(&path).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            written["sites"]["3"]["authorization"],
+            site("hub")["sites"]["3"]["authorization"]
+        );
+
         std::fs::write(&path, b"{not json").unwrap();
         assert!(
             State::read(&path)

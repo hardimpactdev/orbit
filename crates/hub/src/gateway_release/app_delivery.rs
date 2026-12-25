@@ -88,10 +88,10 @@ const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const IDEMPOTENCY_CALLER: &str = "gateway";
 
 /// Audit command recorded in `activities` for automatic macOS app deliveries.
-const AUDIT_COMMAND: &str = "gateway:auto-app-delivery:reconcile";
+const AUDIT_COMMAND: &str = "hub:auto-app-delivery:reconcile";
 
 /// Audit path recorded alongside [`AUDIT_COMMAND`].
-const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+const AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 
 /// Approved macOS `.app` bundles reconciled automatically from UpCloud S3 onto enrolled Macs.
 const MANAGED_APPS: &[ApprovedMacApp] = ApprovedMacApp::ALL;

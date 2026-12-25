@@ -116,7 +116,7 @@ echo '# route'; ip -4 route show dev orbit`,
         ]);
         facts.push({ hub: vpnOf.joined.result.roles });
         // The hub fetched the pinned resolver through a download only it was granted.
-        expect(requests(w).some((line) => line.startsWith("front GET /api/v1/gateway/agent-assets/"))).toBe(true);
+        expect(requests(w).some((line) => line.startsWith("front GET /api/v1/hub/agent-assets/"))).toBe(true);
         expect(exec(w, hub, ["sha256sum", "/opt/orbit/dns/current/orbit-dns"]).split(" ")[0]).toBe(w.candidates["orbit-dns"]);
         expect(vpnOf.saved).toMatchObject({ ...vpnOf.settings, hub, converged_at: null });
         expect(vpnOf.result.hub).toBe(hub);

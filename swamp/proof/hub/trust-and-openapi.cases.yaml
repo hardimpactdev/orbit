@@ -1,0 +1,149 @@
+# Swamp proof cases for the `hub` family: `hub:trust`, `hub:openapi`, `hub:release:list`, and `hub:agent-asset:{pin,download}`.
+command: hub:trust
+commands:
+  - hub:openapi
+  - hub:release:list
+  - hub:agent-asset:pin
+  - hub:agent-asset:download
+chart: hub/trust-and-openapi
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: trust-and-openapi-served-with-headers
+    batch: fresh-fleet
+    read_only: true
+    covers: [main, trust, openapi, releases]
+    summary: >-
+      GET /api/v1/ca/root serves the Fleet Root CA PEM certificate without private key material;
+      GET /api/v1/openapi.json serves the OpenAPI JSON with X-Orbit-OpenAPI-SHA256;
+      GET /api/v1/hub/releases lists releases without starting Operations.
+    act:
+      - api:
+          method: GET
+          path: ca/root
+          expect:
+            status: 200
+            request: none
+            headers: {content-type: application/x-pem-file}
+            text:
+              contains: "BEGIN CERTIFICATE"
+              not_contains: "PRIVATE KEY"
+      - api:
+          method: GET
+          path: openapi.json
+          expect:
+            status: 200
+            request: none
+            headers:
+              content-type: application/json
+              x-orbit-openapi-sha256: {matches: "^[0-9a-f]{64}$"}
+            json:
+              - {path: openapi, matches: "^3\\."}
+              - {path: paths, type: object}
+      - api:
+          method: GET
+          path: hub/releases
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: agent-asset-invalid-commit-and-unsigned-download-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, agent-assets]
+    summary: >-
+      GET /api/v1/hub/agent-assets/{commit} rejects malformed commits with 404;
+      GET /api/v1/hub/agent-assets/{commit}/download refuses missing or invalid signed grants without starting Operations.
+    act:
+      - api:
+          method: GET
+          path: hub/agent-assets/not-a-sha
+          expect: {status: 404, request: none}
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download
+          expect: {status: [403, 404], request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: agent-asset-unknown-platform-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, agent-assets]
+    summary: >-
+      GET /api/v1/hub/agent-assets/{commit} and its download refuse a platform other than
+      linux-x86_64 or darwin-arm64 with 422 without starting Operations.
+    act:
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?platform=windows
+          expect: {status: 422, request: none}
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?platform=windows
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: darwin-agent-asset-pin-not-ready-and-download-grant-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, agent-assets, darwin-signed]
+    summary: >-
+      GET /api/v1/hub/agent-assets/{commit}?platform=darwin-arm64 refuses commits without a verified
+      retained signed Darwin Technician archive with 409 hub.agent_asset_not_ready (or 503
+      hub.agent_assets_disabled when ORBIT_HUB_RELEASE_URL is unset) without unsigned fallback;
+      darwin-arm64 downloads refuse missing, unbound, or invalid grants with 403 hub.agent_asset_forbidden.
+    act:
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?platform=darwin-arm64
+          expect:
+            status: [409, 503]
+            code: [hub.agent_asset_not_ready, hub.agent_assets_disabled]
+            request: none
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?platform=darwin-arm64
+          expect: {status: 403, code: hub.agent_asset_forbidden, request: none}
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?platform=darwin-arm64&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: hub.agent_asset_forbidden, request: none}
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?platform=darwin-arm64&node=gateway&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: hub.agent_asset_forbidden, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: dns-binary-download-grant-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, agent-assets]
+    summary: >-
+      GET /api/v1/hub/agent-assets/{commit}/download?binary=orbit-dns serves the orbit-dns build only
+      to the dns role owner its signed grant names: an unbound or forged grant is refused with 403
+      hub.agent_asset_forbidden and an unknown binary with 403, without starting Operations.
+    act:
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?binary=orbit-dns&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: hub.agent_asset_forbidden, request: none}
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?binary=orbit-dns&node=gateway&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: hub.agent_asset_forbidden, request: none}
+      - api:
+          method: GET
+          path: hub/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?binary=orbit-relay&node=gateway&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: hub.agent_asset_forbidden, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

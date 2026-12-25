@@ -195,7 +195,7 @@ fn legacy_colocated_adoption_targets_the_gateway_node_only_when_no_node_holds_na
     let mut two = fleet(&[]);
     two.gateway.push("hub-2".into());
     let (check, target) = check_owner(&hub_env(), &two, &Target::LegacyColocated);
-    assert_eq!(codes(&check), vec!["owner.no_single_gateway"]);
+    assert_eq!(codes(&check), vec!["owner.no_single_hub"]);
     assert_eq!(target, None);
 }
 

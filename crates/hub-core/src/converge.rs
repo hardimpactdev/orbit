@@ -1489,7 +1489,7 @@ fn compare_items(
         let expected = if wanted { "in_sync" } else { "absent" };
         out.push(Item {
             family: "role",
-            resource: role.to_string(),
+            resource: orbit_proto::ownership_name(role).to_owned(),
             expected: expected.into(),
             observed: seen.map(Into::into),
             matches: seen == Some(expected),

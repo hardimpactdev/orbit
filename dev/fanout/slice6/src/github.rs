@@ -97,7 +97,7 @@ pub(crate) async fn run(fleet: &Fleet) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 interval.tick().await;
-                if fleet.get("gateway/status").await.is_ok() {
+                if fleet.get("hub/status").await.is_ok() {
                     break;
                 }
             }
@@ -131,7 +131,7 @@ async fn check(fleet: &Fleet, calls: &AtomicUsize) -> Result<()> {
             "github/app/install",
             json!({
                 "name": "Slice 6 fixture", "owner": "fixture-org",
-                "gateway_url": "http://10.232.2.11:8080", "webhook_url": "https://fixture.invalid",
+                "hub_url": "http://10.232.2.11:8080", "webhook_url": "https://fixture.invalid",
             }),
             200,
         )

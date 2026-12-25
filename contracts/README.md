@@ -134,7 +134,7 @@ history, for example `git show <commit>:docs/openapi.json` and
 name in those trees).
 
 To roll back just one Gateway, redeploy its previous release
-([Gateway rollback](../docs/api/gateway/release-rollback.mdx)). It serves its own embedded
+([Gateway rollback](../docs/api/hub/release-rollback.mdx)). It serves its own embedded
 document, so a Conn built against the newer one keeps reading it as long as no status, code or
 field it relies on was removed.
 
@@ -229,7 +229,7 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
 5. Negative proofs, in temp copies. The copy holds `docs/openapi.json`, the fixtures,
    `hub-shared-operations` and the crate. The step fails if `hub-shared-operations` starts inheriting
    from `contracts/Cargo.toml`, which neither the copy nor CI's sparse checkouts include.
-   - a. An unrelated edit to the document (a new path, and `gateway-health`'s summary) passes the
+   - a. An unrelated edit to the document (a new path, and `hub-health`'s summary) passes the
      drift gate. Retyping PUT `/conn/me/profile`'s profile (`settings_version` a string,
      `updated_at` an integer) fails it: `src/types.rs` is stale. `conn-me-profile` is generated; GET `/conn/me` no longer is.
    - b. The same edit, regenerated, changes only the PUT's generated type and fails

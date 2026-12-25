@@ -223,7 +223,7 @@ async fn register_mini(
     if let Some(sha) = tool_sha {
         let release = tools::Release {
             url: format!(
-                "https://gateway.orbit/api/v1/gateway/agent-assets/{sha}/download?platform=darwin-arm64"
+                "https://gateway.orbit/api/v1/hub/agent-assets/{sha}/download?platform=darwin-arm64"
             ),
             sha256: "a".repeat(64),
             source: "orbit-agent".into(),
@@ -693,7 +693,7 @@ async fn guards_fresh_mini_readiness_without_spending_key_and_recovers_session_u
         .unwrap();
     let release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{PIN_COMMIT}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{PIN_COMMIT}/download?platform=darwin-arm64"
         ),
         sha256: "b".repeat(64),
         source: "orbit-agent".into(),

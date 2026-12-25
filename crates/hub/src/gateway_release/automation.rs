@@ -49,7 +49,7 @@ const SOURCE_RETRY_BACKOFFS: [Duration; 4] = [
     Duration::from_secs(300),
     Duration::from_secs(900),
 ];
-const PATH: &str = "/api/v1/gateway/release-automation";
+const PATH: &str = "/api/v1/hub/release-automation";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SourceRetryBackoff {
@@ -298,7 +298,7 @@ pub(super) async fn pause(node: &str, record: &Record, reason: PauseReason) -> R
     .update()
     .await?;
     audit(
-        "gateway:auto-release:pause",
+        "hub:auto-release:pause",
         node,
         record,
         200,
@@ -1941,7 +1941,7 @@ where
                 )
                 .await?;
                 audit(
-                    "gateway:auto-release:deploy",
+                    "hub:auto-release:deploy",
                     &node,
                     &record,
                     202,
@@ -2029,7 +2029,7 @@ where
                                 )
                                 .await?;
                                 audit(
-                                    "gateway:auto-release:deploy",
+                                    "hub:auto-release:deploy",
                                     &node,
                                     &record,
                                     202,
@@ -2227,7 +2227,7 @@ fn combine_walker_work(
 async fn record_source_error(error: &github::GitHubError, head: Option<&str>) -> Result<()> {
     tracing::warn!(%error, "could not check main for a release");
     let mut check = Tick::new(TickResult::SourceUnavailable);
-    check.error_code = Some("gateway.release_source_unavailable".into());
+    check.error_code = Some("hub.release_source_unavailable".into());
     check.message = Some(error.to_string());
     save_tick(&check, head).await
 }
@@ -2346,7 +2346,7 @@ mod tests {
         );
         let audit = db::activities::list(
             &db::activities::Filter {
-                command: Some("gateway:auto-release:deploy"),
+                command: Some("hub:auto-release:deploy"),
                 ..Default::default()
             },
             2,
@@ -2651,7 +2651,7 @@ mod tests {
         assert_eq!(last.result, TickResult::SourceUnavailable);
         assert_eq!(
             last.error_code.as_deref(),
-            Some("gateway.release_source_unavailable")
+            Some("hub.release_source_unavailable")
         );
 
         // Transient GitHub outage on newer_agent also returns Work::SourceUnavailable.

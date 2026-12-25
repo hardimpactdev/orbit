@@ -381,7 +381,7 @@ async fn admission_refuses_an_unsafe_move_before_anything_changes(app: Applicati
     crate::presence::test_seen("peer", "0.0.9", Utc::now())
         .await
         .unwrap();
-    refused("vpn.technician_incompatible").await;
+    refused("vpn.agent_incompatible").await;
     crate::presence::test_seen("peer", "0.1.0", Utc::now())
         .await
         .unwrap();

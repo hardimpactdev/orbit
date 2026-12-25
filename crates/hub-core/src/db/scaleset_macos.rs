@@ -190,7 +190,7 @@ pub struct AssignmentRecord {
     pub technician_slot: Option<String>,
     pub phase: AssignmentPhase,
     pub hub_cleanup_verified: bool,
-    pub technician_cleanup_verified: bool,
+    pub agent_cleanup_verified: bool,
     pub quarantine_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -338,7 +338,7 @@ fn decode_assignment(r: &Row) -> Result<AssignmentRecord> {
         technician_slot: r.try_get(25)?,
         phase,
         hub_cleanup_verified: r.try_get::<i64>(27)? != 0,
-        technician_cleanup_verified: r.try_get::<i64>(28)? != 0,
+        agent_cleanup_verified: r.try_get::<i64>(28)? != 0,
         quarantine_reason: r.try_get(29)?,
         created_at: time(r, 30)?,
         updated_at: time(r, 31)?,
@@ -828,7 +828,7 @@ pub async fn record_dispatching_order(
 }
 
 /// Records that Technician slot cleanup has been verified (and optional Technician slot label).
-pub async fn mark_technician_cleanup_verified(
+pub async fn mark_agent_cleanup_verified(
     operation_id: Uuid,
     technician_slot: Option<&str>,
     next_phase: Option<AssignmentPhase>,
@@ -915,7 +915,7 @@ pub async fn mark_assignment_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> 
 pub async fn mark_assignment_quarantined(
     operation_id: Uuid,
     hub_cleanup_verified: bool,
-    technician_cleanup_verified: bool,
+    agent_cleanup_verified: bool,
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
@@ -927,7 +927,7 @@ pub async fn mark_assignment_quarantined(
     .bind(operation_id.to_string())
     .bind(AssignmentPhase::Quarantined.as_str())
     .bind(i64::from(hub_cleanup_verified))
-    .bind(i64::from(technician_cleanup_verified))
+    .bind(i64::from(agent_cleanup_verified))
     .bind(&reason)
     .bind(ts(now))
     .update()

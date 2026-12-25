@@ -15,7 +15,7 @@ sequenceDiagram
   %%> Request:
   %%> - `manager` is `release` or `agent`
   %%> - `release` runs on Linux nodes; `agent` runs on Linux (systemd) and macOS (launchd) nodes (`422 tool.manager_unsupported`)
-  %%> - an agent pin from `gateway:agent-asset:pin` names its build: Linux by default (GitHub `builds-main` checksum), `platform=darwin-arm64` for macOS (verified retained signed Darwin Technician archive only, returning `409 gateway.agent_asset_not_ready` when missing, in progress, not retained, or corrupt, with no unsigned fallback)
+  %%> - an agent pin from `hub:agent-asset:pin` names its build: Linux by default (GitHub `builds-main` checksum), `platform=darwin-arm64` for macOS (verified retained signed Darwin Technician archive only, returning `409 hub.agent_asset_not_ready` when missing, in progress, not retained, or corrupt, with no unsigned fallback)
   %%> - exact `desired_version` and `release` (`url`, `sha256`, `source`, optional `unit` for `release` only); on macOS `agent` requires a 40-char commit SHA, `source: "orbit-agent"`, no `unit`, and the Gateway's verified retained signed `darwin-arm64` pin URL and archive SHA-256
   Note over GW: Validate pin and hold node<br/>Tool: installing or updating
   %%> Requirements:
@@ -23,7 +23,7 @@ sequenceDiagram
   %%> - `desired_version` is a safe version folder name (`current` and `live` are reserved case-insensitively on the agent) and `release.url` is `https` without login, query, or fragment (`422 tool.release_invalid`)
   %%> - `release.sha256` is 64 lowercase hex characters and `release.source` is a relative path in the tarball (`422 tool.release_invalid`)
   %%> - install and update apply the pin to the existing agent Tool. Removing or disabling it returns `409 tool.core`. Omit `release.unit` for the agent Tool.
-  %%> - on macOS, `agent` pin admission verifies the retained signed archive before starting an Operation (`422 tool.release_invalid`, `409 gateway.agent_asset_not_ready`, `502 gateway.agent_asset_unavailable`, `503 gateway.agent_assets_disabled`)
+  %%> - on macOS, `agent` pin admission verifies the retained signed archive before starting an Operation (`422 tool.release_invalid`, `409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, `503 hub.agent_assets_disabled`)
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 502 · 503
@@ -64,7 +64,7 @@ sequenceDiagram
       %%> - on any activation, agent, or managed proxy failure, restores `previous` in its prior layout (`live` with signature and digest check, or `current -> previous`), restarts the previous agent (and any restarted managed proxy) with readiness checks, and reports `rolled_back` (`tool.agent_signature_invalid`, `tool.agent_replace_failed`, `tool.agent_health_check_failed`) or `rollback_failed` (`tool.agent_rollback_failed`)
       N-->>GW: Presence put on $KV.orbit_presence.{node}<br/>install.id · outcome · runtime_version
       %%> What it does:
-      %%> - on macOS, `gateway:agent-asset:download` serves the retained signed archive only to the bound managed macOS peer whose stored `orbit-agent` pin matches `(commit, sha256)` (`403 gateway.agent_asset_forbidden`, `409 gateway.agent_asset_not_ready`, `503 gateway.agent_assets_disabled`)
+      %%> - on macOS, `hub:agent-asset:download` serves the retained signed archive only to the bound managed macOS peer whose stored `orbit-agent` pin matches `(commit, sha256)` (`403 hub.agent_asset_forbidden`, `409 hub.agent_asset_not_ready`, `503 hub.agent_assets_disabled`)
       %%> - the Gateway waits up to 120 s for the matching `install.id` outcome and on macOS confirms the reported `binary_sha256` matches the verified signed executable digest distinct from the tarball digest (`tool.agent_runtime_drift` on mismatch)
     end
     Note over GW: Record outcome<br/>installed · restored intent · failed

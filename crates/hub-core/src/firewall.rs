@@ -117,7 +117,7 @@ pub struct Protected {
 fn entry(name: &'static str, role: Option<&str>, port: u16, protocol: &'static str) -> Protected {
     Protected {
         name,
-        role: role.map(str::to_owned),
+        role: role.map(|role| orbit_proto::ownership_name(role).to_owned()),
         port: port.to_string(),
         protocol,
         source: "any",
@@ -898,7 +898,7 @@ mod tests {
                     .unwrap()
                     .role
                     .as_deref(),
-                Some("gateway")
+                Some("hub")
             );
         }
         // The role under its newer name protects the same ports.

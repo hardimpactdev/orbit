@@ -395,6 +395,30 @@ mod tests {
         );
     }
 
+    /// A Hub rolled back to the release before the rename keeps the newer Agents, and sends the private Metrics Route
+    /// with the node's other sites on every route converge.
+    #[test]
+    fn a_metrics_order_of_the_previous_hub_is_read_whole_and_kept_under_the_current_name() {
+        let order = |member: &str| {
+            json!({"sites": [
+                {"id": 3, "domain": "metrics.orbit", "publication": "private",
+                    "upstream": "http://127.0.0.1:13000",
+                    "authorization": {member: "10.44.0.7:8080", "path": "/api/v1/metrics/grafana/authorize"}},
+                {"id": 4, "domain": "shop.orbit", "publication": "private", "upstream": "http://127.0.0.1:8001"},
+            ], "keep": [9]})
+        };
+        let read = params::<Converge>(&order("gateway")).unwrap();
+        assert_eq!(read.keep, [9]);
+        for site in &read.sites {
+            site.check().unwrap();
+        }
+        assert_eq!(read.sites, params::<Converge>(&order("hub")).unwrap().sites);
+        assert_eq!(json!(read.sites), order("hub")["sites"]);
+        let mut unnamed = order("hub");
+        unnamed["sites"][0]["authorization"] = json!({"path": "/api/v1/metrics/grafana/authorize"});
+        assert!(params::<Converge>(&unnamed).is_err());
+    }
+
     #[tokio::test]
     async fn cache_purge_sends_scoped_internal_purge_headers() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};

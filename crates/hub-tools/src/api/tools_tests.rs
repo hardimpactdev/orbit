@@ -396,7 +396,7 @@ async fn darwin_agent_pin_fails_closed_without_verifier(app: Application) {
             "desired_version": DARWIN_COMMIT,
             "release": {
                 "url": format!(
-                    "https://gateway.orbit/api/v1/gateway/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
+                    "https://gateway.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
                 ),
                 "sha256": SHA,
                 "source": "orbit-agent",
@@ -479,7 +479,7 @@ async fn darwin_dispatch_rejects_missing_asset_origin_and_preserves_linux(app: A
     let err = crate::operations::tools::write_held(&state, &mac_tool, "update", &held)
         .await
         .unwrap_err();
-    assert_eq!(err.code(), "gateway.agent_assets_disabled");
+    assert_eq!(err.code(), "hub.agent_assets_disabled");
     let err = crate::operations::tools::converge_tools(
         &state,
         "mac1",
@@ -488,7 +488,7 @@ async fn darwin_dispatch_rejects_missing_asset_origin_and_preserves_linux(app: A
     )
     .await
     .unwrap_err();
-    assert_eq!(err.code(), "gateway.agent_assets_disabled");
+    assert_eq!(err.code(), "hub.agent_assets_disabled");
     assert!(
         agent.runs().is_empty(),
         "no order may be dispatched to macOS when AssetOrigin is missing"
@@ -683,7 +683,7 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
     db::enable_node_agent("mac2", "UMACKEY2").await.unwrap();
 
     let download =
-        format!("https://gateway.orbit/api/v1/gateway/agent-assets/{DARWIN_COMMIT}/download");
+        format!("https://gateway.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download");
     let darwin_pin = |version: &str, query: &str, sha: &str, source: &str| {
         json!({"desired_version": version, "release":
             {"url": format!("{download}{query}"), "sha256": sha, "source": source}})
@@ -719,12 +719,12 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
         ),
         json!({"desired_version": DARWIN_COMMIT, "release": {
             "url": format!(
-                "https://evil.example/api/v1/gateway/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
+                "https://evil.example/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
             ),
             "sha256": SHA, "source": "orbit-agent"}}),
         json!({"desired_version": DARWIN_COMMIT, "release": {
             "url": format!(
-                "https://gateway.orbit/api/v1/gateway/agent-assets/{OTHER_DARWIN_COMMIT}/download?platform=darwin-arm64"
+                "https://gateway.orbit/api/v1/hub/agent-assets/{OTHER_DARWIN_COMMIT}/download?platform=darwin-arm64"
             ),
             "sha256": SHA, "source": "orbit-agent"}}),
     ] {
@@ -739,7 +739,7 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
         &uri,
         json!({"desired_version": OTHER_DARWIN_COMMIT, "release": {
             "url": format!(
-                "https://gateway.orbit/api/v1/gateway/agent-assets/{OTHER_DARWIN_COMMIT}/download?platform=darwin-arm64"
+                "https://gateway.orbit/api/v1/hub/agent-assets/{OTHER_DARWIN_COMMIT}/download?platform=darwin-arm64"
             ),
             "sha256": SHA, "source": "orbit-agent"}}),
     )
@@ -1924,7 +1924,7 @@ async fn node_and_manager_eligibility_refuses_unmanaged_and_unsupported_platform
     let mac_agent = agent_tool("mac").await;
     let darwin_release = json!({
         "url": format!(
-            "https://gateway.orbit/api/v1/gateway/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
+            "https://gateway.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
         ),
         "sha256": SHA,
         "source": "orbit-agent",

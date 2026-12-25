@@ -838,7 +838,7 @@ def command_slice5(args):
 
 # Distinct Operation-level proof aliases backed by an existing OpenAPI endpoint.
 # Proof-only commands: suites that cover an operation's branches outside its main cases file.
-OPERATION_PROOF_ALIASES = frozenset({'conn:event-path', 'database:write', 'gateway:auto-release:busy-swap',
+OPERATION_PROOF_ALIASES = frozenset({'conn:event-path', 'database:write', 'hub:auto-release:busy-swap',
                                      'node:converge:busy-swap', 'node:provider-rollout',
                                      'node:role:relocate:nats-cutover', 'node:show:restart'})
 

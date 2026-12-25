@@ -186,7 +186,7 @@ test(
 
         const path = "/nodes/node-b/roles/nats/relocate";
         const state = () => [roles("gateway"), roles("node-b"), listeners("gateway")];
-        const fixed = "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns.";
+        const fixed = "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns.";
         const bad = (path: string, body: object) => [422, "validation.failed", "POST", path, body] as Refused;
         refuse(
           [
@@ -196,14 +196,14 @@ test(
             bad(path, { force: true, from: "node-a" }),
             bad(path, { force: true, role: "nats" }),
             bad("/nodes/node-b/roles/not-a-role/relocate", { force: true }),
-            bad("/nodes/node-b/roles/gateway/relocate", { force: true }),
+            bad("/nodes/node-b/roles/hub/relocate", { force: true }),
             bad("/nodes/node-b/roles/vpn/relocate", {}),
             [404, "not_found", "POST", "/nodes/no-such-node/roles/nats/relocate", { force: true }],
             [403, "node_access.required", "POST", path, { force: true, from: "gateway" }, peer],
           ],
           state,
         );
-        expect(JSON.parse(request(w, "/nodes/node-b/roles/gateway/relocate", "POST", { force: true }).text).error.details.role).toEqual([fixed]);
+        expect(JSON.parse(request(w, "/nodes/node-b/roles/hub/relocate", "POST", { force: true }).text).error.details.role).toEqual([fixed]);
 
         // A fleet reaches its broker through the tunnel, whose interface is open. These Nodes
         // meet on a plain bridge, so the new broker's two ports take a rule each.
@@ -250,7 +250,7 @@ test(
         expect(roles("node-b")).toEqual([["app-prod", "active"], ["nats", "active"]]);
         const resumed = hubPid();
         expect(resumed).not.toBe(hub);
-        expect(get(w, "/gateway/status").nats_connected).toBe(true);
+        expect(get(w, "/hub/status").nats_connected).toBe(true);
 
         // The old broker is gone for good. Nothing can start it, and nothing listens for it.
         expect(listeners("gateway")).toEqual([]);

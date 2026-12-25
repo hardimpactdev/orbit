@@ -1,0 +1,25 @@
+---
+title: "hub:release:show"
+sidebarTitle: "hub:release:show"
+openapi: "/openapi.json GET /api/v1/hub/releases/{release}"
+description: "Show one recorded Hub release."
+---
+
+Inspect a single Hub release record, including version, status, backup path, and failure code if any.
+
+```bash
+curl -s "$GATEWAY/api/v1/hub/releases/1"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `hub-release-show`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
+| `404` | `not_found` | Release record not found. |
+| `422` | `validation.failed` | Invalid release identifier. |

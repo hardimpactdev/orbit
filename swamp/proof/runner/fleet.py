@@ -332,7 +332,7 @@ class Fleet:
             try:
                 health = self.api({'method': 'GET', 'path': '/health'}, timeout=5)
                 if health['status'] == 200:
-                    st = self.api({'method': 'GET', 'path': '/api/v1/gateway/status'}, timeout=5)
+                    st = self.api({'method': 'GET', 'path': '/api/v1/hub/status'}, timeout=5)
                     data = (st.get('body') or {}).get('data') if isinstance(st.get('body'), dict) else None
                     if st['status'] == 200 and isinstance(data, dict) and data.get('database_ok') and data.get('nats_connected'):
                         return data
@@ -579,7 +579,7 @@ class Fleet:
         }
 
     def fingerprint(self):
-        status = self.api({'method': 'GET', 'path': '/api/v1/gateway/status'}).get('body', {}).get('data')
+        status = self.api({'method': 'GET', 'path': '/api/v1/hub/status'}).get('body', {}).get('data')
         nodes = self.api({'method': 'GET', 'path': '/api/v1/nodes'}).get('body', {}).get('data') or []
         return {
             'gateway_url': self.gateway_url,

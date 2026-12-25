@@ -137,7 +137,7 @@ async fn mcp_serves_the_family_but_never_takes_a_key(app: Application) {
     let (body, error) = tool(
         &s,
         "github-app-install",
-        json!({"gateway_url": "https://other.example"}),
+        json!({"hub_url": "https://other.example"}),
     )
     .await;
     assert!(!error, "{body}");
@@ -295,7 +295,7 @@ async fn managed_webhook_requires_a_gateway_wireguard_address(app: Application) 
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["error"]["code"], "github.gateway_unavailable");
+    assert_eq!(body["error"]["code"], "github.hub_unavailable");
     assert!(
         db::routes::by_domain("hooks.example.com")
             .await

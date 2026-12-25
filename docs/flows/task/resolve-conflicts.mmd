@@ -1,7 +1,7 @@
 sequenceDiagram
   %% command: task:resolve-conflicts
   %% kind: tasks.resolve_conflicts
-  %% internal: the signed events reach Tasks through its merge queue (`TaskMergeQueue::github_event`, `TaskReviews::conflict_event`) before queue admission, with or without `auto_merge` and the `factory` extension; the merge queue reads the pull request (`TaskMergeQueue::conflict_pull`) but never starts a round itself, and refuses a conflicted pull request (`tasks.pr_merge.conflict`)
+  %% internal: the signed events reach Tasks through its merge queue (`TaskMergeQueue::github_event`, `TaskReviews::conflict_event`) before queue admission, with or without `auto_merge`; the merge queue reads the pull request (`TaskMergeQueue::conflict_pull`) but never starts a round itself, and refuses a conflicted pull request (`tasks.pr_merge.conflict`)
   %% internal: conflict rounds repair the published head against a pinned base. task:request-changes corrects a published head for other feedback.
   %% internal: a round is keyed by task, pull request number, pinned head and pinned base; the key, the Operation that started it, the implementer turn's client request ID and the round's step are saved with the workflow, so a restart, a replay and a racing caller all find the same round
   %% internal: a task instance that sleeps (parked, or put to sleep with `instance:sleep`) or that another Operation holds does not refuse a round: the round is recorded, its first step requests the wake of `task/park-and-wake`, and the end of the wake fetches the pinned base and sends the turn; a wake that fails flags `wake_failed`, keeps the round, and `task:start` or Resolve conflicts requests the wake again

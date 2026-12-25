@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::db::{self, activities::NewActivity};
 use crate::github::release::SigningProduct;
 
-const AUDIT_COMMAND: &str = "gateway:release-storage:sync";
+const AUDIT_COMMAND: &str = "hub:release-storage:sync";
 const AUDIT_PATH: &str = "/api/v1/release-artifact-storage";
 
 /// Maps a [`SigningProduct`] + 40-hex commit SHA to its immutable S3 [`ArtifactKey`] and archive

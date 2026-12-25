@@ -15,7 +15,7 @@ sequenceDiagram
   %%> Request:
   %%> - `POST /api/v1/github/app/install` (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`))
   %%> - MCP: `tools/call github-app-install`
-  %%> - optional JSON body: `name` (default `orbit`), `owner`, `gateway_url` (defaults to request `Host` + `X-Forwarded-Proto`; required over MCP), `webhook_url` (`https://` only)
+  %%> - optional JSON body: `name` (default `orbit`), `owner`, `hub_url` (defaults to request `Host` + `X-Forwarded-Proto`; required over MCP), `webhook_url` (`https://` only)
   %%> - unknown fields or invalid values return `422 validation_failed`
   %% deviation: shows both branches (no App starts registration with SHA-256 state hash and optional webhook_url; existing App returns its GitHub install URL and recorded accounts) and replaces WireGuard/CLI assumptions auth
   alt App already registered
@@ -26,14 +26,14 @@ sequenceDiagram
   else No App yet
     Note over GW: Start registration<br/>SHA-256 state · 1 h
     %%> Requirements:
-    %%> - validates `name`, `owner`, `gateway_url`, and optional `webhook_url` (`422 validation_failed`)
+    %%> - validates `name`, `owner`, `hub_url`, and optional `webhook_url` (`422 validation_failed`)
     %%> Result:
     %%> - generates a 64-character random `state` and stores only its SHA-256 digest in SQLite, replacing any previous pending registration; expires in 1 hour
     %%> - records `github:app:install` in Activity; starts no Operation and contacts no node
     GW-->>C: 200 Register step<br/>step: register · register URL
     %%> What you get:
-    %%> - `step: "register"` and `url: "{gateway_url}/api/v1/github/app/register?state={state}"`
-    %%> - open `url` in a browser that can reach `gateway_url`
+    %%> - `step: "register"` and `url: "{hub_url}/api/v1/github/app/register?state={state}"`
+    %%> - open `url` in a browser that can reach `hub_url`
     C->>GW: Open register page<br/>GET /api/v1/github/app/register?state=…
     %%> What it does:
     %%> - browser loads the HTML manifest form without a WireGuard peer check (`github:app:register`)
@@ -43,7 +43,7 @@ sequenceDiagram
     %%> - a taken name makes GitHub ask for another one
     GH-->>C: Redirect to callback<br/>one-time code · state
     %%> What it does:
-    %%> - browser carries the one-time `code` and `state` back to `gateway_url`
+    %%> - browser carries the one-time `code` and `state` back to `hub_url`
     C->>GW: Open callback<br/>GET /api/v1/github/app/callback?state=…&code=…
     %%> What it does:
     %%> - browser opens `github:app:callback` without a WireGuard peer check

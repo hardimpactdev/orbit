@@ -156,8 +156,18 @@ pub struct Node {
     pub tags: Vec<String>,
 }
 
+/// Serializes a recorded role under its public name ([`orbit_proto::ownership_name`]).
+pub(crate) fn public_role<S: serde::Serializer>(
+    role: &str,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(orbit_proto::ownership_name(role))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Role {
+    /// The name the role is recorded under. An answer shows the public one.
+    #[serde(serialize_with = "public_role")]
     pub role: String,
     /// `pending` (being added), `active`, `removing` or `failed`.
     pub status: String,
@@ -422,7 +432,7 @@ pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> 
     Ok(nodes)
 }
 
-/// The name of every recorded node, so `/gateway/status` counts online nodes through the single liveness rule.
+/// The name of every recorded node, so `/hub/status` counts online nodes through the single liveness rule.
 pub async fn node_names() -> Result<Vec<String>> {
     let rows = sql("SELECT name FROM nodes")?.select().await?;
     rows.iter().map(|r| r.try_get(0)).collect()

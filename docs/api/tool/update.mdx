@@ -81,7 +81,7 @@ When several nodes need to apply their stored pins, [`node:converge`](/api/node/
 | `409` | `tool.package_role_owned` | A Node role installs this package. |
 | `409` | `tool.package_protected` | Orbit protects this package on its hosts. |
 | `409` | `tool.repository_not_ready` | The named repository is not `ready`. |
-| `409` | `gateway.agent_asset_not_ready` | No verified retained signed `darwin-arm64` build is ready for the macOS `agent` Tool commit (`details` gives `platform`, `reason`, and `retryable`). |
+| `409` | `hub.agent_asset_not_ready` | No verified retained signed `darwin-arm64` build is ready for the macOS `agent` Tool commit (`details` gives `platform`, `reason`, and `retryable`). |
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | `tool` is not a positive integer, or the body is invalid or has an unknown field. |
 | `422` | `tool.package_invalid` | An apt `desired_version` is invalid, or an apt Tool has a `release`. |
@@ -90,8 +90,8 @@ When several nodes need to apply their stored pins, [`node:converge`](/api/node/
 | `422` | `tool.repository_invalid` | A `repository` is named for a non-apt Tool. |
 | `422` | `tool.repository_missing` | The node has no repository with this name. |
 | `500` | `internal` | Internal database error. |
-| `502` | `gateway.agent_asset_unavailable` | The Gateway could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
-| `503` | `gateway.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while admitting a macOS `agent` Tool pin. |
+| `502` | `hub.agent_asset_unavailable` | The Gateway could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
+| `503` | `hub.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while admitting a macOS `agent` Tool pin. |
 
 The Operation fails with the codes of [`tool:install`](/api/tool/install#error-codes), and for the agent Tool:
 

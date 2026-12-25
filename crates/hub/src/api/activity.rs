@@ -370,7 +370,7 @@ mod tests {
             &s,
             Method::POST,
             path,
-            Some(json!({"name": "Custom App", "gateway_url": "https://gw.example"})),
+            Some(json!({"name": "Custom App", "hub_url": "https://gw.example"})),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{registration}");

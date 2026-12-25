@@ -1459,7 +1459,7 @@ mod tests {
                 "needs_attention": false,
                 "attention": null,
                 "hub": {
-                    "power": "awake", "setup": "ready", "station": "unknown",
+                    "power": "awake", "setup": "ready", "conn_server": "unknown",
                     "available_actions": ["start", "future_action", "cancel"]
                 },
                 "created_at": stamp, "updated_at": stamp
@@ -1477,7 +1477,7 @@ mod tests {
                     "since": stamp
                 },
                 "hub": {
-                    "power": "asleep", "setup": "ready", "station": "unavailable",
+                    "power": "asleep", "setup": "ready", "conn_server": "unavailable",
                     "available_actions": ["complete", "cancel"]
                 },
                 "created_at": stamp, "updated_at": stamp
@@ -1497,7 +1497,7 @@ mod tests {
                     "position": 1
                 },
                 "hub": {
-                    "power": "unknown", "setup": "unknown", "station": "unknown",
+                    "power": "unknown", "setup": "unknown", "conn_server": "unknown",
                     "available_actions": ["start", "cancel"]
                 },
                 "created_at": stamp, "updated_at": stamp
@@ -1515,7 +1515,7 @@ mod tests {
                     "issues": [{ "code": "tasks.brief_invalid", "message": "Missing section." }]
                 },
                 "hub": {
-                    "power": "unknown", "setup": "unknown", "station": "unknown",
+                    "power": "unknown", "setup": "unknown", "conn_server": "unknown",
                     "available_actions": ["move_to_todo", "cancel"]
                 },
                 "created_at": stamp, "updated_at": stamp
@@ -1529,7 +1529,7 @@ mod tests {
                 "needs_attention": true,
                 "attention": null,
                 "hub": {
-                    "power": "awake", "setup": "ready", "station": "usable",
+                    "power": "awake", "setup": "ready", "conn_server": "usable",
                     "available_actions": ["start", "cancel"]
                 },
                 "created_at": stamp, "updated_at": stamp

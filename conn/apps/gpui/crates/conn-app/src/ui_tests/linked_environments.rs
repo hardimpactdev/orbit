@@ -2233,7 +2233,7 @@ pub(super) mod agent_link_hub {
                         "status": if instance.is_some() { "running" } else { "completed" },
                         "subtasks": [],
                         "hub": {
-                            "power": power, "setup": setup, "station": station,
+                            "power": power, "setup": setup, "conn_server": station,
                             "available_actions": []
                         }
                     }}),

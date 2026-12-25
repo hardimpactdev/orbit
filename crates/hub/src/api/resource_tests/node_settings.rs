@@ -116,7 +116,7 @@ async fn relocate_follows_orbits_rules(app: Application) {
         ),
         ("b", "app-prod", json!({"force": true}), "validation.failed"),
         ("b", "metrics", json!({"force": true}), "validation.failed"),
-        ("b", "gateway", json!({"force": true}), "validation.failed"),
+        ("b", "hub", json!({"force": true}), "validation.failed"),
         // Two nodes hold websocket: name the source.
         (
             "b",
@@ -264,7 +264,10 @@ async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: 
         );
         assert_eq!(
             res["error"]["message"],
-            format!("Role [{role}] conflicts with assigned role [{held}]."),
+            format!(
+                "Role [{role}] conflicts with assigned role [{}].",
+                orbit_proto::ownership_name(held)
+            ),
             "{role} onto {held}: {res}"
         );
         let ops = db::list_operations(
@@ -1216,13 +1219,13 @@ async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operat
     ] {
         let operations = operation_count().await;
         let runs = agent.runs().len();
-        let (status, reply) = relocate(&state, "target", "gateway", body.clone()).await;
+        let (status, reply) = relocate(&state, "target", "hub", body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {reply}");
         assert_eq!(reply["error"]["code"], "validation.failed", "{body}");
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
+                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
             ]),
             "{body}"
         );

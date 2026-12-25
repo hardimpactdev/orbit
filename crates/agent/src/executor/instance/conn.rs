@@ -2690,21 +2690,33 @@ mod tests {
 
         // A cold node with no verified release: a named error, never the embedded pin.
         let err = resolve_host_conn_server(&root, None, ConnServerUse::NewInstance).unwrap_err();
-        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_missing:"),
+            "{err}"
+        );
 
         // A legacy semver or earlier commit-keyed install stays stale for a new Instance.
         conn_server_tree(&root, LEGACY_SEMVER_CONN_SERVER, true);
         let err = resolve_host_conn_server(&root, None, ConnServerUse::NewInstance).unwrap_err();
-        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_missing:"),
+            "{err}"
+        );
         conn_server_tree(&root, &"a".repeat(40), true);
         let err = resolve_host_conn_server(&root, None, ConnServerUse::NewInstance).unwrap_err();
-        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_missing:"),
+            "{err}"
+        );
 
         // The pinned release whose download or checksum failed was never installed or activated.
         let err =
             resolve_host_conn_server(&root, Some(&verified(&digest)), ConnServerUse::NewInstance)
                 .unwrap_err();
-        assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_unverified:"),
+            "{err}"
+        );
         assert!(err.contains(&digest), "{err}");
         assert!(
             err.contains(&"a".repeat(40)),
@@ -2716,20 +2728,29 @@ mod tests {
         let err =
             resolve_host_conn_server(&root, Some(&verified(&digest)), ConnServerUse::NewInstance)
                 .unwrap_err();
-        assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_unverified:"),
+            "{err}"
+        );
 
         // An invalid persisted identity is not a verified release.
         let err =
             resolve_host_conn_server(&root, Some(&verified("short")), ConnServerUse::NewInstance)
                 .unwrap_err();
-        assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_unverified:"),
+            "{err}"
+        );
 
         // Through the `conn` phase's entry point too: nothing installs and the error stays named.
         let s = roles::tests::settings("orbit-no-conn-server-release");
         assert!(s.station.is_none());
         let err =
             roles::runtime::ensure_host_conn_server(&s, ConnServerUse::NewInstance).unwrap_err();
-        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_missing:"),
+            "{err}"
+        );
         assert!(!Path::new(&roles::runtime::root(&s)).exists());
 
         // Only the verified, active digest install starts a new Instance.
@@ -2754,14 +2775,20 @@ mod tests {
         // A cold node installs nothing for an existing Instance either: it fails closed with the named error.
         let err =
             resolve_host_conn_server(&root, None, ConnServerUse::ExistingInstance).unwrap_err();
-        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_missing:"),
+            "{err}"
+        );
         let err = resolve_host_conn_server(
             &root,
             Some(&verified(&"f".repeat(64))),
             ConnServerUse::ExistingInstance,
         )
         .unwrap_err();
-        assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
+        assert!(
+            err.starts_with("conn.conn_server_release_unverified:"),
+            "{err}"
+        );
 
         // The Gateway has no active release (no `conn-server.json`): whatever complete install is active keeps the
         // Instance running, whether a legacy semver, an earlier commit-keyed or a digest-keyed one.

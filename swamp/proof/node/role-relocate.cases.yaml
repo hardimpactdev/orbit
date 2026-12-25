@@ -133,7 +133,7 @@ cases:
     batch: enrolled-nodes
     covers: [refused, validation, gateway, hub, mcp]
     summary: >-
-      Relocating Hub (role `gateway`) over HTTP or MCP, with or without force, returns 422 validation.failed naming
+      Relocating Hub (role `hub`) over HTTP or MCP, with or without force, returns 422 validation.failed naming
       the relocatable roles, starts no Operation, and leaves Hub's address, roles, DNS, and access grants as they were.
     setup:
       # Pin a known access grant on Hub so the after-snapshot can show it still holds.
@@ -165,37 +165,37 @@ cases:
     act:
       - api:
           method: POST
-          path: nodes/app-prod/roles/gateway/relocate
+          path: nodes/app-prod/roles/hub/relocate
           body: {force: true}
           expect:
             status: 422
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
+              - {path: error.details.role.0, equals: "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
       - api:
           method: POST
-          path: nodes/app-prod/roles/gateway/relocate
+          path: nodes/app-prod/roles/hub/relocate
           body: {force: true, from: gateway}
           expect:
             status: 422
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
+              - {path: error.details.role.0, equals: "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
       - api:
           method: POST
-          path: nodes/app-prod/roles/gateway/relocate
+          path: nodes/app-prod/roles/hub/relocate
           body: {force: false}
           expect:
             status: 422
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
+              - {path: error.details.role.0, equals: "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
       - mcp:
           tool: node-role-relocate
-          arguments: {node: app-prod, role: gateway, force: true}
+          arguments: {node: app-prod, role: hub, force: true}
           is_error: true
           expect:
             status: 200
@@ -203,10 +203,10 @@ cases:
             request: none
             json:
               - {path: status, equals: 422}
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
+              - {path: error.details.role.0, equals: "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
       - mcp:
           tool: node-role-relocate
-          arguments: {node: app-prod, role: gateway, force: false}
+          arguments: {node: app-prod, role: hub, force: false}
           is_error: true
           expect:
             status: 200
@@ -214,7 +214,7 @@ cases:
             request: none
             json:
               - {path: status, equals: 422}
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
+              - {path: error.details.role.0, equals: "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
     expect:
       - unchanged: {since: act, what: [operations]}
       - api:

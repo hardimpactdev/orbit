@@ -134,7 +134,7 @@ class CasesValidationTest(unittest.TestCase):
             'doctor', 'mcp:tools', 'conn:environment:register', 'conn:environment:session',
             'conn:me', 'conn:profile:create', 'extension:list', 'extension:enable',
             'activity:list', 'activity:show', 'cluster:create', 'cluster:activate',
-            'gateway:status', 'gateway:trust', 'gateway:openapi', 'gateway:release:deploy',
+            'hub:status', 'hub:trust', 'hub:openapi', 'hub:release:deploy',
             'node:add', 'node:action', 'node:credentials', 'node:maintenance:run',
             'node:settings', 'realtime:show', 'realtime:auth',
             'project:create', 'project:source', 'project:process:create',
@@ -155,10 +155,10 @@ class CasesValidationTest(unittest.TestCase):
             root = Path(tmp)
             batches = root / 'batches.yaml'
             batches.write_text('batches:\n  fresh-fleet:\n    summary: clean\n')
-            (root / 'gateway').mkdir()
-            (root / 'gateway' / 'status.cases.yaml').write_text(
-                'command: gateway:status\n'
-                'chart: gateway/status\n'
+            (root / 'hub').mkdir()
+            (root / 'hub' / 'status.cases.yaml').write_text(
+                'command: hub:status\n'
+                'chart: hub/status\n'
                 'target: gateway\n'
                 'sources: [gateway]\n'
                 'baseline: [operations]\n'
@@ -169,13 +169,13 @@ class CasesValidationTest(unittest.TestCase):
                 '    covers: [main]\n'
                 '    summary: ok\n'
                 '    act:\n'
-                '      - api: {method: GET, path: gateway/status, expect: {status: 200, request: none}}\n'
+                '      - api: {method: GET, path: hub/status, expect: {status: 200, request: none}}\n'
                 '    expect: []\n'
             )
             openapi = root / 'openapi.json'
             openapi.write_text(json.dumps({
                 'paths': {
-                    '/api/v1/gateway/status': {'get': {'operationId': 'gateway-status'}},
+                    '/api/v1/hub/status': {'get': {'operationId': 'hub-status'}},
                     '/api/v1/missing': {'get': {'operationId': 'gateway-missing'}},
                 }
             }))
@@ -186,8 +186,8 @@ class CasesValidationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cases_file = Path(tmp) / 'pending.cases.yaml'
             cases_file.write_text(
-                'command: gateway:status\n'
-                'chart: gateway/status\n'
+                'command: hub:status\n'
+                'chart: hub/status\n'
                 'target: gateway\n'
                 'sources: [gateway]\n'
                 'baseline: [operations]\n'
@@ -205,7 +205,7 @@ class CasesValidationTest(unittest.TestCase):
             self.assertEqual(len(loaded.pending), 1)
             fake = FakeFleet()
             verdict, _ = runner.run_job(
-                'gateway:status',
+                'hub:status',
                 cases_file,
                 PROOF_ROOT / 'batches.yaml',
                 read_only=True,
@@ -233,7 +233,7 @@ class CasesValidationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run = runner.Run(fake, None, tmp, target='gateway')
             self.assertEqual(steps.api(run, {
-                'method': 'GET', 'path': 'gateway/trust',
+                'method': 'GET', 'path': 'hub/trust',
                 'expect': {'status': 200, 'text': {'contains': 'BEGIN CERTIFICATE'}},
             }), [])
             self.assertEqual(steps.api(run, {
@@ -540,7 +540,7 @@ class CasesValidationTest(unittest.TestCase):
             {'status': 200, 'headers': {}, 'request_id': None, 'body': {'status': 'ok'}, 'text': None, 'secs': 0.01, 'operation': None, 'operation_error': None},
         ])
         with tempfile.TemporaryDirectory() as tmp:
-            runner.run_job('gateway:status', PROOF_ROOT / 'gateway' / 'status.cases.yaml', PROOF_ROOT / 'batches.yaml',
+            runner.run_job('hub:status', PROOF_ROOT / 'hub' / 'status.cases.yaml', PROOF_ROOT / 'batches.yaml',
                            case_filter=['health-unauthenticated'], read_only=True, evidence=tmp, fleet=fake)
         self.assertTrue(fake.read_only)
 
@@ -557,8 +557,8 @@ class CasesValidationTest(unittest.TestCase):
         ])
         with tempfile.TemporaryDirectory() as tmp:
             verdict, _ = runner.run_job(
-                'gateway:status',
-                PROOF_ROOT / 'gateway' / 'status.cases.yaml',
+                'hub:status',
+                PROOF_ROOT / 'hub' / 'status.cases.yaml',
                 PROOF_ROOT / 'batches.yaml',
                 case_filter=['health-unauthenticated'],
                 read_only=True,
@@ -692,9 +692,9 @@ class StrictCheckJsonTest(unittest.TestCase):
             with self.subTest(expect=expect), tempfile.TemporaryDirectory() as tmp:
                 cases_file = Path(tmp) / 'typo.cases.yaml'
                 cases_file.write_text(
-                    'command: gateway:status\nchart: gateway/status\ntarget: gateway\nsources: [gateway]\n'
+                    'command: hub:status\nchart: hub/status\ntarget: gateway\nsources: [gateway]\n'
                     'cases:\n  - id: typo\n    batch: fresh-fleet\n    covers: [main]\n    summary: typo\n'
-                    f'    act:\n      - api: {{method: GET, path: gateway/status, expect: {expect}}}\n    expect: []\n')
+                    f'    act:\n      - api: {{method: GET, path: hub/status, expect: {expect}}}\n    expect: []\n')
                 with self.assertRaisesRegex(spec_module.SpecError, 'typo act'):
                     spec_module.load(cases_file, PROOF_ROOT / 'batches.yaml')
 
@@ -764,9 +764,9 @@ class FleetTransportTest(unittest.TestCase):
             with self.subTest(clone=clone):
                 fleet = fleet_module.Fleet(FakeFleet().nodes, outer_clone=clone)
                 with patch.object(fleet_module.subprocess, 'run', return_value=self.response(200, {})) as run:
-                    fleet.api({'path': '/api/v1/gateway/status'})
+                    fleet.api({'path': '/api/v1/hub/status'})
                 self.assertEqual(run.call_count, 1)
-                self.assert_request(run.call_args, 'gateway', 'GET', '/api/v1/gateway/status')
+                self.assert_request(run.call_args, 'gateway', 'GET', '/api/v1/hub/status')
                 if clone:
                     self.assertIn(clone, run.call_args.args[0])
 
@@ -1026,11 +1026,11 @@ if __name__ == '__main__':
 
 
 class BusySwapRetryFixtureTest(unittest.TestCase):
-    """Fixtures of the busy agent swap proofs (gateway/release-automation, node/converge)."""
+    """Fixtures of the busy agent swap proofs (hub/release-automation, node/converge)."""
 
     CASES = (
-        'command: gateway:status\n'
-        'chart: gateway/status\n'
+        'command: hub:status\n'
+        'chart: hub/status\n'
         'target: gateway\n'
         'sources: [gateway]\n'
         'cases:\n'
@@ -1066,8 +1066,8 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
         unbuilt = {name for name, item in table.items() if item.function is None}
         self.assertTrue({'replica_relay_hold', 'release_source_fixture'} <= unbuilt)
         names = set()
-        for family, file in (('gateway', 'release-automation-busy-swap'), ('node', 'converge-busy-swap'),
-                             ('gateway', 'release-automation'), ('node', 'converge'),
+        for family, file in (('hub', 'release-automation-busy-swap'), ('node', 'converge-busy-swap'),
+                             ('hub', 'release-automation'), ('node', 'converge'),
                              ('task', 'resolve-conflicts'), ('instance', 'transfer')):
             loaded = spec_module.load(PROOF_ROOT / family / f'{file}.cases.yaml', PROOF_ROOT / 'batches.yaml')
             for case in loaded.cases:

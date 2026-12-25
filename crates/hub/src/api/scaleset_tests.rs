@@ -1647,7 +1647,7 @@ async fn integrated_single_job_proof_succeeds_end_to_end_with_v050_protocol_seal
         let proof_row = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
         assert_eq!(proof_row.phase, Phase::Cleaned);
         assert!(proof_row.hub_cleanup_verified);
-        assert!(proof_row.technician_cleanup_verified);
+        assert!(proof_row.agent_cleanup_verified);
         assert!(sdb::active_or_quarantined().await.unwrap().is_none());
         assert_eq!(
             proof_row.owner_name,
@@ -1887,7 +1887,7 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
             let rec = sdb::get(op.id).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
 
             {
                 let st = gh.state.lock().unwrap();
@@ -2100,7 +2100,7 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
                 "Hub resources were verified deleted"
             );
             assert!(
-                !rec.technician_cleanup_verified,
+                !rec.agent_cleanup_verified,
                 "Technician cleanup stays unverified"
             );
 
@@ -2167,7 +2167,7 @@ async fn teardown_failure_quarantines_and_blocks_new_proofs_across_restarts() {
         let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
         assert_eq!(rec.phase, Phase::Quarantined);
         assert!(!rec.hub_cleanup_verified);
-        assert!(rec.technician_cleanup_verified);
+        assert!(rec.agent_cleanup_verified);
 
         let (blocked_status, blocked_body) = call(
             &s,
@@ -2909,7 +2909,7 @@ async fn verified_cleanup_on_start_failure_and_timeout_preserves_failure_and_adm
             let rec = sdb::get(first_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
             assert_eq!(std::fs::read_dir(&target.state_dir).unwrap().count(), 0);
             let container = rec.container_name.as_deref().unwrap();
             assert!(
@@ -2987,7 +2987,7 @@ async fn verified_cleanup_on_start_failure_and_timeout_preserves_failure_and_adm
             let rec = sdb::get(first_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
             assert_eq!(std::fs::read_dir(&target.state_dir).unwrap().count(), 0);
             let container = rec.container_name.as_deref().unwrap();
             assert!(
@@ -3062,7 +3062,7 @@ async fn uncertain_cleanup_mismatched_evidence_or_bare_error_code_quarantines_an
             let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Quarantined);
             assert!(rec.hub_cleanup_verified);
-            assert!(!rec.technician_cleanup_verified);
+            assert!(!rec.agent_cleanup_verified);
 
             let (blocked_status, blocked_body) = call(
                 &s,
@@ -3111,7 +3111,7 @@ async fn uncertain_cleanup_mismatched_evidence_or_bare_error_code_quarantines_an
 
             let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Quarantined);
-            assert!(!rec.technician_cleanup_verified);
+            assert!(!rec.agent_cleanup_verified);
 
             let (blocked_status, blocked_body) = call(
                 &s,
@@ -3171,7 +3171,7 @@ async fn uncertain_cleanup_mismatched_evidence_or_bare_error_code_quarantines_an
 
             let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Quarantined);
-            assert!(!rec.technician_cleanup_verified);
+            assert!(!rec.agent_cleanup_verified);
 
             let (blocked_status, blocked_body) = call(
                 &s,
@@ -3236,7 +3236,7 @@ async fn runner_exit_zero_without_authoritative_successful_completion_fails_clos
             let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
         })
         .await;
     }
@@ -3374,7 +3374,7 @@ async fn runner_exit_zero_without_authoritative_successful_completion_fails_clos
             let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
             let st = gh.state.lock().unwrap();
             assert!(st.all_owned_sessions_deleted());
             assert!(st.all_created_scale_sets_deleted());
@@ -3646,7 +3646,7 @@ async fn private_repo_proof_succeeds_end_to_end_with_independent_scoped_tokens_l
         let proof_row = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
         assert_eq!(proof_row.phase, Phase::Cleaned);
         assert!(proof_row.hub_cleanup_verified);
-        assert!(proof_row.technician_cleanup_verified);
+        assert!(proof_row.agent_cleanup_verified);
         assert_eq!(proof_row.repository, PRIVATE_PROOF_REPOSITORY);
         assert_eq!(proof_row.repository_id, PRIVATE_PROOF_REPOSITORY_ID);
 
@@ -4096,7 +4096,7 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
             let rec = sdb::get(op.id).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
 
             let st = gh.state.lock().unwrap();
             assert_eq!(st.org_installation_calls, 0);
@@ -4246,7 +4246,7 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
             let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
             let st = gh.state.lock().unwrap();
             assert_eq!(st.org_installation_calls, 0);
             assert_eq!(st.removed_runners, vec![500]);
@@ -4291,7 +4291,7 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
             let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Quarantined);
             assert!(rec.hub_cleanup_verified);
-            assert!(!rec.technician_cleanup_verified);
+            assert!(!rec.agent_cleanup_verified);
 
             let (status, reply) = call(
                 &s,
@@ -4473,7 +4473,7 @@ async fn private_repo_direct_job_assigned_zero_uuid_lifecycle_succeeds_without_a
             "SQLite runner_request_id must stay NULL on direct 0+UUID assignment"
         );
         assert!(proof_row.hub_cleanup_verified);
-        assert!(proof_row.technician_cleanup_verified);
+        assert!(proof_row.agent_cleanup_verified);
 
         {
             let st = gh.state.lock().unwrap();
@@ -4671,7 +4671,7 @@ async fn private_repo_direct_zero_id_negative_controls_and_teardown_failure() {
             assert_eq!(rec.phase, Phase::Cleaned, "{label}");
             assert_eq!(rec.runner_request_id, None, "{label}");
             assert!(rec.hub_cleanup_verified, "{label}");
-            assert!(rec.technician_cleanup_verified, "{label}");
+            assert!(rec.agent_cleanup_verified, "{label}");
 
             let st = gh.state.lock().unwrap();
             assert!(st.acquired_jobs.is_empty(), "{label}: zero acquirejobs");
@@ -4900,7 +4900,7 @@ async fn private_repo_direct_zero_id_negative_controls_and_teardown_failure() {
             assert_eq!(rec.phase, Phase::Quarantined);
             assert_eq!(rec.runner_request_id, None);
             assert!(!rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
             {
                 let st = gh.state.lock().unwrap();
                 assert!(st.acquired_jobs.is_empty());
@@ -5105,7 +5105,7 @@ async fn guarded_cleanup_synthetic_incident_reproduction_verified_absence_and_ow
             assert_eq!(result["scale_set_delete_attempted"], false);
             assert!(result.get("post_delete_lookup").is_none());
             assert_eq!(result["hub_cleanup_verified"], true);
-            assert_eq!(result["technician_cleanup_verified"], true);
+            assert_eq!(result["agent_cleanup_verified"], true);
             assert_eq!(result["quarantine_released"], true);
 
             // Original failed Operation is completely untouched.
@@ -5116,7 +5116,7 @@ async fn guarded_cleanup_synthetic_incident_reproduction_verified_absence_and_ow
             let rec = sdb::get(incident_id).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
             assert_eq!(rec.quarantine_reason, None);
 
             // Verify repo-limited recovery auth ONLY, strict 200 cross-check, zero mutations,
@@ -6162,7 +6162,7 @@ async fn normal_private_proof_cleanup_protects_204_and_public_proof_keeps_fail_c
             let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Cleaned);
             assert!(rec.hub_cleanup_verified);
-            assert!(rec.technician_cleanup_verified);
+            assert!(rec.agent_cleanup_verified);
             let st = gh.state.lock().unwrap();
             assert_eq!(st.list_group_only_calls, 1);
             assert!(st.list_by_name_calls >= 2); // pre-create check + post-delete 204 cross-check

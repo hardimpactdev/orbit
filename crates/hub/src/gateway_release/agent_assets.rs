@@ -290,7 +290,7 @@ fn cache_agent(dir: &FsPath, commit: &str, download: Download) -> Result<(Agent,
 fn missing() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
-        "gateway.agent_asset_missing",
+        "hub.agent_asset_missing",
         "No agent build exists for this commit.",
     )
 }
@@ -298,7 +298,7 @@ fn missing() -> ApiError {
 fn unavailable() -> ApiError {
     ApiError::new(
         StatusCode::BAD_GATEWAY,
-        "gateway.agent_asset_unavailable",
+        "hub.agent_asset_unavailable",
         "The agent build could not be verified and downloaded.",
     )
 }
@@ -306,7 +306,7 @@ fn unavailable() -> ApiError {
 fn forbidden() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,
-        "gateway.agent_asset_forbidden",
+        "hub.agent_asset_forbidden",
         "An active WireGuard peer and a valid download grant are required.",
     )
 }
@@ -562,15 +562,15 @@ fn release_origin() -> ApiResult<AssetOrigin> {
     AssetOrigin::configured().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "gateway.agent_assets_disabled",
+            "hub.agent_assets_disabled",
             "The Gateway has no HTTPS release origin.",
         )
     })
 }
 
 /// Verifies the published tarball before an automated rollout writes any Tool pins.
-/// `gateway.agent_asset_missing` means the commit has no Linux build;
-/// `gateway.agent_asset_not_ready` means no verified retained signed Darwin build is ready.
+/// `hub.agent_asset_missing` means the commit has no Linux build;
+/// `hub.agent_asset_not_ready` means no verified retained signed Darwin build is ready.
 pub(super) async fn rollout_pin(
     source: &crate::github::release::Settings,
     api: &str,
@@ -805,12 +805,12 @@ mod tests {
         app.get(path(&pin.url))
             .await
             .assert_status(StatusCode::FORBIDDEN)
-            .assert_json_path("error.code", "gateway.agent_asset_forbidden");
+            .assert_json_path("error.code", "hub.agent_asset_forbidden");
         app.get(path(&signed.url))
             .with_ip([192, 0, 2, 1])
             .await
             .assert_status(StatusCode::FORBIDDEN)
-            .assert_json_path("error.code", "gateway.agent_asset_forbidden");
+            .assert_json_path("error.code", "hub.agent_asset_forbidden");
         // Only a signed request from a WireGuard peer reaches release retrieval.
         app.get(path(&signed.url))
             .with_ip(SERVING_IP)
@@ -838,7 +838,7 @@ mod tests {
     async fn darwin_pins_renew_for_darwin_and_linux_pins_keep_their_format(_app: Application) {
         let origin = AssetOrigin::configured().unwrap();
         let commit = "a".repeat(40);
-        let base = format!("https://gateway.orbit/api/v1/gateway/agent-assets/{commit}/download");
+        let base = format!("https://gateway.orbit/api/v1/hub/agent-assets/{commit}/download");
 
         let linux = origin.pin(&commit, Platform::LinuxX86_64, "b".repeat(64));
         assert_eq!(linux.url, base);
@@ -927,7 +927,7 @@ mod tests {
                 .with_ip(nick_ip)
                 .await
                 .assert_status(StatusCode::FORBIDDEN)
-                .assert_json_path("error.code", "gateway.agent_asset_forbidden");
+                .assert_json_path("error.code", "hub.agent_asset_forbidden");
         }
         // Another WireGuard peer cannot use nick's node-bound grant.
         for wrong_peer in [mini_ip, [10, 44, 0, 1]] {
@@ -935,7 +935,7 @@ mod tests {
                 .with_ip(wrong_peer)
                 .await
                 .assert_status(StatusCode::FORBIDDEN)
-                .assert_json_path("error.code", "gateway.agent_asset_forbidden");
+                .assert_json_path("error.code", "hub.agent_asset_forbidden");
         }
         // A valid node-bound macOS grant reaches retained signed lookup and fails closed when missing.
         app.get(path(&darwin.url))
@@ -1367,7 +1367,7 @@ mod tests {
         // 1. Darwin pin route returns strictly the retained signed archive (not unsigned GitHub).
         let pin_resp = app
             .get(format!(
-                "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+                "/api/v1/hub/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
             ))
             .with_ip(SERVING_IP)
             .await;
@@ -1377,7 +1377,7 @@ mod tests {
             .assert_json_path(
                 "data.release.url",
                 format!(
-                    "https://gateway.orbit/api/v1/gateway/agent-assets/{COMMIT_SIGNED}/download?platform=darwin-arm64"
+                    "https://gateway.orbit/api/v1/hub/agent-assets/{COMMIT_SIGNED}/download?platform=darwin-arm64"
                 ),
             )
             .assert_json_path("data.release.sha256", signed_archive_sha.as_str())
@@ -1585,7 +1585,7 @@ mod tests {
 
         // 1. Missing (even though GitHub has an unsigned Darwin build for COMMIT_UNSIGNED).
         app.get(format!(
-            "/api/v1/gateway/agent-assets/{COMMIT_UNSIGNED}?platform=darwin-arm64"
+            "/api/v1/hub/agent-assets/{COMMIT_UNSIGNED}?platform=darwin-arm64"
         ))
         .with_ip(SERVING_IP)
         .await
@@ -1622,7 +1622,7 @@ mod tests {
         .await
         .unwrap();
         app.get(format!(
-            "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+            "/api/v1/hub/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
         ))
         .with_ip(SERVING_IP)
         .await
@@ -1650,7 +1650,7 @@ mod tests {
         .await
         .unwrap();
         app.get(format!(
-            "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+            "/api/v1/hub/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
         ))
         .with_ip(SERVING_IP)
         .await
@@ -1667,7 +1667,7 @@ mod tests {
 
         // 3. Ephemeral non-retained signing fails closed with not_retained.
         app.get(format!(
-            "/api/v1/gateway/agent-assets/{COMMIT_EPHEMERAL}?platform=darwin-arm64"
+            "/api/v1/hub/agent-assets/{COMMIT_EPHEMERAL}?platform=darwin-arm64"
         ))
         .with_ip(SERVING_IP)
         .await
@@ -1734,7 +1734,7 @@ mod tests {
         fs::write(&retained.retained.artifact, &tampered).unwrap();
 
         app.get(format!(
-            "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+            "/api/v1/hub/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
         ))
         .with_ip(SERVING_IP)
         .await
@@ -2090,7 +2090,7 @@ mod tests {
         // 1. New Orbit Agent.app .zip pin & download serve application/zip + DARWIN_APP_BUNDLE_SOURCE.
         let zip_pin_resp = app
             .get(format!(
-                "/api/v1/gateway/agent-assets/{COMMIT_ZIP}?platform=darwin-arm64"
+                "/api/v1/hub/agent-assets/{COMMIT_ZIP}?platform=darwin-arm64"
             ))
             .with_ip(SERVING_IP)
             .await;
@@ -2164,7 +2164,7 @@ mod tests {
         // 2. Legacy retained .tar.gz stays backward-compatible with application/gzip + "orbit-agent".
         let tar_pin_resp = app
             .get(format!(
-                "/api/v1/gateway/agent-assets/{COMMIT_LEGACY}?platform=darwin-arm64"
+                "/api/v1/hub/agent-assets/{COMMIT_LEGACY}?platform=darwin-arm64"
             ))
             .with_ip(SERVING_IP)
             .await;
@@ -2230,8 +2230,8 @@ mod tests {
         record_serving().await;
         let commit = "a".repeat(40);
         for path in [
-            format!("/api/v1/gateway/agent-assets/{commit}?platform=windows"),
-            format!("/api/v1/gateway/agent-assets/{commit}/download?platform=windows"),
+            format!("/api/v1/hub/agent-assets/{commit}?platform=windows"),
+            format!("/api/v1/hub/agent-assets/{commit}/download?platform=windows"),
         ] {
             app.get(path)
                 .with_ip(SERVING_IP)

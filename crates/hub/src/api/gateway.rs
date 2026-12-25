@@ -21,9 +21,9 @@ static OPENAPI_SHA256: LazyLock<HeaderValue> = LazyLock::new(|| {
 });
 
 pub fn routes(route: &mut super::Api<'_>) {
-    route.get("gateway:status", "/gateway/status", status);
-    route.get("gateway:trust", "/ca/root", root_ca);
-    route.get("gateway:openapi", "/openapi.json", openapi);
+    route.get("hub:status", "/hub/status", status);
+    route.get("hub:trust", "/ca/root", root_ca);
+    route.get("hub:openapi", "/openapi.json", openapi);
 }
 
 async fn status(state: Inject<AppState>) -> ApiResult {
@@ -56,7 +56,7 @@ async fn root_ca() -> ApiResult<Response> {
     let certificate = db::pki::root_certificate().await?.ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "gateway.ca_unavailable",
+            "hub.ca_unavailable",
             "The Fleet Root CA is unavailable.",
         )
     })?;
@@ -111,7 +111,7 @@ mod tests {
             .with_ip(PEER)
             .await
             .assert_status(StatusCode::SERVICE_UNAVAILABLE)
-            .assert_json_path("error.code", "gateway.ca_unavailable");
+            .assert_json_path("error.code", "hub.ca_unavailable");
         assert!(db::pki::root_certificate().await.unwrap().is_none());
 
         let stored = crate::pki::generate(false).await.unwrap();
@@ -164,7 +164,7 @@ mod tests {
         let repository = crate::github::release::DEFAULT_REPOSITORY;
         assert_eq!(repository, "hardimpactdev/orbit");
         let spec: Value = serde_json::from_str(OPENAPI).unwrap();
-        let description = spec["paths"]["/api/v1/gateway/release-automation"]["get"]["description"]
+        let description = spec["paths"]["/api/v1/hub/release-automation"]["get"]["description"]
             .as_str()
             .unwrap();
         assert!(description.contains(&format!("The source defaults to `{repository}`")));

@@ -500,7 +500,7 @@ async fn release_checks_wake_the_worker_and_admit_a_release(app: Application) {
     let (status, _) = call(
         &s,
         Method::POST,
-        "/api/v1/gateway/release-automation/enable",
+        "/api/v1/hub/release-automation/enable",
         None,
     )
     .await;

@@ -2,7 +2,7 @@ sequenceDiagram
   %% kind: tasks.publish_and_merge
   %% internal: `tasks.publish_and_merge` names the Gateway's reactions from a task's final approval to its merged or closed pull request; it is not a public API command, HTTP endpoint or MCP tool. Its steps run as the internal Operations `tasks.sync`, `tasks.publish`, `tasks.pr_ready` and, with `auto_merge`, `tasks.pr_merge`
   %% internal: trusted GitHub feedback and merge rounds act only on a published pull request; `task:request-changes` on a published approval starts the same fixup round as trusted feedback (see `task/request-changes`)
-  %% internal: Task reactions run independently of Factory. Merge admission also requires auto_merge.
+  %% internal: Task reactions run with or without auto_merge. Merge admission requires it.
   %% internal: red CI is read on any signed check event for a published head, green or red, so a failed run that ends before a passing one still counts; a round is recorded as the fix-up source `checks:<head>` in `task_feedback_fixups`, which also counts the task's red CI rounds
   %% internal: pulls/reactive.rs refreshes live state on relevant deliveries, publication and the ten-minute reconciliation. Overlapping ticks skip and a failed read leaves the pull request for a later refresh.
   %% internal: `task_pull_state` keeps, per pull request and always for one head, the first red check (`failed_sha`, `failed_check`, its check run and workflow run IDs) and GitHub's last dequeue (`dequeued_sha`, `dequeued_reason`, `dequeued_group_sha`); a new head clears both; a merged pull request drops its row, while one closed unmerged keeps it, and a `pull_request` `reopened` ends a dequeue's hold, as does Orbit queuing the pull request again, which starts a new queue cycle; a red check a delivery names is recorded once the live read confirms its commit is the head, and a later failure never replaces the first one recorded; the first red check is audit evidence for `task:insights` and never holds admission by itself
@@ -190,7 +190,7 @@ sequenceDiagram
     alt merged webhook
       GH-)G: pull_request closed · merged<br/>merged_at · merged head
       %%> What it does:
-      %%> - read by the tasks extension whether or not Factory is on
+      %%> - read by the tasks extension whether or not `auto_merge` is on
     else reconciliation tick
       G->>GH: Read each open task's pull request<br/>every ten minutes
       GH-->>G: state · merged · merged_at · base · head
@@ -270,7 +270,7 @@ sequenceDiagram
   else pull request closed without merging
     GH-)G: pull_request closed · not merged<br/>or the reconciliation tick reads it closed
     %%> Checks:
-    %%> - with or without Factory; a pull request no open task published, or one whose task recorded a merge, matches nothing
+    %%> - with or without `auto_merge`; a pull request no open task published, or one whose task recorded a merge, matches nothing
     %%> - in the background, under the task lock once it is free: a task that ended or merged meanwhile, or whose end already waits for its safety wake, is left alone, so it ends once
     %%> - GitHub is read live again: a pull request reopened by then changes nothing, and one that merged into the default branch records the merge and ends the task as merged instead; a read that fails changes nothing until the next delivery or tick
     G->>GH: Confirm the close under the task lock

@@ -377,7 +377,7 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) ->
     {
         return ResultRecord::error(
             Outcome::Failed,
-            "gateway.release_swap_failed",
+            "hub.release_swap_failed",
             format!("Could not apply the Hub's NATS broker config. {err:#}"),
             Some(plan.snapshot.clone()),
         );
@@ -429,13 +429,13 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) ->
     match recovery {
         Ok(()) => ResultRecord::error(
             Outcome::SwitchedBack,
-            "gateway.release_switched_back",
+            "hub.release_switched_back",
             format!("The previous Gateway is serving again. {err:#}"),
             snapshot,
         ),
         Err(recovery) => ResultRecord::error(
             Outcome::Failed,
-            "gateway.release_rollback_failed",
+            "hub.release_rollback_failed",
             format!("The release failed ({err:#}). Recovery failed ({recovery:#})."),
             snapshot,
         ),
@@ -1190,7 +1190,7 @@ mod tests {
             assert_eq!(result.outcome, Outcome::SwitchedBack);
             assert_eq!(
                 result.error_code.as_deref(),
-                Some("gateway.release_switched_back")
+                Some("hub.release_switched_back")
             );
             if !interrupted {
                 assert!(host.units.starts_with(&[
@@ -1618,7 +1618,7 @@ mod tests {
         assert_eq!(outcome.outcome, Outcome::Failed);
         assert_eq!(
             outcome.error_code.as_deref(),
-            Some("gateway.release_swap_failed")
+            Some("hub.release_swap_failed")
         );
         assert!(
             outcome
@@ -1741,7 +1741,7 @@ mod tests {
         assert_eq!(recovered.outcome, Outcome::SwitchedBack);
         assert_eq!(
             recovered.error_code.as_deref(),
-            Some("gateway.release_switched_back")
+            Some("hub.release_switched_back")
         );
         assert_eq!(recovered.snapshot.as_ref(), Some(&plan.snapshot));
         assert!(

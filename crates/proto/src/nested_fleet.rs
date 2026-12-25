@@ -22,8 +22,9 @@ pub const DEVICE: &str = "inner-pool";
 /// The most inner app nodes a Project names.
 pub const MAX_NODES: usize = 15;
 
-/// The members a request may name.
-pub const MEMBERS: [&str; 6] = ["api", "gateway", "nodes", "inner_size", "memory", "swap"];
+/// The members a request may name. The Hub's API calls [`NestedFleet::gateway`] `hub`; stored fleets and orders to an
+/// agent keep `gateway`.
+pub const MEMBERS: [&str; 6] = ["api", "hub", "nodes", "inner_size", "memory", "swap"];
 
 /// The inner Gateway guest when the Project names none.
 pub const DEFAULT_GATEWAY: &str = "gateway";
@@ -130,7 +131,7 @@ impl NestedFleet {
             return err("api", "must be http://<private IPv4>:<port> with no path");
         }
         if !guest_name(&self.gateway) {
-            return err("gateway", "must be an Incus container name");
+            return err("hub", "must be an Incus container name");
         }
         if self.nodes.is_empty() || self.nodes.len() > MAX_NODES {
             return err("nodes", "must name 1 to 15 inner nodes");
@@ -140,7 +141,7 @@ impl NestedFleet {
                 return err("nodes", "each must be an Incus container name");
             }
             if self.nodes[..i].contains(node) || *node == self.gateway {
-                return err("nodes", "must not repeat a name or name the gateway");
+                return err("nodes", "must not repeat a name or name the hub");
             }
         }
         for (field, value) in [
@@ -258,7 +259,7 @@ mod tests {
             ("api", |f| f.api = "http://10.0.0.1:8080/api".into()),
             ("api", |f| f.api = "http://8.8.8.8:8080".into()),
             ("api", |f| f.api = "http://10.0.0.1".into()),
-            ("gateway", |f| f.gateway = "-g".into()),
+            ("hub", |f| f.gateway = "-g".into()),
             ("nodes", |f| f.nodes.clear()),
             ("nodes", |f| f.nodes.push("app-dev".into())),
             ("nodes", |f| f.nodes.push("gateway".into())),

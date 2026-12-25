@@ -51,7 +51,7 @@ cases:
     summary: POST /mcp tools/list exposes the Gateway route table with valid schemas and core tools.
     act:
       - mcp_list:
-          has: [gateway-status, node-list, project-list, instance-list, operation-show, node-access-add, realtime-show, env-update, project-source, instance-setup]
+          has: [hub-status, node-list, project-list, instance-list, operation-show, node-access-add, realtime-show, env-update, project-source, instance-setup]
           none: [github-app-adopt, github-token, seed-archive-create, realtime-auth, conn-environment-session, node-credentials]
           min_count: 10
           schema_valid: true
@@ -78,13 +78,13 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: tools-call-gateway-status
+  - id: tools-call-hub-status
     batch: fresh-fleet
     covers: [main, tools-call]
-    summary: tools/call gateway-status returns the same healthy Gateway status JSON as HTTP GET /api/v1/gateway/status.
+    summary: tools/call hub-status returns the same healthy Gateway status JSON as HTTP GET /api/v1/hub/status.
     act:
       - mcp:
-          tool: gateway-status
+          tool: hub-status
           arguments: {}
           is_error: false
           expect:

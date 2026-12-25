@@ -13,7 +13,7 @@ curl -sS -X POST "https://gateway.orbit/api/v1/github/app/install" \
   -d '{
     "name": "orbit-acme",
     "owner": "acme",
-    "gateway_url": "https://gateway.orbit",
+    "hub_url": "https://gateway.orbit",
     "webhook_url": "https://hooks.example.com/api/v1/github/webhook"
   }'
 ```
@@ -28,10 +28,10 @@ curl -sS -X POST "https://gateway.orbit/api/v1/github/app/install" \
 | --- | --- | --- | --- |
 | `name` | no | `"orbit"` | 1–34 ASCII letters, digits, spaces, `.`, `_`, or `-`, starting and ending with a letter or digit. Applies to a first registration only; GitHub prompts for another name in the browser if taken. |
 | `owner` | no | your personal account | GitHub organization login: 1–39 ASCII letters, digits, or `-`, starting and ending with a letter or digit. Applies to a first registration only. |
-| `gateway_url` | over MCP | request `Host` + `X-Forwarded-Proto` | Absolute `http://` or `https://` URL (max 2048 characters, no query, fragment, credentials, or whitespace; trailing `/` stripped). The operator's browser must reach this address so GitHub can redirect back to [`github:app:callback`](/api/github/app-callback). Required via MCP or when the request has no usable `Host`. |
+| `hub_url` | over MCP | request `Host` + `X-Forwarded-Proto` | Absolute `http://` or `https://` URL (max 2048 characters, no query, fragment, credentials, or whitespace; trailing `/` stripped). The operator's browser must reach this address so GitHub can redirect back to [`github:app:callback`](/api/github/app-callback). Required via MCP or when the request has no usable `Host`. |
 | `webhook_url` | no | omitted | Absolute `https://` URL (HTTPS only) where GitHub delivers App webhooks (typically `https://<gateway>/api/v1/github/webhook`). When set, the registration manifest includes `hook_attributes: { "url": webhook_url, "active": true }`. |
 
-- **Without an App (`step: "register"`)**: Generates a 64-character random `state`, stores only its SHA-256 digest with the registration details in SQLite (replacing any previous pending registration), and sets a 1-hour expiry. Returns `url: "{gateway_url}/api/v1/github/app/register?state={state}"`, `accounts: []`, `accounts_status: "unknown"`, and `observed_at: null`. Open `url` in a browser that can reach `gateway_url` to run [`github:app:register`](/api/github/app-register) and confirm on GitHub.
+- **Without an App (`step: "register"`)**: Generates a 64-character random `state`, stores only its SHA-256 digest with the registration details in SQLite (replacing any previous pending registration), and sets a 1-hour expiry. Returns `url: "{hub_url}/api/v1/github/app/register?state={state}"`, `accounts: []`, `accounts_status: "unknown"`, and `observed_at: null`. Open `url` in a browser that can reach `hub_url` to run [`github:app:register`](/api/github/app-register) and confirm on GitHub.
 - **With an App (`step: "install"`)**: Returns `url: "https://github.com/apps/{slug}/installations/new"` along with the recorded `accounts`, `accounts_status` (`unknown`, `current`, or `stale`), and `observed_at`. The Gateway also checks GitHub for updated webhook subscriptions. Open `url` in a browser to install the App on an account or adjust its repository selection, then call [`github:app:sync`](/api/github/app-sync) (or wait for an installation webhook) to update the stored list.
 
 ## Flow
@@ -39,7 +39,7 @@ curl -sS -X POST "https://gateway.orbit/api/v1/github/app/install" \
 <div className="flow-at" data-chart="github/app-install"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI caller (`orbit github:app:install`) with HTTP and MCP (`github-app-install`), adding explicit `gateway_url` and `webhook_url` inputs.
+- Replaced the CLI caller (`orbit github:app:install`) with HTTP and MCP (`github-app-install`), adding explicit `hub_url` and `webhook_url` inputs.
 - Stores only the SHA-256 digest of the single-use registration `state` and encrypts both the private key and optional webhook secret with `APP_KEY`.
 - Removed the Swamp run contrast and noted that `github:app:callback` is a browser route outside Activity middleware and drops a failed registration rather than recording `status: "failed"`.
 </Accordion>
@@ -49,5 +49,5 @@ curl -sS -X POST "https://gateway.orbit/api/v1/github/app/install" \
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
-| `422` | `validation_failed` | Invalid JSON, unknown field, invalid `name`, `owner`, `gateway_url`, or `webhook_url`, or missing `gateway_url` with no usable `Host`. |
+| `422` | `validation_failed` | Invalid JSON, unknown field, invalid `name`, `owner`, `hub_url`, or `webhook_url`, or missing `hub_url` with no usable `Host`. |
 | `500` | `internal` | Internal database or random-source error. |

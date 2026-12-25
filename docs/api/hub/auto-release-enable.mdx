@@ -1,0 +1,23 @@
+---
+title: "hub:auto-release:enable"
+sidebarTitle: "hub:auto-release:enable"
+openapi: "/openapi.json POST /api/v1/hub/release-automation/enable"
+description: "Enable automatic Hub releases."
+---
+
+Enable [automatic releases and fleet rollouts](/concepts/fleet-releases). A paused worker also needs a [resume](/api/hub/auto-release-resume).
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/hub/release-automation/enable"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `hub-auto-release-enable`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |

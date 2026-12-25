@@ -3,7 +3,7 @@ title: "Automatic releases and fleet rollouts"
 description: "How the Gateway verifies, deploys, and converges published Orbit releases."
 ---
 
-Enable [automatic releases](/api/gateway/auto-release-enable) to update an adopted Gateway, converge online managed Linux Nodes, and roll out signed Agent updates to online managed macOS Nodes from green builds on `main`.
+Enable [automatic releases](/api/hub/auto-release-enable) to update an adopted Gateway, converge online managed Linux Nodes, and roll out signed Agent updates to online managed macOS Nodes from green builds on `main`.
 
 The Gateway uses the configured release repository and Required check. It looks for binaries with checksums on the `builds-main` release. Set `ORBIT_HUB_RELEASE_URL` (or its older name `ORBIT_GATEWAY_RELEASE_URL`) to the HTTPS origin the Nodes use to download private Agent assets. The Gateway verifies an Agent tarball before changing any pins and supplies short-lived download grants to Nodes.
 
@@ -50,7 +50,7 @@ The deferred attempt, its attempt history and `next_retry_at` are stored with th
 
 Before a retry, automation rereads its controls and the newest verified release. These cancel the retry and keep its failed Operations and history:
 
-- [Disabling automation](/api/gateway/auto-release-disable) or an operator pause. Enabling or resuming checks again without resetting attempts already used for the same Node and Agent commit.
+- [Disabling automation](/api/hub/auto-release-disable) or an operator pause. Enabling or resuming checks again without resetting attempts already used for the same Node and Agent commit.
 - A newer verified release. It starts its own attempt.
 - A changed Gateway commit or Agent pin.
 
@@ -64,9 +64,9 @@ Online managed macOS Nodes update their `orbit-agent` Tool through individual `t
 
 ### Signed pins and node-bound downloads
 
-For `platform=darwin-arm64`, `GET /api/v1/gateway/agent-assets/{commit}?platform=darwin-arm64` resolves strictly from the Hub's verified, durably retained signed Darwin Technician archive and never falls back to unsigned GitHub release assets. When no verified retained signed build is ready for the commit, the endpoint returns `409 gateway.agent_asset_not_ready` with `details.platform` (`"darwin-arm64"`), `details.reason` (`"missing"`, `"in_progress"`, `"not_retained"`, or `"corrupt"`), and `details.retryable`.
+For `platform=darwin-arm64`, `GET /api/v1/hub/agent-assets/{commit}?platform=darwin-arm64` resolves strictly from the Hub's verified, durably retained signed Darwin Technician archive and never falls back to unsigned GitHub release assets. When no verified retained signed build is ready for the commit, the endpoint returns `409 hub.agent_asset_not_ready` with `details.platform` (`"darwin-arm64"`), `details.reason` (`"missing"`, `"in_progress"`, `"not_retained"`, or `"corrupt"`), and `details.retryable`.
 
-When the Gateway dispatches a macOS `orbit-agent` Tool order (`tool.install`, `tool.update`, or `tool.converge`), it re-verifies the retained signed archive and mints a short-lived download grant that binds both `platform=darwin-arm64` and `node=<name>` in the query string and HMAC signature. `GET /api/v1/gateway/agent-assets/{commit}/download` serves a `darwin-arm64` archive only to that registered managed macOS WireGuard peer when its stored `orbit-agent` Tool pin matches both `commit` and `sha256`, refusing other callers or mismatched pins with `403 gateway.agent_asset_forbidden`, unconfigured release origins with `503 gateway.agent_assets_disabled`, and unready, corrupt, or digest-mismatched archives with `409 gateway.agent_asset_not_ready` (`details.reason`: `"missing"`, `"in_progress"`, `"not_retained"`, `"corrupt"`, or `"digest_mismatch"`). After a swap, the Gateway checks the running executable's `binary_sha256` against the verified signed binary digest (distinct from the signed tarball SHA-256), failing with `tool.agent_runtime_drift` on mismatch.
+When the Gateway dispatches a macOS `orbit-agent` Tool order (`tool.install`, `tool.update`, or `tool.converge`), it re-verifies the retained signed archive and mints a short-lived download grant that binds both `platform=darwin-arm64` and `node=<name>` in the query string and HMAC signature. `GET /api/v1/hub/agent-assets/{commit}/download` serves a `darwin-arm64` archive only to that registered managed macOS WireGuard peer when its stored `orbit-agent` Tool pin matches both `commit` and `sha256`, refusing other callers or mismatched pins with `403 hub.agent_asset_forbidden`, unconfigured release origins with `503 hub.agent_assets_disabled`, and unready, corrupt, or digest-mismatched archives with `409 hub.agent_asset_not_ready` (`details.reason`: `"missing"`, `"in_progress"`, `"not_retained"`, `"corrupt"`, or `"digest_mismatch"`). After a swap, the Gateway checks the running executable's `binary_sha256` against the verified signed binary digest (distinct from the signed tarball SHA-256), failing with `tool.agent_runtime_drift` on mismatch.
 
 ### Canary order and two-step fixed-path rollout
 
@@ -75,13 +75,13 @@ Before any macOS Node performs its first signed fixed-path install, the selected
 An initial rollout on a macOS Node runs two passes with the same verified signed `(commit, pin)`:
 
 1. **Pass 1** pins and installs the verified signed build, then waits for the `tool.update` Operation to settle and the Node's live heartbeat to confirm the target `runtime_version` and signed `binary_sha256`. While running from `/opt/orbit-agent/<version>/bin/orbit-agent` before Pass 2 completes, the macOS agent defers Homebrew scans, non-agent Tool writes, and `metrics.exporter_converge` (`tool.agent_migration_pending`) while keeping core `orbit-agent` writes and teardown paths open.
-2. **Pass 2** dispatches an idempotent `tool.update` with the identical signed commit and pin so the agent verifies the Developer ID signature, atomically installs `/opt/orbit-agent/live/bin/orbit-agent` via `current -> live` (preserving the prior recovery copy on disk), confirms the fresh PID on the fixed path, and records durable completion in `activities` under `gateway:auto-release:macos-fixed-path`. See [macOS fixed-path activation and signature checks](/concepts/tools#macos-fixed-path-activation-and-signature-checks) for agent-side verification, rollback, and native macOS CI test coverage.
+2. **Pass 2** dispatches an idempotent `tool.update` with the identical signed commit and pin so the agent verifies the Developer ID signature, atomically installs `/opt/orbit-agent/live/bin/orbit-agent` via `current -> live` (preserving the prior recovery copy on disk), confirms the fresh PID on the fixed path, and records durable completion in `activities` under `hub:auto-release:macos-fixed-path`. See [macOS fixed-path activation and signature checks](/concepts/tools#macos-fixed-path-activation-and-signature-checks) for agent-side verification, rollback, and native macOS CI test coverage.
 
 Once a macOS Node records fixed-path completion, later signed releases upgrade directly in a single pass. Interrupted or transient failures (`operation.interrupted`, `tool.node_offline`, `tool.agent_swap_unconfirmed`, and `tool.agent_update_busy`) retry up to 3 times per `(node, commit)` with a 5-second cooldown; terminal failures or a Pass 2 that skips the fixed-path swap halt automatic updates for that Node without pausing Linux rollouts.
 
 ## Follow an attempt
 
-Use [`gateway:auto-release:status`](/api/gateway/auto-release-status) to see the last successful fleet commits and latest attempt. Follow an admitted attempt using its Operation ID. A failed canary holds the other Agent changes. A failed fleet converge pauses release automation, unless only a [busy agent swap](#busy-agent-swaps) caused it. Once you resolve the failure, call [`gateway:auto-release:resume`](/api/gateway/auto-release-resume).
+Use [`hub:auto-release:status`](/api/hub/auto-release-status) to see the last successful fleet commits and latest attempt. Follow an admitted attempt using its Operation ID. A failed canary holds the other Agent changes. A failed fleet converge pauses release automation, unless only a [busy agent swap](#busy-agent-swaps) caused it. Once you resolve the failure, call [`hub:auto-release:resume`](/api/hub/auto-release-resume).
 
 The [GitHub App](/concepts/github-app#webhook) wakes release automation on eligible check and release events; transient GitHub unavailability in webhook mode retries with bounded exponential backoff (60s, 120s, 300s, 900s) until recovery or the next wake. When release subscriptions are missing or unknown, the Gateway also checks every five minutes.
 

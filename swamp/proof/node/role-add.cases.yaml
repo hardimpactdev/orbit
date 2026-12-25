@@ -53,10 +53,10 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: hub-role-refused-under-both-names
+  - id: hub-role-refused-and-its-former-name-unknown
     batch: standing-fixture
     covers: [refused, validation]
-    summary: The Hub's role is known as `hub` and as `gateway`, and a node that hosts Instances is refused both alike.
+    summary: A node that hosts Instances is refused the Hub's role `hub`, and the role's former name `gateway` is no role.
     act:
       - api:
           method: POST

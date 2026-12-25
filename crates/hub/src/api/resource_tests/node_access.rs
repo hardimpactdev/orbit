@@ -64,7 +64,7 @@ async fn grant(app: &Application, serving: &str, consumer: &str) -> Value {
 async fn an_unknown_address_is_refused_and_a_bearer_token_does_not_help(app: Application) {
     record_serving().await;
     let res = app
-        .request(Method::GET, "/api/v1/gateway/status")
+        .request(Method::GET, "/api/v1/hub/status")
         .with_ip(IpAddr::V4(Ipv4Addr::new(10, 44, 0, 99)))
         .token("t")
         .header("x-forwarded-for", crate::api::tests::SERVING_IP.to_string())
@@ -78,7 +78,7 @@ async fn an_unknown_address_is_refused_and_a_bearer_token_does_not_help(app: App
     assert_eq!(body["error"]["code"], "peer.identity_unknown");
     // A request whose peer the server does not know is no node either.
     let res = app
-        .request(Method::GET, "/api/v1/gateway/status")
+        .request(Method::GET, "/api/v1/hub/status")
         .with_ip(Ipv4Addr::UNSPECIFIED)
         .await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
@@ -106,7 +106,7 @@ async fn trusted_proxy_preserves_forwarded_headers_through_http_kernel(app: Appl
     // A proxied request from the configured trusted proxy keeps X-Forwarded-For and
     // X-Forwarded-Proto through laravel-rust's kernel and authenticates the WireGuard peer.
     let ok = app
-        .request(Method::GET, "/api/v1/gateway/status")
+        .request(Method::GET, "/api/v1/hub/status")
         .with_ip(proxy)
         .header("host", "gateway.orbit")
         .header("origin", "https://gateway.orbit")
@@ -118,7 +118,7 @@ async fn trusted_proxy_preserves_forwarded_headers_through_http_kernel(app: Appl
 
     // A request from an untrusted peer still has its forwarded headers stripped and is refused.
     let untrusted = app
-        .request(Method::GET, "/api/v1/gateway/status")
+        .request(Method::GET, "/api/v1/hub/status")
         .with_ip(IpAddr::V4(Ipv4Addr::new(10, 44, 0, 99)))
         .header("x-forwarded-for", crate::api::tests::SERVING_IP.to_string())
         .header("x-forwarded-proto", "https")
@@ -134,7 +134,7 @@ async fn the_serving_host_reaches_everything_without_a_grant(app: Application) {
         &app,
         crate::api::tests::SERVING_IP,
         Method::GET,
-        "/api/v1/gateway/status",
+        "/api/v1/hub/status",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -146,14 +146,14 @@ async fn the_serving_host_reaches_everything_without_a_grant(app: Application) {
 async fn head_reaches_a_get_route_and_an_unregistered_method_does_not(app: Application) {
     record_serving().await;
     let serving = crate::api::tests::SERVING_IP;
-    for uri in ["/health", "/api/v1/gateway/status"] {
+    for uri in ["/health", "/api/v1/hub/status"] {
         let res = app.request(Method::HEAD, uri).with_ip(serving).await;
         assert_eq!(res.status(), StatusCode::OK, "HEAD {uri}");
         assert_eq!(res.text(), "", "HEAD {uri}");
     }
     let (status, _) = from(&app, serving, Method::POST, "/health").await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    let (status, _) = from(&app, serving, Method::DELETE, "/api/v1/gateway/status").await;
+    let (status, _) = from(&app, serving, Method::DELETE, "/api/v1/hub/status").await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
@@ -163,7 +163,7 @@ async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
     assert_eq!(mac["agent"], json!({"state": "agentless", "since": null}));
     assert_eq!(mac["wireguard_ip"], "10.44.0.6");
     assert_eq!(mac["platform"], "macos");
-    let (status, body) = from(&app, MAC, Method::GET, "/api/v1/gateway/status").await;
+    let (status, body) = from(&app, MAC, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], "node_access.required");
     assert_eq!(body["error"]["details"]["consumer_node"]["name"], "nick");
@@ -173,7 +173,7 @@ async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
     );
     let added = grant(&app, SERVING_NODE, "nick").await;
     assert_eq!(added["already_exists"], false);
-    let (status, _) = from(&app, MAC, Method::GET, "/api/v1/gateway/status").await;
+    let (status, _) = from(&app, MAC, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(status, StatusCode::OK);
     // A grant to the Gateway node reaches every node.
     db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
@@ -183,7 +183,7 @@ async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
     assert_eq!(status, StatusCode::OK);
     // An IPv4 address the server sees as IPv6 is the same caller.
     let mapped = IpAddr::V6(MAC.to_ipv6_mapped());
-    let (status, _) = from(&app, mapped, Method::GET, "/api/v1/gateway/status").await;
+    let (status, _) = from(&app, mapped, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(status, StatusCode::OK);
 }
 
@@ -221,7 +221,7 @@ async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) 
         ("/api/v1/nodes/sabre", StatusCode::OK),
         ("/api/v1/nodes/shark", StatusCode::FORBIDDEN),
         ("/api/v1/nodes/nope", StatusCode::FORBIDDEN),
-        ("/api/v1/gateway/status", StatusCode::FORBIDDEN),
+        ("/api/v1/hub/status", StatusCode::FORBIDDEN),
     ] {
         let (status, body) = from(&app, mini, Method::GET, uri).await;
         assert_eq!(status, expected, "{uri}: {body}");
@@ -234,7 +234,7 @@ async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) 
     let response = app
         .post("/api/v1/nodes/sabre/roles")
         .with_ip(mini)
-        .json(json!({"role": "gateway"}))
+        .json(json!({"role": "hub"}))
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(response.text().contains("node_access.required"));
@@ -529,7 +529,7 @@ async fn invalid_legacy_addresses_cannot_identify_callers(app: Application) {
             .await
             .unwrap();
         grant(&app, SERVING_NODE, name).await;
-        let (status, body) = from(&app, ip, Method::GET, "/api/v1/gateway/status").await;
+        let (status, body) = from(&app, ip, Method::GET, "/api/v1/hub/status").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{address}: {body}");
         assert_eq!(body["error"]["code"], "peer.identity_unknown");
         let response = app
@@ -560,7 +560,7 @@ async fn a_node_with_an_active_gateway_role_has_no_control_plane_authority(app: 
         .unwrap();
     sqlx_set_wireguard("gw", "10.44.0.2").await;
     let gw = Ipv4Addr::new(10, 44, 0, 2);
-    let (status, _) = from(&app, gw, Method::GET, "/api/v1/gateway/status").await;
+    let (status, _) = from(&app, gw, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -569,7 +569,7 @@ async fn a_node_with_an_active_gateway_role_has_no_control_plane_authority(app: 
     db::set_role("gw", "gateway", "active", Utc::now())
         .await
         .unwrap();
-    let (status, _) = from(&app, gw, Method::GET, "/api/v1/gateway/status").await;
+    let (status, _) = from(&app, gw, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -584,10 +584,10 @@ async fn a_node_with_an_active_gateway_role_has_no_control_plane_authority(app: 
     );
     grant(&app, "gw", "polar").await;
     let polar = Ipv4Addr::new(10, 44, 0, 8);
-    let (status, _) = from(&app, polar, Method::GET, "/api/v1/gateway/status").await;
+    let (status, _) = from(&app, polar, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     grant(&app, SERVING_NODE, "polar").await;
-    let (status, _) = from(&app, polar, Method::GET, "/api/v1/gateway/status").await;
+    let (status, _) = from(&app, polar, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(status, StatusCode::OK);
 }
 
@@ -616,7 +616,7 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
         Scope::Gateway
     );
     assert_eq!(
-        scope(&Method::GET, "/api/v1/gateway/status", &[]),
+        scope(&Method::GET, "/api/v1/hub/status", &[]),
         Scope::Gateway
     );
     assert_eq!(
@@ -756,7 +756,7 @@ async fn removing_your_own_grant_to_the_gateway_node_reports_self_lockout(app: A
     let (status, body) = from(&app, MAC, Method::DELETE, &uri).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["self_lockout"], true);
-    let (status, _) = from(&app, MAC, Method::GET, "/api/v1/gateway/status").await;
+    let (status, _) = from(&app, MAC, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 

@@ -476,7 +476,7 @@ async fn retire(m: &Movement) -> JobResult {
         // Recorded first: the restarted Gateway, or one systemd starts after a crash here, resumes past this point.
         record_step(RESTARTING, &json!({})).await?;
         let err = host(&m.state).restart_gateway().await;
-        return Err(JobError::coded("gateway.restart_failed", err));
+        return Err(JobError::coded("hub.restart_failed", err));
     }
     let confirm = switch_step(m);
     once(CONFIRMED, async {

@@ -109,7 +109,7 @@ Orbit rechecks each repair locally, then publishes the new head to the same draf
 
 #### Merge admission
 
-With [Factory](/concepts/factory) enabled and `auto_merge` on, Orbit checks the live head before queueing or merging a task pull request, including in a dependency group. The GitHub App’s pull request must be open and ready on the task branch, with no pending feedback, repair, conflict or queue hold. The latest independent task review receipt for that SHA must approve it. A brief verdict cannot qualify.
+With [`auto_merge`](/concepts/factory) on, Orbit checks the live head before queueing or merging a task pull request, including in a dependency group. The GitHub App’s pull request must be open and ready on the task branch, with no pending feedback, repair, conflict or queue hold. The latest independent task review receipt for that SHA must approve it. A brief verdict cannot qualify.
 
 CI must pass on **that same SHA**. Every check run must finish with `success`, `neutral` or `skipped`, every commit status must succeed and at least one result must succeed. In `hardimpactdev/orbit` and wherever a run or status reports `Required checks`, the `Required checks` run must succeed from GitHub Actions (App 15368). A matching status or another App’s job cannot substitute. If the head moves, neither approval nor green CI from the previous commit admits it.
 

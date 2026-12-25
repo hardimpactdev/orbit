@@ -176,24 +176,24 @@ pub(crate) enum ConnServerUse {
 ///
 /// # Errors
 ///
-/// `conn.station_release_missing` when no verified release is pinned, `conn.station_release_unverified` when the
+/// `conn.conn_server_release_missing` when no verified release is pinned, `conn.conn_server_release_unverified` when the
 /// pinned release is not the installed, active one.
 pub(crate) fn require_verified_conn_server(
     root: &Path,
     conn_server: Option<&orbit_proto::station::StationIdentity>,
 ) -> Result<(String, PathBuf), String> {
     let identity = conn_server.ok_or_else(|| {
-        "conn.station_release_missing: the node holds no verified Conn Server release; a new Instance needs the \
+        "conn.conn_server_release_missing: the node holds no verified Conn Server release; a new Instance needs the \
          Gateway's active Conn Server release (check the Gateway's Conn Server storage) installed by an `app-dev` converge"
             .to_owned()
     })?;
     identity
         .validate()
-        .map_err(|e| format!("conn.station_release_unverified: {e}"))?;
+        .map_err(|e| format!("conn.conn_server_release_unverified: {e}"))?;
     match active_conn_server(root) {
         Some((id, binary)) if id == identity.sha256 => Ok((id, binary)),
         active => Err(format!(
-            "conn.station_release_unverified: the verified Conn Server release {} is not the active install under \
+            "conn.conn_server_release_unverified: the verified Conn Server release {} is not the active install under \
              {}/{DIR_NAME} (active: {}); converge `app-dev` to download and verify it",
             identity.sha256,
             root.display(),
@@ -212,8 +212,8 @@ pub(crate) fn require_verified_conn_server(
 /// # Errors
 ///
 /// What [`require_verified_conn_server`] returns, for [`ConnServerUse::NewInstance`]. For [`ConnServerUse::ExistingInstance`],
-/// `conn.station_release_missing` when no complete Conn Server is active and no verified release is pinned, and
-/// `conn.station_release_unverified` when a verified release is pinned but not yet active.
+/// `conn.conn_server_release_missing` when no complete Conn Server is active and no verified release is pinned, and
+/// `conn.conn_server_release_unverified` when a verified release is pinned but not yet active.
 pub(crate) fn resolve_host_conn_server(
     root: &Path,
     conn_server: Option<&orbit_proto::station::StationIdentity>,

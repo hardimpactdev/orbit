@@ -1,9 +1,9 @@
 //! Control-plane HTTP API for generic, config-driven Hub release pipeline definitions.
 //!
-//! - `GET    /api/v1/release-pipelines`        (`gateway:release-pipelines:list`)
-//! - `PUT    /api/v1/release-pipelines/{id}`   (`gateway:release-pipelines:upsert`)
-//! - `DELETE /api/v1/release-pipelines/{id}`   (`gateway:release-pipelines:delete`)
-//! - `POST   /api/v1/release-pipelines/import` (`gateway:release-pipelines:import`)
+//! - `GET    /api/v1/release-pipelines`        (`hub:release-pipelines:list`)
+//! - `PUT    /api/v1/release-pipelines/{id}`   (`hub:release-pipelines:upsert`)
+//! - `DELETE /api/v1/release-pipelines/{id}`   (`hub:release-pipelines:delete`)
+//! - `POST   /api/v1/release-pipelines/import` (`hub:release-pipelines:import`)
 
 use axum::{
     Json,
@@ -21,19 +21,19 @@ use serde_json::json;
 use super::{ApiError, ApiResult, audit::RequestId};
 
 pub(super) fn routes(route: &mut super::Api<'_>) {
-    route.get("gateway:release-pipelines:list", "/release-pipelines", list);
+    route.get("hub:release-pipelines:list", "/release-pipelines", list);
     route.put(
-        "gateway:release-pipelines:upsert",
+        "hub:release-pipelines:upsert",
         "/release-pipelines/{id}",
         upsert,
     );
     route.delete(
-        "gateway:release-pipelines:delete",
+        "hub:release-pipelines:delete",
         "/release-pipelines/{id}",
         delete,
     );
     route.post(
-        "gateway:release-pipelines:import",
+        "hub:release-pipelines:import",
         "/release-pipelines/import",
         import_toml,
     );

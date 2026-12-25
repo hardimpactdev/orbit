@@ -45,7 +45,6 @@ cases:
       - "Disabling tasks then ai-router restores disabled state and re-gates extension routes with 409 extension.disabled"
     summary: Verify that Tasks depends on AI Router and that disabled extensions refuse requests.
     setup:
-      - api: {method: POST, path: extensions/factory/disable, expect: {status: [200, 422]}}
       - api: {method: POST, path: extensions/tasks/disable, expect: {status: 200}}
       - api: {method: POST, path: extensions/ai-router/disable, expect: {status: 200}}
     stages:

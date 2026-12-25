@@ -134,7 +134,7 @@ const RETRY_CALLER: &str = "gateway";
 const RETRY_SCOPE: &str = "gateway.release-automation.fleet-retry";
 
 /// Audit path recorded alongside [`MACOS_FIXED_PATH_AUDIT_COMMAND`].
-const MIGRATION_AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+const MIGRATION_AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 
 /// Result of proving whether a target commit is eligible for initial macOS fixed-path migration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,14 +234,30 @@ pub(super) struct RolloutOutcome {
 
 #[derive(Debug, Serialize)]
 pub(super) struct State {
-    last_rolled_out_gateway_sha: Option<String>,
+    last_rolled_out_hub_sha: Option<String>,
     pub(super) last_rolled_out_agent_sha: Option<String>,
+    #[serde(serialize_with = "show_latest")]
     latest: Option<Rollout>,
+}
+
+/// The API names the Hub's commit `hub_sha`. The stored attempt keeps `gateway_sha` ([`Rollout`]).
+fn show_latest<S: serde::Serializer>(
+    latest: &Option<Rollout>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut shown = serde_json::to_value(latest).map_err(serde::ser::Error::custom)?;
+    if let Some(sha) = shown
+        .as_object_mut()
+        .and_then(|latest| latest.remove("gateway_sha"))
+    {
+        shown["hub_sha"] = sha;
+    }
+    shown.serialize(serializer)
 }
 
 impl State {
     pub(super) fn gateway_changed(&self, sha: &str) -> bool {
-        self.last_rolled_out_gateway_sha.as_deref() != Some(sha)
+        self.last_rolled_out_hub_sha.as_deref() != Some(sha)
     }
 
     /// Whether the last fleet converge that succeeded for this Gateway and agent target reached every one of
@@ -391,7 +407,7 @@ pub(super) async fn state() -> Result<State> {
     .await?
     .ok_or_else(|| laravel::Error::msg("Gateway fleet rollout state is missing"))?;
     Ok(State {
-        last_rolled_out_gateway_sha: row.try_get(0)?,
+        last_rolled_out_hub_sha: row.try_get(0)?,
         last_rolled_out_agent_sha: row.try_get(1)?,
         latest: decode(row.try_get(2)?)?,
     })
@@ -443,7 +459,7 @@ pub(super) async fn settle(fleet: &State) -> Result<Option<Work>> {
     } else {
         rollout.fail(
             Status::Failed,
-            "gateway.fleet_operation_missing",
+            "hub.fleet_operation_missing",
             "The fleet converge Operation is missing.",
         );
     }
@@ -469,7 +485,7 @@ fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
         .failure
         .as_deref()
         .or(operation.error_code.as_deref())
-        .unwrap_or("gateway.fleet_rollout_failed");
+        .unwrap_or("hub.fleet_rollout_failed");
     let busy = match &outcome.verdict {
         Verdict::Retry { busy } => Some(busy),
         Verdict::Fail => None,
@@ -1031,7 +1047,7 @@ pub(super) async fn has_completed_fixed_path_migration(node: &str) -> Result<boo
         "SELECT 1
          FROM activities a
          JOIN operations o ON o.id = a.operation_id
-         WHERE a.command = ?1
+         WHERE a.command IN (?1, 'gateway:' || substr(?1, 5))
            AND a.target_type = 'macos_agent_migration'
            AND a.target_node = ?2
            AND json_extract(a.properties, '$.outcome') = 'migrated'
@@ -1049,7 +1065,7 @@ async fn has_migrated_audit(node: &str, sha: &str, op_id: Uuid) -> Result<bool> 
     let found: Option<i64> = db::sql(
         "SELECT 1
          FROM activities
-         WHERE command = ?1
+         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
            AND target_type = 'macos_agent_migration'
            AND target_node = ?2
            AND target_id = ?3
@@ -1697,7 +1713,7 @@ where
     }
     let pin = match pin {
         Ok(pin) => pin,
-        Err(error) if error.code == "gateway.agent_asset_missing" => {
+        Err(error) if error.code == "hub.agent_asset_missing" => {
             tracing::info!(%sha, "no macOS agent build for this commit; macOS agents keep their pin");
             return Ok(MacosWait::Idle);
         }

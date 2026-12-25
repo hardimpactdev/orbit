@@ -184,7 +184,7 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
     for (filter, field, expected) in [
         (
             "lane=in_progress&mode=automated",
-            "/hub/station",
+            "/hub/conn_server",
             json!("usable"),
         ),
         (
@@ -216,7 +216,7 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
         for (field, value) in [
             ("/start_waiting/code", json!("tasks.blocked")),
             ("/status", json!("waiting_for_review")),
-            ("/hub/station", json!("usable")),
+            ("/hub/conn_server", json!("usable")),
             ("/hub/instance_state", json!("waking")),
             ("/todo_readiness/ready", json!(true)),
             ("/status", json!("completed")),

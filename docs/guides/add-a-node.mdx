@@ -21,7 +21,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
   <Step title="Register and bootstrap the node with initial roles" titleSize="h2">
     Call [`node:add`](/api/node/add) (MCP tool: `node-add`) with the node `name`, its `host`, its pinned `ssh_host_fingerprint`, any initial `roles`, and any per-node role `settings` (for example `zfs_parent_dataset` on a real `app-dev` node).
 
-    Available roles are `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, and `ingress`. See [Nodes and roles](/concepts/nodes-and-roles#roles) for what each role provides.
+    Available roles are `hub`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, and `ingress`. See [Nodes and roles](/concepts/nodes-and-roles#roles) for what each role provides.
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/nodes" \
@@ -191,7 +191,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
   </Step>
 
   <Step title="Add or remove roles later" titleSize="h2">
-    You can change a node's roles at any time while it is online, subject to Orbit's [role compatibility and admission rules](/concepts/nodes-and-roles#role-compatibility-and-admission) (conflicting roles and already-held singleton roles `gateway`, `vpn`, `websocket`, and `nats` are refused, and `vpn` and `nats` are protected after enrollment).
+    You can change a node's roles at any time while it is online, subject to Orbit's [role compatibility and admission rules](/concepts/nodes-and-roles#role-compatibility-and-admission) (conflicting roles and already-held singleton roles `hub`, `vpn`, `websocket`, and `nats` are refused, and `vpn` and `nats` are protected after enrollment).
 
     To add a role, call [`node:role:add`](/api/node/role-add) (MCP tool: `node-role-add`):
 

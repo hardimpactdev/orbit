@@ -1,30 +1,30 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Orbit Gateway API",
+    "title": "Orbit Hub API",
     "version": "0.1.0",
-    "description": "HTTP API for the Orbit Gateway."
+    "description": "HTTP API for the Orbit Hub."
   },
   "servers": [
     {
       "url": "http://127.0.0.1:8080",
-      "description": "Orbit Gateway HTTP API"
+      "description": "Orbit Hub HTTP API"
     }
   ],
   "paths": {
     "/health": {
       "get": {
-        "operationId": "gateway-health",
-        "summary": "Check that the Gateway is serving HTTP",
+        "operationId": "hub-health",
+        "summary": "Check that the Hub is serving HTTP",
         "security": [],
         "responses": {
           "200": {
-            "description": "The Gateway is serving HTTP. The body reports status and the serving build version."
+            "description": "The Hub is serving HTTP. The body reports status and the serving build version."
           }
         }
       }
     },
-    "/api/v1/gateway/agent-assets/{commit}": {
+    "/api/v1/hub/agent-assets/{commit}": {
       "parameters": [
         {
           "name": "commit",
@@ -38,12 +38,12 @@
         }
       ],
       "get": {
-        "operationId": "gateway-agent-asset-pin",
+        "operationId": "hub-agent-asset-pin",
         "summary": "Get the agent Tool pin for a main build",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Returns the release pin for a published orbit-agent build. Pass data to tool:update for the node's agent Tool. The Gateway requires ORBIT_GATEWAY_RELEASE_URL to name its WireGuard HTTPS origin and signs the URL when it sends a Tool order. A darwin-arm64 pin keeps platform=darwin-arm64 in its URL, so each signed URL serves the macOS build.",
+        "description": "Returns the release pin for a published orbit-agent build. Pass data to tool:update for the node's agent Tool. The Hub requires ORBIT_HUB_RELEASE_URL to name its WireGuard HTTPS origin and signs the URL when it sends a Tool order. A darwin-arm64 pin keeps platform=darwin-arm64 in its URL, so each signed URL serves the macOS build.",
         "parameters": [
           {
             "name": "platform",
@@ -102,7 +102,7 @@
             "$ref": "#/components/responses/ValidationFailed"
           },
           "502": {
-            "description": "The Gateway could not retrieve the build checksum from GitHub."
+            "description": "The Hub could not retrieve the build checksum from GitHub."
           },
           "503": {
             "description": "The HTTPS release origin is unconfigured."
@@ -110,7 +110,7 @@
         }
       }
     },
-    "/api/v1/gateway/agent-assets/{commit}/download": {
+    "/api/v1/hub/agent-assets/{commit}/download": {
       "parameters": [
         {
           "name": "commit",
@@ -124,10 +124,10 @@
         }
       ],
       "get": {
-        "operationId": "gateway-agent-asset-download",
+        "operationId": "hub-agent-asset-download",
         "summary": "Download an agent build",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS. With binary=orbit-dns it serves the verified orbit-dns Linux binary to the one node holding the dns role that the grant names; node.converge hands that node the signed URL.",
         "parameters": [
@@ -185,7 +185,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Gateway-issued download signature."
+            "description": "Hub-issued download signature."
           }
         ],
         "responses": {
@@ -216,22 +216,22 @@
             "$ref": "#/components/responses/ValidationFailed"
           },
           "502": {
-            "description": "The Gateway could not retrieve or verify the tarball."
+            "description": "The Hub could not retrieve or verify the tarball."
           }
         }
       }
     },
-    "/api/v1/gateway/releases": {
+    "/api/v1/hub/releases": {
       "get": {
-        "operationId": "gateway-release-list",
-        "summary": "List Gateway releases",
+        "operationId": "hub-release-list",
+        "summary": "List Hub releases",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Lists the 50 newest Gateway release records in descending record order, including queued and running releases.",
+        "description": "Lists the 50 newest Hub release records in descending record order, including queued and running releases.",
         "responses": {
           "200": {
-            "description": "Gateway release records.",
+            "description": "Hub release records.",
             "content": {
               "application/json": {
                 "schema": {
@@ -244,7 +244,7 @@
                     "data": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/GatewayRelease"
+                        "$ref": "#/components/schemas/HubRelease"
                       }
                     },
                     "meta": {
@@ -270,12 +270,12 @@
         }
       },
       "post": {
-        "operationId": "gateway-release-deploy",
-        "summary": "Deploy a Gateway release",
+        "operationId": "hub-release-deploy",
+        "summary": "Deploy a Hub release",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Starts a gateway.release Operation for a full commit SHA. The managed Gateway uses a staged binary or fetches the commit's binary and checksum from builds-main with its GitHub App. It verifies SHA-256, takes a SQLite backup, and switches in a transient systemd unit. An unsuccessful boot automatically switches back to the previous binary.",
+        "description": "Starts a gateway.release Operation for a full commit SHA. The managed Hub uses a staged binary or fetches the commit's binary and checksum from builds-main with its GitHub App. It verifies SHA-256, takes a SQLite backup, and switches in a transient systemd unit. An unsuccessful boot automatically switches back to the previous binary.",
         "responses": {
           "202": {
             "description": "The queued release record with the gateway.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
@@ -289,7 +289,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "$ref": "#/components/schemas/GatewayRelease"
+                      "$ref": "#/components/schemas/HubRelease"
                     },
                     "meta": {
                       "type": "object",
@@ -312,7 +312,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (gateway.release_in_progress), the Gateway does not run from a managed release (gateway.release_not_adopted), the requested release is already current (gateway.release_already_current), or the binary or checksum is not published yet (gateway.release_not_ready). Retry after publication. No Operation starts.",
+            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), or the binary or checksum is not published yet (hub.release_not_ready). Retry after publication. No Operation starts.",
             "content": {
               "application/json": {
                 "schema": {
@@ -322,7 +322,7 @@
             }
           },
           "503": {
-            "description": "Publication could not be checked (gateway.release_source_unavailable). Retry when the source is available. No Operation starts.",
+            "description": "Publication could not be checked (hub.release_source_unavailable). Retry when the source is available. No Operation starts.",
             "content": {
               "application/json": {
                 "schema": {
@@ -332,7 +332,7 @@
             }
           },
           "422": {
-            "description": "Invalid commit (gateway.release_commit_invalid) or invalid request body (validation.failed).",
+            "description": "Invalid commit (hub.release_commit_invalid) or invalid request body (validation.failed).",
             "content": {
               "application/json": {
                 "schema": {
@@ -363,7 +363,7 @@
                     "type": "boolean",
                     "const": false,
                     "default": false,
-                    "description": "Native Gateway releases accept false."
+                    "description": "Native Hub releases accept false."
                   }
                 },
                 "required": [
@@ -375,17 +375,17 @@
         }
       }
     },
-    "/api/v1/gateway/releases/{release}": {
+    "/api/v1/hub/releases/{release}": {
       "get": {
-        "operationId": "gateway-release-show",
-        "summary": "Show a Gateway release",
+        "operationId": "hub-release-show",
+        "summary": "Show a Hub release",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Returns the release record by numeric record ID or the newest record whose commit matches the given SHA prefix.",
         "responses": {
           "200": {
-            "description": "Gateway release.",
+            "description": "Hub release.",
             "content": {
               "application/json": {
                 "schema": {
@@ -396,7 +396,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "$ref": "#/components/schemas/GatewayRelease"
+                      "$ref": "#/components/schemas/HubRelease"
                     },
                     "meta": {
                       "type": "object",
@@ -419,7 +419,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "404": {
-            "description": "No matching release (gateway.release_not_found).",
+            "description": "No matching release (hub.release_not_found).",
             "content": {
               "application/json": {
                 "schema": {
@@ -429,7 +429,7 @@
             }
           },
           "422": {
-            "description": "Invalid release selector (gateway.release_id_invalid).",
+            "description": "Invalid release selector (hub.release_id_invalid).",
             "content": {
               "application/json": {
                 "schema": {
@@ -453,12 +453,12 @@
         ]
       }
     },
-    "/api/v1/gateway/releases/{release}/rollback": {
+    "/api/v1/hub/releases/{release}/rollback": {
       "post": {
-        "operationId": "gateway-release-rollback",
-        "summary": "Roll back the Gateway",
+        "operationId": "hub-release-rollback",
+        "summary": "Roll back the Hub",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Starts a gateway.release Operation to the previous kept release. The default retains the live database. Request restore_database to restore the previous release's backup, using the same APP_KEY and NATS seed.",
         "responses": {
@@ -474,7 +474,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "$ref": "#/components/schemas/GatewayRelease"
+                      "$ref": "#/components/schemas/HubRelease"
                     },
                     "meta": {
                       "type": "object",
@@ -497,7 +497,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (gateway.release_in_progress), the Gateway does not run from a managed release (gateway.release_not_adopted), the requested release is already current (gateway.release_already_current), or the rollback target or requested backup is unavailable (gateway.release_not_prepared).",
+            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), or the rollback target or requested backup is unavailable (hub.release_not_prepared).",
             "content": {
               "application/json": {
                 "schema": {
@@ -507,7 +507,7 @@
             }
           },
           "422": {
-            "description": "Invalid release ID (gateway.release_id_invalid) or invalid request body (validation.failed).",
+            "description": "Invalid release ID (hub.release_id_invalid) or invalid request body (validation.failed).",
             "content": {
               "application/json": {
                 "schema": {
@@ -552,17 +552,17 @@
         }
       }
     },
-    "/api/v1/gateway/release-automation": {
+    "/api/v1/hub/release-automation": {
       "get": {
-        "operationId": "gateway-auto-release-status",
-        "summary": "Show automatic Gateway release status",
+        "operationId": "hub-auto-release-status",
+        "summary": "Show automatic Hub release status",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Shows automatic release controls, the serving Gateway commit, the last source check, and fleet rollout status. Automation starts disabled. When enabled and unpaused, it checks first-parent commits on main for green builds on startup and relevant webhook events. It checks every five minutes when release webhook subscriptions are missing or unknown, or when no signing secret is stored. The source defaults to `hardimpactdev/orbit` and the check defaults to `Required checks`. Override them with `ORBIT_GATEWAY_RELEASE_REPOSITORY` and `ORBIT_GATEWAY_RELEASE_CHECK`. The GitHub App needs contents and checks read access. After a Gateway release verifies, automation runs a full fleet converge. A newer green Agent build can also trigger a normal fleet converge on its own.",
+        "description": "Shows automatic release controls, the serving Hub commit, the last source check, and fleet rollout status. Automation starts disabled. When enabled and unpaused, it checks first-parent commits on main for green builds on startup and relevant webhook events. It checks every five minutes when release webhook subscriptions are missing or unknown, or when no signing secret is stored. The source defaults to `hardimpactdev/orbit` and the check defaults to `Required checks`. Override them with `ORBIT_HUB_RELEASE_REPOSITORY` and `ORBIT_HUB_RELEASE_CHECK`. The GitHub App needs contents and checks read access. After a Hub release verifies, automation runs a full fleet converge. A newer green Agent build can also trigger a normal fleet converge on its own.",
         "responses": {
           "200": {
-            "$ref": "#/components/responses/GatewayReleaseAutomation"
+            "$ref": "#/components/responses/HubReleaseAutomation"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -570,17 +570,17 @@
         }
       }
     },
-    "/api/v1/gateway/release-automation/enable": {
+    "/api/v1/hub/release-automation/enable": {
       "post": {
-        "operationId": "gateway-auto-release-enable",
-        "summary": "Enable automatic Gateway releases",
+        "operationId": "hub-auto-release-enable",
+        "summary": "Enable automatic Hub releases",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Enables automatic Gateway releases and fleet rollouts. A pause holds until resume.",
+        "description": "Enables automatic Hub releases and fleet rollouts. A pause holds until resume.",
         "responses": {
           "200": {
-            "$ref": "#/components/responses/GatewayReleaseAutomation"
+            "$ref": "#/components/responses/HubReleaseAutomation"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -588,17 +588,17 @@
         }
       }
     },
-    "/api/v1/gateway/release-automation/disable": {
+    "/api/v1/hub/release-automation/disable": {
       "post": {
-        "operationId": "gateway-auto-release-disable",
-        "summary": "Disable automatic Gateway releases",
+        "operationId": "hub-auto-release-disable",
+        "summary": "Disable automatic Hub releases",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Disables automatic Gateway releases and fleet rollouts. An admitted Operation continues.",
+        "description": "Disables automatic Hub releases and fleet rollouts. An admitted Operation continues.",
         "responses": {
           "200": {
-            "$ref": "#/components/responses/GatewayReleaseAutomation"
+            "$ref": "#/components/responses/HubReleaseAutomation"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -606,23 +606,23 @@
         }
       }
     },
-    "/api/v1/gateway/release-automation/resume": {
+    "/api/v1/hub/release-automation/resume": {
       "post": {
-        "operationId": "gateway-auto-release-resume",
-        "summary": "Resume automatic Gateway releases",
+        "operationId": "hub-auto-release-resume",
+        "summary": "Resume automatic Hub releases",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Clears the pause caused by a failed fleet rollout, a failed or switched-back Gateway release, a rollback, or a manual deploy of an older commit. A manual deploy also pauses automation if GitHub cannot determine whether it pins an older commit. The enabled setting controls whether checks run.",
+        "description": "Clears the pause caused by a failed fleet rollout, a failed or switched-back Hub release, a rollback, or a manual deploy of an older commit. A manual deploy also pauses automation if GitHub cannot determine whether it pins an older commit. The enabled setting controls whether checks run.",
         "responses": {
           "200": {
-            "$ref": "#/components/responses/GatewayReleaseAutomation"
+            "$ref": "#/components/responses/HubReleaseAutomation"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "Automatic Gateway releases are not paused (`gateway.release_not_paused`).",
+            "description": "Automatic Hub releases are not paused (`hub.release_not_paused`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -634,17 +634,17 @@
         }
       }
     },
-    "/api/v1/gateway/status": {
+    "/api/v1/hub/status": {
       "get": {
-        "operationId": "gateway-status",
-        "summary": "Show Gateway status",
+        "operationId": "hub-status",
+        "summary": "Show Hub status",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Returns the Gateway version, uptime, NATS connection state, database health, and node counts.",
+        "description": "Returns the Hub version, uptime, NATS connection state, database health, and node counts.",
         "responses": {
           "200": {
-            "description": "Gateway status.",
+            "description": "Hub status.",
             "content": {
               "application/json": {
                 "schema": {
@@ -654,7 +654,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "$ref": "#/components/schemas/GatewayStatus"
+                      "$ref": "#/components/schemas/HubStatus"
                     }
                   }
                 }
@@ -669,10 +669,10 @@
     },
     "/api/v1/ca/root": {
       "get": {
-        "operationId": "gateway-trust",
+        "operationId": "hub-trust",
         "summary": "Download the Fleet Root CA certificate",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Returns the current public Fleet Root CA certificate as PEM. Any active WireGuard peer may read it.",
         "responses": {
@@ -687,7 +687,7 @@
             }
           },
           "503": {
-            "description": "The Fleet Root CA has not been configured (`gateway.ca_unavailable`).",
+            "description": "The Fleet Root CA has not been configured (`hub.ca_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -711,15 +711,15 @@
     },
     "/api/v1/openapi.json": {
       "get": {
-        "operationId": "gateway-openapi",
-        "summary": "Download the Gateway OpenAPI document",
+        "operationId": "hub-openapi",
+        "summary": "Download the Hub OpenAPI document",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Returns the OpenAPI document embedded in this release. Any active WireGuard peer may read it.",
         "responses": {
           "200": {
-            "description": "The Gateway OpenAPI document.",
+            "description": "The Hub OpenAPI document.",
             "headers": {
               "X-Orbit-OpenAPI-SHA256": {
                 "description": "The lowercase hexadecimal SHA-256 digest of the response body.",
@@ -1438,7 +1438,7 @@
                       "$ref": "#/components/schemas/RoleName"
                     },
                     "default": [],
-                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`gateway`, `vpn`, `websocket`, `nats`) already held by another node are refused with `422 node.role_conflict`. `vpn` and `nats` are protected from generic mutation after enrollment and must be assigned here.",
+                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`hub`, `vpn`, `websocket`, `nats`) already held by another node are refused with `422 node.role_conflict`. `vpn` and `nats` are protected from generic mutation after enrollment and must be assigned here.",
                     "example": [
                       "app-dev"
                     ]
@@ -1529,7 +1529,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`, `nats`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
+            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`hub`, `vpn`, `websocket`, `nats`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1597,7 +1597,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.remove` Operation. Checks guards at admission and again inside the Operation while claiming the node. When `offline` is `false`, removes each role except `gateway` and `vpn` on the online node, `failed` ones included, in canonical role order via `role.remove` (`purge: false`), deleting each from the record as soon as its removal succeeds, then sends `node.remove`; if a removal fails, the node record stays, roles not yet removed are marked `failed`, and the claim is released; the agent answers first, then a short-lived unit stops it, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder (keeping `/opt/orbit-agent`, login user, sudoers rule, and SSH hardening) before the Gateway deletes the node record. When `offline` is `true`, only Gateway records are deleted and host software stays intact.",
+        "description": "Starts a `node.remove` Operation. Checks guards at admission and again inside the Operation while claiming the node. When `offline` is `false`, removes each role except `hub` and `vpn` on the online node, `failed` ones included, in canonical role order via `role.remove` (`purge: false`), deleting each from the record as soon as its removal succeeds, then sends `node.remove`; if a removal fails, the node record stays, roles not yet removed are marked `failed`, and the claim is released; the agent answers first, then a short-lived unit stops it, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder (keeping `/opt/orbit-agent`, login user, sudoers rule, and SSH hardening) before the Gateway deletes the node record. When `offline` is `true`, only Gateway records are deleted and host software stays intact.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -1651,7 +1651,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal, or `node.has_cluster` for Cluster membership or a Router assignment), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`; a node whose such role is not `active` and that never checked in is removed with `offline` and `force`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
+            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal, or `node.has_cluster` for Cluster membership or a Router assignment), has the `hub` or `vpn` role (`node.hub_removal_forbidden`, `node.vpn_removal_forbidden`; a node whose such role is not `active` and that never checked in is removed with `offline` and `force`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2303,7 +2303,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`hub`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2424,7 +2424,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`, `nats`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), singleton role (`hub`, `vpn`, `websocket`, `nats`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4466,7 +4466,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Factory extension is off (extension.disabled) or the Project has no GitHub App source (source.github_app_required).",
+            "description": "The Tasks extension is off (extension.disabled) or the Project has no GitHub App source (source.github_app_required).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6730,7 +6730,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Factory extension is off (extension.disabled) or the Instance has no readable workspace (instance.workspace_unavailable).",
+            "description": "The Tasks extension is off (extension.disabled) or the Instance has no readable workspace (instance.workspace_unavailable).",
             "content": {
               "application/json": {
                 "schema": {
@@ -11924,7 +11924,7 @@
                     "type": "string",
                     "description": "GitHub organization login that owns a first registration; omit for your personal account."
                   },
-                  "gateway_url": {
+                  "hub_url": {
                     "type": "string",
                     "description": "Gateway http(s) URL reachable from the operator's browser; defaults to request Host + X-Forwarded-Proto and is required over MCP."
                   },
@@ -13311,7 +13311,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`hub`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -16539,7 +16539,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `websocket`, `ingress`, `app-dev`, `app-prod`, `database`, `nats`, `vpn` or `dns` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`. `app-prod` moves the web release of every production Instance the source serves, one at a time in id order, each like a production `instance:transfer`: a single-node Instance moves with its Processes and Schedules, and a split Instance whose worker runs on a third node moves only its web release and keeps its `worker_node`. Before anything changes, it reads every production Instance placed on the source as web node or as worker node and refuses the whole relocation when one would end with its web and worker on one node, web on the source and worker on the destination or web on the destination and worker on the source (`role.relocate_consolidation`), when the source runs the worker of a split Instance whose web runs elsewhere (`role.relocate_worker_host`), or when an Instance cannot move (such as `instance.production_exists`, `instance.lifecycle_conflict` or `instance.lifecycle_busy`). It never clears a `worker_node` to let the source retire. The destination takes `app-prod` before any Instance moves. A failed move ends the Operation as `role.relocate_incomplete`, with `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`, and a new request for the same source and destination continues it. While an `app-prod` relocation runs, a production clone, a `worker_node` change or an incoming production `instance:transfer` onto either node is refused with `409 operation.target_busy`. `database` moves every database server the source runs, PostgreSQL, MySQL and Valkey alike, one at a time in slug order, each like `database:server:transfer`, then retires the source. A source with no server hands over only the role. It refuses before anything changes when a server is not active (`database.server_inactive`), another Operation holds a server (`operation.target_busy`), a node is offline (`database.node_offline`), the destination has no private IPv4 address (`validation.failed`) or already publishes a server's port (`database.server_port_in_use`), or an attached Instance runs an Operation (`instance.lifecycle_busy`). The destination takes `database` before any server moves. A server that fails before its ownership switch runs on the source again; one that fails after it stays on the destination and never goes back. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_server_ids`, `remaining_server_ids`, `failed_server_id`, `failed_server`, `failed_code` (such as `database.server_transfer_incomplete` or `database.server_transfer_cleanup_failed`), `failed_error` and, for a server that switched, `switched`. A new request for the same source and destination continues: it finishes a switched server without exporting it again, moves the remaining servers and retires the source, without adding the role again. While a `database` relocation runs, a new database server or an independent `database:server:transfer` into or out of either node is refused with `409 operation.target_busy`. `vpn` moves the WireGuard hub with never more than one `active` `vpn` holder. `vpn` stays protected from `node:role:add` and `node:role:remove`; this relocation is the only way to move it. It refuses before anything changes when the VPN has imported peers that are no Orbit node (`409 vpn.imported_peers_present`), a Node without a managed Linux Technician, such as an operator Mac or Conn device, has a WireGuard key and address and so is a hub peer (`409 vpn.unmanaged_peers_present`), has no converged settings (`vpn.hub_missing`), does not name the source as its one active hub (`vpn.hub_ambiguous`), a node or managed peer is offline or lacks a WireGuard key or address (`node.offline`, `vpn.peer_unavailable`), a participant runs another Technician version than the destination (`vpn.technician_incompatible`), or another VPN change runs (`operation.target_busy`). The destination needs a WireGuard address in the VPN subnet (`422 validation.failed`) and becomes the hub at that address. A request that waits `queued` behind another Operation runs these checks again when it starts, before it stages anything. If the VPN changed meanwhile, the Operation fails with the same codes or `vpn.plan_stale` and nothing changes. The destination stages the new hub passively. The source and every managed peer then stage a switch to it under one deadline, keeping their NATS broker. A participant that cannot stage fails the Operation before anything changes. Orbit fences the old hub's listener, switches every participant, checks that a new order reaches each one, and checks that the new hub reports a fresh handshake with traffic from every peer (`vpn.handshake_missing`). One transaction then moves the hub settings, marks the source `removing` and makes the destination `active`. A failure before that rolls every staged switch back and never removes a role. After it, the destination records the role, every participant confirms its switch, and the old hub is retired. The source keeps its address, its `dns` role and resolver. `gateway.orbit`, the serving host and the NATS broker stay as they are. A failure after the transaction (`vpn.switch_unconfirmed`) leaves the destination as the hub, and a new request for the same nodes continues the retirement. `nats` moves the fleet's singleton NATS broker with its populated JetStream store to `{node}` over WireGuard. The source is a managed Linux node or the local agentless serving Hub, whose side Orbit runs in the Gateway itself; any other agentless source is refused with `422 role.relocate_agentless_remote`. While the old broker still serves, the destination installs the broker stopped, both sides stage the transfer, and every Linux agent stages its switch to the new broker. A failure up to here undoes the staged switches and leaves the broker on the source. The cutover then moves the role to `{node}` and records the move as pending, while the Gateway keeps the old broker as its stored broker. Orbit fences the source broker (masked and stopped, never started again), and the destination pulls and imports the stopped store and starts. Once the destination accepts connections, Orbit stores it as the broker and the Gateway restarts through its service unit, reconnects to the new broker and resumes the Operation. A Gateway that restarts before then connects to the old broker while it still accepts connections, and to the destination once the old broker is fenced. It then confirms every agent's switch, drops the legacy `nats-agent` and `nats-ws` ports from managed `gateway` nodes' firewalls, and retires the fenced source. A failure after the cutover fails the Operation without going back. A new request naming the source with `from` continues it from where it stopped. `dns` moves the fleet's private DNS, `orbit-dns.service` and the zone it serves, with never more than one `active` `dns` holder, and leaves the VPN hub, `gateway.orbit`, the NATS broker and Reverb where they are. `dns` stays protected from `node:role:add` and `node:role:remove`; this relocation is the only way to move it. It refuses before anything changes when the source is not the one active `dns` node (`dns.owner_missing` or `dns.owner_ambiguous`), the VPN is not converged (`vpn.hub_missing`), the source or destination is offline (`node.offline`), either Technician does not carry out `dns.converge` (`dns.agent_unsupported`), the Hub holds no verified `orbit-dns` build for the destination (`dns.pin_missing`), a managed peer is offline (`dns.peer_unavailable`), another `vpn` or `dns` relocation, `vpn.converge` or DNS publication runs (`operation.target_busy`), or a node's `dns_server_override` names the source's WireGuard address or its `lan_ip` (`dns.override_pinned`): clear the override first. The destination needs a WireGuard address in the VPN subnet that differs from the source's addresses (`422 validation.failed`). While the source keeps answering, the destination takes `role.add dns` with its `orbit-dns` pin, saves the whole canonical zone at its own WireGuard address and `lan_ip` (`dns.converge`, whose digest must be the zone's, requester-specific Cluster answers included), hands port 53 to `orbit-dns.service` (the Technician answers `handed_over`, or `serving` when the service already owned it), and proves the service answers the zone over UDP and TCP on every address. A failure before the cutover (such as `dns.handover_incomplete`) removes the role from the destination and leaves the source authoritative. One transaction then marks the source `removing` and makes the destination `active`; it fails, and the destination rolls back, when a node pinned the source's listener meanwhile. After it, every managed peer takes its full peer input again, with the destination's WireGuard address as its default resolver and any valid explicit override kept, and only then does the source retire `orbit-dns.service` and withdraw its saved zone, its `vpn` role, tunnel and other firewall rules untouched. A failure after the transaction (`dns.resolver_unconverged`, or a failed source removal) leaves the destination as the `dns` node and the source `removing` or `failed`, never `active` again; a new request for the same nodes continues the retirement.",
+        "description": "Moves `websocket`, `ingress`, `app-dev`, `app-prod`, `database`, `nats`, `vpn` or `dns` to `{node}`. `hub` stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`. `app-prod` moves the web release of every production Instance the source serves, one at a time in id order, each like a production `instance:transfer`: a single-node Instance moves with its Processes and Schedules, and a split Instance whose worker runs on a third node moves only its web release and keeps its `worker_node`. Before anything changes, it reads every production Instance placed on the source as web node or as worker node and refuses the whole relocation when one would end with its web and worker on one node, web on the source and worker on the destination or web on the destination and worker on the source (`role.relocate_consolidation`), when the source runs the worker of a split Instance whose web runs elsewhere (`role.relocate_worker_host`), or when an Instance cannot move (such as `instance.production_exists`, `instance.lifecycle_conflict` or `instance.lifecycle_busy`). It never clears a `worker_node` to let the source retire. The destination takes `app-prod` before any Instance moves. A failed move ends the Operation as `role.relocate_incomplete`, with `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`, and a new request for the same source and destination continues it. While an `app-prod` relocation runs, a production clone, a `worker_node` change or an incoming production `instance:transfer` onto either node is refused with `409 operation.target_busy`. `database` moves every database server the source runs, PostgreSQL, MySQL and Valkey alike, one at a time in slug order, each like `database:server:transfer`, then retires the source. A source with no server hands over only the role. It refuses before anything changes when a server is not active (`database.server_inactive`), another Operation holds a server (`operation.target_busy`), a node is offline (`database.node_offline`), the destination has no private IPv4 address (`validation.failed`) or already publishes a server's port (`database.server_port_in_use`), or an attached Instance runs an Operation (`instance.lifecycle_busy`). The destination takes `database` before any server moves. A server that fails before its ownership switch runs on the source again; one that fails after it stays on the destination and never goes back. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_server_ids`, `remaining_server_ids`, `failed_server_id`, `failed_server`, `failed_code` (such as `database.server_transfer_incomplete` or `database.server_transfer_cleanup_failed`), `failed_error` and, for a server that switched, `switched`. A new request for the same source and destination continues: it finishes a switched server without exporting it again, moves the remaining servers and retires the source, without adding the role again. While a `database` relocation runs, a new database server or an independent `database:server:transfer` into or out of either node is refused with `409 operation.target_busy`. `vpn` moves the WireGuard hub with never more than one `active` `vpn` holder. `vpn` stays protected from `node:role:add` and `node:role:remove`; this relocation is the only way to move it. It refuses before anything changes when the VPN has imported peers that are no Orbit node (`409 vpn.imported_peers_present`), a Node without a managed Linux Technician, such as an operator Mac or Conn device, has a WireGuard key and address and so is a hub peer (`409 vpn.unmanaged_peers_present`), has no converged settings (`vpn.hub_missing`), does not name the source as its one active hub (`vpn.hub_ambiguous`), a node or managed peer is offline or lacks a WireGuard key or address (`node.offline`, `vpn.peer_unavailable`), a participant runs another Technician version than the destination (`vpn.agent_incompatible`), or another VPN change runs (`operation.target_busy`). The destination needs a WireGuard address in the VPN subnet (`422 validation.failed`) and becomes the hub at that address. A request that waits `queued` behind another Operation runs these checks again when it starts, before it stages anything. If the VPN changed meanwhile, the Operation fails with the same codes or `vpn.plan_stale` and nothing changes. The destination stages the new hub passively. The source and every managed peer then stage a switch to it under one deadline, keeping their NATS broker. A participant that cannot stage fails the Operation before anything changes. Orbit fences the old hub's listener, switches every participant, checks that a new order reaches each one, and checks that the new hub reports a fresh handshake with traffic from every peer (`vpn.handshake_missing`). One transaction then moves the hub settings, marks the source `removing` and makes the destination `active`. A failure before that rolls every staged switch back and never removes a role. After it, the destination records the role, every participant confirms its switch, and the old hub is retired. The source keeps its address, its `dns` role and resolver. `gateway.orbit`, the serving host and the NATS broker stay as they are. A failure after the transaction (`vpn.switch_unconfirmed`) leaves the destination as the hub, and a new request for the same nodes continues the retirement. `nats` moves the fleet's singleton NATS broker with its populated JetStream store to `{node}` over WireGuard. The source is a managed Linux node or the local agentless serving Hub, whose side Orbit runs in the Gateway itself; any other agentless source is refused with `422 role.relocate_agentless_remote`. While the old broker still serves, the destination installs the broker stopped, both sides stage the transfer, and every Linux agent stages its switch to the new broker. A failure up to here undoes the staged switches and leaves the broker on the source. The cutover then moves the role to `{node}` and records the move as pending, while the Gateway keeps the old broker as its stored broker. Orbit fences the source broker (masked and stopped, never started again), and the destination pulls and imports the stopped store and starts. Once the destination accepts connections, Orbit stores it as the broker and the Gateway restarts through its service unit, reconnects to the new broker and resumes the Operation. A Gateway that restarts before then connects to the old broker while it still accepts connections, and to the destination once the old broker is fenced. It then confirms every agent's switch, drops the legacy `nats-agent` and `nats-ws` ports from managed `hub` nodes' firewalls, and retires the fenced source. A failure after the cutover fails the Operation without going back. A new request naming the source with `from` continues it from where it stopped. `dns` moves the fleet's private DNS, `orbit-dns.service` and the zone it serves, with never more than one `active` `dns` holder, and leaves the VPN hub, `gateway.orbit`, the NATS broker and Reverb where they are. `dns` stays protected from `node:role:add` and `node:role:remove`; this relocation is the only way to move it. It refuses before anything changes when the source is not the one active `dns` node (`dns.owner_missing` or `dns.owner_ambiguous`), the VPN is not converged (`vpn.hub_missing`), the source or destination is offline (`node.offline`), either Technician does not carry out `dns.converge` (`dns.agent_unsupported`), the Hub holds no verified `orbit-dns` build for the destination (`dns.pin_missing`), a managed peer is offline (`dns.peer_unavailable`), another `vpn` or `dns` relocation, `vpn.converge` or DNS publication runs (`operation.target_busy`), or a node's `dns_server_override` names the source's WireGuard address or its `lan_ip` (`dns.override_pinned`): clear the override first. The destination needs a WireGuard address in the VPN subnet that differs from the source's addresses (`422 validation.failed`). While the source keeps answering, the destination takes `role.add dns` with its `orbit-dns` pin, saves the whole canonical zone at its own WireGuard address and `lan_ip` (`dns.converge`, whose digest must be the zone's, requester-specific Cluster answers included), hands port 53 to `orbit-dns.service` (the Technician answers `handed_over`, or `serving` when the service already owned it), and proves the service answers the zone over UDP and TCP on every address. A failure before the cutover (such as `dns.handover_incomplete`) removes the role from the destination and leaves the source authoritative. One transaction then marks the source `removing` and makes the destination `active`; it fails, and the destination rolls back, when a node pinned the source's listener meanwhile. After it, every managed peer takes its full peer input again, with the destination's WireGuard address as its default resolver and any valid explicit override kept, and only then does the source retire `orbit-dns.service` and withdraw its saved zone, its `vpn` role, tunnel and other firewall rules untouched. A failure after the transaction (`dns.resolver_unconverged`, or a failed source removal) leaves the destination as the `dns` node and the source `removing` or `failed`, never `active` again; a new request for the same nodes continues the retirement.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -16608,7 +16608,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev`, `app-prod`, `database`, `nats`, `vpn` or `dns` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments, Instances or database servers involved, an `app-dev` or `app-prod` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`). For `app-prod`: a split production Instance would run its web and worker on one node (`role.relocate_consolidation`), the source runs the worker of a split production Instance whose web runs elsewhere (`role.relocate_worker_host`), the destination already hosts a production Instance of a moving Instance's Project (`instance.production_exists`), an Instance has no live release or is not active (`instance.lifecycle_conflict`), an Instance runs an Operation or has a queued deploy (`instance.lifecycle_busy`), or a node is not an available app-prod node (`instance.host_unavailable`, `instance.node_inactive`, `deployment.peer_unreachable`). For `database`: a server on the source is not active (`database.server_inactive`), a node is offline (`database.node_offline`), the destination already publishes a server's port (`database.server_port_in_use`), or an Instance attached to a server runs an Operation (`instance.lifecycle_busy`). For `vpn`: the VPN has imported peers (`vpn.imported_peers_present`), a keyed Node without a managed Linux Technician is a hub peer (`vpn.unmanaged_peers_present`), no converged settings (`vpn.hub_missing`), another active hub (`vpn.hub_ambiguous`), an offline node (`node.offline`), an unavailable peer (`vpn.peer_unavailable`), a participant on another Technician version (`vpn.technician_incompatible`), a stored hub address that differs from the hub node's address (`vpn.hub_address_mismatch` or `vpn.hub_address_invalid`), or no endpoint peers can reach (`vpn.endpoint_unreachable`). For `dns`: the source is not the one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`), no converged VPN (`vpn.hub_missing`, `vpn.hub_address_invalid`), an offline node (`node.offline`) or managed peer (`dns.peer_unavailable`), a Technician without `dns.converge` (`dns.agent_unsupported`), no verified `orbit-dns` build (`dns.pin_missing`), or a node whose `dns_server_override` pins the source's WireGuard address or `lan_ip` (`dns.override_pinned`).",
+            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev`, `app-prod`, `database`, `nats`, `vpn` or `dns` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments, Instances or database servers involved, an `app-dev` or `app-prod` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`). For `app-prod`: a split production Instance would run its web and worker on one node (`role.relocate_consolidation`), the source runs the worker of a split production Instance whose web runs elsewhere (`role.relocate_worker_host`), the destination already hosts a production Instance of a moving Instance's Project (`instance.production_exists`), an Instance has no live release or is not active (`instance.lifecycle_conflict`), an Instance runs an Operation or has a queued deploy (`instance.lifecycle_busy`), or a node is not an available app-prod node (`instance.host_unavailable`, `instance.node_inactive`, `deployment.peer_unreachable`). For `database`: a server on the source is not active (`database.server_inactive`), a node is offline (`database.node_offline`), the destination already publishes a server's port (`database.server_port_in_use`), or an Instance attached to a server runs an Operation (`instance.lifecycle_busy`). For `vpn`: the VPN has imported peers (`vpn.imported_peers_present`), a keyed Node without a managed Linux Technician is a hub peer (`vpn.unmanaged_peers_present`), no converged settings (`vpn.hub_missing`), another active hub (`vpn.hub_ambiguous`), an offline node (`node.offline`), an unavailable peer (`vpn.peer_unavailable`), a participant on another Technician version (`vpn.agent_incompatible`), a stored hub address that differs from the hub node's address (`vpn.hub_address_mismatch` or `vpn.hub_address_invalid`), or no endpoint peers can reach (`vpn.endpoint_unreachable`). For `dns`: the source is not the one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`), no converged VPN (`vpn.hub_missing`, `vpn.hub_address_invalid`), an offline node (`node.offline`) or managed peer (`dns.peer_unavailable`), a Technician without `dns.converge` (`dns.agent_unsupported`), no verified `orbit-dns` build (`dns.pin_missing`), or a node whose `dns_server_override` pins the source's WireGuard address or `lan_ip` (`dns.override_pinned`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -16628,7 +16628,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, an ineligible ingress Route or destination, a `database` destination without a private IPv4 address, a `vpn` destination without a WireGuard address in the VPN subnet or key, a `nats` source or destination without a WireGuard address, or a `dns` destination without a WireGuard address in the VPN subnet or with an address of the source), target role conflict (`node.role_conflict`), a `nats` source that runs no Technician and is not the serving Hub (`role.relocate_agentless_remote`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including `hub` even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, an ineligible ingress Route or destination, a `database` destination without a private IPv4 address, a `vpn` destination without a WireGuard address in the VPN subnet or key, a `nats` source or destination without a WireGuard address, or a `dns` destination without a WireGuard address in the VPN subnet or with an address of the source), target role conflict (`node.role_conflict`), a `nats` source that runs no Technician and is not the serving Hub (`role.relocate_agentless_remote`), or non-Linux source/target node (`operation.kind_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -17539,7 +17539,7 @@
         "description": "Returns per-Project gauges for task throughput, cycle time in seconds, review rounds, and failures by cause over the last 30 days. Available over HTTP to WireGuard peers with Gateway access and to the node running Metrics.",
         "responses": {
           "200": {
-            "description": "Prometheus text exposition for Projects with task outcomes in the window. An empty scrape is returned when Tasks or Factory is disabled or there are no outcomes.",
+            "description": "Prometheus text exposition for Projects with task outcomes in the window. An empty scrape is returned when Tasks is disabled or there are no outcomes.",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -20301,12 +20301,12 @@
     },
     "/api/v1/release-artifact-storage": {
       "get": {
-        "operationId": "gateway-release-storage-show",
+        "operationId": "hub-release-storage-show",
         "summary": "Show release artifact S3 storage status",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
-        "description": "Shows the Gateway's singleton UpCloud S3 release artifact storage configuration (redacted) and active publication count. Credential values are never returned.",
+        "description": "Shows the Hub's singleton UpCloud S3 release artifact storage configuration (redacted) and active publication count. Credential values are never returned.",
         "responses": {
           "200": {
             "description": "Redacted release artifact storage configuration and retention settings.",
@@ -20396,10 +20396,10 @@
         }
       },
       "put": {
-        "operationId": "gateway-release-storage-update",
+        "operationId": "hub-release-storage-update",
         "summary": "Configure release artifact S3 storage",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Validates and probes (non-mutating) the singleton S3 release artifact bucket before storing encrypted credentials and max-releases retention settings.",
         "requestBody": {
@@ -20423,7 +20423,7 @@
                     "type": "string",
                     "format": "uri",
                     "maxLength": 255,
-                    "description": "HTTPS origin of the S3 endpoint as reached from the Gateway."
+                    "description": "HTTPS origin of the S3 endpoint as reached from the Hub."
                   },
                   "region": {
                     "type": "string",
@@ -20489,10 +20489,10 @@
     },
     "/api/v1/release-artifact-storage/prune": {
       "post": {
-        "operationId": "gateway-release-storage-prune",
+        "operationId": "hub-release-storage-prune",
         "summary": "Prune retained release artifacts",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Runs max-N retention pruning across S3 (when configured) and Hub local retained signing directories while preserving active, pinned, in-flight, and grace-window revisions.",
         "responses": {
@@ -20578,10 +20578,10 @@
     },
     "/api/v1/release-pipelines": {
       "get": {
-        "operationId": "gateway-release-pipelines-list",
+        "operationId": "hub-release-pipelines-list",
         "summary": "List configured release pipelines",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Lists all config-driven Hub release pipeline definitions stored in SQLite. Pipeline entries carry orchestration coordinates only and never contain secrets, Apple Team IDs, entitlements, or device UDIDs.",
         "responses": {
@@ -20634,10 +20634,10 @@
     },
     "/api/v1/release-pipelines/{id}": {
       "put": {
-        "operationId": "gateway-release-pipelines-upsert",
+        "operationId": "hub-release-pipelines-upsert",
         "summary": "Create or update a release pipeline",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Validates and idempotently upserts a single release pipeline configuration row by id.",
         "parameters": [
@@ -20675,10 +20675,10 @@
         }
       },
       "delete": {
-        "operationId": "gateway-release-pipelines-delete",
+        "operationId": "hub-release-pipelines-delete",
         "summary": "Delete a release pipeline",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Removes a release pipeline configuration row by id.",
         "parameters": [
@@ -20708,10 +20708,10 @@
     },
     "/api/v1/release-pipelines/import": {
       "post": {
-        "operationId": "gateway-release-pipelines-import",
+        "operationId": "hub-release-pipelines-import",
         "summary": "Import release pipelines from TOML",
         "tags": [
-          "Gateway"
+          "Hub"
         ],
         "description": "Parses, validates, and atomically upserts release pipelines from a schema = 1 TOML document (or JSON envelope {\"toml\": \"...\"}).",
         "requestBody": {
@@ -23349,14 +23349,14 @@
     "/api/v1/ci/runners": {
       "get": {
         "operationId": "ci-runners",
-        "summary": "List Factory CI runners and places",
+        "summary": "List CI runners and places",
         "tags": [
           "Extensions"
         ],
         "description": "Returns CI places ordered by node and place number, including assigned Project runners, proof-copy claims, and current Docker Process state. This read starts no Operation.",
         "responses": {
           "200": {
-            "description": "Factory CI places.",
+            "description": "CI runner places.",
             "content": {
               "application/json": {
                 "schema": {
@@ -23464,7 +23464,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "The Factory extension is disabled (`extension.disabled`).",
+            "description": "The Tasks extension is disabled (`extension.disabled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -23479,7 +23479,7 @@
     "/api/v1/ci/runners/{node}": {
       "put": {
         "operationId": "ci-runners-reconcile",
-        "summary": "Reconcile Factory CI places on a node",
+        "summary": "Reconcile CI runner places on a node",
         "tags": [
           "Extensions"
         ],
@@ -23544,7 +23544,7 @@
             }
           },
           "409": {
-            "description": "Factory is disabled, the node is unavailable, the Project lacks a GitHub App repository, or another change holds the node pool.",
+            "description": "Tasks is disabled, the node is unavailable, the Project lacks a GitHub App repository, or another change holds the node pool.",
             "content": {
               "application/json": {
                 "schema": {
@@ -23573,7 +23573,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Gateway's GitHub App and for each observed Actions repository, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Listings run four at a time; one still unfinished after 12 seconds is reported `unavailable`, and the rest of the read is answered. Answered with `Cache-Control: no-store`. This read starts no Operation and changes nothing; Factory's places are `ci:runners`.",
+        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Gateway's GitHub App and for each observed Actions repository, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Listings run four at a time; one still unfinished after 12 seconds is reported `unavailable`, and the rest of the read is answered. Answered with `Cache-Control: no-store`. This read starts no Operation and changes nothing; the runner places Tasks manages are `ci:runners`.",
         "responses": {
           "200": {
             "description": "The inventory. It never holds a token, a key, a session or a runner configuration.",
@@ -24351,7 +24351,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Starts a guarded cleanup-only reconciliation Operation (`ci.scaleset_proof_cleanup`) for one terminal failed, quarantined private Sabre pre-JIT GitHub Actions Scale Set proof selected strictly by its original `ci.scaleset_proof` Operation UUID. Accepts no target pins, override flags, or credentials. Validates all private Sabre pins across the original Operation and durable `ci_scaleset_proofs` row, stored GitHub App ID `5011494`, persisted Scale Set and session identity, zero acquisition/JIT/order intent, and `technician_cleanup_verified = 1`. Uses repo-limited recovery authentication and a fresh live private repository visibility check, removes ONLY the verified exact owned persisted session and Scale Set if present (requiring strict `200 OK` `ListRunnerScaleSets` and exact-name `GetRunnerScaleSet` agreement on any by-ID HTTP `204`), never contacts the Technician or alters the original failed Operation, preserves quarantine on any uncertainty, foreign resource, timeout, or error, and conditionally releases the unchanged quarantined row only after positively proving absence.",
+        "description": "Starts a guarded cleanup-only reconciliation Operation (`ci.scaleset_proof_cleanup`) for one terminal failed, quarantined private Sabre pre-JIT GitHub Actions Scale Set proof selected strictly by its original `ci.scaleset_proof` Operation UUID. Accepts no target pins, override flags, or credentials. Validates all private Sabre pins across the original Operation and durable `ci_scaleset_proofs` row, stored GitHub App ID `5011494`, persisted Scale Set and session identity, zero acquisition/JIT/order intent, and `agent_cleanup_verified = 1`. Uses repo-limited recovery authentication and a fresh live private repository visibility check, removes ONLY the verified exact owned persisted session and Scale Set if present (requiring strict `200 OK` `ListRunnerScaleSets` and exact-name `GetRunnerScaleSet` agreement on any by-ID HTTP `204`), never contacts the Technician or alters the original failed Operation, preserves quarantine on any uncertainty, foreign resource, timeout, or error, and conditionally releases the unchanged quarantined row only after positively proving absence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -24606,7 +24606,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Current, previous, daily and hourly summaries include deploy failure and automated maintenance shares. Counts start at zero. Shares are fractions, null without samples and zero for a measured zero. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
+        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Current, previous, daily and hourly summaries include deploy failure and automated maintenance shares. Counts start at zero. Shares are fractions, null without samples and zero for a measured zero. Merges are recorded from signed GitHub deliveries while Tasks is enabled.",
         "parameters": [
           {
             "name": "period",
@@ -24659,7 +24659,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "The Factory extension is off (`extension.disabled`).",
+            "description": "The Tasks extension is off (`extension.disabled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -26933,7 +26933,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks or Factory is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is not `waiting_for_review` with its approved commit published and its implementer's conversation kept (`tasks.merge_round_unavailable`), the pull request is not the task's own open, ready pull request (`tasks.not_published`), its head or base is not the expected one or a publication retry found an unrelated change (`tasks.publication_moved`), the task needs attention, trusted feedback waits or another round runs (`tasks.repair_held`), the task has no active Instance of its own (`tasks.instance_unavailable`) or its node is offline (`tasks.capacity_unavailable`; a sleeping task instance is woken instead), GitHub has not computed mergeability for the live target yet, a retryable refusal (`tasks.mergeability_unknown`), the pull request merges cleanly (`tasks.no_conflict`), or the saved implementer turn's delivery is uncertain (`tasks.dispatch_unacknowledged`). None of these starts work.",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is not `waiting_for_review` with its approved commit published and its implementer's conversation kept (`tasks.merge_round_unavailable`), the pull request is not the task's own open, ready pull request (`tasks.not_published`), its head or base is not the expected one or a publication retry found an unrelated change (`tasks.publication_moved`), the task needs attention, trusted feedback waits or another round runs (`tasks.repair_held`), the task has no active Instance of its own (`tasks.instance_unavailable`) or its node is offline (`tasks.capacity_unavailable`; a sleeping task instance is woken instead), GitHub has not computed mergeability for the live target yet, a retryable refusal (`tasks.mergeability_unknown`), the pull request merges cleanly (`tasks.no_conflict`), or the saved implementer turn's delivery is uncertain (`tasks.dispatch_unacknowledged`). None of these starts work.",
             "content": {
               "application/json": {
                 "schema": {
@@ -30616,7 +30616,7 @@
         "schema": {
           "type": "string"
         },
-        "example": "gateway"
+        "example": "hub"
       },
       "ActivityId": {
         "name": "activity",
@@ -30789,8 +30789,8 @@
       }
     },
     "responses": {
-      "GatewayReleaseAutomation": {
-        "description": "Automatic Gateway release status.",
+      "HubReleaseAutomation": {
+        "description": "Automatic Hub release status.",
         "content": {
           "application/json": {
             "schema": {
@@ -30801,7 +30801,7 @@
               ],
               "properties": {
                 "data": {
-                  "$ref": "#/components/schemas/GatewayReleaseAutomation"
+                  "$ref": "#/components/schemas/HubReleaseAutomation"
                 },
                 "meta": {
                   "type": "object",
@@ -30977,7 +30977,6 @@
         "type": "string",
         "enum": [
           "hub",
-          "gateway",
           "app-dev",
           "app-prod",
           "database",
@@ -30988,9 +30987,9 @@
           "ingress",
           "nats"
         ],
-        "description": "Role assigned to a node. `hub` and `gateway` name one role, held under one name at a time."
+        "description": "Role assigned to a node."
       },
-      "GatewayNodeCounts": {
+      "HubNodeCounts": {
         "type": "object",
         "required": [
           "total",
@@ -31095,7 +31094,7 @@
           }
         }
       },
-      "GatewayRelease": {
+      "HubRelease": {
         "type": "object",
         "properties": {
           "id": {
@@ -31138,7 +31137,7 @@
           },
           "migrations_ran": {
             "type": "boolean",
-            "description": "Indicates a separate release migration phase. The native Gateway applies expand-only migrations during startup."
+            "description": "Indicates a separate release migration phase. The native Hub applies expand-only migrations during startup."
           },
           "retryable": {
             "type": "boolean"
@@ -31239,7 +31238,7 @@
           "updated_at"
         ]
       },
-      "GatewayReleaseAutomation": {
+      "HubReleaseAutomation": {
         "type": "object",
         "required": [
           "enabled",
@@ -31264,7 +31263,7 @@
           "pause": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/GatewayReleasePause"
+                "$ref": "#/components/schemas/HubReleasePause"
               },
               {
                 "type": "null"
@@ -31288,7 +31287,7 @@
           "last_tick": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/GatewayReleaseTick"
+                "$ref": "#/components/schemas/HubReleaseTick"
               },
               {
                 "type": "null"
@@ -31311,19 +31310,19 @@
             "type": "string"
           },
           "fleet": {
-            "$ref": "#/components/schemas/GatewayFleetRollout"
+            "$ref": "#/components/schemas/HubFleetRollout"
           }
         }
       },
-      "GatewayFleetRollout": {
+      "HubFleetRollout": {
         "type": "object",
         "required": [
-          "last_rolled_out_gateway_sha",
+          "last_rolled_out_hub_sha",
           "last_rolled_out_agent_sha",
           "latest"
         ],
         "properties": {
-          "last_rolled_out_gateway_sha": {
+          "last_rolled_out_hub_sha": {
             "type": [
               "string",
               "null"
@@ -31340,7 +31339,7 @@
           "latest": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/GatewayFleetRolloutAttempt"
+                "$ref": "#/components/schemas/HubFleetRolloutAttempt"
               },
               {
                 "type": "null"
@@ -31349,12 +31348,12 @@
           }
         }
       },
-      "GatewayFleetRolloutAttempt": {
+      "HubFleetRolloutAttempt": {
         "type": "object",
         "required": [
           "status",
           "operation_id",
-          "gateway_sha",
+          "hub_sha",
           "agent_sha",
           "nodes",
           "started_at",
@@ -31382,7 +31381,7 @@
             "format": "uuid",
             "description": "The admitted node.converge Operation, when available."
           },
-          "gateway_sha": {
+          "hub_sha": {
             "type": "string",
             "pattern": "^[0-9a-f]{40}$"
           },
@@ -31502,7 +31501,7 @@
           }
         }
       },
-      "GatewayReleasePause": {
+      "HubReleasePause": {
         "type": "object",
         "required": [
           "reason",
@@ -31523,7 +31522,7 @@
               "rollback",
               "manual_deploy"
             ],
-            "description": "Only `fleet_rollout_failed` clears itself when a newer verified commit arrives. `mac_install_failed` follows a terminal macOS Technician or Station install, signature, receipt or health failure and stays until an operator resumes."
+            "description": "Only `fleet_rollout_failed` clears itself when a newer verified commit arrives. `mac_install_failed` follows a terminal macOS Agent or Conn Server install, signature, receipt or health failure and stays until an operator resumes."
           },
           "since": {
             "type": "string",
@@ -31534,7 +31533,7 @@
               "integer",
               "null"
             ],
-            "description": "Gateway release record ID. Null for a fleet rollout or macOS install pause."
+            "description": "Hub release record ID. Null for a fleet rollout or macOS install pause."
           },
           "release": {
             "type": "string",
@@ -31562,7 +31561,7 @@
           }
         }
       },
-      "GatewayReleaseTick": {
+      "HubReleaseTick": {
         "type": "object",
         "required": [
           "checked_at",
@@ -31615,7 +31614,7 @@
           }
         }
       },
-      "GatewayStatus": {
+      "HubStatus": {
         "type": "object",
         "required": [
           "version",
@@ -31634,11 +31633,11 @@
           "started_at": {
             "type": "string",
             "format": "date-time",
-            "description": "UTC timestamp when the Gateway started."
+            "description": "UTC timestamp when the Hub started."
           },
           "uptime_secs": {
             "type": "integer",
-            "description": "Seconds since the Gateway started."
+            "description": "Seconds since the Hub started."
           },
           "nats_connected": {
             "type": "boolean",
@@ -31651,7 +31650,7 @@
           "nodes": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/GatewayNodeCounts"
+                "$ref": "#/components/schemas/HubNodeCounts"
               },
               {
                 "type": "null"
@@ -39429,7 +39428,7 @@
               "string",
               "null"
             ],
-            "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
+            "description": "Why the Tasks merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
           },
           "merge_commit_sha": {
             "type": [
@@ -39665,7 +39664,7 @@
             "required": [
               "power",
               "setup",
-              "station",
+              "conn_server",
               "instance_state",
               "instance_id",
               "available_actions",
@@ -39691,14 +39690,14 @@
                 ],
                 "description": "Whether Instance creation finished successfully."
               },
-              "station": {
+              "conn_server": {
                 "type": "string",
                 "enum": [
                   "unknown",
                   "unavailable",
                   "usable"
                 ],
-                "description": "A current Station binding for the task's persisted agent conversations."
+                "description": "A current Conn Server binding for the task's persisted agent conversations."
               },
               "instance_state": {
                 "type": "string",
@@ -39713,7 +39712,7 @@
                   "missing",
                   "unknown"
                 ],
-                "description": "The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power, setup and Station: `waking` is a task wake only, never another Operation that holds the task instance."
+                "description": "The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power, setup and Conn Server: `waking` is a task wake only, never another Operation that holds the task instance."
               },
               "instance_id": {
                 "type": [
@@ -40651,13 +40650,13 @@
           "api": {
             "type": "string",
             "pattern": "^http://[0-9.]+:[1-9][0-9]*$",
-            "description": "The inner Gateway's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.",
+            "description": "The inner Hub's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.",
             "example": "http://10.232.2.11:8080"
           },
-          "gateway": {
+          "hub": {
             "type": "string",
             "default": "gateway",
-            "description": "The inner Gateway's guest."
+            "description": "The inner Hub's guest."
           },
           "nodes": {
             "type": "array",
@@ -40667,7 +40666,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The inner app nodes, each a guest the inner Gateway manages as a node of that name.",
+            "description": "The inner app nodes, each a guest the inner Hub manages as a node of that name.",
             "example": [
               "app-dev",
               "app-prod"
@@ -40864,7 +40863,7 @@
           "maintenance_tasks": {
             "type": "integer",
             "minimum": 0,
-            "description": "Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs."
+            "description": "Distinct reported tasks in their Project's dependency rounds (including finished rounds) or shared base branch CI repairs."
           },
           "maintenance_share": {
             "type": [
@@ -41272,7 +41271,7 @@
                       },
                       "failed_at": {
                         "type": "string",
-                        "description": "When Factory recorded the red check on the pull request's head."
+                        "description": "When Tasks recorded the red check on the pull request's head."
                       },
                       "failed_check": {
                         "type": [
@@ -43964,7 +43963,7 @@
               "string",
               "null"
             ],
-            "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
+            "description": "Why the Tasks merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
           },
           "merge_commit_sha": {
             "type": [
@@ -44158,7 +44157,7 @@
             "required": [
               "power",
               "setup",
-              "station",
+              "conn_server",
               "instance_state",
               "instance_id",
               "available_actions",
@@ -44184,14 +44183,14 @@
                 ],
                 "description": "Whether Instance creation finished successfully."
               },
-              "station": {
+              "conn_server": {
                 "type": "string",
                 "enum": [
                   "unknown",
                   "unavailable",
                   "usable"
                 ],
-                "description": "A current Station binding for the task's persisted agent conversations."
+                "description": "A current Conn Server binding for the task's persisted agent conversations."
               },
               "instance_state": {
                 "type": "string",
@@ -44206,7 +44205,7 @@
                   "missing",
                   "unknown"
                 ],
-                "description": "The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power, setup and Station: `waking` is a task wake only, never another Operation that holds the task instance."
+                "description": "The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power, setup and Conn Server: `waking` is a task wake only, never another Operation that holds the task instance."
               },
               "instance_id": {
                 "type": [

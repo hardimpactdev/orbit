@@ -473,7 +473,7 @@ path, listed = sys.argv[1:3]
 doc = json.load(open(path))
 ids = set(re.findall(r"[a-z0-9][a-z0-9-]*", " ".join(l.split("#")[0] for l in open(listed))))
 health = doc["paths"]["/health"]["get"]
-assert health["operationId"] == "gateway-health" and "gateway-health" not in ids, "gateway-health is unrelated"
+assert health["operationId"] == "hub-health" and "hub-health" not in ids, "hub-health is unrelated"
 health["summary"] = "An unrelated summary"
 assert "/api/v1/unrelated-probe" not in doc["paths"]
 doc["paths"]["/api/v1/unrelated-probe"] = {
@@ -483,7 +483,7 @@ EOF
 cmp -s "$edited_doc" "$work/5a-original.json" && fail "5a: the unrelated edit left the document unchanged"
 gen "$edited" "$negative_target-edited" --check >"$work/5a-unrelated.log" 2>&1 ||
   { cat "$work/5a-unrelated.log"; fail "an unrelated edit to the document failed --check"; }
-echo "   passed (a new path and gateway-health's summary): $(tail -n1 "$work/5a-unrelated.log")"
+echo "   passed (a new path and hub-health's summary): $(tail -n1 "$work/5a-unrelated.log")"
 cp "$work/5a-original.json" "$edited_doc"
 python3 -I - "$edited_doc" <<'EOF'
 import json, sys

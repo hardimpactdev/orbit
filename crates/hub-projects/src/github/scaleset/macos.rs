@@ -226,7 +226,7 @@ struct OwnedSingleJob {
     runner_name: Option<String>,
     runner_id: Option<i64>,
     order_dispatched: bool,
-    technician_cleanup_verified: bool,
+    agent_cleanup_verified: bool,
 }
 
 /// Executes one opt-in private native macOS Scale Set assignment inside a Hub Operation.
@@ -402,7 +402,7 @@ pub async fn run_macos_assignment(
         runner_name: None,
         runner_id: None,
         order_dispatched: false,
-        technician_cleanup_verified: true,
+        agent_cleanup_verified: true,
     };
 
     // 4. Create the single-job Scale Set (`max 1`) and run the assignment, followed by
@@ -421,8 +421,8 @@ pub async fn run_macos_assignment(
     )
     .await;
 
-    let set_phase_res = if !owned.order_dispatched && owned.technician_cleanup_verified {
-        mdb::mark_technician_cleanup_verified(
+    let set_phase_res = if !owned.order_dispatched && owned.agent_cleanup_verified {
+        mdb::mark_agent_cleanup_verified(
             operation_id,
             None,
             Some(AssignmentPhase::TearingDown),
@@ -581,7 +581,7 @@ pub async fn run_macos_assignment(
     .await;
 
     let hub_clean = hub_teardown.is_ok();
-    let tech_clean = owned.technician_cleanup_verified;
+    let tech_clean = owned.agent_cleanup_verified;
     let now = Utc::now();
 
     if hub_clean && tech_clean {
@@ -792,13 +792,13 @@ async fn execute_single_job_assignment(
         .await
         .map_err(db_job_err)?;
     owned.order_dispatched = true;
-    owned.technician_cleanup_verified = false;
+    owned.agent_cleanup_verified = false;
 
     let raw_params = std::mem::take(&mut order_params.0);
     drop(order_params);
 
     // Transport errors, timeouts (`operation.timed_out`), or dropped waiters return `Err` and
-    // leave `owned.technician_cleanup_verified == false` (never misreported as FencedPreStart).
+    // leave `owned.agent_cleanup_verified == false` (never misreported as FencedPreStart).
     let receipt = match operations::send_order_receipt_outcome(
         state,
         &cfg.node,
@@ -811,10 +811,10 @@ async fn execute_single_job_assignment(
         OrderReceiptOutcome::FencedPreStart => {
             // Technician positively proved pre-start fence: no worker was created and the agent
             // journal permanently fenced future delivery.
-            mdb::mark_technician_cleanup_verified(operation_id, None, None, Utc::now())
+            mdb::mark_agent_cleanup_verified(operation_id, None, None, Utc::now())
                 .await
                 .map_err(db_job_err)?;
-            owned.technician_cleanup_verified = true;
+            owned.agent_cleanup_verified = true;
             return Err(ScaleSetError::Cancelled.into_job_error());
         }
         OrderReceiptOutcome::Receipt(receipt) => receipt,
@@ -822,11 +822,11 @@ async fn execute_single_job_assignment(
 
     if !receipt.ok {
         if verify_failure_receipt_cleanup(&receipt, &cfg.run_id, &generated.runner.name)
-            && mdb::mark_technician_cleanup_verified(operation_id, None, None, Utc::now())
+            && mdb::mark_agent_cleanup_verified(operation_id, None, None, Utc::now())
                 .await
                 .is_ok()
         {
-            owned.technician_cleanup_verified = true;
+            owned.agent_cleanup_verified = true;
         }
         return Err(match receipt.into_result() {
             Err(err) => err,
@@ -859,7 +859,7 @@ async fn execute_single_job_assignment(
     }
 
     if runner_result.cleanup_verified {
-        mdb::mark_technician_cleanup_verified(
+        mdb::mark_agent_cleanup_verified(
             operation_id,
             Some(&runner_result.slot),
             Some(AssignmentPhase::WaitingCompletion),
@@ -867,7 +867,7 @@ async fn execute_single_job_assignment(
         )
         .await
         .map_err(db_job_err)?;
-        owned.technician_cleanup_verified = true;
+        owned.agent_cleanup_verified = true;
     } else {
         return Err(JobError::coded(
             "ci.runner_cleanup_failed",
@@ -1587,7 +1587,7 @@ async fn reconcile_assignment_record(
         mdb::mark_assignment_quarantined(
             operation_id,
             false,
-            record.technician_cleanup_verified,
+            record.agent_cleanup_verified,
             &reason,
             Utc::now(),
         )
@@ -1604,7 +1604,7 @@ async fn reconcile_assignment_record(
         mdb::mark_assignment_quarantined(
             operation_id,
             false,
-            record.technician_cleanup_verified,
+            record.agent_cleanup_verified,
             &reason,
             Utc::now(),
         )
@@ -1626,7 +1626,7 @@ async fn reconcile_assignment_record(
             mdb::mark_assignment_quarantined(
                 operation_id,
                 false,
-                record.technician_cleanup_verified,
+                record.agent_cleanup_verified,
                 &reason,
                 Utc::now(),
             )
@@ -1954,14 +1954,14 @@ async fn reconcile_technician_cleanup(
     state: &AppState,
     record: &mut mdb::AssignmentRecord,
 ) -> Result<(), String> {
-    if record.technician_cleanup_verified {
+    if record.agent_cleanup_verified {
         return Ok(());
     }
     if !record.phase.may_have_dispatched_order() && record.order_id.is_none() {
-        mdb::mark_technician_cleanup_verified(record.operation_id, None, None, Utc::now())
+        mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
             .await
             .map_err(|err| format!("failed to persist pre-dispatch technician cleanup: {err}"))?;
-        record.technician_cleanup_verified = true;
+        record.agent_cleanup_verified = true;
         return Ok(());
     }
     let Some(order_id) = record.order_id.clone() else {
@@ -2010,10 +2010,10 @@ async fn reconcile_technician_cleanup(
 
     match reply {
         CancelOrderReply::Fenced => {
-            mdb::mark_technician_cleanup_verified(record.operation_id, None, None, Utc::now())
+            mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
                 .await
                 .map_err(|err| format!("failed to persist fenced technician cleanup: {err}"))?;
-            record.technician_cleanup_verified = true;
+            record.agent_cleanup_verified = true;
             Ok(())
         }
         CancelOrderReply::Finished => {
@@ -2046,7 +2046,7 @@ async fn reconcile_technician_cleanup(
                             recall_and_verify_journal_receipt(state, record, &order_id).await
                         }
                         Ok(CancelOrderReply::Fenced) => {
-                            mdb::mark_technician_cleanup_verified(
+                            mdb::mark_agent_cleanup_verified(
                                 record.operation_id,
                                 None,
                                 None,
@@ -2056,7 +2056,7 @@ async fn reconcile_technician_cleanup(
                             .map_err(|err| {
                                 format!("failed to persist fenced technician cleanup: {err}")
                             })?;
-                            record.technician_cleanup_verified = true;
+                            record.agent_cleanup_verified = true;
                             Ok(())
                         }
                         Ok(other) => Err(format!(
@@ -2108,12 +2108,12 @@ async fn verify_and_persist_reconciled_receipt(
         // Without a persisted runner_name, only a journaled pre-start fence (which created no
         // worker at all) can verify Technician cleanup.
         if is_journaled_prestart_fence(receipt) {
-            mdb::mark_technician_cleanup_verified(record.operation_id, None, None, Utc::now())
+            mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
                 .await
                 .map_err(|err| {
                     format!("failed to persist journaled fence technician cleanup: {err}")
                 })?;
-            record.technician_cleanup_verified = true;
+            record.agent_cleanup_verified = true;
             return Ok(());
         }
         return Err(format!(
@@ -2142,25 +2142,20 @@ async fn verify_and_persist_reconciled_receipt(
                 record.run_id
             ));
         }
-        mdb::mark_technician_cleanup_verified(
-            record.operation_id,
-            Some(&res.slot),
-            None,
-            Utc::now(),
-        )
-        .await
-        .map_err(|err| format!("failed to persist verified technician cleanup: {err}"))?;
-        record.technician_cleanup_verified = true;
+        mdb::mark_agent_cleanup_verified(record.operation_id, Some(&res.slot), None, Utc::now())
+            .await
+            .map_err(|err| format!("failed to persist verified technician cleanup: {err}"))?;
+        record.agent_cleanup_verified = true;
         return Ok(());
     }
 
     if verify_failure_receipt_cleanup(receipt, &record.run_id, expected_runner_name) {
-        mdb::mark_technician_cleanup_verified(record.operation_id, None, None, Utc::now())
+        mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
             .await
             .map_err(|err| {
                 format!("failed to persist verified failure technician cleanup: {err}")
             })?;
-        record.technician_cleanup_verified = true;
+        record.agent_cleanup_verified = true;
         Ok(())
     } else {
         Err(format!(

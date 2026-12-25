@@ -3,7 +3,7 @@
 Declarative proof cases live in `swamp/proof/<family>/<command>.cases.yaml` and run through `swamp/proof/runner/runner.py`
 inside a disposable fan-out clone (`dev/fanout/fanout-proof.sh`), never against a live production Orbit Gateway.
 
-Every current Orbit operation — core and extensions (`ai-router`, `analytics`, `conn`, `documents`, `factory`, `metrics`,
+Every current Orbit operation — core and extensions (`ai-router`, `analytics`, `conn`, `documents`, `metrics`,
 `tasks`, `vault`) — must be declared and exercised in `swamp/proof/`. Never remove proofs for active operations; only
 remove a proof spec when the underlying operation itself is retired from Orbit.
 
@@ -20,7 +20,7 @@ Inspect a single command's execution plan without a fleet:
 
 ```sh
 python3 swamp/proof/runner/runner.py plan --command mcp:tools
-python3 swamp/proof/runner/runner.py plan --file swamp/proof/gateway/status.cases.yaml
+python3 swamp/proof/runner/runner.py plan --file swamp/proof/hub/status.cases.yaml
 ```
 
 ## Running proofs on a fan-out clone
@@ -110,7 +110,7 @@ Ubuntu 26.04 on the outer clone and managed app guests.
 If `dpkg --audit` reports a damaged package in the copied `app-dev` guest, repair the guest before taking its `base`
 snapshot. The Tool cases expect APT to leave packages outside the requested Tool alone.
 
-For the native updater case (`gateway:release:deploy`), build `orbit-hub` from the exact clone runtime commit with
+For the native updater case (`hub:release:deploy`), build `orbit-hub` from the exact clone runtime commit with
 `ORBIT_HUB_BUILD_COMMIT` set to that full SHA, and copy the executable into `/home/agent/s5-gateway-build` in the
 assigned clone. Build the same source with the fixture stamp `cccccccccccccccccccccccccccccccccccccccc` and copy it to
 `/home/agent/s5-gateway-candidate` to exercise the successful release and manual rollback.

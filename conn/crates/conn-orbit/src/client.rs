@@ -1134,7 +1134,7 @@ mod tests {
                 "hub": {
                     "power": "awake",
                     "setup": "ready",
-                    "station": "usable",
+                    "conn_server": "usable",
                     "available_actions": ["start", "cancel"]
                 }
             })
@@ -1177,7 +1177,7 @@ mod tests {
         // 2. Stale awake inventory cannot override authoritative asleep Hub.
         let mut asleep = base_task();
         asleep["hub"]["power"] = json!("asleep");
-        asleep["hub"]["station"] = json!("unavailable");
+        asleep["hub"]["conn_server"] = json!("unavailable");
         let detail = client(Arc::new(Router {
             task: asleep,
             instances: awake_inv(),
@@ -1212,13 +1212,13 @@ mod tests {
         assert_eq!(detail.summary.environment(), TaskEnvironment::Unreachable);
         assert_eq!(detail.summary.instance_id, Some(81));
         assert_eq!(
-            detail.summary.hub.as_ref().map(|h| h.station),
+            detail.summary.hub.as_ref().map(|h| h.conn_server),
             Some(TaskStation::Usable)
         );
 
         // 4. Unknown Station with awake inventory ID cannot establish Ready, but keeps recovery actions.
         let mut unknown_station = base_task();
-        unknown_station["hub"]["station"] = json!("unknown");
+        unknown_station["hub"]["conn_server"] = json!("unknown");
         let detail = client(Arc::new(Router {
             task: unknown_station,
             instances: awake_inv(),
@@ -1241,7 +1241,7 @@ mod tests {
         ] {
             let mut task = base_task();
             task["hub"]["setup"] = json!("not_ready");
-            task["hub"]["station"] = json!("unavailable");
+            task["hub"]["conn_server"] = json!("unavailable");
             let mut inv = awake_inv();
             inv[0]["status"] = json!(state);
             let detail = client(Arc::new(Router {

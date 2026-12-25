@@ -12,7 +12,8 @@
 //!    pending publish of the commit is completed, or the runtime is published with the fan-out tooling the fleet carries
 //!    ([`RUNTIME_REFRESH`]) from the recorded binaries, verified `builds-main` binaries and the local build of the rest;
 //!    a published runtime must then name the commit and the guest must hold and run exactly what was handed over.
-//! 3. The inner Gateway answers `/api/v1/gateway/status` with its database and NATS up.
+//! 3. The inner Gateway answers `/api/v1/hub/status` with its database and NATS up; a kept runtime from before that
+//!    route answers `/api/v1/gateway/status`.
 //! 4. **Agents:** every node runs the Gateway's agent (the SHA-256 of its running process's executable is that of
 //!    `/opt/orbit-agent/current/bin/orbit-agent` in the Gateway's guest). The agent puts it on every node that does not
 //!    at once ([`SWITCH`], the tooling's own folder layout), and waits until each runs it and the Gateway heard from it
@@ -576,9 +577,15 @@ impl Budget {
     }
 }
 
-/// The inner Gateway's own status: it answers, and its database and NATS are up.
+/// The inner Gateway's own status: it answers, and its database and NATS are up. The runtime step may keep a recorded
+/// runtime from before `/hub/status`, which serves the same status at `/gateway/status`: only a 404 asks there.
 fn gateway_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
-    let status = api_get(sh, fleet, "/gateway/status")?;
+    let status = match api_get(sh, fleet, "/hub/status") {
+        Err(error) if error.contains("returned error: 404") => {
+            api_get(sh, fleet, "/gateway/status")?
+        }
+        answer => answer?,
+    };
     let data = &status["data"];
     if data["database_ok"] == true && data["nats_connected"] == true {
         Ok(())
@@ -1449,6 +1456,8 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         stuck: Vec<String>,
         /// The inner Gateway's NATS stays down.
         nats_down: bool,
+        /// The inner Gateway is a build from before `/hub/status`.
+        former_routes: bool,
         stale_once_at_proof: bool,
         /// Guests the inner Incus holds no such guest for, guests in another state, and an inventory it cannot answer.
         absent: Vec<String>,
@@ -1660,7 +1669,15 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     Ok(format!("system running\nstate active\nrunning {digest}\n"))
                 }
                 ["curl", .., url] => {
-                    if url.ends_with("/gateway/status") {
+                    if self.former_routes && url.ends_with("/hub/status") {
+                        return Err(
+                            "curl exited with 22: curl: (22) The requested URL returned error: 404"
+                                .into(),
+                        );
+                    }
+                    if url.ends_with("/hub/status")
+                        || (self.former_routes && url.ends_with("/gateway/status"))
+                    {
                         let nats = !self.nats_down;
                         return Ok(
                             json!({"data": {"database_ok": true, "nats_connected": nats}})
@@ -2086,7 +2103,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 );
             }
         }
-        assert!(proof.next().unwrap().ends_with("/gateway/status"));
+        assert!(proof.next().unwrap().ends_with("/hub/status"));
         assert!(proof.next().unwrap().ends_with(runtime::IDENTITY));
     }
 
@@ -2107,6 +2124,28 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         }
     }
 
+    /// A copy of a seed taken before the Hub's routes moved keeps the seed's recorded runtime, which serves only the
+    /// former status route. Its database and NATS are still proved.
+    #[test]
+    fn a_copy_of_a_recorded_seed_from_before_the_hub_routes_is_proved() {
+        let mut sh = recorded();
+        sh.former_routes = true;
+        let out = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert_eq!(out["changed"], json!([]));
+        assert!(sh.built.is_empty());
+        assert!(
+            ran(&sh, "gateway: curl ") && sh.ran.iter().any(|r| r.ends_with("/gateway/status"))
+        );
+
+        let mut down = recorded();
+        down.former_routes = true;
+        down.nats_down = true;
+        let err = converge(&mut down, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert!(err.message().contains("nats_connected false"), "{err}");
+    }
+
     #[test]
     fn gateway_retries_exhaust_60_seconds_before_failing() {
         let mut sh = recorded();
@@ -2120,10 +2159,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(sh.clock, Duration::from_secs(60));
         assert_eq!(sh.pauses, 16);
         assert_eq!(
-            sh.ran
-                .iter()
-                .filter(|r| r.ends_with("/gateway/status"))
-                .count(),
+            sh.ran.iter().filter(|r| r.ends_with("/hub/status")).count(),
             17
         );
     }

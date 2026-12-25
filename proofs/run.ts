@@ -59,9 +59,9 @@ export const catalog: Record<Topology, Proof[]> = {
       seconds: 125,
     },
     {
-      test: "gateway/release-deploy",
-      chart: "gateway/release-deploy",
-      covers: ["gateway/status"],
+      test: "hub/release-deploy",
+      chart: "hub/release-deploy",
+      covers: ["hub/status"],
       seconds: 145,
     },
     { test: "vpn/lifecycle", chart: "vpn/manage", covers: ["node/update"], seconds: 100 },

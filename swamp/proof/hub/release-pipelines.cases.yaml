@@ -1,0 +1,84 @@
+# Generic config-driven release pipelines API:
+# GET /api/v1/release-pipelines, PUT /api/v1/release-pipelines/{id},
+# DELETE /api/v1/release-pipelines/{id}, and POST /api/v1/release-pipelines/import.
+command: hub:release-pipelines:list
+commands:
+  - hub:release-pipelines:upsert
+  - hub:release-pipelines:delete
+  - hub:release-pipelines:import
+chart: hub/release-deploy
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: crud-and-import-release-pipelines
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/release-pipelines lists configured pipelines with Cache-Control: no-store"
+      - "PUT /api/v1/release-pipelines/{id} validates and upserts a pipeline and rejects invalid payloads with 422 validation.failed"
+      - "POST /api/v1/release-pipelines/import imports schema = 1 TOML idempotently"
+      - "DELETE /api/v1/release-pipelines/{id} deletes a pipeline and returns 404 when absent"
+    summary: Verify release pipeline CRUD, TOML import, and validation refusals without mutating Operations.
+    act:
+      - api:
+          method: GET
+          path: release-pipelines
+          expect:
+            status: 200
+            request: none
+      - api:
+          method: PUT
+          path: release-pipelines/acme-app
+          body:
+            id: acme-app
+            kind: macos_app
+            enabled: true
+            source:
+              repository: acme/desktop-app
+              branch: main
+              workflow_path: .github/workflows/ci.yml
+              gate_jobs: ["Checks verdict", "Required checks"]
+              build_job: "Build Acme App unsigned (macos-arm64)"
+              attest_job: "Attest Acme App provenance"
+              verify_job: "Verify Acme App provenance"
+              verify_steps: ["Verify bundle", "Upload verified signing input"]
+              verified_artifact_prefix: apple-signing-verified-acme-darwin-arm64
+            signing:
+              target_id: acme-app
+              node_selector:
+                capability: macos.app_sign
+            storage:
+              artifact_key: macos/acme-app
+              archive_filename: acme-app-macos-arm64.zip
+              max_releases: 5
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.pipeline.id, equals: acme-app}
+      - api:
+          method: POST
+          path: release-pipelines/import
+          body:
+            toml: |
+              schema = 1
+              [rollout]
+              canary_node_tags = ["canary"]
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.imported, equals: 0}
+      - api:
+          method: DELETE
+          path: release-pipelines/acme-app
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.deleted, equals: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}

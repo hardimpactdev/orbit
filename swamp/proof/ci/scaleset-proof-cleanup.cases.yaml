@@ -107,7 +107,7 @@ cases:
       ci.scaleset_proof records; never touch production or live GitHub in automatic Swamp runs.
       Full offline synthetic coverage runs in crates/hub/src/api/scaleset_tests.rs.
     covers:
-      - "POST /api/v1/ci/scaleset/proof/cleanup validates stored App ID 5011494, failed original Operation, all private Sabre pins, persisted owner/session/set identity, zero JIT or order intent, and technician_cleanup_verified=1, returning 404/409 on missing, ineligible, or already-cleaned proofs"
+      - "POST /api/v1/ci/scaleset/proof/cleanup validates stored App ID 5011494, failed original Operation, all private Sabre pins, persisted owner/session/set identity, zero JIT or order intent, and agent_cleanup_verified=1, returning 404/409 on missing, ineligible, or already-cleaned proofs"
       - "POST /api/v1/ci/scaleset/proof/cleanup authenticates via repo-limited recovery auth with fresh live private visibility check, removes ONLY verified exact owned persisted session/set if present, never dispatches/creates/replays or alters the original failed Operation, and conditionally releases quarantine only on positively proven absence"
       - "On by-ID HTTP 204 (initial or post-delete), pinned private repository teardown requires independent strict 200 ListRunnerScaleSets and exact-name GetRunnerScaleSet agreement, preserving quarantine on same-name replacement, moved/renamed ID, foreign/mismatched group or ID, contradictory counts, malformed empty lists, pagination/truncation, timeout, or DB drift"
     summary: Prove guarded pre-JIT private Sabre cleanup, strict HTTP 204 cross-check, duplicate/idempotency handling, and fail-closed quarantine preservation against an isolated synthetic fixture.

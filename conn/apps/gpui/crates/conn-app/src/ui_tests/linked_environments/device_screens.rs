@@ -1,7 +1,6 @@
 //! Only the Hub supplies screen rows, even when connected Conn Servers offer usable screens.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use conn_client::{ConnectionStatus, ServerConfig};
@@ -24,7 +23,6 @@ use crate::ui_tests::{click_row, labelled};
 
 struct Server {
     config: ServerConfig,
-    screens: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -33,8 +31,6 @@ impl Server {
         let listener = RT.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let http_base_url =
             url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let screens = Arc::new(AtomicUsize::new(0));
-        let count = screens.clone();
         let task = RT.spawn(async move {
             let mut held = Vec::new();
             while let Ok((mut tcp, _)) = listener.accept().await {
@@ -50,9 +46,6 @@ impl Server {
                 let _ = tcp.read(&mut buf).await;
                 let body = if head.starts_with("get /.well-known/t3/environment ") {
                     json!({"environmentId":env})
-                } else if head.starts_with("get /api/screen/") {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    json!({"available":true, "enabled":true})
                 } else {
                     json!({})
                 }
@@ -68,7 +61,6 @@ impl Server {
                 http_base_url,
                 ..silent_config()
             },
-            screens,
             task,
         }
     }
@@ -226,14 +218,8 @@ fn hub_host_device_row_needs_no_connection_or_vm_and_coexists_with_both(cx: &mut
     assert_eq!(mini_rows(cx, window), 1);
     assert!(labelled(cx, window, "Open mini screen"));
     assert!(!labelled(cx, window, "Open opted-out screen"));
-    assert_eq!(mini.screens.load(Ordering::SeqCst), 0);
     click_row(cx, window, "Open mini screen", MouseButton::Left);
     wait_until(cx, |cx| labelled(cx, window, "access removed"));
-    assert_eq!(
-        mini.screens.load(Ordering::SeqCst),
-        0,
-        "no fallback on denial"
-    );
 }
 
 #[gpui_kit::test]
@@ -274,8 +260,6 @@ fn device_ignores_connected_servers_until_hub_supplies_screens(cx: &mut TestAppC
     });
     cx.run_until_parked();
     assert_eq!(mini_rows(cx, window), 0);
-    assert_eq!(mini.screens.load(Ordering::SeqCst), 0);
-    assert_eq!(factory.screens.load(Ordering::SeqCst), 0);
 
     let hub = OrbitFleetClient::new(Arc::new(Hub));
     let mut fleet = RT.block_on(hub.list_fleet(None)).unwrap();
@@ -299,7 +283,6 @@ fn device_ignores_connected_servers_until_hub_supplies_screens(cx: &mut TestAppC
     });
     wait_until(cx, |cx| labelled(cx, window, "Open task-42 screen"));
     assert_eq!(mini_rows(cx, window), 1);
-    assert_eq!(factory.screens.load(Ordering::SeqCst), 0);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_linked_status_for_test(
@@ -315,15 +298,9 @@ fn device_ignores_connected_servers_until_hub_supplies_screens(cx: &mut TestAppC
         1,
         "Hub row survives a Conn reconnect"
     );
-    assert_eq!(mini.screens.load(Ordering::SeqCst), 0);
     assert!(labelled(cx, window, "Open task-42 screen"));
     click_row(cx, window, "Open task-42 screen", MouseButton::Left);
     wait_until(cx, |cx| labelled(cx, window, "access removed"));
-    assert_eq!(
-        factory.screens.load(Ordering::SeqCst),
-        0,
-        "a denied VM never falls back to Factory"
-    );
 }
 
 #[gpui_kit::test]
@@ -352,6 +329,5 @@ fn device_never_probes_the_primary_server_even_when_it_is_a_node(cx: &mut TestAp
         });
         cx.run_until_parked();
         assert_eq!(mini_rows(cx, window), 0);
-        assert_eq!(server.screens.load(Ordering::SeqCst), 0);
     }
 }

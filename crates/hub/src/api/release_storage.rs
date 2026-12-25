@@ -1,9 +1,9 @@
 //! Operator HTTP API for singleton UpCloud S3 release artifact storage configuration and
 //! on-demand max-`N` retention pruning.
 //!
-//! - `GET  /api/v1/release-artifact-storage`       (`gateway:release-storage:show`)
-//! - `PUT  /api/v1/release-artifact-storage`       (`gateway:release-storage:update`)
-//! - `POST /api/v1/release-artifact-storage/prune` (`gateway:release-storage:prune`)
+//! - `GET  /api/v1/release-artifact-storage`       (`hub:release-storage:show`)
+//! - `PUT  /api/v1/release-artifact-storage`       (`hub:release-storage:update`)
+//! - `POST /api/v1/release-artifact-storage/prune` (`hub:release-storage:prune`)
 
 use axum::{
     Json,
@@ -25,17 +25,17 @@ use crate::gateway_release::macos_signing::auto as macos_auto;
 
 pub(super) fn routes(route: &mut super::Api<'_>) {
     route.get(
-        "gateway:release-storage:show",
+        "hub:release-storage:show",
         "/release-artifact-storage",
         show,
     );
     route.put(
-        "gateway:release-storage:update",
+        "hub:release-storage:update",
         "/release-artifact-storage",
         update,
     );
     route.post(
-        "gateway:release-storage:prune",
+        "hub:release-storage:prune",
         "/release-artifact-storage/prune",
         prune,
     );

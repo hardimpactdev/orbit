@@ -253,7 +253,7 @@ async fn stored_app() -> ApiResult<Option<App>> {
 pub struct InstallBody {
     name: Option<String>,
     owner: Option<String>,
-    gateway_url: Option<String>,
+    hub_url: Option<String>,
     webhook_url: Option<String>,
 }
 
@@ -319,7 +319,7 @@ async fn install(headers: HeaderMap, body: Bytes) -> ApiResult {
 }
 
 /// `github:app:install`'s answer. `reached_at` is the address the caller reached the Gateway at, the registration's
-/// default `gateway_url`.
+/// default `hub_url`.
 pub async fn install_data(body: InstallBody, reached_at: Option<String>) -> ApiResult<Value> {
     let now = Utc::now();
     if let Some(app) = stored_app().await? {
@@ -357,15 +357,12 @@ pub async fn install_data(body: InstallBody, reached_at: Option<String>) -> ApiR
             "owner must be a GitHub organization login",
         ));
     }
-    let gateway_url = match &body.gateway_url {
+    let hub_url = match &body.hub_url {
         Some(url) => base_url(url, false).ok_or_else(|| {
-            ApiError::validation("gateway_url", "gateway_url must be an http or https URL")
+            ApiError::validation("hub_url", "hub_url must be an http or https URL")
         })?,
         None => reached_at.ok_or_else(|| {
-            ApiError::validation(
-                "gateway_url",
-                "the request has no usable Host; pass gateway_url",
-            )
+            ApiError::validation("hub_url", "the request has no usable Host; pass hub_url")
         })?,
     };
     let webhook_url = body
@@ -389,14 +386,14 @@ pub async fn install_data(body: InstallBody, reached_at: Option<String>) -> ApiR
         state_hash: state_hash(&state),
         name,
         owner: body.owner,
-        gateway_url: gateway_url.clone(),
+        gateway_url: hub_url.clone(),
         webhook_url,
         expires_at: now + REGISTRATION_LIFETIME,
     })
     .await?;
     Ok(json!({
         "step": "register",
-        "url": format!("{gateway_url}/api/v1/github/app/register?state={state}"),
+        "url": format!("{hub_url}/api/v1/github/app/register?state={state}"),
         "accounts": [],
         "accounts_status": "unknown",
         "observed_at": null,

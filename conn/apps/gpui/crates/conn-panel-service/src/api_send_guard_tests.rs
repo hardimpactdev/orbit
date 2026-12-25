@@ -80,7 +80,7 @@ const NOT_A_CREDENTIAL_SIGNALS: [(&str, &str, &str, &str); 2] = [
         "a Prometheus scrape sent with Cache-Control: no-store; it has no credential field",
     ),
     (
-        "gateway-release-storage-show",
+        "hub-release-storage-show",
         "field:credentials_configured",
         "boolean",
         "returns only a credentials_configured boolean; credential values are never returned",

@@ -166,7 +166,7 @@ impl Fleet {
                 &uuid::Uuid::new_v4().simple().to_string()[..10]
             ),
         };
-        let status = fleet.get("gateway/status").await?;
+        let status = fleet.get("hub/status").await?;
         ensure!(
             status["database_ok"] == true && status["nats_connected"] == true,
             "isolated Gateway is not ready"

@@ -165,7 +165,7 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
     assert_eq!(
         shown.as_object_mut().unwrap().remove("hub").unwrap(),
         json!({
-            "power": "unknown", "setup": "unknown", "station": "unknown", "instance_state": "unassigned",
+            "power": "unknown", "setup": "unknown", "conn_server": "unknown", "instance_state": "unassigned",
             "instance_id": null, "available_actions": ["cancel"], "head_sha": null, "review_approval_id": null,
         })
     );
@@ -876,7 +876,7 @@ async fn assert_recovery(s: &TestState, task: &Value) {
     row.as_object_mut().unwrap().remove("evidence");
     row.as_object_mut().unwrap().remove("delivery_revisions");
     assert!(listed["data"].as_array().unwrap().contains(&row));
-    assert_eq!(shown["data"]["hub"]["station"], "unknown");
+    assert_eq!(shown["data"]["hub"]["conn_server"], "unknown");
     assert_eq!(
         shown["data"]["hub"]["available_actions"],
         json!(["start", "cancel"])
@@ -2637,7 +2637,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert!(!error);
             assert_eq!(shown["data"], show(&s, task).await);
             assert_eq!(shown["data"]["hub"], json!({
-                "power": "awake", "setup": "ready", "station": "usable", "instance_state": "awake", "instance_id": instance,
+                "power": "awake", "setup": "ready", "conn_server": "usable", "instance_state": "awake", "instance_id": instance,
                 "available_actions": ["start", "cancel"], "head_sha": null, "review_approval_id": null,
             }));
             if ending == "complete" {
@@ -2645,7 +2645,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 db::instances::set_power(instance, "asleep", now).await.unwrap();
                 let sleeping = show(&s, task).await;
                 assert_eq!(sleeping["hub"], json!({
-                    "power": "asleep", "setup": "ready", "station": "unavailable", "instance_state": "asleep", "instance_id": instance,
+                    "power": "asleep", "setup": "ready", "conn_server": "unavailable", "instance_state": "asleep", "instance_id": instance,
                     "available_actions": ["start", "cancel", "wake"], "head_sha": null, "review_approval_id": null,
                 }));
                 assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
@@ -2659,7 +2659,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 db::instances::set_status(instance, "active", now).await.unwrap();
                 db::conn::set_environment_id(instance, "another-environment", now).await.unwrap();
                 let stale = show(&s, task).await;
-                assert_eq!(stale["hub"]["station"], "unknown");
+                assert_eq!(stale["hub"]["conn_server"], "unknown");
                 assert_eq!(stale["hub"]["available_actions"], json!(["start", "cancel"]));
                 db::conn::set_environment_id(instance, &format!("env-{instance}"), now).await.unwrap();
                 crate::presence::test_seen(NODE, "0.1.0", now - chrono::Duration::minutes(1)).await.unwrap();
@@ -2939,7 +2939,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 let (shown, error) = tool(&s, "task-show", json!({"task": task})).await;
                 assert!(!error);
                 assert_eq!(shown["data"], show(&s, task).await);
-                assert_eq!(shown["data"]["hub"]["station"], "unavailable");
+                assert_eq!(shown["data"]["hub"]["conn_server"], "unavailable");
                 // The sleeping task instance is eligible for an explicit wake, which the read only offers.
                 assert_eq!(shown["data"]["hub"]["instance_state"], "asleep");
                 assert_eq!(shown["data"]["hub"]["instance_id"], json!(instance));
@@ -2982,7 +2982,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 let record = show(&s, task).await;
                 assert_eq!(record["status"], final_status);
                 assert_eq!(record["hub"]["available_actions"], json!([]));
-                assert_eq!(record["hub"]["station"], "unknown");
+                assert_eq!(record["hub"]["conn_server"], "unknown");
                 for key in ["id", "project", "title", "brief", "objectives", "deliverables", "started_at"] {
                     assert_eq!(record[key], before[key], "{key}");
                 }
@@ -3608,7 +3608,7 @@ async fn task_wake_reads_tell_task_instance_states_apart_and_never_wake() {
                 &shown["status"],
                 &shown["hub"]["power"],
                 &shown["hub"]["setup"],
-                &shown["hub"]["station"]
+                &shown["hub"]["conn_server"]
             ),
             (
                 &json!("waiting_for_review"),
@@ -3624,7 +3624,7 @@ async fn task_wake_reads_tell_task_instance_states_apart_and_never_wake() {
         );
         let shown = show(&s, &creating).await;
         assert_eq!(
-            (&shown["hub"]["setup"], &shown["hub"]["station"]),
+            (&shown["hub"]["setup"], &shown["hub"]["conn_server"]),
             (&json!("not_ready"), &json!("unavailable"))
         );
         assert_eq!(
@@ -5400,7 +5400,7 @@ async fn wake_unbound_is_inert(s: &TestState, task: &Value, copy: i64, state: &s
         "task {task}: {}",
         shown["hub"]
     );
-    for key in ["power", "setup", "station"] {
+    for key in ["power", "setup", "conn_server"] {
         assert_eq!(
             shown["hub"][key], "unknown",
             "task {task}: {}",
@@ -5591,7 +5591,7 @@ async fn task_wake_never_reaches_a_task_instance_that_is_still_being_created() {
                     "round {round}, task {read}: {}",
                     shown["hub"]
                 );
-                for key in ["power", "setup", "station"] {
+                for key in ["power", "setup", "conn_server"] {
                     assert_eq!(
                         shown["hub"][key], "unknown",
                         "round {round}, task {read}: {}",

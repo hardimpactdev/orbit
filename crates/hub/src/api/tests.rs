@@ -256,7 +256,7 @@ async fn gateway_status_counts_nodes(app: Application) {
             .expect("node.add settles before the fixture heartbeat");
     }
     heartbeat("a").await;
-    let (status, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
+    let (status, body) = call(&state, Method::GET, "/api/v1/hub/status", None).await;
     assert_eq!(status, StatusCode::OK);
     let d = &body["data"];
     assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
@@ -829,7 +829,7 @@ async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
             "DELETE FROM database_servers",
         ),
         (
-            "node.gateway_removal_forbidden",
+            "node.hub_removal_forbidden",
             "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'gateway', 'active', '2026-12-07 00:00:00+00:00')",
             "DELETE FROM node_roles",
         ),
@@ -1517,7 +1517,7 @@ async fn node_liveness_comes_from_the_presence_view(app: Application) {
     assert_eq!(body["data"]["online"], false);
     assert_eq!(body["data"]["health"], "offline");
     assert_eq!(body["data"]["agent"]["state"], "not_seen");
-    let (_, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
+    let (_, body) = call(&state, Method::GET, "/api/v1/hub/status", None).await;
     assert_eq!(body["data"]["nodes"], json!({"total": 3, "online": 1}));
     assert!(body["data"].get("heartbeat_subscriber").is_none(), "{body}");
 
@@ -1530,7 +1530,7 @@ async fn node_liveness_comes_from_the_presence_view(app: Application) {
         body["data"]["agent"],
         json!({"state": "offline", "since": last})
     );
-    let (_, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
+    let (_, body) = call(&state, Method::GET, "/api/v1/hub/status", None).await;
     assert_eq!(body["data"]["nodes"], json!({"total": 3, "online": 0}));
 
     // A node that checked in before this Gateway started, and has no presence now, is offline.
@@ -1561,17 +1561,17 @@ async fn role_add_refuses_every_conflicting_pair_before_starting_an_operation(ap
         ("hub", "app-prod"),
         ("hub", "database"),
         ("hub", "ingress"),
-        ("gateway", "app-dev"),
-        ("gateway", "app-prod"),
-        ("gateway", "database"),
-        ("gateway", "ingress"),
         ("vpn", "database"),
         ("ingress", "app-dev"),
         ("ingress", "database"),
         ("app-dev", "app-prod"),
     ];
-    // The Hub's role under its other name is no conflict here: adding it renames the role.
-    assert_eq!(pairs.len() + 1, orbit_proto::ROLE_CONFLICT_PAIRS.len());
+    // A request cannot name the Hub's role by its former name.
+    let public = |role: &str| orbit_proto::ownership_name(role) == role;
+    let requestable = orbit_proto::ROLE_CONFLICT_PAIRS
+        .iter()
+        .filter(|(a, b)| public(a) && public(b));
+    assert_eq!(pairs.len(), requestable.count());
 
     let mut index = 0usize;
     for (a, b) in pairs {
@@ -1718,8 +1718,8 @@ async fn role_add_admits_compatible_pairs_including_app_prod_and_database(app: A
         ("app-prod", "database"),
         ("database", "app-prod"),
         ("app-dev", "database"),
-        ("vpn", "gateway"),
-        ("gateway", "websocket"),
+        ("vpn", "hub"),
+        ("hub", "websocket"),
         ("app-prod", "ingress"),
     ]
     .into_iter()
@@ -1754,6 +1754,9 @@ async fn node_add_refuses_every_conflicting_role_pair_before_creating_node_or_op
     let state = state(&app).await;
     let mut index = 0usize;
     for &(a, b) in orbit_proto::ROLE_CONFLICT_PAIRS {
+        if [a, b].contains(&orbit_proto::LEGACY_HUB_ROLE) {
+            continue;
+        }
         for (first, second) in [(a, b), (b, a)] {
             index += 1;
             let name = format!("add-conflict-{index}");
@@ -1807,16 +1810,18 @@ async fn node_add_refuses_every_conflicting_role_pair_before_creating_node_or_op
     }
 }
 
-/// Adding the Hub's role under its other name renames it: one `role.add`, no `role.remove`, and one row under the new
-/// name. An agent that refuses the name leaves the role as it was, and no other node can take either name.
+/// The Hub's role has one public name. A node that recorded it as `gateway` shows it as `hub`, and requests name it
+/// `hub` alone. Adding it renames the record: one `role.add`, no `role.remove`, and one row under the new name. An
+/// agent that refuses the name leaves the record as it was, and no other node can take the role.
 #[test]
 fn role_add_renames_the_hub_role_without_removing_it() {
     use orbit_proto::action;
     let dir = tempfile::tempdir().unwrap();
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
-    let agent = crate::bus::fake::Agent::new(|_, params| {
-        if params["role"] == "gateway" {
-            return Err("unknown role: gateway".into());
+    let refuse = std::sync::atomic::AtomicBool::new(true);
+    let agent = crate::bus::fake::Agent::new(move |_, params| {
+        if params["role"] == "hub" && refuse.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err("unknown role: hub".into());
         }
         Ok(json!({"ok": true}))
     });
@@ -1858,17 +1863,41 @@ fn role_add_renames_the_hub_role_without_removing_it() {
             json!(["Role [hub] is already assigned to node [control]."])
         );
 
-        let (status, op) = add("control", "hub").await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
-        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert_eq!(held().await, [("hub".to_owned(), "active".to_owned())]);
+        for (uri, role) in [
+            ("/api/v1/nodes/control/roles", "/data/0/role"),
+            ("/api/v1/nodes/control", "/data/roles/0/role"),
+        ] {
+            let (status, shown) = call(&state, Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{shown}");
+            assert_eq!(shown.pointer(role), Some(&json!("hub")), "{shown}");
+        }
+        let operations = operation_count().await;
+        let (status, refused) = add("control", "gateway").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert!(
+            refused["error"]["details"]["role"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("unknown role gateway; roles are hub, app-dev,"),
+            "{refused}"
+        );
+        for uri in [
+            "/api/v1/nodes/control/roles/gateway",
+            "/api/v1/nodes/other/roles/gateway",
+        ] {
+            let force = Some(json!({"force": true}));
+            let (status, refused) = call(&state, Method::DELETE, uri, force).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        }
+        assert_eq!(operation_count().await, operations);
 
-        let (status, op) = add("control", "gateway").await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
-        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert_eq!(held().await, [("hub".to_owned(), "active".to_owned())]);
+        for (outcome, recorded) in [("failed", "gateway"), ("succeeded", "hub")] {
+            let (status, op) = add("control", "hub").await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+            let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], outcome, "{done}");
+            assert_eq!(held().await, [(recorded.to_owned(), "active".to_owned())]);
+        }
         let kinds: Vec<_> = agent
             .runs()
             .into_iter()
@@ -1893,7 +1922,7 @@ async fn node_add_admits_compatible_role_pairs(app: Application) {
             "gw-vpn-ws",
             "10.0.0.22",
             "10.44.0.22",
-            vec!["gateway", "vpn", "websocket"],
+            vec!["hub", "vpn", "websocket"],
         ),
     ] {
         let (status, res) = call(
@@ -2089,7 +2118,7 @@ async fn role_add_refuses_singleton_role_held_by_another_node(app: Application) 
         .await
         .unwrap();
 
-    for role in ["gateway", "websocket"] {
+    for role in ["hub", "websocket"] {
         for holder_status in ["active", "pending", "removing", "failed"] {
             db::set_role("holder", role, holder_status, Utc::now())
                 .await
@@ -2182,6 +2211,8 @@ async fn node_add_refuses_singleton_role_held_by_another_node(app: Application) 
     heartbeat("holder").await;
 
     for role in orbit_proto::SINGLETON_ROLES {
+        // The holder may have recorded the Hub's role under its former name; a request names the public one.
+        let public = orbit_proto::ownership_name(role);
         for holder_status in ["active", "pending", "removing", "failed"] {
             db::set_role("holder", role, holder_status, Utc::now())
                 .await
@@ -2196,7 +2227,7 @@ async fn node_add_refuses_singleton_role_held_by_another_node(app: Application) 
                     "host": "10.0.0.33",
                     "wireguard_ip": "10.44.0.33",
                     "ssh_host_fingerprint": FP,
-                    "roles": [role],
+                    "roles": [public],
                 })),
             )
             .await;
@@ -2208,7 +2239,7 @@ async fn node_add_refuses_singleton_role_held_by_another_node(app: Application) 
             assert_eq!(res["error"]["code"], "node.role_conflict");
             assert_eq!(
                 res["error"]["message"],
-                format!("Role [{role}] is already assigned to node [holder].")
+                format!("Role [{public}] is already assigned to node [holder].")
             );
             assert!(db::get_node("joining").await.unwrap().is_none());
             assert!(
@@ -2627,7 +2658,7 @@ async fn role_remove_requires_force_consent_for_every_mutable_role(app: Applicat
         .unwrap();
 
     for role in [
-        "gateway",
+        "hub",
         "app-dev",
         "app-prod",
         "database",
@@ -2812,7 +2843,7 @@ async fn role_add_and_remove_refuse_non_linux_operator_devices(app: Application)
             .await
             .unwrap();
 
-        for role in ["websocket", "gateway", "app-dev"] {
+        for role in ["websocket", "hub", "app-dev"] {
             let (status, res) = call(
                 &state,
                 Method::POST,
@@ -3016,7 +3047,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
 
 /// Finding 1 scenario (b): while `node.remove` runs on a node, `POST /nodes/{node}/roles`
 /// (including `gateway`) is refused with `409 operation.target_busy` so it cannot slip in and
-/// bypass `node.gateway_removal_forbidden`.
+/// bypass `node.hub_removal_forbidden`.
 #[test]
 fn role_add_gateway_is_refused_during_node_remove() {
     use laravel::crypt::{Cipher, Encrypter};
@@ -3059,17 +3090,17 @@ fn role_add_gateway_is_refused_during_node_remove() {
         }
         assert!(agent.runs().iter().any(|r| r.kind == action::NODE_REMOVE));
 
-        // Concurrent role add for `gateway` must be refused with 409 operation.target_busy.
+        // Concurrent role add for `hub` must be refused with 409 operation.target_busy.
         let (status, res) = call(
             &state,
             Method::POST,
             "/api/v1/nodes/x/roles",
-            Some(json!({"role": "gateway"})),
+            Some(json!({"role": "hub"})),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
         assert_eq!(res["error"]["code"], "operation.target_busy");
-        assert!(db::get_role("x", "gateway").await.unwrap().is_none());
+        assert!(db::get_role("x", "hub").await.unwrap().is_none());
 
         // A second node:remove on `x` is also refused with 409 operation.target_busy.
         let (status, res) = call(
@@ -3577,7 +3608,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
             &state,
             Method::POST,
             "/api/v1/nodes/gw-2/roles",
-            Some(json!({"role": "gateway"})),
+            Some(json!({"role": "hub"})),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{op_gw2}");
@@ -3609,7 +3640,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
-        assert_eq!(res["error"]["code"], "node.gateway_removal_forbidden");
+        assert_eq!(res["error"]["code"], "node.hub_removal_forbidden");
 
         let (status, res) = call(
             &state,
@@ -3620,7 +3651,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
                 "host": "10.0.0.23",
                 "wireguard_ip": "10.44.0.23",
                 "ssh_host_fingerprint": FP,
-                "roles": ["gateway"],
+                "roles": ["hub"],
             })),
         )
         .await;

@@ -318,11 +318,7 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
             .any(|run| run.kind == action::TOOL_CONVERGE && run.node == "db")
     );
     assert_eq!(
-        state()
-            .await
-            .unwrap()
-            .last_rolled_out_gateway_sha
-            .as_deref(),
+        state().await.unwrap().last_rolled_out_hub_sha.as_deref(),
         Some(GATEWAY)
     );
 
@@ -356,12 +352,14 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     let (_, status) = call(
         &gateway,
         Method::GET,
-        "/api/v1/gateway/release-automation",
+        "/api/v1/hub/release-automation",
         None,
     )
     .await;
     let fleet = &status["data"]["fleet"];
-    assert_eq!(fleet["last_rolled_out_gateway_sha"], NEXT);
+    assert_eq!(fleet["last_rolled_out_hub_sha"], NEXT);
+    assert_eq!(fleet["latest"]["hub_sha"], NEXT);
+    assert!(fleet["latest"].get("gateway_sha").is_none());
     assert_eq!(fleet["last_rolled_out_agent_sha"], NEXT);
     assert_eq!(fleet["latest"]["operation_id"], id.to_string());
     assert_eq!(fleet["latest"]["status"], "succeeded");
@@ -696,7 +694,7 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
     let (status, body) = call(
         &gateway,
         Method::GET,
-        "/api/v1/gateway/release-automation",
+        "/api/v1/hub/release-automation",
         None,
     )
     .await;
@@ -715,7 +713,7 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
     let (status, body) = call(
         &gateway,
         Method::POST,
-        "/api/v1/gateway/release-automation/resume",
+        "/api/v1/hub/release-automation/resume",
         None,
     )
     .await;
@@ -759,7 +757,7 @@ async fn missing_asset_origin_fails_without_admitting_a_converge_or_changing_pin
     assert_eq!(failed.status, Status::Failed);
     assert_eq!(
         failed.error_code.as_deref(),
-        Some("gateway.agent_assets_disabled")
+        Some("hub.agent_assets_disabled")
     );
     assert!(failed.operation_id.is_none());
     assert!(db::running_operations().await.unwrap().is_empty());
@@ -806,7 +804,7 @@ async fn agent_pass(
             if platform == Platform::DarwinArm64 && !darwin_built {
                 return Err(crate::api::ApiError::new(
                     StatusCode::NOT_FOUND,
-                    "gateway.agent_asset_missing",
+                    "hub.agent_asset_missing",
                     "No agent build exists for this commit.",
                 ));
             }
@@ -2554,7 +2552,7 @@ async fn busy_replica_transfer_defers_the_rollout_instead_of_pausing(app: Applic
     run_fleet(&gateway, retry, db::Status::Succeeded).await;
     let fleet = state().await.unwrap();
     assert_eq!(fleet.last_rolled_out_agent_sha.as_deref(), Some(AGENT));
-    assert_eq!(fleet.last_rolled_out_gateway_sha.as_deref(), Some(GATEWAY));
+    assert_eq!(fleet.last_rolled_out_hub_sha.as_deref(), Some(GATEWAY));
     let done = latest().await;
     assert_eq!(done.status, Status::Succeeded);
     assert!(done.retries.is_empty() && done.next_retry_at.is_none());
@@ -4266,7 +4264,7 @@ async fn a_mac_install_pause_escalates_an_auto_healable_fleet_pause(app: Applica
     let (status, body) = call(
         &gateway,
         Method::GET,
-        "/api/v1/gateway/release-automation",
+        "/api/v1/hub/release-automation",
         None,
     )
     .await;

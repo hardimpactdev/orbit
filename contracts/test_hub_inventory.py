@@ -20,14 +20,14 @@ inv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inv)
 
 DOCUMENT = {"paths": {
-    "/health": {"get": {"operationId": "gateway-health"}},
+    "/health": {"get": {"operationId": "hub-health"}},
     "/api/v1/nodes": {"get": {"operationId": "node-list"}},
     "/api/v1/nodes/{node}": {"delete": {"operationId": "node-destroy"}},
     "/api/v1/conn/me": {"get": {"operationId": "conn-me", "x-orbit-http-only": False}},
     "/api/v1/servers/{database_server}": {"get": {"operationId": "server-show"}},
 }}
 SOURCES = {
-    "crates/hub/src/api/mod.rs": 'api.get("gateway:health", "/health", h);\n',
+    "crates/hub/src/api/mod.rs": 'api.get("hub:health", "/health", h);\n',
     "crates/hub-nodes/src/api/nodes.rs": (
         'route.get("node:list", "/nodes", list);\nconst DESTROY: &str = "node:destroy";\n'
         'route.delete(DESTROY, "/nodes/{node}", destroy);\nroute.get("server:show", "/servers/{server}", show);\n'
@@ -37,8 +37,8 @@ SOURCES = {
 }
 DATA = {
     "schema": "orbit-gateway-inventory-data/1",
-    "open_admission": {"gateway-health": "probe"},
-    "non_api": {"gateway-health": "probe"},
+    "open_admission": {"hub-health": "probe"},
+    "non_api": {"hub-health": "probe"},
     "test_probes": {"probe": "test only"},
     "parameter_aliases": [{"documented": "database_server", "registered": "server", "ids": ["server-show"]}],
     "fixtures": {"contracts/conn-me.json": ["conn-me"]},
@@ -58,7 +58,7 @@ def route(op_id, method, path, **extra):
 
 
 CATALOGUE = {"schema": "orbit-gateway-routes/1", "routes": [
-    route("gateway-health", "GET", "/health", tool=False, admission="open"),
+    route("hub-health", "GET", "/health", tool=False, admission="open"),
     route("node-list", "GET", "/api/v1/nodes", access="collection"),
     route("node-destroy", "DELETE", "/api/v1/nodes/{node}",
           idempotency={"scope": "fixed:node.destroy", "secret_inputs": [], "streaming": False}),
@@ -127,7 +127,7 @@ class Inventory(unittest.TestCase):
         inventory, problems = self.tree.build()
         self.assertEqual(problems, [])
         ops = {o["id"]: o for o in inventory["operations"]}
-        self.assertEqual(ops["gateway-health"]["class"], "non-api")
+        self.assertEqual(ops["hub-health"]["class"], "non-api")
         self.assertEqual(ops["conn-me"]["producer"], {"crate": "ext-conn", "source": "crates/ext-conn/src/lib.rs:2",
                                                       "kind": "extension", "extension": "conn"})
         self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
@@ -238,7 +238,7 @@ class Inventory(unittest.TestCase):
 
     def test_data_and_history_refusals(self):
         cases = {
-            "non-API route not listed: gateway-health": lambda t: t.data.update(non_api={}),
+            "non-API route not listed: hub-health": lambda t: t.data.update(non_api={}),
             "fixture missing: contracts/none.json": lambda t: t.data["fixtures"].update({"contracts/none.json": []}),
             "fixture contracts/conn-me.json names nope": lambda t: t.data["fixtures"].update(
                 {"contracts/conn-me.json": ["nope"]}),
@@ -324,7 +324,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual((ops["node-destroy"]["use"]["products"], ops["node-destroy"]["use"]["scopes"]),
                          (["orbit"], ["local"]))
         # No in-tree client is never "unused": the use outside the tree is named, and runtime use is not measured.
-        health, server = ops["gateway-health"]["use"], ops["server-show"]["use"]
+        health, server = ops["hub-health"]["use"], ops["server-show"]["use"]
         self.assertEqual((health["in_tree"], server["in_tree"]), ("none", "none"))
         self.assertEqual(health["outside_tree"], ["http without a peer: probe"])
         self.assertEqual(server["outside_tree"], ["http: a WireGuard peer the router admits (access gateway)",
@@ -489,7 +489,9 @@ class RealTree(unittest.TestCase):
         self.assertEqual(k["test_only_ids"], 0)
         for key in ("shipped_ids", "conn_ids", "orbit_ids", "orbit_local_ids", "allowlist_arms"):
             self.assertGreater(k[key], 0, key)
-        self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
+        self.assertEqual(k["unserved"], {"retirement-candidate": 1, "deferred": 0, "repair": 0, "test-only": 0})
+        self.assertEqual([(c["path"], c["scope"]) for c in inventory["unserved_calls"]],
+                         [("/api/v1/gateway/status", "local")])
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
         ops = {o["id"]: o for o in inventory["operations"]}
@@ -508,10 +510,10 @@ class RealTree(unittest.TestCase):
         self.assertLessEqual(k["orbit_local_ids"], k["orbit_ids"])
         # The Mac app's Tools installer reaches Hub's tool search, install, adopt, operation and preference routes.
         self.assertEqual(sorted(i for i, o in ops.items() if "orbit" in o["use"]["products"]),
-                         ["conn-environment-register", "gateway-status", "node-self-enroll", "node-show", "node-whoami",
+                         ["conn-environment-register", "hub-status", "node-self-enroll", "node-show", "node-whoami",
                           "operation-show", "tool-adopt", "tool-install", "tool-list", "tool-manager-list",
                           "tool-preferences", "tool-preferences-reset", "tool-preferences-set", "tool-search"])
-        self.assertEqual(sorted(i for i, o in ops.items() if "local" in o["use"]["scopes"]), ["gateway-status", "node-show"])
+        self.assertEqual(sorted(i for i, o in ops.items() if "local" in o["use"]["scopes"]), ["hub-status", "node-show"])
         # Every allowlist arm's id also has a shipped call: no id counts as called on an arm alone.
         armed = {i for i, o in ops.items() if any(c["use"] == "declared" for c in o["callers"])}
         self.assertEqual(k["allowlist_arms"], sum(c["use"] == "declared" for o in ops.values() for c in o["callers"]))
@@ -881,7 +883,7 @@ class CredentialGuard(unittest.TestCase):
             "paths": {
                 "/api/v1/release-artifact-storage": {
                     "get": {
-                        "operationId": "gateway-release-storage-show",
+                        "operationId": "hub-release-storage-show",
                         "responses": {
                             "200": {
                                 "content": {
@@ -900,7 +902,7 @@ class CredentialGuard(unittest.TestCase):
                 }
             }
         }
-        exemptions = [("gateway-release-storage-show", "field:credentials_configured", "boolean")]
+        exemptions = [("hub-release-storage-show", "field:credentials_configured", "boolean")]
         self.assertEqual(self._evaluate(base, [], exemptions), [])
 
         # PR #352 replay: an unlisted endpoint with a credential field fails immediately.
@@ -924,7 +926,7 @@ class CredentialGuard(unittest.TestCase):
         retyped = copy.deepcopy(base)
         retyped["paths"]["/api/v1/release-artifact-storage"]["get"]["responses"]["200"][
             "content"]["application/json"]["schema"]["properties"]["credentials_configured"]["type"] = "string"
-        self.assertTrue(any("gateway-release-storage-show" in p for p in self._evaluate(retyped, [], exemptions)))
+        self.assertTrue(any("hub-release-storage-show" in p for p in self._evaluate(retyped, [], exemptions)))
 
         # Removing the exempted field fails as a stale exemption.
         stale = copy.deepcopy(base)
