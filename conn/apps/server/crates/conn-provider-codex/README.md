@@ -143,7 +143,10 @@ When a goal turn completes and delegated work will wake the thread (`set_goal_st
 goal is paused at once and the run ends, so the thread goes idle. A turn Codex already continued
 with is stopped. The thread's next turn, normally the wake, starts with its own text and then
 sets the same goal active again. If work is still pending when that turn ends, the goal pauses
-again. The goal row's `lastCheck` marks this pause. The engine stores the row, so a session
+again. The two goal requests this needs are repeated for a few seconds when Codex rejects them. If
+the goal still cannot be read, the start fails before Codex gets the message. If it cannot be set
+active, the accepted turn is interrupted and the run ends as failed once Codex ended that turn.
+Either way the goal keeps waiting for the next turn. The goal row's `lastCheck` marks this pause. The engine stores the row, so a session
 opened later, also after a server restart, resumes the goal too. Stop, `/goal pause`,
 `/goal clear` or a new goal ends the wait.
 

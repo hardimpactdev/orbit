@@ -11,7 +11,8 @@ use conn_provider_support::ids::{self, Env};
 use serde_json::{Value, json};
 
 use super::{
-    DRIVER, Mapper, Out, PendingTurn, Turn, agent_artifacts, provider_turn_json, push_event,
+    DRIVER, Mapper, Out, PendingTurn, Turn, agent_artifacts, failure_json, provider_turn_json,
+    push_event,
 };
 
 /// `MAX_THREAD_GOAL_OBJECTIVE_CHARS` (`effect-codex-app-server`), in code points.
@@ -474,7 +475,9 @@ impl<E: Env> Mapper<E> {
     pub fn goal_grace_ended(&mut self, native: &str, seq: u64) -> Vec<Out> {
         let matches = self.goals.holds.get(native).is_some_and(|h| h.seq == seq);
         // The goal row is held: the run cannot settle before it shows, so the grace restarts.
-        if matches && self.goals.updates_held.contains(native) {
+        // So does it while the goal is still being activated: Codex cannot continue it yet.
+        let activating = self.goals.activations.get(native) == Some(&false);
+        if matches && (activating || self.goals.updates_held.contains(native)) {
             return vec![Out::GoalHeld {
                 thread: native.to_owned(),
                 seq,
@@ -562,6 +565,35 @@ impl<E: Env> Mapper<E> {
             Some(hold) => self.settle_goal_hold(hold, "completed"),
             None => Vec::new(),
         }
+    }
+
+    /// Whether `run_id` still has a turn: a running one, or a completed one that is held.
+    pub fn run_is_open(&self, native: &str, run_id: &str) -> bool {
+        self.run_registered(run_id)
+            || self
+                .goals
+                .holds
+                .get(native)
+                .is_some_and(|h| h.next.run_id == run_id)
+    }
+
+    /// The goal of a held run could not be activated: the run ends as failed with `detail`.
+    /// `None` when no turn of the run is held.
+    pub fn fail_held_goal(&mut self, native: &str, run_id: &str, detail: &str) -> Option<Vec<Out>> {
+        if self.goals.holds.get(native)?.next.run_id != run_id {
+            return None;
+        }
+        let mut hold = self.goals.holds.remove(native)?;
+        hold.terminal["failure"] = failure_json("provider_error", detail, None, None);
+        let mut roots = hold.continues.clone();
+        roots.push(hold.provider_turn_id.clone());
+        if !self.lineage(&roots).is_empty() {
+            hold.terminal["childTurnsContinue"] = json!(true);
+        }
+        // The goal row shows before the run ends.
+        let mut out = self.release_goal_updates(native);
+        out.extend(self.settle_goal_hold(hold, "failed"));
+        Some(out)
     }
 
     /// `settleGoalHold`: the held turn's completed row, then the run's terminal.

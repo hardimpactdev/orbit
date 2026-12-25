@@ -211,6 +211,8 @@ struct Turn {
     running_tools: Vec<Value>,
     running_compactions: Vec<String>,
     latest_failure: Option<(String, Option<String>, Value)>,
+    /// Why Conn ends this turn as failed, however Codex ends it ([`Mapper::fail_run_turn`]).
+    fails_with: Option<String>,
     recovered_retries: u32,
     /// Earlier provider turns of the same run that Codex continued with this one (a goal's
     /// turns, `continuedRuns`): Stop may name any of them.
@@ -807,6 +809,7 @@ impl<E: Env> Mapper<E> {
             running_tools: Vec::new(),
             running_compactions: Vec::new(),
             latest_failure: None,
+            fails_with: None,
             recovered_retries: 0,
             continues: Vec::new(),
             hook_stop_reason: None,
@@ -848,6 +851,17 @@ impl<E: Env> Mapper<E> {
             .values()
             .find(|t| t.subagent.is_none() && t.run_id.as_deref() == Some(run_id))
             .map(|t| t.native_turn_id.clone())
+    }
+
+    /// The running root turn of `run_id` ends as failed with `detail`, once Codex ends it.
+    /// Returns its provider turn id.
+    pub fn fail_run_turn(&mut self, run_id: &str, detail: &str) -> Option<String> {
+        let turn = self
+            .turns
+            .values_mut()
+            .find(|t| t.subagent.is_none() && t.run_id.as_deref() == Some(run_id))?;
+        turn.fails_with = Some(detail.to_owned());
+        Some(turn.provider_turn_id.clone())
     }
 
     /// Whether a root turn on this native thread is running or starting.
@@ -2253,7 +2267,15 @@ impl<E: Env> Mapper<E> {
         let error = &p["turn"]["error"];
         let message = error["message"].as_str();
         let info = (!error["codexErrorInfo"].is_null()).then(|| error["codexErrorInfo"].clone());
-        self.finalize(&native, status, completed_at, message, info, out);
+        let fails_with = (status != "failed")
+            .then(|| self.turns.get(&native)?.fails_with.clone())
+            .flatten();
+        match &fails_with {
+            Some(detail) => {
+                self.finalize(&native, "failed", completed_at, Some(detail), None, out);
+            }
+            None => self.finalize(&native, status, completed_at, message, info, out),
+        }
         self.interrupting.remove(&native);
     }
 

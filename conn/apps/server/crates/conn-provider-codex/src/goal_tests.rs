@@ -892,6 +892,12 @@ async fn end_restart_load_and_retry_restart_load_manage_goal_pause() {
 /// Codex continues at once with `g2`. The wake turn `w1` starts on "Subagent completed"; the
 /// next activation ends it and continues with `w2`, which completes the goal.
 fn delegating_script(current: &str) -> String {
+    failing_wake_script(current, 0, 0)
+}
+
+/// [`delegating_script`] where Codex rejects the first `gets` goal reads once the goal was
+/// active, and the first `sets` activations of the wake turn, which goes on running.
+fn failing_wake_script(current: &str, gets: usize, sets: usize) -> String {
     let frames = |frames: &[String]| -> String {
         frames
             .iter()
@@ -923,8 +929,18 @@ fn delegating_script(current: &str) -> String {
     *'"method":"thread/resume"'*) emit "{{\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"th1\",\"updatedAt\":1}}}}}}" ;;
     *'"method":"thread/goal/get"'*)
       if [ "${{goal_set:-0}}" = 1 ]; then current='{paused}'; else current='{current}'; fi
+      if [ "${{goal_set:-0}}" = 1 ] && [ "${{gets:-0}}" -lt {gets} ]; then
+        gets=$((${{gets:-0}} + 1))
+        emit "{{\"id\":$id,\"error\":{{\"code\":-32603,\"message\":\"busy\"}}}}"
+        continue
+      fi
       emit "{{\"id\":$id,\"result\":{{\"goal\":$current}}}}" ;;
     *'"method":"thread/goal/set"'*'"status":"active"'*)
+      if [ "${{woken:-0}}" = 1 ] && [ "${{sets:-0}}" -lt {sets} ]; then
+        sets=$((${{sets:-0}} + 1))
+        emit "{{\"id\":$id,\"error\":{{\"code\":-32603,\"message\":\"busy\"}}}}"
+        continue
+      fi
       goal_set=1
       emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{active}')}}}}"
       sleep 0.3
@@ -1166,6 +1182,181 @@ async fn a_goal_turn_that_ends_during_activation_still_waits_for_the_wake() {
     assert_eq!(paused["status"], "paused");
     assert_eq!(paused["lastCheck"], crate::mapper::WAITS_FOR_WAKE);
     fixture.finish().await;
+}
+
+/// `requests` without the stop of `g2`, the turn Codex went on with before the pause: it can
+/// go out just after the paused run ended.
+fn without_g2_stop(requests: &[Value]) -> Vec<Value> {
+    requests
+        .iter()
+        .filter(|r| !(r["method"] == "turn/interrupt" && r["params"]["turnId"] == "g2"))
+        .cloned()
+        .collect()
+}
+
+/// How many attempts a goal request gets.
+const ATTEMPTS: usize = 4;
+const WAKE: &str = "Subagent completed: tests";
+
+/// One rejected goal read and one rejected activation on the only wake: the same goal resumes
+/// within it and completes, and the wake's turn is started once.
+#[tokio::test(flavor = "current_thread")]
+async fn the_only_wake_resumes_the_goal_after_transient_errors() {
+    let script = failing_wake_script("null", 1, 1);
+    let mut fixture = Fixture::open("wake-transient", &script, Duration::from_secs(60)).await;
+    pause_for_wake(&mut fixture).await;
+    fixture.session.set_goal_stop_check(stop_check(false).0);
+    let before = fixture.requests().len();
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 2, WAKE))
+        .await
+        .unwrap();
+    let events = fixture.until_terminal().await;
+    let w2 = ids::provider_turn_id(DRIVER, "w2");
+    assert_eq!(terminals(&events), [(w2, "completed".to_owned())]);
+    assert_eq!(goal_statuses(&events).last(), Some(&json!("complete")));
+    assert_eq!(
+        methods(&without_g2_stop(&fixture.requests()[before..])),
+        [
+            "thread/goal/get",
+            "thread/goal/get",
+            "turn/start",
+            "thread/goal/set",
+            "thread/goal/set"
+        ]
+    );
+    fixture.finish().await;
+}
+
+/// When Codex never answers the goal read, the wake fails before Codex gets it, and the next
+/// turn still resumes the goal.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wake_that_cannot_read_the_goal_fails_and_keeps_the_wait() {
+    let script = failing_wake_script("null", ATTEMPTS, 0);
+    let mut fixture = Fixture::open("wake-unread", &script, Duration::from_secs(60)).await;
+    pause_for_wake(&mut fixture).await;
+    fixture.session.set_goal_stop_check(stop_check(false).0);
+    let before = fixture.requests().len();
+    let error = fixture
+        .session
+        .start_turn(turn(&fixture.thread, 2, WAKE))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("thread/goal/get"), "{error}");
+    assert_eq!(
+        methods(&without_g2_stop(&fixture.requests()[before..])),
+        ["thread/goal/get"; ATTEMPTS]
+    );
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 3, WAKE))
+        .await
+        .unwrap();
+    let events = fixture.until_terminal().await;
+    assert_eq!(goal_statuses(&events).last(), Some(&json!("complete")));
+    fixture.finish().await;
+}
+
+/// Codex rejects every activation while the accepted wake turn runs. The start is not reported
+/// as failed: the run ends as failed only when Codex ended the interrupted turn. The thread
+/// then takes the next turn, which resumes the goal.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wake_turn_whose_goal_is_not_activated_ends_before_its_run_fails() {
+    let script = failing_wake_script("null", 0, ATTEMPTS);
+    let mut fixture = Fixture::open("wake-rejected", &script, Duration::from_secs(60)).await;
+    pause_for_wake(&mut fixture).await;
+    fixture.session.set_goal_stop_check(stop_check(false).0);
+    let before = fixture.requests().len();
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 2, WAKE))
+        .await
+        .unwrap();
+    let events = fixture.until_terminal().await;
+    let w1 = ids::provider_turn_id(DRIVER, "w1");
+    assert_eq!(turn_statuses(&events, &w1), ["running", "failed"]);
+    assert_eq!(terminals(&events), [(w1, "failed".to_owned())]);
+    let failure = &events.last().unwrap()["failure"];
+    assert!(
+        failure["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("did not activate the goal") && m.contains("busy")),
+        "{failure}"
+    );
+    let requests = fixture.requests()[before..].to_vec();
+    let last = requests.last().unwrap();
+    assert_eq!(last["method"], "turn/interrupt");
+    assert_eq!(last["params"]["turnId"], "w1");
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 3, "plain request"))
+        .await
+        .unwrap();
+    let requests = fixture.requests()[before + requests.len()..].to_vec();
+    assert_eq!(
+        methods(&requests),
+        ["thread/goal/get", "turn/start", "thread/goal/set"]
+    );
+    assert_eq!(requests[2]["params"]["status"], "active");
+    fixture.finish().await;
+}
+
+/// The wake turn completes while Codex still rejects the activation. Its run outlives the
+/// grace: it goes on with the goal once activated, and else ends as failed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wake_turn_that_completes_during_the_retries_keeps_its_run() {
+    for (rejected, turn_id, status) in [(2, "w2", "completed"), (ATTEMPTS, "w1", "failed")] {
+        let case = format!(
+            r#"    *'"method":"turn/start"'*'Subagent completed'*)
+      woken=1
+      emit "{{\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"w1\",\"startedAt\":null}}}}}}" ;;
+    *'"method":"thread/goal/get"'*'th1'*)
+      if [ "${{woken:-x}}${{seen:-0}}" = x0 ]; then seen=1; current=null; else current='{paused}'; fi
+      emit "{{\"id\":$id,\"result\":{{\"goal\":$current}}}}" ;;
+    *'"method":"thread/goal/set"'*'"status":"active"'*)
+      if [ "${{woken:-0}}" = 1 ]; then
+        sets=$((${{sets:-0}} + 1))
+        if [ "$sets" -le {rejected} ]; then
+          emit "{{\"id\":$id,\"error\":{{\"code\":-32603,\"message\":\"busy\"}}}}"
+          if [ "$sets" = 1 ]; then emit '{w1_completed}'; fi
+          continue
+        fi
+        emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{active}')}}}}"
+        emit '{active_update}'
+        emit '{w2_started}'
+        emit '{complete_update}'
+        emit '{w2_completed}'
+      else
+        emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{active}')}}}}"
+        sleep 0.2
+        emit '{g1_completed}'
+      fi ;;"#,
+            paused = goal("paused", 10),
+            active = goal("active", 10),
+            active_update = updated("active", 20, "null"),
+            complete_update = updated("complete", 30, "\"w2\""),
+            g1_completed = turn_frame("turn/completed", "g1", "completed"),
+            w1_completed = turn_frame("turn/completed", "w1", "completed"),
+            w2_started = turn_frame("turn/started", "w2", "inProgress"),
+            w2_completed = turn_frame("turn/completed", "w2", "completed"),
+        );
+        let script = script_with("null", &[], &case);
+        let mut fixture = Fixture::open("wake-ended", &script, Duration::from_millis(400)).await;
+        pause_for_wake(&mut fixture).await;
+        fixture.session.set_goal_stop_check(stop_check(false).0);
+        fixture
+            .session
+            .start_turn(turn(&fixture.thread, 2, WAKE))
+            .await
+            .unwrap();
+        let events = fixture.until_terminal().await;
+        let turn_id = ids::provider_turn_id(DRIVER, turn_id);
+        assert_eq!(terminals(&events), [(turn_id, status.to_owned())]);
+        assert!(!methods(&fixture.requests()).contains(&"turn/interrupt"));
+        fixture.finish().await;
+    }
 }
 
 #[path = "session/protocol_tests.rs"]

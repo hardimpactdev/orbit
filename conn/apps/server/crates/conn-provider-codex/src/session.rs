@@ -46,6 +46,16 @@ const CHILD_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CHILD_CHECKS: u32 = 60;
 /// T3's wait on the pause that ends a goal Codex did not continue (`pauseClaimedGoal`).
 const GOAL_PAUSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The waits between attempts at a goal request a turn depends on.
+const GOAL_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+/// No further attempt starts after this. One request alone may take 60 s to time out.
+const GOAL_RETRY_LIMIT: Duration = Duration::from_secs(90);
+/// How often a turn that must not go on gets `turn/interrupt` when Codex rejects it.
+const GOAL_INTERRUPT_ATTEMPTS: usize = 3;
 /// T3's first prompt for a new goal (`runGoalCommand`): a bare objective gets echoed back,
 /// and "start this goal" gets a `create_goal` call Codex rejects.
 const GOAL_START_PROMPT: &str =
@@ -917,13 +927,42 @@ impl CodexSession {
                 }
             }
             let waited = inner.lock().mapper.take_goal_wait(native);
-            if let Err(error) = set("active").await {
-                // Still paused: the next turn tries again, unless Stop ended this one.
-                if waited && !inner.start_abandoned(run_id) {
-                    let outs = inner.lock().mapper.begin_goal_wait(native);
-                    inner.deliver(outs).await;
+            let version = inner.lock().mapper.goal_version();
+            let activated = inner
+                .goal_request(
+                    run_id,
+                    native,
+                    "thread/goal/set",
+                    json!({"threadId": native, "status": "active"}),
+                    // A Stop, the run's own end, or what Codex reported about the goal since.
+                    |mapper| {
+                        mapper.goal_activation_stopped(native)
+                            || !mapper.run_is_open(native, run_id)
+                            || (mapper.goal_version() != version
+                                && mapper.goal_status(native).as_deref() != Some("paused"))
+                    },
+                )
+                .await?;
+            let stopped = inner.lock().mapper.goal_activation_stopped(native);
+            // Still paused: the next turn tries again, unless Stop ended this one.
+            if waited && !stopped {
+                let outs = {
+                    let mut state = inner.lock();
+                    let active = state.mapper.goal_status(native).as_deref() == Some("active");
+                    if activated.is_ok() && active {
+                        Vec::new()
+                    } else {
+                        state.mapper.begin_goal_wait(native)
+                    }
+                };
+                inner.deliver(outs).await;
+            }
+            if let Err(error) = activated {
+                // Stop ends the turn itself.
+                if stopped {
+                    return Ok(());
                 }
-                return Err(error);
+                return self.fail_goal_start(native, input, error).await;
             }
             if inner.lock().mapper.goal_activation_stopped(native) {
                 set("paused").await?;
@@ -951,6 +990,70 @@ impl CodexSession {
         };
         inner.deliver(outs).await;
         result
+    }
+
+    /// The goal of an accepted turn could not be activated. The run keeps its turn until Codex
+    /// ended it, and that end reports the failure: an error here would end the run at once,
+    /// while Codex works on and blocks the next start.
+    async fn fail_goal_start(
+        &self,
+        native: &str,
+        input: &TurnInput,
+        error: CallError,
+    ) -> ProviderResult<()> {
+        let inner = &self.inner;
+        // The app-server is gone, and the turn with it.
+        if matches!(error, CallError::Stopped) {
+            return Err(ProviderError::SessionStopped);
+        }
+        let run_id = input.run_id.as_str();
+        let detail = format!("Codex did not activate the goal, so its turn was stopped: {error}");
+        let held = inner.lock().mapper.fail_held_goal(native, run_id, &detail);
+        if let Some(outs) = held {
+            inner.deliver(outs).await;
+            return Ok(());
+        }
+        let turn = {
+            let mut state = inner.lock();
+            let turn = state.mapper.fail_run_turn(run_id, &detail);
+            if turn.is_some() {
+                // An overloaded turn is not continued either.
+                state.capacity = None;
+            }
+            turn
+        };
+        let Some(turn) = turn else {
+            return Err(call_failed("start_turn")(error));
+        };
+        // Codex may have activated the goal without answering; it would continue it after the
+        // interrupt.
+        let maybe_active = matches!(error, CallError::Timeout)
+            || inner.lock().mapper.goal_status(native).as_deref() == Some("active");
+        if maybe_active {
+            let version = inner.lock().mapper.goal_version();
+            let pause = inner.server.request(
+                "thread/goal/set",
+                json!({"threadId": native, "status": "paused"}),
+            );
+            if let Ok(Ok(answer)) = tokio::time::timeout(GOAL_PAUSE_TIMEOUT, pause).await {
+                inner
+                    .lock()
+                    .mapper
+                    .store_goal_answer(native, &answer["goal"], version);
+            }
+        }
+        for _ in 0..GOAL_INTERRUPT_ATTEMPTS {
+            let interrupt = InterruptInput {
+                provider_thread: input.provider_thread.clone(),
+                provider_turn_id: turn.as_str().into(),
+            };
+            match self.interrupt_native(interrupt, Vec::new()).await {
+                // Unconfirmed: the run stays open until Codex ends the turn, or Stop does.
+                Ok(()) | Err(ProviderError::InterruptTimeout { .. }) => break,
+                Err(e) => eprintln!("conn-provider-codex: could not stop a goal turn: {e}"),
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn open(
@@ -1486,33 +1589,86 @@ impl Inner {
         Ok(())
     }
 
-    /// Whether this turn resumes a goal paused until delegated work wakes the thread. Codex is
-    /// asked first: another client may have changed the goal since.
-    async fn resumes_waiting_goal(&self, native: &str, run_id: &str) -> ProviderResult<bool> {
-        let version = {
-            let state = self.lock();
-            if !state.mapper.goal_waits_for_wake(native) {
-                return Ok(false);
+    /// A `thread/goal/*` request that `run_id`'s start depends on, with its answer stored. A
+    /// failed attempt is repeated ([`GOAL_RETRY_DELAYS`]) unless `superseded` finds that the
+    /// request has become pointless. The outer error is the start's own end (Stop, close).
+    async fn goal_request(
+        &self,
+        run_id: &str,
+        native: &str,
+        method: &'static str,
+        params: Value,
+        superseded: impl Fn(&Mapper<SystemEnv>) -> bool,
+    ) -> ProviderResult<Result<(), CallError>> {
+        let began = tokio::time::Instant::now();
+        let mut delays = GOAL_RETRY_DELAYS.into_iter();
+        loop {
+            self.ensure_not_abandoned(run_id)?;
+            let version = self.lock().mapper.goal_version();
+            let answer = self
+                .unless_abandoned(run_id, async {
+                    Ok(self.server.request(method, params.clone()).await)
+                })
+                .await?;
+            self.check_open()?;
+            let error = match answer {
+                Ok(answer) => {
+                    self.lock()
+                        .mapper
+                        .store_goal_answer(native, &answer["goal"], version);
+                    return Ok(Ok(()));
+                }
+                Err(error) => error,
+            };
+            if superseded(&self.lock().mapper) {
+                return Ok(Ok(()));
             }
-            state.mapper.goal_version()
-        };
-        let answer = self
-            .unless_abandoned(run_id, async {
-                Ok(self
-                    .server
-                    .request("thread/goal/get", json!({ "threadId": native }))
-                    .await)
+            let last = matches!(error, CallError::Stopped) || is_goals_unsupported_error(&error);
+            let delay = delays
+                .next()
+                .filter(|_| !last && began.elapsed() < GOAL_RETRY_LIMIT);
+            let Some(delay) = delay else {
+                return Ok(Err(error));
+            };
+            self.unless_abandoned(run_id, async {
+                tokio::time::sleep(delay).await;
+                Ok(())
             })
             .await?;
-        // Unknown: the message still goes out, and the next turn asks again.
-        let Ok(answer) = answer else {
+            self.check_open()?;
+            if superseded(&self.lock().mapper) {
+                return Ok(Ok(()));
+            }
+        }
+    }
+
+    /// Whether this turn resumes a goal paused until delegated work wakes the thread. Codex is
+    /// asked first: another client may have changed the goal since. Without an answer the start
+    /// fails before Codex gets the message, and the goal still waits: a wake may be the last
+    /// turn, so running it without the goal would leave the goal paused unnoticed.
+    async fn resumes_waiting_goal(&self, native: &str, run_id: &str) -> ProviderResult<bool> {
+        if !self.lock().mapper.goal_waits_for_wake(native) {
             return Ok(false);
-        };
-        let mut state = self.lock();
-        state
-            .mapper
-            .store_goal_answer(native, &answer["goal"], version);
-        Ok(state.mapper.goal_waits_for_wake(native))
+        }
+        let read = self
+            .goal_request(
+                run_id,
+                native,
+                "thread/goal/get",
+                json!({ "threadId": native }),
+                |mapper| !mapper.goal_waits_for_wake(native),
+            )
+            .await?;
+        match read {
+            Ok(()) => Ok(self.lock().mapper.goal_waits_for_wake(native)),
+            // This Codex has no goals, so none waits.
+            Err(error) if is_goals_unsupported_error(&error) => {
+                let outs = self.lock().mapper.set_goal(native, &Value::Null);
+                self.deliver(outs).await;
+                Ok(false)
+            }
+            Err(error) => Err(call_failed("thread/goal/get")(error)),
+        }
     }
 
     /// Whether the goal of a held run pauses now, because delegated work will wake the thread.
