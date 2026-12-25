@@ -10,9 +10,16 @@ const AGENT_KEY: &str = "UAGENT";
 #[derive(Default)]
 struct Fake {
     hub_env: PathBuf,
+    database: PathBuf,
     /// Another host runs the broker.
     external: bool,
-    broker_admits_hub: bool,
+    /// The phase whose users the broker's config names, and the one the running broker read.
+    config: Phase,
+    running: Phase,
+    /// The orders the Agent took and has not finished.
+    taken: u64,
+    /// Whether the Hub admitted an Operation on the node while the Agent was awaited.
+    admitted: Vec<bool>,
     fail: Option<&'static str>,
     legacy: Vec<String>,
     orders: u64,
@@ -48,20 +55,30 @@ impl Host for Fake {
     async fn restart_agent(&mut self, _: &str) -> Result<()> {
         self.call("agent", "")
     }
-    async fn converge_broker(&mut self) -> Result<bool> {
-        self.call("broker", "")?;
-        self.broker_admits_hub |= !self.external;
-        Ok(!self.external)
+    async fn converge_broker(&mut self, restart: bool) -> Result<bool> {
+        self.call("broker", if restart { "restart" } else { "" })?;
+        if self.external {
+            return Ok(false);
+        }
+        let stored = nats_user::read_stored(&self.database)?;
+        let changed = std::mem::replace(&mut self.config, stored) != stored;
+        if changed || restart {
+            self.running = self.config;
+        }
+        Ok(true)
     }
-    async fn admits(&mut self, phase: Phase) -> Result<()> {
-        ensure!(
-            !phase.connects_as_hub() || self.broker_admits_hub,
-            "Authorization Violation"
-        );
-        Ok(())
+    async fn admits(&mut self, phase: Phase) -> Result<bool> {
+        Ok(if phase.connects_as_hub() {
+            self.running.admits_hub()
+        } else {
+            self.running.admits_legacy()
+        })
     }
-    async fn unfinished_orders(&mut self, _: &str) -> Result<u64> {
-        Ok(self.orders)
+    async fn unfinished_orders(&mut self, _: &str) -> Result<(u64, u64)> {
+        Ok((self.orders, self.taken))
+    }
+    async fn drop_orders(&mut self, node: &str) -> Result<()> {
+        self.call("drop", node)
     }
     async fn add_node(&mut self, node: &str) -> Result<()> {
         self.call("consumer", node)
@@ -71,6 +88,17 @@ impl Host for Fake {
     }
     async fn await_agent(&mut self, node: &str, nats_key: &str) -> Result<()> {
         assert_eq!(nats_key, AGENT_KEY);
+        self.admitted.push(
+            rusqlite::Connection::open(&self.database)?
+                .execute(
+                    "INSERT INTO operations (id, node, kind, params, status, created_at)
+                     VALUES ('probe', '*', 'node.converge', json_object('nodes', json_array(?1)), 'queued', 't')",
+                    [node],
+                )
+                .is_ok(),
+        );
+        rusqlite::Connection::open(&self.database)?
+            .execute("DELETE FROM operations WHERE id = 'probe'", [])?;
         self.call("connected", node)
     }
     async fn legacy_connections(&mut self) -> Result<Vec<String>> {
@@ -109,6 +137,10 @@ fn template() -> &'static [u8] {
              INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, 'gateway', 'm.orbit', 'd');
              INSERT INTO operations (id, node, kind, params, status, created_at)
                VALUES ('past', 'gateway', 'node.converge', '{{}}', 'succeeded', '2026-12-18 00:00:00+00:00');
+             INSERT INTO operations (id, node, kind, params, status, created_at)
+               VALUES ('former', 'hub', 'node.remove', '{{}}', 'succeeded', '2026-12-18 00:00:00+00:00');
+             INSERT INTO private_dns_records (kind, name, address, requester)
+               VALUES ('record', 'app.test', '10.44.0.7', 'gateway');
              INSERT INTO activities (request_id, command, method, path, status, target_node, created_at)
                VALUES ('r', 'c', 'GET', '/', 'ok', 'gateway', '2026-12-18 00:00:00+00:00');
              PRAGMA journal_mode = DELETE;"
@@ -143,12 +175,13 @@ impl Fixture {
         )
         .unwrap();
         let rename = Rename {
-            database,
+            database: database.clone(),
             address: ADDRESS.into(),
             agent_env,
             agent_unit: "orbit-agent.service".into(),
             host: Fake {
                 hub_env,
+                database,
                 ..Fake::default()
             },
         };
@@ -234,6 +267,10 @@ fn refused(result: Result<String>, code: &str) {
     assert!(err.contains(code), "expected {code}, got: {err}");
 }
 
+/// Another machine enrolled under the name the serving node left.
+const NODE_GATEWAY: &str = "INSERT INTO nodes (name, host, platform, agent, created_at)
+     VALUES ('gateway', 'h', 'linux', 1, '2026-12-18 00:00:00+00:00')";
+
 #[test]
 fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     let mut f = Fixture::new();
@@ -249,6 +286,7 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
         f.rename.host.calls,
         [
             "stop",
+            "drop gateway",
             "consumer hub",
             "serve hub",
             "agent",
@@ -277,7 +315,8 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
         ("SELECT node FROM conn_node_environments", "hub"),
         ("SELECT node FROM conn_node_held_sessions", "hub"),
         ("SELECT node FROM metrics_stack", "hub"),
-        ("SELECT node FROM operations", "hub"),
+        ("SELECT node FROM operations WHERE id = 'past'", "hub"),
+        ("SELECT requester FROM private_dns_records", "hub"),
         ("SELECT target_node FROM activities", "gateway"),
         ("SELECT hub_node FROM vpn", "edge"),
         ("SELECT node FROM node_roles WHERE role = 'vpn'", "edge"),
@@ -303,12 +342,13 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     );
     refused(run(f.rename.rollback()), "hub_rename.confirmed");
     refused(run(f.rename.start()), "hub_rename.confirmed");
+    f.exec(NODE_GATEWAY);
 }
 
 /// Whichever step fails, the Hub serves as `gateway` again, with every record as it was and both users admitted.
 #[test]
 fn a_failure_at_any_step_puts_everything_back() {
-    for step in ["stop", "consumer", "serve", "agent", "connected"] {
+    for step in ["stop", "drop", "consumer", "serve", "agent", "connected"] {
         let mut f = Fixture::prepared();
         let before = f.records();
         f.rename.host.fail = Some(step);
@@ -316,13 +356,7 @@ fn a_failure_at_any_step_puts_everything_back() {
         assert_eq!(f.records(), before, "{step}");
         assert_eq!(f.phase(), Phase::Admitted, "{step}");
         assert_eq!(f.names(), ("gateway".into(), "gateway".into()), "{step}");
-        let end = [
-            "stop",
-            "serve gateway",
-            "agent",
-            "connected gateway",
-            "forget hub",
-        ];
+        let end = ["serve gateway", "agent", "connected gateway", "forget hub"];
         assert!(
             f.rename.host.calls.ends_with(&end.map(String::from)),
             "{step}: {:?}",
@@ -344,7 +378,13 @@ fn a_rollback_restores_a_started_or_cut_off_move() {
         "INSERT INTO operations (id, node, kind, params, status, created_at)
             VALUES ('since', 'hub', 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')",
     );
+    f.rename.host.calls.clear();
     refused(run(f.rename.rollback()), "hub_rename.operations_open");
+    f.exec("UPDATE operations SET status = 'succeeded'");
+    f.rename.host.taken = 1;
+    refused(run(f.rename.rollback()), "hub_rename.orders_open");
+    f.rename.host.taken = 0;
+    assert!(f.rename.host.calls.is_empty(), "{:?}", f.rename.host.calls);
     f.exec("UPDATE operations SET status = 'succeeded'");
     run(f.rename.rollback()).unwrap();
     assert_eq!(
@@ -377,6 +417,9 @@ fn a_taken_name_or_open_work_refuses_before_anything_changes() {
         ("INSERT INTO vpn_peers VALUES ('hub', '10.44.0.9', 'k', '2026-12-18 00:00:00+00:00')", "VPN peer hub"),
         ("INSERT INTO private_dns_records (kind, name, address) VALUES ('record', 'hub.orbit', '10.44.0.7')", "private DNS record hub.orbit"),
         ("UPDATE metrics_stack SET node = 'hub'", "a record in metrics_stack"),
+        ("INSERT INTO private_dns_records (kind, name, address, requester) VALUES ('record', 'x.test', '10.44.0.7', 'hub')", "a record in private_dns_records"),
+        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ('gateway', 'vpn', 'failed', '2026-12-18 00:00:00+00:00')", "hub_rename.vpn_hub"),
+        ("UPDATE vpn SET hub_node = 'gateway'", "hub_rename.vpn_hub"),
         ("INSERT INTO hub_broker_handoff VALUES (1, 'op', 'nats://a:1', 'nats://a:1', '2026-12-18 00:00:00+00:00')", "hub_rename.broker_moving"),
         ("UPDATE nodes SET wireguard_ip = '10.44.0.8' WHERE name = 'gateway'", "hub_rename.other_host"),
         ("INSERT INTO operations (id, node, kind, params, status, created_at)
@@ -390,7 +433,8 @@ fn a_taken_name_or_open_work_refuses_before_anything_changes() {
         refused(run(f.rename.start()), code);
         assert_eq!(f.records(), before);
         assert!(f.rename.host.calls.is_empty(), "{code}: {:?}", f.rename.host.calls);
-        assert!(f.rename.journal().unwrap().is_none());
+        f.rename.refuse_open().unwrap();
+        assert_eq!(f.one("SELECT CAST(COUNT(*) AS TEXT) FROM hub_rename"), "0");
     }
     // An answer that already points at the serving host is its own.
     let mut f = Fixture::prepared();
@@ -430,10 +474,20 @@ fn an_external_broker_must_admit_the_new_user_before_the_hub_connects_with_it() 
     assert_eq!(f.phase(), Phase::Admitted);
     refused(run(f.rename.start()), "hub_rename.nats_not_admitted");
     assert_eq!(f.phase(), Phase::Admitted);
-    f.rename.host.broker_admits_hub = true;
+    f.rename.host.running = Phase::Admitted;
     run(f.rename.start()).unwrap();
-    assert!(run(f.rename.confirm()).unwrap().contains("full true"));
-    assert_eq!(f.phase(), Phase::Retired);
+
+    // The move is not confirmed before the broker of the other host refuses the former user, however often it is asked.
+    f.rename.host.calls.clear();
+    for _ in 0..2 {
+        refused(run(f.rename.confirm()), "hub_rename.retirement_pending");
+        assert_eq!(f.phase(), Phase::Retired);
+        refused(run(f.rename.rollback()), "hub_rename.confirmed");
+        assert!(!f.rename.host.calls.contains(&"forget gateway".to_owned()));
+    }
+    f.rename.host.running = Phase::Retired;
+    run(f.rename.confirm()).unwrap();
+    assert!(f.rename.host.calls.contains(&"forget gateway".to_owned()));
 }
 
 #[test]
@@ -450,23 +504,140 @@ fn a_broker_that_fails_to_take_its_users_keeps_the_phase_it_runs_on() {
     run(f.rename.rollback()).unwrap();
 }
 
-/// The serving node may also be the WireGuard hub: it stays that hub under its new name.
+/// A run that ended between the broker's new config and its restart leaves a config that matches and a broker that
+/// still runs on the one before.
 #[test]
-fn a_serving_node_that_is_the_vpn_hub_stays_it() {
+fn a_broker_that_never_restarted_on_its_config_is_restarted_by_the_next_run() {
+    let mut f = Fixture::new();
+    f.exec("INSERT INTO hub_nats_user VALUES (1, 'admitted', 't')");
+    f.rename.host.config = Phase::Admitted;
+    run(f.rename.prepare()).unwrap();
+    assert_eq!(f.rename.host.running, Phase::Admitted);
+    run(f.rename.start()).unwrap();
+
+    let mut journal = f.rename.journal().unwrap().unwrap();
+    f.rename.record(&mut journal, Stage::Confirming).unwrap();
+    f.exec("UPDATE hub_nats_user SET phase = 'retired'");
+    f.rename.host.config = Phase::Retired;
+    f.rename.host.calls.clear();
+    run(f.rename.confirm()).unwrap();
+    assert_eq!(
+        f.rename.host.calls,
+        ["broker", "broker restart", "forget gateway"]
+    );
+    assert_eq!(f.rename.host.running, Phase::Retired);
+}
+
+/// The name the serving node left is its own until the move is over: nobody takes it, however the node is recorded.
+#[test]
+fn the_other_name_is_reserved_until_the_move_is_over() {
+    let taken = |f: &Fixture, statement: &str| {
+        rusqlite::Connection::open(&f.rename.database)
+            .unwrap()
+            .execute_batch(statement)
+            .is_err_and(|err| err.to_string().contains("node.name_reserved"))
+    };
     let mut f = Fixture::prepared();
-    f.exec("UPDATE node_roles SET node = 'gateway' WHERE role = 'vpn'; UPDATE vpn SET hub_node = 'gateway'");
     let before = f.records();
     run(f.rename.start()).unwrap();
-    assert_eq!(
-        f.one("SELECT hub_node || address FROM vpn"),
-        "hub10.44.0.2/24"
-    );
-    assert_eq!(
-        f.one("SELECT node || status FROM node_roles WHERE role = 'vpn'"),
-        "hubactive"
-    );
+    assert!(taken(&f, NODE_GATEWAY));
+    assert!(taken(
+        &f,
+        "UPDATE nodes SET name = 'Gateway' WHERE name = 'edge'"
+    ));
     run(f.rename.rollback()).unwrap();
     assert_eq!(f.records(), before);
+
+    // Even past the reservation, a node that is not the serving one is neither taken for it nor cleaned up after.
+    run(f.rename.start()).unwrap();
+    f.exec("DELETE FROM hub_rename");
+    f.exec(NODE_GATEWAY);
+    f.rename.host.calls.clear();
+    assert!(run(f.rename.rollback()).is_err());
+    assert_eq!(f.names(), ("hub".into(), "hub".into()));
+    assert_eq!(
+        f.one("SELECT name FROM nodes WHERE wireguard_ip = '10.44.0.1'"),
+        "hub"
+    );
+    assert_eq!(f.rename.host.calls.last().unwrap(), "serve hub");
+    assert_eq!(f.phase(), Phase::Active);
+    run(f.rename.confirm()).unwrap();
+    assert!(
+        !f.rename
+            .host
+            .calls
+            .iter()
+            .any(|call| call.starts_with("forget"))
+    );
+}
+
+/// From the reservation until both identities are verified the Hub admits nothing that involves the node, and no way
+/// back takes the name from under work that is open.
+#[test]
+fn work_is_never_renamed_away_under() {
+    let mut f = Fixture::prepared();
+    run(f.rename.start()).unwrap();
+    assert_eq!(
+        f.rename.host.admitted,
+        [false],
+        "paused until the Agent is back"
+    );
+    f.exec(
+            "INSERT INTO operations (id, node, kind, params, status, created_at)
+             VALUES ('fleet', '*', 'node.converge', '{\"nodes\":[\"edge\",\"hub\"]}', 'running', '2026-12-18 00:00:00+00:00')"
+    );
+
+    // The run was cut off after the Hub began to serve, and the fleet went on.
+    for stage in [Stage::Starting, Stage::Started] {
+        let mut journal = f.rename.journal().unwrap().unwrap();
+        f.rename.record(&mut journal, stage).unwrap();
+        let before = f.records();
+        f.rename.host.calls.clear();
+        refused(run(f.rename.rollback()), "hub_rename.operations_open");
+        assert!(f.rename.host.calls.is_empty());
+        assert_eq!(f.records(), before);
+        assert_eq!(f.names().0, "hub");
+    }
+    f.exec("DELETE FROM operations WHERE id = 'fleet'");
+    f.rename.host.taken = 1;
+    refused(run(f.rename.rollback()), "hub_rename.orders_open");
+    f.rename.host.taken = 0;
+    // An order the Agent never took goes with the name.
+    f.rename.host.orders = 1;
+    run(f.rename.rollback()).unwrap();
+    assert!(f.rename.host.calls.contains(&"drop hub".to_owned()));
+    assert_eq!(f.rename.host.admitted, [false, true]);
+}
+
+/// The WireGuard hub's records name their node, so neither way renames a node that has become it.
+#[test]
+fn the_wireguard_hub_is_never_renamed() {
+    let mut f = Fixture::prepared();
+    run(f.rename.start()).unwrap();
+    f.exec(
+        "UPDATE node_roles SET node = 'hub' WHERE role = 'vpn'; UPDATE vpn SET hub_node = 'hub'",
+    );
+    let before = f.records();
+    refused(run(f.rename.rollback()), "hub_rename.vpn_hub");
+    assert_eq!(f.records(), before);
+    run(f.rename.confirm()).unwrap();
+    assert_eq!(f.one("SELECT hub_node FROM vpn"), "hub");
+}
+
+/// Operations a removed node called `hub` left keep its name both ways; the serving node's own move with it.
+#[test]
+fn a_rollback_leaves_the_history_of_a_former_hub_alone() {
+    let mut f = Fixture::prepared();
+    run(f.rename.start()).unwrap();
+    f.exec(
+        "INSERT INTO operations (id, node, kind, params, status, created_at)
+         VALUES ('since', 'hub', 'node.converge', '{}', 'succeeded', '2026-12-18 00:00:00+00:00')",
+    );
+    run(f.rename.rollback()).unwrap();
+    for (id, node) in [("former", "hub"), ("past", "gateway"), ("since", "gateway")] {
+        let query = format!("SELECT node FROM operations WHERE id = '{id}'");
+        assert_eq!(f.one(&query), node, "{id}");
+    }
 }
 
 #[test]
@@ -499,15 +670,26 @@ async fn live_nats_the_guard_passes_only_once_the_broker_admits_the_new_user() {
         health_url: String::new(),
     };
     let former = Live::start(&[]).await;
-    let err = host(&former).admits(Phase::Active).await.unwrap_err();
-    assert!(format!("{err:#}").contains("did not admit orbit-nats-user:hub"));
+    assert!(!host(&former).admits(Phase::Active).await.unwrap());
 
     let both = keys().in_phase(Phase::Admitted).server_config();
     let live = Live::start_with_authorization(&[], &both).await;
     let mut host = host(&live);
-    host.admits(Phase::Active).await.unwrap();
-    host.admits(Phase::Admitted).await.unwrap();
+    assert!(host.admits(Phase::Active).await.unwrap());
+    assert!(host.admits(Phase::Admitted).await.unwrap());
     // The fixture's own connection has no client name and still counts.
     let former = host.legacy_connections().await.unwrap();
     assert!(former.contains(&"(unnamed)".to_owned()), "{former:?}");
+
+    // Once retired, the broker refuses the former user. One that does not answer has refused nobody.
+    let hub = keys().in_phase(Phase::Retired).server_config();
+    let retired = Live::boot_with_user(&hub, &keys().in_phase(Phase::Retired).connect_seed()).await;
+    let mut asks = self::System {
+        broker: EffectiveBroker::from_env_values(Some(retired.url.clone()), None),
+        ..host
+    };
+    assert!(asks.admits(Phase::Retired).await.unwrap());
+    assert!(!asks.admits(Phase::Legacy).await.unwrap());
+    drop(retired);
+    assert!(asks.admits(Phase::Legacy).await.is_err());
 }

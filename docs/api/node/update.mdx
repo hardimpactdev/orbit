@@ -96,13 +96,14 @@ Mailpit has no per-node settings. The fleet runs one, on the node with the [`mai
 | `404` | `not_found` | No node has this name. |
 | `409` | `node.platform_managed` | The node's agent has connected or the node holds a role; it keeps its platform. |
 | `409` | `node.rename_managed` | The node's agent has connected; its name stays. |
+| `409` | `node.name_reserved` | The Hub's own node is [changing its name](/guides/rename-the-hub-node) and may need this one back. |
 | `409` | `operation.target_busy` | Another Operation holds the node. |
 | `409` | `node.role_active` | `instance_project`, `instance_pool`, or `zfs_parent_dataset` changed while `app-dev` is `active`, `pending`, or `removing`. |
 | `409` | `node.wireguard_key_managed` | The node runs Linux; its agent keeps its own key. |
 | `409` | `node.wireguard_key_hub` | The node is the `vpn` node, or the key is the hub's. |
 | `409` | `node.wireguard_key_taken` | Another node has this key. |
 | `409` | `node.wireguard_ip_managed` | The node runs Linux and its agent manages its WireGuard address. |
-| `409` | `node.serving_host` | The node is the Gateway's serving host; its name and address come from the Gateway configuration. |
+| `409` | `node.serving_host` | The node is the Gateway's serving host; its name and address come from the Gateway configuration. One whose agent has connected answers a new name with `node.rename_managed`. |
 | `409` | `cluster.lan_ip_conflict` | Another member of the node's Cluster has this LAN address. |
 | `409` | `cluster.lan_ip_required` | The node serves private Routes through its Cluster Router and would have no WireGuard address to fall back to, or the node is the active Router and a member that serves private Routes has no WireGuard address the Router could reach without a LAN address. |
 | `409` | `cluster.router_change_required` | The change needs the Cluster deactivated or a Router change (see above). |

@@ -712,13 +712,13 @@ async fn update_node(
         }
     }
     if let Some(new) = name {
+        check_rename(&current)?;
         if state.serving_node.as_deref() == Some(node) {
             return Err(ApiError::conflict(
                 "node.serving_host",
                 "The Gateway's serving host cannot be renamed.",
             ));
         }
-        check_rename(&current)?;
         if db::get_node(new).await?.is_some() {
             return Err(ApiError::validation(
                 "name",

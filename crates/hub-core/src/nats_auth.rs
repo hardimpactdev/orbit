@@ -1022,6 +1022,15 @@ pub mod tests {
         }
 
         async fn boot_with_authorization(websocket_ip: IpAddr, authorization: &str) -> Self {
+            Self::boot_as(websocket_ip, authorization, &keys().connect_seed()).await
+        }
+
+        /// A broker under `authorization` without a callout, whose own connection signs with `seed`.
+        pub async fn boot_with_user(authorization: &str, seed: &str) -> Self {
+            Self::boot_as(std::net::Ipv4Addr::LOCALHOST.into(), authorization, seed).await
+        }
+
+        async fn boot_as(websocket_ip: IpAddr, authorization: &str, seed: &str) -> Self {
             let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
                 .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
             let dir = tempfile::tempdir().expect("create the NATS fixture directory");
@@ -1062,7 +1071,7 @@ pub mod tests {
                 .to_owned();
             let mut gateway = None;
             for _ in 0..50 {
-                if let Ok(c) = async_nats::ConnectOptions::with_nkey(keys().connect_seed())
+                if let Ok(c) = async_nats::ConnectOptions::with_nkey(seed.to_owned())
                     .connect(&url)
                     .await
                 {

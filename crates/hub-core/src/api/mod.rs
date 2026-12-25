@@ -382,6 +382,22 @@ impl From<QueryRejection> for ApiError {
 
 impl From<laravel::Error> for ApiError {
     fn from(err: laravel::Error) -> Self {
+        // Triggers raise these for whatever records a node or an Operation while the Hub's node changes its name.
+        let text = err.to_string();
+        for (code, message) in [
+            (
+                crate::db::hub_rename::NAME_RESERVED,
+                "This name is reserved while the Hub's own node changes its name.",
+            ),
+            (
+                crate::db::hub_rename::IN_PROGRESS,
+                "The Hub's own node is changing its name; try again once that is done.",
+            ),
+        ] {
+            if text.contains(code) {
+                return Self::conflict(code, message);
+            }
+        }
         tracing::error!(%err, "database error");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

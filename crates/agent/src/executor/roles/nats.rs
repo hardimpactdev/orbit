@@ -25,7 +25,9 @@
 //!    `nats-server -t -c <candidate>`. A failed check leaves the live files alone. Otherwise the live files are kept
 //!    as `.previous`, the candidate replaces them, and a running broker gets SIGHUP, or restarts when the Hub's users
 //!    changed; a stopped one starts. When the signal or the start fails, the previous files come back, and a broker that
-//!    did not restart on the new ones starts on them. Unchanged files send no signal.
+//!    did not restart on the new ones starts on them. Unchanged files send no signal. A pending restart leaves a mark
+//!    (`nats.conf.restart`) until the broker ran it, so a role that was cut off in between restarts the broker on the
+//!    next converge, although the files match by then.
 //!
 //! The leaf's private key stays in [`orbit_proto::nats::Secret`]: plans, reports and errors show at most its
 //! SHA-256, and the PEM is written `0640 root:nats`.
@@ -385,14 +387,24 @@ pub(crate) fn apply(b: &Broker, host: &impl Host) -> Result<bool, ActionError> {
         host.daemon_reload()?;
         changed = true;
     }
-    let after = if plan.restart {
+    // The files alone do not tell what the running broker read: an earlier restart may not have happened.
+    let owed = host.read(&restart_mark(&b.paths)).is_some();
+    let after = if plan.running.is_some() && (plan.restart || owed) {
         After::Restart
     } else if plan.running.is_some() {
         After::Signal
     } else {
         After::Start
     };
-    let published = publish(b, config, &plan, after, host)?;
+    let mut published = publish(b, config, &plan, after, host)?;
+    if !published && after == After::Restart {
+        host.restart()
+            .map_err(|e| format!("restart the broker on its current config: {e}"))?;
+        published = true;
+    }
+    if owed || after == After::Restart {
+        host.remove(&restart_mark(&b.paths));
+    }
     if !published && plan.running.is_none() {
         host.start()?;
         changed = true;
@@ -401,6 +413,11 @@ pub(crate) fn apply(b: &Broker, host: &impl Host) -> Result<bool, ActionError> {
         host.start()?;
     }
     Ok(changed || published)
+}
+
+/// The file that says the running broker still has to restart on the published config.
+fn restart_mark(paths: &Paths) -> String {
+    format!("{}.restart", paths.config)
 }
 
 /// What follows a published config.
@@ -462,6 +479,9 @@ fn publish(
         host.remove(&pem_candidate);
         return Err(error.into());
     }
+    if after == After::Restart {
+        host.write(&file(&restart_mark(p)), b"")?;
+    }
     // Keep the live files for a rollback, then publish the PEM before the config that names it.
     let mut previous = Vec::new();
     for path in [&p.pem, &p.config] {
@@ -502,6 +522,9 @@ fn publish(
                 "publish the broker config: {error}; the previous config is back, but the broker does not start on it: {again}"
             )
             .into());
+        }
+        if after == After::Restart {
+            host.remove(&restart_mark(p));
         }
         return Err(
             format!("publish the broker config: {error}; the previous config is back").into(),
@@ -1217,7 +1240,7 @@ pub(crate) mod tests {
     fn a_rotated_hub_user_restarts_the_running_broker_and_a_failed_restart_restores_it() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = config(true);
-        let (b, host) = adopted(dir.path(), &legacy);
+        let (b, mut host) = adopted(dir.path(), &legacy);
         let before = fs::read_to_string(&b.paths.config).unwrap();
         let mut both = legacy.clone();
         both.authorization.hub = Some("UHUB".into());
@@ -1239,6 +1262,16 @@ pub(crate) mod tests {
         assert_eq!((host.called("restart"), host.called("sighup")), (3, 0));
         let text = fs::read_to_string(&b.paths.config).unwrap();
         assert!(text.contains("auth_users: [ UHUB, UGATEWAY ]"), "{text}");
+
+        assert!(!Path::new(&restart_mark(&b.paths)).exists());
+
+        // A role cut off before the restart finds matching files, and restarts the broker all the same, once.
+        host.observed.config = Some(text.clone());
+        fs::write(restart_mark(&b.paths), "").unwrap();
+        assert!(apply(&b, &host).unwrap());
+        assert_eq!(host.called("restart"), 4);
+        assert!(!apply(&b, &host).unwrap());
+        assert_eq!((host.called("restart"), host.called("sighup")), (4, 0));
 
         // Retiring the former user restarts it once more. A broker that admits none of the Hub's users is not its own.
         let mut hub = both;

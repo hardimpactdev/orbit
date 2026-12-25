@@ -129,9 +129,12 @@ pub async fn has_running_operation(node: &str) -> Result<bool> {
     )
 }
 
+/// The tables that keep what a node did after the node is gone. Each has an `id` and names the node in `node`.
+const HISTORY: [&str; 2] = ["operations", "upcloud_changes"];
+
 /// Every column outside `nodes` that names a node, as `(table, column)`: each one whose foreign key leads to
 /// `nodes.name`, also through another table's key, and each one called `node` or `*_node`, because placements such as
-/// the metrics stack's declare no key. The activity log is history and keeps the names it recorded. The columns come
+/// the metrics stack's declare no key. `private_dns_records.requester` is the node an imported answer is for. The activity log is history and keeps the names it recorded. The columns come
 /// from the schema, so a table added later follows without a change here.
 async fn naming_columns() -> Result<Vec<(String, String)>> {
     sql("WITH RECURSIVE
@@ -145,7 +148,8 @@ async fn naming_columns() -> Result<Vec<(String, String)>> {
          SELECT tbl, col FROM named WHERE tbl <> 'nodes'
          UNION
          SELECT m.name, c.name FROM sqlite_master m JOIN pragma_table_info(m.name) c
-         WHERE m.type = 'table' AND m.name <> 'activities' AND (c.name = 'node' OR c.name LIKE '%\\_node' ESCAPE '\\')
+         WHERE m.type = 'table' AND m.name <> 'activities' AND (c.name = 'node' OR c.name LIKE '%\\_node' ESCAPE '\\'
+                OR (m.name = 'private_dns_records' AND c.name = 'requester'))
          ORDER BY 1, 2")?
     .select()
     .await?
@@ -159,11 +163,55 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The tables that hold a record of the node `name`, whether or not `nodes` has it. Past Operations are history.
+/// The history tables this database has: an extension may have made none.
+async fn history_tables() -> Result<Vec<&'static str>> {
+    let columns = naming_columns().await?;
+    Ok(HISTORY
+        .into_iter()
+        .filter(|table| columns.iter().any(|(name, _)| name == table))
+        .collect())
+}
+
+/// Calls `keep` with the table and `id` of every record in the node history of `name`.
+pub(crate) async fn history_of(
+    name: &str,
+    keep: impl AsyncFn(&str, &str) -> Result<()>,
+) -> Result<()> {
+    for table in history_tables().await? {
+        let ids = laravel::db::default_connection()?
+            .query(AssertSqlSafe(format!(
+                "SELECT CAST(id AS TEXT) FROM {table} WHERE node = ?1"
+            )))
+            .bind(name)
+            .select()
+            .await?;
+        for id in &ids {
+            keep(table, &id.try_get::<String>(0)?).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives the records `hub_rename_history` lists back to the former node `name`.
+pub(crate) async fn restore_history(name: &str) -> Result<()> {
+    for table in history_tables().await? {
+        laravel::db::default_connection()?
+            .query(AssertSqlSafe(format!(
+                "UPDATE {table} SET node = ?1 WHERE CAST(id AS TEXT) IN
+                     (SELECT record FROM hub_rename_history WHERE source = '{table}')"
+            )))
+            .bind(name)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+/// The tables that hold a record of the node `name`, whether or not `nodes` has it, other than history.
 pub async fn tables_naming(name: &str) -> Result<Vec<String>> {
     let mut found = Vec::new();
     for (table, column) in naming_columns().await? {
-        if ["operations", "upcloud_changes"].contains(&table.as_str()) || found.contains(&table) {
+        if HISTORY.contains(&table.as_str()) || found.contains(&table) {
             continue;
         }
         let statement = format!(

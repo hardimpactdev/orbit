@@ -477,7 +477,7 @@ impl Host for System<'_> {
             .gateway_pid
             .context("running Gateway process ID is unavailable")?;
         let new_binary = install::binary(self.plan.target_layout(), commit);
-        broker_config::apply_on_host(&new_binary, pid, &self.plan.database).await?;
+        broker_config::apply_on_host(&new_binary, pid, &self.plan.database, false).await?;
         Ok(())
     }
 

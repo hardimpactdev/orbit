@@ -148,10 +148,13 @@ fn own_broker(hub: &HubIdentity, brokers: Vec<Result<LocalBroker>>) -> Result<Op
 /// Returns `Ok(None)` when the Hub host does not run this Hub's own include-based NATS broker (for
 /// example, when the broker lives on a dedicated `nats`-role node, or the local one serves another
 /// fleet). Nothing is rendered, written or reloaded then.
+///
+/// `restart` restarts the broker even when its config already matches: the running process may have read an older one.
 pub(crate) async fn apply_on_host(
     new_binary: &Path,
     gateway_pid: u32,
     database: &Path,
+    restart: bool,
 ) -> Result<Option<Outcome>> {
     let bytes = fs::read(format!("/proc/{gateway_pid}/environ"))
         .with_context(|| format!("read environment of running Gateway process {gateway_pid}"))?;
@@ -166,7 +169,7 @@ pub(crate) async fn apply_on_host(
         return Ok(None);
     }
     let brokers = discover_local_brokers().await;
-    apply_to_own(&hub, brokers, |broker| SystemBroker {
+    apply_to_own(&hub, brokers, restart, |broker| SystemBroker {
         new_binary: new_binary.to_path_buf(),
         env,
         database: database.to_path_buf(),
@@ -178,6 +181,7 @@ pub(crate) async fn apply_on_host(
 async fn apply_to_own<H: BrokerHost>(
     hub: &HubIdentity,
     brokers: Vec<Result<LocalBroker>>,
+    restart: bool,
     host: impl FnOnce(LocalBroker) -> H,
 ) -> Result<Option<Outcome>> {
     let Some(broker) = own_broker(hub, brokers)? else {
@@ -191,6 +195,12 @@ async fn apply_to_own<H: BrokerHost>(
         &mut host,
     )
     .await?;
+    if restart && outcome == Outcome::Unchanged {
+        host.restart()
+            .await
+            .context("restart the Hub's NATS broker")?;
+        return Ok(Some(Outcome::Updated));
+    }
     Ok(Some(outcome))
 }
 
@@ -882,7 +892,7 @@ mod tests {
         let env = hub_env(2, "nats://10.44.0.9:4222");
         let alt = HubIdentity::read(&env, &database).unwrap();
         assert_eq!(alt.owner, BrokerOwner::Hub);
-        let result = apply_to_own(&alt, vec![Ok(stock.clone())], |_| -> FakeBroker {
+        let result = apply_to_own(&alt, vec![Ok(stock.clone())], false, |_| -> FakeBroker {
             panic!("the other fleet's broker must not be rendered for")
         })
         .await
@@ -925,7 +935,7 @@ mod tests {
         // One broker that cannot be inspected does not hide this Hub's own.
         let brokers = || vec![Err(anyhow::anyhow!("no -c argument")), Ok(stock.clone())];
         let found = brokers().into_iter().chain([Ok(own.clone())]).collect();
-        let result = apply_to_own(&alt, found, |broker| {
+        let result = apply_to_own(&alt, found, false, |broker| {
             assert_eq!(broker, own);
             FakeBroker::new("ping_max: 2\n")
         })

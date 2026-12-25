@@ -8,19 +8,24 @@
 //! 2. `prepare` makes the broker admit both NATS users ([`Phase::Admitted`]). The Hub's own broker takes them here, with
 //!    a restart, because `nats-server` cannot reload them. The broker of a `nats` node takes them from a
 //!    `node:converge` of that role ([`CONVERGE`]).
-//! 3. `start` cuts over. It refuses while an Operation needs the node or the broker does not admit the new user, stops
-//!    the Hub so that nothing more is admitted, takes a snapshot of its database and verifies it. Then it renames the
-//!    node in one transaction, changes `ORBIT_SERVING_NODE` and the Agent's `ORBIT_NODE`, starts the Hub as the new
-//!    user, and waits for the Agent to connect under its new name. Whatever fails puts everything back.
-//! 4. `rollback` puts everything back too, until the move is confirmed.
-//! 5. `confirm` ends the way back: the broker stops admitting the former user, once no connection uses it.
+//! 3. `start` cuts over. It refuses while the broker does not admit the new user, reserves the new name, lets the Hub
+//!    admit no more Operations that involve the node, and refuses while one is open. Then it stops the Hub, takes a
+//!    snapshot of its database and verifies it, renames the node in one transaction, changes `ORBIT_SERVING_NODE` and
+//!    the Agent's `ORBIT_NODE`, starts the Hub as the new user, and waits for the Agent to connect under its new name.
+//!    Only then the Hub admits such Operations again. Whatever fails puts everything back.
+//! 4. `rollback` puts everything back too, until `confirm`. It refuses while work is open under the new name.
+//! 5. `confirm` ends the way back. It is done once the live broker refuses the former user, not once it was told to.
+//!
+//! Between `start` and the end of `rollback` or `confirm` the database reserves the name the node does not have
+//! ([`records`]), so no other node takes it: the way back needs it, and what the broker keeps under it is deleted.
 //!
 //! The journal beside the database records what `start` found before it changes anything, so a run that was cut off is
-//! undone from any point: every step of the way back sets a state rather than reversing a change. A rollback renames the
-//! node back and never restores the snapshot, which would lose what the Hub did since; the snapshot is for a database
-//! that turns out damaged.
+//! undone from any point: every step of the way back sets a state rather than reversing a change. Which name the serving
+//! node has is read from its address, never assumed. A rollback renames the node back and never restores the snapshot,
+//! which would lose what the Hub did since; the snapshot is for a database that turns out damaged.
 //!
-//! A serving node of any other name keeps it, and only the NATS user rotates.
+//! A serving node of any other name keeps it, and only the NATS user rotates. One that is also the WireGuard hub is
+//! refused: the `vpn` role and `vpn.hub_node` name their node, and this command leaves both alone.
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -166,6 +171,8 @@ enum Stage {
     Starting,
     /// The Hub serves under the new identities, both verified.
     Started,
+    /// The way back began and did not finish.
+    RollingBack,
     RolledBack,
     /// `confirm` began: the former NATS user is being retired.
     Confirming,
@@ -177,8 +184,6 @@ enum Stage {
 struct Agent {
     env: PathBuf,
     unit: String,
-    /// The public nkey it connects with, under either name.
-    nats_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,11 +232,15 @@ trait Host {
     /// Starts the Hub and waits until it serves.
     async fn start_hub(&mut self, unit: &str) -> Result<()>;
     async fn restart_agent(&mut self, unit: &str) -> Result<()>;
-    /// Brings the Hub's own broker to the users the stored phase admits. False when another host runs the broker.
-    async fn converge_broker(&mut self) -> Result<bool>;
-    /// Waits until the broker admits the user the Hub connects as in `phase`.
-    async fn admits(&mut self, phase: Phase) -> Result<()>;
-    async fn unfinished_orders(&mut self, node: &str) -> Result<u64>;
+    /// Brings the config of the Hub's own broker to the users the stored phase admits; `restart` restarts the broker
+    /// even when the config has them. False when another host runs the broker.
+    async fn converge_broker(&mut self, restart: bool) -> Result<bool>;
+    /// Whether the running broker lets in the user the Hub connects as in `phase`. An error when it does not say.
+    async fn admits(&mut self, phase: Phase) -> Result<bool>;
+    /// How many orders of `node` wait, and how many its Agent took and has not finished.
+    async fn unfinished_orders(&mut self, node: &str) -> Result<(u64, u64)>;
+    /// Deletes the orders of `node` that wait.
+    async fn drop_orders(&mut self, node: &str) -> Result<()>;
     /// Makes the durable consumer the Agent of `node` pulls its orders from.
     async fn add_node(&mut self, node: &str) -> Result<()>;
     /// Deletes what the broker keeps under the name `node`.
@@ -311,8 +320,8 @@ impl<H: Host> Rename<H> {
     fn refuse_open(&self) -> Result<()> {
         match self.journal()?.map(|journal| journal.stage) {
             None | Some(Stage::RolledBack) => Ok(()),
-            Some(Stage::Starting) => {
-                bail!("hub_rename.interrupted: an earlier start was cut off; run rollback first")
+            Some(Stage::Starting | Stage::RollingBack) => {
+                bail!("hub_rename.interrupted: an earlier run was cut off; run rollback first")
             }
             Some(Stage::Started) => bail!(
                 "hub_rename.started: the Hub already serves under its new identities; run confirm or rollback"
@@ -332,16 +341,18 @@ impl<H: Host> Rename<H> {
             .with_context(|| format!("{} names no {SERVING_NODE}", hub_env.display()))?;
         let to = if from == FORMER { NEXT } else { &from }.to_owned();
         let (name, next, address) = (from.clone(), to.clone(), self.address.clone());
-        let (serving, conflicts, handoff) = self
+        let (serving, conflicts, vpn_hub, handoff) = self
             .db(async move || {
-                let conflicts = if name == next {
-                    Vec::new()
-                } else {
+                let renames = name != next;
+                let conflicts = if renames {
                     records::conflicts(&name, &next, &address).await?
+                } else {
+                    Vec::new()
                 };
                 Ok((
                     records::serving(&name).await?,
                     conflicts,
+                    renames && records::is_vpn_hub(&name).await?,
                     db::broker::handoff().await?.is_some(),
                 ))
             })
@@ -353,6 +364,7 @@ impl<H: Host> Rename<H> {
             "hub_rename.other_host: node {from} is not at ORBIT_SERVING_ADDRESS ({})",
             self.address
         );
+        ensure!(!vpn_hub, vpn_hub_refusal(&from));
         ensure!(
             conflicts.is_empty(),
             "hub_rename.name_taken: {to} is not free: {}. Remove it or give it another name first",
@@ -369,12 +381,13 @@ impl<H: Host> Rename<H> {
                 "hub_rename.no_agent: node {from} runs an Agent, but {} does not name it",
                 self.agent_env.display()
             );
+            ensure!(
+                serving.nats_key.is_some(),
+                "hub_rename.no_agent: node {from}'s Agent has no NATS key"
+            );
             agent = Some(Agent {
                 env: self.agent_env.clone(),
                 unit: self.agent_unit.clone(),
-                nats_key: serving.nats_key.with_context(|| {
-                    format!("hub_rename.no_agent: node {from}'s Agent has no NATS key")
-                })?,
             });
         }
         Ok(Journal {
@@ -410,13 +423,37 @@ impl<H: Host> Rename<H> {
         self.refuse_operations(&plan.from).await?;
         let next = match phase {
             Phase::Legacy => "run prepare".to_owned(),
-            Phase::Admitted => match self.host.admits(Phase::Active).await {
-                Ok(()) => "run start".to_owned(),
-                Err(_) => format!("{CONVERGE}, then run start"),
-            },
+            Phase::Admitted if self.host.admits(Phase::Active).await? => "run start".to_owned(),
+            Phase::Admitted => format!("{CONVERGE}, then run start"),
             Phase::Active | Phase::Retired => bail!(already(phase)),
         };
         Ok(format!("ready: {}; {next}", plan.subject()))
+    }
+
+    /// Whether the running broker admits exactly the users of `phase`: it lets each of them in and turns the other away.
+    async fn broker_runs(&mut self, phase: Phase) -> Result<bool> {
+        Ok(self.host.admits(Phase::Active).await? == phase.admits_hub()
+            && self.host.admits(Phase::Legacy).await? == phase.admits_legacy())
+    }
+
+    /// Brings the broker to the users of the stored `phase` and asks the running broker whether it has them. A config
+    /// that matches proves nothing: an earlier run may have been cut off before the restart. False when the broker of
+    /// another host does not have them yet.
+    async fn settle_broker(&mut self, phase: Phase) -> Result<bool> {
+        let own = self.host.converge_broker(false).await?;
+        if self.broker_runs(phase).await? {
+            return Ok(true);
+        }
+        if !own {
+            return Ok(false);
+        }
+        self.host.converge_broker(true).await?;
+        ensure!(
+            self.broker_runs(phase).await?,
+            "the broker restarted on its new config, but does not admit exactly the Hub's {} user(s)",
+            phase.as_str()
+        );
+        Ok(true)
     }
 
     async fn prepare(&mut self) -> Result<String> {
@@ -425,24 +462,23 @@ impl<H: Host> Rename<H> {
         let before = nats_user::read_stored(&self.database)?;
         ensure!(!before.connects_as_hub(), already(before));
         self.set_phase(Phase::Admitted).await?;
-        let own = match self.host.converge_broker().await {
-            Ok(own) => own,
-            Err(err) => {
-                // Its previous config is back, so the Hub must not render another one at its next release.
-                self.set_phase(before).await?;
-                return Err(
-                    err.context("hub_rename.broker_failed: let the broker admit both users")
-                );
-            }
-        };
-        match self.host.admits(Phase::Active).await {
-            Ok(()) => Ok("the broker admits both NATS users; run start".into()),
-            Err(_) if !own => Ok(format!(
+        match self.settle_broker(Phase::Admitted).await {
+            Ok(true) => Ok("the broker admits both NATS users; run start".into()),
+            Ok(false) => Ok(format!(
                 "another host runs the broker: {CONVERGE}, which restarts the broker, then run start"
             )),
-            Err(err) => Err(err.context(
-                "hub_rename.nats_not_admitted: the broker has its new config but refuses the new user; restart its unit and run prepare again",
-            )),
+            Err(err) => {
+                // A broker that kept its previous users must not get others from the Hub's next release.
+                if self
+                    .host
+                    .admits(Phase::Active)
+                    .await
+                    .is_ok_and(|admitted| !admitted)
+                {
+                    self.set_phase(before).await?;
+                }
+                Err(err.context("hub_rename.broker_failed: let the broker admit both users"))
+            }
         }
     }
 
@@ -454,21 +490,17 @@ impl<H: Host> Rename<H> {
             Phase::Legacy => bail!("hub_rename.not_prepared: run prepare first"),
             phase => bail!(already(phase)),
         }
-        self.refuse_operations(&journal.from).await?;
-        self.host.admits(Phase::Active).await.with_context(|| {
-            format!(
-                "hub_rename.nats_not_admitted: the broker does not admit orbit-nats-user:hub yet; {CONVERGE}"
-            )
-        })?;
-        if journal.agent.is_some() {
-            let orders = self.host.unfinished_orders(&journal.from).await?;
-            ensure!(
-                orders == 0,
-                "hub_rename.orders_open: {orders} order(s) for {} are not finished; try again once they are",
-                journal.from
-            );
-        }
+        ensure!(
+            self.host.admits(Phase::Active).await?,
+            "hub_rename.nats_not_admitted: the broker does not admit orbit-nats-user:hub yet; {CONVERGE}"
+        );
         self.record(&mut journal, Stage::Starting)?;
+        if let Err(err) = self.quiesce(&journal).await {
+            // The Hub still serves as it did, so there is nothing to put back.
+            self.db(records::finish).await?;
+            self.record(&mut journal, Stage::RolledBack)?;
+            return Err(err);
+        }
         if let Err(err) = self.cut_over(&mut journal).await {
             return Err(match self.put_back(&mut journal).await {
                 Ok(()) => err.context(format!(
@@ -490,26 +522,80 @@ impl<H: Host> Rename<H> {
         ))
     }
 
+    /// Reserves the new name, lets the serving Hub admit nothing more that involves the node, and refuses while
+    /// something is open.
+    async fn quiesce(&mut self, journal: &Journal) -> Result<()> {
+        if journal.renames() {
+            let (from, to) = (journal.from.clone(), journal.to.clone());
+            self.db(async move || records::begin(&from, &to).await)
+                .await
+                .context("hub_rename.name_taken: reserve the new name")?;
+        }
+        self.refuse_operations(&journal.from).await?;
+        if journal.agent.is_some() {
+            let (waiting, taken) = self.host.unfinished_orders(&journal.from).await?;
+            ensure!(
+                waiting + taken == 0,
+                "hub_rename.orders_open: {} order(s) for {} are not finished; try again once they are",
+                waiting + taken,
+                journal.from
+            );
+        }
+        Ok(())
+    }
+
     async fn cut_over(&mut self, journal: &mut Journal) -> Result<()> {
         self.host.stop_hub(&journal.unit).await?;
-        // The Hub is the only one that admits Operations: from here on none can appear.
+        // Only the Hub admits Operations and sends orders: what is open now stays all there is.
         self.refuse_operations(&journal.from).await?;
+        self.refuse_taken_orders(journal, &journal.from).await?;
         journal.snapshot = Some(self.snapshot(&journal.from).await?);
         self.record(journal, Stage::Starting)?;
         self.verify_snapshot(journal).await?;
 
-        let (from, to) = (journal.from.clone(), journal.to.clone());
-        let role = journal.renames_role.then_some(HUB_ROLE);
-        self.db(async move || records::apply(&from, &to, role, Phase::Active).await)
-            .await
-            .context("rename the serving node")?;
+        self.shift(journal, records::Way::Forth).await?;
         set_names(journal, &journal.to)?;
         if journal.agent.is_some() {
             self.host.add_node(&journal.to).await?;
         }
         self.host.start_hub(&journal.unit).await?;
         self.reconnect_agent(journal, &journal.to).await?;
+        self.db(records::resume).await?;
         self.record(journal, Stage::Started)
+    }
+
+    /// Moves the node's records and the Hub's NATS user one way.
+    async fn shift(&self, journal: &Journal, way: records::Way) -> Result<()> {
+        let (phase, role) = match way {
+            records::Way::Forth => (Phase::Active, HUB_ROLE),
+            records::Way::Back => (Phase::Admitted, LEGACY_HUB_ROLE),
+        };
+        if !journal.renames() {
+            return self.set_phase(phase).await;
+        }
+        let (mut old, mut new) = (journal.from.clone(), journal.to.clone());
+        if way == records::Way::Back {
+            std::mem::swap(&mut old, &mut new);
+        }
+        let role = journal.renames_role.then_some(role);
+        let address = self.address.clone();
+        self.db(async move || records::apply(way, &old, &new, &address, role, phase).await)
+            .await
+            .context("rename the serving node")
+    }
+
+    /// Refuses while the node's Agent works on an order, with the Hub stopped. The orders it has not taken go: no
+    /// Operation waits for them, and it must not take one while it changes its name.
+    async fn refuse_taken_orders(&mut self, journal: &Journal, node: &str) -> Result<()> {
+        if journal.agent.is_none() {
+            return Ok(());
+        }
+        let (_, taken) = self.host.unfinished_orders(node).await?;
+        ensure!(
+            taken == 0,
+            "hub_rename.orders_open: the Agent of {node} works on {taken} order(s); try again once they are finished"
+        );
+        self.host.drop_orders(node).await
     }
 
     async fn reconnect_agent(&mut self, journal: &Journal, node: &str) -> Result<()> {
@@ -517,47 +603,132 @@ impl<H: Host> Rename<H> {
             return Ok(());
         };
         self.host.restart_agent(&agent.unit).await?;
-        self.host.await_agent(node, &agent.nats_key).await
+        self.await_agent(node).await
+    }
+
+    async fn await_agent(&mut self, node: &str) -> Result<()> {
+        let name = node.to_owned();
+        let nats_key = self
+            .db(async move || records::serving(&name).await)
+            .await?
+            .and_then(|serving| serving.nats_key)
+            .with_context(|| format!("node {node}'s Agent has no NATS key"))?;
+        self.host.await_agent(node, &nats_key).await
+    }
+
+    /// The name the serving node has now, which is one of the journal's two.
+    async fn current_name(&self, journal: &Journal) -> Result<String> {
+        let address = self.address.clone();
+        let name = self
+            .db(async move || records::name_at(&address).await)
+            .await?;
+        match name {
+            Some(name) if name == journal.from || name == journal.to => Ok(name),
+            other => bail!(
+                "hub_rename.other_host: {} is at ORBIT_SERVING_ADDRESS ({}), neither {} nor {}",
+                other.as_deref().unwrap_or("no node"),
+                self.address,
+                journal.from,
+                journal.to
+            ),
+        }
+    }
+
+    /// Everything that forbids to take the new name away again: open work, and records the way back would touch or meet.
+    async fn refuse_reverse(&mut self, journal: &Journal) -> Result<()> {
+        self.refuse_operations(&journal.to).await?;
+        let (from, to) = (journal.from.clone(), journal.to.clone());
+        let (vpn_hub, left) = self
+            .db(async move || {
+                Ok((
+                    records::is_vpn_hub(&to).await?,
+                    records::leftovers(&from).await?,
+                ))
+            })
+            .await?;
+        ensure!(!vpn_hub, vpn_hub_refusal(&journal.to));
+        ensure!(
+            left.is_empty(),
+            "hub_rename.name_taken: {} is not free: {}. Remove it or give it another name first",
+            journal.from,
+            left.join(", ")
+        );
+        if journal.agent.is_some() {
+            let (_, taken) = self.host.unfinished_orders(&journal.to).await?;
+            ensure!(
+                taken == 0,
+                "hub_rename.orders_open: the Agent of {} works on {taken} order(s); try again once they are finished",
+                journal.to
+            );
+        }
+        Ok(())
     }
 
     /// Brings every identity back to the ones the journal recorded, from wherever the move stopped. The broker keeps
     /// admitting both users, so the Hub's former one works at once and the next `start` needs no other `prepare`.
+    ///
+    /// Taking the new name away is refused while work is open under it: first with the Hub serving, and again with the
+    /// Hub stopped, which then serves again as it did.
     async fn put_back(&mut self, journal: &mut Journal) -> Result<()> {
+        let reverses = journal.renames() && self.current_name(journal).await? == journal.to;
+        if reverses {
+            self.refuse_reverse(journal).await?;
+        }
         self.host.stop_hub(&journal.unit).await?;
-        let (from, to) = (journal.from.clone(), journal.to.clone());
-        let role = journal.renames_role.then_some(LEGACY_HUB_ROLE);
-        self.db(async move || {
-            let renamed = from != to && db::get_node(&from).await?.is_none();
-            if renamed {
-                records::apply(&to, &from, role, Phase::Admitted).await
-            } else {
-                nats_user::set(Phase::Admitted).await
+        if reverses {
+            let stage = journal.stage;
+            let reversed = async {
+                self.refuse_reverse(journal).await?;
+                self.refuse_taken_orders(journal, &journal.to).await?;
+                self.record(journal, Stage::RollingBack)?;
+                self.shift(journal, records::Way::Back).await
+            };
+            if let Err(err) = reversed.await {
+                self.record(journal, stage)?;
+                self.host
+                    .start_hub(&journal.unit)
+                    .await
+                    .with_context(|| format!("start the Hub again after a refusal ({err:#})"))?;
+                return Err(err);
             }
-        })
-        .await
-        .context("give the serving node its former name")?;
+        } else {
+            self.record(journal, Stage::RollingBack)?;
+            self.set_phase(Phase::Admitted).await?;
+        }
         set_names(journal, &journal.from)?;
         self.host.start_hub(&journal.unit).await?;
         self.reconnect_agent(journal, &journal.from).await?;
-        if journal.agent.is_some() {
-            self.host.forget_node(&journal.to).await?;
-        }
+        self.forget(&journal.to).await?;
         self.record(journal, Stage::RolledBack)
+    }
+
+    /// Deletes what the broker keeps under `name` and frees it. Only a name still reserved for the serving node is its
+    /// own to clean up; any other may belong to another node by now.
+    async fn forget(&mut self, name: &str) -> Result<()> {
+        if self.db(records::reserved).await?.as_deref() == Some(name) {
+            self.host.forget_node(name).await?;
+            self.db(records::finish).await?;
+        }
+        Ok(())
     }
 
     async fn rollback(&mut self) -> Result<String> {
         let mut journal = match self.journal()? {
-            Some(journal) if matches!(journal.stage, Stage::Starting | Stage::Started) => journal,
+            Some(journal)
+                if matches!(
+                    journal.stage,
+                    Stage::Starting | Stage::Started | Stage::RollingBack
+                ) =>
+            {
+                journal
+            }
             Some(journal) if matches!(journal.stage, Stage::Confirming | Stage::Confirmed) => {
                 bail!(
-                    "hub_rename.confirmed: the former NATS user is retired, so there is no way back"
+                    "hub_rename.confirmed: the former NATS user is being retired, so there is no way back"
                 )
             }
             _ => bail!("hub_rename.not_started: there is no move to roll back"),
         };
-        if journal.stage == Stage::Started {
-            self.refuse_operations(&journal.to).await?;
-        }
         self.put_back(&mut journal).await?;
         Ok(format!(
             "the Hub serves as {} and connects as orbit-nats-user:gateway again",
@@ -573,10 +744,17 @@ impl<H: Host> Rename<H> {
             }
             _ => bail!("hub_rename.not_started: run start first"),
         };
+        if journal.renames() {
+            let current = self.current_name(&journal).await?;
+            ensure!(
+                current == journal.to,
+                "hub_rename.interrupted: the serving node is {current} again; run rollback"
+            );
+        }
         if journal.stage == Stage::Started {
             self.host.hub_unit().await?;
-            if let Some(agent) = &journal.agent {
-                self.host.await_agent(&journal.to, &agent.nats_key).await?;
+            if journal.agent.is_some() {
+                self.await_agent(&journal.to).await?;
             }
             let former = self.host.legacy_connections().await?;
             ensure!(
@@ -587,26 +765,33 @@ impl<H: Host> Rename<H> {
             self.record(&mut journal, Stage::Confirming)?;
         }
         self.set_phase(Phase::Retired).await?;
-        let own = match self.host.converge_broker().await {
-            Ok(own) => own,
+        match self.settle_broker(Phase::Retired).await {
+            Ok(true) => {}
+            Ok(false) => bail!(
+                "hub_rename.retirement_pending: the broker still admits orbit-nats-user:gateway; {CONVERGE}, then run \
+                 confirm again"
+            ),
             Err(err) => {
-                self.set_phase(Phase::Active).await?;
-                self.record(&mut journal, Stage::Started)?;
+                // The way back needs a broker that lets the former user in; anything else has to go on.
+                if self
+                    .host
+                    .admits(Phase::Legacy)
+                    .await
+                    .is_ok_and(|admitted| admitted)
+                {
+                    self.set_phase(Phase::Active).await?;
+                    self.record(&mut journal, Stage::Started)?;
+                }
                 return Err(err.context(
-                    "hub_rename.broker_failed: the broker still admits both users; run confirm again or rollback",
+                    "hub_rename.broker_failed: retire orbit-nats-user:gateway; run confirm again",
                 ));
             }
-        };
-        self.host.admits(Phase::Retired).await?;
+        }
         if journal.renames() {
-            self.host.forget_node(&journal.from).await?;
+            self.forget(&journal.from).await?;
         }
         self.record(&mut journal, Stage::Confirmed)?;
-        Ok(if own {
-            "orbit-nats-user:gateway is retired".into()
-        } else {
-            format!("{CONVERGE}: its broker admits orbit-nats-user:gateway until then")
-        })
+        Ok("orbit-nats-user:gateway is retired: the broker refuses it".into())
     }
 
     /// A copy of the stopped Hub's database, in a folder only root reads.
@@ -657,6 +842,13 @@ impl<H: Host> Rename<H> {
             .await
             .context("hub_rename.snapshot_failed: verify the snapshot of the Hub's database")
     }
+}
+
+fn vpn_hub_refusal(node: &str) -> String {
+    format!(
+        "hub_rename.vpn_hub: node {node} is also the WireGuard hub, whose role and settings name it; move the vpn role \
+         to another node first (node:role:relocate)"
+    )
 }
 
 fn already(phase: Phase) -> String {
@@ -861,22 +1053,57 @@ impl Host for System {
         Ok(())
     }
 
-    async fn converge_broker(&mut self) -> Result<bool> {
+    async fn converge_broker(&mut self, restart: bool) -> Result<bool> {
         let (_, pid) = gateway_release::running_unit().await?;
         let binary = std::env::current_exe()?;
-        let applied = broker_config::apply_on_host(&binary, pid, &self.database).await?;
+        let applied = broker_config::apply_on_host(&binary, pid, &self.database, restart).await?;
         Ok(applied.is_some())
     }
 
-    async fn admits(&mut self, phase: Phase) -> Result<()> {
-        self.connect(phase).await.map(drop)
+    async fn admits(&mut self, phase: Phase) -> Result<bool> {
+        let seed =
+            zeroize::Zeroizing::new(Keys::from_seed(&self.seed)?.in_phase(phase).connect_seed());
+        let ask = async {
+            let mut ticks = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                ticks.tick().await;
+                let connected = async_nats::ConnectOptions::with_nkey(seed.to_string())
+                    .name("orbit-hub-rename")
+                    .connect(self.broker.hub_url())
+                    .await;
+                match connected {
+                    Ok(_) => return true,
+                    // Only the broker's own answer is a refusal. A broker that is restarting gives none.
+                    Err(err)
+                        if err.kind() == async_nats::ConnectErrorKind::AuthorizationViolation =>
+                    {
+                        return false;
+                    }
+                    Err(err) => tracing::debug!(%err, "the broker does not answer yet"),
+                }
+            }
+        };
+        tokio::time::timeout(BROKER_WINDOW, ask)
+            .await
+            .with_context(|| {
+                format!(
+                    "the broker at {} did not answer within {}s",
+                    self.broker.hub_url(),
+                    BROKER_WINDOW.as_secs()
+                )
+            })
     }
 
-    async fn unfinished_orders(&mut self, node: &str) -> Result<u64> {
+    async fn unfinished_orders(&mut self, node: &str) -> Result<(u64, u64)> {
         let (_, bus) = self.bus().await?;
         bus.unfinished_orders(node)
             .await
             .map_err(anyhow::Error::msg)
+    }
+
+    async fn drop_orders(&mut self, node: &str) -> Result<()> {
+        let (_, bus) = self.bus().await?;
+        bus.drop_orders(node).await.map_err(anyhow::Error::msg)
     }
 
     async fn add_node(&mut self, node: &str) -> Result<()> {
