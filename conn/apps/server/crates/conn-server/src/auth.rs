@@ -94,6 +94,25 @@ pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * MINUTE_MS;
 pub const ORBIT_GATEWAY_REGISTRATION_LABEL: &str = "Orbit Gateway";
 /// The label a newer Technician gives that session instead.
 pub const ORBIT_HUB_REGISTRATION_LABEL: &str = "Orbit Hub";
+/// The settings that name a deployment's own registration label. The first one set wins.
+pub const REGISTRATION_LABEL_VARS: [&str; 2] = [
+    "ORBIT_HUB_REGISTRATION_LABEL",
+    "ORBIT_GATEWAY_REGISTRATION_LABEL",
+];
+
+/// The labels that mark Orbit's registration session: the configured one, then the built-in ones.
+fn registration_labels(read: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    REGISTRATION_LABEL_VARS
+        .iter()
+        .find_map(|name| read(name))
+        .filter(|label| !label.is_empty())
+        .into_iter()
+        .chain([
+            ORBIT_HUB_REGISTRATION_LABEL.to_owned(),
+            ORBIT_GATEWAY_REGISTRATION_LABEL.to_owned(),
+        ])
+        .collect()
+}
 
 /// The session lifetime that ends only on revoke. Stored as [`MAX_TTL_MS`], so every reader
 /// still gets a real `expiresAt`.
@@ -1320,12 +1339,20 @@ impl AuthStore {
             .is_some_and(|(_, s)| s.expires_at_ms > now))
     }
 
-    /// Whether Orbit has registered this server: its Technician issues a session labeled
-    /// "Orbit Hub" or "Orbit Gateway", and one is live.
+    /// Whether Orbit has registered this server: a live session carries one of the registration
+    /// labels, the configured one ([`REGISTRATION_LABEL_VARS`]), "Orbit Hub" or "Orbit Gateway".
     /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
     pub fn orbit_registered(&self) -> Result<bool, AuthError> {
-        Ok(self.has_session_labeled(ORBIT_HUB_REGISTRATION_LABEL)?
-            || self.has_session_labeled(ORBIT_GATEWAY_REGISTRATION_LABEL)?)
+        self.registered_as(&registration_labels(|name| std::env::var(name).ok()))
+    }
+
+    fn registered_as(&self, labels: &[String]) -> Result<bool, AuthError> {
+        for label in labels {
+            if self.has_session_labeled(label)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a live session carries `label`.
@@ -3135,6 +3162,52 @@ mod tests {
                 .is_some()
         );
         assert!(reopened.pairing_links().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_configured_registration_label_counts_beside_the_built_in_ones() {
+        const HUB: (&str, &str) = ("ORBIT_HUB_REGISTRATION_LABEL", "Fleet Hub");
+        const GATEWAY: (&str, &str) = ("ORBIT_GATEWAY_REGISTRATION_LABEL", "Fleet Gateway");
+        let labels = |set: &[(&str, &str)]| {
+            registration_labels(|name| {
+                set.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
+        let dir = temp_dir("auth-registration-label");
+        for (index, (label, counts)) in [
+            ("Phone", [false, false, false]),
+            ("Orbit Gateway", [true, true, true]),
+            ("Orbit Hub", [true, true, true]),
+            ("Fleet Gateway", [false, true, false]),
+            ("Fleet Hub", [false, false, true]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let store = AuthStore::open(dir.join(format!("{index}.json"))).unwrap();
+            store
+                .issue_session(SessionRequest {
+                    scopes: vec!["access:read".into()],
+                    label: Some(label.into()),
+                    subject: None,
+                    ttl_ms: SESSION_TTL_MS,
+                })
+                .unwrap();
+            for (set, counts) in [&[][..], &[GATEWAY], &[GATEWAY, HUB]]
+                .into_iter()
+                .zip(counts)
+            {
+                assert_eq!(
+                    store.registered_as(&labels(set)).unwrap(),
+                    counts,
+                    "{label} with {set:?}"
+                );
+            }
+        }
+        assert_eq!(labels(&[("ORBIT_HUB_REGISTRATION_LABEL", "")]).len(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -14,6 +14,28 @@ fn hub() -> HubIdentity {
     HubIdentity::fixed(&["https://gateway.orbit", "https://[fd00::1]"], &[HUB_IP])
 }
 
+#[test]
+fn a_configured_hub_is_guarded_beside_the_default_one() {
+    let hub = HubIdentity::configured(Some("https://hub.example.com"));
+    assert_eq!(hub.display_name(), "hub.example.com");
+    assert!(hub.is_name("Hub.Example.com.") && hub.is_name("gateway.orbit"));
+    let default = HubIdentity::configured(None);
+    assert_eq!(default.display_name(), "gateway.orbit");
+    assert!(!default.is_name("hub.example.com"));
+
+    // An address needs no lookup: its credential endpoints are refused, its other ones relayed.
+    let hub = HubIdentity::configured(Some("http://10.44.0.9:8080"));
+    let url = |path: &str| format!("http://10.44.0.9:8080/api/v1/{path}");
+    assert!(matches!(
+        screened(&hub, &url("github/token"), &[]),
+        Screening::Hub(Err(_))
+    ));
+    assert_eq!(
+        screened(&hub, &url("pull-requests"), &[]),
+        Screening::Hub(Ok(()))
+    );
+}
+
 fn screened(hub: &HubIdentity, url: &str, headers: &[(&str, &str)]) -> Screening {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

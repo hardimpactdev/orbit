@@ -142,6 +142,7 @@ sequenceDiagram
       G->>U: Switch atomically, restart and probe health
       %%> Requirements:
       %%> - the updater runs the launching release's binary in the unit `<prefix>-gateway-release-<operation>` or `<prefix>-hub-release-<operation>`, with `-recover` appended for its one recovery attempt
+      %%> - a deploy first renders, validates and reloads the Hub's own local NATS broker config: only when the Hub's broker is not external and the live config already admits this Hub's keys. Another fleet's broker on the host is never written or reloaded
       %%> - either service resumes an interrupted switch from the launching layout's journal
       %%> - a Gateway refuses to start when `gateway.db` and `hub.db` compete in the folder of `ORBIT_DB`, also when the configured one does not exist yet
       alt Healthy

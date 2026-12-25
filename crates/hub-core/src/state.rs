@@ -96,7 +96,7 @@ pub fn hub_var(name: &str) -> Result<String, std::env::VarError> {
     hub_var_from(name, |name| std::env::var(name))
 }
 
-fn hub_var_from(
+pub(crate) fn hub_var_from(
     name: &str,
     read: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<String, std::env::VarError> {
