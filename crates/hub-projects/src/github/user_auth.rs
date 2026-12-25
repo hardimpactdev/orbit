@@ -17,8 +17,12 @@ use crate::locks::{Key, Locks, ResourceKind};
 /// Default GitHub web base URL for OAuth authorize & token exchange.
 pub const DEFAULT_GITHUB_OAUTH_BASE: &str = "https://github.com";
 
-/// Private WireGuard callback URL registered on the GitHub App.
-pub const OAUTH_CALLBACK_URL: &str = "https://gateway.orbit/api/v1/github/oauth/callback";
+/// Private WireGuard callback URL registered on the GitHub App: where every new flow sends the browser back to.
+pub const OAUTH_CALLBACK_URL: &str = "https://hub.orbit/api/v1/github/oauth/callback";
+
+/// The callback URL of a flow started before [`OAUTH_CALLBACK_URL`] changed. GitHub exchanges a code only with the
+/// `redirect_uri` its flow started with, so such a flow finishes with this one until its 10-minute state expires.
+pub const LEGACY_OAUTH_CALLBACK_URL: &str = "https://gateway.orbit/api/v1/github/oauth/callback";
 
 /// Refresh a `ghu_` token when fewer than 2 minutes remain before expiry.
 const REFRESH_MARGIN_SECS: i64 = 120;

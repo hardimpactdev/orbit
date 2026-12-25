@@ -259,7 +259,7 @@ fn managed_webhook_targets_the_agentless_gateway_serving_node() {
         assert_eq!(site["upstream"], format!("https://{SERVING_IP}:443"));
         assert_eq!(
             site["restricted_proxy"],
-            json!({"paths": ["/api/v1/github/webhook", "/api/v1/ci/runner-lease"], "tls_server_name": "gateway.orbit"})
+            json!({"paths": ["/api/v1/github/webhook", "/api/v1/ci/runner-lease"], "tls_server_name": "hub.orbit"})
         );
     }));
 }
@@ -463,7 +463,7 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
             site["restricted_proxy"],
             json!({
                 "paths": ["/api/v1/github/webhook", "/api/v1/ci/runner-lease"],
-                "tls_server_name": "gateway.orbit"
+                "tls_server_name": "hub.orbit"
             })
         );
 
@@ -837,5 +837,76 @@ async fn webhook_catchup_caps_pages_and_redelivery_requests(app: Application) {
     for (index, request) in (1..=50).zip(&requests[5..]) {
         assert_eq!(request.method(), Method::POST);
         assert!(request.url().ends_with(&format!("/{index}/attempts")));
+    }
+}
+
+/// GitHub exchanges a code only with the `redirect_uri` its flow started with: a flow from before the Hub's name changed
+/// finishes at the older callback, and a new one at `hub.orbit`.
+#[laravel::test(app = crate::app::testing)]
+async fn an_oauth_flow_finishes_with_the_callback_it_started_with(app: Application) {
+    use crate::api::tests::SERVING_NODE;
+    use crate::db::github_auth;
+    use crate::github::user_auth::{LEGACY_OAUTH_CALLBACK_URL, OAUTH_CALLBACK_URL, hash_state};
+    use chrono::{TimeDelta, Utc};
+
+    let s = state(&app).await;
+    let now = Utc::now();
+    github_auth::set_app_oauth("Iv1.testclient", "secret-value-12345", now)
+        .await
+        .unwrap();
+    github_auth::insert_oauth_state(
+        &hash_state("older-flow"),
+        0,
+        SERVING_NODE,
+        "older-verifier",
+        LEGACY_OAUTH_CALLBACK_URL,
+        now + TimeDelta::minutes(10),
+        now,
+    )
+    .await
+    .unwrap();
+    // A Hub from before the column recorded no callback.
+    crate::db::sql("UPDATE github_oauth_states SET redirect_uri = NULL")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (status, started) = call(&s, Method::POST, "/api/v1/github/oauth/start", None).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let authorize = started["data"]["authorize_url"].as_str().unwrap();
+    assert!(
+        authorize.contains(
+            "redirect_uri=https%3A%2F%2Fhub.orbit%2Fapi%2Fv1%2Fgithub%2Foauth%2Fcallback"
+        ),
+        "{authorize}"
+    );
+    let newer = authorize
+        .split_once("&state=")
+        .and_then(|(_, rest)| rest.split_once('&'))
+        .unwrap()
+        .0;
+
+    for (given, callback) in [
+        ("older-flow", LEGACY_OAUTH_CALLBACK_URL),
+        (newer, OAUTH_CALLBACK_URL),
+    ] {
+        let http = client::fake()
+            .with(
+                "github.com/login/oauth/access_token",
+                json!({"access_token": "synthetic-user-token"}),
+            )
+            .with("api.github.com/user", json!({"login": "nick", "id": 7}))
+            .prevent_stray_requests();
+        let answer = s
+            .app
+            .get(format!(
+                "/api/v1/github/oauth/callback?code=synthetic&state={given}"
+            ))
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK, "{}", answer.text());
+        http.assert_sent(|request| {
+            request.url().ends_with("/login/oauth/access_token")
+                && String::from_utf8_lossy(request.body()).contains(callback)
+        });
     }
 }

@@ -316,7 +316,7 @@ pub(crate) fn request_origin_allowed(
     forwarded: bool,
 ) -> bool {
     origin_allowed(
-        &crate::access::GatewayHosts::configured(),
+        &crate::access::HubHosts::configured(),
         headers,
         uri,
         forwarded,
@@ -330,7 +330,7 @@ pub(crate) fn request_origin_allowed(
 /// Gateway's address, so `Origin` and `Sec-Fetch-Site` agree with `Host` there. The `Host` itself gives it away: it is
 /// not one of the Gateway's names. `forwarded` is true when a trusted proxy supplied the request scheme.
 fn origin_allowed(
-    hosts: &crate::access::GatewayHosts,
+    hosts: &crate::access::HubHosts,
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
     forwarded: bool,
@@ -393,14 +393,14 @@ mod origin_tests {
     use axum::http::{HeaderMap, Uri, header};
 
     use super::origin_allowed;
-    use crate::access::GatewayHosts;
+    use crate::access::HubHosts;
 
     fn allowed(pairs: &[(&'static str, &str)], forwarded: bool) -> bool {
         let mut headers = HeaderMap::new();
         for (name, value) in pairs {
             headers.append(*name, value.parse().unwrap());
         }
-        let hosts = GatewayHosts::for_suffix("orbit");
+        let hosts = HubHosts::for_suffix("orbit");
         origin_allowed(
             &hosts,
             &headers,
@@ -409,11 +409,31 @@ mod origin_tests {
         )
     }
 
+    /// The zone publishes the fixed private names whatever `ORBIT_DOMAIN_SUFFIX` is, and agents and clients use them: a
+    /// Hub under another suffix admits both, beside its own names and a release origin still at the older one.
+    #[test]
+    fn a_custom_domain_suffix_admits_the_fixed_private_names() {
+        let hosts = HubHosts::for_suffix("mesh").with("gateway.orbit");
+        let admitted = |host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.append("host", host.parse().unwrap());
+            origin_allowed(&hosts, &headers, &Uri::from_static("/api/v1/nodes"), false)
+        };
+        for host in ["hub.orbit", "gateway.orbit", "hub.mesh", "gateway.mesh"] {
+            assert!(admitted(host), "{host}");
+        }
+        for host in ["hub.orbit.mesh", "evil.hub.orbit", "node.orbit", "hub.test"] {
+            assert!(!admitted(host), "{host}");
+        }
+    }
+
     #[test]
     fn requests_to_the_gateways_own_names_and_addresses_pass() {
         // Agents and scripts: a host, no browser headers.
         assert!(allowed(&[("host", "10.44.0.1:8080")], false));
-        assert!(allowed(&[("host", "gateway.orbit")], false));
+        for host in ["hub.orbit", "gateway.orbit"] {
+            assert!(allowed(&[("host", host)], false), "{host}");
+        }
         // A client that is no browser may leave the host out.
         assert!(allowed(&[], false));
         // A same-origin browser request, by address and by name.
@@ -525,7 +545,7 @@ mod origin_tests {
             axum::http::HeaderValue::from_bytes(b"gateway.orbit\xff").unwrap(),
         );
         assert!(!origin_allowed(
-            &GatewayHosts::for_suffix("orbit"),
+            &HubHosts::for_suffix("orbit"),
             &headers,
             &Uri::from_static("/"),
             false,
@@ -534,7 +554,7 @@ mod origin_tests {
 
     #[test]
     fn an_http2_authority_is_checked_like_a_host_header() {
-        let hosts = GatewayHosts::for_suffix("orbit");
+        let hosts = HubHosts::for_suffix("orbit");
         let headers = HeaderMap::new();
         assert!(origin_allowed(
             &hosts,

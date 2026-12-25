@@ -90,6 +90,8 @@ pub struct OAuthStateRecord {
     pub profile_id: i64,
     pub caller_node: String,
     pub pkce_verifier: Encrypted<String>,
+    /// The `redirect_uri` the flow started with; `None` for a flow a Hub from before the column started.
+    pub redirect_uri: Option<String>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -354,6 +356,7 @@ pub async fn insert_oauth_state(
     profile_id: i64,
     caller_node: &str,
     pkce_verifier: &str,
+    redirect_uri: &str,
     expires_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<()> {
@@ -364,14 +367,15 @@ pub async fn insert_oauth_state(
             .delete()
             .await?;
         sql(
-            "INSERT INTO github_oauth_states (state_hash, profile_id, caller_node, pkce_verifier, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO github_oauth_states (state_hash, profile_id, caller_node, pkce_verifier, expires_at, redirect_uri)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
         .bind(state_hash)
         .bind(profile_id)
         .bind(caller_node)
         .bind(&encrypted)
         .bind(ts(expires_at))
+        .bind(redirect_uri)
         .update()
         .await?;
         Ok(())
@@ -385,9 +389,11 @@ pub async fn take_oauth_state(
     now: DateTime<Utc>,
 ) -> Result<Option<OAuthStateRecord>> {
     crate::db::transaction(async |_| {
-        let row = sql("SELECT profile_id, caller_node, pkce_verifier, expires_at
+        let row = sql(
+            "SELECT profile_id, caller_node, pkce_verifier, expires_at, redirect_uri
              FROM github_oauth_states
-             WHERE state_hash = ?1")?
+             WHERE state_hash = ?1",
+        )?
         .bind(state_hash)
         .select_one()
         .await?;
@@ -407,6 +413,7 @@ pub async fn take_oauth_state(
             profile_id: row.try_get(0)?,
             caller_node: row.try_get(1)?,
             pkce_verifier: row.try_get(2)?,
+            redirect_uri: row.try_get(4)?,
             expires_at,
         }))
     })

@@ -340,6 +340,7 @@ pub(crate) async fn verify_darwin_pin(
             "The Gateway has no HTTPS release origin.",
         )
     })?;
+    let release = &origin.current_pin(release);
     let expected_url = origin
         .pin(version, Platform::DarwinArm64, release.sha256.clone())
         .url;

@@ -2510,7 +2510,7 @@ mod tests {
             let sent = sent.lock().unwrap().clone();
             assert_eq!(sent.len(), 1, "one request, never polled: {status}");
             let (request, url) = &sent[0];
-            assert_eq!(url, "https://gateway.orbit/api/v1/instances/42/wake");
+            assert_eq!(url, "https://hub.orbit/api/v1/instances/42/wake");
             assert_eq!(
                 (
                     request.method,
@@ -2702,11 +2702,11 @@ mod tests {
             .iter()
             .map(|(_, url)| url.clone())
             .collect();
-        let show = format!("https://gateway.orbit/api/v1/operations/{WAKE_ID}");
+        let show = format!("https://hub.orbit/api/v1/operations/{WAKE_ID}");
         assert_eq!(
             urls,
             [
-                "https://gateway.orbit/api/v1/instances/42/wake".to_owned(),
+                "https://hub.orbit/api/v1/instances/42/wake".to_owned(),
                 show.clone(),
                 show
             ]
@@ -2758,7 +2758,7 @@ mod tests {
         assert_eq!(id.ok().flatten().as_deref(), body["data"]["id"].as_str());
         assert_eq!(
             sent.lock().unwrap()[0].1,
-            "https://gateway.orbit/api/v1/instances/12/wake"
+            "https://hub.orbit/api/v1/instances/12/wake"
         );
 
         for case in [

@@ -179,6 +179,10 @@ fn tool_with_database(
         .with_config(move |config, _| {
             if let Some(network) = network {
                 config.set(network);
+                // A command that migrates knows the serving host as the Hub does.
+                if let Ok(Some(serving)) = orbit_hub_core::state::Serving::from_env(network) {
+                    config.set(serving);
+                }
             }
         })
         .create()
@@ -199,19 +203,23 @@ pub fn serve(
     let listen = config.listen.clone();
     let database = sqlite(&config.db_path);
     let serving = config.serving.clone();
+    let migrating_as = config.serving.clone();
     let network = config.wireguard_network;
     let trusted_proxies = config.trusted_proxies.clone();
     // Agents reach the release origin by name, so it is one of the Gateway's hosts.
-    let gateway_hosts = match asset_origin.as_ref().and_then(|origin| origin.domain()) {
-        Some(domain) => config.gateway_hosts.clone().with(domain),
-        None => config.gateway_hosts.clone(),
+    let hub_hosts = match asset_origin.as_ref().and_then(|origin| origin.domain()) {
+        Some(domain) => config.hub_hosts.clone().with(domain),
+        None => config.hub_hosts.clone(),
     };
     let config = Arc::new(config);
     let builder = configure(&listen, env, database)
         .with_config(move |config, _| {
             config.set(network);
             config.set(trusted_proxies);
-            config.set(gateway_hosts);
+            config.set(hub_hosts);
+            if let Some(serving) = migrating_as {
+                config.set(serving);
+            }
             if let Some(origin) = &asset_origin {
                 config.set(origin.clone());
             }
@@ -1588,6 +1596,66 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whatever already claims `hub.orbit` stops the release that takes the name, and is named: nothing is migrated then.
+    /// The serving host may be called `hub`, and an OAuth flow from before keeps the callback it started with.
+    #[test]
+    fn a_claimed_hub_name_stops_the_migration() {
+        const MIGRATION: &str = "2026_12_25_180000_hub_private_name";
+        let (dir, app) = scratch("hub-name");
+        let run = async |statement: &'static str| {
+            crate::db::sql(statement)
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+        };
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            run("ALTER TABLE github_oauth_states DROP COLUMN redirect_uri").await;
+            crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(MIGRATION)
+                .statement()
+                .await
+                .unwrap();
+            run("INSERT INTO nodes (name, host, platform, agent, created_at) VALUES
+                 ('hub', '10.44.0.6', 'linux', 1, '2026-12-01T00:00:00Z'),
+                 ('web', '10.44.0.7', 'linux', 1, '2026-12-01T00:00:00Z')")
+            .await;
+            run("INSERT INTO routes (domain, publication, node, status, created_at, updated_at) VALUES
+                 ('hub.orbit', 'private', 'web', 'active', 't', 't'),
+                 ('hub.example.com', 'private', 'web', 'active', 't', 't')")
+            .await;
+            run("INSERT INTO private_dns_records (kind, name, address) VALUES
+                 ('record', 'hub.orbit', '10.44.0.9'), ('record', 'docs.orbit', '10.44.0.9')")
+            .await;
+            run("INSERT INTO github_oauth_states (state_hash, profile_id, caller_node, pkce_verifier, expires_at)
+                 VALUES ('h', 0, 'web', 'v', '2999-01-01 00:00:00+00:00')")
+            .await;
+            let error = migrate().await.unwrap_err().to_string();
+            assert!(
+                error.contains("node hub, Route hub.orbit, private DNS record hub.orbit already"),
+                "{error}"
+            );
+            for resolved in [
+                "DELETE FROM nodes WHERE name = 'hub'",
+                "DELETE FROM routes WHERE domain = 'hub.orbit'",
+                "DELETE FROM private_dns_records WHERE name = 'hub.orbit'",
+            ] {
+                assert!(migrate().await.is_err(), "{resolved}");
+                run(resolved).await;
+            }
+            migrate().await.unwrap();
+            let redirect = crate::db::sql("SELECT redirect_uri IS NULL FROM github_oauth_states")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap();
+            assert_eq!(redirect, Some(1));
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

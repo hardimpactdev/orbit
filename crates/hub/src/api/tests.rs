@@ -1557,6 +1557,10 @@ async fn node_liveness_comes_from_the_presence_view(app: Application) {
 async fn role_add_refuses_every_conflicting_pair_before_starting_an_operation(app: Application) {
     let state = state(&app).await;
     let pairs = [
+        ("hub", "app-dev"),
+        ("hub", "app-prod"),
+        ("hub", "database"),
+        ("hub", "ingress"),
         ("gateway", "app-dev"),
         ("gateway", "app-prod"),
         ("gateway", "database"),
@@ -1566,7 +1570,8 @@ async fn role_add_refuses_every_conflicting_pair_before_starting_an_operation(ap
         ("ingress", "database"),
         ("app-dev", "app-prod"),
     ];
-    assert_eq!(pairs.len(), orbit_proto::ROLE_CONFLICT_PAIRS.len());
+    // The Hub's role under its other name is no conflict here: adding it renames the role.
+    assert_eq!(pairs.len() + 1, orbit_proto::ROLE_CONFLICT_PAIRS.len());
 
     let mut index = 0usize;
     for (a, b) in pairs {
@@ -1800,6 +1805,78 @@ async fn node_add_refuses_every_conflicting_role_pair_before_creating_node_or_op
             );
         }
     }
+}
+
+/// Adding the Hub's role under its other name renames it: one `role.add`, no `role.remove`, and one row under the new
+/// name. An agent that refuses the name leaves the role as it was, and no other node can take either name.
+#[test]
+fn role_add_renames_the_hub_role_without_removing_it() {
+    use orbit_proto::action;
+    let dir = tempfile::tempdir().unwrap();
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|_, params| {
+        if params["role"] == "gateway" {
+            return Err("unknown role: gateway".into());
+        }
+        Ok(json!({"ok": true}))
+    });
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, agent.clone());
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        for (name, host) in [("control", "10.0.0.41"), ("other", "10.0.0.42")] {
+            db::insert_node(name, host, &[], Utc::now()).await.unwrap();
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            heartbeat(name).await;
+        }
+        db::set_role("control", "gateway", "active", Utc::now())
+            .await
+            .unwrap();
+        let add = async |node: &str, role: &str| {
+            call(
+                &state,
+                Method::POST,
+                &format!("/api/v1/nodes/{node}/roles"),
+                Some(json!({"role": role})),
+            )
+            .await
+        };
+        let held = async || {
+            db::list_roles("control")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.role, r.status))
+                .collect::<Vec<_>>()
+        };
+        let (status, refused) = add("other", "hub").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(
+            refused["error"]["details"]["role"],
+            json!(["Role [hub] is already assigned to node [control]."])
+        );
+
+        let (status, op) = add("control", "hub").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(held().await, [("hub".to_owned(), "active".to_owned())]);
+
+        let (status, op) = add("control", "gateway").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(held().await, [("hub".to_owned(), "active".to_owned())]);
+        let kinds: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .map(|run| run.kind)
+            .filter(|kind| [action::ROLE_ADD, action::ROLE_REMOVE].contains(&kind.as_str()))
+            .collect();
+        assert_eq!(kinds, [action::ROLE_ADD, action::ROLE_ADD]);
+    }));
 }
 
 #[laravel::test(app = crate::app::testing)]

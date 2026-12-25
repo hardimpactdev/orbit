@@ -4722,7 +4722,7 @@ open class OrbitCore: OrbitCoreProtocol, @unchecked Sendable {
         return try! rustCall { uniffi_conn_ffi_fn_clone_orbitcore(self.handle, $0) }
     }
     /**
-     * Creates a new [`OrbitCore`] targeting `gateway_url` (or `https://gateway.orbit` when
+     * Creates a new [`OrbitCore`] targeting `gateway_url` (or `https://hub.orbit` when
      * `None`), backed by `rustls-platform-verifier` for macOS Keychain and iOS trust store roots.
      *
      * # Errors
@@ -32001,7 +32001,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_constructor_conncore_connect() != 19757) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_constructor_orbitcore_new() != 57795) {
+    if (uniffi_conn_ffi_checksum_constructor_orbitcore_new() != 58770) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_constructor_connsession_new() != 1365) {

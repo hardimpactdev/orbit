@@ -23,7 +23,10 @@ use sha2::{Digest, Sha256};
 use super::{ApiError, ApiResult, data};
 use crate::AppState;
 use crate::db::github::{self as gdb, App, Registration};
-use crate::github::{self, Credentials, GitHubError};
+use crate::github::{
+    self, Credentials, GitHubError,
+    user_auth::{LEGACY_OAUTH_CALLBACK_URL, OAUTH_CALLBACK_URL},
+};
 
 mod actions_hints;
 mod deploy_events;
@@ -406,6 +409,18 @@ struct StateQuery {
     code: Option<String>,
 }
 
+/// The OAuth callback URLs the App accepts: at the address it is registered from, and at the Hub's private names, which
+/// `github:oauth:start` sends the browser back to whatever that address is.
+fn callback_urls(r: &Registration) -> Vec<String> {
+    let mut urls = vec![format!("{}/api/v1/github/oauth/callback", r.gateway_url)];
+    for url in [OAUTH_CALLBACK_URL, LEGACY_OAUTH_CALLBACK_URL] {
+        if !urls.iter().any(|known| known == url) {
+            urls.push(url.to_owned());
+        }
+    }
+    urls
+}
+
 /// The App manifest: read access for clones and deployments, write access for task pull requests, a public App other
 /// accounts can install, and the webhook and its subscriptions when the registration names one.
 fn manifest(r: &Registration) -> Value {
@@ -414,7 +429,7 @@ fn manifest(r: &Registration) -> Value {
         "url": app_homepage(r),
         "description": "Lets this Orbit Gateway read repositories for clones and deployments.",
         "redirect_url": format!("{}/api/v1/github/app/callback", r.gateway_url),
-        "callback_urls": [format!("{}/api/v1/github/oauth/callback", r.gateway_url)],
+        "callback_urls": callback_urls(r),
         "public": true,
         "default_permissions": {
             "actions": "read",

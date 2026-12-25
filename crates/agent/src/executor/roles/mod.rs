@@ -904,7 +904,8 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "dns" => dns::install(s),
         // The fleet's broker from the Hub's sealed config, adopted in place when one already runs.
         "nats" => nats::install(s),
-        // The gateway node runs the Gateway from its own bootstrap; the role installs nothing.
+        // The Hub's node runs the Hub from its own bootstrap; its role (`hub`, or `gateway` from an older Hub) installs
+        // nothing.
         _ => return Vec::new(),
     };
     let mut steps = vec![Step::OsRelease {
@@ -1490,10 +1491,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn gateway_installs_nothing() {
+    fn the_hub_role_installs_nothing_under_either_name() {
         let s = settings("orbit");
-        assert!(install("gateway", &s).is_empty());
-        assert!(uninstall("gateway", &[], true, &s).is_empty());
+        for role in [orbit_proto::HUB_ROLE, orbit_proto::LEGACY_HUB_ROLE] {
+            assert!(install(role, &s).is_empty(), "{role}");
+            assert!(uninstall(role, &[], true, &s).is_empty(), "{role}");
+        }
     }
 
     #[test]

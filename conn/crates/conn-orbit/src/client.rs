@@ -135,7 +135,7 @@ impl OrbitTasksClient {
         }
     }
 
-    /// A client for the live Gateway at `https://gateway.orbit`.
+    /// A client for the live Gateway at `https://hub.orbit`.
     pub fn live() -> Result<Self, super::gateway::GatewayError> {
         Ok(Self::new(Arc::new(OrbitGateway::new()?)))
     }

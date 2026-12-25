@@ -187,9 +187,22 @@ impl AssetOrigin {
         Ok(url.into())
     }
 
+    /// Whether `url` is at this origin, or at the same one under the Hub's other private name
+    /// ([`crate::vpn_zone::HUB_NAMES`]): a pin stored before the Hub's name changed is still its own.
+    fn serves(&self, url: &Url) -> bool {
+        if url.origin() == self.0.origin() {
+            return true;
+        }
+        let names = crate::vpn_zone::HUB_NAMES;
+        self.domain().is_some_and(|own| names.contains(&own))
+            && url.domain().is_some_and(|name| names.contains(&name))
+            && url.scheme() == self.0.scheme()
+            && url.port_or_known_default() == self.0.port_or_known_default()
+    }
+
     /// The commit and platform of one of this origin's agent download URLs.
     fn asset<'a>(&self, url: &'a Url) -> Option<(&'a str, Platform)> {
-        if url.origin() != self.0.origin()
+        if !self.serves(url)
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query_pairs().any(|(key, _)| key == "binary")
@@ -227,6 +240,17 @@ impl AssetOrigin {
         }
         let (commit, platform) = self.asset(&parsed)?;
         Some((commit.to_owned(), platform))
+    }
+
+    /// `release` as this origin pins it now: one of its own pins stored under the Hub's other private name gets this
+    /// origin's URL. Any other release stays as it is.
+    #[must_use]
+    pub fn current_pin(&self, release: &Release) -> Release {
+        let mut current = release.clone();
+        if let Some((commit, platform)) = self.pin_target(&release.url) {
+            current.url = self.url(&commit, platform).into();
+        }
+        current
     }
 
     /// Mints a short-lived signed download URL for `pin`.
@@ -688,6 +712,45 @@ mod tests {
             "{}?platform=darwin-arm64",
             base.replace("gateway.orbit", "evil.example")
         )));
+    }
+
+    #[test]
+    fn pins_stay_owned_when_the_hub_changes_between_its_private_names() {
+        let path = format!("/api/v1/gateway/agent-assets/{}/download", commit());
+        for (origin, other) in [
+            ("https://hub.orbit", "https://gateway.orbit"),
+            ("https://gateway.orbit", "https://hub.orbit"),
+            ("https://hub.orbit:8443", "https://gateway.orbit:8443"),
+        ] {
+            let origin = AssetOrigin::parse(origin).unwrap();
+            assert!(origin.owns_pin(&format!("{other}{path}")), "{other}");
+            let stored = AssetOrigin::parse(other).unwrap().pin(
+                &commit(),
+                Platform::DarwinArm64,
+                "b".repeat(64),
+            );
+            assert!(origin.owns_pin(&stored.url), "{other}");
+            assert_eq!(
+                origin.current_pin(&stored),
+                origin.pin(&commit(), Platform::DarwinArm64, "b".repeat(64))
+            );
+        }
+        let hub = AssetOrigin::parse("https://hub.orbit").unwrap();
+        for foreign in [
+            "https://gateway.orbit:8443",
+            "http://gateway.orbit",
+            "https://gateway.example.com",
+            "https://evil.gateway.orbit",
+        ] {
+            assert!(!hub.owns_pin(&format!("{foreign}{path}")), "{foreign}");
+        }
+        let elsewhere = AssetOrigin::parse("https://releases.example.com").unwrap();
+        for name in crate::vpn_zone::HUB_NAMES {
+            assert!(
+                !elsewhere.owns_pin(&format!("https://{name}{path}")),
+                "{name}"
+            );
+        }
     }
 
     #[test]

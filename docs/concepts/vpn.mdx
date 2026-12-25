@@ -45,12 +45,12 @@ The hub answers from its zone:
 
 | Name | Answer |
 | --- | --- |
-| An exact record, such as `gateway.orbit` or an outside-TLD Route domain | Its address. |
+| An exact record, such as `hub.orbit` or an outside-TLD Route domain | Its address. |
 | A suffix, such as a Cluster or Node TLD | Its address, for the suffix itself and every name below it. The most specific suffix wins. |
 | A zone name asked for another type, such as `AAAA` | No records (NODATA). |
 | Any other name | The hub forwards the question to its own upstream resolvers. When none answers, the reply is `SERVFAIL`. |
 
-`gateway.orbit` answers with the Gateway's serving host (`ORBIT_SERVING_NODE`), at `ORBIT_SERVING_ADDRESS` or else that node's WireGuard address, even when it holds no role and runs no agent. No role, Route, imported answer or node name claims it, and without a serving host the zone has no `gateway.orbit`. After a [Hub restore](/guides/restore-a-hub#check-the-restored-hub), check that `gateway.orbit` answers with the new serving host. `reverb.orbit` answers with the node holding the `websocket` role, an active holder before a pending one.
+`hub.orbit` and `gateway.orbit` both answer with the Hub's serving host (`ORBIT_SERVING_NODE`), at `ORBIT_SERVING_ADDRESS` or else that node's WireGuard address, even when it holds no role and runs no agent. That host is separate from the WireGuard hub, the node with the `vpn` role. No role, Route, imported answer or node name claims either name, and without a serving host the zone has neither. After a [Hub restore](/guides/restore-a-hub#check-the-restored-hub), check that `hub.orbit` answers with the new serving host. `reverb.orbit` answers with the node holding the `websocket` role, an active holder before a pending one.
 
 `mailpit.<suffix>` answers with the WireGuard address of the [`mail-dev`](/concepts/nodes-and-roles#roles) node, over any wildcard or imported answer for the suffix, and also when that node belongs to a Cluster.
 

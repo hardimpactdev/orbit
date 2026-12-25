@@ -2683,7 +2683,7 @@ impl OrbitCore {
 
 #[uniffi::export]
 impl OrbitCore {
-    /// Creates a new [`OrbitCore`] targeting `gateway_url` (or `https://gateway.orbit` when
+    /// Creates a new [`OrbitCore`] targeting `gateway_url` (or `https://hub.orbit` when
     /// `None`), backed by `rustls-platform-verifier` for macOS Keychain and iOS trust store roots.
     ///
     /// # Errors
@@ -2702,10 +2702,11 @@ impl OrbitCore {
             None => OrbitGateway::new()?,
         };
         let runtime_handle = crate::shared_runtime()?.handle().clone();
-        // The panel bridge knows the Hub by the Gateway this core targets and the default one.
+        // The panel bridge knows the Hub by the Hub this core targets and the default one under both of its names.
         let hub = conn_orbit::panels::bridge_guard::HubIdentity::resolving(&[
             gateway.base_url().as_str(),
-            conn_orbit::DEFAULT_ORBIT_GATEWAY_URL,
+            conn_orbit::DEFAULT_ORBIT_HUB_URL,
+            conn_orbit::LEGACY_ORBIT_HUB_URL,
         ]);
         let transport: Arc<dyn GatewayTransport> = Arc::new(gateway);
         Ok(Arc::new(Self {

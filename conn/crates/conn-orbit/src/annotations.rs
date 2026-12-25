@@ -420,7 +420,7 @@ mod tests {
         assert!(call.query.is_empty());
         assert_eq!(
             checked_url(call).expect("allowed").as_str(),
-            "https://gateway.orbit/api/v1/annotations/42/reassign"
+            "https://hub.orbit/api/v1/annotations/42/reassign"
         );
         let body: Value = serde_json::from_str(call.body.as_deref().expect("body")).expect("json");
         assert_eq!(

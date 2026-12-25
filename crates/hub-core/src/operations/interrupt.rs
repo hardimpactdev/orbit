@@ -64,8 +64,12 @@ pub async fn release(op: &Operation) -> db::Result<()> {
             db::fail_pending_roles(&op.node, &roles).await?;
         }
         kind::ROLE_ADD => {
-            if let Some(role) = text("role") {
-                fail_role_if(&op.node, role, "pending").await?;
+            if let Some(role) = text("role")
+                && db::get_role(&op.node, role)
+                    .await?
+                    .is_some_and(|r| r.status == "pending")
+            {
+                db::fail_role_add(&op.node, role, now).await?;
             }
         }
         kind::ROLE_REMOVE => {

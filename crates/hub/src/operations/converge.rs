@@ -32,7 +32,9 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use orbit_hub_core::development_mail;
-use orbit_proto::{action, firewall::PolicyMode, is_singleton_role, state::NodeState};
+use orbit_proto::{
+    action, firewall::PolicyMode, is_singleton_role, ownership_name, state::NodeState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -239,14 +241,14 @@ pub async fn run_with_pin(
             if !is_singleton_role(role) {
                 continue;
             }
-            if let Some(holder) = seen_singletons.get(role) {
+            if let Some(holder) = seen_singletons.get(ownership_name(role)) {
                 *entry = Err(JobError::coded(
                     "node.role_conflict",
                     format_args!("Role [{role}] is already assigned to node [{holder}]."),
                 ));
                 break;
             }
-            seen_singletons.insert(role.clone(), target.node.clone());
+            seen_singletons.insert(ownership_name(role).to_owned(), target.node.clone());
         }
     }
     let mut results: Vec<Option<JobResult>> = vec![None; targets.len()];

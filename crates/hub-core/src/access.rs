@@ -60,7 +60,7 @@ fn unicast_address(address: IpAddr) -> Option<IpAddr> {
 pub struct WireGuardNetwork(IpNet);
 
 /// Local reverse-proxy socket addresses (for example `127.0.0.1` when host Caddy terminates TLS
-/// for `https://gateway.orbit`) allowed to supply the true WireGuard peer via `X-Forwarded-For`
+/// for `https://hub.orbit`) allowed to supply the true WireGuard peer via `X-Forwarded-For`
 /// and scheme via `X-Forwarded-Proto`. Empty by default so direct peer calls never trust headers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustedProxies(Vec<IpAddr>);
@@ -139,29 +139,36 @@ pub fn resolve_peer_ip(socket_ip: IpAddr, headers: &axum::http::HeaderMap) -> (I
     TrustedProxies::configured().resolve_peer(socket_ip, headers)
 }
 
-/// The DNS names the Gateway answers to: `localhost`, `gateway.<ORBIT_DOMAIN_SUFFIX>`, the release origin's host and
-/// the names in `ORBIT_HUB_HOSTS` (or `ORBIT_GATEWAY_HOSTS`).
+/// The DNS names the Hub answers to: `localhost`, `hub.<ORBIT_DOMAIN_SUFFIX>`, the older
+/// `gateway.<ORBIT_DOMAIN_SUFFIX>` until every client has moved off it, the private names the zone gives the Hub
+/// whatever the suffix ([`crate::vpn_zone::HUB_NAMES`]), the release origin's host and the names in `ORBIT_HUB_HOSTS`
+/// (or `ORBIT_GATEWAY_HOSTS`).
 ///
 /// A browser sends the name in its address bar as `Host`. A page on another name that DNS rebinding points at the
 /// Gateway's address is same-origin to the browser, so its requests carry that foreign name. An IP literal cannot be
 /// rebound: the page then came from the Gateway's own address.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GatewayHosts(Vec<String>);
+pub struct HubHosts(Vec<String>);
 
-impl Default for GatewayHosts {
+impl Default for HubHosts {
     /// The names of a Gateway with the default domain suffix.
     fn default() -> Self {
         Self::for_suffix("orbit")
     }
 }
 
-impl GatewayHosts {
-    /// `localhost` and the Gateway's private name under `domain_suffix`.
+impl HubHosts {
+    /// `localhost`, the Hub's names under `domain_suffix` and its fixed private names.
     pub fn for_suffix(domain_suffix: &str) -> Self {
-        Self(vec![
+        let suffix = domain_suffix.to_ascii_lowercase();
+        let hosts = Self(vec![
             "localhost".to_owned(),
-            format!("gateway.{}", domain_suffix.to_ascii_lowercase()),
-        ])
+            format!("hub.{suffix}"),
+            format!("gateway.{suffix}"),
+        ]);
+        crate::vpn_zone::HUB_NAMES
+            .into_iter()
+            .fold(hosts, |hosts, name| hosts.with(name))
     }
 
     /// The names for `domain_suffix` and those `ORBIT_HUB_HOSTS` (or `ORBIT_GATEWAY_HOSTS`) adds.
@@ -371,11 +378,14 @@ mod tests {
     }
 
     #[test]
-    fn gateway_hosts_allow_configured_names_and_ip_literals_only() {
-        let hosts = GatewayHosts::for_suffix("Orbit")
+    fn hub_hosts_allow_configured_names_and_ip_literals_only() {
+        let hosts = HubHosts::for_suffix("Orbit")
             .with_names("gw.example.com, Gateway.Example.org.")
             .unwrap();
         for allowed in [
+            "hub.orbit",
+            "HUB.ORBIT:8080",
+            "hub.orbit.",
             "gateway.orbit",
             "GATEWAY.ORBIT:8080",
             "gateway.orbit.",
@@ -391,6 +401,9 @@ mod tests {
         }
         for refused in [
             "attacker.example:8080",
+            "hub.orbit.attacker.example",
+            "nothub.orbit",
+            "evil.hub.orbit",
             "gateway.orbit.attacker.example",
             "notgateway.orbit",
             "evil.gateway.orbit",
@@ -421,13 +434,13 @@ mod tests {
             "a..b",
         ] {
             assert!(
-                GatewayHosts::default().with_names(invalid).is_err(),
+                HubHosts::default().with_names(invalid).is_err(),
                 "{invalid}"
             );
         }
         assert_eq!(
-            GatewayHosts::default().with_names(" , ").unwrap(),
-            GatewayHosts::for_suffix("orbit")
+            HubHosts::default().with_names(" , ").unwrap(),
+            HubHosts::for_suffix("orbit")
         );
     }
 

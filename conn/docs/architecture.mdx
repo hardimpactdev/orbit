@@ -67,7 +67,7 @@ Heavy native runtimes are isolated and loaded only when needed so idle memory st
 
 ### 4. Orbit Hub integration without node credentials
 
-When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches the Hub at `https://gateway.orbit` over WireGuard with plain HTTPS and **no bearer token** (the Hub identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. The Hub issues held sessions into each Factory, and no session bearer reaches logs. Where each client keeps them:
+When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches the Hub at `https://hub.orbit` over WireGuard with plain HTTPS and **no bearer token** (the Hub identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. The Hub issues held sessions into each Factory, and no session bearer reaches logs. Where each client keeps them:
 
 - **Factory** keeps the held sessions it reads for linked environments in memory only.
 - **Commander on Mac** caches them in `orbit-sessions.json` under Application Support (`conn-gpui/`, file mode `0600`) so it reconnects after a relaunch.

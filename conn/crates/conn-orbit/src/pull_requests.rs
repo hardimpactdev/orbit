@@ -128,7 +128,7 @@ impl OrbitPullRequestsClient {
         Self { transport }
     }
 
-    /// A client for the live Gateway at `https://gateway.orbit`.
+    /// A client for the live Gateway at `https://hub.orbit`.
     pub fn live() -> Result<Self, GatewayError> {
         Ok(Self::new(Arc::new(OrbitGateway::new()?)))
     }

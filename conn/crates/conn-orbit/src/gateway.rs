@@ -17,8 +17,11 @@ use std::time::Duration;
 use rustls_platform_verifier::BuilderVerifierExt as _;
 use url::Url;
 
-/// The Gateway every call goes to.
-pub const DEFAULT_ORBIT_GATEWAY_URL: &str = "https://gateway.orbit";
+/// The Hub every call goes to.
+pub const DEFAULT_ORBIT_HUB_URL: &str = "https://hub.orbit";
+/// The Hub's address before [`DEFAULT_ORBIT_HUB_URL`]. The Hub still answers there: hosted panels, older clients and
+/// stored links use it.
+pub const LEGACY_ORBIT_HUB_URL: &str = "https://gateway.orbit";
 /// The settings that name another Hub, in the order they are read.
 pub const HUB_URL_VARS: [&str; 2] = ["ORBIT_HUB_URL", "ORBIT_GATEWAY_URL"];
 const CONN_PREFIX: &str = "/api/v1/conn";
@@ -309,14 +312,14 @@ pub struct OrbitGateway {
 }
 
 impl OrbitGateway {
-    /// Builds the client targeting [`DEFAULT_ORBIT_GATEWAY_URL`]. Redirects are off, so no answer
+    /// Builds the client targeting [`DEFAULT_ORBIT_HUB_URL`]. Redirects are off, so no answer
     /// can lead a call off the allowlist.
     ///
     /// # Errors
     /// Returns [`GatewayError::Network`] if the platform TLS verifier or HTTP client fails to
     /// initialize.
     pub fn new() -> Result<Self, GatewayError> {
-        Self::with_base_url(DEFAULT_ORBIT_GATEWAY_URL)
+        Self::with_base_url(DEFAULT_ORBIT_HUB_URL)
     }
 
     /// Builds the client targeting a custom Orbit Gateway origin (`http://` or `https://`).
@@ -346,10 +349,10 @@ impl OrbitGateway {
     #[must_use]
     pub fn hub_identity(&self) -> Option<String> {
         let key = self.hub.get()?;
-        Some(format!(
-            "{}#fleet-ca={key}",
-            self.base_url.as_str().trim_end_matches('/')
-        ))
+        let origin = self.base_url.as_str().trim_end_matches('/');
+        Some(crate::hub_identity::current_scope(&format!(
+            "{origin}#fleet-ca={key}"
+        )))
     }
 
     /// Normalized base origin this Gateway client targets.
@@ -456,7 +459,7 @@ fn parse_gateway_base_url(raw: &str) -> Result<Url, GatewayError> {
     Ok(parsed)
 }
 
-/// Validates the whole request against [`DEFAULT_ORBIT_GATEWAY_URL`] and returns its URL.
+/// Validates the whole request against [`DEFAULT_ORBIT_HUB_URL`] and returns its URL.
 pub fn checked_url(request: &GatewayRequest) -> Result<Url, GatewayError> {
     let base = gateway_base().ok_or(GatewayError::PathNotAllowed)?;
     checked_url_with_base(&base, request)
@@ -624,7 +627,7 @@ pub fn has_unsafe_segment(path: &str) -> bool {
 }
 
 /// The origin of the Hub this process's environment names ([`HUB_URL_VARS`]); `None` means
-/// [`DEFAULT_ORBIT_GATEWAY_URL`]. A page can't read the environment, so the panel host passes this
+/// [`DEFAULT_ORBIT_HUB_URL`]. A page can't read the environment, so the panel host passes this
 /// on with the bridge.
 #[must_use]
 pub fn configured_hub_origin() -> Option<String> {
@@ -641,7 +644,7 @@ pub fn hub_origin_from(read: impl Fn(&str) -> Option<String>) -> Option<String> 
 }
 
 fn gateway_base() -> Option<Url> {
-    Url::parse(DEFAULT_ORBIT_GATEWAY_URL).ok()
+    Url::parse(DEFAULT_ORBIT_HUB_URL).ok()
 }
 
 /// The Gateway URL for a Conn path, or `None` when the path would leave `/api/v1/conn`.
@@ -1107,7 +1110,7 @@ mod tests {
     #[test]
     fn a_network_error_keeps_its_tls_cause() {
         let error = Layer(
-            "error sending request for url (https://gateway.orbit/api/v1/conn/me)",
+            "error sending request for url (https://hub.orbit/api/v1/conn/me)",
             Some(Box::new(Layer(
                 "client error (Connect)",
                 Some(Box::new(Layer(
@@ -1118,7 +1121,7 @@ mod tests {
         );
         assert_eq!(
             error_chain(&error),
-            "error sending request for url (https://gateway.orbit/api/v1/conn/me): client error \
+            "error sending request for url (https://hub.orbit/api/v1/conn/me): client error \
              (Connect): invalid peer certificate: UnknownIssuer"
         );
     }
@@ -1331,7 +1334,7 @@ mod tests {
             r#"{"project_id":7,"title":"T","brief":"B","start":true}"#,
         ] {
             let url = checked_url(&create().with_body(body)).expect("allowed");
-            assert_eq!(url.as_str(), "https://gateway.orbit/api/v1/tasks");
+            assert_eq!(url.as_str(), "https://hub.orbit/api/v1/tasks");
         }
         let refused = Err(GatewayError::InvalidRequest(
             TASK_CREATE_BODY_REQUIRED.to_owned(),
@@ -1371,7 +1374,7 @@ mod tests {
             checked_url(&reassign("/annotations/42/reassign").with_body(body)).expect("allowed");
         assert_eq!(
             url.as_str(),
-            "https://gateway.orbit/api/v1/annotations/42/reassign"
+            "https://hub.orbit/api/v1/annotations/42/reassign"
         );
         assert!(checked_url(&reassign("/annotations/42/reassign").with_body("{}")).is_ok());
         let refused = Err(GatewayError::InvalidRequest(
@@ -1608,13 +1611,13 @@ mod tests {
         assert_eq!(wake, GatewayRequest::post("/instances/42/wake").at_root());
         assert_eq!(
             checked_url(&wake).expect("allowed").as_str(),
-            "https://gateway.orbit/api/v1/instances/42/wake"
+            "https://hub.orbit/api/v1/instances/42/wake"
         );
         let me = contract_request(&conn_me::OPERATION, &[]).expect("me");
         assert_eq!(me, GatewayRequest::get("/me"));
         assert_eq!(
             checked_url(&me).expect("allowed").as_str(),
-            "https://gateway.orbit/api/v1/conn/me"
+            "https://hub.orbit/api/v1/conn/me"
         );
         let session = contract_request(&conn_environment_session::OPERATION, &["d0b0-1"]);
         assert_eq!(

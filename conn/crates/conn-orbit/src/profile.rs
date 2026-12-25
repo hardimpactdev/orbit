@@ -1,7 +1,7 @@
 //! Orbit Gateway profile, workspace, appearance, and desktop settings sync.
 //!
 //! Port of Conn's `packages/client-runtime/src/orbitGateway/{client,profileDocument,sectionMerge,
-//! workspaceMerge,profileSync}.ts` against `https://gateway.orbit/api/v1/conn`:
+//! workspaceMerge,profileSync}.ts` against `https://hub.orbit/api/v1/conn`:
 //! - `GET /me` — current Orbit Node and bound profile
 //! - `GET /profiles` / `POST /profiles` / `PUT /me/profile` — list, create, bind profile
 //! - `GET /profiles/{id}/settings` — workspaces + `appearance` + `devices.desktop` + section metas
@@ -901,7 +901,7 @@ impl OrbitProfileClient {
         self.transport.hub_identity()
     }
 
-    /// Live client targeting `https://gateway.orbit` with macOS system keychain roots.
+    /// Live client targeting `https://hub.orbit` with macOS system keychain roots.
     pub fn live() -> Result<Self, super::gateway::GatewayError> {
         Ok(Self::new(Arc::new(OrbitGateway::new()?)))
     }
@@ -2123,7 +2123,7 @@ mod tests {
             &self,
             request: GatewayRequest,
         ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
-            let base = url::Url::parse("https://gateway.orbit").unwrap();
+            let base = url::Url::parse("https://hub.orbit").unwrap();
             assert!(
                 crate::gateway::is_allowed_conn_method(&request),
                 "{request:?}"
@@ -2197,17 +2197,17 @@ mod tests {
             [
                 (
                     GatewayMethod::Get,
-                    "https://gateway.orbit/api/v1/conn/me".to_owned(),
+                    "https://hub.orbit/api/v1/conn/me".to_owned(),
                     None
                 ),
                 (
                     GatewayMethod::Put,
-                    "https://gateway.orbit/api/v1/conn/me/profile".to_owned(),
+                    "https://hub.orbit/api/v1/conn/me/profile".to_owned(),
                     Some(r#"{"profile_id":1}"#.to_owned()),
                 ),
                 (
                     GatewayMethod::Get,
-                    "https://gateway.orbit/api/v1/conn/me".to_owned(),
+                    "https://hub.orbit/api/v1/conn/me".to_owned(),
                     None
                 ),
             ]
@@ -2423,7 +2423,7 @@ mod tests {
                 .as_deref()
                 .map(|body| serde_json::from_str(body).unwrap())
         };
-        let base = "https://gateway.orbit/api/v1/conn";
+        let base = "https://hub.orbit/api/v1/conn";
         let calls: Vec<(GatewayMethod, &str)> = sent
             .iter()
             .map(|(method, url, _)| (*method, url.as_str()))

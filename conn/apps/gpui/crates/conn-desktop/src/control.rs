@@ -53,6 +53,9 @@ pub enum DeepLink {
 /// scheme is `conn`, `conn-dev`, `orbit` or `orbit-dev`, the project is a slug or a positive
 /// numeric id (`^[A-Za-z0-9_-]{1,63}$`) and the entry a positive integer.
 ///
+/// The Hub's own URL of a document names it too ([`conn_orbit::document_of_url`]): stored messages
+/// hold `https://gateway.orbit/api/v1/projects/<project>/documents/<entry>/content`.
+///
 /// Only the exact host `document` counts, so the app's own `conn://document-start` and
 /// `conn://annotations` labels never read as one. A query or fragment is ignored for now, so a
 /// later `?version=` or `#L10` still opens the document.
@@ -73,6 +76,27 @@ const MAX_DOCUMENT_PROJECT_LEN: usize = 63;
 #[must_use]
 pub fn parse_document_link(raw: &str) -> Option<DocumentLink> {
     let raw = raw.trim();
+    if raw.chars().any(is_thread_link_terminator) {
+        return None;
+    }
+    let (project, entry) = scheme_document(raw).or_else(|| conn_orbit::document_of_url(raw))?;
+    let project_ok = (1..=MAX_DOCUMENT_PROJECT_LEN).contains(&project.len())
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    let digits = entry.as_bytes();
+    let entry_ok = !digits.is_empty() && digits[0] != b'0' && digits.iter().all(u8::is_ascii_digit);
+    if !project_ok || !entry_ok {
+        return None;
+    }
+    Some(DocumentLink {
+        project,
+        entry: entry.parse().ok()?,
+    })
+}
+
+/// The two path segments of a `<scheme>://document/<project>/<entry>` link.
+fn scheme_document(raw: &str) -> Option<(String, String)> {
     let (scheme, rest) = raw.split_once("://")?;
     if !LINK_SCHEMES
         .iter()
@@ -84,40 +108,26 @@ pub fn parse_document_link(raw: &str) -> Option<DocumentLink> {
     if !head.eq_ignore_ascii_case(DOCUMENT_HOST) {
         return None;
     }
-    let rest = &rest[DOCUMENT_HOST.len()..];
-    if rest.chars().any(is_thread_link_terminator) {
-        return None;
-    }
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let path = rest[DOCUMENT_HOST.len()..].split(['?', '#']).next()?;
     let path = path.strip_suffix('/').unwrap_or(path);
     let (project, entry) = path.split_once('/')?;
-    let project_ok = (1..=MAX_DOCUMENT_PROJECT_LEN).contains(&project.len())
-        && project
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-    let digits = entry.as_bytes();
-    let entry_ok = !digits.is_empty() && digits[0] != b'0' && digits.iter().all(u8::is_ascii_digit);
-    if !project_ok || !entry_ok {
-        return None;
-    }
-    Some(DocumentLink {
-        project: project.to_owned(),
-        entry: entry.parse().ok()?,
-    })
+    Some((project.to_owned(), entry.to_owned()))
 }
 
 /// Whether `text` at `at` starts a document link scheme (`conn://document/`, `conn-dev://…`,
-/// `orbit://…`, `orbit-dev://…`), case-insensitively. Prose scanners use it to find bare links.
+/// `orbit://…`, `orbit-dev://…`) or a Hub Project URL, case-insensitively. Prose scanners use it to
+/// find bare links.
 #[must_use]
 pub fn starts_document_link(text: &str) -> bool {
-    LINK_SCHEMES.iter().any(|scheme| {
-        let prefix_len = scheme.len() + 3 + DOCUMENT_HOST.len();
-        text.get(..prefix_len).is_some_and(|head| {
-            head.get(..scheme.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
-                && head[scheme.len()..].eq_ignore_ascii_case(&format!("://{DOCUMENT_HOST}"))
+    conn_orbit::starts_document_url(text)
+        || LINK_SCHEMES.iter().any(|scheme| {
+            let prefix_len = scheme.len() + 3 + DOCUMENT_HOST.len();
+            text.get(..prefix_len).is_some_and(|head| {
+                head.get(..scheme.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+                    && head[scheme.len()..].eq_ignore_ascii_case(&format!("://{DOCUMENT_HOST}"))
+            })
         })
-    })
 }
 
 /// A thread a link names: `conn://thread/<environmentId>/<threadId>` (also `conn-dev://`, and
@@ -223,13 +233,16 @@ pub fn copied_thread_link(environment_id: &str, thread_id: &str) -> String {
 
 /// What "Copy Link" writes for a link in a message: a thread in Conn's own scheme, a document or a
 /// task in Orbit's, each in its development form in a development build. The rest of the link, and
-/// any other link, stays as written.
+/// any other link, a document's Hub URL included, stays as written.
 #[must_use]
 pub fn copied_link(link: &str) -> String {
     copied_link_in(link, COPIES_DEVELOPMENT_LINKS.load(Ordering::Relaxed))
 }
 
 fn copied_link_in(link: &str, development: bool) -> String {
+    if !is_conn_scheme(link) {
+        return link.to_owned();
+    }
     let orbit_object = match parse_deep_link(link) {
         Some(DeepLink::Document(_) | DeepLink::Task(_)) => true,
         Some(DeepLink::Thread { .. }) => false,
@@ -915,7 +928,10 @@ mod tests {
             "conn://document/orbit/3 41",
             "see conn://document/orbit/341",
             "https://document/orbit/341",
-            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://gateway.orbit/api/v1/projects/orbit/documents/341/download",
+            "https://gateway.orbit/api/v1/projects/orbit/documents/0/content",
+            "https://gateway.orbit/api/v1/projects/or.bit/documents/341/content",
+            "https://gateway.example/api/v1/projects/orbit/documents/341/content",
             "orbit://task/42",
         ] {
             assert_eq!(parse_document_link(raw), None, "{raw}");
@@ -936,6 +952,25 @@ mod tests {
             parse_deep_link("conn://thread/env-1/thr-9"),
             Some(DeepLink::Thread { .. })
         ));
+    }
+
+    #[test]
+    fn a_stored_hub_document_url_opens_the_document_and_copies_as_written() {
+        for url in [
+            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
+        ] {
+            assert_eq!(parse_document_link(url), doc("orbit", 341), "{url}");
+            assert!(
+                matches!(parse_deep_link(url), Some(DeepLink::Document(_))),
+                "{url}"
+            );
+            assert!(starts_document_link(url), "{url}");
+            for development in [false, true] {
+                assert_eq!(copied_link_in(url, development), url);
+            }
+        }
+        assert!(!starts_document_link("https://gateway.orbit/api/v1/nodes"));
     }
 
     #[test]

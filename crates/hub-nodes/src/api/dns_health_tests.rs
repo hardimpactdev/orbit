@@ -16,12 +16,12 @@ fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// A private probe of `gateway.orbit` through the peer's split DNS link.
+/// A private probe of `hub.orbit` through the peer's split DNS link.
 fn private(outcome: &str, addresses: Option<&[&str]>, at: DateTime<Utc>) -> Value {
     json!({
         "source": "peer_link",
         "resolver": "10.44.0.2:53",
-        "name": "gateway.orbit",
+        "name": "hub.orbit",
         "outcome": outcome,
         "addresses": addresses,
         "observed_at": stamp(at),
@@ -51,7 +51,7 @@ fn report(broker: &str, dns_resolution: Value, at: DateTime<Utc>) -> NodeState {
     .unwrap()
 }
 
-/// An online managed node and the serving host whose address `gateway.orbit` answers.
+/// An online managed node and the serving host whose address `hub.orbit` answers.
 async fn online(app: &Application) -> TestState {
     record_serving().await;
     let state = state(app).await;
@@ -250,7 +250,7 @@ async fn dns_health_expired_evidence_reports_unknown(app: Application) {
 
     // A probe that found no resolver sent no query: unknown, never failing.
     let dns = json!({
-        "private": {"name": "gateway.orbit", "observed_at": stamp(now)},
+        "private": {"name": "hub.orbit", "observed_at": stamp(now)},
         "public": {"name": "example.com", "observed_at": stamp(now)},
     });
     state.node_states.record(report("connected", dns, now), now);
@@ -301,7 +301,7 @@ async fn dns_health_private_route_transition_mismatch_is_not_verified(app: Appli
     assert_eq!(route["verified"], false);
     assert_eq!(route["observed"], json!([previous]));
     assert_eq!(route["intended"], serving);
-    assert_eq!(route["name"], "gateway.orbit");
+    assert_eq!(route["name"], "hub.orbit");
 
     // Both destinations at once is still no verified route.
     assert!(
@@ -327,4 +327,19 @@ async fn dns_health_private_route_transition_mismatch_is_not_verified(app: Appli
         probe.as_mut().unwrap().observed_at = Some(stamp(later));
     }
     assert!(!state.node_states.record(again, later));
+
+    // An agent from before the Hub's name changed asks `gateway.orbit`: the same route, just as verified.
+    let mut older = with(&[serving.as_str()]);
+    older
+        .dns_resolution
+        .as_mut()
+        .unwrap()
+        .private
+        .as_mut()
+        .unwrap()
+        .name = Some("gateway.orbit".into());
+    state.node_states.record(older, now);
+    let route = read(&state).await["private_route"].clone();
+    assert_eq!(read_of(&route), ("ok", &Value::Null));
+    assert_eq!(route["name"], "gateway.orbit");
 }

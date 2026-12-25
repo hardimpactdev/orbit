@@ -223,8 +223,16 @@ pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
 /// gates newer orders on these, never on a version.
 pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY];
 
+/// The role of the Hub's own node.
+pub const HUB_ROLE: &str = "hub";
+
+/// The name [`HUB_ROLE`] had before. Both names mean the one role: a Hub or an agent of either release accepts both
+/// until every fleet has moved to [`HUB_ROLE`], and a node holds the role under one of them.
+pub const LEGACY_HUB_ROLE: &str = "gateway";
+
 pub const ROLES: &[&str] = &[
-    "gateway",
+    HUB_ROLE,
+    LEGACY_HUB_ROLE,
     "app-dev",
     "app-prod",
     "database",
@@ -241,8 +249,37 @@ pub fn is_role(role: &str) -> bool {
     ROLES.contains(&role)
 }
 
-/// Unordered role pairs that cannot share a node, ported from Orbit's `RoleRegistry`.
+/// Whether `role` is the Hub's role, under either of its names.
+#[must_use]
+pub fn is_hub_role(role: &str) -> bool {
+    other_hub_role_name(role).is_some()
+}
+
+/// The other name of the Hub's role, when `role` is one of the two ([`HUB_ROLE`], [`LEGACY_HUB_ROLE`]).
+#[must_use]
+pub fn other_hub_role_name(role: &str) -> Option<&'static str> {
+    match role {
+        HUB_ROLE => Some(LEGACY_HUB_ROLE),
+        LEGACY_HUB_ROLE => Some(HUB_ROLE),
+        _ => None,
+    }
+}
+
+/// The one name `role` is owned under: [`HUB_ROLE`] for the Hub's role under either name, else `role` itself. Compare
+/// singleton owners by it; an order or a message keeps the name the role is recorded under.
+#[must_use]
+pub fn ownership_name(role: &str) -> &str {
+    if is_hub_role(role) { HUB_ROLE } else { role }
+}
+
+/// Unordered role pairs that cannot share a node, ported from Orbit's `RoleRegistry`. The two names of the Hub's role
+/// are such a pair too: a node holds it under one name.
 pub const ROLE_CONFLICT_PAIRS: &[(&str, &str)] = &[
+    (HUB_ROLE, LEGACY_HUB_ROLE),
+    ("hub", "app-dev"),
+    ("hub", "app-prod"),
+    ("hub", "database"),
+    ("hub", "ingress"),
     ("gateway", "app-dev"),
     ("gateway", "app-prod"),
     ("gateway", "database"),
@@ -266,8 +303,16 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
 /// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
 /// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker. `dns` owns the fleet's one private DNS
 /// server (`orbit-dns`), which sits next to the `vpn` hub. `mail-dev` runs the fleet's one Mailpit, where every
-/// development Instance's mail goes.
-pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "dns", "websocket", "mail-dev", "nats"];
+/// development Instance's mail goes. The Hub's role is one singleton under both of its names.
+pub const SINGLETON_ROLES: &[&str] = &[
+    HUB_ROLE,
+    LEGACY_HUB_ROLE,
+    "vpn",
+    "dns",
+    "websocket",
+    "mail-dev",
+    "nats",
+];
 
 /// Whether `role` is a fleet-wide singleton role.
 #[must_use]
@@ -1751,9 +1796,30 @@ mod tests {
             ("ingress", "vpn"),
             ("dns", "vpn"),
             ("dns", "gateway"),
+            ("hub", "vpn"),
+            ("hub", "websocket"),
+            ("hub", "dns"),
+            ("hub", "nats"),
         ] {
             assert!(!roles_conflict(a, b), "unexpected conflict for ({a}, {b})");
             assert!(!roles_conflict(b, a), "unexpected conflict for ({b}, {a})");
+        }
+    }
+
+    #[test]
+    fn the_hub_role_has_two_names_with_the_same_rules() {
+        assert_eq!(other_hub_role_name("hub"), Some("gateway"));
+        assert_eq!(other_hub_role_name("gateway"), Some("hub"));
+        assert!(roles_conflict("hub", "gateway"));
+        assert_eq!(ownership_name("gateway"), ownership_name("hub"));
+        assert_eq!(ownership_name("vpn"), "vpn");
+        for &role in ROLES.iter().filter(|role| !is_hub_role(role)) {
+            assert_eq!(other_hub_role_name(role), None, "{role}");
+            assert_eq!(
+                roles_conflict("hub", role),
+                roles_conflict("gateway", role),
+                "{role}"
+            );
         }
     }
 
@@ -1763,7 +1829,15 @@ mod tests {
             assert!(is_role(role), "unknown role {role} in SINGLETON_ROLES");
             assert!(is_singleton_role(role));
         }
-        for role in ["gateway", "vpn", "dns", "websocket", "mail-dev", "nats"] {
+        for role in [
+            "hub",
+            "gateway",
+            "vpn",
+            "dns",
+            "websocket",
+            "mail-dev",
+            "nats",
+        ] {
             assert!(is_singleton_role(role), "{role} should be singleton");
         }
         for role in ["app-dev", "app-prod", "database", "ingress", "unknown"] {
@@ -1782,6 +1856,7 @@ mod tests {
         assert!(!is_mutable_role("nats"));
         assert!(!is_mutable_role("unknown"));
         for role in [
+            "hub",
             "gateway",
             "app-dev",
             "app-prod",

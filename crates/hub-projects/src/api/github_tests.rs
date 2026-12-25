@@ -135,6 +135,14 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
     )
     .unwrap();
     assert_eq!(
+        manifest["callback_urls"],
+        json!([
+            "https://gw.example/api/v1/github/oauth/callback",
+            "https://hub.orbit/api/v1/github/oauth/callback",
+            "https://gateway.orbit/api/v1/github/oauth/callback"
+        ])
+    );
+    assert_eq!(
         manifest["hook_attributes"],
         json!({"url": "https://hooks.example/api/v1/github/webhook", "active": true})
     );

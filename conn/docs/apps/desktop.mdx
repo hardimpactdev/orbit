@@ -114,7 +114,7 @@ Safety checks that hold for every bridged panel:
 - The allowed Conn calls are one fixed list, and `orchestration.dispatchCommand` runs only the pull request link, unlink and watch commands. Requests are parsed as their types and are size-limited. Host action URLs must be clean `http` or `https` URLs, and prompts and task agent ids are validated.
 - MCP actions run only in the owner and project the host bound the panel to (environment, thread, project), whatever its panel id, in the foreground and when parked in a background thread. Settings edits need a visible panel, and answers never carry saved secret values. When an edit gives a saved server another destination (another address or transport for a remote server, another command or folder for a local one), its saved header and environment values are dropped and must be entered again, so a page can never point saved credentials at a destination it chose.
 - A panel that holds the bridge runs no agent scripts on its desktop tabs.
-- **No host/TLD allowlist on `/api/send`:** When a relayed request targets host `gateway.orbit`, `WebBridge` strips caller routing headers (`Host`, `:authority`, `Origin`, `Referer`, `Forwarded`, `X-Forwarded-*`) and does not follow redirects.
+- **No host/TLD allowlist on `/api/send`:** When a relayed request targets the Hub (`hub.orbit` or the older `gateway.orbit`), `WebBridge` strips caller routing headers (`Host`, `:authority`, `Origin`, `Referer`, `Forwarded`, `X-Forwarded-*`) and does not follow redirects.
 
 Still tied to one packaged panel: saved API requests and the Laravel toolbar feed (the API Client), the Commander Nodes relay (the Orbit panel) and the legacy MCP server recovery banner (the MCP Client).
 

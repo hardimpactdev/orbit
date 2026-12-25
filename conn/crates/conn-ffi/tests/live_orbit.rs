@@ -1,4 +1,4 @@
-//! Read-only live smoke test against the Orbit Gateway (`https://gateway.orbit`).
+//! Read-only live smoke test against the Orbit Gateway (`https://hub.orbit`).
 //!
 //! Strictly read-only (`me`, `fleet`, `primary_agent`, `projects`, `tasks_board`) — never mints
 //! pairings, starts threads, or mutates Gateway state. Gated behind `CONN_FFI_LIVE_ORBIT=1` and

@@ -13,8 +13,9 @@ sequenceDiagram
   C->>G: GitHub redirect with code & state<br/>GET /api/v1/github/oauth/callback
   Note over G: Verify WireGuard node & atomic single-use state<br/>400 · 403 · no-store
   G->>D: Atomically take state by SHA-256(state) and verify caller node + profile
-  D-->>G: PKCE verifier & profile_id
+  D-->>G: PKCE verifier, profile_id & callback URL
   G->>GH: Exchange authorization code + PKCE verifier for user token
+  %%> - sends the callback URL the flow started with, at `hub.orbit` or `gateway.orbit`: GitHub refuses any other
   GH-->>G: ghu_ access token + ghr_ refresh token
   G->>GH: Read /user identity (login, id, avatar_url)
   GH-->>G: GitHub viewer identity

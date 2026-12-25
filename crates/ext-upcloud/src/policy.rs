@@ -822,7 +822,7 @@ pub(super) async fn observe(
     let state = laravel::resolve::<AppState>().await.map_err(storage)?;
     // The serving Gateway may be an agentless record without any roles. The
     // configured VPN hub can also outlive its role during a transition.
-    let control = |role: &str| matches!(role, "vpn" | "gateway");
+    let control = |role: &str| role == "vpn" || orbit_proto::is_hub_role(role);
     let unsupported = || {
         Refusal::conflict(
             "upcloud.unsupported",

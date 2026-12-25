@@ -301,7 +301,7 @@ const OLD_PEER_LINKS: &str = r#"{
 }
 "#;
 
-/// The Gateway address an older `environment link-orbit` saved (`orbit_link.rs`).
+/// The Gateway address an older `environment link-orbit` saved. Nothing reads it now.
 const OLD_GATEWAY_FILE: &str = "https://127.0.0.1:1\n";
 
 const RETIRED: [&str; 3] = ["pairingUrl", "/pair#token", "link-orbit"];

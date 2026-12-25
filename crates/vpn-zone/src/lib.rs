@@ -3,7 +3,7 @@
 //! `CatalogPrivateDnsAnswerSelector`, `WireGuardDnsRequesterResolver`, `ClusterRouterDnsSelection` overrides; the
 //! shape `DnsmasqPrivateDnsManager` writes to `catalog.json`), with the answer rules of `docs/reference/private-dns.md`.
 //!
-//! - `records`: exact names (Route domains, `gateway.orbit` and the other platform names).
+//! - `records`: exact names (Route domains, `hub.orbit`, the older `gateway.orbit` and the other platform names).
 //! - `suffixes`: Cluster and Node TLDs; a suffix answers itself and every name below it.
 //! - `requesters`: `WireGuard` source address → node; `overrides`: per node, a name or suffix with another address. This
 //!   is the split horizon that gives a Cluster's members its Router's LAN address.

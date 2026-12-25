@@ -286,6 +286,7 @@ fn add_with(
     let mail = parse_mail_target(params)?;
     let provider_clis = parse_provider_clis(params)?;
     let _lock = lock(&ctx.roles)?;
+    adopt_name(&ctx.roles, role)?;
     let s = resolve_settings(&ctx.roles, requested)?
         .with_runtimes(runtimes)?
         .with_pki(pki)?
@@ -374,6 +375,29 @@ pub fn apply(
     Ok(report)
 }
 
+/// Moves the record of the Hub's role to `role`, the name the Hub's order uses, when the node holds it under the other
+/// one ([`orbit_proto::other_hub_role_name`]). The record keeps its digest: both names install the same steps, so a
+/// rename in either direction runs none, uninstalls nothing and restarts nothing. Any other role is left alone. The
+/// caller holds the role lock.
+pub(crate) fn adopt_name(s: &Settings, role: &str) -> Result<(), String> {
+    let Some(former) = orbit_proto::other_hub_role_name(role) else {
+        return Ok(());
+    };
+    let marks = s.role_marks();
+    let (from, to) = (format!("{marks}/{former}"), format!("{marks}/{role}"));
+    let moved = if Path::new(&to).exists() {
+        fs::remove_file(&from)
+    } else {
+        fs::rename(&from, &to)
+    };
+    match moved {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("rename role {former} to {role}: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The plan digest of the role's last successful apply, if its mark holds one.
 pub fn applied(s: &Settings, role: &str) -> Option<String> {
     read_mark(s, role).filter(|mark| !mark.is_empty() && mark != REMOVING)
@@ -412,6 +436,9 @@ fn write_mark(mark: &str, digest: &str) -> Result<(), String> {
 
 /// Params `{"role": ..., "purge": bool}`. Stops and removes what the role installed. Data a
 /// role keeps (the PostgreSQL volume and password) goes only with `purge: true`.
+///
+/// The Hub's role goes under whichever name the node recorded it ([`adopt_name`]): a rename the Hub did not see finish
+/// leaves the node the other name, and the Hub never sends this order for a rename.
 pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
     let ports = super::firewall::parse_ports(params)?;
@@ -421,6 +448,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
         _ => return Err("params.purge must be a boolean".into()),
     };
     let _lock = lock(&ctx.roles)?;
+    adopt_name(&ctx.roles, role)?;
     let s = &ctx.roles.effective();
     let remaining = installed_roles(&s.role_marks())
         .into_iter()

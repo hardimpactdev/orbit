@@ -30976,6 +30976,7 @@
       "RoleName": {
         "type": "string",
         "enum": [
+          "hub",
           "gateway",
           "app-dev",
           "app-prod",
@@ -30987,7 +30988,7 @@
           "ingress",
           "nats"
         ],
-        "description": "Role assigned to a node."
+        "description": "Role assigned to a node. `hub` and `gateway` name one role, held under one name at a time."
       },
       "GatewayNodeCounts": {
         "type": "object",
@@ -32257,7 +32258,7 @@
         "properties": {
           "private": {
             "$ref": "#/components/schemas/DnsProbeHealth",
-            "description": "`gateway.orbit` asked of the Node's private resolver."
+            "description": "`hub.orbit` asked of the Node's private resolver."
           },
           "public": {
             "$ref": "#/components/schemas/DnsProbeHealth",
@@ -32460,7 +32461,7 @@
           },
           "name": {
             "type": "string",
-            "description": "The private name the route is read for, `gateway.orbit`."
+            "description": "The private name the route is read for: `hub.orbit`, or `gateway.orbit` when that is the one the agent asked. The Hub's zone answers both alike."
           },
           "resolver": {
             "type": [
@@ -32491,7 +32492,7 @@
             "description": "Whether the online node's latest probe shows the intended destination and nothing else. True exactly when `status` is `ok`."
           }
         },
-        "description": "The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read from the online node's latest private DNS probe; never claimed verified without live evidence of the intended destination alone."
+        "description": "The private destination the Node's resolver gives `hub.orbit`, compared with the one the Hub intends. Read from the online node's latest private DNS probe; never claimed verified without live evidence of the intended destination alone."
       },
       "Node": {
         "type": "object",

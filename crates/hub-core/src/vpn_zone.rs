@@ -1,8 +1,9 @@
 //! The complete private DNS zone built from Gateway records.
 //!
 //! Explicit Routes take precedence over a parent Cluster suffix. Platform names take precedence over other records.
-//! `gateway.orbit` is reserved for the Gateway's serving host (`ORBIT_SERVING_NODE`): no role, Route, import or node
-//! name can claim it.
+//! `hub.orbit`, and `gateway.orbit` until every fleet has moved to it, are reserved for the Hub's serving host
+//! (`ORBIT_SERVING_NODE`): no role, Route, import or node name can claim them. That host is not the WireGuard VPN hub,
+//! the holder of the `vpn` role.
 //! The zone omits records and overrides already covered by the same answer from the most specific suffix.
 
 use std::collections::BTreeSet;
@@ -83,7 +84,7 @@ pub struct Imported {
     pub requester: String,
 }
 
-/// The Gateway's serving host (`ORBIT_SERVING_NODE`), the only answer for [`GATEWAY_NAME`].
+/// The Gateway's serving host (`ORBIT_SERVING_NODE`), the only answer for [`HUB_NAMES`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Serving {
     pub node: String,
@@ -109,14 +110,20 @@ pub struct Facts {
     pub direct: Vec<DirectAnswer>,
     pub clustered_nodes: BTreeSet<String>,
     pub imported: Vec<Imported>,
-    /// The serving host. Without one the zone has no [`GATEWAY_NAME`].
+    /// The serving host. Without one the zone has none of [`HUB_NAMES`].
     pub serving: Option<Serving>,
 }
 
-/// The Gateway's private name (Orbit's `ReservedPrivateHostname`), answered only by the serving host.
-pub const GATEWAY_NAME: &str = "gateway.orbit";
+/// The Hub's private name, answered only by the serving host.
+pub const HUB_NAME: &str = "hub.orbit";
 
-/// The address the zone answers [`GATEWAY_NAME`] with, for every requester alike: the serving host's configured
+/// The Hub's private name before [`HUB_NAME`]. Older agents, clients and stored links still use it.
+pub const LEGACY_HUB_NAME: &str = "gateway.orbit";
+
+/// Every private name of the Hub. The zone answers all of them alike.
+pub const HUB_NAMES: [&str; 2] = [HUB_NAME, LEGACY_HUB_NAME];
+
+/// The address the zone answers [`HUB_NAMES`] with, for every requester alike: the serving host's configured
 /// address, else its own VPN address from `address_of`. `None` without a serving host or an address.
 pub fn gateway_answer(
     serving: Option<&Serving>,
@@ -315,13 +322,16 @@ pub fn build(facts: &Facts) -> Zone {
             zone.records.insert(name, address);
         }
     }
-    // Only the serving host answers the Gateway's name, even without a role or an agent.
-    zone.records.remove(GATEWAY_NAME);
-    for answers in zone.overrides.values_mut() {
-        answers.remove(GATEWAY_NAME);
-    }
-    if let Some(a) = gateway_answer(facts.serving.as_ref(), address_of) {
-        zone.records.insert(GATEWAY_NAME.into(), a);
+    // Only the serving host answers the Hub's names, even without a role or an agent.
+    let hub = gateway_answer(facts.serving.as_ref(), address_of);
+    for name in HUB_NAMES {
+        zone.records.remove(name);
+        for answers in zone.overrides.values_mut() {
+            answers.remove(name);
+        }
+        if let Some(address) = hub {
+            zone.records.insert(name.into(), address);
+        }
     }
 
     // The agent refuses an override for a node it cannot recognise.
@@ -681,6 +691,43 @@ mod tests {
         assert!(!build(&f).records.contains_key("gateway.orbit"));
     }
 
+    /// Both names of the Hub answer its serving host for every requester, whatever node, Route or import claims either:
+    /// not the node called `hub`, and not the WireGuard VPN hub.
+    #[test]
+    fn both_hub_names_answer_the_serving_host_and_nothing_else_claims_them() {
+        let facts = |serving: Option<Serving>| Facts {
+            domain: "orbit".into(),
+            nodes: vec![
+                node("hub", "10.44.0.7", &[("vpn", "active")]),
+                node("control", "10.44.0.8", &[("hub", "active")]),
+                node("web", "10.44.0.9", &[("app-dev", "active")]),
+            ],
+            routes: vec![("hub.orbit".into(), "web".into())],
+            imported: ["", "web"]
+                .map(|requester| Imported {
+                    kind: "record".into(),
+                    name: "hub.orbit".into(),
+                    address: ip("10.44.0.99"),
+                    requester: requester.into(),
+                })
+                .into(),
+            serving,
+            ..Facts::default()
+        };
+        let zone = build(&facts(Some(Serving {
+            node: "control".into(),
+            address: None,
+        })));
+        for name in HUB_NAMES {
+            assert_eq!(zone.records[name], ip("10.44.0.8"), "{name}");
+        }
+        assert!(zone.overrides.is_empty());
+        let without = build(&facts(None));
+        for name in HUB_NAMES {
+            assert!(!without.records.contains_key(name), "{name}");
+        }
+    }
+
     #[test]
     fn names_are_checked_as_the_agent_checks_them() {
         // The Gateway's checks are the agent's own (`orbit_vpn_zone`), so a built zone always passes its validation.
@@ -715,7 +762,8 @@ mod tests {
 
     #[test]
     fn the_built_zone_serializes_as_before_and_passes_the_agents_validation() {
-        // Captured from `build` before the zone moved to `orbit-vpn-zone` (91abb4f2): IPv4 requesters, same bytes.
+        // Captured from `build` before the zone moved to `orbit-vpn-zone` (91abb4f2), with `hub.orbit` added since: IPv4
+        // requesters, same bytes.
         let mut f = facts();
         f.clusters.push(ClusterAnswer {
             cluster_id: 3,
@@ -726,7 +774,7 @@ mod tests {
         let z = build(&f);
         assert_eq!(
             serde_json::to_string(&z).unwrap(),
-            r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{}}"#
+            r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","hub.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{}}"#
         );
         assert!(z.validate().is_ok());
         assert!(z.requesters.keys().all(IpAddr::is_ipv4));
@@ -890,6 +938,6 @@ mod tests {
         // The zone answers it with the same address.
         let mut f = facts();
         f.serving = configured;
-        assert_eq!(build(&f).records[GATEWAY_NAME], ip("10.44.0.12"));
+        assert_eq!(build(&f).records[HUB_NAME], ip("10.44.0.12"));
     }
 }

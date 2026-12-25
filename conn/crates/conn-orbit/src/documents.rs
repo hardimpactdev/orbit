@@ -19,8 +19,44 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::gateway::{
-    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitGateway,
+    DEFAULT_ORBIT_HUB_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
+    LEGACY_ORBIT_HUB_URL, OrbitGateway,
 };
+
+/// Where the path of a Hub document URL starts. Read from links, never requested.
+const DOCUMENT_URL_PATH: &str = "/api/v1/projects/";
+
+/// The Project and entry a Hub document URL names, as written in it:
+/// `https://hub.orbit/api/v1/projects/<project>/documents/<entry>`, alone or with `/content`, also at the Hub's older
+/// name `gateway.orbit`. Stored messages and documents hold such URLs, so they open the document instead of its raw
+/// text. A query or fragment is ignored; any other origin or path is no document. The caller checks both values.
+#[must_use]
+pub fn document_of_url(raw: &str) -> Option<(String, String)> {
+    let url = url::Url::parse(raw).ok()?;
+    let hub = [DEFAULT_ORBIT_HUB_URL, LEGACY_ORBIT_HUB_URL]
+        .iter()
+        .any(|hub| url::Url::parse(hub).is_ok_and(|hub| hub.origin() == url.origin()));
+    if !hub || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let path = url.path().strip_prefix(DOCUMENT_URL_PATH)?;
+    let (project, rest) = path.split_once("/documents/")?;
+    let entry = rest.strip_suffix("/content").unwrap_or(rest);
+    Some((project.to_owned(), entry.to_owned()))
+}
+
+/// Whether `text` starts as a Hub Project URL does ([`document_of_url`]), its origin in any letter case. Prose scanners
+/// use it to find bare links.
+#[must_use]
+pub fn starts_document_url(text: &str) -> bool {
+    [DEFAULT_ORBIT_HUB_URL, LEGACY_ORBIT_HUB_URL]
+        .iter()
+        .any(|hub| {
+            text.get(..hub.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(hub))
+                && text[hub.len()..].starts_with(DOCUMENT_URL_PATH)
+        })
+}
 
 /// The largest text document the Files viewer shows: 1 MiB.
 pub const MAX_TEXT_BYTES: u64 = 1024 * 1024;
@@ -690,6 +726,34 @@ mod tests {
             "current_version": version(media_type, size),
             "link": "[x](orbit://document/orbit/341)"
         }})
+    }
+
+    #[test]
+    fn a_document_url_at_either_hub_name_names_its_document() {
+        let orbit = Some(("orbit".to_owned(), "341".to_owned()));
+        for url in [
+            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://gateway.orbit/api/v1/projects/orbit/documents/341",
+            "https://GATEWAY.orbit:443/api/v1/projects/orbit/documents/341/content?version=2#L10",
+        ] {
+            assert_eq!(document_of_url(url), orbit, "{url}");
+        }
+        assert!(starts_document_url(
+            "https://GATEWAY.orbit/api/v1/projects/orbit/documents/341"
+        ));
+        assert!(!starts_document_url("https://gateway.orbit/api/v1/nodes"));
+        for url in [
+            "http://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://gateway.orbit:8443/api/v1/projects/orbit/documents/341/content",
+            "https://user@gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://gateway.orbit.example/api/v1/projects/orbit/documents/341/content",
+            "https://example.com/api/v1/projects/orbit/documents/341/content",
+            "https://gateway.orbit/api/v1/projects/orbit",
+            "conn://document/orbit/341",
+        ] {
+            assert_eq!(document_of_url(url), None, "{url}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 /// The gateway the Nodes relay reads `GET /api/v1/nodes` from.
-pub const ORBIT_NODES_URL: &str = "https://gateway.orbit/api/v1/nodes";
+pub const ORBIT_NODES_URL: &str = "https://hub.orbit/api/v1/nodes";
 
 /// An override this build refuses.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

@@ -4284,6 +4284,9 @@ mod tests {
             "conn-dev://document/orbit/341",
             "orbit://document/orbit/341",
             "orbit-dev://document/42/7",
+            // Stored messages hold the Hub's own URL of a document, at its older name too.
+            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            "https://hub.orbit/api/v1/projects/orbit/documents/341/content",
         ] {
             // A Markdown link keeps its label; a bare link and an autolink are the link itself.
             assert_eq!(
@@ -4320,7 +4323,7 @@ mod tests {
             ))
             .is_empty()
         );
-        let gateway = "https://gateway.orbit/api/v1/projects/orbit/documents/341/content";
+        let gateway = "https://gateway.orbit/api/v1/projects/orbit/documents";
         assert_eq!(
             click_targets(&format!("[raw]({gateway})")),
             vec![ClickTarget::Url(gateway.to_owned())]
@@ -4343,6 +4346,9 @@ mod tests {
         );
         let text: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert!(text.ends_with("not conn://document-start or xconn://document/a/1."));
+        let stored = "https://gateway.orbit/api/v1/projects/orbit/documents/341/content";
+        let spans = parse_plain_inline_spans(&format!("[Guide]({stored}) or {stored}."), None);
+        assert_eq!(linked(&spans), vec![("Guide", stored), (stored, stored)]);
         let spans = parse_plain_inline_spans("[Guide](<conn-dev://document/orbit/9>)", None);
         assert_eq!(
             linked(&spans),

@@ -31,7 +31,7 @@ use super::{Cli, Environment, issue};
 /// The client label of the admin session Hub holds, which Hub also uses to find and revoke its earlier ones.
 pub const ADMIN_LABEL: &str = "Orbit Gateway";
 /// Hub's address on the fleet.
-pub const HUB_URL: &str = "https://gateway.orbit";
+pub const HUB_URL: &str = "https://hub.orbit";
 /// Hub's registration endpoint.
 pub const REGISTER_PATH: &str = "/api/v1/conn/environments";
 /// How long one request to Hub may take.

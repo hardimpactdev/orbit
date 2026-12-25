@@ -28,8 +28,9 @@ use crate::db::{github_auth, projects};
 use crate::github::{
     pull_requests::observe::PrObserver,
     user_auth::{
-        OAUTH_CALLBACK_URL, UserAuthError, build_authorize_url, exchange_oauth_code, hash_state,
-        oauth_base_for_api, pkce_s256_challenge, random_urlsafe, verify_user_token,
+        LEGACY_OAUTH_CALLBACK_URL, OAUTH_CALLBACK_URL, UserAuthError, build_authorize_url,
+        exchange_oauth_code, hash_state, oauth_base_for_api, pkce_s256_challenge, random_urlsafe,
+        verify_user_token,
     },
 };
 
@@ -172,6 +173,7 @@ async fn start_oauth(
         profile_id,
         &caller.node,
         &verifier,
+        OAUTH_CALLBACK_URL,
         expires_at,
         now,
     )
@@ -252,7 +254,10 @@ async fn callback(
         oauth_cfg.client_secret.as_str(),
         code,
         pending.pkce_verifier.as_str(),
-        OAUTH_CALLBACK_URL,
+        pending
+            .redirect_uri
+            .as_deref()
+            .unwrap_or(LEGACY_OAUTH_CALLBACK_URL),
         now,
     )
     .await
