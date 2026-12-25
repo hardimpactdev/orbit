@@ -71,11 +71,16 @@ test("incomplete state is cleanup-only and down is idempotent on a missing file"
 
 const nestedWorlds = (Object.keys(topologies) as Topology[]).filter((t) => spec({ topology: t }).pools);
 
+// What the daemon says about a guest that is up.
+const upState = (address: string) => JSON.stringify({ processes: 9, network: { eth0: { addresses: [{ address }] } } });
+const addressed = (world: World) => ({ ...world, ips: Object.fromEntries(members(world).map((g) => [g, "at-" + g])) }) as World;
+const answer = (path: string) => upState("at-" + path.split("/")[3].slice(w.id.length + 1));
+
 test("guests and their volumes stop, snapshot or restore, and start as one paired state", async () => {
   for (const topology of nestedWorlds)
     for (const kept of [{}, { pool: "shared", slot: 0, cidr: subnet(topology) }])
       for (const restore of [false, true]) {
-        const world = { ...w, topology, ...kept } as World;
+        const world = addressed({ ...w, topology, ...kept } as World);
         const names = members(world).map((g) => w.id + "-" + g);
         // The machine is off, so it is only snapshotted and restored.
         const booted = names.filter((n) => !n.endsWith("-machine"));
@@ -85,7 +90,14 @@ test("guests and their volumes stop, snapshot or restore, and start as one paire
         const phases: Record<string, string[]> = { get: [], stop: [], snapshot: [], start: [] };
         const order: string[] = [];
         let busy = "";
+        const asked: string[] = [];
         await disks(world, restore, async (...args) => {
+          if (args[0] === "query") {
+            const name = args[1].split("/")[3];
+            expect(phases.start).toContain("start " + name);
+            asked.push(name);
+            return answer(args[1]);
+          }
           const phase = Object.keys(phases).find((p) => args.includes(p))!;
           order.push(phase);
           phases[phase].push(args.join(" "));
@@ -104,12 +116,14 @@ test("guests and their volumes stop, snapshot or restore, and start as one paire
           ...disk.map((v) => `storage volume snapshot ${verb} ${volumePool(world)} ${v} enrolled`),
         ]);
         expect(phases.start).toEqual(booted.map((n) => "start " + n));
+        // Nothing talks to a guest before the daemon has seen it awake.
+        expect(asked.toSorted()).toEqual(booted.toSorted());
       }
 });
 
 test("a clone is snapshotted before its first start", async () => {
   const verbs: string[] = [];
-  await disks(w, false, async (...args) => (verbs.push(args[0]), w.id), false);
+  await disks(addressed(w), false, async (...args) => (verbs.push(args[0]), args[0] === "query" ? answer(args[1]) : w.id), false);
   expect(verbs).not.toContain("stop");
   expect(verbs.lastIndexOf("snapshot")).toBeLessThan(verbs.indexOf("start"));
 });

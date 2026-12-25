@@ -129,9 +129,17 @@ export const opened = (input: string) => "\n" + input;
 type State = { processes?: number; network?: Record<string, { addresses?: { address: string }[] }> | null };
 export const awake = (state: State, address: string) =>
   (state.processes ?? -1) > 0 && !!state.network?.eth0?.addresses?.some((a) => a.address === address);
-export function answers(w: World, guest: Guest, seconds: number) {
-  const path = scoped(`/1.0/instances/${w.id}-${guest}/state`);
-  return until(guest + " address", seconds, () => awake(JSON.parse(incus("query", path)), w.ips[guest]), true);
+// The only way a proof starts a guest: it returns once the guest can take a command.
+export async function boot(
+  w: World,
+  guest: Guest,
+  seconds = 90,
+  run = (...args: string[]) => commandAsync(client(...args), guest + " " + args[0]),
+) {
+  const name = w.id + "-" + guest;
+  await run("start", name);
+  const state = async () => JSON.parse(await run("query", scoped(`/1.0/instances/${name}/state`)));
+  await until(guest + " address", seconds, async () => awake(await state(), w.ips[guest]), true);
 }
 export function exec(w: World, guest: Guest, args: string[], input = "", seconds = 30) {
   const tool = args[0];
@@ -168,12 +176,12 @@ export function script(w: World, guest: Guest, source: string, seconds = 30) {
   return exec(w, guest, ["bash", "-eu", "-o", "pipefail", "-s"], source, seconds);
 }
 
-export async function until(label: string, seconds: number, check: () => boolean, retryErrors = false) {
+export async function until(label: string, seconds: number, check: () => boolean | Promise<boolean>, retryErrors = false) {
   let cause;
   const deadline = performance.now() + seconds * 1000;
   do {
     try {
-      if (check()) return;
+      if (await check()) return;
     } catch (error) {
       if (!retryErrors) throw error;
       cause = error;

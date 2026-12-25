@@ -1,7 +1,7 @@
 import { readFileSync, existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, createHash } from "node:crypto";
 import {
-  answers,
+  boot,
   client,
   command,
   commandAsync,
@@ -288,7 +288,7 @@ export async function disks(
   const booted = running(w).map((g) => w.id + "-" + g);
   const disks = allVolumes(w).map((v) => v.volume);
   const pool = volumePool(w);
-  const all = (work: Promise<string>[]) => settle(work, [], restore ? "world reset failed" : "snapshot failed");
+  const all = <T>(work: Promise<T>[]) => settle(work, [], restore ? "world reset failed" : "snapshot failed");
   // Verify every owner before stopping anything, including after a saved
   // state file has outlived its original instances.
   const owners = await all([
@@ -302,7 +302,7 @@ export async function disks(
     ...names.map((n) => run("snapshot", verb, n, "enrolled")),
     ...disks.map((v) => run("storage", "volume", "snapshot", verb, pool, v, "enrolled")),
   ]);
-  await all(booted.map((n) => run("start", n)));
+  await all(running(w).map((g) => boot(w, g, 90, run)));
 }
 
 export function forwardDropped(run = command) {
@@ -469,8 +469,7 @@ async function createGuests(w: World) {
     );
     const app = nested(w) && appNodes(w).find((n) => n === g);
     if (app) await attachPool(w, app);
-    await guestStep(g, "start", client("start", name), 240);
-    await answers(w, g, machine ? 180 : 90);
+    await boot(w, g, machine ? 180 : 90);
     if (app) prepareApp(w, app);
     const packages = packagesOf(w, g);
     if (packages.length) {
