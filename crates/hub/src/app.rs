@@ -279,6 +279,10 @@ pub fn serve(
                 }
             }
             let release = app.resolve::<crate::gateway_release::Service>().await?;
+            // Before the listener opens: the release helper may drop that database once `/health` answers.
+            crate::gateway_release::backup::hold_original(release.settings.database_path())
+                .await
+                .map_err(|err| laravel::Error::msg(format!("release database: {err:#}")))?;
             // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
             // meets `NoResponders`. Each listener runs supervised: the Gateway exits when one ends.
             let mut ready = ReadySubscribers::new(&state.nats);

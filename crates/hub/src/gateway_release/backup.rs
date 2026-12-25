@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::install::write_secret;
+use super::{Outcome, records};
 
 /// The name new snapshots use. A snapshot of a release from before the rename holds the database
 /// under the other of [`DATABASE_NAMES`], and still restores.
@@ -94,8 +96,14 @@ pub(super) fn check_restore(source: &Path, snapshot: &Path) -> Result<()> {
     Ok(())
 }
 
-fn original_path(database: &Path, operation: Uuid) -> PathBuf {
+pub(super) fn original_path(database: &Path, operation: Uuid) -> PathBuf {
     database.with_file_name(format!(".orbit-release-{operation}.db"))
+}
+
+const HELD: &str = ".held.db";
+
+fn held_path(database: &Path, operation: Uuid) -> PathBuf {
+    database.with_file_name(format!(".orbit-release-{operation}{HELD}"))
 }
 
 fn open_database(path: &Path) -> rusqlite::Result<Connection> {
@@ -270,25 +278,62 @@ fn replace_release_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Puts this release's own backup where [`undo_restore`] of any release looks for the original, unless that is still
-/// there. A helper that verified a restore has already dropped the original.
-pub(super) async fn recover_original(
-    database: &Path,
-    snapshot: &Path,
-    operation: Uuid,
-) -> Result<()> {
-    let original = original_path(database, operation);
-    if original.try_exists()? {
-        return Ok(());
-    }
-    let parent = database
+/// Runs before the Hub listens. A helper of a retained release drops the original as soon as this Hub answers healthy,
+/// while the release can still be switched back. A second link holds that database until the release settles.
+pub(crate) async fn hold_original(database: &Path) -> Result<()> {
+    // As the swap plan names it: `gateway.db` may be a link.
+    let database = &database.canonicalize()?;
+    let folder = database
         .parent()
         .context("missing Gateway database directory")?;
-    let staged = tempfile::NamedTempFile::new_in(parent)?;
-    tokio::fs::copy(saved_database(snapshot)?, staged.path()).await?;
-    staged.as_file().sync_all()?;
-    staged.persist(original)?;
-    File::open(parent)?.sync_all()?;
+    if let Some(release) = records::unfinished().await.map_err(laravel_error)?
+        && release.restore_from.is_some()
+    {
+        let operation = release.operation_id;
+        match fs::hard_link(
+            original_path(database, operation),
+            held_path(database, operation),
+        ) {
+            // Held by an earlier start, or no restore reached the database.
+            Err(err) if matches!(err.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound) => {}
+            result => result.context("hold the stopped Gateway database")?,
+        }
+    }
+    // A release that a retained Gateway settled leaves its link. A failed one may hold the only copy.
+    for entry in fs::read_dir(folder)? {
+        let name = entry?.file_name();
+        let Some(operation) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".orbit-release-")?.strip_suffix(HELD))
+            .and_then(|id| id.parse().ok())
+        else {
+            continue;
+        };
+        let release = records::by_operation(operation)
+            .await
+            .map_err(laravel_error)?;
+        if release.is_some_and(|r| r.outcome.finished() && r.outcome != Outcome::Failed) {
+            fs::remove_file(folder.join(name))?;
+        }
+    }
+    File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
+/// Puts the held database back where [`undo_restore`] of any release looks for the original. Never substitutes a
+/// backup: that was taken while the Gateway still served, so it lacks the last writes.
+pub(super) fn recover_original(database: &Path, operation: Uuid) -> Result<()> {
+    let original = original_path(database, operation);
+    if !original.try_exists()? {
+        fs::rename(held_path(database, operation), &original)
+            .context("the stopped Gateway database is not held")?;
+        File::open(
+            database
+                .parent()
+                .context("missing Gateway database directory")?,
+        )?
+        .sync_all()?;
+    }
     Ok(())
 }
 
@@ -310,10 +355,16 @@ pub(super) async fn undo_restore(database: &Path, operation: Uuid) -> Result<()>
 }
 
 pub(super) fn forget_original(database: &Path, operation: Uuid) -> Result<()> {
-    match fs::remove_file(original_path(database, operation)) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => Ok(result?),
+    for path in [
+        original_path(database, operation),
+        held_path(database, operation),
+    ] {
+        match fs::remove_file(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            result => result?,
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -321,7 +372,7 @@ mod tests {
     use super::*;
     use crate::{
         app, db,
-        gateway_release::records::{self, Admission, Trigger},
+        gateway_release::records::{Admission, Trigger},
         operations,
     };
 
@@ -611,5 +662,47 @@ mod tests {
             .query_row("SELECT n FROM sample", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sample, 2);
+    }
+
+    #[tokio::test]
+    async fn a_held_database_outlives_the_original_until_its_release_settles() {
+        for outcome in [Outcome::Verified, Outcome::SwitchedBack, Outcome::Failed] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(DATABASE);
+            let app = app::tool(path.to_str().unwrap(), None);
+            app.scope(async || {
+                app::migrate().await?;
+                let admission = Admission {
+                    commit: FIRST,
+                    trigger: Trigger::Rollback,
+                    previous: SECOND,
+                    restore_from: Some(dir.path().join("backup")),
+                };
+                let (op, _) = records::admit("gateway", admission).await?;
+                let [original, held] = [original_path, held_path].map(|name| name(&path, op.id));
+                hold_original(&path).await.unwrap();
+                assert!(!held.exists(), "no restore reached the database");
+
+                fs::write(&original, "stopped").unwrap();
+                hold_original(&path).await.unwrap();
+                fs::remove_file(&original).unwrap();
+                // A restart before the release settles keeps it.
+                hold_original(&path).await.unwrap();
+                assert_eq!(fs::read_to_string(&held).unwrap(), "stopped");
+
+                let result = super::super::ResultRecord {
+                    outcome,
+                    error_code: None,
+                    message: None,
+                    snapshot: None,
+                };
+                records::finish(op.id, &result, chrono::Utc::now()).await?;
+                hold_original(&path).await.unwrap();
+                assert_eq!(held.exists(), outcome == Outcome::Failed);
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+            .unwrap();
+        }
     }
 }

@@ -145,7 +145,8 @@ sequenceDiagram
       %%> - a deploy first renders, validates and reloads the Hub's own local NATS broker config: only when the Hub's broker is not external and the live config already admits this Hub's keys. Another fleet's broker on the host is never written or reloaded
       %%> - either service resumes an interrupted switch from the launching layout's journal
       %%> - when the switch changes layout, the unit of the layout that ends up serving also replaces the other as the one that starts at boot: the target's once it is healthy, the previous one's after a switch back. A target that cannot take that place is switched back
-      %%> - a retained launching release may verify the target without handing that place over. The target then takes it before the release settles as verified; when it cannot, it withdraws the result and recovers the previous Gateway, with the database backup of this release after a restore
+      %%> - a retained launching release may verify the target without handing that place over. The target then takes it before the release settles as verified; when it cannot, it withdraws the result and recovers the previous Gateway
+      %%> - after a database restore, the target holds the exact database the previous Gateway stopped on before it answers `/health`, and refuses to start when it cannot. It drops that database only once the release settles, so every switch back keeps the writes from after the backup
       %%> - a Gateway refuses to start when `gateway.db` and `hub.db` compete in the folder of `ORBIT_DB`, also when the configured one does not exist yet
       alt Healthy
         %% outcome: manual-deploy | U | succeeded | verified | The requested commit serves after restart.

@@ -131,9 +131,9 @@ impl Plan {
     }
 
     /// Withdraws a verified result: whichever Hub resumes the Operation now finds an interrupted swap to recover.
-    async fn withdraw(&self, reason: String) -> Result<()> {
+    fn withdraw(&self, reason: String) -> Result<()> {
         if self.restore_from.is_some() {
-            backup::recover_original(&self.database, &self.snapshot, self.operation).await?;
+            backup::recover_original(&self.database, self.operation)?;
         }
         install::write_json(&self.boot_path(), &Boot::Refused(reason))?;
         std::fs::remove_file(self.result_path())?;
@@ -257,19 +257,25 @@ async fn settle_boot(
     result: ResultRecord,
     host: &mut impl Host,
 ) -> Result<Option<ResultRecord>> {
-    if result.outcome != Outcome::Verified
-        || plan.previous_layout() == plan.target_layout()
-        || install::read_json(&plan.boot_path())? == Some(Boot::HandedOver)
+    let provisional = result.outcome == Outcome::Verified
+        && plan.previous_layout() != plan.target_layout()
+        && install::read_json(&plan.boot_path())? != Some(Boot::HandedOver);
+    if provisional
+        && let Err(err) = select_boot(host, plan.target_layout(), plan.previous_layout()).await
     {
-        return Ok(Some(result));
+        let reason = format!("could not make the target Gateway start at boot: {err:#}");
+        tracing::error!(operation = %plan.operation, "{reason}; switching back");
+        plan.withdraw(reason)?;
+        return Ok(None);
     }
-    let Err(err) = select_boot(host, plan.target_layout(), plan.previous_layout()).await else {
-        return Ok(Some(result));
-    };
-    let reason = format!("could not make the target Gateway start at boot: {err:#}");
-    tracing::error!(operation = %plan.operation, "{reason}; switching back");
-    plan.withdraw(reason).await?;
-    Ok(None)
+    // Nothing can switch back any more.
+    if plan.restore_from.is_some()
+        && result.outcome != Outcome::Failed
+        && let Err(err) = backup::forget_original(&plan.database, plan.operation)
+    {
+        tracing::warn!(operation = %plan.operation, %err, "could not drop the replaced Gateway database");
+    }
+    Ok(Some(result))
 }
 
 async fn run_swap(plan: &Plan) -> Result<ResultRecord> {
@@ -1321,28 +1327,65 @@ mod tests {
 
     /// A retained Gateway from before `select_boot` moved the host to the Hub's layout, as it leaves the journal:
     /// verified, with its own unit still the one that starts at boot, and without the original of a restore.
-    fn verified_by_an_old_helper(layouts: &[Layout; 2], restore: bool) -> (Plan, Fake) {
+    async fn verified_by_an_old_helper(layouts: &[Layout; 2], restore: bool) -> (Plan, Fake) {
         let mut plan = bridge(layouts, false);
-        let database = |path: &Path, n: i64| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let db = rusqlite::Connection::open(path).unwrap();
-            db.execute_batch(&format!(
-                "PRAGMA journal_mode = WAL; CREATE TABLE sample (n INTEGER); INSERT INTO sample VALUES ({n});"
-            ))
-            .unwrap();
-        };
-        database(&plan.snapshot.join("gateway.db"), 1);
-        // What the target serves: the restored database, or the shared one with a write of its own.
-        database(&plan.database, 2);
+        let source = plan.root.join("restored");
+        for folder in [&source, &plan.snapshot] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let app = crate::app::tool(plan.database.to_str().unwrap(), None);
+        app.scope(async || {
+            let write = async |sql: &'static str| {
+                crate::db::sql(sql).unwrap().statement().await.unwrap();
+            };
+            crate::app::migrate().await.unwrap();
+            write("CREATE TABLE sample (n INTEGER)").await;
+            backup::vacuum(&source.join("gateway.db")).await.unwrap();
+            write("INSERT INTO sample VALUES (1)").await;
+            if restore {
+                let admission = records::Admission {
+                    commit: &plan.target,
+                    trigger: records::Trigger::Rollback,
+                    previous: &plan.previous,
+                    restore_from: Some(source.clone()),
+                };
+                let (op, _) = records::admit("gateway", admission).await.unwrap();
+                let bridged = journal(&plan.root, plan.operation);
+                std::fs::rename(bridged, journal(&plan.root, op.id)).unwrap();
+                plan.operation = op.id;
+                plan.rollback = true;
+                plan.restore_from = Some(source.clone());
+                install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
+            }
+            backup::vacuum(&plan.snapshot.join("gateway.db"))
+                .await
+                .unwrap();
+            // The Gateway serves until the helper stops it, so its backup lacks this write.
+            write("INSERT INTO sample VALUES (2)").await;
+            laravel::db::default_connection().unwrap().close().await;
+        })
+        .await;
+        drop(app);
+        install::write_json(&plan.started_path(), &true).unwrap();
         if restore {
-            plan.rollback = true;
-            plan.restore_from = Some(plan.root.join("restored"));
-            install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
+            backup::restore(&plan.database, &source, plan.operation)
+                .await
+                .unwrap();
         }
         install::flip(&plan.target_layout().root, &plan.target).unwrap();
-        install::write_json(&plan.started_path(), &true).unwrap();
+        // The target starts, and only then answers healthy.
+        let app = crate::app::tool(plan.database.to_str().unwrap(), None);
+        app.scope(async || {
+            backup::hold_original(&plan.database).await.unwrap();
+            laravel::db::default_connection().unwrap().close().await;
+        })
+        .await;
+        drop(app);
         let verified = ResultRecord::verified(plan.snapshot.clone());
         install::write_json(&plan.result_path(), &verified).unwrap();
+        if restore {
+            std::fs::remove_file(backup::original_path(&plan.database, plan.operation)).unwrap();
+        }
         let host = Fake {
             flip_links: true,
             enabled: [plan.previous_layout().service.clone()].into(),
@@ -1350,6 +1393,15 @@ mod tests {
             ..Fake::default()
         };
         (plan, host)
+    }
+
+    /// The databases of a release that are still beside the live one.
+    fn leftovers(plan: &Plan) -> Vec<String> {
+        std::fs::read_dir(plan.database.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".orbit-release-"))
+            .collect()
     }
 
     #[tokio::test]
@@ -1360,7 +1412,7 @@ mod tests {
                     let dir = tempfile::tempdir().unwrap();
                     let layouts = install::layouts(dir.path(), prefix);
                     let [hub, gateway] = &layouts;
-                    let (plan, mut host) = verified_by_an_old_helper(&layouts, restore);
+                    let (plan, mut host) = verified_by_an_old_helper(&layouts, restore).await;
                     host.boot_failure = failure;
                     let read = async || after_helper(plan.clone()).await.unwrap();
 
@@ -1370,7 +1422,8 @@ mod tests {
                         assert_eq!(settled.unwrap().outcome, Outcome::Verified);
                         let boot = (hub.service.clone(), plan.target.clone());
                         assert_eq!(host.boot(&layouts), boot);
-                        assert_eq!(numbers(&plan.database), [2]);
+                        assert_eq!(numbers(&plan.database).is_empty(), restore);
+                        assert!(leftovers(&plan).is_empty());
                         continue;
                     };
                     // From here on no Hub that resumes this Operation can settle it as verified.
@@ -1399,11 +1452,27 @@ mod tests {
                         .iter()
                         .position(|unit| *unit == format!("restart {}", gateway.service));
                     assert!(stop.unwrap() < start.unwrap(), "{:?}", host.units);
-                    // Without a restore both Gateways share one database. After one, the backup comes back.
-                    assert_eq!(numbers(&plan.database), [if restore { 1 } else { 2 }]);
+                    // Also the write from after this release's backup, whether or not a restore replaced it.
+                    assert_eq!(numbers(&plan.database), [1, 2]);
+                    assert_eq!(numbers(&plan.snapshot.join("gateway.db")), [1]);
+                    assert!(leftovers(&plan).is_empty());
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_release_is_never_withdrawn_onto_its_older_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let layouts = install::layouts(dir.path(), "orbit");
+        let (plan, mut host) = verified_by_an_old_helper(&layouts, true).await;
+        backup::forget_original(&plan.database, plan.operation).unwrap();
+        host.boot_failure = Some("enable");
+        let verified = after_helper(plan.clone()).await.unwrap().unwrap();
+        let error = settle_boot(&plan, verified, &mut host).await.unwrap_err();
+        assert!(error.to_string().contains("not held"), "{error:#}");
+        // The target keeps serving what it serves.
+        assert!(numbers(&plan.database).is_empty());
     }
 
     #[tokio::test]
