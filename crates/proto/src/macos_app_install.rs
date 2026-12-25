@@ -309,7 +309,7 @@ impl ApprovedMacApp {
     ///
     /// Allowed for [`Self::Station`] so a launchd-managed `conn-server` swaps onto the new bundle
     /// before older rollback copies are pruned. Always `false` for [`Self::Commander`] and
-    /// [`Self::Orbit`] so active desktop sessions and menu-bar `OrbitApp` processes are never
+    /// [`Self::Orbit`] so active desktop sessions and menu-bar `Orbit` processes are never
     /// force-killed during atomic `.app` swaps.
     #[must_use]
     pub const fn allows_restart_if_running(self) -> bool {
@@ -1324,8 +1324,8 @@ mod tests {
         assert_eq!(app.bundle(), ApprovedBundle::Orbit);
         assert_eq!(app.bundle_id(), "dev.hardimpact.orbit");
         assert_eq!(app.app_name(), "Orbit.app");
-        assert_eq!(app.executable_name(), "OrbitApp");
-        assert_eq!(app.main_executable_path(), "Contents/MacOS/OrbitApp");
+        assert_eq!(app.executable_name(), "Orbit");
+        assert_eq!(app.main_executable_path(), "Contents/MacOS/Orbit");
         assert_eq!(app.icon_name(), "Orbit");
         assert_eq!(app.icon_relative_path(), "Contents/Resources/Orbit.icns");
         assert!(app.matches_icon_plist_value("Orbit"));

@@ -3742,7 +3742,7 @@ class WorkflowTests(unittest.TestCase):
 
                 archive_name = f"orbit-agent-{sha}-darwin-arm64.zip"
                 plist_obj = {
-                    "CFBundleIdentifier": "dev.hardimpact.orbit-agent",
+                    "CFBundleIdentifier": "dev.hardimpact.orbit-agent" if mutate == "retired_bundle_id" else "dev.hardimpact.orbit.agent",
                     "CFBundleName": "Orbit Agent",
                     "CFBundleDisplayName": "Orbit Agent",
                     "CFBundleExecutable": "orbit-agent",
@@ -3807,6 +3807,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertEqual(verified_files, [f"orbit-agent-{sha}-darwin-arm64.zip"])
         for bad in (
+            "retired_bundle_id",
             "extra_helper",
             "missing_icon",
             "bad_icon",

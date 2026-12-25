@@ -1740,7 +1740,7 @@ fn app_bundle_plist() -> &'static str {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit-agent</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit.agent</string>
   <key>CFBundleExecutable</key><string>orbit-agent</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleName</key><string>Orbit Agent</string>

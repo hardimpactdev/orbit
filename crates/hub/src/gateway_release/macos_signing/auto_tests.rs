@@ -273,7 +273,7 @@ fn make_orbit_agent_inner_zip(
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key>
-  <string>dev.hardimpact.orbit-agent</string>
+  <string>dev.hardimpact.orbit.agent</string>
   <key>CFBundleName</key>
   <string>Orbit Agent</string>
   <key>CFBundleDisplayName</key>
@@ -6181,7 +6181,7 @@ fn make_orbit_inner_zip(
   <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit</string>
   <key>CFBundleName</key><string>Orbit</string>
   <key>CFBundleDisplayName</key><string>Orbit</string>
-  <key>CFBundleExecutable</key><string>OrbitApp</string>
+  <key>CFBundleExecutable</key><string>Orbit</string>
   <key>CFBundleIconFile</key><string>Orbit</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
@@ -6199,7 +6199,7 @@ fn make_orbit_inner_zip(
             Some(0o100_644),
         ),
         (
-            "Orbit.app/Contents/MacOS/OrbitApp".into(),
+            "Orbit.app/Contents/MacOS/Orbit".into(),
             b"orbit-app-macho".to_vec(),
             Some(0o100_755),
         ),
@@ -6229,9 +6229,15 @@ fn make_orbit_inner_zip(
 fn helper_free_plist_must_match_the_only_executable_in_the_archive() {
     for (bundle, id, exe) in [
         (ApprovedBundle::Orbit, "dev.hardimpact.orbit", "Orbit"),
+        (ApprovedBundle::Orbit, "dev.hardimpact.orbit", "OrbitApp"),
         (
             ApprovedBundle::OrbitAgent,
             "dev.hardimpact.orbit.agent",
+            "orbit-agent",
+        ),
+        (
+            ApprovedBundle::OrbitAgent,
+            "dev.hardimpact.orbit-agent",
             "orbit-agent",
         ),
     ] {
@@ -6242,8 +6248,7 @@ fn helper_free_plist_must_match_the_only_executable_in_the_archive() {
             verify_helper_free_identity(bundle, &plist, &BTreeSet::from([exe.into()])).unwrap();
         assert_eq!(identity.bundle_id(), id);
         assert!(
-            verify_helper_free_identity(bundle, &plist, &BTreeSet::from(["OrbitApp".into()]))
-                .is_err()
+            verify_helper_free_identity(bundle, &plist, &BTreeSet::from(["other".into()])).is_err()
         );
     }
 }
@@ -6315,7 +6320,7 @@ fn orbit_unsigned_zip_extraction_accepts_valid_and_rejects_policy_violations() {
     }
 
     // Reject APFS case-colliding entries inside the unsigned Orbit ZIP before dispatching to mini.
-    let colliding_inner = make_orbit_inner_zip("0.1.0", COMMIT_1, true, "", Some("orbitapp"));
+    let colliding_inner = make_orbit_inner_zip("0.1.0", COMMIT_1, true, "", Some("orbit"));
     let colliding_outer = make_outer_zip(&[(
         "orbit-0.1.0-macos-arm64-unsigned.zip",
         &colliding_inner,
@@ -6331,7 +6336,7 @@ fn orbit_unsigned_zip_extraction_accepts_valid_and_rejects_policy_violations() {
     );
     let colliding_file = write_downloaded_zip(dir.path(), &colliding_outer);
     let err = extract_and_bind_artifact_zip(&colliding_cand, colliding_file.file.path(), None)
-        .expect_err("case-colliding OrbitApp/orbitapp entries must be rejected");
+        .expect_err("case-colliding Orbit/orbit entries must be rejected");
     assert!(
         matches!(err, SignError::ArchiveInvalid(_)),
         "expected ArchiveInvalid for case-colliding ZIP entry, got {err:?}"

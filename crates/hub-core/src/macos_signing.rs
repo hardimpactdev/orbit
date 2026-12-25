@@ -21,7 +21,7 @@
 //!   `conn-cef-renderer`, Library Validation is enabled everywhere, and signing is gated strictly
 //!   on a Hub-verified [`SignedCefRuntimeBinding`])
 //! - **Darwin Technician** ([`BinaryTarget::DarwinTechnician`], standalone arm64 `orbit-agent`,
-//!   `.tar.gz`, `dev.hardimpact.orbit-agent`)
+//!   `.tar.gz`, `dev.hardimpact.orbit.agent`)
 //! - **Standalone Chromium (CEF) Runtime** ([`ChromiumTarget::CefFrameworkArm64`], pinned upstream
 //!   `macosarm64_minimal.tar.bz2` -> signed `Chromium Embedded Framework.framework` `.zip`,
 //!   `org.cef.framework`, idempotent by full CEF version + platform independent of Conn/Orbit
@@ -682,7 +682,7 @@ pub enum ReleaseTarget {
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
     /// operable `.app` release target.
     OrbitApp,
-    /// Orbit Agent Darwin Technician app bundle (`Orbit Agent.app`, `dev.hardimpact.orbit-agent`,
+    /// Orbit Agent Darwin Technician app bundle (`Orbit Agent.app`, `dev.hardimpact.orbit.agent`,
     /// 0 helpers, 0 entitlements) — operable `.app` release target.
     OrbitAgent,
 }
@@ -692,7 +692,7 @@ pub enum ReleaseTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BinaryTarget {
-    /// Darwin Technician standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit-agent`,
+    /// Darwin Technician standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit.agent`,
     /// single-file `tar.gz`).
     DarwinTechnician,
 }

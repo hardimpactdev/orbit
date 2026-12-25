@@ -175,7 +175,7 @@ info = {
     "CFBundleDisplayName": "Orbit Agent",
     "CFBundleExecutable": "orbit-agent",
     "CFBundleIconFile": "Orbit",
-    "CFBundleIdentifier": "dev.hardimpact.orbit-agent",
+    "CFBundleIdentifier": "dev.hardimpact.orbit.agent",
     "CFBundleInfoDictionaryVersion": "6.0",
     "CFBundleName": "Orbit Agent",
     "CFBundlePackageType": "APPL",
@@ -261,7 +261,7 @@ plist_raw.decode("utf-8")
 plist = plistlib.loads(plist_raw)
 
 expected_strings = {
-    "CFBundleIdentifier": "dev.hardimpact.orbit-agent",
+    "CFBundleIdentifier": "dev.hardimpact.orbit.agent",
     "CFBundleName": "Orbit Agent",
     "CFBundleDisplayName": "Orbit Agent",
     "CFBundleExecutable": "orbit-agent",
@@ -403,7 +403,7 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         raise SystemExit("ZIP missing Orbit Agent.app/Contents/Info.plist")
 
     plist = plistlib.loads(info_plist_bytes)
-    if plist.get("CFBundleIdentifier") != "dev.hardimpact.orbit-agent":
+    if plist.get("CFBundleIdentifier") != "dev.hardimpact.orbit.agent":
         raise SystemExit(f"unexpected CFBundleIdentifier: {plist.get('CFBundleIdentifier')!r}")
     if plist.get("CFBundleName") != "Orbit Agent" or plist.get("CFBundleDisplayName") != "Orbit Agent":
         raise SystemExit("unexpected CFBundleName/CFBundleDisplayName in ZIP Info.plist")

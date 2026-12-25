@@ -366,12 +366,12 @@ mod tests {
 
     #[test]
     fn macos_parses_version_help_service_args_and_rejects_unknown() {
-        // Real LaunchDaemon invocation (`dev.hardimpact.orbit-agent.plist`): no arguments.
+        // Real LaunchDaemon invocation (`dev.hardimpact.orbit.agent.plist`): no arguments.
         assert_eq!(
             parse_macos(&argv(&["/opt/orbit-agent/current/bin/orbit-agent"])),
             Ok(MacosAction::Common(CommonAction::Serve))
         );
-        // One-shot LaunchDaemon swap invocation (`dev.hardimpact.orbit-agent-install.plist`).
+        // One-shot LaunchDaemon swap invocation (`dev.hardimpact.orbit.agent-install.plist`).
         assert_eq!(
             parse_macos(&argv(&[
                 "/opt/orbit-agent/v1/bin/orbit-agent",

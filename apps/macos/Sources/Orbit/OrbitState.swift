@@ -2,8 +2,22 @@ import AppKit
 import Foundation
 import Observation
 import OrbitCore
-import ServiceManagement
 import UniformTypeIdentifiers
+
+/// What onboarding reads to reach Orbit Agent. Production uses `.system`; tests use fixtures.
+struct DaemonEffects {
+    var status: () async throws -> AgentStatus
+    var agentInstalled: () -> Bool
+    var timeout: Duration = .seconds(5)
+    var pollInterval: Duration = .milliseconds(200)
+
+    static func system(client: AgentClient) -> DaemonEffects {
+        DaemonEffects(
+            status: { try await Task.detached { try client.status() }.value },
+            agentInstalled: { OrbitState.agentInstalled() }
+        )
+    }
+}
 
 @Observable
 @MainActor
@@ -26,14 +40,13 @@ final class OrbitState {
 
     let installer: ToolInstaller
     let client: AgentClient
-    nonisolated static let daemonPlistName = "dev.hardimpact.orbit-agent.plist"
     let daemonEffects: DaemonEffects
     private var syncTask: Task<Void, Never>?
 
     init(client: AgentClient = AgentClient(), daemonEffects: DaemonEffects? = nil, sync: Bool = true) {
         self.client = client
         installer = ToolInstaller(hub: client)
-        self.daemonEffects = daemonEffects ?? .system(client: client, plistName: Self.daemonPlistName)
+        self.daemonEffects = daemonEffects ?? .system(client: client)
         if sync { startSync() }
     }
 
@@ -229,120 +242,47 @@ final class OrbitState {
         }
     }
 
-    /// Paths that show an externally managed `orbit-agent` (the `/opt/orbit-agent` install).
-    nonisolated static let externalDaemonPaths = [
+    /// Paths that show an installed Orbit Agent, under its current or its earlier LaunchDaemon label.
+    nonisolated static let agentPaths = [
         "/opt/orbit-agent/current/bin/orbit-agent",
+        "/Library/LaunchDaemons/dev.hardimpact.orbit.agent.plist",
         "/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist",
     ]
 
-    nonisolated static func externalDaemonInstalled(
+    nonisolated static func agentInstalled(
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> Bool {
-        externalDaemonPaths.contains(where: fileExists)
+        agentPaths.contains(where: fileExists)
     }
 
-    /// Returns the daemon status without ever registering a competing `SMAppService` daemon.
-    /// A live socket wins for every build. A managed install is only waited on. Otherwise only the
-    /// canonical installed Orbit.app with a verified Developer ID signed `orbit-agent` may register
-    /// its bundled daemon; any other copy waits and then refuses without touching Service Management.
+    /// Returns the status of the separately installed Orbit Agent, waiting briefly while it starts
+    /// or restarts. Only connection failures are retried.
     func readyDaemon() async throws -> AgentStatus {
-        let effects = daemonEffects
-        return try await Self.readyDaemon(
-            status: { try await effects.status() },
-            externalInstalled: { effects.externalInstalled() },
-            registrationEligibility: {
-                await RegistrationEligibility.evaluate(
-                    effects.bundle(),
-                    verifyBundledAgent: effects.verifyBundledAgent
-                )
-            },
-            approveBundledDaemon: {
-                try Self.requireDaemonApproval(
-                    status: { effects.serviceStatus() },
-                    register: { try effects.register() },
-                    openSettings: { effects.openSettings() }
-                )
-            },
-            timeout: effects.timeout,
-            pollInterval: effects.pollInterval
-        )
-    }
-
-    static func readyDaemon(
-        status: () async throws -> AgentStatus,
-        externalInstalled: () -> Bool,
-        registrationEligibility: () async -> RegistrationEligibility,
-        approveBundledDaemon: () throws -> Void,
-        timeout: Duration = .seconds(5),
-        pollInterval: Duration = .milliseconds(200)
-    ) async throws -> AgentStatus {
-        // Probe first: an answering socket needs no SMAppService at all, whoever started it.
-        do {
-            return try await status()
-        } catch AgentClientError.socketUnavailable {}
-
-        let external = externalInstalled()
-        // Eligibility is decided only when registration is otherwise on the table. It never
-        // claims ownership of an existing daemon; it only says whether this copy may register.
-        let refusal: String?
-        if external {
-            refusal = nil
-        } else {
-            refusal = await registrationEligibility().refusal
-        }
-        if !external, refusal == nil {
-            try approveBundledDaemon()
-        }
-
-        // The daemon may still be starting or restarting. Retry only connection failures.
-        let deadline = ContinuousClock.now + timeout
+        let deadline = ContinuousClock.now + daemonEffects.timeout
         while true {
             do {
-                return try await status()
+                return try await daemonEffects.status()
             } catch AgentClientError.socketUnavailable where ContinuousClock.now < deadline {
-                try await Task.sleep(for: pollInterval)
-            } catch AgentClientError.socketUnavailable where external {
+                try await Task.sleep(for: daemonEffects.pollInterval)
+            } catch AgentClientError.socketUnavailable {
                 throw AgentClientError.daemonError(
-                    "The externally managed Orbit Agent (dev.hardimpact.orbit-agent) is not responding. Check that it is running, then try again."
+                    daemonEffects.agentInstalled()
+                        ? "Orbit Agent is not responding. Check that it is running, then try again."
+                        : "Orbit Agent is not installed on this Mac. Install it, then try again."
                 )
-            } catch AgentClientError.socketUnavailable where refusal != nil {
-                throw AgentClientError.daemonError(refusal ?? "")
             }
         }
     }
 
-    static func requireDaemonApproval(
-        status: () -> SMAppService.Status,
-        register: () throws -> Void,
-        openSettings: () -> Void
-    ) throws {
-        if status() == .notRegistered {
-            do {
-                try register()
-            } catch {
-                guard [.requiresApproval, .enabled].contains(status()) else { throw error }
-            }
-        }
-        switch status() {
-        case .enabled:
-            break
-        case .requiresApproval:
-            openSettings()
-            throw AgentClientError.daemonError("Allow Orbit in Login Items, then try again.")
-        default:
-            throw AgentClientError.daemonError("Orbit's background service is unavailable. Check that Orbit is installed in Applications.")
-        }
-    }
-
-    /// Save and Connect: bring up the daemon under the shared registration policy, then import
-    /// and connect the WireGuard profile through it.
+    /// Save and Connect: wait for the daemon, then import and connect the WireGuard profile
+    /// through it.
     func saveAndConnect(id: String, name: String, config: String) async throws {
         _ = try await readyDaemon()
         try await importAndConnectNetwork(id: id, name: name, config: config)
     }
 
-    /// Allow: bring up the daemon under the shared registration policy, then enroll if needed.
-    func enrollAndStartDaemon() async throws {
+    /// Enroll: wait for the daemon, then enroll this Mac if needed.
+    func enroll() async throws {
         let daemon = try await readyDaemon()
         if daemon.enrolled {
             status = daemon

@@ -93,7 +93,7 @@ export const MOCK_PROCESSES: ManagedProcess[] = [
   { label: "homebrew.mxcl.redis", name: "redis", scope: "brew", status: "running", pid: 904 },
   { label: "homebrew.mxcl.php", name: "php-fpm", scope: "brew", status: "running", pid: 913 },
   { label: "homebrew.mxcl.caddy", name: "caddy", scope: "brew", status: "stopped" },
-  { label: "dev.hardimpact.orbit-agent", name: "orbit-agent", scope: "system", status: "running", pid: 412 },
+  { label: "dev.hardimpact.orbit.agent", name: "orbit-agent", scope: "system", status: "running", pid: 412 },
   { label: "com.tailscale.ipn.macsys", name: "tailscaled", scope: "system", status: "running", pid: 318 },
 ];
 

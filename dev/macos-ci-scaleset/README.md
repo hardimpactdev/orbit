@@ -60,7 +60,7 @@ sudo /usr/bin/python3 dev/macos-ci-scaleset/bootstrap.py --verify \
   --check-state "/Library/Application Support/Orbit/agent"
 ```
 
-5. Explicitly opt in on `nick` by adding the following to `/Library/Application Support/Orbit/agent/config.json` (root-only `0600`) and restarting the `dev.hardimpact.orbit-agent` LaunchDaemon:
+5. Explicitly opt in on `nick` by adding the following to `/Library/Application Support/Orbit/agent/config.json` (root-only `0600`) and restarting the `dev.hardimpact.orbit.agent` LaunchDaemon:
 
 ```json
 {

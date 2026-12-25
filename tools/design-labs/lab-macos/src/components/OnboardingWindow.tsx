@@ -9,7 +9,7 @@ import { FactRow, GlassSegmented, Row, Rows, Tile, Working } from "./flyout/kit"
 
 type Step = "join" | "identify" | "daemon" | "done";
 
-const LABELS: Record<Step, string> = { join: "Join", identify: "Check", daemon: "Allow", done: "Done" };
+const LABELS: Record<Step, string> = { join: "Join", identify: "Check", daemon: "Enroll", done: "Done" };
 
 export function OnboardingWindow({
   mode,
@@ -117,16 +117,15 @@ export function OnboardingWindow({
             <HeroIcon name="lock-closed" size={20} />
           </span>
         }
-        title="Allow Orbit to run in the background"
+        title="Enroll this Mac"
       >
-        The Orbit agent runs before you log in, so Orbit can keep this Mac up to date. macOS asks you to allow it in
-        System Settings.
+        Orbit Agent runs before you log in, so Orbit can keep this Mac up to date.
       </Hero>
     );
     actions = (
       <>
         <SecondaryButton onClick={() => setStep("identify")}>Back</SecondaryButton>
-        <PrimaryButton onClick={() => setStep("done")}>Allow</PrimaryButton>
+        <PrimaryButton onClick={() => setStep("done")}>Enroll</PrimaryButton>
       </>
     );
   } else {
