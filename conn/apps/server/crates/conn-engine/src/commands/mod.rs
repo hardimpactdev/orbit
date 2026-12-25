@@ -141,6 +141,11 @@ pub(crate) enum Effect {
     /// follower runs again (T3's `RemoteDelegation.start` stream of `subagent.updated`).
     #[serde(rename = "delegated-task.remote-changed")]
     RemoteTaskChanged { thread_id: String, task_id: String },
+    /// Has the host disable the scheduled tasks bound to a settled thread. It runs beside the
+    /// thread's other effects: a later enable waits for it ([`crate::Engine::schedules_disabled`]),
+    /// and a session can take long to close.
+    #[serde(rename = "thread.disable-schedules")]
+    DisableSchedules { thread_id: String },
     /// Tells the host a thread was archived, deleted or settled (its terminals close).
     #[serde(rename = "thread.closed")]
     ThreadClosed {

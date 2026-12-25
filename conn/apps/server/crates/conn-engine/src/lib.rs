@@ -366,13 +366,19 @@ pub trait EngineHost: Send + Sync {
 
     /// A thread was archived, deleted or settled; end what it holds open (terminals).
     /// The effect settles once the returned future ends, so a replayed close finishes its
-    /// cleanup (a deleted or settled thread's scheduled tasks) before its row settles. An error is tried
+    /// cleanup (a deleted thread's scheduled tasks) before its row settles. An error is tried
     /// again, then recorded on the row (`failed`).
     fn thread_closed(
         &self,
         _thread_id: &str,
         _reason: ThreadClose,
     ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// A thread was settled; disable the scheduled tasks bound to it. An error is tried again as
+    /// [`Self::thread_closed`]'s is.
+    fn disable_schedules(&self, _thread_id: &str) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -587,6 +593,13 @@ pub trait Engine: Send + Sync {
         _settled_at: &'a str,
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(std::future::ready(Ok(true)))
+    }
+
+    /// Waits until every committed settle of `thread_id` disabled its scheduled tasks
+    /// ([`EngineHost::disable_schedules`]), so a task enabled after an unsettle stays enabled.
+    /// The caller holds nothing that disabling needs.
+    fn schedules_disabled<'a>(&'a self, _thread_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Whether a command already committed; retries must use its recorded target.

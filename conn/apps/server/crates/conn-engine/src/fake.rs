@@ -125,6 +125,8 @@ pub struct FakeProvider {
     /// Whether background tasks end with the provider process (`OpenedSession::background_tasks_end_with_process`).
     background_tasks_end_with_process: bool,
     close_delay: std::time::Duration,
+    /// See [`FakeProvider::with_close_gate`].
+    close_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// A close ends the running turn as interrupted, as a provider's close can.
     close_interrupts: bool,
     /// What a session's `close` answers; see [`Self::with_shared_runtime`].
@@ -231,6 +233,7 @@ impl FakeProvider {
             steer_calls: Arc::new(AtomicUsize::new(0)),
             background_wait: true,
             close_delay: std::time::Duration::ZERO,
+            close_gate: None,
             close_interrupts: false,
             closes_as: Arc::new(Mutex::new(Closed::RuntimeStopped)),
             after_close: Arc::default(),
@@ -301,6 +304,12 @@ impl FakeProvider {
     /// A provider whose sessions take `delay` to close, as a process given time to exit.
     pub fn with_close_delay(mut self, delay: std::time::Duration) -> Self {
         self.close_delay = delay;
+        self
+    }
+
+    /// A provider whose sessions start to close, then hold until `gate` has a permit.
+    pub fn with_close_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
+        self.close_gate = Some(gate);
         self
     }
 
@@ -478,6 +487,8 @@ struct FakeSession {
     fail_fork: bool,
     control_delay: std::time::Duration,
     close_delay: std::time::Duration,
+    /// See [`FakeProvider::with_close_gate`].
+    close_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// A close ends the running turn as interrupted, as a provider's close can.
     close_interrupts: bool,
     closes_as: Arc<Mutex<Closed>>,
@@ -660,6 +671,7 @@ impl Provider for FakeProvider {
                     fail_fork: self.fail_fork,
                     control_delay: self.control_delay,
                     close_delay: self.close_delay,
+                    close_gate: self.close_gate.clone(),
                     close_interrupts: self.close_interrupts,
                     closes_as: self.closes_as.clone(),
                     after_close: self.after_close.clone(),
@@ -1863,6 +1875,7 @@ impl Session for FakeSession {
         #[cfg(test)]
         self.closed_notify.notify_waiters();
         let delay = self.close_delay;
+        let gate = self.close_gate.clone();
         let closed = *crate::lock(&self.closes_as);
         let events = crate::lock(&self.events).take();
         let ending = self
@@ -1884,6 +1897,9 @@ impl Session for FakeSession {
             }
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
+            }
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
             }
             closed
         })

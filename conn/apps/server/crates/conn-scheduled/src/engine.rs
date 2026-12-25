@@ -233,6 +233,10 @@ impl TaskRunner for EngineRunner {
         })
     }
 
+    fn schedules_disabled(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.engine.schedules_disabled(&thread_id).await })
+    }
+
     fn has_queued_occurrence(
         &self,
         task_id: String,

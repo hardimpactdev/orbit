@@ -254,6 +254,9 @@ pub trait TaskRunner: Send + Sync + std::fmt::Debug {
     fn send(&self, request: SendRequest) -> BoxFuture<'_, Result<(), SendError>>;
     fn thread_shell(&self, thread_id: String)
     -> BoxFuture<'_, Result<Option<ThreadShell>, String>>;
+    /// Waits until every settle of the thread so far called
+    /// [`ScheduledTasks::disable_for_thread`].
+    fn schedules_disabled(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>>;
     /// Whether a queued run in the thread holds a message of this task.
     fn has_queued_occurrence(
         &self,
@@ -1428,6 +1431,13 @@ impl ScheduledTasks {
             (None, Some(command)) => format!("scheduled-task:{command}"),
             (None, None) => format!("scheduled-task:{}", conn_support::uuid_v4()),
         };
+        if input.enabled {
+            let bound = match &input.thread_id {
+                Some(thread) => Some(thread.clone()),
+                None => self.find(&id).await.and_then(|t| t.thread_id),
+            };
+            self.after_settles(bound, &id).await?;
+        }
         let mut tasks = self.inner.tasks.lock().await;
         let existing = tasks.iter().find(|t| t.id == id).cloned();
         if input.require_existing == Some(true) && existing.is_none() {
@@ -1576,6 +1586,25 @@ impl ScheduledTasks {
             .map_err(|_| TaskError::new("Could not read the destination thread.", Some(task_id)))
     }
 
+    /// Orders an enable after the thread's earlier settles: one undone since still disables the
+    /// tasks it found, and must not reverse this change. Called without the store's lock, which
+    /// disabling takes.
+    async fn after_settles(&self, thread_id: Option<String>, id: &str) -> Result<(), TaskError> {
+        let Some(thread) = thread_id else {
+            return Ok(());
+        };
+        self.inner
+            .runner
+            .schedules_disabled(thread)
+            .await
+            .map_err(|_| {
+                TaskError::new(
+                    "That thread is still being settled. Try again in a moment.",
+                    Some(id),
+                )
+            })
+    }
+
     /// Settling a thread disables its tasks, so none is enabled while it stays settled.
     async fn refuse_settled(&self, thread_id: &str, task_id: &str) -> Result<(), TaskError> {
         match self.destination(thread_id, task_id).await? {
@@ -1646,6 +1675,10 @@ impl ScheduledTasks {
     /// `setEnabled`. Pausing clears the next run; resuming plans it from now, and is refused
     /// while the bound thread is settled.
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<ScheduledTask, TaskError> {
+        if enabled {
+            let bound = self.find(id).await.and_then(|t| t.thread_id);
+            self.after_settles(bound, id).await?;
+        }
         let mut tasks = self.inner.tasks.lock().await;
         let Some(index) = tasks.iter().position(|t| t.id == id) else {
             return Err(TaskError::new("Schedule task not found.", Some(id)));

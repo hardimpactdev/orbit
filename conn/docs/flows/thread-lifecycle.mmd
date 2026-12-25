@@ -60,12 +60,15 @@ sequenceDiagram
   Server->>Engine: Commit thread.settled<br/>watches · automatic runs · limit recovery
   %%> What it does:
   %%> - Ends pull request watches, cancels queued automatic runs and disarms limit recovery in the same commit
+  Engine->>Server: Disable bound schedules<br/>every scheduled task of the thread
+  %%> What it does:
+  %%> - Runs at once, beside the thread's other cleanup, so a slow provider does not hold it. Unsettling never enables a schedule again
+  %%> - Creating, binding or enabling a schedule for the thread waits for it, so an enable after an unsettle stays
   Engine->>Provider: Close every provider session<br/>live and detached
   %%> What it does:
   %%> - Ends the session background work (monitors, wakeups, crons) that could wake the settled thread
-  Engine->>Server: Clean up the settled thread<br/>schedules · terminals · settle script
+  Engine->>Server: Clean up the settled thread<br/>terminals · settle script
   %%> What it does:
-  %%> - Disables every scheduled task bound to the thread. Unsettling never enables one again
   %%> - Closes its terminals and, for a new settlement, runs the project's settle script
   %%> While the thread is settled:
   %%> - Creating, binding or enabling a scheduled task for it fails with `ScheduledTaskError`

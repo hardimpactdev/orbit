@@ -681,6 +681,20 @@ impl EngineHost for Host {
         }
     }
 
+    fn disable_schedules(&self, thread_id: &str) -> BoxFuture<'_, Result<(), String>> {
+        let tasks = self.features().and_then(|f| f.scheduled_tasks.clone());
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            let Some(tasks) = tasks else {
+                return Ok(());
+            };
+            tasks
+                .disable_for_thread(&thread_id)
+                .await
+                .map_err(|e| format!("disabling the thread's scheduled tasks: {e}"))
+        })
+    }
+
     fn thread_closed(
         &self,
         thread_id: &str,
@@ -691,17 +705,17 @@ impl EngineHost for Host {
             // transition to settled.
             ThreadClose::Settled { settled_at } => {
                 self.clean_up_settled(thread_id, Some(settled_at.clone()), true);
-                return self.disable_schedules(thread_id);
+                return Box::pin(std::future::ready(Ok(())));
             }
             ThreadClose::SettledAgain { settled_at } => {
                 self.clean_up_settled(thread_id, Some(settled_at.clone()), false);
-                return self.disable_schedules(thread_id);
+                return Box::pin(std::future::ready(Ok(())));
             }
             // Its settle script may have run already: the terminals close for the thread's
             // current settlement, and no script runs.
             ThreadClose::SettledUnnamed => {
                 self.clean_up_settled(thread_id, None, false);
-                return self.disable_schedules(thread_id);
+                return Box::pin(std::future::ready(Ok(())));
             }
             ThreadClose::Archived | ThreadClose::Deleted => {
                 // A closed thread compacts nothing: its waiting timer ends now.
@@ -813,22 +827,6 @@ impl EngineHost for Host {
 const DEVICE_RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Host {
-    /// Disables the scheduled tasks bound to a settled thread. An error is tried again with the
-    /// close.
-    fn disable_schedules(&self, thread_id: &str) -> BoxFuture<'_, Result<(), String>> {
-        let tasks = self.features().and_then(|f| f.scheduled_tasks.clone());
-        let thread_id = thread_id.to_owned();
-        Box::pin(async move {
-            let Some(tasks) = tasks else {
-                return Ok(());
-            };
-            tasks
-                .disable_for_thread(&thread_id)
-                .await
-                .map_err(|e| format!("disabling the thread's scheduled tasks: {e}"))
-        })
-    }
-
     /// `cleanUpSettledThread` (`ThreadSettlementService.ts:700`) for the committed settlement
     /// named by `settled_at`, one cleanup at a time. While that settlement is still the
     /// thread's, `closeOnSettle` closes its `stopOnSettle` terminals and then every idle one;
@@ -2179,6 +2177,8 @@ mod tests {
 
     /// A settle, through the engine and the host, disables the thread's scheduled task and no
     /// other thread's; the settled thread takes no new one, and an unsettle enables nothing.
+    /// None of it waits for a slow provider: a task enabled after the unsettle, while the
+    /// settle's session close still runs, stays enabled once that ends.
     #[tokio::test(flavor = "current_thread")]
     async fn a_settle_disables_the_threads_scheduled_tasks() {
         use crate::services::scheduled::{
@@ -2195,6 +2195,11 @@ mod tests {
             title: "Project".into(),
             workspace_root: root.clone(),
         }];
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let provider = Arc::new(
+            conn_engine::fake::FakeProvider::new("claudeAgent").with_close_gate(gate.clone()),
+        );
+        config.providers = vec![provider.clone()];
         config.host = Some(host.clone());
         let engine = Arc::new(conn_engine::SqliteEngine::open(config).unwrap());
         let tasks = ScheduledTasks::start(Config {
@@ -2232,7 +2237,7 @@ mod tests {
                 "id": id, "title": id, "prompt": id, "enabled": true,
                 "schedule": {"type": "interval", "everyMs": 86_400_000}, "projectId": project,
                 "threadId": thread, "workspaceStrategy": {"type": "root"},
-                "modelSelection": {"instanceId": "codex", "model": "gpt-5"},
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
                 "runtimeMode": "auto", "interactionMode": "default",
             }))
             .unwrap()
@@ -2241,13 +2246,35 @@ mod tests {
             send(
                 json!({"type":"thread.create","commandId":format!("create-{thread}"),
                 "threadId":thread,"projectId":project,"title":thread,
-                "modelSelection":{"instanceId":"codex","model":"gpt-5"},
+                "modelSelection":{"instanceId":"claudeAgent","model":"claude-haiku-5-5"},
                 "runtimeMode":"auto","interactionMode":"default","branch":null,
                 "worktreePath":null,"createdBy":"user","creationSource":"web"}),
             )
             .await;
             tasks.upsert(task(thread, thread)).await.unwrap();
         }
+        tasks.upsert(task("untouched", "settled")).await.unwrap();
+        send(
+            json!({"type":"message.dispatch","commandId":"send","threadId":"settled",
+            "messageId":"message","text":"hello","attachments":[],
+            "dispatchMode":{"type":"start_immediately"},"createdBy":"user",
+            "creationSource":"web"}),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let p = engine
+                    .get_thread_projection("settled".into())
+                    .await
+                    .unwrap();
+                if p["runs"][0]["status"] == "completed" {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run ends");
         let enabled = |id: &'static str| {
             let tasks = tasks.clone();
             async move { tasks.find(id).await.unwrap().enabled }
@@ -2277,6 +2304,48 @@ mod tests {
         .await;
         assert!(!enabled("settled").await, "an unsettle enables nothing");
         assert!(tasks.set_enabled("settled", true).await.unwrap().enabled);
+
+        // Settled and undone again, with the sessions of the first settle still closing: the
+        // enable follows at once and waits only for the settle's disable.
+        send(json!({"type":"thread.settle","commandId":"settle-2","threadId":"settled"})).await;
+        send(
+            json!({"type":"thread.unsettle","commandId":"unsettle-2","threadId":"settled",
+            "reason":"user"}),
+        )
+        .await;
+        assert!(tasks.set_enabled("settled", true).await.unwrap().enabled);
+        tasks.upsert(task("new", "settled")).await.unwrap();
+        assert_eq!(
+            provider.closed.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first settle's close started"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                host.settlement_wake.notified()
+            )
+            .await
+            .is_err(),
+            "and still holds the thread's other cleanup"
+        );
+        gate.add_permits(1);
+        // The host's cleanup is the last effect of each settle.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            host.settlement_wake.notified(),
+        )
+        .await
+        .expect("the held close ends");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        for (id, expected) in [
+            ("settled", true),
+            ("new", true),
+            ("other", true),
+            ("untouched", false),
+        ] {
+            assert_eq!(enabled(id).await, expected, "{id}");
+        }
 
         engine.shutdown().await;
         host.terminals.shutdown().await;

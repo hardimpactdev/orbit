@@ -406,27 +406,28 @@ pub fn monitor_runs(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Called in the write that ends a run. A run that ends on a settled thread closes the thread's
-/// provider sessions, so nothing its turn started survives it; then [`deliver_run_end`].
-///
-/// The close goes first: the thread's effects run in order, so a run started below, or by the
-/// caller after this, opens its own session. A run already active (sent while the ended run's
-/// checkpoint was captured) keeps its session, and closes it at its own end.
+/// The close of a settled thread's provider sessions, for the write that ends its run: nothing
+/// the turn started survives it. The thread's effects run in order, so a run started after this
+/// write opens its own session. `None` while a run is active: its session stays until its end.
+pub(crate) fn close_settled(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Option<Effect>> {
+    let settled = tx
+        .thread(thread_id)?
+        .is_some_and(|thread| crate::is_settled(&thread));
+    Ok(
+        (settled && active_run(tx, thread_id)?.is_none()).then(|| Effect::CloseThreadSessions {
+            thread_id: thread_id.to_owned(),
+        }),
+    )
+}
+
+/// Called in the write that ends a run: [`close_settled`], then [`deliver_run_end`], which may
+/// start the next run.
 pub(crate) fn on_run_end(
     tx: &mut Tx<'_>,
     thread_id: &str,
     run_id: &str,
 ) -> StoreResult<Vec<Effect>> {
-    let mut effects = vec![];
-    if tx
-        .thread(thread_id)?
-        .is_some_and(|thread| crate::is_settled(&thread))
-        && active_run(tx, thread_id)?.is_none()
-    {
-        effects.push(Effect::CloseThreadSessions {
-            thread_id: thread_id.to_owned(),
-        });
-    }
+    let mut effects: Vec<Effect> = close_settled(tx, thread_id)?.into_iter().collect();
     effects.extend(deliver_run_end(tx, thread_id, run_id)?);
     Ok(effects)
 }

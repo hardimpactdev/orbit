@@ -299,6 +299,7 @@ impl Inner {
                 }
             }
             self.settle_ran(id, outcome.err()).await;
+            self.effect_settled.notify_waiters();
             #[cfg(test)]
             crate::lock(&self.worker_hooks).settled.notify_waiters();
         }

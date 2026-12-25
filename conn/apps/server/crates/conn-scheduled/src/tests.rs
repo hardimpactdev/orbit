@@ -76,6 +76,9 @@ impl TaskRunner for Fake {
         let shell = (self.shell)(thread_id);
         Box::pin(async move { Ok(shell) })
     }
+    fn schedules_disabled(&self, _thread_id: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
     fn has_queued_occurrence(
         &self,
         task: String,
