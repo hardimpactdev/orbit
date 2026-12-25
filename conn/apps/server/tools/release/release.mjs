@@ -7,7 +7,7 @@
 //   check-archive   FILE --kind linux|macos-unsigned|macos-signed --version V
 //                   [--sha256-file F] [--commit C]  (--commit checks the bundle's Info.plist too)
 //   check-station   DIR --sha S --version V [--sha256 H]
-//                   DIR holds exactly orbit-station-<S>-linux-x86_64.tar.gz and its .sha256: the
+//                   DIR holds exactly conn-server-<S>-linux-x86_64.tar.gz and its .sha256: the
 //                   strict sidecar, the digest, the linux layout, a static x86-64 conn-server
 //   manifest        --zip F --version V --tag T --commit C --repository R --run-id I --run-attempt A --out F
 //   check-manifest  --manifest F --zip F --version V --tag T --commit C --repository R

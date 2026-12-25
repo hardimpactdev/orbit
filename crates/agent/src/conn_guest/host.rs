@@ -1,12 +1,12 @@
-//! The host Node's own Conn Server ("host Station"), reached through its CLI.
+//! The host Node's own Conn Server, reached through its CLI.
 //!
 //! A Node may run one Conn Server for its user: a systemd unit on Linux, a launchd job on macOS. Orbit never installed
 //! it, so the Technician finds it from what the host itself runs. The service's descriptor (the unit file or the job's
 //! plist) names the binary, the account it runs as and how it names its state folder. The folder's `environment-id`
-//! file says which Conn environment it serves, and every order names that environment: a Station serving another one
+//! file says which Conn environment it serves, and every order names that environment: a Conn Server serving another one
 //! is never touched.
 //!
-//! [`locate`] answers a [`HostStation`]; [`HostStation::cli`] runs its CLI as the Station's account against its state
+//! [`locate`] answers a [`HostConnServer`]; [`HostConnServer::cli`] runs its CLI as the Conn Server's account against its state
 //! folder. Host session issuance ([`session_issue`]) and host self-registration ([`super::register`]) use them. No token enters a
 //! command line, a log or an error.
 
@@ -22,16 +22,17 @@ use zeroize::Zeroizing;
 
 use super::{Cli, issue_sealed, text};
 
-/// Runs a located Station's CLI with the given arguments and answers its standard output ([`HostStation::cli`] on a
+/// Runs a located Conn Server's CLI with the given arguments and answers its standard output ([`HostConnServer::cli`] on a
 /// live host).
-pub type StationCli<'a> = &'a dyn Fn(&HostStation, &[&str]) -> Result<Zeroizing<String>, String>;
+pub type ConnServerCli<'a> =
+    &'a dyn Fn(&HostConnServer, &[&str]) -> Result<Zeroizing<String>, String>;
 
-/// The systemd unit a Linux host Station runs as.
+/// The systemd unit a Linux host Conn Server runs as.
 pub const SYSTEMD_UNIT: &str = "conn-server.service";
-/// The launchd job labels a macOS host Station runs as: Conn Server, then a T3 server, whose CLI takes the same
+/// The launchd job labels a macOS host Conn Server runs as: Conn Server, then a T3 server, whose CLI takes the same
 /// `auth session` commands.
 pub const LAUNCHD_LABELS: [&str; 2] = ["com.nckrtl.conn-server", "com.t3tools.t3code.service"];
-/// The file in a Station's state folder that names its environment.
+/// The file in a Conn Server's state folder that names its environment.
 pub const ENVIRONMENT_ID_FILE: &str = "environment-id";
 /// The prefix of the subject the Gateway issues a held session under; 32 lowercase hex digits follow.
 pub const ORBIT_HELD_PREFIX: &str = "orbit-held-";
@@ -42,7 +43,7 @@ const CLI_OUTPUT_LIMIT: usize = 1024 * 1024;
 /// The `PATH` the CLI runs with.
 const CLI_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-/// A subject the Station counts as held by the Orbit Gateway: `orbit-held-` and 32 lowercase hex digits, as
+/// A subject the Conn Server counts as held by the Orbit Gateway: `orbit-held-` and 32 lowercase hex digits, as
 /// `conn-server`'s `auth::is_hub_held_subject` reads it.
 #[must_use]
 pub fn orbit_held_subject(subject: &str) -> bool {
@@ -54,7 +55,7 @@ pub fn orbit_held_subject(subject: &str) -> bool {
     })
 }
 
-/// An environment id as the Gateway and the Station name it.
+/// An environment id as the Gateway and the Conn Server name it.
 #[must_use]
 pub fn environment_id(id: &str) -> bool {
     id.len() <= 128 && text(id)
@@ -69,7 +70,7 @@ pub struct Account {
     pub home: PathBuf,
 }
 
-/// What a host Station's service descriptor says, before any account or file on the host is read.
+/// What a host Conn Server's service descriptor says, before any account or file on the host is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Descriptor {
     /// The unit file or plist it came from, for errors.
@@ -91,16 +92,16 @@ pub enum RunAs {
     Named(Option<String>),
 }
 
-/// A host Station found on this Node and verified to serve the environment an order named.
+/// A host Conn Server found on this Node and verified to serve the environment an order named.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostStation {
+pub struct HostConnServer {
     /// The descriptor it was found from.
     pub source: PathBuf,
     /// The binary the service runs, absolute.
     pub binary: PathBuf,
     /// The account the service runs as.
     pub account: Account,
-    /// The Station's state folder, absolute.
+    /// The Conn Server's state folder, absolute.
     pub state_dir: PathBuf,
     /// The environment its state folder names.
     pub environment_id: String,
@@ -108,13 +109,13 @@ pub struct HostStation {
     /// running listener before using this field, since the default can be occupied.
     pub port: u16,
     /// The host its descriptor tells it to listen on, as written; `None` when it names none. macOS dials
-    /// [`HostStation::address`]. Linux reads the running listener instead.
+    /// [`HostConnServer::address`]. Linux reads the running listener instead.
     pub listen_host: Option<String>,
 }
 
 /// What [`locate`] reads from the host. [`LiveHost`] reads the real one.
 pub trait HostSystem {
-    /// The descriptors of every host Station installed on this Node; one that cannot be read is an `Err` naming it.
+    /// The descriptors of every host Conn Server installed on this Node; one that cannot be read is an `Err` naming it.
     fn descriptors(&self) -> Vec<Result<Descriptor, String>>;
     /// The account named `name`.
     ///
@@ -130,14 +131,14 @@ pub trait HostSystem {
     fn environment_id(&self, state_dir: &Path) -> Result<Option<String>, String>;
 }
 
-/// The host Station on this Node that serves `environment`.
+/// The host Conn Server on this Node that serves `environment`.
 ///
 /// # Errors
-/// - `conn.host_station_missing` when no host Station is installed, or none can be resolved;
-/// - `conn.environment_mismatch` when the installed Stations serve other environments;
+/// - `conn.host_station_missing` when no host Conn Server is installed, or none can be resolved;
+/// - `conn.environment_mismatch` when the installed Conn Servers serve other environments;
 /// - `conn.host_station_ambiguous` when more than one serves it.
-pub fn locate(host: &dyn HostSystem, environment: &str) -> Result<HostStation, String> {
-    locate_with_scope(host, environment).map(|(station, _)| station)
+pub fn locate(host: &dyn HostSystem, environment: &str) -> Result<HostConnServer, String> {
+    locate_with_scope(host, environment).map(|(conn_server, _)| conn_server)
 }
 
 /// As [`locate`], retaining which service manager owns the selected descriptor.
@@ -147,7 +148,7 @@ pub fn locate(host: &dyn HostSystem, environment: &str) -> Result<HostStation, S
 pub fn locate_with_scope(
     host: &dyn HostSystem,
     environment: &str,
-) -> Result<(HostStation, RunAs), String> {
+) -> Result<(HostConnServer, RunAs), String> {
     if !environment_id(environment) {
         return Err("params: environment_id is not valid".into());
     }
@@ -161,12 +162,13 @@ pub fn locate_with_scope(
     let mut others = Vec::new();
     let mut unresolved = Vec::new();
     for descriptor in descriptors {
-        let station = descriptor.and_then(|d| resolve(host, &d).map(|station| (station, d.user)));
-        match station {
-            Ok((station, scope)) if station.environment_id == environment => {
-                found.push((station, scope))
+        let conn_server =
+            descriptor.and_then(|d| resolve(host, &d).map(|conn_server| (conn_server, d.user)));
+        match conn_server {
+            Ok((conn_server, scope)) if conn_server.environment_id == environment => {
+                found.push((conn_server, scope))
             }
-            Ok((station, _)) => others.push(station.environment_id),
+            Ok((conn_server, _)) => others.push(conn_server.environment_id),
             Err(error) => unresolved.push(error),
         }
     }
@@ -192,12 +194,12 @@ pub fn locate_with_scope(
     }
 }
 
-/// The Station one descriptor names: its binary, account, state folder and environment.
+/// The Conn Server one descriptor names: its binary, account, state folder and environment.
 ///
 /// # Errors
 /// The descriptor names no executable binary, an unknown account or no usable state folder, or the folder names no
 /// environment.
-pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostStation, String> {
+pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostConnServer, String> {
     let source = d.source.display();
     let (program, args, wrapper_env) = unwrap_env(&d.program);
     let program = program.ok_or_else(|| format!("{source} names no program"))?;
@@ -220,20 +222,26 @@ pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostStation, Str
             .map(|(_, v)| v.clone())
             .filter(|v| !v.is_empty())
     };
-    let state_dir = state_dir(args, &env, &account.home)
+    let state_dirs = state_dirs(args, &env, &account.home)
         .ok_or_else(|| format!("{source} names no absolute state folder"))?;
-    let environment_id = host
-        .environment_id(&state_dir)?
-        .filter(|id| environment_id(id))
-        .ok_or_else(|| {
-            format!(
-                "{source}: {} names no environment",
-                state_dir.join(ENVIRONMENT_ID_FILE).display()
-            )
-        })?;
+    let mut served = None;
+    for dir in &state_dirs {
+        // A folder that cannot be read stops the search: the server may well run on it.
+        if let Some(id) = host.environment_id(dir)?.filter(|id| environment_id(id)) {
+            served = Some((dir.clone(), id));
+            break;
+        }
+    }
+    let (state_dir, environment_id) = served.ok_or_else(|| {
+        let files: Vec<String> = state_dirs
+            .iter()
+            .map(|dir| dir.join(ENVIRONMENT_ID_FILE).display().to_string())
+            .collect();
+        format!("{source}: {} names no environment", files.join(" or "))
+    })?;
     let port =
         listen_port(args, &env).ok_or_else(|| format!("{source} names no valid listening port"))?;
-    Ok(HostStation {
+    Ok(HostConnServer {
         source: d.source.clone(),
         binary,
         account,
@@ -244,21 +252,23 @@ pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostStation, Str
     })
 }
 
-/// The one host Station installed on this Node, whatever environment it serves, for self-registration. `None` when no
-/// host Station is installed. Only host service descriptors are read, so an Instance's Station is never found.
+/// The one host Conn Server installed on this Node, whatever environment it serves, for self-registration. `None` when no
+/// host Conn Server is installed. Only host service descriptors are read, so an Instance's Conn Server is never found.
 ///
 /// # Errors
-/// - `conn.host_station_missing` when Stations are installed but none can be resolved;
+/// - `conn.host_station_missing` when Conn Servers are installed but none can be resolved;
 /// - `conn.host_station_ambiguous` when more than one resolves.
-pub fn discover(host: &dyn HostSystem) -> Result<Option<HostStation>, String> {
-    Ok(discover_with_scope(host)?.map(|(station, _)| station))
+pub fn discover(host: &dyn HostSystem) -> Result<Option<HostConnServer>, String> {
+    Ok(discover_with_scope(host)?.map(|(conn_server, _)| conn_server))
 }
 
 /// As [`discover`], retaining which service manager owns the selected descriptor.
 ///
 /// # Errors
 /// The same discovery errors as [`discover`].
-pub fn discover_with_scope(host: &dyn HostSystem) -> Result<Option<(HostStation, RunAs)>, String> {
+pub fn discover_with_scope(
+    host: &dyn HostSystem,
+) -> Result<Option<(HostConnServer, RunAs)>, String> {
     let descriptors = host.descriptors();
     if descriptors.is_empty() {
         return Ok(None);
@@ -266,8 +276,8 @@ pub fn discover_with_scope(host: &dyn HostSystem) -> Result<Option<(HostStation,
     let mut found = Vec::new();
     let mut unresolved = Vec::new();
     for descriptor in descriptors {
-        match descriptor.and_then(|d| resolve(host, &d).map(|station| (station, d.user))) {
-            Ok(station) => found.push(station),
+        match descriptor.and_then(|d| resolve(host, &d).map(|conn_server| (conn_server, d.user))) {
+            Ok(conn_server) => found.push(conn_server),
             Err(error) => unresolved.push(error),
         }
     }
@@ -305,12 +315,15 @@ fn flag_value(args: &[String], names: &[&str]) -> Option<String> {
     value.filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
 }
 
-/// The port as `conn-server`'s CLI reads it: `--listen host:port`, else `--port`, else `$T3CODE_PORT`, else the
-/// default. `None` for a value that is not a port.
+/// The port as `conn-server`'s CLI reads it: `--listen host:port`, else `--port`, else `$CONN_PORT`, else the older
+/// `$T3CODE_PORT`, else the default. `None` for a value that is not a port.
 fn listen_port(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<u16> {
     let raw = match flag_value(args, &["--listen"]) {
         Some(listen) => listen.rsplit_once(':')?.1.to_owned(),
-        None => match flag_value(args, &["--port"]).or_else(|| env("T3CODE_PORT")) {
+        None => match flag_value(args, &["--port"])
+            .or_else(|| env("CONN_PORT"))
+            .or_else(|| env("T3CODE_PORT"))
+        {
             Some(port) => port,
             None => return Some(super::PORT),
         },
@@ -319,11 +332,13 @@ fn listen_port(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<
 }
 
 /// The listen host with the same precedence as [`listen_port`]: `--listen host:port`, else `--host`, else
-/// `$T3CODE_HOST`.
+/// `$CONN_HOST`, else the older `$T3CODE_HOST`.
 fn listen_host(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     match flag_value(args, &["--listen"]) {
         Some(listen) => listen.rsplit_once(':').map(|(host, _)| host.to_owned()),
-        None => flag_value(args, &["--host"]).or_else(|| env("T3CODE_HOST")),
+        None => flag_value(args, &["--host"])
+            .or_else(|| env("CONN_HOST"))
+            .or_else(|| env("T3CODE_HOST")),
     }
 }
 
@@ -358,14 +373,15 @@ fn assignment(word: &str) -> Option<(String, String)> {
     valid.then(|| (name.to_owned(), value.to_owned()))
 }
 
-/// The state folder as `conn-server`'s `home::resolve_state_dir` names it: `--state-dir`, else `<--base-dir>/userdata`
-/// (also `--home-dir`), else `$T3CODE_HOME/userdata`, else `$CONN_SERVER_HOME`, else `$HOME/.t3/userdata`. `~` expands
-/// to the home; a relative folder is refused, as the service's working folder is not known.
-fn state_dir(
+/// The state folders the service may run on, in the order they are tried: `--state-dir`, else `<--base-dir>/userdata`
+/// (also `--home-dir`), else `$CONN_HOME/userdata`, else the older `$T3CODE_HOME/userdata`. A service that names none
+/// runs on `$HOME/.conn/userdata`, or on `$HOME/.t3/userdata` while its Conn Server still has the T3 defaults. `~`
+/// expands to the home; a relative folder is refused, as the service's working folder is not known.
+fn state_dirs(
     args: &[String],
     env: &dyn Fn(&str) -> Option<String>,
     account_home: &Path,
-) -> Option<PathBuf> {
+) -> Option<Vec<PathBuf>> {
     let flag = |names: &[&str]| flag_value(args, names);
     let home = env("HOME").map_or_else(|| account_home.to_owned(), PathBuf::from);
     let expand = |raw: String| match raw.strip_prefix('~') {
@@ -373,16 +389,21 @@ fn state_dir(
         Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
         _ => PathBuf::from(raw),
     };
+    let named = flag(&["--base-dir", "--home-dir"])
+        .or_else(|| env("CONN_HOME"))
+        .or_else(|| env("T3CODE_HOME"));
     let raw = if let Some(dir) = flag(&["--state-dir"]) {
-        expand(dir)
-    } else if let Some(base) = flag(&["--base-dir", "--home-dir"]).or_else(|| env("T3CODE_HOME")) {
-        expand(base).join("userdata")
-    } else if let Some(dir) = env("CONN_SERVER_HOME") {
-        expand(dir)
+        vec![expand(dir)]
+    } else if let Some(base) = named {
+        vec![expand(base).join("userdata")]
     } else {
-        home.join(".t3").join("userdata")
+        [".conn", ".t3"]
+            .map(|base| home.join(base).join("userdata"))
+            .into()
     };
-    raw.is_absolute().then(|| normalize(&raw))
+    raw.iter()
+        .map(|dir| dir.is_absolute().then(|| normalize(dir)))
+        .collect()
 }
 
 /// `.` and `..` resolved by name, as the server resolves its folder; symlinks are not followed.
@@ -400,8 +421,8 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-impl HostStation {
-    /// Where this host reaches the Station: the address its descriptor names, or loopback when it names none or
+impl HostConnServer {
+    /// Where this host reaches the Conn Server: the address its descriptor names, or loopback when it names none or
     /// listens on all addresses. `None` for a host that is not an IPv4 address. The caller must check that the
     /// address belongs to this machine before it sends a bearer there.
     #[must_use]
@@ -419,7 +440,7 @@ impl HostStation {
         Some(SocketAddrV4::new(ip, self.port))
     }
 
-    /// Runs the Station's CLI with `args` and `--state-dir <folder>`, as the Station's account, and answers its
+    /// Runs the Conn Server's CLI with `args` and `--state-dir <folder>`, as the Conn Server's account, and answers its
     /// standard output. The arguments carry no secret; the output may, so it is held zeroized.
     ///
     /// # Errors
@@ -480,7 +501,7 @@ impl HostStation {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostIssueParams {
-    /// The environment the host Station must serve; any other is refused.
+    /// The environment the host Conn Server must serve; any other is refused.
     pub environment_id: String,
     /// `orbit-held-<32 lowercase hex>`, one per held session, so a resent order never leaves two.
     pub subject: String,
@@ -506,21 +527,21 @@ impl HostIssueParams {
     }
 }
 
-/// `conn.host_session_issue`: a session of the host Station serving `p.environment_id` that lasts until revoked,
+/// `conn.host_session_issue`: a session of the host Conn Server serving `p.environment_id` that lasts until revoked,
 /// issued under `p.subject` with the server's default scopes and sealed to `p.seal_to`. A session an earlier run left
-/// under the subject goes first. `run` runs the located Station's CLI ([`HostStation::cli`] on a live host). Answers
+/// under the subject goes first. `run` runs the located Conn Server's CLI ([`HostConnServer::cli`] on a live host). Answers
 /// `{session_id, sealed}`.
 ///
 /// # Errors
-/// The params are invalid, no host Station serves the environment, or the CLI or sealing failed.
+/// The params are invalid, no host Conn Server serves the environment, or the CLI or sealing failed.
 pub fn session_issue(
     host: &dyn HostSystem,
-    run: StationCli<'_>,
+    run: ConnServerCli<'_>,
     p: &HostIssueParams,
 ) -> Result<Value, String> {
     p.check()?;
-    let station = locate(host, &p.environment_id)?;
-    let cli: Cli<'_> = &|args| run(&station, args);
+    let conn_server = locate(host, &p.environment_id)?;
+    let cli: Cli<'_> = &|args| run(&conn_server, args);
     issue_sealed(cli, &p.subject, &p.label, &p.seal_to)
 }
 
@@ -531,7 +552,7 @@ pub fn session_issue(
 pub fn session_issue_action(host: &dyn HostSystem, params: &Value) -> Result<Value, String> {
     let p: HostIssueParams =
         serde_json::from_value(params.clone()).map_err(|e| format!("params: {e}"))?;
-    session_issue(host, &|station, args| station.cli(args), &p)
+    session_issue(host, &|conn_server, args| conn_server.cli(args), &p)
 }
 
 /// An action's error with the code its message leads with (`conn.host_station_missing: …`), so a client can branch.

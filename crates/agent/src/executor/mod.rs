@@ -87,7 +87,7 @@ pub struct Context {
     pub recent_use: std::sync::Arc<crate::wake::idle::RecentUse>,
     /// Containers whose Conn Server Station restart was deferred due to active turns, swept
     /// lazily once idle.
-    pub deferred_stations: std::sync::Arc<orbit_agent::conn_guest::DeferredStationSet>,
+    pub deferred_conn_servers: std::sync::Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
     /// Wakes the event-driven WireGuard LAN peer controller after `node.wireguard_converge`.
     pub lan_peers_trigger: std::sync::Arc<tokio::sync::Notify>,
 }
@@ -404,8 +404,8 @@ pub(crate) mod tests {
             running: bus::Running::default(),
             hibernation: crate::wake::idle::Settings::default(),
             recent_use: std::sync::Arc::new(crate::wake::idle::RecentUse::default()),
-            deferred_stations: std::sync::Arc::new(
-                orbit_agent::conn_guest::DeferredStationSet::default(),
+            deferred_conn_servers: std::sync::Arc::new(
+                orbit_agent::conn_guest::DeferredConnServerSet::default(),
             ),
             lan_peers_trigger: std::sync::Arc::new(tokio::sync::Notify::new()),
         }

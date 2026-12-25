@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -707,16 +708,22 @@ def publish(directory, sha, packages, *, channel=MAIN):
 #
 # conn-server-linux.yml publishes the Linux Conn Server to the same rolling release, through its own
 # path: its own allowlist, pair validation, lock and retention. Nothing here touches a Gateway or
-# Agent asset, and publish()/prunable_builds() above never match a Station name.
+# Agent asset, and publish()/prunable_builds() above never match a Conn Server name.
+#
+# Each build is published under two names with the same bytes: `conn-server-<sha>`, which the Hub
+# resolves first, and `orbit-station-<sha>`, which Hubs and nodes from before the rename still need.
 
 STATION_REPOSITORY = "hardimpactdev/orbit"
 STATION_WORKFLOW = CONN_SERVER.path
 STATION_PLATFORM = "linux-x86_64"
+# The name the build stages and verifies, then the older name co-published from the same bytes.
+STATION_PRODUCTS = ("conn-server", "orbit-station")
 STATION_ASSET = re.compile(
-    rf"orbit-station-(?P<commit>[0-9a-f]{{40}})-{STATION_PLATFORM}\.tar\.gz(?P<sidecar>\.sha256)?")
+    rf"(?P<product>{'|'.join(STATION_PRODUCTS)})-(?P<commit>[0-9a-f]{{40}})-{STATION_PLATFORM}"
+    r"\.tar\.gz(?P<sidecar>\.sha256)?")
 # GitHub enforces uniqueness per filename. Check both names before and after creating
 # the current lock, then bind the mutation and cleanup to the uploaded asset ID.
-STATION_LOCK_NAMES = ("orbit-station-publish.lock", "conn-server-publish.lock")
+STATION_LOCK_NAMES = ("conn-server-publish.lock", "orbit-station-publish.lock")
 STATION_LOCK = STATION_LOCK_NAMES[0]
 LOCK_WAIT_SECONDS = 25 * 60
 LOCK_POLL_SECONDS = 15
@@ -734,9 +741,14 @@ class StationError(ValueError):
     """The Station publication refused, before any write or leaving every existing file unchanged."""
 
 
-def station_names(sha):
-    archive = f"orbit-station-{sha}-{STATION_PLATFORM}.tar.gz"
+def station_names(sha, product=STATION_PRODUCTS[0]):
+    archive = f"{product}-{sha}-{STATION_PLATFORM}.tar.gz"
     return archive, f"{archive}.sha256"
+
+
+def station_pairs(sha):
+    """Both published (archive, sidecar) pairs of a commit, the staged name first."""
+    return [station_names(sha, product) for product in STATION_PRODUCTS]
 
 
 def station_sidecar(digest, name):
@@ -875,22 +887,22 @@ def published_digest(asset):
 
 
 def station_actions(rows, sha, digests, channel=MAIN):
-    """What to write for this commit's pair, given the release's assets: [("delete", asset) |
+    """What to write for this commit's two pairs, given the release's assets: [("delete", asset) |
     ("upload", name)], archive before sidecar. `digests` maps each name to its verified SHA-256.
 
     A published (uploaded) member must equal the verified rebuild byte for byte, so verified bytes
     stay immutable: a mismatch refuses everything before any write. A member GitHub never finished
-    (`starter`) is deleted and uploaded again; a missing one is uploaded. A complete matching pair
-    needs nothing."""
-    archive, sidecar = station_names(sha)
+    (`starter`) is deleted and uploaded again; a missing one is uploaded. Complete matching pairs
+    need nothing."""
+    names = [name for pair in station_pairs(sha) for name in pair]
     existing = {}
     for asset in rows:
-        if asset.get("name") in (archive, sidecar):
+        if asset.get("name") in names:
             if asset["name"] in existing:
                 raise StationError(f"{asset['name']} is listed twice on {channel.tag}")
             existing[asset["name"]] = asset
     actions = []
-    for name in (archive, sidecar):
+    for name in names:
         old = existing.get(name)
         if old is None:
             actions.append(("upload", name))
@@ -1034,8 +1046,8 @@ def lock_holder(job, environ=None):
 
 
 def station_publish(directory, sha, *, expected=None, environ=None, channel=MAIN):
-    """Upload this commit's verified Station pair to the channel's release (builds-main by
-    default); return the accepted SHA-256."""
+    """Upload this commit's verified Conn Server bytes to the channel's release (builds-main by
+    default) under both names, in one locked pass; return the accepted SHA-256."""
     # Reviewed opt-in before any write (publishing.py): refuses while the channel's switch is off.
     require_channel(channel)
     station_trusted_run(sha, environ)
@@ -1043,51 +1055,68 @@ def station_publish(directory, sha, *, expected=None, environ=None, channel=MAIN
     if expected is not None and expected != digest:
         raise StationError(f"{archive.name}: the staged archive is not the one the build verified "
                            f"({digest} against {expected})")
-    digests = {archive.name: digest, sidecar.name: file_sha256(sidecar)}
-    files = {archive.name: archive, sidecar.name: sidecar}
     repo = os.environ["GITHUB_REPOSITORY"]
-    release_id = rolling_release(repo, sha, channel=channel)
-    holder = lock_holder("publish", environ)
-    lock_id = acquire_station_lock(repo, release_id, holder)
-    try:
-        rows = station_locked_assets(release_id, holder, lock_id)
-        for action, target in station_actions(rows, sha, digests, channel):
-            if action == "delete":
-                gh_delete_asset(repo, target)
-            else:
-                gh("release", "upload", channel.tag, "--repo", repo, str(files[target]))
-        # Read back: both members uploaded with exactly the verified digests.
-        if station_actions(station_locked_assets(release_id, holder, lock_id), sha, digests, channel):
-            raise StationError(f"{archive.name}: the pair is still incomplete on {channel.tag} after the upload")
-    finally:
-        release_station_lock(repo, release_id, holder, lock_id)
+    with tempfile.TemporaryDirectory() as staging:
+        files = {}
+        for archive_name, sidecar_name in station_pairs(sha):
+            # The verified archive itself under each name, never a second build.
+            files[archive_name] = Path(staging) / archive_name
+            shutil.copyfile(archive, files[archive_name])
+            files[sidecar_name] = Path(staging) / sidecar_name
+            files[sidecar_name].write_bytes(station_sidecar(digest, archive_name))
+        digests = {name: file_sha256(path) for name, path in files.items()}
+        if any(digests[name] != digest for name, _ in station_pairs(sha)):
+            raise StationError(f"{archive.name}: the staged archive changed while it was copied")
+        release_id = rolling_release(repo, sha, channel=channel)
+        holder = lock_holder("publish", environ)
+        lock_id = acquire_station_lock(repo, release_id, holder)
+        try:
+            rows = station_locked_assets(release_id, holder, lock_id)
+            for action, target in station_actions(rows, sha, digests, channel):
+                if action == "delete":
+                    gh_delete_asset(repo, target)
+                else:
+                    gh("release", "upload", channel.tag, "--repo", repo, str(files[target]))
+            # Read back: every member uploaded with exactly the verified digests.
+            if station_actions(station_locked_assets(release_id, holder, lock_id), sha, digests, channel):
+                raise StationError(f"{archive.name}: a pair is still incomplete on {channel.tag} after the upload")
+        finally:
+            release_station_lock(repo, release_id, holder, lock_id)
     return digest
 
 
 def station_prunable(rows, history, protected, *, now=None):
-    """The Station pairs past the newest KEEP_BUILDS complete ones by main's first-parent history,
-    sidecar first, plus stale orphaned `starter` Station assets for unprotected commits. `history`
-    is newest first. A commit not in it (a later push, or history this run cannot see) and every
-    `protected` commit is never pruned as a complete pair."""
+    """The Conn Server pairs of the commits outside every name's window, sidecar first, plus stale
+    orphaned `starter` Station assets for unprotected commits.
+
+    `history` is main's first-parent history, newest first. Each name's window is its own newest
+    KEEP_BUILDS complete pairs by that history, so an upload interrupted between the names never
+    costs the other name a rollback pair. A commit in either window keeps both its names. A commit
+    not in `history` (a later push, or history this run cannot see) and every `protected` commit is
+    never pruned as a complete pair."""
     if now is None:
         now = time.time()
-    pairs = defaultdict(dict)
+    published = defaultdict(dict)
     stale_starters = []
     for asset in rows:
         match = STATION_ASSET.fullmatch(text(asset, "name"))
         if not match:
             continue
         if asset.get("state") == "uploaded":
-            pairs[match["commit"]][asset["name"]] = asset
+            published[match["commit"]][asset["name"]] = asset
         elif match["commit"] not in protected and stale_starter(asset, now):
             stale_starters.append(asset)
     rank = {commit: index for index, commit in enumerate(history)}
-    complete = sorted((commit for commit, pair in pairs.items()
-                       if set(pair) == set(station_names(commit)) and commit in rank), key=rank.get)
-    for commit in complete[KEEP_BUILDS:]:
-        if commit not in protected:
-            archive, sidecar = station_names(commit)
-            yield [pairs[commit][sidecar], pairs[commit][archive]]
+    complete = {commit: [pair for pair in station_pairs(commit) if all(name in found for name in pair)]
+                for commit, found in published.items() if commit in rank}
+    ranked = sorted(complete, key=rank.get)
+    kept = set(protected)
+    for product in STATION_PRODUCTS:
+        kept.update([commit for commit in ranked if station_names(commit, product) in complete[commit]][:KEEP_BUILDS])
+    for commit in ranked:
+        if commit not in kept:
+            for archive, sidecar in complete[commit]:
+                yield [published[commit][sidecar], published[commit][archive]]
     for asset in stale_starters:
         yield [asset]
 
@@ -1101,8 +1130,8 @@ def first_parent_history(sha):
 
 
 def station_prune(sha, *, environ=None, channel=MAIN):
-    """Retention after the verified download: keep KEEP_BUILDS complete Station pairs on the
-    channel's own release."""
+    """Retention after the verified download: keep KEEP_BUILDS complete pairs under each name on
+    the channel's own release."""
     require_channel(channel)
     station_trusted_run(sha, environ)
     history = first_parent_history(sha)

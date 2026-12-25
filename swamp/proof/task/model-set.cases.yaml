@@ -18,7 +18,7 @@
 # (docs/api/task/start.mdx), never a fallback. The scripted provider must then see no new call.
 #
 # The candidate Station. The Station that a task copy runs is the approved `station-linux-x86_64` entry of the
-# Gateway's promoted release manifest, which the proof node's agent records in its `station.json`. A Station that does
+# Gateway's promoted release manifest, which the proof node's agent records in its `conn-server.json`. A Station that does
 # not apply the neutral `effort` cannot pass a live turn with an effort: the Technician refuses the thread with
 # `effort_refused ... Update the Conn Server.` (the case `an-old-station-is-refused-visibly...` proves that refusal on
 # such a release). Every other live case runs on a candidate Station built from the clone's own checkout and mounted

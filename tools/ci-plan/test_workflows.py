@@ -4807,7 +4807,8 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertIn("check-archive", run)
         self.assertIn('--sha256-file "$RUNNER_TEMP/build-a/$n_linuxTarball.sha256"', run)
         self.assertIn("sha256sum --check --strict", run)
-        self.assertIn('orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz', run)
+        self.assertIn('archive="conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"', run)
+        self.assertNotIn('orbit-station', run)
         self.assertIn("printf '%s  %s\\n'", run)
         self.assertIn('tools/release/conn-server-verify.sh "$RUNNER_TEMP/station" "$GITHUB_SHA" "$VERSION" "$digest"', run)
         # No Rust cache: every build is clean.
@@ -5023,6 +5024,7 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertIn("--fail", download)
         self.assertIn('for name in "$archive" "$archive.sha256"', download)
         self.assertEqual(self.station()["env"]["STATION_REPOSITORY"], "hardimpactdev/orbit")
+        self.assertIn('for product in conn-server orbit-station', download)
         check = steps["Verify the downloaded pair"]
         self.assertIn('tools/release/conn-server-verify.sh "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"', check["run"])
         self.assertEqual(check["env"]["SHA256"], "${{ needs.publish.outputs.sha256 }}")
@@ -5030,6 +5032,22 @@ class StationWorkflowTests(unittest.TestCase):
         for published, built, ok in (("a" * 64, "a" * 64, True), ("a" * 64, "b" * 64, False), ("", "", False)):
             status, *_ = run_step(script, {"SHA256": published, "BUILD_SHA256": built})
             self.assertEqual(status == 0, ok)
+        # The older name must hold the same verified bytes and name itself in its sidecar.
+        legacy = steps["Verify the co-published orbit-station pair"]
+        self.assertEqual(legacy["env"]["SHA256"], "${{ needs.publish.outputs.sha256 }}")
+        data, sha = b"verified bytes", "c" * 40
+        digest = github.hashlib.sha256(data).hexdigest()
+        name = f"orbit-station-{sha}-linux-x86_64.tar.gz"
+        for body, line, ok in ((data, f"{digest}  {name}\n", True), (b"other", f"{digest}  {name}\n", False),
+                               (data, f"{digest}  conn-server-{sha}-linux-x86_64.tar.gz\n", False),
+                               (b"other", f"{github.hashlib.sha256(b'other').hexdigest()}  {name}\n", False)):
+            with self.subTest(line=line, body=body), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp) / "download-orbit-station"
+                folder.mkdir()
+                (folder / name).write_bytes(body)
+                (folder / f"{name}.sha256").write_text(line)
+                status, *_ = run_step(legacy["run"], {"RUNNER_TEMP": temp, "GITHUB_SHA": sha, "SHA256": digest})
+                self.assertEqual(status == 0, ok)
         checkout = next(s for s in verify["steps"] if s.get("uses", "").startswith("actions/checkout@"))
         self.assertNotIn("sparse-checkout", checkout["with"])
         self.assertEqual(steps["Setup Node"]["with"]["node-version"], load("conn-server-release.yml")["env"]["NODE_VERSION"])

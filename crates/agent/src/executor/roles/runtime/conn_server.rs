@@ -1,4 +1,4 @@
-//! Shared host Conn Server ("Station") installation under `<runtime_root>/conn-server/<id>`.
+//! Shared host Conn Server installation under `<runtime_root>/conn-server/<id>`.
 //!
 //! Layout:
 //! - `<runtime_root>/conn-server/<id>/conn-server` (0755 static musl binary)
@@ -8,12 +8,12 @@
 //! - `<runtime_root>/conn-server/<id>/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json`
 //! - `<runtime_root>/conn-server/current -> <id>` (atomic relative symlink)
 //!
-//! `<id>` is the 64-character lowercase hex SHA-256 of the verified Station archive when pinned via
+//! `<id>` is the 64-character lowercase hex SHA-256 of the verified Conn Server archive when pinned via
 //! `Settings.station` (so two builds of one version never share a folder). A semver release ID
 //! (e.g. `0.7.7`) or a 40-character lowercase hex Git commit SHA is a folder an earlier agent left;
 //! an existing Instance keeps running it while it is the active install, but nothing installs one now.
 //! Without a verified pinned release nothing falls back: a new Instance requires it
-//! ([`require_verified_station`]), and a node with no active install fails closed.
+//! ([`require_verified_conn_server`]), and a node with no active install fails closed.
 //!
 //! Unpacking stages under a sibling hidden directory, validates the single top-level directory and
 //! rejects symlinks/path traversal, checks all required files, runs smoke tests (`conn-server
@@ -32,19 +32,19 @@ use orbit_command::BoundedCommand;
 use super::stage::{self, Existing, Staged};
 use crate::executor::roles::Settings;
 
-/// Subdirectory under `<runtime_root>` holding versioned Station releases.
+/// Subdirectory under `<runtime_root>` holding versioned Conn Server releases.
 pub const DIR_NAME: &str = "conn-server";
 /// Executable filename inside `<runtime_root>/conn-server/<id>/`.
 pub const BINARY_NAME: &str = "conn-server";
 
-/// Timeout for Station binary and SDK host smoke checks.
+/// Timeout for Conn Server binary and SDK host smoke checks.
 const SMOKE_CHECK_LIMIT: Duration = Duration::from_secs(30);
 /// System-only `PATH` used during smoke checks.
 const CHECK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Maximum entries inspected while detecting the single top-level folder.
 const MAX_INSPECT_ENTRIES: usize = 100_000;
 
-/// Files required in every unpacked Station release: `(relative_path, must_be_executable)`.
+/// Files required in every unpacked Conn Server release: `(relative_path, must_be_executable)`.
 const REQUIRED_FILES: &[(&str, bool)] = &[
     ("conn-server", true),
     ("chrome.json", false),
@@ -78,15 +78,15 @@ pub(crate) fn is_semver_release(name: &str) -> bool {
         })
 }
 
-/// Whether `name` is a valid Station release ID: a 64-char lowercase hex archive SHA-256 digest,
+/// Whether `name` is a valid Conn Server release ID: a 64-char lowercase hex archive SHA-256 digest,
 /// a 40-char lowercase hex commit SHA (earlier layout) or a semver release ID.
-pub(crate) fn is_station_id(name: &str) -> bool {
+pub(crate) fn is_conn_server_id(name: &str) -> bool {
     orbit_proto::station::is_valid_sha256(name)
         || orbit_proto::station::is_valid_commit(name)
         || is_semver_release(name)
 }
 
-/// Whether `dir` (`<runtime_root>/conn-server/<id>`) holds a complete unpacked Station release.
+/// Whether `dir` (`<runtime_root>/conn-server/<id>`) holds a complete unpacked Conn Server release.
 /// Never follows symlinks for any required entry.
 pub(crate) fn is_installed(dir: &Path) -> bool {
     if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
@@ -100,14 +100,14 @@ pub(crate) fn is_installed(dir: &Path) -> bool {
 }
 
 /// Whether `<root>/conn-server/<id>` is installed and complete.
-pub(crate) fn station_installed(root: &Path, id: &str) -> bool {
-    stage::plain_name(id) && is_station_id(id) && is_installed(&root.join(DIR_NAME).join(id))
+pub(crate) fn conn_server_installed(root: &Path, id: &str) -> bool {
+    stage::plain_name(id) && is_conn_server_id(id) && is_installed(&root.join(DIR_NAME).join(id))
 }
 
 /// What `<root>/conn-server/current` holds, read without installing or repairing anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ActiveStation {
-    /// `current` does not exist: no Station is installed.
+pub(crate) enum ActiveConnServer {
+    /// `current` does not exist: no Conn Server is installed.
     Missing,
     /// `current` exists but is not a relative link to a complete sibling release folder.
     Corrupt,
@@ -118,57 +118,59 @@ pub(crate) enum ActiveStation {
 }
 
 /// Reads `<root>/conn-server/current` and tells a missing install apart from a corrupt or unreadable one.
-pub(crate) fn inspect_active_station(root: &Path) -> ActiveStation {
-    let station_root = root.join(DIR_NAME);
-    let current = station_root.join("current");
+pub(crate) fn inspect_active_conn_server(root: &Path) -> ActiveConnServer {
+    let conn_server_root = root.join(DIR_NAME);
+    let current = conn_server_root.join("current");
     let target = match fs::read_link(&current) {
         Ok(target) => target,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return ActiveStation::Missing,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ActiveConnServer::Missing,
         // `EINVAL`: `current` exists but is not a symlink.
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return ActiveStation::Corrupt,
-        Err(_) => return ActiveStation::Unavailable,
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return ActiveConnServer::Corrupt,
+        Err(_) => return ActiveConnServer::Unavailable,
     };
     let mut components = target.components();
     let id = match (components.next(), components.next()) {
         (Some(Component::Normal(name)), None) => match name.to_str() {
             Some(id) => id.to_owned(),
-            None => return ActiveStation::Corrupt,
+            None => return ActiveConnServer::Corrupt,
         },
-        _ => return ActiveStation::Corrupt,
+        _ => return ActiveConnServer::Corrupt,
     };
-    if !stage::plain_name(&id) || !is_station_id(&id) {
-        return ActiveStation::Corrupt;
+    if !stage::plain_name(&id) || !is_conn_server_id(&id) {
+        return ActiveConnServer::Corrupt;
     }
-    let dir = station_root.join(&id);
+    let dir = conn_server_root.join(&id);
     if !is_installed(&dir) {
-        return ActiveStation::Corrupt;
+        return ActiveConnServer::Corrupt;
     }
     match fs::canonicalize(dir.join(BINARY_NAME)) {
-        Ok(binary) => ActiveStation::Active { id, binary },
-        Err(_) => ActiveStation::Corrupt,
+        Ok(binary) => ActiveConnServer::Active { id, binary },
+        Err(_) => ActiveConnServer::Corrupt,
     }
 }
 
-/// Resolves the currently active Station under `root`: reads `<root>/conn-server/current`,
+/// Resolves the currently active Conn Server under `root`: reads `<root>/conn-server/current`,
 /// verifies it points to a sibling release ID whose directory is complete, and returns
 /// `(active_id, canonical_binary_path)`.
-pub(crate) fn active_station(root: &Path) -> Option<(String, PathBuf)> {
-    match inspect_active_station(root) {
-        ActiveStation::Active { id, binary } => Some((id, binary)),
-        ActiveStation::Missing | ActiveStation::Corrupt | ActiveStation::Unavailable => None,
+pub(crate) fn active_conn_server(root: &Path) -> Option<(String, PathBuf)> {
+    match inspect_active_conn_server(root) {
+        ActiveConnServer::Active { id, binary } => Some((id, binary)),
+        ActiveConnServer::Missing | ActiveConnServer::Corrupt | ActiveConnServer::Unavailable => {
+            None
+        }
     }
 }
 
-/// Why the `conn` phase needs the host Station: it decides whether an active install other than the verified release may serve.
+/// Why the `conn` phase needs the host Conn Server: it decides whether an active install other than the verified release may serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StationUse {
+pub(crate) enum ConnServerUse {
     /// A new Instance's first Conn Server start: only the verified pinned release will do.
     NewInstance,
     /// An Instance whose Conn Server already ran: keeps any complete active install when the Gateway has no release.
     ExistingInstance,
 }
 
-/// The verified Station a new Instance runs: `<state>/station.json` must hold a valid identity (written only after
+/// The verified Conn Server a new Instance runs: `<state>/conn-server.json` must hold a valid identity (written only after
 /// `app-dev` downloaded, checksummed, installed and activated it) and `<root>/conn-server/current` must resolve to
 /// that identity's digest folder. Never falls back to whatever else `current` names.
 ///
@@ -176,22 +178,22 @@ pub(crate) enum StationUse {
 ///
 /// `conn.station_release_missing` when no verified release is pinned, `conn.station_release_unverified` when the
 /// pinned release is not the installed, active one.
-pub(crate) fn require_verified_station(
+pub(crate) fn require_verified_conn_server(
     root: &Path,
-    station: Option<&orbit_proto::station::StationIdentity>,
+    conn_server: Option<&orbit_proto::station::StationIdentity>,
 ) -> Result<(String, PathBuf), String> {
-    let identity = station.ok_or_else(|| {
-        "conn.station_release_missing: the node holds no verified Station release; a new Instance needs the \
-         Gateway's active Station release (check the Gateway's Station storage) installed by an `app-dev` converge"
+    let identity = conn_server.ok_or_else(|| {
+        "conn.station_release_missing: the node holds no verified Conn Server release; a new Instance needs the \
+         Gateway's active Conn Server release (check the Gateway's Conn Server storage) installed by an `app-dev` converge"
             .to_owned()
     })?;
     identity
         .validate()
         .map_err(|e| format!("conn.station_release_unverified: {e}"))?;
-    match active_station(root) {
+    match active_conn_server(root) {
         Some((id, binary)) if id == identity.sha256 => Ok((id, binary)),
         active => Err(format!(
-            "conn.station_release_unverified: the verified Station release {} is not the active install under \
+            "conn.station_release_unverified: the verified Conn Server release {} is not the active install under \
              {}/{DIR_NAME} (active: {}); converge `app-dev` to download and verify it",
             identity.sha256,
             root.display(),
@@ -200,49 +202,49 @@ pub(crate) fn require_verified_station(
     }
 }
 
-/// The host Station `purpose` may run, without installing anything.
+/// The host Conn Server `purpose` may run, without installing anything.
 ///
-/// A new Instance needs the verified pinned release ([`require_verified_station`]). An existing Instance keeps any
+/// A new Instance needs the verified pinned release ([`require_verified_conn_server`]). An existing Instance keeps any
 /// complete active install, including a semver folder an earlier agent installed. Nothing ever falls back to an
 /// embedded version: without an active install the node fails closed until an `app-dev` converge installs the
-/// Gateway's approved Station.
+/// Gateway's approved Conn Server.
 ///
 /// # Errors
 ///
-/// What [`require_verified_station`] returns, for [`StationUse::NewInstance`]. For [`StationUse::ExistingInstance`],
-/// `conn.station_release_missing` when no complete Station is active and no verified release is pinned, and
+/// What [`require_verified_conn_server`] returns, for [`ConnServerUse::NewInstance`]. For [`ConnServerUse::ExistingInstance`],
+/// `conn.station_release_missing` when no complete Conn Server is active and no verified release is pinned, and
 /// `conn.station_release_unverified` when a verified release is pinned but not yet active.
-pub(crate) fn resolve_host_station(
+pub(crate) fn resolve_host_conn_server(
     root: &Path,
-    station: Option<&orbit_proto::station::StationIdentity>,
-    purpose: StationUse,
+    conn_server: Option<&orbit_proto::station::StationIdentity>,
+    purpose: ConnServerUse,
 ) -> Result<(String, PathBuf), String> {
     match purpose {
-        StationUse::NewInstance => require_verified_station(root, station),
-        StationUse::ExistingInstance => match active_station(root) {
+        ConnServerUse::NewInstance => require_verified_conn_server(root, conn_server),
+        ConnServerUse::ExistingInstance => match active_conn_server(root) {
             Some(active) => Ok(active),
-            None => require_verified_station(root, station),
+            None => require_verified_conn_server(root, conn_server),
         },
     }
 }
 
 /// The host `<runtime_root>/conn-server/current/conn-server` the `conn` phase runs, as
 /// `(active_id, canonical_binary_path)`. Installs nothing: only an `app-dev` converge of the Gateway's approved
-/// Station release installs one.
+/// Conn Server release installs one.
 ///
 /// # Errors
 ///
-/// What [`resolve_host_station`] returns.
-pub(crate) fn ensure_host_station(
+/// What [`resolve_host_conn_server`] returns.
+pub(crate) fn ensure_host_conn_server(
     s: &Settings,
-    purpose: StationUse,
+    purpose: ConnServerUse,
 ) -> Result<(String, String), String> {
     let root = super::root(s);
-    let (id, binary) = resolve_host_station(Path::new(&root), s.station.as_ref(), purpose)?;
+    let (id, binary) = resolve_host_conn_server(Path::new(&root), s.station.as_ref(), purpose)?;
     Ok((id, binary.to_string_lossy().into_owned()))
 }
 
-/// Unpacks a Station `.tar.gz` `archive` into `<root>/conn-server/<id>`, validates all required
+/// Unpacks a Conn Server `.tar.gz` `archive` into `<root>/conn-server/<id>`, validates all required
 /// files, smoke-tests `conn-server --version` (and `node --check sdk-host/index.mjs` when host
 /// Node is present), seals permissions, and atomically publishes `<root>/conn-server/<id>`.
 ///
@@ -285,13 +287,13 @@ fn install_release(
     archive: &Path,
     standalone: bool,
 ) -> Result<bool, String> {
-    if !stage::plain_name(id) || !is_station_id(id) {
+    if !stage::plain_name(id) || !is_conn_server_id(id) {
         return Err(format!(
-            "Station id {id:?} is not a valid SHA-256 digest, commit SHA or semver"
+            "Conn Server id {id:?} is not a valid SHA-256 digest, commit SHA or semver"
         ));
     }
     let dir = root.join(DIR_NAME).join(id);
-    let io = |what: &str, error: io::Error| format!("Station {id}: {what}: {error}");
+    let io = |what: &str, error: io::Error| format!("Conn Server {id}: {what}: {error}");
     let existing = match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => {
             if standalone && !owned_release(&dir, id) {
@@ -303,14 +305,17 @@ fn install_release(
             Existing::Replace
         }
         Ok(_) => {
-            return Err(format!("Station {id}: {} is not a folder", dir.display()));
+            return Err(format!(
+                "Conn Server {id}: {} is not a folder",
+                dir.display()
+            ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Existing::Keep,
         Err(error) => return Err(io("read", error)),
     };
 
     let top = detect_single_top_dir(archive)
-        .map_err(|e| format!("the Station {id} archive layout is invalid: {e}"))?;
+        .map_err(|e| format!("the Conn Server {id} archive layout is invalid: {e}"))?;
     let stage = Staged::new(&dir).map_err(|e| io("stage", e))?;
     tarball::unpack_tree_under(
         archive,
@@ -319,7 +324,7 @@ fn install_release(
         stage.path(),
         Symlinks::Reject,
     )
-    .map_err(|e| format!("the Station {id} archive does not unpack: {e}"))?;
+    .map_err(|e| format!("the Conn Server {id} archive does not unpack: {e}"))?;
 
     verify_required_files(stage.path(), id)?;
     smoke_test(root, stage.path(), id)?;
@@ -407,7 +412,7 @@ fn verify_required_files(staged: &Path, id: &str) -> Result<(), String> {
         });
         if !ok {
             let kind = if must_exec { "executable " } else { "" };
-            return Err(format!("the Station {id} archive has no {kind}{rel}"));
+            return Err(format!("the Conn Server {id} archive has no {kind}{rel}"));
         }
     }
     Ok(())
@@ -424,9 +429,9 @@ fn find_host_node(root: &Path) -> Option<PathBuf> {
 
 fn smoke_test(root: &Path, staged: &Path, id: &str) -> Result<(), String> {
     let scratch = tempfile::Builder::new()
-        .prefix("orbit-station-check-")
+        .prefix("orbit-conn-server-check-")
         .tempdir()
-        .map_err(|e| format!("Station {id}: scratch home: {e}"))?;
+        .map_err(|e| format!("Conn Server {id}: scratch home: {e}"))?;
     let home = scratch.path();
     let binary = staged.join(BINARY_NAME);
     let output = super::tools::run_unpacked(|| {
@@ -441,9 +446,9 @@ fn smoke_test(root: &Path, staged: &Path, id: &str) -> Result<(), String> {
             .discard_stderr();
         command
     })
-    .map_err(|_| format!("Station {id} conn-server --version does not run"))?;
+    .map_err(|_| format!("Conn Server {id} conn-server --version does not run"))?;
     if !output.success() || output.stdout_lossy().trim().is_empty() {
-        return Err(format!("Station {id} conn-server --version failed"));
+        return Err(format!("Conn Server {id} conn-server --version failed"));
     }
 
     if let Some(node) = find_host_node(root) {
@@ -460,10 +465,12 @@ fn smoke_test(root: &Path, staged: &Path, id: &str) -> Result<(), String> {
                 .current_dir(home);
             command
         })
-        .map_err(|_| format!("Station {id} sdk-host syntax check failed to start"))?;
+        .map_err(|_| format!("Conn Server {id} sdk-host syntax check failed to start"))?;
         if !check.success() {
             let tail = orbit_redact::redact_tail(&check.stderr_lossy(), 5);
-            return Err(format!("Station {id} sdk-host syntax check failed: {tail}"));
+            return Err(format!(
+                "Conn Server {id} sdk-host syntax check failed: {tail}"
+            ));
         }
     }
     Ok(())
@@ -502,12 +509,12 @@ mod tests {
         builder.append_data(&mut header, path, body).unwrap();
     }
 
-    fn valid_station_tarball(dir: &Path, top: &str) -> PathBuf {
-        station_build(dir, "station.tar.gz", top, "0.7.7")
+    fn valid_conn_server_tarball(dir: &Path, top: &str) -> PathBuf {
+        conn_server_build(dir, "conn-server.tar.gz", top, "0.7.7")
     }
 
-    /// A complete Station archive whose binary prints `build`: two builds of one version differ only there.
-    fn station_build(dir: &Path, file: &str, top: &str, build: &str) -> PathBuf {
+    /// A complete Conn Server archive whose binary prints `build`: two builds of one version differ only there.
+    fn conn_server_build(dir: &Path, file: &str, top: &str, build: &str) -> PathBuf {
         build_tarball(dir, file, |b| {
             append_file(
                 b,
@@ -554,13 +561,13 @@ mod tests {
     }
 
     #[test]
-    fn url_less_seed_survives_until_the_station_is_published() {
+    fn url_less_seed_survives_until_the_conn_server_is_published() {
         let _guard = super::super::stub_runs();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("runtime");
         let cache = tmp.path().join("runtime-parts");
         fs::create_dir(&cache).unwrap();
-        let archive = valid_station_tarball(tmp.path(), "station");
+        let archive = valid_conn_server_tarball(tmp.path(), "conn-server");
         let mut pin = identity(&sha256_of(&archive));
         pin.bytes = fs::metadata(&archive).unwrap().len();
         let seed = cache.join(&pin.sha256);
@@ -569,7 +576,7 @@ mod tests {
         reclaim();
         assert!(seed.is_file());
         let fetch = || {
-            crate::executor::roles::runner::fetch_station(
+            crate::executor::roles::runner::fetch_conn_server(
                 &root,
                 &pin.sha256,
                 &pin.sha256,
@@ -587,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn station_installs_keyed_by_sha256_digest_do_not_collide_or_prune() {
+    fn conn_server_installs_keyed_by_sha256_digest_do_not_collide_or_prune() {
         let _guard = super::super::stub_runs();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("opt/orbit-runtime");
@@ -595,14 +602,14 @@ mod tests {
         fs::create_dir_all(&cache_dir).unwrap();
         // Two builds from different commits that both call themselves 0.7.7, plus a third nothing uses.
         let top = "conn-server-0.7.7-linux-x64";
-        let first = station_build(tmp.path(), "first.tar.gz", top, "0.7.7 (commit 1)");
-        let second = station_build(tmp.path(), "second.tar.gz", top, "0.7.7 (commit 2)");
-        let unused = station_build(tmp.path(), "unused.tar.gz", top, "0.7.7 (commit 3)");
+        let first = conn_server_build(tmp.path(), "first.tar.gz", top, "0.7.7 (commit 1)");
+        let second = conn_server_build(tmp.path(), "second.tar.gz", top, "0.7.7 (commit 2)");
+        let unused = conn_server_build(tmp.path(), "unused.tar.gz", top, "0.7.7 (commit 3)");
         let (first_id, second_id, unused_id) =
             (sha256_of(&first), sha256_of(&second), sha256_of(&unused));
         assert_ne!(first_id, second_id);
         for id in [&first_id, &second_id, &unused_id] {
-            assert!(is_station_id(id), "{id}");
+            assert!(is_conn_server_id(id), "{id}");
         }
 
         // The app-dev plan keys fetch, unpack and `current` by the verified archive digest, never the version.
@@ -628,7 +635,7 @@ mod tests {
         assert_eq!(install(&root, &unused_id, &unused), Ok(true));
         assert_eq!(install(&root, &first_id, &first), Ok(false));
         for id in [&first_id, &second_id, &unused_id] {
-            assert!(station_installed(&root, id), "{id}");
+            assert!(conn_server_installed(&root, id), "{id}");
         }
         let version =
             |id: &str| fs::read_to_string(root.join(DIR_NAME).join(id).join(BINARY_NAME)).unwrap();
@@ -636,14 +643,14 @@ mod tests {
         assert!(version(&second_id).contains("commit 2"));
 
         std::os::unix::fs::symlink(&second_id, root.join(DIR_NAME).join("current")).unwrap();
-        let (active, binary) = active_station(&root).unwrap();
+        let (active, binary) = active_conn_server(&root).unwrap();
         assert_eq!(active, second_id);
         assert_eq!(
             binary,
             fs::canonicalize(root.join(DIR_NAME).join(&second_id).join(BINARY_NAME)).unwrap()
         );
         assert_eq!(
-            require_verified_station(&root, Some(&identity(&second_id))).map(|(id, _)| id),
+            require_verified_conn_server(&root, Some(&identity(&second_id))).map(|(id, _)| id),
             Ok(second_id.clone())
         );
 
@@ -670,18 +677,18 @@ mod tests {
             ),
             Ok(true)
         );
-        assert!(station_installed(&root, &first_id));
-        assert!(station_installed(&root, &second_id));
+        assert!(conn_server_installed(&root, &first_id));
+        assert!(conn_server_installed(&root, &second_id));
         assert!(!root.join(DIR_NAME).join(&unused_id).exists());
-        assert_eq!(active_station(&root).map(|(id, _)| id), Some(second_id));
+        assert_eq!(active_conn_server(&root).map(|(id, _)| id), Some(second_id));
     }
 
     #[test]
-    fn station_id_accepts_digest_commit_sha_and_semver_only() {
-        assert!(is_station_id(&"b".repeat(64)));
-        assert!(is_station_id(&"a".repeat(40)));
-        assert!(is_station_id("0.7.3"));
-        assert!(is_station_id("0.7.7-rc.1"));
+    fn conn_server_id_accepts_digest_commit_sha_and_semver_only() {
+        assert!(is_conn_server_id(&"b".repeat(64)));
+        assert!(is_conn_server_id(&"a".repeat(40)));
+        assert!(is_conn_server_id("0.7.3"));
+        assert!(is_conn_server_id("0.7.7-rc.1"));
         for bad in [
             "",
             "current",
@@ -696,7 +703,7 @@ mod tests {
             "v0.7.3",
             "../0.7.3",
         ] {
-            assert!(!is_station_id(bad), "{bad:?}");
+            assert!(!is_conn_server_id(bad), "{bad:?}");
         }
     }
 
@@ -705,7 +712,7 @@ mod tests {
         let _guard = super::super::stub_runs();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("opt/orbit-runtime");
-        let archive = valid_station_tarball(tmp.path(), "conn-server-0.7.7-linux-x64");
+        let archive = valid_conn_server_tarball(tmp.path(), "conn-server-0.7.7-linux-x64");
         let sha = "a".repeat(40);
 
         assert_eq!(install(&root, &sha, &archive), Ok(true));
@@ -724,7 +731,7 @@ mod tests {
 
         // Flipping `current` resolves cleanly.
         std::os::unix::fs::symlink(&sha, root.join("conn-server/current")).unwrap();
-        let (active_id, active_bin) = active_station(&root).unwrap();
+        let (active_id, active_bin) = active_conn_server(&root).unwrap();
         assert_eq!(active_id, sha);
         assert_eq!(
             active_bin,
@@ -837,7 +844,7 @@ mod tests {
         assert!(err.contains("sdk-host syntax check failed"), "{err}");
         assert!(!root.join("conn-server/0.7.7").exists());
 
-        let good = valid_station_tarball(tmp.path(), "conn-server-0.7.7-linux-x64");
+        let good = valid_conn_server_tarball(tmp.path(), "conn-server-0.7.7-linux-x64");
         assert_eq!(install(&root, "0.7.7", &good), Ok(true));
     }
 }

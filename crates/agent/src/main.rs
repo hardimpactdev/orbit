@@ -529,8 +529,8 @@ async fn serve() -> anyhow::Result<()> {
     // that hold it.
     let running = executor::bus::Running::default();
     // Each running Instance's Station reconciliation outcome, which the observer reports.
-    let deferred_stations =
-        std::sync::Arc::new(orbit_agent::conn_guest::DeferredStationSet::default());
+    let deferred_conn_servers =
+        std::sync::Arc::new(orbit_agent::conn_guest::DeferredConnServerSet::default());
     let lan_shutdown = tokio_util::sync::CancellationToken::new();
     let lan_peers = tokio::spawn(lan_peers::run(
         config.roles.clone(),
@@ -546,7 +546,7 @@ async fn serve() -> anyhow::Result<()> {
         session_key.clone(),
         changed.clone(),
         running.clone(),
-        std::sync::Arc::clone(&deferred_stations),
+        std::sync::Arc::clone(&deferred_conn_servers),
         observer::state::Broker::new(
             &bootstrap_nats_url,
             hub_switch::Store::in_state_dir(&config.roles.state),
@@ -588,7 +588,7 @@ async fn serve() -> anyhow::Result<()> {
         running: running.clone(),
         hibernation: config.hibernation.clone(),
         recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
-        deferred_stations,
+        deferred_conn_servers,
         lan_peers_trigger,
     };
     let journal = executor::journal::Journal::open(&journal_dir)
@@ -663,7 +663,7 @@ async fn serve() -> anyhow::Result<()> {
     };
     let (deferred_shutdown_tx, deferred_shutdown_rx) = tokio::sync::watch::channel(false);
     let deferred_station_sweep =
-        tokio::spawn(executor::instance::conn::run_deferred_station_sweep(
+        tokio::spawn(executor::instance::conn::run_deferred_conn_server_sweep(
             std::sync::Arc::clone(&ctx),
             deferred_shutdown_rx,
         ));

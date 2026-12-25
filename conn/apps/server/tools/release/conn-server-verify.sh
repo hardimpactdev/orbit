@@ -4,7 +4,7 @@
 #
 #   tools/release/conn-server-verify.sh <folder> <commit> <version> [<expected sha256>]
 #
-# The folder must hold exactly orbit-station-<commit>-linux-x86_64.tar.gz and its .sha256.
+# The folder must hold exactly conn-server-<commit>-linux-x86_64.tar.gz and its .sha256.
 # Reading only: the strict sidecar, the digest, the linux layout, a static x86-64 conn-server,
 # chrome.json and an SDK host that ships only the Claude Agent SDK (release.mjs check-station),
 # then `sha256sum --check --strict`. Then, in a fresh folder with a throwaway HOME and no
@@ -24,7 +24,7 @@ if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
 fi
 
 node "$here/release.mjs" check-station "$folder" --sha "$commit" --version "$version" ${expected:+--sha256 "$expected"}
-archive="orbit-station-$commit-linux-x86_64.tar.gz"
+archive="conn-server-$commit-linux-x86_64.tar.gz"
 (cd "$folder" && sha256sum --check --strict "$archive.sha256")
 
 work=$(mktemp -d)

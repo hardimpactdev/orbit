@@ -376,7 +376,8 @@ export function checksumLine(text, name) {
 //
 // conn-server-linux.yml publishes the linux tarball's bytes unchanged, keyed by the main commit, to
 // Orbit's rolling builds-main release (monorepo/README.md, "Linux Conn Server on builds-main").
-// The same checks run on the build's output and, after upload, on the anonymous download.
+// The same checks run on the build's output and, after upload, on the anonymous download. github.py
+// also publishes the same bytes as orbit-station-<sha> for Hubs and nodes from before the rename.
 
 export const STATION_PLATFORM = "linux-x86_64";
 /** The only package the SDK host ships (release-tarball.mjs). */
@@ -385,7 +386,7 @@ export const STATION_SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
 /** The archive and sidecar names for a full lowercase main commit. */
 export function stationNames(sha) {
   if (!/^[0-9a-f]{40}$/.test(sha ?? "")) refuse(`not a full lowercase commit: ${JSON.stringify(sha)}`);
-  const archive = `orbit-station-${sha}-${STATION_PLATFORM}.tar.gz`;
+  const archive = `conn-server-${sha}-${STATION_PLATFORM}.tar.gz`;
   return { archive, sidecar: `${archive}.sha256` };
 }
 

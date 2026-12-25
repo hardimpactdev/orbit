@@ -1527,19 +1527,19 @@ impl<G: Guest> AnnotationSessions for GuestInstances<G> {
     }
 }
 
-/// Interval between re-checks of containers whose Conn Server Station restart was deferred due to
-/// active turns. Zero timer work runs while [`DeferredStationSet`] is empty.
-pub const DEFERRED_STATION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// Interval between re-checks of containers whose Conn Server restart was deferred due to
+/// active turns. Zero timer work runs while [`DeferredConnServerSet`] is empty.
+pub const DEFERRED_CONN_SERVER_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// In-memory set of `(project, instance_name)` development containers whose Conn Server restart
-/// was deferred during Station reconciliation (active turns in progress or fail-closed probe), and
-/// the last Station reconciliation outcome of each running container's Conn Server, which the
+/// was deferred during Conn Server reconciliation (active turns in progress or fail-closed probe), and
+/// the last Conn Server reconciliation outcome of each running container's Conn Server, which the
 /// observer reports in [`orbit_proto::station::StationObservation::instances`].
 ///
 /// The background post-turn sweep parks on [`Self::wait_non_empty`] with zero polling whenever the
 /// set is empty.
 #[derive(Default)]
-pub struct DeferredStationSet {
+pub struct DeferredConnServerSet {
     entries: Mutex<Entries>,
     wake: tokio::sync::Notify,
 }
@@ -1553,12 +1553,12 @@ struct Entries {
     observed: BTreeMap<(String, String), (InstanceStation, Option<String>)>,
 }
 
-impl DeferredStationSet {
+impl DeferredConnServerSet {
     fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records `(project, instance_name)` as awaiting a post-turn idle Station swap and wakes the
+    /// Records `(project, instance_name)` as awaiting a post-turn idle Conn Server swap and wakes the
     /// background sweep if it is parked.
     pub fn insert(&self, project: impl Into<String>, instance_name: impl Into<String>) {
         let inserted = self
@@ -1577,9 +1577,9 @@ impl DeferredStationSet {
         self.lock().deferred.remove(&key)
     }
 
-    /// Sets the reported Station outcome of `(project, instance_name)`, observed in the container run
+    /// Sets the reported Conn Server outcome of `(project, instance_name)`, observed in the container run
     /// `run` (see [`Self::observations`]), or clears it with `None` (the Conn Server is not running,
-    /// or the host has no Station to compare against).
+    /// or the host has no Conn Server to compare against).
     pub fn observe(
         &self,
         project: &str,
@@ -1659,13 +1659,13 @@ impl DeferredStationSet {
         self.lock().deferred.iter().cloned().collect()
     }
 
-    /// Whether no containers are currently waiting for a deferred Station swap.
+    /// Whether no containers are currently waiting for a deferred Conn Server swap.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.lock().deferred.is_empty()
     }
 
-    /// Number of containers currently waiting for a deferred Station swap.
+    /// Number of containers currently waiting for a deferred Conn Server swap.
     #[must_use]
     pub fn len(&self) -> usize {
         self.lock().deferred.len()
@@ -1685,14 +1685,14 @@ impl DeferredStationSet {
     }
 }
 
-/// Outcome of checking one deferred container during a post-turn idle Station sweep.
+/// Outcome of checking one deferred container during a post-turn idle Conn Server sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferredSweepStep {
     /// Container is no longer running (stopped, frozen, or absent): remove from deferred set.
     NotRunning,
-    /// Container is already running the host's active Station binary: remove from deferred set.
+    /// Container is already running the host's active Conn Server binary: remove from deferred set.
     UpToDate,
-    /// Container was idle and seamlessly restarted onto the active Station: remove from deferred set.
+    /// Container was idle and seamlessly restarted onto the active Conn Server: remove from deferred set.
     Restarted,
     /// Container is still busy (active turns, held instance lock, or transient error): keep deferred.
     KeepDeferred,
@@ -1704,11 +1704,11 @@ pub enum DeferredSweepStep {
 ///   that restarted, are already up to date, or are no longer running, and keeping busy ones.
 /// - Stops cleanly between entries if `should_stop()` becomes `true`.
 /// - When `deferred` transitions from non-empty to empty (and `should_stop()` is still `false`),
-///   invokes `prune()` so superseded host Station directories are reclaimed promptly.
+///   invokes `prune()` so superseded host Conn Server directories are reclaimed promptly.
 ///
 /// Returns `true` if `prune()` ran.
-pub fn sweep_deferred_stations_with(
-    deferred: &DeferredStationSet,
+pub fn sweep_deferred_conn_servers_with(
+    deferred: &DeferredConnServerSet,
     should_stop: impl Fn() -> bool,
     mut reconcile: impl FnMut(&str, &str) -> DeferredSweepStep,
     mut prune: impl FnMut(),
@@ -1744,12 +1744,12 @@ async fn wait_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|&stop| stop).await;
 }
 
-/// Background loop driving post-turn idle Station swaps.
+/// Background loop driving post-turn idle Conn Server swaps.
 ///
 /// Parks completely idle with zero timer wakeups while `deferred` is empty. Once non-empty, ticks
 /// every `interval` invoking `sweep` until `deferred` drains back to empty or `shutdown` fires.
-pub async fn run_deferred_station_sweep_with<F, Fut>(
-    deferred: Arc<DeferredStationSet>,
+pub async fn run_deferred_conn_server_sweep_with<F, Fut>(
+    deferred: Arc<DeferredConnServerSet>,
     interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut sweep: F,
@@ -2948,11 +2948,11 @@ mod tests {
     }
 
     #[test]
-    fn deferred_station_sweep_empty_is_noop() {
-        let deferred = DeferredStationSet::default();
+    fn deferred_conn_server_sweep_empty_is_noop() {
+        let deferred = DeferredConnServerSet::default();
         let mut probed = 0usize;
         let mut pruned = 0usize;
-        let did_prune = sweep_deferred_stations_with(
+        let did_prune = sweep_deferred_conn_servers_with(
             &deferred,
             || false,
             |_, _| {
@@ -2968,15 +2968,15 @@ mod tests {
     }
 
     #[test]
-    fn deferred_station_sweep_keeps_busy_and_prunes_once_drained() {
-        let deferred = DeferredStationSet::default();
+    fn deferred_conn_server_sweep_keeps_busy_and_prunes_once_drained() {
+        let deferred = DeferredConnServerSet::default();
         deferred.insert("orbit-dev", "instance-10");
         deferred.insert("orbit-dev", "instance-20");
         assert_eq!(deferred.len(), 2);
 
         // Tick 1: instance-10 is idle and swaps, instance-20 is still mid-turn -> no prune yet.
         let mut pruned = 0usize;
-        let did_prune = sweep_deferred_stations_with(
+        let did_prune = sweep_deferred_conn_servers_with(
             &deferred,
             || false,
             |_, name| {
@@ -2996,7 +2996,7 @@ mod tests {
         );
 
         // Tick 2: instance-20 finishes its turn and swaps -> set transitions to empty -> prune runs.
-        let did_prune = sweep_deferred_stations_with(
+        let did_prune = sweep_deferred_conn_servers_with(
             &deferred,
             || false,
             |project, name| {
@@ -3012,13 +3012,13 @@ mod tests {
     }
 
     #[test]
-    fn deferred_station_sweep_removes_stopped_and_already_updated_containers_and_prunes() {
-        let deferred = DeferredStationSet::default();
+    fn deferred_conn_server_sweep_removes_stopped_and_already_updated_containers_and_prunes() {
+        let deferred = DeferredConnServerSet::default();
         deferred.insert("orbit-dev", "instance-1");
         deferred.insert("orbit-dev", "instance-2");
 
         let mut pruned = 0usize;
-        let did_prune = sweep_deferred_stations_with(
+        let did_prune = sweep_deferred_conn_servers_with(
             &deferred,
             || false,
             |_, name| match name {
@@ -3034,15 +3034,15 @@ mod tests {
     }
 
     #[test]
-    fn deferred_station_sweep_honors_shutdown_without_pruning() {
-        let deferred = DeferredStationSet::default();
+    fn deferred_conn_server_sweep_honors_shutdown_without_pruning() {
+        let deferred = DeferredConnServerSet::default();
         deferred.insert("orbit-dev", "instance-1");
         deferred.insert("orbit-dev", "instance-2");
 
         let mut seen = Vec::new();
         let mut pruned = 0usize;
         let stop = std::cell::Cell::new(false);
-        let did_prune = sweep_deferred_stations_with(
+        let did_prune = sweep_deferred_conn_servers_with(
             &deferred,
             || stop.get(),
             |_, name| {
@@ -3062,10 +3062,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deferred_station_loop_does_zero_work_when_empty_and_cancels_on_shutdown() {
+    async fn deferred_conn_server_loop_does_zero_work_when_empty_and_cancels_on_shutdown() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let deferred = Arc::new(DeferredStationSet::default());
+        let deferred = Arc::new(DeferredConnServerSet::default());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let sweeps = Arc::new(AtomicUsize::new(0));
         let prunes = Arc::new(AtomicUsize::new(0));
@@ -3073,9 +3073,9 @@ mod tests {
         let loop_deferred = Arc::clone(&deferred);
         let loop_sweeps = Arc::clone(&sweeps);
         let loop_prunes = Arc::clone(&prunes);
-        let handle = tokio::spawn(run_deferred_station_sweep_with(
+        let handle = tokio::spawn(run_deferred_conn_server_sweep_with(
             Arc::clone(&deferred),
-            DEFERRED_STATION_SWEEP_INTERVAL,
+            DEFERRED_CONN_SERVER_SWEEP_INTERVAL,
             shutdown_rx,
             move || {
                 let d = Arc::clone(&loop_deferred);
@@ -3083,7 +3083,7 @@ mod tests {
                 let p = Arc::clone(&loop_prunes);
                 async move {
                     let tick = s.fetch_add(1, Ordering::SeqCst) + 1;
-                    sweep_deferred_stations_with(
+                    sweep_deferred_conn_servers_with(
                         &d,
                         || false,
                         |_, _| {
@@ -3110,13 +3110,13 @@ mod tests {
         // second sweep runs at +60s (idle -> swaps, empties set, and prunes).
         deferred.insert("orbit-dev", "instance-42");
         tokio::task::yield_now().await;
-        tokio::time::advance(DEFERRED_STATION_SWEEP_INTERVAL).await;
+        tokio::time::advance(DEFERRED_CONN_SERVER_SWEEP_INTERVAL).await;
         tokio::task::yield_now().await;
         assert_eq!(sweeps.load(Ordering::SeqCst), 1);
         assert_eq!(prunes.load(Ordering::SeqCst), 0);
         assert!(!deferred.is_empty());
 
-        tokio::time::advance(DEFERRED_STATION_SWEEP_INTERVAL).await;
+        tokio::time::advance(DEFERRED_CONN_SERVER_SWEEP_INTERVAL).await;
         tokio::task::yield_now().await;
         assert_eq!(sweeps.load(Ordering::SeqCst), 2);
         assert_eq!(prunes.load(Ordering::SeqCst), 1);

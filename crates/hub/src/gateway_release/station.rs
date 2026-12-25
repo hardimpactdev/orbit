@@ -4,14 +4,17 @@
 //! Architecture & invariants:
 //! - Runs strictly error-isolated, non-blocking, and single-flight coalesced so Station sync
 //!   errors never delay or pause Gateway, Agent, macOS Signing, or Polar automation.
-//! - Discovers newer green Linux Station builds (`orbit-station-<sha>-linux-x86_64.tar.gz` +
-//!   `.sha256`) on `builds-main` independently of Gateway/Agent commits, so a Conn Server-only
+//! - Discovers newer green Linux Station builds (`conn-server-<sha>-linux-x86_64.tar.gz` + `.sha256`,
+//!   or the older `orbit-station-<sha>` pair of a build that has no other) on `builds-main`
+//!   independently of Gateway/Agent commits, so a Conn Server-only
 //!   merge on `main` rolls out automatically without rebuilding `orbit-agent` or restarting Gateway.
 //! - Verifies exact byte count, streaming SHA-256 against the `.sha256` sidecar, and archive
 //!   structure (`gzip` + `tar`, single top-level directory containing executable `conn-server`,
 //!   `chrome.json`, `sdk-host/index.mjs`, with zero symlinks, hard links, or path traversal)
-//!   before streaming to UpCloud S3 (`ArtifactKey::linux_station()`) and pruning to max-5 revisions
-//!   while protecting active and node-reported pins.
+//!   before streaming to UpCloud S3 (`ArtifactKey::linux_conn_server()`) and pruning to max-5 revisions
+//!   while protecting active and node-reported pins. Releases mirrored earlier under
+//!   `ArtifactKey::linux_station()` stay selectable, presigned, protected and pruned; the newest
+//!   publication across both keys is the active one.
 //! - Mints ephemeral 35-minute (`2100`s) SigV4 presigned GET URLs strictly at `node.converge`
 //!   dispatch time; raw SigV4 query signatures are NEVER persisted to SQLite (`operations`,
 //!   `operation_steps`, `activities`) or emitted in logs.
@@ -452,8 +455,7 @@ pub(crate) async fn station_target(node: &db::Node) -> Result<Option<StationIden
 }
 
 async fn selected_publication() -> Result<(PublicationRecord, StationIdentity), StationPinError> {
-    let key = ArtifactKey::linux_station().as_str();
-    let record = config::latest_active_publication(&key)
+    let record = config::latest_active_linux_conn_server()
         .await
         .map_err(|err| {
             StationPinError::Failed(format!("load active Linux Station publication: {err}"))
@@ -576,7 +578,7 @@ async fn verify_station_retained(
 ///   stream `<= MAX_DECOMPRESSED_ARCHIVE_BYTES`,
 /// - zero symlinks, hard links, device/FIFO entries, absolute paths, or `..` traversal,
 /// - single safe top-level directory containing all required Station files matching the agent's
-///   `runtime::station::REQUIRED_FILES` contract: executable regular `conn-server`, regular
+///   `runtime::conn_server::REQUIRED_FILES` contract: executable regular `conn-server`, regular
 ///   `chrome.json`, `sdk-host/index.mjs`, `sdk-host/drivers/claude.mjs`, and
 ///   `sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json`.
 pub(crate) fn verify_station_archive(path: &Path) -> Result<(), String> {
@@ -947,7 +949,7 @@ async fn publish_and_prune_linux_station(
     let outcome = publish_artifact_with_options(
         &s3,
         &PublishRequest {
-            artifact_key: ArtifactKey::linux_station(),
+            artifact_key: ArtifactKey::linux_conn_server(),
             revision: &verified.commit,
             archive_filename: &verified.filename,
             archive_path: &verified.path,
@@ -964,7 +966,7 @@ async fn publish_and_prune_linux_station(
         current_time(fixed_now),
     )
     .await
-    .map_err(|err| format!("publish linux/station to S3: {err}"))?;
+    .map_err(|err| format!("publish linux/conn-server to S3: {err}"))?;
 
     let (outcome_label, archive_key, record) = match outcome {
         PublishOutcome::Published { paths, record, .. } => ("published", paths.archive_key, record),
@@ -977,8 +979,8 @@ async fn publish_and_prune_linux_station(
         Some(storage_cfg),
         Some(http),
         &PruneOptions {
-            artifact_keys: Some(vec![ArtifactKey::linux_station()]),
-            newly_published: Some((ArtifactKey::linux_station(), verified.commit.clone())),
+            artifact_keys: Some(ArtifactKey::linux_conn_server_keys().to_vec()),
+            newly_published: Some((ArtifactKey::linux_conn_server(), verified.commit.clone())),
             now: current_time(fixed_now),
             node_states: Some(&gateway.node_states),
             ..PruneOptions::default()
@@ -1055,14 +1057,13 @@ where
     Fut4: Future<Output = Result<(), String>>,
 {
     let mut report = ReconcileReport::default();
-    let artifact_key = ArtifactKey::linux_station().as_str();
 
-    let mut active = match config::latest_active_publication(&artifact_key).await {
+    let mut active = match config::latest_active_linux_conn_server().await {
         Ok(record) => record,
         Err(err) => {
             report
                 .errors
-                .push(format!("load active linux/station publication: {err}"));
+                .push(format!("load active Linux Station publication: {err}"));
             merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
             return report;
         }
@@ -1139,8 +1140,8 @@ where
     };
     let Some(identity) = active.station_identity() else {
         report.errors.push(format!(
-            "active linux/station publication {} is invalid",
-            active.revision
+            "active {} publication {} is invalid",
+            active.artifact_key, active.revision
         ));
         return report;
     };
@@ -1178,12 +1179,12 @@ where
 
     // 3. Refuse promotion unless the selected release and every carried-forward retained release
     //    are still fetchable from S3, so no node is pointed at, or falls back to, a missing archive.
-    let retained = match config::list_active_publications(&artifact_key).await {
+    let retained = match config::list_active_linux_conn_server().await {
         Ok(records) => records,
         Err(err) => {
             report
                 .errors
-                .push(format!("list retained linux/station publications: {err}"));
+                .push(format!("list retained Linux Station publications: {err}"));
             merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
             return report;
         }
@@ -2056,11 +2057,11 @@ pub(super) mod tests {
                 Ok(Some(valid_station_download(&staging_dir)))
             },
             |verified| async move {
-                let paths = ArtifactKey::linux_station()
+                let paths = ArtifactKey::linux_conn_server()
                     .object_paths(&verified.commit, &verified.filename)
                     .expect("paths");
                 config::record_publication(&NewPublication {
-                    artifact_key: &ArtifactKey::linux_station().as_str(),
+                    artifact_key: &ArtifactKey::linux_conn_server().as_str(),
                     revision: &verified.commit,
                     s3_prefix: &paths.prefix,
                     archive_filename: &verified.filename,
@@ -2111,7 +2112,7 @@ pub(super) mod tests {
         assert_eq!(sent_pin.identity, expected_identity);
         assert!(
             sent_pin.url.starts_with(&format!(
-                "https://s3.nl-ams1.upcloudobjects.com/orbit-releases/linux/station/{commit}/orbit-station-{commit}-linux-x86_64.tar.gz?"
+                "https://s3.nl-ams1.upcloudobjects.com/orbit-releases/linux/conn-server/{commit}/conn-server-{commit}-linux-x86_64.tar.gz?"
             )),
             "unexpected url: {}",
             sent_pin.url
@@ -2185,11 +2186,11 @@ pub(super) mod tests {
 
         // Seed active publication for commit_a.
         let filename_a = Binary::Station(Platform::LinuxX86_64).asset(&commit_a);
-        let paths_a = ArtifactKey::linux_station()
+        let paths_a = ArtifactKey::linux_conn_server()
             .object_paths(&commit_a, &filename_a)
             .unwrap();
         config::record_publication(&NewPublication {
-            artifact_key: &ArtifactKey::linux_station().as_str(),
+            artifact_key: &ArtifactKey::linux_conn_server().as_str(),
             revision: &commit_a,
             s3_prefix: &paths_a.prefix,
             archive_filename: &filename_a,
@@ -2252,11 +2253,11 @@ pub(super) mod tests {
 
         // Pass 4 when a brand new commit_b arrives: backoff resets immediately and admits!
         let filename_b = Binary::Station(Platform::LinuxX86_64).asset(&commit_b);
-        let paths_b = ArtifactKey::linux_station()
+        let paths_b = ArtifactKey::linux_conn_server()
             .object_paths(&commit_b, &filename_b)
             .unwrap();
         config::record_publication(&NewPublication {
-            artifact_key: &ArtifactKey::linux_station().as_str(),
+            artifact_key: &ArtifactKey::linux_conn_server().as_str(),
             revision: &commit_b,
             s3_prefix: &paths_b.prefix,
             archive_filename: &filename_b,
@@ -2962,14 +2963,48 @@ pub(super) mod tests {
         bytes: u64,
         at: DateTime<Utc>,
     ) -> impl Future<Output = PublicationRecord> {
+        let filename = Binary::Station(Platform::LinuxX86_64).asset(commit);
+        seed_publication(
+            ArtifactKey::linux_conn_server(),
+            filename,
+            commit,
+            sha_char,
+            bytes,
+            at,
+        )
+    }
+
+    /// Records a publication an earlier Hub mirrored under `linux/station`.
+    fn seed_legacy_station_publication(
+        commit: &str,
+        sha_char: char,
+        bytes: u64,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = PublicationRecord> {
+        let filename = format!("orbit-station-{commit}-linux-x86_64.tar.gz");
+        seed_publication(
+            ArtifactKey::linux_station(),
+            filename,
+            commit,
+            sha_char,
+            bytes,
+            at,
+        )
+    }
+
+    fn seed_publication(
+        key: ArtifactKey,
+        filename: String,
+        commit: &str,
+        sha_char: char,
+        bytes: u64,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = PublicationRecord> {
         let commit = commit.to_owned();
         async move {
-            let filename = Binary::Station(Platform::LinuxX86_64).asset(&commit);
-            let paths = ArtifactKey::linux_station()
-                .object_paths(&commit, &filename)
-                .unwrap();
+            let paths = key.object_paths(&commit, &filename).unwrap();
             config::record_publication(&NewPublication {
-                artifact_key: &ArtifactKey::linux_station().as_str(),
+                artifact_key: &key.as_str(),
                 revision: &commit,
                 s3_prefix: &paths.prefix,
                 archive_filename: &filename,
@@ -3026,6 +3061,33 @@ pub(super) mod tests {
         assert_eq!(pin.identity.bytes, 1024);
     }
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn mint_presigns_the_newest_release_under_either_storage_key(_app: Application) {
+        let now = Utc::now();
+        let (old, new) = (commit_sha(0x24), commit_sha(0x25));
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+
+        // Only an earlier Hub's mirror exists: it stays selected and presigned where it is.
+        seed_legacy_station_publication(&old, '4', 1024, now - TimeDelta::hours(1)).await;
+        let pin = mint_active_station_pin_at(now, async |_| Ok(true))
+            .await
+            .expect("pin an existing linux/station release");
+        assert_eq!(pin.identity.commit, old);
+        assert!(pin.url.contains(&format!(
+            "/linux/station/{old}/orbit-station-{old}-linux-x86_64.tar.gz?"
+        )));
+
+        // The next mirrored release is newer and takes over from its own key.
+        seed_station_publication(&new, '5', 2048, now).await;
+        let pin = mint_active_station_pin_at(now, async |_| Ok(true))
+            .await
+            .expect("pin the newer linux/conn-server release");
+        assert_eq!(pin.identity.commit, new);
+        assert!(pin.url.contains(&format!(
+            "/linux/conn-server/{new}/conn-server-{new}-linux-x86_64.tar.gz?"
+        )));
+    }
+
     #[laravel::test(app = with_station_agent)]
     async fn promote_refuses_unfetchable_retained_station_artifact(app: Application) {
         let state = test_state(&app).await;
@@ -3044,7 +3106,8 @@ pub(super) mod tests {
             .unwrap();
         record_node_state(&state, "dev-drifted", None, now);
 
-        seed_station_publication(&carried, '4', 1024, now - TimeDelta::hours(1)).await;
+        // A carried-forward release under the older `linux/station` key is checked like any other.
+        seed_legacy_station_publication(&carried, '4', 1024, now - TimeDelta::hours(1)).await;
         seed_station_publication(&selected, '5', 2048, now).await;
 
         let backoff = Mutex::new(RolloutBackoff::default());

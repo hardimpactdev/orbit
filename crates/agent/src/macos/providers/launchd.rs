@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use orbit_agent::conn_guest::host::{self, HostStation, HostSystem, RunAs};
+use orbit_agent::conn_guest::host::{self, HostConnServer, HostSystem, RunAs};
 use orbit_agent_tools::agent_install::launchd::{Service, parse_print};
 use orbit_command::BoundedCommand;
 use plist::{Dictionary, Value};
@@ -25,7 +25,7 @@ use super::{
 
 #[derive(PartialEq)]
 pub(super) struct Job {
-    pub station: HostStation,
+    pub station: HostConnServer,
     domain: String,
     target: String,
     original: Vec<u8>,
@@ -100,7 +100,7 @@ impl Job {
         }))
     }
 
-    pub(super) fn guest(station: HostStation, label: &str) -> Outcome<Self> {
+    pub(super) fn guest(station: HostConnServer, label: &str) -> Outcome<Self> {
         let domain = format!("gui/{}", station.account.uid);
         let target = format!("{domain}/{label}");
         let original = fs::read(&station.source).map_err(|_| UNAVAILABLE)?;

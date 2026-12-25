@@ -690,7 +690,7 @@ const verify = (out, extra = []) => NodeChildProcess.spawnSync("bash", [VERIFY, 
 });
 
 test("station: names are commit-keyed and refuse anything but a full lowercase commit", () => {
-  NodeAssert.deepEqual(SN, { archive: `orbit-station-${STATION}-linux-x86_64.tar.gz`, sidecar: `orbit-station-${STATION}-linux-x86_64.tar.gz.sha256` });
+  NodeAssert.deepEqual(SN, { archive: `conn-server-${STATION}-linux-x86_64.tar.gz`, sidecar: `conn-server-${STATION}-linux-x86_64.tar.gz.sha256` });
   for (const bad of ["C".repeat(40), "c".repeat(39), "", undefined, `${"c".repeat(40)}/..`]) NodeAssert.throws(() => R.stationNames(bad), R.ReleaseError);
 });
 
@@ -834,6 +834,11 @@ test("station: only the strict sidecar and exactly the pair are accepted", () =>
   }
   NodeFS.writeFileSync(NodePath.join(good.out, SN.sidecar), R.stationSidecar(good.digest, SN.archive));
   NodeAssert.equal(checkStation(good.out).status, 0);
+  // The co-published orbit-station name never stands in for, or beside, the staged one.
+  const legacy = SN.archive.replace("conn-server-", "orbit-station-");
+  NodeFS.copyFileSync(good.archive, NodePath.join(good.out, legacy));
+  NodeAssert.match(checkStation(good.out).stderr, /exactly/);
+  NodeFS.rmSync(NodePath.join(good.out, legacy));
   NodeFS.writeFileSync(NodePath.join(good.out, "extra.txt"), "x");
   NodeAssert.match(checkStation(good.out).stderr, /exactly/);
   NodeFS.rmSync(NodePath.join(good.out, "extra.txt"));

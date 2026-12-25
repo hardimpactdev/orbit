@@ -193,7 +193,7 @@ test ! -e /opt/orbit-runtime/conn-server/current
 curl -fsSL --proto '=https' --max-time 180 --max-filesize 536870912 \
   https://github.com/hardimpactdev/orbit/releases/download/builds-main/orbit-station-${commit}-linux-x86_64.tar.gz -o ${sha256}
 echo "${sha256}  ${sha256}" | sha256sum -c -
-printf '{"commit":"${commit}","sha256":"${sha256}","bytes":%s}' "$(stat -c %s ${sha256})" >/var/lib/orbit/agent/station.json
+printf '{"commit":"${commit}","sha256":"${sha256}","bytes":%s}' "$(stat -c %s ${sha256})" >/var/lib/orbit/agent/conn-server.json
 `,
     200,
   );

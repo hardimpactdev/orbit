@@ -49,18 +49,18 @@ use super::{Owned, Settings, Step, fetch, pins};
 
 mod release;
 pub(super) use orbit_agent::stage;
-pub(crate) mod station;
+pub(crate) mod conn_server;
 mod tools;
 
+pub(super) use conn_server::install as install_conn_server;
+pub(crate) use conn_server::{
+    ActiveConnServer, ConnServerUse, active_conn_server, conn_server_installed,
+    ensure_host_conn_server, inspect_active_conn_server,
+};
 pub use orbit_agent::provider_cli::AgentCli;
 pub(super) use orbit_agent::provider_cli::install as install_agent_cli;
 pub use release::Language;
 pub(super) use release::install as install_release;
-pub(super) use station::install as install_station;
-pub(crate) use station::{
-    ActiveStation, StationUse, active_station, ensure_host_station, inspect_active_station,
-    station_installed,
-};
 pub use tools::Tool;
 pub(super) use tools::install as install_tool;
 
@@ -165,8 +165,8 @@ pub(crate) fn agent_cli_step_changed(s: &Settings, changed_steps: &[&str]) -> bo
     })
 }
 
-/// Whether any changed step description from an `app-dev` converge fetched, unpacked, or relinked the host Station.
-pub(crate) fn station_step_changed(s: &Settings, changed_steps: &[&str]) -> bool {
+/// Whether any changed step description from an `app-dev` converge fetched, unpacked, or relinked the host Conn Server.
+pub(crate) fn conn_server_step_changed(s: &Settings, changed_steps: &[&str]) -> bool {
     let root = root(s);
     changed_steps.iter().any(|step| {
         step.starts_with("fetch station ")
@@ -280,7 +280,7 @@ pub struct Layout {
     /// The approved release of each agent CLI (Claude Code, Codex, Antigravity, Grok) every Instance's Conn Server
     /// runs, by tool folder. Empty until the Hub sends an approved set ([`Layout::with_providers`]).
     pub providers: BTreeMap<String, String>,
-    /// The Station (`conn-server`) release ID installed on `app-dev` nodes (`None` on `app-prod`).
+    /// The Conn Server (`conn-server`) release ID installed on `app-dev` nodes (`None` on `app-prod`).
     pub conn_server: Option<String>,
     /// The `nats-server` release development Instances' live NATS tests run, on `app-dev` nodes (`None` on `app-prod`).
     pub nats_server: Option<String>,
@@ -328,14 +328,14 @@ impl Layout {
     }
 
     /// The `app-dev` layout serving `runtimes` plus the development test tools and
-    /// the Station `station` pins (its archive digest folder).
+    /// the Conn Server `conn_server` pins (its archive digest folder).
     ///
-    /// Hub pins only the approved Station of its promoted release manifest. Without a pin the layout names no Station:
+    /// Hub pins only the approved Conn Server of its promoted release manifest. Without a pin the layout names no Conn Server:
     /// pruning still keeps `current`'s target and, failing that, every complete install, so an existing Instance keeps
-    /// its active Station ([`prune_runtime_tree`]).
+    /// its active Conn Server ([`prune_runtime_tree`]).
     pub fn of_dev(
         runtimes: &NodeRuntimes,
-        station: Option<&orbit_proto::station::StationIdentity>,
+        conn_server: Option<&orbit_proto::station::StationIdentity>,
     ) -> Self {
         let mut layout = Self::of(runtimes);
         layout.nats_server = Some(ServerBinary::pinned().version);
@@ -343,7 +343,7 @@ impl Layout {
         layout.mold = Some(MOLD_VERSION.to_owned());
         layout.cargo_nextest = Some(CARGO_NEXTEST_VERSION.to_owned());
         layout.chrome_headless_shell = Some(CHROME_HEADLESS_SHELL_VERSION.to_owned());
-        layout.conn_server = station.map(|identity| identity.sha256.clone());
+        layout.conn_server = conn_server.map(|identity| identity.sha256.clone());
         layout
     }
 
@@ -389,7 +389,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
     install_for(s, Flavor::Production)
 }
 
-/// Plans the shared runtime folder for `app-dev`, including the host-shared `conn-server` Station
+/// Plans the shared runtime folder for `app-dev`, including the host-shared `conn-server` Conn Server
 /// under `<runtime_root>/conn-server/<id>` with `<runtime_root>/conn-server/current -> <id>`.
 pub fn install_dev(s: &Settings) -> Vec<Step> {
     install_for(s, Flavor::Development)
@@ -593,7 +593,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         ]);
         // Keyed by the verified archive digest: two builds that share a version never share a folder. Without a
         // verified Hub release nothing is planned: an existing Instance keeps its active install, and a new Instance
-        // fails with `conn.station_release_missing` ([`station::require_verified_station`]).
+        // fails with `conn.station_release_missing` ([`conn_server::require_verified_conn_server`]).
         if let Some(identity) = &s.station {
             let archive = format!("{cache_dir}/{}", identity.sha256);
             steps.push(Step::FetchStation {
@@ -610,7 +610,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
                 archive,
             });
             steps.push(link(
-                format!("{root}/{}/current", station::DIR_NAME),
+                format!("{root}/{}/current", conn_server::DIR_NAME),
                 identity.sha256.clone(),
             ));
         }
@@ -960,8 +960,8 @@ fn is_release(name: &str) -> bool {
 /// digests, 40-char lowercase hex commit SHAs and semver releases (`0.7.3`, `1.0.0-rc.1`); other tools use
 /// [`is_release`].
 fn is_release_for(tool: &str, name: &str) -> bool {
-    if tool == station::DIR_NAME {
-        station::is_station_id(name)
+    if tool == conn_server::DIR_NAME {
+        conn_server::is_conn_server_id(name)
     } else {
         is_release(name)
     }
@@ -1181,10 +1181,10 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
             .map(|v| single(v))
             .unwrap_or_default()
     };
-    // On a co-located app-prod host, or an `app-dev` node without a pinned Station, `keep.conn_server` is `None`;
+    // On a co-located app-prod host, or an `app-dev` node without a pinned Conn Server, `keep.conn_server` is `None`;
     // `prune_tool` still preserves `conn-server/current` (and its target) plus every running process ref in `/proc`.
     let conn_server_desired = keep.conn_server.as_deref().map(single).unwrap_or_default();
-    let last_stations = last_usable_stations(root, keep.conn_server.as_deref());
+    let last_conn_servers = last_usable_conn_servers(root, keep.conn_server.as_deref());
     let nats_server_desired = keep.nats_server.as_deref().map(single).unwrap_or_default();
     let actionlint_desired = keep.actionlint.as_deref().map(single).unwrap_or_default();
     let mold_desired = keep.mold.as_deref().map(single).unwrap_or_default();
@@ -1214,39 +1214,43 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("mold", mold_desired, &none),
         ("cargo-nextest", nextest_desired, &none),
         ("chrome-headless-shell", chrome_desired, &none),
-        (station::DIR_NAME, conn_server_desired, &last_stations),
+        (
+            conn_server::DIR_NAME,
+            conn_server_desired,
+            &last_conn_servers,
+        ),
     ] {
         changed |= prune_tool(&root.join(tool), tool, &desired, &refs.tool(tool), extra);
     }
     changed
 }
 
-/// The complete Station installs pruning must keep because neither the pinned `desired` folder nor `current`'s target
-/// is a complete install: all of them, so the last usable Station serving existing Instances is never deleted. Empty
+/// The complete Conn Server installs pruning must keep because neither the pinned `desired` folder nor `current`'s target
+/// is a complete install: all of them, so the last usable Conn Server serving existing Instances is never deleted. Empty
 /// when either of those is complete, so superseded installs are reclaimed as usual.
-fn last_usable_stations(root: &Path, desired: Option<&str>) -> BTreeSet<String> {
-    let station_root = root.join(station::DIR_NAME);
-    if desired.is_some_and(|id| station::station_installed(root, id))
-        || station::active_station(root).is_some()
+fn last_usable_conn_servers(root: &Path, desired: Option<&str>) -> BTreeSet<String> {
+    let conn_server_root = root.join(conn_server::DIR_NAME);
+    if desired.is_some_and(|id| conn_server::conn_server_installed(root, id))
+        || conn_server::active_conn_server(root).is_some()
     {
         return BTreeSet::new();
     }
-    let Ok(entries) = fs::read_dir(&station_root) else {
+    let Ok(entries) = fs::read_dir(&conn_server_root) else {
         return BTreeSet::new();
     };
     entries
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|id| station::station_installed(root, id))
+        .filter(|id| conn_server::conn_server_installed(root, id))
         .collect()
 }
 
 /// The observer and the locked cleanup use the same definition of disposable work.
-/// Station may have no download URL on a retry, so keep its seed until publication.
+/// Conn Server may have no download URL on a retry, so keep its seed until publication.
 pub(crate) fn disposable_parts<'a>(
     root: &'a Path,
     cache: &Path,
-    stations: &'a [Option<&orbit_proto::station::StationIdentity>],
+    conn_servers: &'a [Option<&orbit_proto::station::StationIdentity>],
 ) -> impl Iterator<Item = std::path::PathBuf> + 'a {
     use std::os::unix::fs::MetadataExt as _;
     let entries = fs::symlink_metadata(cache)
@@ -1264,8 +1268,8 @@ pub(crate) fn disposable_parts<'a>(
             .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id));
         if !(temporary || orbit_proto::station::is_valid_sha256(name))
             || !entry.file_type().ok()?.is_file()
-            || (stations.iter().flatten().any(|pin| pin.sha256 == name)
-                && !station_installed(root, name))
+            || (conn_servers.iter().flatten().any(|pin| pin.sha256 == name)
+                && !conn_server_installed(root, name))
         {
             return None;
         }
@@ -1278,9 +1282,9 @@ pub(crate) fn disposable_parts<'a>(
 pub(crate) fn reclaim_parts(
     root: &Path,
     cache: &Path,
-    stations: &[Option<&orbit_proto::station::StationIdentity>],
+    conn_servers: &[Option<&orbit_proto::station::StationIdentity>],
 ) {
-    for path in disposable_parts(root, cache, stations) {
+    for path in disposable_parts(root, cache, conn_servers) {
         match fs::remove_file(&path) {
             Ok(()) => tracing::info!(path = %path.display(), "reclaimed runtime download"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1350,7 +1354,7 @@ pub(super) fn vp_home_use(root: &Path, id: &str, inspect: &Inspect) -> Option<St
 }
 
 /// Best-effort post-reconciliation runtime prune pass after idle containers restart onto a new
-/// Station release, so unreferenced `<old_id>` directories are reclaimed promptly. Acquires the
+/// Conn Server release, so unreferenced `<old_id>` directories are reclaimed promptly. Acquires the
 /// node role lock so it never races with a concurrent role operation.
 pub(crate) fn prune_after_reconcile(s: &Settings) {
     let _lock = match crate::executor::role::lock(s) {

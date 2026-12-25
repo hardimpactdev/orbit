@@ -120,7 +120,7 @@ pub struct Settings {
     /// The PHP and Bun minors the Gateway last sent for the node's app roles (persisted under `<state>/runtimes.json`).
     /// `None` until a Gateway sends a set: the node then serves the default PHP minor alone.
     pub runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
-    /// The dynamic Conn Server ("Station") identity persisted under `<state>/station.json` after a
+    /// The dynamic Conn Server ("Station") identity persisted under `<state>/conn-server.json` after a
     /// successful install, or staged in memory during `app-dev` converge. `None` installs no Station:
     /// there is no embedded fallback, so a new Instance fails with `conn.station_release_missing`.
     pub station: Option<orbit_proto::station::StationIdentity>,
@@ -431,21 +431,67 @@ impl Settings {
     /// Where the agent persists the verified [`orbit_proto::station::StationIdentity`] across restarts
     /// (never contains the ephemeral download URL).
     pub fn station_path(&self) -> String {
+        format!("{}/conn-server.json", self.state)
+    }
+
+    /// Where an agent from before `conn-server.json` persisted the same identity.
+    fn legacy_station_path(&self) -> String {
         format!("{}/station.json", self.state)
     }
 
-    /// Reads and validates `<state>/station.json` directly from disk, ignoring any in-memory
-    /// `self.station` value.
+    /// Reads and validates `<state>/conn-server.json` directly from disk, ignoring any in-memory
+    /// `self.station` value. Only when that file is absent, a valid `<state>/station.json` is read and moved there.
     pub fn read_persisted_station(&self) -> Option<orbit_proto::station::StationIdentity> {
-        std::fs::read(self.station_path())
-            .ok()
-            .and_then(|bytes| {
-                serde_json::from_slice::<orbit_proto::station::StationIdentity>(&bytes).ok()
-            })
-            .filter(|identity| identity.validate().is_ok())
+        let parse = |bytes: Vec<u8>| {
+            serde_json::from_slice::<orbit_proto::station::StationIdentity>(&bytes)
+                .ok()
+                .filter(|identity| identity.validate().is_ok())
+        };
+        match std::fs::read(self.station_path()) {
+            Ok(bytes) => parse(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let identity = parse(std::fs::read(self.legacy_station_path()).ok()?)?;
+                if let Err(error) = self.migrate_station(&identity) {
+                    // The legacy file still holds the identity: the next read tries again.
+                    tracing::warn!(%error, "could not move the Conn Server identity to conn-server.json");
+                }
+                Some(identity)
+            }
+            Err(_) => None,
+        }
     }
 
-    /// Returns a copy of `self` whose `station` is reloaded fresh from `<state>/station.json` and
+    /// Publishes the legacy `identity` as `<state>/conn-server.json` (mode 0600), then removes `station.json`. Never
+    /// replaces a `conn-server.json` that a concurrent converge saved meanwhile.
+    fn migrate_station(
+        &self,
+        identity: &orbit_proto::station::StationIdentity,
+    ) -> Result<(), String> {
+        let path = self.station_path();
+        let bytes = serde_json::to_vec(identity)
+            .map_err(|e| format!("encode the Conn Server identity: {e}"))?;
+        match orbit_atomic_file::Publish::new(0o600)
+            .no_replace()
+            .write(std::path::Path::new(&path), &bytes)
+        {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("write {path}: {e}")),
+        }
+        self.remove_legacy_station()
+    }
+
+    fn remove_legacy_station(&self) -> Result<(), String> {
+        let path = self.legacy_station_path();
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("remove {path}: {e}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns a copy of `self` whose `station` is reloaded fresh from `<state>/conn-server.json` and
     /// whose ephemeral `station_url` is cleared.
     pub fn reload_station(&self) -> Self {
         let mut out = self.clone();
@@ -455,7 +501,7 @@ impl Settings {
     }
 
     /// Returns a copy of `self` with `pin` staged in memory for planning and execution without
-    /// writing `<state>/station.json` yet.
+    /// writing `<state>/conn-server.json` yet.
     pub fn with_station_pin(&self, pin: &orbit_proto::station::StationPin) -> Self {
         let mut out = self.clone();
         out.station = Some(pin.identity.clone());
@@ -463,8 +509,8 @@ impl Settings {
         out
     }
 
-    /// Persists `station` atomically (mode 0600) to `<state>/station.json` after the Station
-    /// release is verified and published on disk.
+    /// Persists `station` atomically (mode 0600) to `<state>/conn-server.json` after the Conn Server
+    /// release is verified and published on disk, and removes a superseded `station.json`.
     pub fn save_station(
         &self,
         station: &orbit_proto::station::StationIdentity,
@@ -474,7 +520,8 @@ impl Settings {
             .map_err(|e| format!("invalid station identity: {e}"))?;
         let bytes =
             serde_json::to_vec(station).map_err(|e| format!("encode the station identity: {e}"))?;
-        write_private(&self.state, &self.station_path(), &bytes)
+        write_private(&self.state, &self.station_path(), &bytes)?;
+        self.remove_legacy_station()
     }
 
     /// Records the Hub's approved provider CLI `set`, or keeps the recorded one when the order carries none. Every later
@@ -629,7 +676,7 @@ pub enum Step {
         dest: String,
     },
     /// One Conn Server ("Station") release unpacked from `archive` into `<root>/conn-server/<id>`,
-    /// validated and smoke-tested before atomic publish ([`runtime::install_station`]).
+    /// validated and smoke-tested before atomic publish ([`runtime::install_conn_server`]).
     RuntimeStation {
         root: String,
         id: String,
@@ -1230,6 +1277,55 @@ pub(crate) mod tests {
             plans.push((format!("remove {role}"), uninstall(role, &[], true, s)));
         }
         plans
+    }
+
+    #[test]
+    fn a_legacy_station_identity_moves_to_conn_server_json_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings("orbit");
+        s.state = dir.path().to_str().unwrap().to_owned();
+        let identity = |c: &str| orbit_proto::station::StationIdentity {
+            commit: c.repeat(40),
+            sha256: c.repeat(64),
+            bytes: 10,
+        };
+        let (new, old) = (
+            dir.path().join("conn-server.json"),
+            dir.path().join("station.json"),
+        );
+        let (a, b) = (identity("a"), identity("b"));
+
+        // An invalid legacy file is neither used nor moved.
+        std::fs::write(&old, "{}").unwrap();
+        assert_eq!(s.read_persisted_station(), None);
+        assert!(old.exists() && !new.exists());
+
+        // A valid one is read, moved with mode 0600, and keeps its digest.
+        std::fs::write(&old, serde_json::to_vec(&a).unwrap()).unwrap();
+        let read = s.effective().station.expect("legacy identity");
+        assert_eq!((read.digest(), read), (a.digest(), a.clone()));
+        assert!(!old.exists());
+        assert_eq!(
+            std::fs::metadata(&new).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(s.read_persisted_station(), Some(a.clone()));
+
+        // `conn-server.json` wins over a later `station.json`, also in a migration that raced a save.
+        std::fs::write(&old, serde_json::to_vec(&b).unwrap()).unwrap();
+        assert_eq!(s.read_persisted_station(), Some(a.clone()));
+        s.migrate_station(&b).unwrap();
+        assert_eq!(s.read_persisted_station(), Some(a.clone()));
+        assert!(!old.exists());
+
+        // An unreadable current file never falls back, and a save removes the legacy file.
+        std::fs::write(&old, serde_json::to_vec(&a).unwrap()).unwrap();
+        std::fs::write(&new, "{}").unwrap();
+        assert_eq!(s.read_persisted_station(), None);
+        s.save_station(&b).unwrap();
+        assert_eq!(s.read_persisted_station(), Some(b));
+        assert!(!old.exists());
     }
 
     #[test]

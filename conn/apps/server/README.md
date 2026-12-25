@@ -177,10 +177,12 @@ Main builds. A push to `main` that changes the Linux server runs
 selects `station-linux-x86_64`, and conservatively when that is uncertain. That workflow builds
 this tarball with the locked musl and Node steps above (`conn-server-linux-build.yml`). It publishes
 the bytes unchanged to Orbit's rolling `builds-main` release as
-`https://github.com/hardimpactdev/orbit/releases/download/builds-main/orbit-station-<sha>-linux-x86_64.tar.gz`,
+`https://github.com/hardimpactdev/orbit/releases/download/builds-main/conn-server-<sha>-linux-x86_64.tar.gz`,
 where `<sha>` is the full 40-character main commit. It also publishes
-`orbit-station-<sha>-linux-x86_64.tar.gz.sha256`, which holds the lowercase SHA-256, two spaces,
-that exact basename and one LF, so `sha256sum --check --strict` works on it. Inside the archive
+`conn-server-<sha>-linux-x86_64.tar.gz.sha256`, which holds the lowercase SHA-256, two spaces,
+that exact basename and one LF, so `sha256sum --check --strict` works on it. The same bytes are
+also published as `orbit-station-<sha>-linux-x86_64.tar.gz` with its own sidecar, for Hubs and
+nodes from before the rename. Inside the archive
 is the versioned `conn-server-<version>-linux-x64/` folder. The job
 `Verify Linux Conn Server archive` then downloads the pair and checks it with
 `tools/release/conn-server-verify.sh`. These builds need no version bump or tag and are not

@@ -208,9 +208,9 @@ pub(super) fn converge_with_hooks(
         .with_broker(broker)?
         .with_provider_clis(p.provider_clis)?
         .effective();
-    // Stage any incoming StationPin in memory only; `<state>/station.json` is written only after
+    // Stage any incoming StationPin in memory only; `<state>/conn-server.json` is written only after
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
-    // When `p.station` is `None`, `s` keeps the persisted `<state>/station.json` loaded by
+    // When `p.station` is `None`, `s` keeps the persisted `<state>/conn-server.json` loaded by
     // `effective()` even when `p.runtimes` is `Some(...)`.
     let plan_settings = match p
         .station
@@ -238,7 +238,7 @@ pub(super) fn converge_with_hooks(
     let mut app_attempted = false;
     let mut app_dev_problems = BTreeSet::new();
     let mut runtime_cli_changed = false;
-    let mut station_changed = false;
+    let mut conn_server_changed = false;
     // One run for every role: a path one role changes restarts the services of the roles after it.
     let mut run = roles::Run::default();
     if let Some(instances) = p.instances {
@@ -304,8 +304,8 @@ pub(super) fn converge_with_hooks(
                         break;
                     }
                     app_dev_ready = true;
-                    station_changed |=
-                        roles::runtime::station_step_changed(&plan_settings, &changed_names);
+                    conn_server_changed |=
+                        roles::runtime::conn_server_step_changed(&plan_settings, &changed_names);
                 }
                 let mut outcome = json!({
                     "status": "converged",
@@ -332,7 +332,7 @@ pub(super) fn converge_with_hooks(
             break;
         }
     }
-    // Reload `<state>/station.json` fresh from disk: if `app-dev` upgraded Station A -> B and
+    // Reload `<state>/conn-server.json` fresh from disk: if `app-dev` upgraded Station A -> B and
     // saved B, `after.station` sees B; if `app-dev` failed, `after.station` keeps A (never the
     // failed pin).
     let after = s.reload_station();
@@ -366,7 +366,7 @@ pub(super) fn converge_with_hooks(
         } else {
             RuntimeChange::ProvidersOnly
         };
-        let (needed, busy) = reconcile_after_app_dev(ctx, &after, change, station_changed)?;
+        let (needed, busy) = reconcile_after_app_dev(ctx, &after, change, conn_server_changed)?;
         prune = needed;
         app_dev_problems.extend(busy);
         if !app_dev_problems.is_empty() {
@@ -411,7 +411,7 @@ pub(super) fn converge_with_hooks(
     }
     let state = crate::observer::state::with_instance_stations(
         observe_state(&after, &ctx.node, &ctx.session_key),
-        &ctx.deferred_stations,
+        &ctx.deferred_conn_servers,
     );
     drop(lock);
     if prune {
@@ -734,7 +734,7 @@ mod tests {
             json!([problem])
         );
         assert_eq!(
-            first.deferred_stations.snapshot(),
+            first.deferred_conn_servers.snapshot(),
             [(project.to_string(), names[0].clone())]
         );
         drop(order);
@@ -981,7 +981,7 @@ mod tests {
         assert!(err.starts_with("invalid station:"), "{err}");
         assert!(!err.contains("secret"), "{err}");
 
-        // Converging a non-app-dev role with a valid StationPin does not write station.json
+        // Converging a non-app-dev role with a valid StationPin does not write conn-server.json
         // and NodeState.station stays absent (truthful reporting: Station not installed).
         let valid_pin = json!({
             "roles": ["gateway"],
@@ -1001,23 +1001,23 @@ mod tests {
         // digest-keyed install and of any other folder `current` is moved to.
         let s = crate::executor::roles::tests::settings("orbit");
         let digest = "b".repeat(64);
-        assert!(roles::runtime::station_step_changed(
+        assert!(roles::runtime::conn_server_step_changed(
             &s,
             &[format!("fetch station {digest}").as_str()]
         ));
-        assert!(roles::runtime::station_step_changed(
+        assert!(roles::runtime::conn_server_step_changed(
             &s,
             &[format!("runtime conn-server {digest}").as_str()]
         ));
-        assert!(roles::runtime::station_step_changed(
+        assert!(roles::runtime::conn_server_step_changed(
             &s,
             &[format!("link /opt/orbit-runtime/conn-server/current -> {digest}").as_str()]
         ));
-        assert!(roles::runtime::station_step_changed(
+        assert!(roles::runtime::conn_server_step_changed(
             &s,
             &["link /opt/orbit-runtime/conn-server/current -> 0.7.5"]
         ));
-        assert!(!roles::runtime::station_step_changed(
+        assert!(!roles::runtime::conn_server_step_changed(
             &s,
             &["runtime claude 2.1.346"]
         ));
@@ -1043,7 +1043,7 @@ mod tests {
         };
         let bun = orbit_proto::runtimes::bun().default;
 
-        // Seed `<state>/station.json` with Station A.
+        // Seed `<state>/conn-server.json` with Station A.
         ctx.roles.save_station(&pin_a).unwrap();
 
         // (i) params.runtimes = Some(...), params.station = None must preserve persisted Station A
@@ -1120,8 +1120,8 @@ mod tests {
                 state.station = s.station.as_ref().map(StationIdentity::digest);
                 state
             },
-            |_, s, _, station_changed| {
-                assert!(station_changed);
+            |_, s, _, conn_server_changed| {
+                assert!(conn_server_changed);
                 *reconciled_after.borrow_mut() = s.station.clone();
                 Ok(Default::default())
             },
@@ -1135,7 +1135,7 @@ mod tests {
         );
         assert_eq!(layout_after.conn_server.as_ref(), Some(&pin_b.sha256));
 
-        // (iii) `in_sync` fast-path heals missing or stale `<state>/station.json`.
+        // (iii) `in_sync` fast-path heals missing or stale `<state>/conn-server.json`.
         std::fs::remove_file(ctx.roles.station_path()).unwrap();
         assert_eq!(ctx.roles.read_persisted_station(), None);
         let apply_called = std::cell::Cell::new(false);
@@ -1192,11 +1192,11 @@ mod tests {
     }
 
     /// Without an approved Station from the Gateway's promoted release (no `station` in the order and no
-    /// `<state>/station.json`), `app-dev` plans no Station at all, never an embedded version, and both a new and an
+    /// `<state>/conn-server.json`), `app-dev` plans no Station at all, never an embedded version, and both a new and an
     /// existing Instance on the cold node fail closed with the named missing-release error.
     #[test]
     fn station_converge_fails_closed_without_promotion() {
-        use roles::runtime::StationUse;
+        use roles::runtime::ConnServerUse;
 
         let ctx = ctx();
         assert_eq!(ctx.roles.read_persisted_station(), None);
@@ -1218,8 +1218,8 @@ mod tests {
                 Ok(vec![])
             },
             observe,
-            |_, s, _, station_changed| {
-                assert!(!station_changed, "no Station was installed");
+            |_, s, _, conn_server_changed| {
+                assert!(!conn_server_changed, "no Station was installed");
                 *reconciled.borrow_mut() = Some(s.station.clone());
                 Ok(Default::default())
             },
@@ -1257,13 +1257,13 @@ mod tests {
         // own keeps a real runtime folder on the test host out of it.
         let mut s = ctx.roles.effective();
         s.prefix = "orbit-station-fails-closed".into();
-        for purpose in [StationUse::NewInstance, StationUse::ExistingInstance] {
-            let err = roles::runtime::ensure_host_station(&s, purpose).unwrap_err();
+        for purpose in [ConnServerUse::NewInstance, ConnServerUse::ExistingInstance] {
+            let err = roles::runtime::ensure_host_conn_server(&s, purpose).unwrap_err();
             assert!(err.starts_with("conn.station_release_missing:"), "{err}");
         }
         assert!(
             !std::path::Path::new(&roles::runtime::root(&s))
-                .join(roles::runtime::station::DIR_NAME)
+                .join(roles::runtime::conn_server::DIR_NAME)
                 .exists()
         );
 

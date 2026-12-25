@@ -530,7 +530,7 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   NodeAssert.match(archive, /git log -1 --format=%ct HEAD/);
   NodeAssert.match(build, /CARGO_INCREMENTAL: 0/);
   NodeAssert.match(archive, /printf '%s {2}%s\\n' "\$digest" "\$archive"/);
-  NodeAssert.match(archive, /archive="orbit-station-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);
+  NodeAssert.match(archive, /archive="conn-server-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);
   // The packager's sdk-host install is npm ci from the lockfile with a fresh cache per build.
   const tarball = NodeFS.readFileSync(NodePath.join(here, "../release-tarball.mjs"), "utf8");
   NodeAssert.match(tarball, /run\("npm", \["ci", "--omit=dev", "--omit=optional", "--ignore-scripts"/);
@@ -565,6 +565,8 @@ test("station: hosted runners, pinned actions, no persisted credentials, writes 
   NodeAssert.doesNotMatch(jobs.verify, /GH_TOKEN|github\.token/);
   NodeAssert.match(jobs.verify, /releases\/download\/builds-main\/\$name/);
   NodeAssert.match(jobs.verify, /tools\/release\/conn-server-verify\.sh "\$RUNNER_TEMP\/download" "\$GITHUB_SHA" "\$VERSION" "\$SHA256"/);
+  NodeAssert.match(jobs.verify, /for product in conn-server orbit-station; do/);
+  NodeAssert.match(jobs.verify, /printf '%s {2}%s\\n' "\$SHA256" "\$archive" \| cmp - "\$archive\.sha256"/);
   NodeAssert.match(station, /^on:\n {2}push:\n {4}branches: \[main\]\n/m);
   NodeAssert.doesNotMatch(station, /^concurrency:/m);
 });

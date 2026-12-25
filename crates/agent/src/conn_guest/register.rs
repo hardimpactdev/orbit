@@ -1,9 +1,9 @@
-//! Host Station self-registration with Hub.
+//! Host Conn Server self-registration with Hub.
 //!
 //! A Node's own Conn Server ([`super::host`]) is reachable through Orbit only once Hub holds an admin session of it.
-//! The Technician registers it itself: it finds the host Station from the host's service descriptors
-//! ([`StationSource`]), reads the Station's environment document at the address Hub will dial (the Node's WireGuard
-//! address, or on a Mac the one other address the Station listens on), issues a fresh admin session labeled [`ADMIN_LABEL`] through the Station's CLI, and posts
+//! The Technician registers it itself: it finds the host Conn Server from the host's service descriptors
+//! ([`ConnServerSource`]), reads the Conn Server's environment document at the address Hub will dial (the Node's WireGuard
+//! address, or on a Mac the one other address the Conn Server listens on), issues a fresh admin session labeled [`ADMIN_LABEL`] through the Conn Server's CLI, and posts
 //! `{environment_id, label, url, admin_session}` to Hub's `POST /api/v1/conn/environments`.
 //!
 //! Hub names the caller from its WireGuard peer, so the request leaves from the Node's WireGuard address and trusts
@@ -11,9 +11,9 @@
 //! already hold it, and a revoked session there would cut the Node off. Hub revokes its earlier `Orbit Gateway`
 //! sessions on every successful registration, so a kept one does not outlive the next success.
 //!
-//! Only host service descriptors are read, so an Instance's Station is never registered here. Hub keeps the
+//! Only host service descriptors are read, so an Instance's Conn Server is never registered here. Hub keeps the
 //! primary-agent choice as it stands, because the request never names it. A small state file records the last
-//! successful registration, never its session, so a restart or a tick registers again only when the Station changed
+//! successful registration, never its session, so a restart or a tick registers again only when the Conn Server changed
 //! or its session nears its end. No token enters a command line, a log, an error or the state file.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::host::{HostStation, HostSystem, StationCli};
+use super::host::{ConnServerCli, HostConnServer, HostSystem};
 use super::{Cli, Environment, issue};
 
 /// The client label of the admin session Hub holds, which Hub also uses to find and revoke its earlier ones.
@@ -110,7 +110,7 @@ impl Registration {
         now >= expires - quarter.max(RENEW_BEFORE)
     }
 
-    /// Whether this registration names the same Station as `target`.
+    /// Whether this registration names the same Conn Server as `target`.
     fn names(&self, target: &Target) -> bool {
         self.environment_id == target.environment_id
             && self.label == target.label
@@ -119,58 +119,58 @@ impl Registration {
     }
 }
 
-/// The Station a registration names and what Hub is told about it.
+/// The Conn Server a registration names and what Hub is told about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    pub station: HostStation,
+    pub conn_server: HostConnServer,
     pub server_version: Option<String>,
     pub environment_id: String,
     pub label: String,
-    /// `http://<address>:<Station port>`: where Hub reaches the Station ([`StationSource::address`]), never loopback.
+    /// `http://<address>:<Conn Server port>`: where Hub reaches the Conn Server ([`ConnServerSource::address`]), never loopback.
     pub url: String,
 }
 
 /// Platform discovery for registration.
-pub trait StationSource {
+pub trait ConnServerSource {
     /// # Errors
     /// An installed service or its listening port cannot be resolved.
-    fn station(&self, wireguard_ip: Ipv4Addr) -> Result<Option<HostStation>, String>;
+    fn conn_server(&self, wireguard_ip: Ipv4Addr) -> Result<Option<HostConnServer>, String>;
 
-    /// The address Hub reaches `station` at. Its document is read there too, so a Station that does not answer on it
+    /// The address Hub reaches `conn_server` at. Its document is read there too, so a Conn Server that does not answer on it
     /// is never registered.
     ///
     /// # Errors
-    /// The Station listens on an address this Node does not hold.
+    /// The Conn Server listens on an address this Node does not hold.
     fn address(
         &self,
-        station: &HostStation,
+        conn_server: &HostConnServer,
         wireguard_ip: Ipv4Addr,
     ) -> Result<SocketAddrV4, String> {
-        Ok(SocketAddrV4::new(wireguard_ip, station.port))
+        Ok(SocketAddrV4::new(wireguard_ip, conn_server.port))
     }
 }
 
-/// A Mac's host Station. One that listens on a single address of the Mac is registered at that address, which Hub
+/// A Mac's host Conn Server. One that listens on a single address of the Mac is registered at that address, which Hub
 /// accepts when it is the Node's host or WireGuard address. Any other is dialled at the WireGuard address, since Hub
 /// cannot use loopback.
-pub struct MacStations<H> {
+pub struct MacConnServers<H> {
     pub host: H,
     /// Whether an interface of this Mac has the address now.
     pub holds_address: fn(Ipv4Addr) -> Result<bool, String>,
 }
 
-impl<H: HostSystem> StationSource for MacStations<H> {
-    fn station(&self, _: Ipv4Addr) -> Result<Option<HostStation>, String> {
+impl<H: HostSystem> ConnServerSource for MacConnServers<H> {
+    fn conn_server(&self, _: Ipv4Addr) -> Result<Option<HostConnServer>, String> {
         super::host::discover(&self.host)
     }
 
     fn address(
         &self,
-        station: &HostStation,
+        conn_server: &HostConnServer,
         wireguard_ip: Ipv4Addr,
     ) -> Result<SocketAddrV4, String> {
-        let Some(at) = station.address().filter(|at| !at.ip().is_loopback()) else {
-            return Ok(SocketAddrV4::new(wireguard_ip, station.port));
+        let Some(at) = conn_server.address().filter(|at| !at.ip().is_loopback()) else {
+            return Ok(SocketAddrV4::new(wireguard_ip, conn_server.port));
         };
         if !(self.holds_address)(*at.ip()).map_err(|e| format!("conn.unready: {e}"))? {
             return Err(format!(
@@ -182,11 +182,11 @@ impl<H: HostSystem> StationSource for MacStations<H> {
     }
 }
 
-impl<F> StationSource for F
+impl<F> ConnServerSource for F
 where
-    F: Fn(Ipv4Addr) -> Result<Option<HostStation>, String>,
+    F: Fn(Ipv4Addr) -> Result<Option<HostConnServer>, String>,
 {
-    fn station(&self, wireguard_ip: Ipv4Addr) -> Result<Option<HostStation>, String> {
+    fn conn_server(&self, wireguard_ip: Ipv4Addr) -> Result<Option<HostConnServer>, String> {
         self(wireguard_ip)
     }
 }
@@ -194,22 +194,22 @@ where
 /// What a tick has to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
-    /// No host Station is installed.
+    /// No host Conn Server is installed.
     Absent,
-    /// The last registration still names the Station and its session is not near its end.
+    /// The last registration still names the Conn Server and its session is not near its end.
     Current,
     /// Register `Target` with Hub.
     Register(Box<Target>),
 }
 
-/// What a tick should do with the host Station: read its environment document at [`StationSource::address`] and
+/// What a tick should do with the host Conn Server: read its environment document at [`ConnServerSource::address`] and
 /// compare it with the `last` registration. `fetch` reads the document ([`super::environment`] on a live host).
 ///
 /// # Errors
-/// The WireGuard address is not one Hub can reach, the Station cannot be found or read, its document names another
+/// The WireGuard address is not one Hub can reach, the Conn Server cannot be found or read, its document names another
 /// environment than its state folder, or names no label.
 pub fn plan(
-    host: &dyn StationSource,
+    host: &dyn ConnServerSource,
     fetch: &dyn Fn(SocketAddrV4) -> Result<Environment, String>,
     wireguard_ip: Ipv4Addr,
     last: Option<&Registration>,
@@ -224,15 +224,15 @@ pub fn plan(
             "conn.host_url_invalid: {wireguard_ip} is not an address Hub can reach the host Conn Server at"
         ));
     }
-    let Some(station) = host.station(wireguard_ip)? else {
+    let Some(conn_server) = host.conn_server(wireguard_ip)? else {
         return Ok(Plan::Absent);
     };
-    let at = host.address(&station, wireguard_ip)?;
+    let at = host.address(&conn_server, wireguard_ip)?;
     let document = fetch(at)?;
-    if document.id != station.environment_id {
+    if document.id != conn_server.environment_id {
         return Err(format!(
             "conn.environment_mismatch: the server at {at} serves {}, but the host Conn Server's state folder names {}",
-            document.id, station.environment_id
+            document.id, conn_server.environment_id
         ));
     }
     let label = document
@@ -244,7 +244,7 @@ pub fn plan(
         server_version: document.version,
         label: label.trim().to_owned(),
         url: format!("http://{at}"),
-        station,
+        conn_server,
     };
     if last.is_some_and(|last| last.names(&target) && !last.renewal_due(now)) {
         return Ok(Plan::Current);
@@ -394,7 +394,7 @@ impl Hub {
 /// What a registration tick did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// No host Station is installed; nothing was done.
+    /// No host Conn Server is installed; nothing was done.
     Absent,
     /// The last registration still holds; nothing was done.
     Current,
@@ -402,15 +402,15 @@ pub enum Outcome {
     Registered(Registration),
 }
 
-/// One registration tick: [`plan`], then, when the Station needs registering, issue an admin session through `run`
-/// ([`HostStation::cli`] on a live host), post it to `hub`, and revoke it again only when Hub refused it for sure.
+/// One registration tick: [`plan`], then, when the Conn Server needs registering, issue an admin session through `run`
+/// ([`HostConnServer::cli`] on a live host), post it to `hub`, and revoke it again only when Hub refused it for sure.
 ///
 /// # Errors
 /// As [`plan`]; the session could not be issued; Hub refused it (the session is revoked) or gave no sure answer (the
 /// session is kept). No error names the session's token.
 pub async fn register(
-    host: &dyn StationSource,
-    run: StationCli<'_>,
+    host: &dyn ConnServerSource,
+    run: ConnServerCli<'_>,
     fetch: &dyn Fn(SocketAddrV4) -> Result<Environment, String>,
     hub: &Hub,
     wireguard_ip: Ipv4Addr,
@@ -422,7 +422,7 @@ pub async fn register(
         Plan::Current => return Ok(Outcome::Current),
         Plan::Register(target) => *target,
     };
-    let cli: Cli<'_> = &|args| run(&target.station, args);
+    let cli: Cli<'_> = &|args| run(&target.conn_server, args);
     let issued = issue(cli, &["--label", ADMIN_LABEL])?;
     let secret = [issued.token.to_string()];
     let redact = |text: String| orbit_redact::redact_values(&text, &secret);
@@ -474,7 +474,7 @@ pub struct Registrar {
     pub wireguard_ip: Ipv4Addr,
     pub hub: Hub,
     failures: u32,
-    station_unavailable: bool,
+    conn_server_unavailable: bool,
 }
 
 impl Registrar {
@@ -485,7 +485,7 @@ impl Registrar {
             wireguard_ip,
             hub,
             failures: 0,
-            station_unavailable: false,
+            conn_server_unavailable: false,
         }
     }
 
@@ -493,14 +493,14 @@ impl Registrar {
     /// with a token, and counts towards the back-off.
     pub async fn tick(
         &mut self,
-        host: &dyn StationSource,
-        run: StationCli<'_>,
+        host: &dyn ConnServerSource,
+        run: ConnServerCli<'_>,
         fetch: &dyn Fn(SocketAddrV4) -> Result<Environment, String>,
         now: DateTime<Utc>,
     ) -> (Result<Outcome, String>, Duration) {
-        // The same Station can come back with its old registration intact after missing a
+        // The same Conn Server can come back with its old registration intact after missing a
         // delivery. Its first successful readiness check must reach Hub again.
-        let last = if self.station_unavailable {
+        let last = if self.conn_server_unavailable {
             None
         } else {
             Registration::load(&self.state_path)
@@ -523,12 +523,12 @@ impl Registrar {
         }
         match &result {
             Ok(Outcome::Absent) => {
-                self.station_unavailable = true;
+                self.conn_server_unavailable = true;
                 tracing::debug!("no host Conn Server is installed; nothing to register");
             }
             Ok(Outcome::Current) => {}
             Ok(Outcome::Registered(r)) => {
-                self.station_unavailable = false;
+                self.conn_server_unavailable = false;
                 tracing::info!(
                     environment_id = %r.environment_id,
                     label = %r.label,
@@ -539,7 +539,7 @@ impl Registrar {
             }
             Err(error) => {
                 if error.starts_with("conn.unready:") {
-                    self.station_unavailable = true;
+                    self.conn_server_unavailable = true;
                 }
                 tracing::warn!(%error, "host Conn Server registration failed");
             }
@@ -560,7 +560,7 @@ pub const NO_ADDRESS_DELAY: Duration = FIRST_RETRY_DELAY;
 pub struct Daemon<H> {
     /// The state file ([`state_path`]).
     pub state_path: PathBuf,
-    /// The host whose service descriptors name its Station.
+    /// The host whose service descriptors name its Conn Server.
     pub host: H,
     /// The Fleet Root CA file Hub's certificate chains to; read on every tick it exists, so a CA installed after
     /// start is used. When it does not exist the platform's trust store is used.
@@ -569,8 +569,8 @@ pub struct Daemon<H> {
     pub wireguard_ip: Box<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>,
 }
 
-impl<H: StationSource> Daemon<H> {
-    /// One blocking tick: the Station's CLI and document are read synchronously, and the post to Hub runs on
+impl<H: ConnServerSource> Daemon<H> {
+    /// One blocking tick: the Conn Server's CLI and document are read synchronously, and the post to Hub runs on
     /// `runtime`. `registrar` keeps the back-off across ticks.
     fn tick(
         &self,
@@ -597,17 +597,17 @@ impl<H: StationSource> Daemon<H> {
             }
             None => registrar.insert(Registrar::new(self.state_path.clone(), ip, hub)),
         };
-        let run = |station: &HostStation, args: &[&str]| station.cli(args);
+        let run = |conn_server: &HostConnServer, args: &[&str]| conn_server.cli(args);
         let fetch = |at: SocketAddrV4| super::environment(at);
         let (_, delay) = runtime.block_on(registrar.tick(&self.host, &run, &fetch, Utc::now()));
         delay
     }
 }
 
-/// The Technician's host Station registration: a tick at start and then after each [`Registrar::tick`] delay
+/// The Technician's host Conn Server registration: a tick at start and then after each [`Registrar::tick`] delay
 /// ([`CHECK_INTERVAL`] when current or absent, a bounded back-off after failures). Never ends; a failed tick is
 /// logged and retried, so it never stops the Technician.
-pub async fn run(daemon: Daemon<impl StationSource + Send + Sync + 'static>) {
+pub async fn run(daemon: Daemon<impl ConnServerSource + Send + Sync + 'static>) {
     let daemon = std::sync::Arc::new(daemon);
     let runtime = tokio::runtime::Handle::current();
     let mut registrar: Option<Registrar> = None;

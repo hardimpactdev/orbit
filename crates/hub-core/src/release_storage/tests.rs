@@ -676,35 +676,33 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         Some(cef_rev)
     );
 
-    let linux_station = ArtifactKey::linux_station()
-        .object_paths(&sha, &format!("orbit-station-{sha}-linux-x86_64.tar.gz"))
-        .expect("linux station paths");
-    assert_eq!(linux_station.prefix, format!("linux/station/{sha}/"));
-    assert_eq!(
-        linux_station.archive_key,
-        format!("linux/station/{sha}/orbit-station-{sha}-linux-x86_64.tar.gz")
-    );
-    assert_eq!(
-        linux_station.checksum_key,
-        format!("linux/station/{sha}/orbit-station-{sha}-linux-x86_64.tar.gz.sha256")
-    );
-    assert_eq!(
-        linux_station.manifest_key,
-        format!("linux/station/{sha}/manifest.json")
-    );
-    assert_eq!(
-        ArtifactKey::parse("linux/station"),
-        Ok(ArtifactKey::linux_station())
-    );
-    assert_eq!(
-        ArtifactKey::linux_station().revision_from_object_key(&linux_station.archive_key),
-        Some(sha.clone())
-    );
-    assert!(
-        ArtifactKey::linux_station()
-            .object_paths("not-a-sha", "orbit-station.tar.gz")
-            .is_err()
-    );
+    for (key, slug, product) in [
+        (
+            ArtifactKey::linux_conn_server(),
+            "conn-server",
+            "conn-server",
+        ),
+        (ArtifactKey::linux_station(), "station", "orbit-station"),
+    ] {
+        let archive = format!("{product}-{sha}-linux-x86_64.tar.gz");
+        let paths = key.object_paths(&sha, &archive).expect("linux paths");
+        let prefix = format!("linux/{slug}/{sha}/");
+        assert_eq!(paths.prefix, prefix);
+        assert_eq!(paths.archive_key, format!("{prefix}{archive}"));
+        assert_eq!(paths.checksum_key, format!("{prefix}{archive}.sha256"));
+        assert_eq!(paths.manifest_key, format!("{prefix}manifest.json"));
+        assert_eq!(
+            ArtifactKey::parse(&format!("linux/{slug}")),
+            Ok(key.clone())
+        );
+        assert_eq!(
+            key.revision_from_object_key(&paths.archive_key),
+            Some(sha.clone())
+        );
+        assert!(key.object_paths("not-a-sha", &archive).is_err());
+        assert!(key.holds_linux_conn_server());
+    }
+    assert!(!ArtifactKey::macos_station().holds_linux_conn_server());
 
     let st = ArtifactKey::static_asset("docs-bundle")
         .expect("static key")
@@ -2586,23 +2584,31 @@ async fn max5_pruner_protects_station_revisions_from_orbit_station_tool() {
 
 #[tokio::test]
 async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_pins() {
-    station_prune(false).await;
+    for key in ArtifactKey::linux_conn_server_keys() {
+        station_prune(false, key).await;
+    }
 }
 
 #[tokio::test]
 async fn host_station_rollout_prune_keeps_the_running_release_until_replaced() {
-    station_prune(true).await;
+    for key in ArtifactKey::linux_conn_server_keys() {
+        station_prune(true, key).await;
+    }
 }
 
-async fn station_prune(standalone: bool) {
+async fn station_prune(standalone: bool, key: ArtifactKey) {
+    let key_str = key.as_str();
     let mock = MockS3::start().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let app = test_app_in_memory();
 
     app.scope(async || {
         config::allow_loopback_for_test(async {
-            // Before S3 is configured, active_linux_station returns None.
-            assert_eq!(config::active_linux_station().await.unwrap(), None);
+            // Before S3 is configured, latest_active_linux_conn_server returns None.
+            assert_eq!(
+                config::latest_active_linux_conn_server().await.unwrap(),
+                None
+            );
 
             config::configure(
                 ReleaseStorageUpdate::parse(
@@ -2645,7 +2651,7 @@ async fn station_prune(standalone: bool) {
                 let outcome = publish_artifact_with_options(
                     &s3,
                     &PublishRequest {
-                        artifact_key: ArtifactKey::linux_station(),
+                        artifact_key: key.clone(),
                         revision: &commit,
                         archive_filename: &filename,
                         archive_path: &archive_path,
@@ -2661,11 +2667,11 @@ async fn station_prune(standalone: bool) {
                 .expect("publish linux station");
 
                 let record = outcome.record();
-                assert_eq!(record.artifact_key, "linux/station");
+                assert_eq!(record.artifact_key, key_str);
                 assert_eq!(record.revision, commit);
                 assert_eq!(
                     record.archive_key(),
-                    format!("linux/station/{commit}/{filename}")
+                    format!("{key_str}/{commit}/{filename}")
                 );
                 let id = record.station_identity().expect("valid station identity");
                 digests.push(id.digest());
@@ -2673,9 +2679,9 @@ async fn station_prune(standalone: bool) {
             }
 
             // Active Linux Station must be the newest (7th) published revision.
-            let active = config::active_linux_station()
+            let active = config::latest_active_linux_conn_server()
                 .await
-                .expect("active_linux_station")
+                .expect("latest_active_linux_conn_server")
                 .expect("some active");
             assert_eq!(active.revision, commits[6]);
 
@@ -2770,12 +2776,12 @@ async fn station_prune(standalone: bool) {
             }
 
             // Defense-in-depth fail-closed guard: omitting `node_states` skips S3 deletion for
-            // `linux/station` so no caller can accidentally prune a revision active on a host.
+            // either Linux Conn Server key so no caller can accidentally prune a revision active on a host.
             let prune_now = base_time + TimeDelta::hours(2);
             let guarded_report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+                    artifact_keys: Some(vec![key.clone()]),
                     now: prune_now,
                     node_states: None,
                     ..PruneOptions::default()
@@ -2794,8 +2800,8 @@ async fn station_prune(standalone: bool) {
                     .lock()
                     .expect("state")
                     .objects
-                    .contains_key(&format!("linux/station/{}/manifest.json", commits[1])),
-                "linux/station objects must survive when node_states is omitted"
+                    .contains_key(&format!("{key_str}/{}/manifest.json", commits[1])),
+                "Linux Conn Server objects must survive when node_states is omitted"
             );
 
             // Prune past the 10-minute grace window with `node_states`: commits[2..=6] are Top-5,
@@ -2804,7 +2810,7 @@ async fn station_prune(standalone: bool) {
             let report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+                    artifact_keys: Some(vec![key.clone()]),
                     now: prune_now,
                     node_states: Some(&node_states),
                     ..PruneOptions::default()
@@ -2815,7 +2821,7 @@ async fn station_prune(standalone: bool) {
             assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
             assert_eq!(report.artifacts.len(), 1);
             let summary = &report.artifacts[0];
-            assert_eq!(summary.artifact_key, "linux/station");
+            assert_eq!(summary.artifact_key, key_str);
             assert!(summary.pinned_revisions.contains(&commits[0]));
             assert!(summary.pinned_revisions.contains(&commits[6]));
             assert_eq!(summary.pruned_s3_revisions, vec![commits[1].clone()]);
@@ -2826,22 +2832,22 @@ async fn station_prune(standalone: bool) {
                 let st = mock.state.lock().expect("state");
                 assert!(
                     st.objects
-                        .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
+                        .contains_key(&format!("{key_str}/{}/manifest.json", commits[0]))
                 );
                 assert!(
                     !st.objects
-                        .contains_key(&format!("linux/station/{}/manifest.json", commits[1]))
+                        .contains_key(&format!("{key_str}/{}/manifest.json", commits[1]))
                 );
                 for (idx, commit) in commits.iter().enumerate().skip(2) {
                     assert!(
                         st.objects
-                            .contains_key(&format!("linux/station/{commit}/manifest.json")),
+                            .contains_key(&format!("{key_str}/{commit}/manifest.json")),
                         "expected Top-5 revision {idx} to remain in S3"
                     );
                 }
             }
             assert!(
-                config::find_publication("linux/station", &commits[1])
+                config::find_publication(&key_str, &commits[1])
                     .await
                     .unwrap()
                     .unwrap()
@@ -2858,7 +2864,7 @@ async fn station_prune(standalone: bool) {
                 let guarded = run_prune(
                     Some(&mock.client),
                     &PruneOptions {
-                        artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+                        artifact_keys: Some(vec![key.clone()]),
                         now: prune_now,
                         node_states: Some(&fresh),
                         ..PruneOptions::default()
@@ -2872,7 +2878,7 @@ async fn station_prune(standalone: bool) {
                         .lock()
                         .expect("state")
                         .objects
-                        .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
+                        .contains_key(&format!("{key_str}/{}/manifest.json", commits[0]))
                 );
                 fresh
             } else {
@@ -2890,7 +2896,7 @@ async fn station_prune(standalone: bool) {
             let report2 = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+                    artifact_keys: Some(vec![key.clone()]),
                     now: prune_now + TimeDelta::minutes(1),
                     node_states: Some(&node_states),
                     ..PruneOptions::default()
@@ -2908,7 +2914,7 @@ async fn station_prune(standalone: bool) {
                     .lock()
                     .expect("state")
                     .objects
-                    .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
+                    .contains_key(&format!("{key_str}/{}/manifest.json", commits[0]))
             );
             if standalone {
                 assert!(

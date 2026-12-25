@@ -2,7 +2,7 @@
 //!
 //! The Gateway delivers a [`StationPin`] on `node.converge` (and `role.add`) containing a canonical
 //! [`StationIdentity`] (`commit`, `sha256`, `bytes`) and an ephemeral presigned HTTPS `url`.
-//! The agent persists only [`StationIdentity`] to `<state>/station.json` once the Station is
+//! The agent persists only [`StationIdentity`] to `<state>/conn-server.json` once the Station is
 //! verified and published under `/opt/<prefix>-runtime/conn-server/<commit>`, excludes the
 //! ephemeral `url` from plan digests and logs, and reports [`StationIdentity::digest`] in
 //! [`crate::state::NodeState::station`].
@@ -149,7 +149,7 @@ pub fn redact_url(url: &str) -> String {
     }
 }
 
-/// The content-addressed identity of a Station release (persisted to `<state>/station.json` and
+/// The content-addressed identity of a Station release (persisted to `<state>/conn-server.json` and
 /// hashed into [`crate::state::NodeState::station`]). Contains no ephemeral download URL or secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationIdentity {
@@ -287,7 +287,7 @@ pub enum StationInstall {
     Missing,
     /// `current` exists but is not a link to a complete release folder.
     Corrupt,
-    /// A complete release is active, but it is not the verified release persisted in `<state>/station.json` (or
+    /// A complete release is active, but it is not the verified release persisted in `<state>/conn-server.json` (or
     /// none is persisted).
     Mismatched,
     /// The verified persisted release is installed, complete and active.

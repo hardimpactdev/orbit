@@ -178,7 +178,7 @@ impl Unit {
             _ => {}
         }
         let seen = Station::scoped(
-            HostStation {
+            HostConnServer {
                 account,
                 ..service.station.clone()
             },
@@ -383,7 +383,7 @@ fn host_station_cutover_verified_idle_swap_and_quiet_repeat() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     let stale = "e".repeat(64);
-    runtime::station::install_standalone(
+    runtime::conn_server::install_standalone(
         &unit.host().opt,
         &stale,
         &Path::new(&unit.host().cache).join(&pin.identity.sha256),
@@ -825,7 +825,7 @@ async fn host_station_address_implicit_port_registers_then_replays_on_wireguard(
     let fetch = |at| conn_guest::environment(unit.local_listener(at));
     let now = chrono::Utc::now();
     let (result, _) = registrar
-        .tick(&source, &HostStation::cli, &fetch, now)
+        .tick(&source, &HostConnServer::cli, &fetch, now)
         .await;
     let Outcome::Registered(saved) = result.unwrap() else {
         panic!("expected first registration")
@@ -855,7 +855,7 @@ async fn host_station_address_implicit_port_registers_then_replays_on_wireguard(
     assert_eq!(ack.revision, 7);
     assert_eq!(seen.try_recv().unwrap(), "catalog");
     let (result, _) = registrar
-        .tick(&source, &HostStation::cli, &fetch, now)
+        .tick(&source, &HostConnServer::cli, &fetch, now)
         .await;
     assert_eq!(result.unwrap(), Outcome::Current);
     assert!(seen.is_empty());
@@ -889,6 +889,28 @@ fn host_station_address_registration_rejects_other_binds_and_uncertain_ports() {
             assert!(station().is_err());
         }
     }
+}
+
+#[test]
+fn host_station_address_reads_conn_names_before_the_older_ones() {
+    let unit = Unit::new();
+    let service = discover(&unit.fixture).unwrap().unwrap();
+    let listener = |environment: &str| {
+        let proc = tempfile::tempdir().unwrap();
+        let dir = proc.path().join("42");
+        fs::create_dir(&dir).unwrap();
+        symlink("/bin/true", dir.join("exe")).unwrap();
+        fs::write(dir.join("cmdline"), "conn-server\0serve\0").unwrap();
+        fs::write(dir.join("environ"), format!("PATH=/bin\0{environment}")).unwrap();
+        read_process(&service, 42, chrono::Utc::now(), proc.path(), false)
+            .unwrap()
+            .listener
+    };
+    let at = |port| Listener::parse(&["--host=127.0.0.1", port], None, None).unwrap();
+    let old = "T3CODE_HOST=127.0.0.1\0T3CODE_PORT=4100\0";
+    assert!(listener(old) == at("--port=4100"));
+    let both = format!("{old}CONN_PORT=4200\0CONN_HOST=\0");
+    assert!(listener(&both) == at("--port=4200"));
 }
 
 #[test]

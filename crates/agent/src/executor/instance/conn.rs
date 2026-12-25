@@ -1,7 +1,7 @@
-//! The Conn Server ("Station") of a development Instance, served from the host's shared read-only
+//! The Conn Server of a development Instance, served from the host's shared read-only
 //! runtime mount `/opt/<prefix>-runtime/conn-server/current/conn-server`.
 //!
-//! - `instance.create`'s `conn` phase ([`start`]): ensures the host runtime holds an active Station. A new
+//! - `instance.create`'s `conn` phase ([`start`]): ensures the host runtime holds an active Conn Server. A new
 //!   Instance requires the verified pinned release under `<runtime_root>/conn-server/<sha256>` and fails with a
 //!   named error without one; an Instance whose server already ran keeps the active install when the Gateway has
 //!   no active release, and fails closed with the same named error on a node with none. Writes `conn-server.service`
@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
 use orbit_agent::conn_guest::{
-    self, AdoptionCheck, DEFERRED_STATION_SWEEP_INTERVAL, DeferredSweepStep, ENVIRONMENT_PATH,
-    IssueParams, MAX_ANSWER, RevokeParams, TurnActivity, run_deferred_station_sweep_with,
-    sweep_deferred_stations_with, text,
+    self, AdoptionCheck, DEFERRED_CONN_SERVER_SWEEP_INTERVAL, DeferredSweepStep, ENVIRONMENT_PATH,
+    IssueParams, MAX_ANSWER, RevokeParams, TurnActivity, run_deferred_conn_server_sweep_with,
+    sweep_deferred_conn_servers_with, text,
 };
 use orbit_agent::conn_relay::{Access, Session};
 use orbit_command::BoundedCommand;
@@ -60,8 +60,15 @@ pub(crate) const SOCKET_UNIT: &str = "conn-server.socket";
 pub(super) const SOCKET_UNIT_PATH: &str = "/etc/systemd/system/conn-server.socket";
 pub(super) const SOCKET_WANTS_PATH: &str =
     "/etc/systemd/system/sockets.target.wants/conn-server.socket";
+/// What a T3 server from before Conn Server left in a container. Nothing Orbit runs uses it.
+const T3_UNIT: &str = "t3.service";
+pub(super) const T3_UNIT_PATH: &str = "/etc/systemd/system/t3.service";
+pub(super) const T3_WANTS_PATH: &str = "/etc/systemd/system/multi-user.target.wants/t3.service";
+pub(super) const T3_STATE: &str = "/home/agent/.t3";
+pub(super) const T3_CONFIG: &str = "/home/agent/.config/t3";
+const T3_LEFTOVERS: [&str; 4] = [T3_UNIT_PATH, T3_WANTS_PATH, T3_STATE, T3_CONFIG];
 const SOCKETS_WANTS_DIR: &str = "/etc/systemd/system/sockets.target.wants";
-/// Marker printed in `conn-server serve --help` by Station binaries that support systemd
+/// Marker printed in `conn-server serve --help` by Conn Server binaries that support systemd
 /// `LISTEN_FDS` socket activation.
 pub(crate) const SOCKET_ACTIVATION_MARKER: &str = "LISTEN_FDS";
 /// Timeout for probing `<binary> serve --help` for `LISTEN_FDS` socket-activation support.
@@ -78,8 +85,8 @@ pub(crate) fn runtime_binary(s: &roles::Settings) -> String {
     format!(
         "{}/{}/current/{}",
         roles::runtime::root(s),
-        roles::runtime::station::DIR_NAME,
-        roles::runtime::station::BINARY_NAME
+        roles::runtime::conn_server::DIR_NAME,
+        roles::runtime::conn_server::BINARY_NAME
     )
 }
 /// Limit concurrent compiler processes under the 8 GiB development Instance ceiling.
@@ -99,7 +106,7 @@ fn state_dir(id: u64) -> String {
 }
 
 /// The mark that the Instance's server once started and became ready. It keeps the `.project` name it had while it
-/// recorded a Station project registration, so the marks existing Instances hold stay valid.
+/// recorded a Conn Server project registration, so the marks existing Instances hold stay valid.
 fn started_mark(id: u64) -> String {
     format!("{STATE_PARENT}/instance-{id}.project")
 }
@@ -316,7 +323,7 @@ fn service_command(binary: &str) -> String {
 }
 
 /// Renders `conn-server.service` either with systemd socket activation (`Requires=`/`After=`
-/// `conn-server.socket`) or without it for legacy Station binaries that bind port 3773 directly.
+/// `conn-server.socket`) or without it for legacy Conn Server binaries that bind port 3773 directly.
 pub fn unit_for_mode(s: &roles::Settings, id: u64, conn: &Conn, socket_activation: bool) -> String {
     let binary = service_command(&runtime_binary(s));
     let (after, requires) = if socket_activation {
@@ -346,7 +353,7 @@ pub fn unit_for_mode(s: &roles::Settings, id: u64, conn: &Conn, socket_activatio
 }
 
 /// Probes `<binary> serve --help` (cached per canonical path + mtime + size) to determine whether
-/// a host Station binary supports systemd `LISTEN_FDS` socket activation.
+/// a host Conn Server binary supports systemd `LISTEN_FDS` socket activation.
 /// Fails closed (`false`) on any execution error so older binaries never hit `EADDRINUSE`.
 pub(crate) fn binary_supports_socket_activation(binary: &Path) -> bool {
     use std::collections::HashMap;
@@ -402,7 +409,7 @@ pub fn prepare_copy(
     conn: &Conn,
 ) -> Result<(), String> {
     let client = Local::default();
-    let socket_activation = roles::runtime::active_station(Path::new(&roles::runtime::root(s)))
+    let socket_activation = roles::runtime::active_conn_server(Path::new(&roles::runtime::root(s)))
         .is_some_and(|(_, path)| binary_supports_socket_activation(&path));
     write_unit(
         &client,
@@ -506,7 +513,7 @@ fn put_file(
 }
 
 /// Starts or converges `conn-server.service` (and companion `conn-server.socket` when the host
-/// Station binary supports `LISTEN_FDS` socket activation) in one container exec: enables
+/// Conn Server binary supports `LISTEN_FDS` socket activation) in one container exec: enables
 /// lingering if needed, reloads systemd only when a unit changed or is not yet loaded, enables
 /// units if unlinked, transitions cleanly onto or off socket activation without `EADDRINUSE`,
 /// and restarts only when the unit or running binary changed.
@@ -640,20 +647,20 @@ fn start_service(
 
 /// Whether the `conn` phase starts a new Instance's server or one that already ran. Only the Instance's own started
 /// mark, written once its server first became ready, makes it existing: a copy holds its source's mark, so it starts
-/// as new and needs the verified Station release.
-pub(crate) fn station_use(started: bool) -> roles::runtime::StationUse {
+/// as new and needs the verified Conn Server release.
+pub(crate) fn conn_server_use(started: bool) -> roles::runtime::ConnServerUse {
     if started {
-        roles::runtime::StationUse::ExistingInstance
+        roles::runtime::ConnServerUse::ExistingInstance
     } else {
-        roles::runtime::StationUse::NewInstance
+        roles::runtime::ConnServerUse::NewInstance
     }
 }
 
-/// The `conn` phase: ensures the host shared Station is installed, writes the unit pointing at
+/// The `conn` phase: ensures the host shared Conn Server is installed, writes the unit pointing at
 /// `<runtime_root>/conn-server/current/conn-server` (plus `conn-server.socket` when supported),
 /// starts/restarts the service against the resolved pinned binary, cleans up legacy
 /// `/opt/conn-server` once confirmed running from the host runtime, publishes the proxy, and
-/// marks the first ready start. Station needs no project row: task threads launch on the workspace folder.
+/// marks the first ready start. Conn Server needs no project row: task threads launch on the workspace folder.
 /// Answers `{environment_id, version}`.
 pub fn start(
     ctx: &Context,
@@ -664,9 +671,9 @@ pub fn start(
     conn: &Conn,
 ) -> Result<Value, String> {
     let s = ctx.roles.effective();
-    // This start (re)starts the Conn Server onto the pinned Station: an outcome recorded before says
+    // This start (re)starts the Conn Server onto the pinned Conn Server: an outcome recorded before says
     // nothing about it until the next reconciliation.
-    ctx.deferred_stations.forget(project, name);
+    ctx.deferred_conn_servers.forget(project, name);
     let client = Local::default();
     let mark_path = started_mark(id);
     let mark = FilePath::new(project, name, &mark_path).map_err(incus_error)?;
@@ -674,7 +681,8 @@ pub fn start(
         .stat_file(mark, Instant::now() + Duration::from_secs(30))
         .map_err(incus_error)?
         .is_some();
-    let (active_id, pinned_binary) = roles::runtime::ensure_host_station(&s, station_use(started))?;
+    let (active_id, pinned_binary) =
+        roles::runtime::ensure_host_conn_server(&s, conn_server_use(started))?;
     let socket_activation = binary_supports_socket_activation(Path::new(&pinned_binary));
     let environment_changed = sync_model_env(ctx, project, name)?;
     let identity_changed = write_orbit_instance(project, name, conn)?;
@@ -972,13 +980,13 @@ pub(super) fn migrate_running_exec_start(
 }
 
 /// Migrates a stopped container's `conn-server.service` (and companion `conn-server.socket` when
-/// supported by the active host Station) in place without starting it.
+/// supported by the active host Conn Server) in place without starting it.
 pub(super) fn migrate_stopped_unit(
     s: &roles::Settings,
     project: &str,
     name: &str,
 ) -> Result<bool, String> {
-    let socket_activation = roles::runtime::active_station(Path::new(&roles::runtime::root(s)))
+    let socket_activation = roles::runtime::active_conn_server(Path::new(&roles::runtime::root(s)))
         .map(|(_, path)| binary_supports_socket_activation(&path));
     migrate_unit_for_mode(&Local::default(), s, project, name, socket_activation)
 }
@@ -1118,7 +1126,7 @@ systemctl enable --now -- "$socket_unit"
 systemctl start -- "$unit"
 "#;
 
-/// Safe rollback of a socket-activated container to a legacy Station binary that does not support
+/// Safe rollback of a socket-activated container to a legacy Conn Server binary that does not support
 /// `LISTEN_FDS`: stops both units and disables the socket unit before deleting its file.
 const DISABLE_SOCKET_ACTIVATION_SCRIPT: &str = r#"
 set -eu
@@ -1131,7 +1139,7 @@ systemctl disable --no-reload --quiet -- "$socket_unit" 2>/dev/null || true
 /// shared host runtime `<runtime_root>/conn-server/...` rather than legacy `/opt/conn-server`.
 pub(crate) fn running_from_runtime(exe: &str, runtime_root: &str) -> bool {
     let cleaned = exe.strip_suffix(" (deleted)").unwrap_or(exe);
-    let prefix = format!("{runtime_root}/{}/", roles::runtime::station::DIR_NAME);
+    let prefix = format!("{runtime_root}/{}/", roles::runtime::conn_server::DIR_NAME);
     cleaned.starts_with(&prefix) && !cleaned.starts_with(&format!("{LEGACY_ROOT}/"))
 }
 
@@ -1174,12 +1182,99 @@ fn cleanup_legacy_guest_install(client: &Local, project: &str, name: &str, runti
     }
 }
 
-/// Decision for active-turn-safe Station reconciliation on a running container.
+/// Prints `stale` when any of its arguments exists, a dangling link included.
+const FIND_LEFTOVERS_SCRIPT: &str = r#"
+set -eu
+for path do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        echo stale
+        exit 0
+    fi
+done
+"#;
+
+/// Stops, disables and removes the T3 unit and deletes the T3 leftovers, only while the active `$unit` serves the
+/// Instance's own state folder `$state`. Prints `removed` when it did. A T3 server that does not stop keeps its files.
+const REMOVE_T3_SCRIPT: &str = r#"
+set -eu
+unit=$1 state=$2 t3=$3 proc=$4
+shift 4
+props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
+active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
+pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
+[ "$active" = active ] && [ "$pid" -gt 0 ] || exit 0
+tr '\0' '\n' <"$proc/$pid/cmdline" | grep -Fxq -- "$state" || exit 0
+systemctl stop -- "$t3" 2>/dev/null || true
+case "$(systemctl show --property=ActiveState --value -- "$t3")" in
+    inactive|failed) ;;
+    *) echo "$t3 did not stop" >&2; exit 1 ;;
+esac
+systemctl disable --no-reload --quiet -- "$t3" 2>/dev/null || true
+rm -rf -- "$@"
+systemctl daemon-reload
+echo removed
+"#;
+
+/// Removes what a T3 server left in a running container whose Conn Server is up to date, once no turn runs. Best
+/// effort: a busy or unprobed container keeps the leftovers until a later converge.
+fn cleanup_t3(s: &roles::Settings, project: &str, name: &str, id: u64, running_exe: &str) {
+    let removed = cleanup_t3_with(
+        id,
+        "/proc",
+        &T3_LEFTOVERS,
+        |secs, argv| exec(project, name, secs, argv),
+        || probe_active_turns(s, project, name, id, Some(running_exe)),
+    );
+    match removed {
+        Ok(true) => tracing::info!(
+            instance = id,
+            "removed the T3 unit and state of an idle container"
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(instance = id, %error, "could not remove a container's T3 leftovers; continuing");
+        }
+    }
+}
+
+/// [`cleanup_t3`] over `leftovers`, with the container's commands and active-turn probe. The probe runs only when
+/// there is something to remove. Answers whether it removed anything.
+fn cleanup_t3_with(
+    id: u64,
+    proc: &str,
+    leftovers: &[&str],
+    run: impl Fn(u64, &[&str]) -> Result<String, String>,
+    probe: impl FnOnce() -> Result<TurnActivity, String>,
+) -> Result<bool, String> {
+    let mut find = vec!["sh", "-c", FIND_LEFTOVERS_SCRIPT, "sh"];
+    find.extend(leftovers);
+    if run(15, &find)?.trim() != "stale" {
+        return Ok(false);
+    }
+    if probe()? != TurnActivity::Idle {
+        return Ok(false);
+    }
+    let state = state_dir(id);
+    let mut remove = vec![
+        "sh",
+        "-c",
+        REMOVE_T3_SCRIPT,
+        "sh",
+        UNIT,
+        &state,
+        T3_UNIT,
+        proc,
+    ];
+    remove.extend(leftovers);
+    Ok(run(120, &remove)?.trim() == "removed")
+}
+
+/// Decision for active-turn-safe Conn Server reconciliation on a running container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconcileDecision {
     /// Service is not active or has no live MainPID.
     NotRunning,
-    /// Already running the host's active Station binary.
+    /// Already running the host's active Conn Server binary.
     UpToDate,
     /// Running an older binary and confirmed idle (`active_turns == 0`); safe to restart.
     RestartNow,
@@ -1191,17 +1286,17 @@ pub(crate) enum ReconcileDecision {
 
 /// Pure decision logic for active-turn-safe restart of a running container's Conn Server.
 #[cfg(test)]
-pub(crate) fn decide_station_reconcile(
+pub(crate) fn decide_conn_server_reconcile(
     active_exe: Option<&str>,
     expected_exe: &str,
     probe: impl FnOnce() -> Result<TurnActivity, String>,
 ) -> (ReconcileDecision, Option<String>) {
-    decide_station_reconcile_with_socket(active_exe, expected_exe, true, probe)
+    decide_conn_server_reconcile_with_socket(active_exe, expected_exe, true, probe)
 }
 
 /// Pure decision logic for active-turn-safe reconciliation of a running container's Conn Server,
 /// accounting for both binary drift and systemd socket-activation cutover/rollback.
-pub(crate) fn decide_station_reconcile_with_socket(
+pub(crate) fn decide_conn_server_reconcile_with_socket(
     active_exe: Option<&str>,
     expected_exe: &str,
     socket_converged: bool,
@@ -1222,7 +1317,7 @@ pub(crate) fn decide_station_reconcile_with_socket(
 
 /// Issues a short-lived `orchestration:read` session and probes the running Conn Server for active
 /// turns, immediately logging out the temporary session. Fails closed on any error.
-/// Uses `running_exe` (the live daemon's binary) when available so a newly published Station CLI
+/// Uses `running_exe` (the live daemon's binary) when available so a newly published Conn Server CLI
 /// never migrates or diverges from an older live daemon's `--base-dir`.
 fn probe_active_turns(
     s: &roles::Settings,
@@ -1245,22 +1340,22 @@ fn probe_active_turns(
     )
 }
 
-/// Outcome of reconciling a running container's Conn Server against the host's active Station.
+/// Outcome of reconciling a running container's Conn Server against the host's active Conn Server.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StationReconcileOutcome {
-    /// The host has no complete active Station to compare against (missing, corrupt or unreadable install).
-    NoHostStation,
+pub(crate) enum ConnServerReconcileOutcome {
+    /// The host has no complete active Conn Server to compare against (missing, corrupt or unreadable install).
+    NoHostConnServer,
     /// `conn-server.service` is not running.
     NotRunning,
-    /// Already running the host's active Station `target` with converged socket activation.
+    /// Already running the host's active Conn Server `target` with converged socket activation.
     UpToDate { target: String },
-    /// Confirmed idle and restarted onto the host's active Station `target`.
+    /// Confirmed idle and restarted onto the host's active Conn Server `target`.
     Restarted { target: String },
-    /// Runs an older Station than `target`; the restart waits (never forced on a busy Conn Server).
+    /// Runs an older Conn Server than `target`; the restart waits (never forced on a busy Conn Server).
     Deferred { target: String, reason: DeferReason },
 }
 
-/// Why a Conn Server's restart onto the host's active Station waits.
+/// Why a Conn Server's restart onto the host's active Conn Server waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeferReason {
     /// Active turns are running.
@@ -1269,12 +1364,12 @@ pub(crate) enum DeferReason {
     ProbeFailed,
 }
 
-impl StationReconcileOutcome {
+impl ConnServerReconcileOutcome {
     /// What the Technician reports for the Instance: `None` when there is nothing to compare
-    /// (no host Station, or the Conn Server is not running).
+    /// (no host Conn Server, or the Conn Server is not running).
     pub(crate) fn observation(&self) -> Option<InstanceStation> {
         let (state, target) = match self {
-            Self::NoHostStation | Self::NotRunning => return None,
+            Self::NoHostConnServer | Self::NotRunning => return None,
             Self::UpToDate { target } | Self::Restarted { target } => {
                 (InstanceStationState::Current, target)
             }
@@ -1294,65 +1389,67 @@ impl StationReconcileOutcome {
     }
 }
 
-/// What the Technician reports for an Instance whose Station reconciliation failed. The error itself
+/// What the Technician reports for an Instance whose Conn Server reconciliation failed. The error itself
 /// stays in the log: it may name paths or units, and the report carries states only.
-pub(crate) fn failed_station_observation() -> InstanceStation {
+pub(crate) fn failed_conn_server_observation() -> InstanceStation {
     InstanceStation {
         state: InstanceStationState::Failed,
         target: None,
     }
 }
 
-/// Records the outcome of one Station reconciliation of the running container `(project, name)`, in
-/// its container run `run` ([`incus::running_since`]), in `stations`: a deferred Conn Server joins
+/// Records the outcome of one Conn Server reconciliation of the running container `(project, name)`, in
+/// its container run `run` ([`incus::running_since`]), in `conn_servers`: a deferred Conn Server joins
 /// the background sweep, and every other outcome leaves it. A failed reconciliation is reported as
 /// failed and keeps the sweep membership it had.
-pub(crate) fn record_station_outcome(
-    stations: &conn_guest::DeferredStationSet,
+pub(crate) fn record_conn_server_outcome(
+    conn_servers: &conn_guest::DeferredConnServerSet,
     project: &str,
     name: &str,
-    outcome: Result<&StationReconcileOutcome, &str>,
+    outcome: Result<&ConnServerReconcileOutcome, &str>,
     run: Option<String>,
 ) {
     match outcome {
         Ok(outcome) => {
-            if matches!(outcome, StationReconcileOutcome::Deferred { .. }) {
-                stations.insert(project, name);
+            if matches!(outcome, ConnServerReconcileOutcome::Deferred { .. }) {
+                conn_servers.insert(project, name);
             } else {
-                stations.remove(project, name);
+                conn_servers.remove(project, name);
             }
-            stations.observe(project, name, outcome.observation(), run);
+            conn_servers.observe(project, name, outcome.observation(), run);
         }
-        Err(_) => stations.observe(project, name, Some(failed_station_observation()), run),
+        Err(_) => conn_servers.observe(project, name, Some(failed_conn_server_observation()), run),
     }
 }
 
-/// The current run of the container `(project, name)`, to record a Station outcome against; `None`
+/// The current run of the container `(project, name)`, to record a Conn Server outcome against; `None`
 /// when it cannot be read, which keeps the outcome reported for as long as the container runs.
 pub(crate) fn container_run(project: &str, name: &str) -> Option<String> {
     incus::running_since(project, name).ok().flatten()
 }
 
-/// Reconciles a running container's `conn-server.service` against the host's active Station:
+/// Reconciles a running container's `conn-server.service` against the host's active Conn Server:
 /// 1. Rewrites legacy `/opt/conn-server/current/conn-server` `ExecStart=` in place and runs
 ///    non-disruptive `systemctl daemon-reload`.
-/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Station binary and checks
+/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Conn Server binary and checks
 ///    whether systemd socket activation (`conn-server.socket`) matches the binary's capability.
 /// 3. If older or socket activation needs cutover/rollback, probes for active turns (fail-closed):
 ///    defers restart if busy or probe fails; only when confirmed idle (`active_turns == 0`),
 ///    converges `conn-server.socket` if needed and restarts seamlessly (`systemctl restart` once
 ///    socket-activated), verifies health, and removes legacy `/opt/conn-server` if present.
-pub(super) fn reconcile_running_station(
+/// 4. On an up-to-date, idle Conn Server, removes what a T3 server left behind ([`cleanup_t3`]).
+pub(super) fn reconcile_running_conn_server(
     s: &roles::Settings,
     project: &str,
     name: &str,
     id: u64,
     needs_daemon_reload: bool,
-) -> Result<StationReconcileOutcome, String> {
+) -> Result<ConnServerReconcileOutcome, String> {
     let runtime_root = roles::runtime::root(s);
-    let Some((active_id, expected_path)) = roles::runtime::active_station(Path::new(&runtime_root))
+    let Some((active_id, expected_path)) =
+        roles::runtime::active_conn_server(Path::new(&runtime_root))
     else {
-        return Ok(StationReconcileOutcome::NoHostStation);
+        return Ok(ConnServerReconcileOutcome::NoHostConnServer);
     };
     let expected_exe = expected_path.to_string_lossy();
     let socket_supported = binary_supports_socket_activation(&expected_path);
@@ -1377,17 +1474,18 @@ pub(super) fn reconcile_running_station(
         .map(|_| service_path(project, name, &runtime_root))
         .transpose()?;
     let path_current = process.is_none_or(|(_, current)| current);
-    let (decision, probe_error) = decide_station_reconcile_with_socket(
+    let (decision, probe_error) = decide_conn_server_reconcile_with_socket(
         active_exe.as_deref(),
         &expected_exe,
         socket_converged && path_current,
         || probe_active_turns(s, project, name, id, active_exe.as_deref()),
     );
     match decision {
-        ReconcileDecision::NotRunning => Ok(StationReconcileOutcome::NotRunning),
+        ReconcileDecision::NotRunning => Ok(ConnServerReconcileOutcome::NotRunning),
         ReconcileDecision::UpToDate => {
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            Ok(StationReconcileOutcome::UpToDate { target: active_id })
+            cleanup_t3(s, project, name, id, &expected_exe);
+            Ok(ConnServerReconcileOutcome::UpToDate { target: active_id })
         }
         ReconcileDecision::RestartNow => {
             if running_service_exe(project, name)? != active_exe
@@ -1463,13 +1561,14 @@ pub(super) fn reconcile_running_station(
                 return Err("conn.provider_path_pending".into());
             }
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
+            cleanup_t3(s, project, name, id, &expected_exe);
             tracing::info!(
                 instance = id,
-                station = %active_id,
+                conn_server = %active_id,
                 socket_activation = socket_supported,
-                "restarted idle Conn Server onto host runtime Station"
+                "restarted idle Conn Server onto host runtime Conn Server"
             );
-            Ok(StationReconcileOutcome::Restarted { target: active_id })
+            Ok(ConnServerReconcileOutcome::Restarted { target: active_id })
         }
         ReconcileDecision::DeferBusy(count) => {
             tracing::info!(
@@ -1478,7 +1577,7 @@ pub(super) fn reconcile_running_station(
                 target = %active_id,
                 "deferring Conn Server restart: active turns in progress"
             );
-            Ok(StationReconcileOutcome::Deferred {
+            Ok(ConnServerReconcileOutcome::Deferred {
                 target: active_id,
                 reason: DeferReason::Busy,
             })
@@ -1490,7 +1589,7 @@ pub(super) fn reconcile_running_station(
                 target = %active_id,
                 "deferring Conn Server restart: active-turn probe failed (fail-closed)"
             );
-            Ok(StationReconcileOutcome::Deferred {
+            Ok(ConnServerReconcileOutcome::Deferred {
                 target: active_id,
                 reason: DeferReason::ProbeFailed,
             })
@@ -1531,7 +1630,7 @@ fn sweep_one_deferred_container(
     };
     with_deferred_instance_lock(id, || match incus::instance(project, name) {
         Ok(Some(found)) if found.status == "Running" => {
-            let outcome = reconcile_running_station(s, project, name, id, false);
+            let outcome = reconcile_running_conn_server(s, project, name, id, false);
             let run = container_run(project, name);
             if let Err(error) = &outcome {
                 tracing::warn!(
@@ -1539,13 +1638,13 @@ fn sweep_one_deferred_container(
                     %project,
                     container = %name,
                     %error,
-                    "deferred Station reconciliation failed; will retry on next sweep"
+                    "deferred Conn Server reconciliation failed; will retry on next sweep"
                 );
             }
-            deferred_sweep_step(&ctx.deferred_stations, project, name, outcome, run)
+            deferred_sweep_step(&ctx.deferred_conn_servers, project, name, outcome, run)
         }
         Ok(_) => {
-            ctx.deferred_stations.observe(project, name, None, None);
+            ctx.deferred_conn_servers.observe(project, name, None, None);
             DeferredSweepStep::NotRunning
         }
         Err(error) => {
@@ -1554,7 +1653,7 @@ fn sweep_one_deferred_container(
                 %project,
                 container = %name,
                 %error,
-                "deferred Station sweep could not inspect container status; will retry"
+                "deferred Conn Server sweep could not inspect container status; will retry"
             );
             DeferredSweepStep::KeepDeferred
         }
@@ -1565,37 +1664,37 @@ fn sweep_one_deferred_container(
 /// with the container: a failed reconciliation is reported failed and retried on the next sweep, so
 /// it stays deferred.
 fn deferred_sweep_step(
-    stations: &conn_guest::DeferredStationSet,
+    conn_servers: &conn_guest::DeferredConnServerSet,
     project: &str,
     name: &str,
-    outcome: Result<StationReconcileOutcome, String>,
+    outcome: Result<ConnServerReconcileOutcome, String>,
     run: Option<String>,
 ) -> DeferredSweepStep {
-    stations.observe(
+    conn_servers.observe(
         project,
         name,
         match &outcome {
             Ok(outcome) => outcome.observation(),
-            Err(_) => Some(failed_station_observation()),
+            Err(_) => Some(failed_conn_server_observation()),
         },
         run,
     );
     match outcome {
-        Ok(StationReconcileOutcome::Restarted { .. }) => DeferredSweepStep::Restarted,
-        Ok(StationReconcileOutcome::UpToDate { .. }) => DeferredSweepStep::UpToDate,
-        Ok(StationReconcileOutcome::NotRunning | StationReconcileOutcome::NoHostStation) => {
-            DeferredSweepStep::NotRunning
-        }
-        Ok(StationReconcileOutcome::Deferred { .. }) | Err(_) => DeferredSweepStep::KeepDeferred,
+        Ok(ConnServerReconcileOutcome::Restarted { .. }) => DeferredSweepStep::Restarted,
+        Ok(ConnServerReconcileOutcome::UpToDate { .. }) => DeferredSweepStep::UpToDate,
+        Ok(
+            ConnServerReconcileOutcome::NotRunning | ConnServerReconcileOutcome::NoHostConnServer,
+        ) => DeferredSweepStep::NotRunning,
+        Ok(ConnServerReconcileOutcome::Deferred { .. }) | Err(_) => DeferredSweepStep::KeepDeferred,
     }
 }
 
-/// Runs one blocking sweep pass over `ctx.deferred_stations`.
+/// Runs one blocking sweep pass over `ctx.deferred_conn_servers`.
 /// All per-instance locks drop before `prune_after_reconcile` acquires `role::lock`.
-fn sweep_deferred_stations(ctx: &Context, shutdown: &tokio::sync::watch::Receiver<bool>) {
+fn sweep_deferred_conn_servers(ctx: &Context, shutdown: &tokio::sync::watch::Receiver<bool>) {
     let s = ctx.roles.effective();
-    sweep_deferred_stations_with(
-        &ctx.deferred_stations,
+    sweep_deferred_conn_servers_with(
+        &ctx.deferred_conn_servers,
         || *shutdown.borrow(),
         |project, name| sweep_one_deferred_container(ctx, &s, project, name),
         || {
@@ -1608,25 +1707,25 @@ fn sweep_deferred_stations(ctx: &Context, shutdown: &tokio::sync::watch::Receive
 
 /// Background task that lazily swaps deferred Conn Servers once their active turns finish.
 ///
-/// Parks with zero polling while `ctx.deferred_stations` is empty; wakes when a container defers
-/// during `reconcile_running_station`, re-checks deferred containers every 30 s, and prunes
-/// superseded Station directories as soon as the set drains back to empty.
-pub(crate) async fn run_deferred_station_sweep(
+/// Parks with zero polling while `ctx.deferred_conn_servers` is empty; wakes when a container defers
+/// during `reconcile_running_conn_server`, re-checks deferred containers every 30 s, and prunes
+/// superseded Conn Server directories as soon as the set drains back to empty.
+pub(crate) async fn run_deferred_conn_server_sweep(
     ctx: std::sync::Arc<Context>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let deferred = std::sync::Arc::clone(&ctx.deferred_stations);
+    let deferred = std::sync::Arc::clone(&ctx.deferred_conn_servers);
     let sweep_shutdown = shutdown.clone();
-    run_deferred_station_sweep_with(
+    run_deferred_conn_server_sweep_with(
         deferred,
-        DEFERRED_STATION_SWEEP_INTERVAL,
+        DEFERRED_CONN_SERVER_SWEEP_INTERVAL,
         shutdown,
         move || {
             let sweep_ctx = std::sync::Arc::clone(&ctx);
             let sweep_stop = sweep_shutdown.clone();
             async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    sweep_deferred_stations(&sweep_ctx, &sweep_stop);
+                    sweep_deferred_conn_servers(&sweep_ctx, &sweep_stop);
                 })
                 .await;
             }
@@ -1695,10 +1794,10 @@ pub(crate) fn select_cli_binary(
             .all(|c| !matches!(c, std::path::Component::ParentDir));
         let trusted_prefix = exe.starts_with(&format!(
             "{runtime_root}/{}/",
-            roles::runtime::station::DIR_NAME
+            roles::runtime::conn_server::DIR_NAME
         )) || exe.starts_with(&format!("{LEGACY_ROOT}/"));
-        let is_conn_binary =
-            path.file_name().and_then(|n| n.to_str()) == Some(roles::runtime::station::BINARY_NAME);
+        let is_conn_binary = path.file_name().and_then(|n| n.to_str())
+            == Some(roles::runtime::conn_server::BINARY_NAME);
         if safe_path && trusted_prefix && is_conn_binary {
             return exe.to_owned();
         }
@@ -2019,9 +2118,9 @@ fn converge_inactive_before_start(
     }
 }
 
-fn converge_inactive_station(s: &roles::Settings, project: &str, name: &str) {
+fn converge_inactive_conn_server(s: &roles::Settings, project: &str, name: &str) {
     if let Some((_, expected_path)) =
-        roles::runtime::active_station(Path::new(&roles::runtime::root(s)))
+        roles::runtime::active_conn_server(Path::new(&roles::runtime::root(s)))
     {
         let client = Local::default();
         let socket_supported = binary_supports_socket_activation(&expected_path);
@@ -2045,27 +2144,27 @@ pub(super) fn ensure_ready(
     project: &str,
     name: &str,
     id: u64,
-    stations: &conn_guest::DeferredStationSet,
+    conn_servers: &conn_guest::DeferredConnServerSet,
 ) -> Result<(), String> {
     ensure_ready_with(
-        stations,
+        conn_servers,
         (project, name),
         running_service_exe(project, name),
         || {
-            let outcome = reconcile_running_station(s, project, name, id, false);
+            let outcome = reconcile_running_conn_server(s, project, name, id, false);
             (outcome, container_run(project, name))
         },
-        || converge_inactive_station(s, project, name),
+        || converge_inactive_conn_server(s, project, name),
         |argv| exec(project, name, 75, argv),
         || conn_guest::environment(published(project, name)?).map(|_| ()),
     )
 }
 
 fn ensure_ready_with(
-    stations: &conn_guest::DeferredStationSet,
+    conn_servers: &conn_guest::DeferredConnServerSet,
     (project, name): (&str, &str),
     running: Result<Option<String>, String>,
-    reconcile: impl FnOnce() -> (Result<StationReconcileOutcome, String>, Option<String>),
+    reconcile: impl FnOnce() -> (Result<ConnServerReconcileOutcome, String>, Option<String>),
     converge_inactive: impl FnOnce(),
     start: impl FnOnce(&[&str]) -> Result<String, String>,
     environment: impl FnOnce() -> Result<(), String>,
@@ -2080,10 +2179,10 @@ fn ensure_ready_with(
     let inactive = match running.map_err(unready)? {
         None => true,
         Some(_) => {
-            // A frozen process can outlive a change to the host's active Station.
+            // A frozen process can outlive a change to the host's active Conn Server.
             let (outcome, run) = reconcile();
-            record_station_outcome(
-                stations,
+            record_conn_server_outcome(
+                conn_servers,
                 project,
                 name,
                 outcome.as_ref().map_err(String::as_str),
@@ -2091,11 +2190,11 @@ fn ensure_ready_with(
             );
             match outcome.map_err(unready)? {
                 // The service stopped between the wake and reconciliation probes.
-                StationReconcileOutcome::NotRunning => true,
-                StationReconcileOutcome::Restarted { .. }
-                | StationReconcileOutcome::UpToDate { .. }
-                | StationReconcileOutcome::Deferred { .. }
-                | StationReconcileOutcome::NoHostStation => false,
+                ConnServerReconcileOutcome::NotRunning => true,
+                ConnServerReconcileOutcome::Restarted { .. }
+                | ConnServerReconcileOutcome::UpToDate { .. }
+                | ConnServerReconcileOutcome::Deferred { .. }
+                | ConnServerReconcileOutcome::NoHostConnServer => false,
             }
         }
     };
@@ -2537,13 +2636,13 @@ mod tests {
         }
     }
 
-    /// A semver Station folder an earlier agent installed from the retired embedded pin.
-    const LEGACY_SEMVER_STATION: &str = "0.7.5";
+    /// A semver Conn Server folder an earlier agent installed from the retired embedded pin.
+    const LEGACY_SEMVER_CONN_SERVER: &str = "0.7.5";
 
-    /// A complete Station install under `<root>/conn-server/<id>`, with `current` pointing at it when `active`.
-    fn station_tree(root: &Path, id: &str, active: bool) {
+    /// A complete Conn Server install under `<root>/conn-server/<id>`, with `current` pointing at it when `active`.
+    fn conn_server_tree(root: &Path, id: &str, active: bool) {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = root.join(roles::runtime::station::DIR_NAME).join(id);
+        let dir = root.join(roles::runtime::conn_server::DIR_NAME).join(id);
         for (rel, exec) in [
             ("conn-server", true),
             ("chrome.json", false),
@@ -2562,7 +2661,9 @@ mod tests {
             }
         }
         if active {
-            let current = root.join(roles::runtime::station::DIR_NAME).join("current");
+            let current = root
+                .join(roles::runtime::conn_server::DIR_NAME)
+                .join("current");
             let _ = std::fs::remove_file(&current);
             std::os::unix::fs::symlink(id, current).unwrap();
         }
@@ -2577,31 +2678,32 @@ mod tests {
     }
 
     #[test]
-    fn new_instance_creation_fails_visibly_without_verified_station_release() {
-        use roles::runtime::StationUse;
-        use roles::runtime::station::resolve_host_station;
+    fn new_instance_creation_fails_visibly_without_verified_conn_server_release() {
+        use roles::runtime::ConnServerUse;
+        use roles::runtime::conn_server::resolve_host_conn_server;
 
         // Without its own started mark the server never ran: the create starts a new Instance.
-        assert_eq!(station_use(false), StationUse::NewInstance);
+        assert_eq!(conn_server_use(false), ConnServerUse::NewInstance);
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("opt/orbit-runtime");
         let digest = "d".repeat(64);
 
         // A cold node with no verified release: a named error, never the embedded pin.
-        let err = resolve_host_station(&root, None, StationUse::NewInstance).unwrap_err();
+        let err = resolve_host_conn_server(&root, None, ConnServerUse::NewInstance).unwrap_err();
         assert!(err.starts_with("conn.station_release_missing:"), "{err}");
 
         // A legacy semver or earlier commit-keyed install stays stale for a new Instance.
-        station_tree(&root, LEGACY_SEMVER_STATION, true);
-        let err = resolve_host_station(&root, None, StationUse::NewInstance).unwrap_err();
+        conn_server_tree(&root, LEGACY_SEMVER_CONN_SERVER, true);
+        let err = resolve_host_conn_server(&root, None, ConnServerUse::NewInstance).unwrap_err();
         assert!(err.starts_with("conn.station_release_missing:"), "{err}");
-        station_tree(&root, &"a".repeat(40), true);
-        let err = resolve_host_station(&root, None, StationUse::NewInstance).unwrap_err();
+        conn_server_tree(&root, &"a".repeat(40), true);
+        let err = resolve_host_conn_server(&root, None, ConnServerUse::NewInstance).unwrap_err();
         assert!(err.starts_with("conn.station_release_missing:"), "{err}");
 
         // The pinned release whose download or checksum failed was never installed or activated.
-        let err = resolve_host_station(&root, Some(&verified(&digest)), StationUse::NewInstance)
-            .unwrap_err();
+        let err =
+            resolve_host_conn_server(&root, Some(&verified(&digest)), ConnServerUse::NewInstance)
+                .unwrap_err();
         assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
         assert!(err.contains(&digest), "{err}");
         assert!(
@@ -2610,75 +2712,80 @@ mod tests {
         );
 
         // Installed but not active (a half-finished converge) is refused too.
-        station_tree(&root, &digest, false);
-        let err = resolve_host_station(&root, Some(&verified(&digest)), StationUse::NewInstance)
-            .unwrap_err();
+        conn_server_tree(&root, &digest, false);
+        let err =
+            resolve_host_conn_server(&root, Some(&verified(&digest)), ConnServerUse::NewInstance)
+                .unwrap_err();
         assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
 
         // An invalid persisted identity is not a verified release.
-        let err = resolve_host_station(&root, Some(&verified("short")), StationUse::NewInstance)
-            .unwrap_err();
+        let err =
+            resolve_host_conn_server(&root, Some(&verified("short")), ConnServerUse::NewInstance)
+                .unwrap_err();
         assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
 
         // Through the `conn` phase's entry point too: nothing installs and the error stays named.
-        let s = roles::tests::settings("orbit-no-station-release");
+        let s = roles::tests::settings("orbit-no-conn-server-release");
         assert!(s.station.is_none());
-        let err = roles::runtime::ensure_host_station(&s, StationUse::NewInstance).unwrap_err();
+        let err =
+            roles::runtime::ensure_host_conn_server(&s, ConnServerUse::NewInstance).unwrap_err();
         assert!(err.starts_with("conn.station_release_missing:"), "{err}");
         assert!(!Path::new(&roles::runtime::root(&s)).exists());
 
         // Only the verified, active digest install starts a new Instance.
-        station_tree(&root, &digest, true);
+        conn_server_tree(&root, &digest, true);
         let (id, binary) =
-            resolve_host_station(&root, Some(&verified(&digest)), StationUse::NewInstance).unwrap();
+            resolve_host_conn_server(&root, Some(&verified(&digest)), ConnServerUse::NewInstance)
+                .unwrap();
         assert_eq!(id, digest);
         assert!(binary.ends_with(format!("conn-server/{digest}/conn-server")));
     }
 
     #[test]
-    fn existing_instance_restart_succeeds_without_gateway_station_release() {
-        use roles::runtime::StationUse;
-        use roles::runtime::station::resolve_host_station;
+    fn existing_instance_restart_succeeds_without_gateway_conn_server_release() {
+        use roles::runtime::ConnServerUse;
+        use roles::runtime::conn_server::resolve_host_conn_server;
 
         // The Instance's own started mark means its server already ran: a restart, not a new Instance.
-        assert_eq!(station_use(true), StationUse::ExistingInstance);
+        assert_eq!(conn_server_use(true), ConnServerUse::ExistingInstance);
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("opt/orbit-runtime");
 
         // A cold node installs nothing for an existing Instance either: it fails closed with the named error.
-        let err = resolve_host_station(&root, None, StationUse::ExistingInstance).unwrap_err();
+        let err =
+            resolve_host_conn_server(&root, None, ConnServerUse::ExistingInstance).unwrap_err();
         assert!(err.starts_with("conn.station_release_missing:"), "{err}");
-        let err = resolve_host_station(
+        let err = resolve_host_conn_server(
             &root,
             Some(&verified(&"f".repeat(64))),
-            StationUse::ExistingInstance,
+            ConnServerUse::ExistingInstance,
         )
         .unwrap_err();
         assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
 
-        // The Gateway has no active release (no `station.json`): whatever complete install is active keeps the
+        // The Gateway has no active release (no `conn-server.json`): whatever complete install is active keeps the
         // Instance running, whether a legacy semver, an earlier commit-keyed or a digest-keyed one.
         for id in [
-            LEGACY_SEMVER_STATION.to_owned(),
+            LEGACY_SEMVER_CONN_SERVER.to_owned(),
             "a".repeat(40),
             "e".repeat(64),
         ] {
-            station_tree(&root, &id, true);
+            conn_server_tree(&root, &id, true);
             let (active, _) =
-                resolve_host_station(&root, None, StationUse::ExistingInstance).unwrap();
+                resolve_host_conn_server(&root, None, ConnServerUse::ExistingInstance).unwrap();
             assert_eq!(active, id);
-            // `reconcile_running_station` resolves the same active install without any release.
+            // `reconcile_running_conn_server` resolves the same active install without any release.
             assert_eq!(
-                roles::runtime::active_station(&root).map(|(id, _)| id),
+                roles::runtime::active_conn_server(&root).map(|(id, _)| id),
                 Some(id)
             );
         }
 
         // A verified release that is not active yet never blocks an existing Instance's restart.
-        let (active, _) = resolve_host_station(
+        let (active, _) = resolve_host_conn_server(
             &root,
             Some(&verified(&"f".repeat(64))),
-            StationUse::ExistingInstance,
+            ConnServerUse::ExistingInstance,
         )
         .unwrap();
         assert_eq!(active, "e".repeat(64));
@@ -3000,14 +3107,14 @@ mod tests {
         let old = "/opt/conn-server/0.7.3/conn-server";
 
         // Not running -> do not probe or restart.
-        let (decision, err) = decide_station_reconcile(None, expected, || {
+        let (decision, err) = decide_conn_server_reconcile(None, expected, || {
             panic!("must not probe when service is not running")
         });
         assert_eq!(decision, ReconcileDecision::NotRunning);
         assert!(err.is_none());
 
         // Already running expected binary -> do not probe or restart.
-        let (decision, err) = decide_station_reconcile(Some(expected), expected, || {
+        let (decision, err) = decide_conn_server_reconcile(Some(expected), expected, || {
             panic!("must not probe when already up to date")
         });
         assert_eq!(decision, ReconcileDecision::UpToDate);
@@ -3015,45 +3122,48 @@ mod tests {
 
         // Older binary + idle -> restart now.
         let (decision, err) =
-            decide_station_reconcile(Some(old), expected, || Ok(TurnActivity::Idle));
+            decide_conn_server_reconcile(Some(old), expected, || Ok(TurnActivity::Idle));
         assert_eq!(decision, ReconcileDecision::RestartNow);
         assert!(err.is_none());
 
         // Older binary + busy -> defer restart.
         let (decision, err) =
-            decide_station_reconcile(Some(old), expected, || Ok(TurnActivity::Active(2)));
+            decide_conn_server_reconcile(Some(old), expected, || Ok(TurnActivity::Active(2)));
         assert_eq!(decision, ReconcileDecision::DeferBusy(2));
         assert!(err.is_none());
 
         // Older binary + probe failure -> fail-closed, defer restart.
         let (decision, err) =
-            decide_station_reconcile(Some(old), expected, || Err("connection refused".into()));
+            decide_conn_server_reconcile(Some(old), expected, || Err("connection refused".into()));
         assert_eq!(decision, ReconcileDecision::DeferProbeFailed);
         assert_eq!(err.as_deref(), Some("connection refused"));
     }
 
     #[test]
-    fn station_reconcile_reports_missing_host_install_apart_from_a_stopped_service() {
+    fn conn_server_reconcile_reports_missing_host_install_apart_from_a_stopped_service() {
         let mut s = crate::executor::tests::ctx().roles;
-        // `/opt/<prefix>-runtime` does not exist for this prefix: the host has no Station at all.
+        // `/opt/<prefix>-runtime` does not exist for this prefix: the host has no Conn Server at all.
         s.prefix = format!("orbit-test-{}", uuid::Uuid::new_v4().simple());
         assert!(!Path::new(&roles::runtime::root(&s)).exists());
         assert_eq!(
-            reconcile_running_station(&s, "no-such-project", "instance-1", 1, false),
-            Ok(StationReconcileOutcome::NoHostStation)
+            reconcile_running_conn_server(&s, "no-such-project", "instance-1", 1, false),
+            Ok(ConnServerReconcileOutcome::NoHostConnServer)
         );
         // Neither a missing host install nor a stopped service has a Conn Server to report.
-        assert_eq!(StationReconcileOutcome::NoHostStation.observation(), None);
-        assert_eq!(StationReconcileOutcome::NotRunning.observation(), None);
+        assert_eq!(
+            ConnServerReconcileOutcome::NoHostConnServer.observation(),
+            None
+        );
+        assert_eq!(ConnServerReconcileOutcome::NotRunning.observation(), None);
     }
 
     #[test]
-    fn station_reconcile_outcomes_report_current_deferred_and_failed_states() {
-        let stations = conn_guest::DeferredStationSet::default();
+    fn conn_server_reconcile_outcomes_report_current_deferred_and_failed_states() {
+        let conn_servers = conn_guest::DeferredConnServerSet::default();
         let target = "b".repeat(64);
-        let record = |name: &str, outcome: Result<StationReconcileOutcome, String>| {
-            record_station_outcome(
-                &stations,
+        let record = |name: &str, outcome: Result<ConnServerReconcileOutcome, String>| {
+            record_conn_server_outcome(
+                &conn_servers,
                 "p",
                 name,
                 outcome.as_ref().map_err(String::as_str),
@@ -3062,35 +3172,35 @@ mod tests {
         };
         record(
             "instance-1",
-            Ok(StationReconcileOutcome::Deferred {
+            Ok(ConnServerReconcileOutcome::Deferred {
                 target: target.clone(),
                 reason: DeferReason::Busy,
             }),
         );
         record(
             "instance-2",
-            Ok(StationReconcileOutcome::Deferred {
+            Ok(ConnServerReconcileOutcome::Deferred {
                 target: target.clone(),
                 reason: DeferReason::ProbeFailed,
             }),
         );
         record(
             "instance-3",
-            Ok(StationReconcileOutcome::Restarted {
+            Ok(ConnServerReconcileOutcome::Restarted {
                 target: target.clone(),
             }),
         );
         record(
             "instance-4",
-            Ok(StationReconcileOutcome::UpToDate {
+            Ok(ConnServerReconcileOutcome::UpToDate {
                 target: target.clone(),
             }),
         );
         record("instance-5", Err("systemctl restart failed".into()));
-        record("instance-6", Ok(StationReconcileOutcome::NotRunning));
+        record("instance-6", Ok(ConnServerReconcileOutcome::NotRunning));
 
         let state = |id: u64| {
-            stations
+            conn_servers
                 .observations(|_, _| Ok(Some("run-1".to_owned())))
                 .get(&id)
                 .map(|o| o.state)
@@ -3102,19 +3212,19 @@ mod tests {
         assert_eq!(state(5), Some(InstanceStationState::Failed));
         assert_eq!(state(6), None);
         assert_eq!(
-            stations.observations(|_, _| Ok(Some("run-1".to_owned())))[&1]
+            conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&1]
                 .target
                 .as_deref(),
             Some(target.as_str())
         );
         // The failure is reported as a state: its message stays out of the report.
         assert_eq!(
-            stations.observations(|_, _| Ok(Some("run-1".to_owned())))[&5],
-            failed_station_observation()
+            conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&5],
+            failed_conn_server_observation()
         );
         // Only deferred Conn Servers wait for the idle sweep; nothing else is restarted by it.
         assert_eq!(
-            stations.snapshot(),
+            conn_servers.snapshot(),
             [
                 ("p".to_owned(), "instance-1".to_owned()),
                 ("p".to_owned(), "instance-2".to_owned())
@@ -3124,32 +3234,32 @@ mod tests {
         // Once idle and restarted, the Instance leaves the sweep and reports current.
         record(
             "instance-1",
-            Ok(StationReconcileOutcome::Restarted {
+            Ok(ConnServerReconcileOutcome::Restarted {
                 target: target.clone(),
             }),
         );
         assert_eq!(state(1), Some(InstanceStationState::Current));
         assert_eq!(
-            stations.snapshot(),
+            conn_servers.snapshot(),
             [("p".to_owned(), "instance-2".to_owned())]
         );
         // A stopped or destroyed Instance reports nothing.
-        stations.forget("p", "instance-2");
+        conn_servers.forget("p", "instance-2");
         assert_eq!(state(2), None);
-        assert!(stations.is_empty());
+        assert!(conn_servers.is_empty());
     }
 
     #[test]
-    fn deferred_station_sweep_reports_failed_reconcile_and_keeps_it_deferred() {
-        let stations = conn_guest::DeferredStationSet::default();
+    fn deferred_conn_server_sweep_reports_failed_reconcile_and_keeps_it_deferred() {
+        let conn_servers = conn_guest::DeferredConnServerSet::default();
         let target = "b".repeat(64);
-        stations.insert("p", "instance-7");
+        conn_servers.insert("p", "instance-7");
 
         let step = deferred_sweep_step(
-            &stations,
+            &conn_servers,
             "p",
             "instance-7",
-            Ok(StationReconcileOutcome::Deferred {
+            Ok(ConnServerReconcileOutcome::Deferred {
                 target: target.clone(),
                 reason: DeferReason::Busy,
             }),
@@ -3157,13 +3267,13 @@ mod tests {
         );
         assert_eq!(step, DeferredSweepStep::KeepDeferred);
         assert_eq!(
-            stations.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
+            conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
             InstanceStationState::DeferredBusy
         );
 
         // A failed idle restart is reported failed and retried on the next sweep.
         let step = deferred_sweep_step(
-            &stations,
+            &conn_servers,
             "p",
             "instance-7",
             Err("health failed".into()),
@@ -3171,39 +3281,133 @@ mod tests {
         );
         assert_eq!(step, DeferredSweepStep::KeepDeferred);
         assert_eq!(
-            stations.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
+            conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
             InstanceStationState::Failed
         );
 
         let step = deferred_sweep_step(
-            &stations,
+            &conn_servers,
             "p",
             "instance-7",
-            Ok(StationReconcileOutcome::Restarted {
+            Ok(ConnServerReconcileOutcome::Restarted {
                 target: target.clone(),
             }),
             Some("run-1".to_owned()),
         );
         assert_eq!(step, DeferredSweepStep::Restarted);
         assert_eq!(
-            stations.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
+            conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
             InstanceStationState::Current
         );
 
-        // The host Station vanished: nothing to compare, so nothing to report or sweep.
+        // The host Conn Server vanished: nothing to compare, so nothing to report or sweep.
         let step = deferred_sweep_step(
-            &stations,
+            &conn_servers,
             "p",
             "instance-7",
-            Ok(StationReconcileOutcome::NoHostStation),
+            Ok(ConnServerReconcileOutcome::NoHostConnServer),
             Some("run-1".to_owned()),
         );
         assert_eq!(step, DeferredSweepStep::NotRunning);
         assert!(
-            stations
+            conn_servers
                 .observations(|_, _| Ok(Some("run-1".to_owned())))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn t3_leftovers_go_only_from_an_idle_container_running_its_own_conn_server() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // `base` is the folder the running Conn Server serves; `t3` the state `t3.service` is in after a stop.
+        let case = |stale: bool, turns: Result<TurnActivity, String>, base: &str, t3: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+            let paths = [at("t3.service"), at("wants"), at(".t3"), at("config-t3")];
+            let kept = at(".conn");
+            std::fs::create_dir(&kept).unwrap();
+            if stale {
+                std::fs::write(&paths[0], "[Service]\n").unwrap();
+                std::os::unix::fs::symlink("/nonexistent/t3.service", &paths[1]).unwrap();
+                std::fs::create_dir_all(format!("{}/userdata", paths[2])).unwrap();
+                // A link goes; what it points to stays.
+                std::os::unix::fs::symlink(&kept, &paths[3]).unwrap();
+            }
+            std::fs::create_dir_all(at("proc/42")).unwrap();
+            let cmdline = format!("conn-server\0serve\0--base-dir\0{base}\0--no-browser\0");
+            std::fs::write(at("proc/42/cmdline"), cmdline).unwrap();
+            std::fs::create_dir(at("bin")).unwrap();
+            let log = at("log");
+            let stub = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
+                 *MainPID*) printf 'ActiveState=active\\nMainPID=42\\n' ;;\n\
+                 show*) echo {t3} ;;\n\
+                 stop*) exit 5 ;;\n\
+                 esac\n"
+            );
+            std::fs::write(at("bin/systemctl"), stub).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(at("bin/systemctl"), mode).unwrap();
+            let run = |_: u64, argv: &[&str]| {
+                let out = std::process::Command::new(argv[0])
+                    .args(&argv[1..])
+                    .env("PATH", format!("{}:/usr/bin:/bin", at("bin")))
+                    .output()
+                    .unwrap();
+                if out.status.success() {
+                    Ok(String::from_utf8(out.stdout).unwrap())
+                } else {
+                    Err(String::from_utf8(out.stderr).unwrap())
+                }
+            };
+            let probed = std::cell::Cell::new(false);
+            let result = cleanup_t3_with(
+                7,
+                &at("proc"),
+                &paths.each_ref().map(String::as_str),
+                run,
+                || {
+                    probed.set(true);
+                    turns
+                },
+            );
+            let left = paths
+                .iter()
+                .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                .count();
+            assert!(std::path::Path::new(&kept).is_dir());
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            (result, left, probed.get(), calls)
+        };
+        let own = "/home/agent/.conn/instance-7";
+        let idle = || Ok(TurnActivity::Idle);
+
+        // A clean container is not even probed for turns.
+        let (result, _, probed, calls) = case(false, idle(), own, "inactive");
+        assert_eq!((result, probed, calls.as_str()), (Ok(false), false, ""));
+
+        let (result, left, _, calls) = case(true, idle(), own, "inactive");
+        assert_eq!((result, left), (Ok(true), 0));
+        let calls: Vec<&str> = calls.lines().skip(1).collect();
+        assert_eq!(
+            calls,
+            [
+                "stop -- t3.service",
+                "show --property=ActiveState --value -- t3.service",
+                "disable --no-reload --quiet -- t3.service",
+                "daemon-reload",
+            ]
+        );
+
+        // Busy, unprobed, serving another folder, or a T3 server that keeps running: nothing goes.
+        let (result, left, _, calls) = case(true, Ok(TurnActivity::Active(1)), own, "inactive");
+        assert_eq!((result, left, calls.as_str()), (Ok(false), 4, ""));
+        let (result, left, _, _) = case(true, Err("probe".into()), own, "inactive");
+        assert_eq!((result, left), (Err("probe".into()), 4));
+        let (result, left, _, _) = case(true, idle(), "/home/agent/.t3", "inactive");
+        assert_eq!((result, left), (Ok(false), 4));
+        let (result, left, _, _) = case(true, idle(), own, "active");
+        assert_eq!((result, left), (Err("t3.service did not stop\n".into()), 4));
     }
 
     #[test]
@@ -3218,7 +3422,7 @@ mod tests {
         assert!(running_from_runtime(
             &format!(
                 "/opt/orbit-runtime/conn-server/{}/conn-server",
-                LEGACY_SEMVER_STATION
+                LEGACY_SEMVER_CONN_SERVER
             ),
             "/opt/orbit-runtime"
         ));
@@ -3470,26 +3674,26 @@ mod tests {
     const ACTIVE_EXE: &str = "/opt/orbit-runtime/conn-server/active/conn-server";
 
     #[derive(Default)]
-    struct StationWake {
-        stations: conn_guest::DeferredStationSet,
+    struct ConnServerWake {
+        conn_servers: conn_guest::DeferredConnServerSet,
         events: std::cell::RefCell<Vec<&'static str>>,
         environment_error: Option<String>,
     }
 
-    impl StationWake {
+    impl ConnServerWake {
         fn deferred() -> Self {
             let wake = Self::default();
-            wake.stations.insert("p", "instance-1");
+            wake.conn_servers.insert("p", "instance-1");
             wake
         }
 
         fn run(
             &self,
             exe: Result<Option<&str>, String>,
-            reconcile: impl FnOnce() -> Result<StationReconcileOutcome, String>,
+            reconcile: impl FnOnce() -> Result<ConnServerReconcileOutcome, String>,
         ) -> Result<(), String> {
             ensure_ready_with(
-                &self.stations,
+                &self.conn_servers,
                 ("p", "instance-1"),
                 exe.map(|path| path.map(str::to_owned)),
                 || {
@@ -3510,28 +3714,28 @@ mod tests {
         }
 
         fn observation(&self) -> Option<InstanceStation> {
-            self.stations
+            self.conn_servers
                 .observations(|_, _| Ok(Some("run-1".into())))
                 .remove(&1)
         }
     }
 
     #[test]
-    fn wake_station_reconcile_restarts_idle_stale_server() {
-        let wake = StationWake::deferred();
+    fn wake_conn_server_reconcile_restarts_idle_stale_server() {
+        let wake = ConnServerWake::deferred();
         wake.run(Ok(Some(OLD_EXE)), || {
             let (decision, _) =
-                decide_station_reconcile_with_socket(Some(OLD_EXE), ACTIVE_EXE, true, || {
+                decide_conn_server_reconcile_with_socket(Some(OLD_EXE), ACTIVE_EXE, true, || {
                     Ok(TurnActivity::Idle)
                 });
             assert_eq!(decision, ReconcileDecision::RestartNow);
-            Ok(StationReconcileOutcome::Restarted {
+            Ok(ConnServerReconcileOutcome::Restarted {
                 target: "active".into(),
             })
         })
         .unwrap();
         assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
-        assert!(wake.stations.is_empty());
+        assert!(wake.conn_servers.is_empty());
         assert_eq!(
             wake.observation(),
             Some(InstanceStation {
@@ -3542,24 +3746,24 @@ mod tests {
     }
 
     #[test]
-    fn wake_station_reconcile_keeps_current_server_without_probing_turns() {
-        let wake = StationWake::deferred();
+    fn wake_conn_server_reconcile_keeps_current_server_without_probing_turns() {
+        let wake = ConnServerWake::deferred();
         wake.run(Ok(Some(ACTIVE_EXE)), || {
             let (socket_converged, path_current, shell_current) = (true, true, true);
-            let (decision, _) = decide_station_reconcile_with_socket(
+            let (decision, _) = decide_conn_server_reconcile_with_socket(
                 Some(ACTIVE_EXE),
                 ACTIVE_EXE,
                 socket_converged && path_current && shell_current,
-                || panic!("a current Station needs no turn probe"),
+                || panic!("a current Conn Server needs no turn probe"),
             );
             assert_eq!(decision, ReconcileDecision::UpToDate);
-            Ok(StationReconcileOutcome::UpToDate {
+            Ok(ConnServerReconcileOutcome::UpToDate {
                 target: "active".into(),
             })
         })
         .unwrap();
         assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
-        assert!(wake.stations.is_empty());
+        assert!(wake.conn_servers.is_empty());
         assert_eq!(
             wake.observation().unwrap().state,
             InstanceStationState::Current
@@ -3567,7 +3771,7 @@ mod tests {
     }
 
     #[test]
-    fn wake_station_reconcile_defers_busy_and_failed_turn_probes() {
+    fn wake_conn_server_reconcile_defers_busy_and_failed_turn_probes() {
         for (reason, state) in [
             (DeferReason::Busy, InstanceStationState::DeferredBusy),
             (
@@ -3575,9 +3779,9 @@ mod tests {
                 InstanceStationState::DeferredProbeFailed,
             ),
         ] {
-            let wake = StationWake::default();
+            let wake = ConnServerWake::default();
             wake.run(Ok(Some(OLD_EXE)), || {
-                Ok(StationReconcileOutcome::Deferred {
+                Ok(ConnServerReconcileOutcome::Deferred {
                     target: "active".into(),
                     reason,
                 })
@@ -3585,7 +3789,7 @@ mod tests {
             .unwrap();
             assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
             assert_eq!(
-                wake.stations.snapshot(),
+                wake.conn_servers.snapshot(),
                 [("p".into(), "instance-1".into())]
             );
             assert_eq!(wake.observation().unwrap().state, state);
@@ -3593,8 +3797,8 @@ mod tests {
     }
 
     #[test]
-    fn wake_station_reconcile_stopped_converges_before_start() {
-        let wake = StationWake::default();
+    fn wake_conn_server_reconcile_stopped_converges_before_start() {
+        let wake = ConnServerWake::default();
         wake.run(Ok(None), || {
             panic!("stopped service must skip reconciliation")
         })
@@ -3604,35 +3808,35 @@ mod tests {
     }
 
     #[test]
-    fn wake_station_reconcile_stopped_during_reconciliation_starts_again() {
-        let wake = StationWake::deferred();
+    fn wake_conn_server_reconcile_stopped_during_reconciliation_starts_again() {
+        let wake = ConnServerWake::deferred();
         wake.run(Ok(Some(OLD_EXE)), || {
-            Ok(StationReconcileOutcome::NotRunning)
+            Ok(ConnServerReconcileOutcome::NotRunning)
         })
         .unwrap();
         assert_eq!(
             *wake.events.borrow(),
             ["reconcile", "converge", "start", "environment"]
         );
-        assert!(wake.stations.is_empty());
+        assert!(wake.conn_servers.is_empty());
         assert_eq!(wake.observation(), None);
     }
 
     #[test]
-    fn wake_station_reconcile_no_host_station_checks_running_server() {
-        let wake = StationWake::deferred();
+    fn wake_conn_server_reconcile_no_host_conn_server_checks_running_server() {
+        let wake = ConnServerWake::deferred();
         wake.run(Ok(Some(OLD_EXE)), || {
-            Ok(StationReconcileOutcome::NoHostStation)
+            Ok(ConnServerReconcileOutcome::NoHostConnServer)
         })
         .unwrap();
         assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
-        assert!(wake.stations.is_empty());
+        assert!(wake.conn_servers.is_empty());
         assert_eq!(wake.observation(), None);
     }
 
     #[test]
-    fn wake_station_reconcile_executable_probe_error_fails_closed() {
-        let wake = StationWake::default();
+    fn wake_conn_server_reconcile_executable_probe_error_fails_closed() {
+        let wake = ConnServerWake::default();
         let error = wake
             .run(Err("readlink failed".into()), || {
                 panic!("unknown service state")
@@ -3644,34 +3848,34 @@ mod tests {
     }
 
     #[test]
-    fn wake_station_reconcile_error_records_failure_and_preserves_sweep_membership() {
-        let wake = StationWake::deferred();
+    fn wake_conn_server_reconcile_error_records_failure_and_preserves_sweep_membership() {
+        let wake = ConnServerWake::deferred();
         let error = wake
             .run(Ok(Some(OLD_EXE)), || Err("restart failed".into()))
             .unwrap_err();
         assert!(error.starts_with("conn.unready:"), "{error}");
         assert_eq!(*wake.events.borrow(), ["reconcile"]);
         assert_eq!(
-            wake.stations.snapshot(),
+            wake.conn_servers.snapshot(),
             [("p".into(), "instance-1".into())]
         );
-        assert_eq!(wake.observation(), Some(failed_station_observation()));
+        assert_eq!(wake.observation(), Some(failed_conn_server_observation()));
         assert!(
-            wake.stations
+            wake.conn_servers
                 .observations(|_, _| Ok(Some("run-2".into())))
                 .is_empty()
         );
     }
 
     #[test]
-    fn wake_station_reconcile_environment_error_fails_closed() {
-        let wake = StationWake {
+    fn wake_conn_server_reconcile_environment_error_fails_closed() {
+        let wake = ConnServerWake {
             environment_error: Some("conn.unready: the server answered 503".into()),
-            ..StationWake::default()
+            ..ConnServerWake::default()
         };
         let error = wake
             .run(Ok(Some(OLD_EXE)), || {
-                Ok(StationReconcileOutcome::NoHostStation)
+                Ok(ConnServerReconcileOutcome::NoHostConnServer)
             })
             .unwrap_err();
         assert_eq!(error, "conn.unready: the server answered 503");
@@ -3857,9 +4061,9 @@ mod tests {
 
         let fallback = format!(
             "/opt/orbit-runtime/conn-server/{}/conn-server",
-            LEGACY_SEMVER_STATION
+            LEGACY_SEMVER_CONN_SERVER
         );
-        // 5. Rollback to an older Station binary (without LISTEN_FDS) stops & disables
+        // 5. Rollback to an older Conn Server binary (without LISTEN_FDS) stops & disables
         //    `conn-server.socket` before starting `conn-server.service` so port 3773 is free.
         let rollback = run_start_script(&StartCase {
             changed: true,
@@ -3892,26 +4096,29 @@ mod tests {
             "/opt/orbit-runtime/conn-server/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/conn-server";
 
         // Same binary, already socket-converged -> UpToDate, never probes.
-        let (decision, _) = decide_station_reconcile_with_socket(Some(exe), exe, true, || {
+        let (decision, _) = decide_conn_server_reconcile_with_socket(Some(exe), exe, true, || {
             panic!("must not probe when binary and socket activation are converged")
         });
         assert_eq!(decision, ReconcileDecision::UpToDate);
 
         // Same binary, NOT yet socket-migrated, busy turn -> MUST defer (never migrate mid-turn).
-        let (decision, _) = decide_station_reconcile_with_socket(Some(exe), exe, false, || {
+        let (decision, _) = decide_conn_server_reconcile_with_socket(Some(exe), exe, false, || {
             Ok(TurnActivity::Active(1))
         });
         assert_eq!(decision, ReconcileDecision::DeferBusy(1));
 
         // Same binary, NOT yet socket-migrated, probe failed -> fail-closed defer.
         let (decision, err) =
-            decide_station_reconcile_with_socket(Some(exe), exe, false, || Err("timeout".into()));
+            decide_conn_server_reconcile_with_socket(Some(exe), exe, false, || {
+                Err("timeout".into())
+            });
         assert_eq!(decision, ReconcileDecision::DeferProbeFailed);
         assert_eq!(err.as_deref(), Some("timeout"));
 
         // Same binary, NOT yet socket-migrated, confirmed idle -> safe to migrate now.
-        let (decision, _) =
-            decide_station_reconcile_with_socket(Some(exe), exe, false, || Ok(TurnActivity::Idle));
+        let (decision, _) = decide_conn_server_reconcile_with_socket(Some(exe), exe, false, || {
+            Ok(TurnActivity::Idle)
+        });
         assert_eq!(decision, ReconcileDecision::RestartNow);
     }
 

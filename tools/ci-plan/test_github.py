@@ -1295,6 +1295,8 @@ class StationPublisherTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.archive, self.sidecar = github.station_names(STATION_SHA)
+        # Every name the publisher writes for the commit, in upload order.
+        self.published = [name for pair in github.station_pairs(STATION_SHA) for name in pair]
 
     def stage(self, data=b"station archive bytes", sha=STATION_SHA, extra=(), sidecar=None):
         folder = Path(tempfile.mkdtemp(dir=self.tmp))
@@ -1313,26 +1315,51 @@ class StationPublisherTests(unittest.TestCase):
             return github.station_publish(folder, STATION_SHA, **options)
 
     def test_names_do_not_collide_with_the_gateway_and_agent_publisher(self):
-        for name in github.station_names(STATION_SHA):
+        self.assertEqual(self.published, [
+            f"conn-server-{STATION_SHA}-linux-x86_64.tar.gz", f"conn-server-{STATION_SHA}-linux-x86_64.tar.gz.sha256",
+            f"orbit-station-{STATION_SHA}-linux-x86_64.tar.gz", f"orbit-station-{STATION_SHA}-linux-x86_64.tar.gz.sha256"])
+        for name in self.published:
             self.assertIsNone(github.ASSET.fullmatch(name))
             self.assertIsNotNone(github.STATION_ASSET.fullmatch(name))
         for name in (f"orbit-agent-{STATION_SHA}-linux-x86_64.tar.gz", f"orbit-gateway-{STATION_SHA}-linux-x86_64",
-                     f"orbit-station-{STATION_SHA}-darwin-arm64.tar.gz", github.STATION_LOCK):
+                     f"orbit-station-{STATION_SHA}-darwin-arm64.tar.gz",
+                     f"conn-server-{STATION_SHA}-darwin-arm64.tar.gz", "conn-server-0.7.7-linux-x64.tar.gz",
+                     *github.STATION_LOCK_NAMES):
             self.assertIsNone(github.STATION_ASSET.fullmatch(name), name)
         # ci.yml's retention never selects a Station pair, however many there are.
         rows = [{"name": n, "state": "uploaded", "created_at": "2026", "id": i}
-                for i in range(40) for n in github.station_names(f"{i:040x}")]
+                for i in range(40) for pair in github.station_pairs(f"{i:040x}") for n in pair]
         self.assertEqual(list(github.prunable_builds(rows, STATION_SHA)), [])
 
-    def test_first_publication_uploads_archive_then_exact_sidecar_under_the_lock(self):
+    def test_first_publication_uploads_both_names_with_the_same_bytes_under_one_lock(self):
         release = FakeRelease()
         folder, digest = self.stage()
         self.assertEqual(self.run_publish(release, folder, expected=digest), digest)
-        self.assertEqual(release.names(), [self.archive, self.sidecar])
-        self.assertEqual(release.data(self.sidecar), f"{digest}  {self.archive}\n".encode())
-        self.assertEqual([w for w in release.writes if w[0] != "lock"],
-                         [("upload", self.archive), ("upload", self.sidecar), ("delete", github.STATION_LOCK)])
-        self.assertEqual(release.writes[0], ("lock", "900-1-publish"))
+        self.assertEqual(release.names(), sorted(self.published))
+        for archive, sidecar in github.station_pairs(STATION_SHA):
+            self.assertEqual(release.data(archive), b"station archive bytes")
+            self.assertEqual(release.data(sidecar), f"{digest}  {archive}\n".encode())
+        self.assertEqual(github.STATION_LOCK, "conn-server-publish.lock")
+        self.assertEqual(release.writes, [("lock", "900-1-publish"), *(("upload", name) for name in self.published),
+                                          ("delete", "conn-server-publish.lock")])
+
+    def test_the_second_name_is_added_to_a_commit_published_before_it_existed(self):
+        legacy, legacy_sidecar = github.station_names(STATION_SHA, "orbit-station")
+        release = FakeRelease()
+        folder, digest = self.stage()
+        release.add(legacy, b"station archive bytes")
+        release.add(legacy_sidecar, f"{digest}  {legacy}\n".encode())
+        self.run_publish(release, folder)
+        self.assertEqual([w for w in release.writes if w[0] == "upload"],
+                         [("upload", self.archive), ("upload", self.sidecar)])
+        # Other bytes under either name refuse both before any upload.
+        for name in (self.archive, legacy):
+            with self.subTest(name):
+                release = FakeRelease()
+                release.add(name, b"first bytes")
+                with self.assertRaisesRegex(github.StationError, "immutable"):
+                    self.run_publish(release, folder)
+                self.assertEqual([w for w in release.writes if w[0] == "upload"], [])
 
     def test_complete_matching_pair_is_accepted_without_a_write(self):
         release = FakeRelease()
@@ -1369,8 +1396,10 @@ class StationPublisherTests(unittest.TestCase):
                 release.add(present, (folder / present).read_bytes())
                 self.run_publish(release, folder)
                 missing = self.sidecar if present == self.archive else self.archive
-                self.assertEqual([w for w in release.writes if w[0] == "upload"], [("upload", missing)])
-                self.assertEqual(release.names(), [self.archive, self.sidecar])
+                self.assertEqual([w for w in release.writes if w[0] == "upload"],
+                                 [("upload", name) for name in self.published if name != present])
+                self.assertIn(missing, release.names())
+                self.assertEqual(release.names(), sorted(self.published))
 
     def test_incomplete_upload_is_deleted_and_uploaded_again(self):
         release = FakeRelease()
@@ -1384,7 +1413,7 @@ class StationPublisherTests(unittest.TestCase):
         self.run_publish(release, folder)
         self.assertIn(("delete", self.sidecar), release.writes)
         self.assertEqual(release.data(self.sidecar), f"{digest}  {self.archive}\n".encode())
-        self.assertEqual([r["state"] for r in release.assets(7)], ["uploaded", "uploaded"])
+        self.assertEqual([r["state"] for r in release.assets(7)], ["uploaded"] * 4)
 
     def test_staging_allowlist_refuses_before_any_write(self):
         other = "6" * 40
@@ -1491,12 +1520,12 @@ class StationPublisherTests(unittest.TestCase):
                                             sleep=lambda s: None, now=lambda: start + 5)
             self.assertEqual(release.writes, [])
 
-    def test_conn_server_lock_blocks_acquisition_and_never_grants_ownership(self):
+    def test_older_lock_name_blocks_acquisition_and_never_grants_ownership(self):
         for label, body in (("800-1-prune", b"800-1-prune\n"),
                             ("900-1-publish", b"900-1-publish\n"),
                             ("800-1-prune", b"synthetic-secret")):
             release = FakeRelease()
-            release.add("conn-server-publish.lock", body, label=label)
+            release.add("orbit-station-publish.lock", body, label=label)
             with self.subTest(label=label), patch.object(github, "gh", release.gh), \
                     patch.object(github, "assets", release.assets):
                 with self.assertRaises(github.StationError) as error:
@@ -1522,7 +1551,7 @@ class StationPublisherTests(unittest.TestCase):
                     elif race == "malformed":
                         release.rows[0]["digest"] = "synthetic-secret"
                     elif race == "renamed":
-                        release.rows[0]["name"] = "conn-server-publish.lock"
+                        release.rows[0]["name"] = "orbit-station-publish.lock"
                 return result
 
             with self.subTest(race=race), patch.object(github, "gh", upload), \
@@ -1534,7 +1563,7 @@ class StationPublisherTests(unittest.TestCase):
                                  [release.next_id] if race in ("stolen", "same-label") else [])
                 expected = [("lock", holder)]
                 if race in ("malformed", "renamed"):
-                    name = "conn-server-publish.lock" if race == "renamed" else github.STATION_LOCK
+                    name = "orbit-station-publish.lock" if race == "renamed" else github.STATION_LOCK
                     expected.append(("delete", name))
                 self.assertEqual(release.writes, expected)
 
@@ -1560,7 +1589,7 @@ class StationPublisherTests(unittest.TestCase):
     def test_two_publishers_pass_preflight_but_only_one_keeps_its_lock(self):
         release = FakeRelease()
         first, second = "900-1-publish", "901-1-publish"
-        other = "conn-server-publish.lock"
+        other = "orbit-station-publish.lock"
         second_id = None
 
         def upload(*args):
@@ -1588,7 +1617,7 @@ class StationPublisherTests(unittest.TestCase):
         start = github.calendar.timegm((2026, 12, 16, 0, 0, 0))
         for expired in (False, True):
             release = FakeRelease()
-            other = "conn-server-publish.lock"
+            other = "orbit-station-publish.lock"
             release.add(github.STATION_LOCK, b"900-1-publish\n", label="900-1-publish")
             release.add(other, b"800-1-prune\n", label="800-1-prune")
             with self.subTest(expired=expired), patch.object(github, "gh", release.gh), \
@@ -1735,12 +1764,13 @@ class StationPublisherTests(unittest.TestCase):
                 patch.object(github.time, "time", lambda: github.calendar.timegm((2026, 12, 16, 0, 0, 5))):
             github.station_publish(first, STATION_SHA)
         self.assertEqual(len(waits), 1)
-        self.assertEqual(release.names(), sorted(github.station_names(STATION_SHA)))
+        self.assertEqual(release.names(), sorted(self.published))
         with patch.dict(os.environ, {"GITHUB_SHA": other, "GITHUB_RUN_ID": "901"}):
             second, _ = self.stage(b"second", sha=other)
             with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets):
                 github.station_publish(second, other)
-        self.assertEqual(release.names(), sorted([*github.station_names(STATION_SHA), *github.station_names(other)]))
+        self.assertEqual(release.names(), sorted(
+            self.published + [name for pair in github.station_pairs(other) for name in pair]))
 
     def test_retention_keeps_twenty_complete_pairs_by_main_history(self):
         history = [f"{i:040x}" for i in range(30, 0, -1)]  # newest first
@@ -1772,6 +1802,53 @@ class StationPublisherTests(unittest.TestCase):
         # starter assets never count as complete.
         starters = [dict(r, state="starter") if r["name"].endswith(".sha256") else r for r in rows]
         self.assertEqual(list(github.station_prunable(starters, history, set())), [])
+
+    def test_retention_keeps_older_builds_that_have_only_the_old_name(self):
+        history = [f"{i:040x}" for i in range(25, 0, -1)]  # newest first
+        renamed = set(history[:12])  # published under both names; the rest only under the old one
+        rows = [{"id": 0, "name": name, "state": "uploaded", "created_at": "2026-12-01"}
+                for commit in history for pair in github.station_pairs(commit)
+                if commit in renamed or pair == github.station_names(commit, "orbit-station") for name in pair]
+        for ident, row in enumerate(rows):
+            row["id"] = ident + 1
+        pruned = [[asset["name"] for asset in pair] for pair in github.station_prunable(rows, history, {history[0]})]
+        expected = [list(reversed(github.station_names(commit, "orbit-station")))
+                    for commit in history[github.KEEP_BUILDS:]]
+        self.assertEqual(pruned, expected)
+
+    def test_an_upload_interrupted_between_the_names_costs_no_rollback_pair(self):
+        # Newest first: the next successful publish, the interrupted one, then 20 commits under both names.
+        history = [f"{i:040x}" for i in range(github.KEEP_BUILDS + 2, 0, -1)]
+        latest, interrupted, previous = history[0], history[1], history[2:]
+        for member in (0, 1):  # the old name's archive, then its sidecar
+            with self.subTest(member=member):
+                release = FakeRelease()
+                for commit in previous:
+                    for name in (name for pair in github.station_pairs(commit) for name in pair):
+                        release.add(name, b"x")
+
+                def publish(commit):
+                    folder, _ = self.stage(sha=commit)
+                    with patch.dict(os.environ, {"GITHUB_SHA": commit}):
+                        github.station_publish(folder, commit)
+
+                with patch.object(github, "gh", release.gh), patch.object(github, "assets", release.assets), \
+                        patch.object(github, "first_parent_history", lambda sha: history):
+                    failed = github.station_names(interrupted, "orbit-station")[member]
+                    release.fail_upload.add(failed)
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        publish(interrupted)
+                    publish(latest)
+                    with patch.dict(os.environ, {"GITHUB_SHA": latest}):
+                        removed = github.station_prune(latest)
+
+                # Only the oldest commit leaves, under both names, beside the upload GitHub never finished.
+                oldest = [name for pair in github.station_pairs(previous[-1]) for name in pair]
+                self.assertCountEqual(removed, [*oldest, failed])
+                for commit in [latest, *previous[:-1]]:  # 20 whole pairs under the old name, none without the new
+                    for pair in github.station_pairs(commit):
+                        self.assertLessEqual(set(pair), set(release.names()))
+                self.assertLessEqual(set(github.station_names(interrupted)), set(release.names()))
 
     def test_prune_deletes_only_station_assets_under_the_lock(self):
         history = [f"{i:040x}" for i in range(25, 0, -1)]
@@ -2561,7 +2638,7 @@ class RehearsalChannelTests(unittest.TestCase):
         self.assertEqual({tag for tag, _, _ in fake.writes}, {github.REHEARSAL_TAG})
         self.assertIn(archive, fake.names(github.REHEARSAL_TAG))
         self.assertIn(sidecar, fake.names(github.REHEARSAL_TAG))
-        self.assertEqual(len(removed), 6)  # 23 complete pairs, keep 20
+        self.assertEqual(len(removed), 6)  # 23 published commits, keep 20
         self.assertNotIn(github.STATION_LOCK, fake.names(github.REHEARSAL_TAG))
         self.assertNotIn(github.STATION_LOCK, fake.names(github.TAG))
 
