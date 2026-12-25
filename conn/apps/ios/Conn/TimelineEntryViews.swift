@@ -551,7 +551,6 @@ struct AssistantMessageText: View {
         MessageReveal(text: markdown, timestamp: timestamp, enabled: !streaming) {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownView(source: markdown, messageStyle: .assistant, onTemplate: actions.template, cacheID: cacheID)
-                if streaming { KitStatusIcon(.working, size: 12, label: "Streaming") }
                 if !streaming, interrupted {
                     Label("Response interrupted", systemImage: "exclamationmark.circle").font(.caption)
                         .foregroundStyle(theme.mutedForeground)
