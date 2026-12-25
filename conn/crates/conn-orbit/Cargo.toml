@@ -13,7 +13,7 @@ testkit = []
 
 [dependencies]
 # The Gateway's typed operations and models (`gen` stays off: no generator crates).
-conn-gateway-api.workspace = true
+conn-hub-api.workspace = true
 conn-contract.workspace = true
 orbit-github-pr.workspace = true
 futures.workspace = true

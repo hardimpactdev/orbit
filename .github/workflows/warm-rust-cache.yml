@@ -29,7 +29,7 @@ on:
       - conn/apps/server/Cargo.lock
       - conn/apps/server/Cargo.toml
       - "conn/apps/server/crates/*/Cargo.toml"
-      - conn/apps/server/crates/conn-gateway-api/Cargo.lock
+      - conn/apps/server/crates/conn-hub-api/Cargo.lock
       - conn/apps/server/rust-toolchain.toml
       - conn/apps/server/tools/check.sh
       - .github/workflows/ci.yml
@@ -226,7 +226,7 @@ jobs:
             . -> target
             contracts -> target
             conn -> target
-            conn/apps/server/crates/conn-gateway-api -> target
+            conn/apps/server/crates/conn-hub-api -> target
           shared-key: conn-gateway-api-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Warm Gateway API workspaces
@@ -237,7 +237,7 @@ jobs:
           cargo test --locked -p "$HUB_PACKAGE" --no-run
           (cd contracts && cargo build --locked -p orbit-hub-openapi)
           (cd conn && cargo test --locked -p conn-orbit --lib --no-run)
-          (cd conn/apps/server/crates/conn-gateway-api && cargo test --locked --no-run)
+          (cd conn/apps/server/crates/conn-hub-api && cargo test --locked --no-run)
 
   conn-server:
     name: Warm Conn Server cache (${{ matrix.group }})
@@ -422,7 +422,7 @@ jobs:
           workspaces: |
             contracts -> ../target/gateway-negative/contracts-export
             conn -> ../target/gateway-negative/conn-root
-            conn/apps/server/crates/conn-gateway-api -> ../../../../target/gateway-negative/conn-gateway-api
+            conn/apps/server/crates/conn-hub-api -> ../../../../target/gateway-negative/conn-gateway-api
           shared-key: conn-gateway-api-neg-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Warm negative-proof workspaces
@@ -431,4 +431,4 @@ jobs:
           set -euo pipefail
           (cd contracts && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/contracts-export" cargo build --locked -p orbit-hub-openapi)
           (cd conn && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/conn-root" cargo test --locked -p conn-orbit --lib --no-run)
-          (cd conn/apps/server/crates/conn-gateway-api && CARGO_TARGET_DIR="$PWD/../../../../target/gateway-negative/conn-gateway-api" cargo test --locked --no-run)
+          (cd conn/apps/server/crates/conn-hub-api && CARGO_TARGET_DIR="$PWD/../../../../target/gateway-negative/conn-gateway-api" cargo test --locked --no-run)

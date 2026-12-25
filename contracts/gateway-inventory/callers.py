@@ -25,7 +25,7 @@ source for Gateway calls and fails when the two disagree:
 
 `validate(root, document)` is the join the inventory (`contracts/gateway_inventory.py`) calls. Run
 on its own, the script builds that document from `docs/openapi.json`, release 2214's ids
-(`conn-gateway-api/tests/release-2214.txt`), operations.txt and inventory.json. See callers.md.
+(`conn-hub-api/tests/release-2214.txt`), operations.txt and inventory.json. See callers.md.
 Standard library only, safe under `python3 -I`.
 """
 
@@ -40,8 +40,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DATA = Path("contracts/gateway-inventory/callers.json")
 OPENAPI = Path("docs/openapi.json")
-OPERATIONS = Path("conn/apps/server/crates/conn-gateway-api/operations.txt")
-HISTORICAL = Path("conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt")
+OPERATIONS = Path("conn/apps/server/crates/conn-hub-api/operations.txt")
+HISTORICAL = Path("conn/apps/server/crates/conn-hub-api/tests/release-2214.txt")
 INVENTORY = Path("contracts/gateway-inventory/inventory.json")
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

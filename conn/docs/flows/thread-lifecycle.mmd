@@ -28,6 +28,10 @@ sequenceDiagram
   %%> Request:
   %%> - Carries user prompt, uploaded attachment IDs, model selection (`providerInstanceId`, `model`, `options`), and interaction/runtime modes
   %%> - If the thread is already running a turn, `conn_thread_send` or composer actions choose between `steer`, `queue`, or `restart`
+  %%> Settled threads:
+  %%> - A person's message is accepted and the thread stays settled
+  %%> - Every other message is refused in the same write: scheduled tasks, notifications, delegated results, usage-limit and restart continuations, and any agent or system send, `conn_thread_send` included
+  %%> - The refusal starts no run and is not retried or replayed after an unsettle. A scheduled run records it as its error; provider continuations and delegated wakes are dropped
   Server->>Engine: Commit run<br/>runs · messages
   %%> What it does:
   %%> - Writes the new run row and user message item inside one SQLite transaction
@@ -51,6 +55,7 @@ sequenceDiagram
     Provider-->>Engine: Complete turn<br/>completed · failed · interrupted
     %%> Result:
     %%> - Records `executedModel`, terminal run status, and triggers parent wake-up if this thread is a delegated sub-agent
+    %%> - A settled parent is not woken: the child's result is recorded on its task, and children that still run keep running
     %%> - If queued turns exist in `conn-engine`, the next queued run starts automatically
     %%> - A run that ends on a settled thread closes all of the thread's provider sessions, so nothing that turn started survives. The next message starts or resumes a session
   end

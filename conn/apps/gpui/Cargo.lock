@@ -1482,7 +1482,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "conn-gateway-api"
+name = "conn-hub-api"
 version = "0.7.2"
 dependencies = [
  "orbit-hub-shared-operations",
@@ -1534,7 +1534,7 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "conn-contract",
- "conn-gateway-api",
+ "conn-hub-api",
  "futures",
  "indexmap",
  "log",

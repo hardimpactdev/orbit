@@ -45,7 +45,7 @@ class CargoWorkspace:
 # Orbit's root workspace is planned by plan.py; it has no path edge to or from Conn
 # (test_surfaces checks that against the real graphs).
 CONN_WORKSPACES = (
-    CargoWorkspace("conn-gateway-api", "conn/apps/server/crates/conn-gateway-api"),
+    CargoWorkspace("conn-gateway-api", "conn/apps/server/crates/conn-hub-api"),
     CargoWorkspace("conn-decode-check", "conn/apps/server/fixtures/decode-check"),
     CargoWorkspace("conn-server", "conn/apps/server"),
     CargoWorkspace("conn-desktop", "conn/apps/gpui"),
@@ -126,7 +126,7 @@ CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contract
 # writes them into docs/openapi.json. A change to either
 # can change what the document must hold, so it runs every check of the document's consumers, not
 # only their Cargo users: the Gateway API contract (step 0 exports twice and compares, then the
-# served bytes and their digest header, Orbit's fixture answers and conn-gateway-api regenerated, and the
+# served bytes and their digest header, Orbit's fixture answers and conn-hub-api regenerated, and the
 # exporter's check-shape.sh) and the TypeScript bridge's check. The exporter is in no product's
 # Cargo graph, so it builds and releases nothing else.
 DOCUMENT_SOURCES = ("contracts/hub-shared-operations/", "contracts/hub-operations/", "contracts/hub-openapi/")
@@ -136,13 +136,13 @@ NON_LIBRARY_TARGETS = {"tests", "benches", "examples"}
 # Files outside contracts/typescript/ that its check reads: the document it exports from (step 1
 # checks the export is current) and the shared fixture its runtime tests decode.
 TYPESCRIPT_INPUTS = ("docs/openapi.json", "contracts/conn-session.json")
-# conn-gateway-api is standalone, and conn-orbit and conn-server use its library by path (no
+# conn-hub-api is standalone, and conn-orbit and conn-server use its library by path (no
 # `gen`). Nothing pins the whole document's sha256, so a docs/openapi.json-only edit never changes
 # library source (`src/types.rs`, `src/ops.rs`): when a consumed operation changes, its regenerated
-# src/ is in the same diff. The document alone selects conn-gateway-api's own contract checks
+# src/ is in the same diff. The document alone selects conn-hub-api's own contract checks
 # (`conn-checks / api`) without fanning out to GPUI, iOS, or Conn Server. Any change to `src/`,
 # `operations.txt`, `Cargo.toml`, etc. still seeds dependents.
-GATEWAY_API = "conn/apps/server/crates/conn-gateway-api"
+GATEWAY_API = "conn/apps/server/crates/conn-hub-api"
 GATEWAY_API_DOCUMENT = "docs/openapi.json"
 # Swift-only and Python-script-only paths under conn/apps/ios/ that never require rebuilding
 # conn-ffi Rust bindings or the iOS XCFramework (swiftc typechecks against ConnCore/Generated).
@@ -172,8 +172,8 @@ CALLER_ROOTS = ("conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "con
 INVENTORY_INPUTS = (
     "docs/openapi.json", "crates/*/src/**", "contracts/hub-shared-operations/src/**",
     "contracts/hub-operations/src/**", "contracts/*.json", "contracts/hub-shared-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
-    "conn/apps/server/crates/conn-gateway-api/operations.txt",
-    "conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt",
+    "conn/apps/server/crates/conn-hub-api/operations.txt",
+    "conn/apps/server/crates/conn-hub-api/tests/release-2214.txt",
     "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS,
 )
 # The files the caller scan opens below its roots (callers.py SUFFIXES and SKIP_DIRS; monorepo/test_check.py
@@ -185,17 +185,17 @@ _CALLER_ROOTS: dict[Path, tuple[str, ...]] = {}
 # in a `.rs` file below one of their src/ or tests/ folders, so a new or edited file there can define a
 # name twice and its check runs.
 GATE_CRATES = ("crates/hub", "crates/hub-core", "contracts/hub-shared-operations",
-               "conn/crates/conn-orbit", "conn/apps/server/crates/conn-gateway-api")
+               "conn/crates/conn-orbit", "conn/apps/server/crates/conn-hub-api")
 # The files that define the tests and source anchors contracts/check-gateway-api.sh and
 # check-gateway-negative.sh run by name: `tools/ci-plan/gate_names.py files` for this tree, which its
 # check compares with this list. Committed, so a change that renames or removes a name in one of them
 # selects that check by its path alone.
 GATE_TEST_FILES = (
     "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs",
-    "conn/apps/server/crates/conn-gateway-api/src/held_session.rs",
-    "conn/apps/server/crates/conn-gateway-api/tests/contract.rs",
-    "conn/apps/server/crates/conn-gateway-api/tests/held_session.rs",
-    "conn/apps/server/crates/conn-gateway-api/tests/pin.rs",
+    "conn/apps/server/crates/conn-hub-api/src/held_session.rs",
+    "conn/apps/server/crates/conn-hub-api/tests/contract.rs",
+    "conn/apps/server/crates/conn-hub-api/tests/held_session.rs",
+    "conn/apps/server/crates/conn-hub-api/tests/pin.rs",
     "conn/crates/conn-orbit/src/fleet.rs",
     "conn/crates/conn-orbit/src/gateway.rs",
     "conn/crates/conn-orbit/src/held_session/tests.rs",
@@ -866,7 +866,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             if api_input:
                 result.gateway_api = True
                 if path == GATEWAY_API_DOCUMENT:
-                    # A document-only edit checks conn-gateway-api's own generation & contract tests
+                    # A document-only edit checks conn-hub-api's own generation & contract tests
                     # without fanning out to GPUI/iOS/Server unless generated src/ also changes.
                     own.add(GATEWAY_API)
                     surfaced.append(path)

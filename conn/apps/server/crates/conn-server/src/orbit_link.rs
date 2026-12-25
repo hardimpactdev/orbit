@@ -16,7 +16,7 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use conn_gateway_api::held_session::{
+use conn_hub_api::held_session::{
     self, HeldSessionFlow, HoldError, HoldTarget, Mismatch, Stage, Step,
 };
 use conn_source_control::Secret;
@@ -286,7 +286,7 @@ impl Gateway {
     }
 
     /// This Node's held session on `environment_id`, read by the shared held-session policy
-    /// (`conn_gateway_api::held_session`). This is only its transport: each request is bounded
+    /// (`conn_hub_api::held_session`). This is only its transport: each request is bounded
     /// by the time the policy gives it, each wait sleeps on the tokio clock, and the status goes
     /// to the policy as the Gateway sent it. The whole read ends within `limit`, at most
     /// [`held_session::MAX_DEADLINE`]. Dropping the future cancels the request or wait in
@@ -2142,7 +2142,7 @@ mod tests {
 
     // ---- The held-session read on the shared policy, on a paused clock ----
 
-    use conn_gateway_api::held_session::{Malformed, OperationId};
+    use conn_hub_api::held_session::{Malformed, OperationId};
 
     const HOLD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
     const OTHER_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6b";

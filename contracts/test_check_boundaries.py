@@ -77,7 +77,7 @@ class Boundaries(unittest.TestCase):
                            [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
         gateway = package("orbit-hub", "crates/hub/Cargo.toml",
                           [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
-        api = package("conn-gateway-api", "conn/apps/server/crates/conn-gateway-api/Cargo.toml",
+        api = package("conn-hub-api", "conn/apps/server/crates/conn-hub-api/Cargo.toml",
                       [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
         self.assertEqual(self.check(exporter, gateway, api), [])
 

@@ -47,6 +47,9 @@ pub async fn inventory(node: &str) -> db::Result<managed::Inventory> {
             package: t.package,
             display_name: t.display_name,
             pinned: t.pinned,
+            installed_version: t.installed_version,
+            status: Some(t.status),
+            failed_operation: t.failed_operation,
         })
         .collect();
 
@@ -71,4 +74,56 @@ pub async fn inventory(node: &str) -> db::Result<managed::Inventory> {
     }
 
     Ok(managed::Inventory { tools, processes })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::db::tools as tdb;
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn inventory_carries_orbit_app_install_state() {
+        let now = Utc::now();
+        db::insert_node("mac-apps", "10.44.0.23", &[], now)
+            .await
+            .unwrap();
+        let commit = "1111111111111111111111111111111111111111";
+        let mut ids = Vec::new();
+        for package in ["orbit-agent", "installed", "failed", "removing", "unowned"] {
+            let tool = tdb::ensure_orbit_app_enrolled("mac-apps", package, None, now)
+                .await
+                .unwrap();
+            ids.push(tool.id);
+        }
+        tdb::mark_orbit_app_installed(ids[1], commit, None, false, now)
+            .await
+            .unwrap();
+        tdb::mark_orbit_app_failed(ids[2], commit, "install", "test.failed", now)
+            .await
+            .unwrap();
+        tdb::set_status(ids[3], "removing", now).await.unwrap();
+        tdb::relinquish(ids[4]).await.unwrap();
+
+        let tool =
+            |id, package: &str, version: Option<&str>, status: &str, failed: Option<&str>| {
+                managed::Tool {
+                    id,
+                    manager: "orbit".into(),
+                    package: package.into(),
+                    installed_version: version.map(str::to_owned),
+                    status: Some(status.into()),
+                    failed_operation: failed.map(str::to_owned),
+                    ..Default::default()
+                }
+            };
+        assert_eq!(
+            inventory("mac-apps").await.unwrap().tools,
+            [
+                tool(ids[1], "installed", Some(commit), "installed", None),
+                tool(ids[2], "failed", None, "failed", Some("install")),
+            ]
+        );
+    }
 }

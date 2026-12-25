@@ -9,11 +9,11 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use conn_gateway_api::held_session::{
+use conn_hub_api::held_session::{
     AccessToken, ErrorCode, HeldSession, HeldSessionFlow, HoldError, HoldTarget, Malformed,
     Mismatch, OperationId, PENDING_INTERVAL, Stage, Step,
 };
-use conn_gateway_api::{AuthKind, Method};
+use conn_hub_api::{AuthKind, Method};
 use orbit_hub_shared_operations::{conn_environment_session as session, operation_show as show};
 use serde_json::{Value, json};
 

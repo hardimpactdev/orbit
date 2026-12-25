@@ -156,18 +156,18 @@ impl GatewayRequest {
     }
 }
 
-/// The request for an operation defined in Rust (`conn_gateway_api::contract`): its method, and
+/// The request for an operation defined in Rust (`conn_hub_api::contract`): its method, and
 /// its path with `values` filled in, below `/api/v1/conn` or, for any other `/api/v1` path, at
 /// the root. No body, query, header or timeout: the caller adds what it sends. The allowlist still
 /// decides whether it goes out; a definition whose path falls outside it is refused here.
 pub(crate) fn contract_request(
-    operation: &conn_gateway_api::contract::Operation,
+    operation: &conn_hub_api::contract::Operation,
     values: &[&str],
 ) -> Result<GatewayRequest, GatewayError> {
-    use conn_gateway_api::Method;
+    use conn_hub_api::Method;
     let full =
-        conn_gateway_api::contract::path(operation, values).ok_or(GatewayError::PathNotAllowed)?;
-    let method = match conn_gateway_api::contract::method(operation) {
+        conn_hub_api::contract::path(operation, values).ok_or(GatewayError::PathNotAllowed)?;
+    let method = match conn_hub_api::contract::method(operation) {
         Method::Get => GatewayMethod::Get,
         Method::Post => GatewayMethod::Post,
         Method::Put => GatewayMethod::Put,
@@ -670,7 +670,7 @@ fn segments(path: &str) -> Option<Vec<&str>> {
 fn is_task_insights_query(query: &BTreeMap<String, String>) -> bool {
     query.iter().all(|(key, value)| match key.as_str() {
         "period" => value
-            .parse::<conn_gateway_api::types::TaskInsightsPeriod>()
+            .parse::<conn_hub_api::types::TaskInsightsPeriod>()
             .is_ok(),
         "project_id" => is_orbit_id(value),
         _ => false,
@@ -1584,7 +1584,7 @@ mod tests {
 
     #[test]
     fn contract_requests_follow_their_rust_definitions() {
-        use conn_gateway_api::contract::{conn_environment_session, conn_me, instance_wake};
+        use conn_hub_api::contract::{conn_environment_session, conn_me, instance_wake};
         let wake = contract_request(&instance_wake::OPERATION, &["42"]).expect("wake");
         assert_eq!(wake, GatewayRequest::post("/instances/42/wake").at_root());
         assert_eq!(

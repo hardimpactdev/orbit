@@ -921,7 +921,7 @@ impl OrbitProfileClient {
 
     /// `GET /conn/me`, sent and read with its Rust definition (`conn_me`).
     pub async fn me(&self) -> ProfileResult<OrbitNode> {
-        use conn_gateway_api::contract::{Reply, conn_me};
+        use conn_hub_api::contract::{Reply, conn_me};
         let request = contract_request(&conn_me::OPERATION, &[])
             .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
         let path = request.path.clone();
@@ -1210,7 +1210,7 @@ fn decode_node(value: &Value, path: &str) -> ProfileResult<OrbitNode> {
 
 /// The node `GET /conn/me`'s definition decoded, with the identity fields an older Gateway sent
 /// beside it (`legacy` is the answer's `data`).
-fn node_from_conn_me(me: conn_gateway_api::contract::ConnMe, legacy: &Value) -> OrbitNode {
+fn node_from_conn_me(me: conn_hub_api::contract::ConnMe, legacy: &Value) -> OrbitNode {
     let profile = me.profile.map(|p| OrbitProfile {
         id: p.id,
         name: p.name,

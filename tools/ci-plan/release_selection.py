@@ -231,7 +231,7 @@ PACKAGE_NONE = (
     ((f"{GPUI}/crates/conn-panel-browser/run-overlay-browser-tests.sh",), "overlay browser test runner"),
     ((f"{SERVER}/crates/conn-contract/generated/report.json",), "generator report bump-report.mjs reads"),
     ((f"{SERVER}/crates/conn-mcp/tools.implemented",), "tool list a conn-mcp test checks"),
-    ((f"{SERVER}/crates/conn-gateway-api/operations.txt",),
+    ((f"{SERVER}/crates/conn-hub-api/operations.txt",),
      "input of the gen binary (behind its feature); the generated src/ is checked in"),
 )
 

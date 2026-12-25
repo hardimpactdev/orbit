@@ -82,7 +82,7 @@ private func offlineClient() -> AgentClient {
 @Test func conflictsRequireTheSamePackageAndDistinctManagersAcrossAllTools() {
     func tool(_ kind: String, _ package: String?, outdated: Bool = true) -> ToolItem {
         ToolItem(name: "example", kind: kind, package: package, current: "1", latest: outdated ? "2" : "1",
-                 outdated: outdated, needsQuit: false)
+                 outdated: outdated, needsQuit: false, status: nil, failedOperation: nil)
     }
 
     let state = OrbitState(sync: false)
@@ -96,5 +96,12 @@ private func offlineClient() -> AgentClient {
     #expect(state.conflictingToolIDs.contains(bun.id))
 
     state.tools = [bun, bun, tool("vp", "@other/example")]
+    #expect(state.conflictingToolIDs.isEmpty)
+
+    // An Orbit app offers no update and does not conflict with a package of the same name.
+    let orbit = tool("orbit", "example")
+    state.tools = [bun, orbit]
+    #expect(state.outdatedTools == [bun])
+    #expect(state.installedTools == [orbit])
     #expect(state.conflictingToolIDs.isEmpty)
 }

@@ -575,7 +575,7 @@ class ScenarioTests(unittest.TestCase):
     def test_a_standalone_workspace_lockfile_is_compared_not_dropped(self):
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True,
                               check=True).stdout.strip()
-        lock = "conn/apps/server/crates/conn-gateway-api/Cargo.lock"
+        lock = "conn/apps/server/crates/conn-hub-api/Cargo.lock"
         self.assertSelects(select(lock, base=head), set())  # no product resolves from this lockfile
 
     def test_every_tracked_package_file_outside_the_targets_is_placed(self):

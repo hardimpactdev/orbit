@@ -11,7 +11,7 @@ Paths here start in `conn/apps/server/`. This workspace has its own lockfile and
 - Orbit reads `/api/orbit/*` from other crates: check `crates/proto/src/conn.rs`, `crates/agent/src/conn_relay/` and `crates/ext-tasks/src/teardown.rs` at the repository root when those answers change.
 - Steer fallback commits use separate admission and execution locks; keep the commit callback independent of Tokio and provider state (SQLite interrupt alone is not a commit fence).
 - A dependency costs binary size and memory. State both when you add one.
-- Generated files: `crates/conn-gateway-api/src/{types,ops}.rs` regenerate from Orbit's `docs/openapi.json` via `dev/regenerate-gateway-api-pins.sh` at the repo root. Conn maintains [Frozen files](README.md#frozen-files) by hand (`crates/conn-contract/src/generated.rs` is hand-owned; update `methods.json` and `sampled.jsonl` with new methods).
+- Generated files: `crates/conn-hub-api/src/{types,ops}.rs` regenerate from Orbit's `docs/openapi.json` via `dev/regenerate-gateway-api-pins.sh` at the repo root. Conn maintains [Frozen files](README.md#frozen-files) by hand (`crates/conn-contract/src/generated.rs` is hand-owned; update `methods.json` and `sampled.jsonl` with new methods).
 
 ## Providers
 

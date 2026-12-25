@@ -907,7 +907,10 @@ pub(crate) fn delegated_task_will_wake(tx: &Tx<'_>, tid: &str) -> StoreResult<bo
     let Some(thread) = tx.thread(tid)? else {
         return Ok(false);
     };
-    if !thread["archivedAt"].is_null() || !thread["deletedAt"].is_null() {
+    if !thread["archivedAt"].is_null()
+        || !thread["deletedAt"].is_null()
+        || crate::is_settled(&thread)
+    {
         return Ok(false);
     }
     for task in tx.entities(tid, "subagents")? {
@@ -939,7 +942,8 @@ pub(crate) fn delegated_task_will_wake(tx: &Tx<'_>, tid: &str) -> StoreResult<bo
 
 /// Wakes `thread_id` with one message naming every finished task still `pending`. A task
 /// with `settled_only` waits while the thread has an active run, unless `settled` says the
-/// run just ended.
+/// run just ended. A settled thread is not woken: its results stay on their tasks, which owe no
+/// wake any more, so nothing replays after an unsettle or holds the thread's own task open.
 fn deliver(tx: &mut Tx<'_>, thread_id: &str, settled: bool) -> StoreResult<Vec<Effect>> {
     let busy = !settled && active_run(tx, thread_id)?.is_some();
     let due: Vec<Value> = tx
@@ -953,12 +957,24 @@ fn deliver(tx: &mut Tx<'_>, thread_id: &str, settled: bool) -> StoreResult<Vec<E
         })
         .filter(|row| !busy || row["completionWake"] == "always")
         .collect();
-    if due.is_empty()
-        || tx
-            .thread(thread_id)?
-            .is_none_or(|t| !t["archivedAt"].is_null())
-    {
+    if due.is_empty() {
         return Ok(vec![]);
+    }
+    let Some(thread) = tx.thread(thread_id)?.filter(|t| t["archivedAt"].is_null()) else {
+        return Ok(vec![]);
+    };
+    if crate::is_settled(&thread) {
+        for mut row in due {
+            row["completionDelivery"] = json!({"state": "disposed", "observedByRunId": null});
+            let run = row["runId"].as_str().map(str::to_owned);
+            tx.append(
+                Draft::new(thread_id, "subagent.updated", row)
+                    .run(run.as_deref())
+                    .payload_instance(),
+            )?;
+        }
+        // No wake run will end here and publish the thread's own task, so it settles now.
+        return finalize_tasks(tx, thread_id);
     }
     // `Orchestrator.ts:15627`: the queue starts first, so a wake waits behind older work; a
     // thread still idle (its queue held or empty) takes the wake at once.
@@ -1271,9 +1287,9 @@ fn wake_for_question(
     let key = format!("{parent_id}:{request_id}");
     let message_id = format!("message:{QUESTION_WAKE}:{key}");
     if tx.entity(parent_id, "messages", &message_id)?.is_some()
-        || tx
-            .thread(parent_id)?
-            .is_none_or(|t| !t["archivedAt"].is_null() || !t["deletedAt"].is_null())
+        || tx.thread(parent_id)?.is_none_or(|t| {
+            !t["archivedAt"].is_null() || !t["deletedAt"].is_null() || crate::is_settled(&t)
+        })
     {
         return Ok(vec![]);
     }
@@ -1480,9 +1496,9 @@ fn wake_for_remote_request(
     let task_id = task["id"].as_str().unwrap_or_default();
     let message_id = remote_request_message_id(parent_id, task_id, request);
     if tx.entity(parent_id, "messages", &message_id)?.is_some()
-        || tx
-            .thread(parent_id)?
-            .is_none_or(|t| !t["archivedAt"].is_null() || !t["deletedAt"].is_null())
+        || tx.thread(parent_id)?.is_none_or(|t| {
+            !t["archivedAt"].is_null() || !t["deletedAt"].is_null() || crate::is_settled(&t)
+        })
     {
         return Ok(vec![]);
     }

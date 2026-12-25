@@ -449,11 +449,21 @@ struct FlyoutView: View {
                 ForEach(Array(state.installedTools.enumerated()), id: \.element.id) { idx, tool in
                     if idx > 0 { hairline }
                     rowItem(
-                        leading: { ToolIconTile(name: tool.name, kind: tool.kind) },
+                        leading: { ToolIconTile(name: tool.name, kind: tool.kind, installed: !tool.current.isEmpty) },
                         title: tool.name,
-                        detail: "\(tool.kindLabel) · \(tool.current)"
+                        detail: tool.installedDetail
                     ) {
-                        EmptyView()
+                        if let failure = tool.failure {
+                            HStack(spacing: 4) {
+                                KitIconImage(.warning, size: 12)
+                                    .foregroundStyle(Color.orbitWarning)
+                                Text("Failed")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Color.orbitPrimary)
+                            }
+                            .fixedSize()
+                            .help(failure)
+                        }
                     }
                 }
             }

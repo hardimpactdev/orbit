@@ -131,7 +131,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(ops["conn-me"]["producer"], {"crate": "ext-conn", "source": "crates/ext-conn/src/lib.rs:2",
                                                       "kind": "extension", "extension": "conn"})
         self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
-        self.assertEqual(ops["conn-me"]["contract"]["consumers"], ["conn-gateway-api:contract"])
+        self.assertEqual(ops["conn-me"]["contract"]["consumers"], ["conn-hub-api:contract"])
         self.assertEqual(ops["conn-me"]["evidence"]["fixtures"], ["contracts/conn-me.json"])
         self.assertEqual(ops["node-destroy"]["producer"]["source"], "crates/hub-nodes/src/api/nodes.rs:3")
         self.assertEqual(ops["server-show"]["registered_path"], "/api/v1/servers/{server}")
@@ -250,7 +250,7 @@ class Inventory(unittest.TestCase):
             "unsupported but served: old-unused": lambda t: t.document["paths"].update(
                 {"/api/v1/old": {"get": {"operationId": "old-unused"}}}),
             "contract but not served: conn-me": lambda t: t.document["paths"].pop("/api/v1/conn/me"),
-            "operations.txt and conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt differ on pad-00":
+            "operations.txt and conn/apps/server/crates/conn-hub-api/tests/release-2214.txt differ on pad-00":
                 lambda t: t.history.remove("pad-00"),
             "operations.txt lists old-gap twice": lambda t: setattr(
                 t, "operations_txt", t.operations_txt + "unsupported old-gap # GAP: again\n"),
@@ -459,7 +459,7 @@ class RealTree(unittest.TestCase):
         for o in inventory["operations"]:
             if o["contract"]["owner"] == "orbit:hub-operations":
                 self.assertNotIn(o["id"], shared, o["id"])
-                self.assertNotIn("conn-gateway-api:contract", o["contract"]["consumers"], o["id"])
+                self.assertNotIn("conn-hub-api:contract", o["contract"]["consumers"], o["id"])
         # Release 2214 is a frozen fixture of 46 historical ids.
         self.assertEqual(c["historical"], 46)
         # Every documented operation is exercised by a Swamp proof.

@@ -3569,6 +3569,7 @@ impl Inner {
 
     /// `continuation.requested`: a queued agent message whose run starts the provider's
     /// continuation turn (`ProviderContinuationService`), so it runs after any active run.
+    /// A settled thread takes none: the request is dropped, not kept for later.
     async fn request_continuation(
         self: &Arc<Self>,
         thread_id: &str,
@@ -3576,6 +3577,12 @@ impl Inner {
         notification: Option<Value>,
         delivery: Option<String>,
     ) {
+        let id = thread_id.to_owned();
+        match self.read(move |store| store.thread(&id)).await {
+            Ok(Some(thread)) if crate::is_settled(&thread) => return,
+            // The dispatch below decides, and reports what is wrong.
+            _ => {}
+        }
         // Only buffered wakes come from the provider; a wake whose text is the whole message
         // (`delivery: "message_text"`, Codex) is the server's.
         let creation_source = if delivery.as_deref() == Some("message_text") {

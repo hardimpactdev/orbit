@@ -7,7 +7,7 @@
                                     # on a Mac only local steps, MAC_TASK_CHECK_GROUPS and _STEPS)
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
-    python3 monorepo/check.py api-drift [--catalogue F]   # conn-gateway-api's operations and pin against Orbit's
+    python3 monorepo/check.py api-drift [--catalogue F]   # conn-hub-api's operations and pin against Orbit's
                                               # docs/openapi.json, then the Gateway inventory's counts (F: the router export)
     python3 monorepo/check.py prose P...      # links in exempt standalone prose (what a prose-only change runs)
     python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
@@ -902,13 +902,13 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
             for step in steps:
                 if step.group in ("conn-core", "conn-server", "conn-ios") and not step.needs:
                     step.deferred = DEFERRED_REASON
-        manifest = ["--manifest-path", "crates/conn-gateway-api/Cargo.toml"]
+        manifest = ["--manifest-path", "crates/conn-hub-api/Cargo.toml"]
         steps += [
             Step("conn-gateway-api", "generated client current", "conn/apps/server",
                  ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"],
                  conn_cargo_env()),
             Step("conn-gateway-api", "test", "conn/apps/server",
-                 ["cargo", "test", "--locked", *manifest, "-p", "conn-gateway-api"],
+                 ["cargo", "test", "--locked", *manifest, "-p", "conn-hub-api"],
                  conn_cargo_env(), deferred=DEFERRED_REASON),
         ]
 
@@ -1125,13 +1125,13 @@ def load_inventory_module():
 
 
 def cmd_api_drift(catalogue: Path | None = None) -> int:
-    """conn-gateway-api's operation list against the document Orbit's Gateway serves, docs/openapi.json.
+    """conn-hub-api's operation list against the document Orbit's Gateway serves, docs/openapi.json.
 
     Generated and `contract` ids must be served, and `unsupported` ids must not be. Nothing pins the
     whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/hub-shared-operations (the Gateway answers
     from it and the exporter writes it into the document), so its definition must name that id. contracts/check-gateway-api.sh proves the same
     from the served bytes; the generator checks each contract's method and path."""
-    api = ROOT / "conn/apps/server/crates/conn-gateway-api"
+    api = ROOT / "conn/apps/server/crates/conn-hub-api"
     document = ROOT / "docs/openapi.json"
     raw = document.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()

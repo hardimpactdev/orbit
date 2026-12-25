@@ -558,10 +558,10 @@ pub fn send_refusal(thread: &Value) -> Option<String> {
     })
 }
 
-/// Whether the thread is settled. `thread` is a thread row or a projection's `thread`. A settled
-/// thread takes no pull request watch and no enabled scheduled task.
+/// Settled: the user is done with the thread, so only the user starts work in it, and no
+/// scheduled task bound to it is enabled. `thread` is a thread row or a projection's `thread`.
 pub fn is_settled(thread: &Value) -> bool {
-    thread["settledOverride"] == "settled" || !thread["settledAt"].is_null()
+    thread["settledOverride"] == "settled"
 }
 
 /// A live stream for one client subscription.

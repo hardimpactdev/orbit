@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use conn_gateway_api::contract::device_relay::{self, DeviceScope};
+use conn_hub_api::contract::device_relay::{self, DeviceScope};
 
 use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway, contract_request};
 use super::held_session::{HeldSessionError, HeldSessionRequest, read_held_session};
@@ -973,7 +973,7 @@ impl OrbitFleetClient {
         &self,
         instance: i64,
     ) -> Result<RemoteControlGrant, RemoteControlError> {
-        use conn_gateway_api::{GatewayOperation, ops::RemoteControlToken};
+        use conn_hub_api::{GatewayOperation, ops::RemoteControlToken};
         let request =
             GatewayRequest::post(format!("/instances/{instance}/remote-control/token")).at_root();
         self.request_remote_control(request, |status, body| {
@@ -989,7 +989,7 @@ impl OrbitFleetClient {
         &self,
         node: &str,
     ) -> Result<RemoteControlGrant, RemoteControlError> {
-        use conn_gateway_api::{GatewayOperation, ops::RemoteControlNodeToken};
+        use conn_hub_api::{GatewayOperation, ops::RemoteControlNodeToken};
         if !super::gateway::is_node_name(node) {
             return Err(RemoteControlError::Unavailable);
         }
@@ -1009,7 +1009,7 @@ impl OrbitFleetClient {
         node: &str,
         access: DeviceAccess,
     ) -> Result<DeviceGrant, DeviceGrantError> {
-        use conn_gateway_api::{GatewayOperation, ops::DevicesNodeToken};
+        use conn_hub_api::{GatewayOperation, ops::DevicesNodeToken};
         if !super::gateway::is_node_name(node) {
             return Err(DeviceGrantError::Unavailable);
         }
@@ -1081,7 +1081,7 @@ impl OrbitFleetClient {
     async fn request_remote_control(
         &self,
         request: GatewayRequest,
-        decode: impl FnOnce(u16, &[u8]) -> Option<conn_gateway_api::types::RemoteControlToken>,
+        decode: impl FnOnce(u16, &[u8]) -> Option<conn_hub_api::types::RemoteControlToken>,
     ) -> Result<RemoteControlGrant, RemoteControlError> {
         let reply = self
             .transport
@@ -1163,7 +1163,7 @@ impl OrbitFleetClient {
         &self,
         instance_id: i64,
     ) -> ProfileResult<super::thread_start::OrbitOperation> {
-        use conn_gateway_api::contract::{Reply, instance_wake};
+        use conn_hub_api::contract::{Reply, instance_wake};
         let request = contract_request(&instance_wake::OPERATION, &[&instance_id.to_string()])
             .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
         let path = request.path.clone();
@@ -2738,7 +2738,7 @@ mod tests {
     /// with the `instance_wake` definition, one request each.
     #[tokio::test]
     async fn wake_reads_the_shared_instance_wake_answers() {
-        use conn_gateway_api::contract::{Reply, instance_wake};
+        use conn_hub_api::contract::{Reply, instance_wake};
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../contracts/hub-shared-operations/tests/instance-wake.json"
         ))
