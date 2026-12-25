@@ -115,6 +115,10 @@ CI must pass on **that same SHA**. Every check run must finish with `success`, `
 
 Orbit sends the reviewed SHA to the base branch’s merge queue. Only when the default branch has no queue and GitHub confirms the head is mergeable can Orbit squash-merge it directly. A queue error stops admission. With `auto_merge` off, a person merges.
 
+The same rule covers a pull request that no task published, if it targets the default branch from a branch in the same repository. It must be open and ready, with no queue hold and green CI on its head. Its author must be the trusted account (GitHub ID 18613261), or the Orbit GitHub App with a trusted reviewer's approval of that exact head. Orbit queues it, or squash-merges it directly when the default branch has no queue and GitHub confirms the head is mergeable.
+
+If GitHub refuses a direct merge, Orbit does not try that head again until you push a new commit or reopen the pull request.
+
 Set `auto_merge` and `maintenance` (for dependency maintenance rounds) per Project with [`project:update`](/api/project/update).
 
 <div className="flow-at" data-chart="task/publish-and-merge"></div>

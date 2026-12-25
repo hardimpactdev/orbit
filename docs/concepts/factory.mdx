@@ -5,7 +5,7 @@ description: "Gateway extension for the auto_merge policy, dependency scanning, 
 
 **Factory** (`factory`) is an Orbit [extension](/concepts/extensions) (depending on [`tasks`](/concepts/tasks) and [`ai-router`](/concepts/ai-router)) that closes the autonomous delivery loop on top of Tasks.
 
-With Factory's `auto_merge` policy on, Hub queues a task pull request once CI passes on the approved head. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, Hub squash-merges that head directly.
+With Factory's `auto_merge` policy on, Hub queues a task pull request once CI passes on the approved head. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, Hub squash-merges that head directly. The same applies to eligible pull requests opened outside tasks.
 
 Tasks responds to red CI, trusted feedback and merge conflicts whether or not Factory is on. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
 
@@ -17,17 +17,17 @@ Factory is being folded into [Tasks](/concepts/tasks). Tasks already owns the re
 
 Configure autonomy per Project via extension-owned Project settings on [`project:update`](/api/project/update):
 
-- **`auto_merge`:** Enables webhook-driven merging of Orbit-authored task pull requests once required checks pass.
+- **`auto_merge`:** Enables webhook-driven merging of task pull requests, and of trusted pull requests opened outside tasks, once required checks pass.
 - **`maintenance`:** Enables periodic dependency scanning and automated maintenance rounds.
 
 ## Webhook-driven auto-merge and authorship guard
 
-Both paths require an open, ready pull request that passes the [task review and CI checks](/concepts/tasks#while-the-pull-request-is-open) on its current commit. Hub always uses the queue when the base branch has one. Without a queue, Hub can merge only into the Project's default branch and only after GitHub confirms the pull request is mergeable. GitHub still enforces branch protection.
+Queueing and direct merging both require an open, ready pull request that passes the [review and CI checks](/concepts/tasks#merge-admission) on its current commit. Hub always uses the queue when the base branch has one. Without a queue, Hub can merge only into the Project's default branch and only after GitHub confirms the pull request is mergeable. GitHub still enforces branch protection.
 
-If [`task:show`](/api/task/show) reports `tasks.pr_merge.direct_merge_refused`, Hub holds that head until you push a new commit or reopen the pull request. You can also merge it manually on GitHub.
+If GitHub refuses a direct merge, Hub holds that head until you push a new commit or reopen the pull request. You can also merge it manually on GitHub. For a task pull request, [`task:show`](/api/task/show) reports `tasks.pr_merge.direct_merge_refused`; for one opened outside tasks, Hub only logs the refusal.
 
-- **Webhook-driven:** Tasks reacts to GitHub webhook events and reads each open task pull request again every ten minutes in case a delivery was lost.
-- **Authorship guard:** Hub only queues or merges task pull requests opened by the Orbit GitHub App. A merged pull request completes its task (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)).
+- **Webhook-driven:** Tasks reacts to GitHub webhook events and reads open pull requests again every ten minutes in case a delivery was lost. With `auto_merge` on, that includes eligible pull requests opened outside tasks.
+- **Authorship guard:** Hub only queues or merges task pull requests opened by the Orbit GitHub App. A merged pull request completes its task (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)). Outside tasks, Hub accepts pull requests from the trusted account, or from the App once a trusted reviewer approves the exact head.
 - **Trusted feedback:** A `changes_requested` review or a `/fix` comment from an account on the repository's trusted list queues a repair on the task, withdraws its pull request from the merge queue, and wakes the task's Instance so its implementer can address the change. Orbit checks the new commit and requires a fresh independent review before updating the pull request.
 - **Merge conflicts:** When GitHub reports `mergeable: false` for a task pull request, the node fetches the pinned base commit and the task's implementer merges it in the task's Instance before a fresh reviewer reviews the result. Conflict rounds belong to Tasks and run with `auto_merge` off too (see [Resolve merge conflicts](/concepts/tasks#resolve-merge-conflicts)). The new head needs approval and green CI before Hub can queue or merge it.
 

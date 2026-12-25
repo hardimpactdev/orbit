@@ -260,9 +260,12 @@ sequenceDiagram
     %%> - opened by the Project's GitHub App: a trusted reviewer (`ORBIT_TASKS_GITHUB_REVIEWERS`, or 18613261) must have approved exactly its head as their latest deciding review, and no trusted reviewer's latest review requests changes
     %%> - a red commit status names no pull request: it concerns every open pull request at its head
     %%> - any other author is ignored without reading CI; otherwise the same merge queue eviction, manual dequeue, `mergeable` and green CI checks as a task's apply, and a queued pull request is left alone
-    %%> - without a queue on the base branch, Tasks logs a debug message and leaves the pull request alone
-    G->>GH: Queue the pull request<br/>expectedHeadOid · one at a time per pull request
+    %%> - without a queue on the default branch, GitHub must also report `mergeable: true`. While it reports `null`, nothing is recorded and the next event or tick checks again
+    G->>GH: Queue or squash-merge the checked head<br/>one at a time per pull request
     %%> What it does:
+    %%> - if the default branch has a queue, Tasks sends the checked head as `expectedHeadOid` and never merges directly
+    %%> - only if it has no queue, Tasks requests the same squash merge as for a task's pull request, with the checked head as `sha`
+    %%> - a 409, server error or network failure leaves no hold. For any other 4xx, Tasks holds that head (`tasks.pr_merge.direct_merge_refused`) and does not try again until a new head or a reopened pull request
     %%> - nothing is recorded on a task; a refusal is only logged
   else pull request closed without merging
     GH-)G: pull_request closed · not merged<br/>or the reconciliation tick reads it closed

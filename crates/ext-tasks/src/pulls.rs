@@ -949,8 +949,8 @@ fn conflicted(number: u64) -> Refusal {
     )
 }
 
-/// Standalone pull requests need a queue. A task enqueue can also lose its queue mid-mutation.
-pub(super) fn merge_queue_unavailable() -> Refusal {
+/// A task enqueue can lose its queue mid-mutation. The next read finds no queue and merges directly.
+fn merge_queue_unavailable() -> Refusal {
     Refusal::conflict(
         "tasks.pr_merge.merge_queue_unavailable",
         "GitHub's merge queue is not enabled for the pull request's base branch.",
