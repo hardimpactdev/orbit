@@ -94,11 +94,11 @@ fi
 # does not ignore is refused, so a run never leaves a build in `git status`.
 negative_targets
 conn_target="$negative_root/conn-root"
-api_target="$negative_root/conn-gateway-api"
-run_target="$negative_root/conn-gateway-api-gen"
+api_target="$negative_root/conn-hub-api"
+run_target="$negative_root/conn-hub-api-gen"
 export_target="$negative_root/contracts-export"
-for production in "$repo/target" "$repo/target/conn-root" "$repo/target/conn-gateway-api" "$repo/contracts/target" \
-  "${CONN_ROOT_TARGET:-}" "${CONN_GATEWAY_API_TARGET:-}" "${CONTRACTS_TARGET:-}"; do
+for production in "$repo/target" "$repo/target/conn-root" "$repo/target/conn-hub-api" "$repo/contracts/target" \
+  "${CONN_ROOT_TARGET:-}" "${CONN_HUB_API_TARGET:-}" "${CONTRACTS_TARGET:-}"; do
   for own in "$conn_target" "$api_target" "$run_target" "$export_target"; do
     [ "$own" != "$production" ] || fail "negative target $own is a production target"
   done

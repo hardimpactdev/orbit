@@ -166,7 +166,7 @@ make_ws() {
   printf '/target\n' >"$ws/contracts/.gitignore"
   echo 'pub fn f() {}' >"$ws/crates/app/src/lib.rs"
   echo notes >"$ws/notes.txt"
-  for d in target/gateway-negative target/conn-gateway-api target/conn-root target/release target/debug/deps \
+  for d in target/gateway-negative target/conn-hub-api target/conn-root target/release target/debug/deps \
            target/debug/incremental conn/apps/server/target/release conn/apps/server/target/debug/incremental \
            conn/apps/server/target/debug/deps contracts/target/debug/incremental; do
     mkdir -p "$ws/$d"
@@ -188,8 +188,8 @@ out=$(run_reclaim build); rc=$?
 check "reclaim still refuses when the floor stays unmet" "$rc" 11
 check "reclaim keeps the refusal message" "$(grep -c 'refusing build' <<<"$out")" 1
 check "reclaim names what it pruned" \
-  "$(grep -c 'pruned disposable build caches in .*target/gateway-negative, target/conn-gateway-api, target/conn-root, target/release' <<<"$out")" 1
-for d in target/gateway-negative target/conn-gateway-api target/conn-root target/release target/debug/incremental \
+  "$(grep -c 'pruned disposable build caches in .*target/gateway-negative, target/conn-hub-api, target/conn-root, target/release' <<<"$out")" 1
+for d in target/gateway-negative target/conn-hub-api target/conn-root target/release target/debug/incremental \
          conn/apps/server/target/release conn/apps/server/target/debug/incremental contracts/target/debug/incremental; do
   check "reclaim pruned $d" "$(exists "$d")" gone
 done
@@ -225,7 +225,7 @@ check "reclaim prunes beside CARGO_TARGET_DIR" "$(exists target/conn-root)" gone
 make_ws
 run_reclaim build --target-dir "$ws/target/conn-root" >/dev/null
 check "reclaim keeps --target-dir" "$(exists target/conn-root/artifact)" kept
-check "reclaim prunes beside --target-dir" "$(exists target/conn-gateway-api)" gone
+check "reclaim prunes beside --target-dir" "$(exists target/conn-hub-api)" gone
 make_ws
 run_reclaim build "--target-dir=$ws/target" >/dev/null
 check "reclaim keeps everything inside --target-dir=" "$(exists target/release)$(exists target/debug/incremental)" keptkept

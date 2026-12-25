@@ -602,7 +602,7 @@ test("verify-release: a replaced, unattested, extra or moved file fails", () => 
   NodeAssert.notEqual(truncated.status, 0);
 });
 
-// ---- the Linux Agent Station on builds-main ---------------------------------------------------
+// ---- the Linux Conn Server on builds-main ---------------------------------------------------
 
 const STATION = "c".repeat(40);
 const SN = R.stationNames(STATION);
@@ -682,7 +682,7 @@ function stationPair(options = {}, { sidecar } = {}) {
 }
 
 const checkStation = (out, extra = []) => cli(["check-station", out, "--sha", STATION, "--version", V, ...extra]);
-const VERIFY = NodePath.join(here, "station-verify.sh");
+const VERIFY = NodePath.join(here, "conn-server-verify.sh");
 const runsHere = process.platform === "linux" && process.arch === "x64";
 const verify = (out, extra = []) => NodeChildProcess.spawnSync("bash", [VERIFY, out, STATION, V, ...extra], {
   encoding: "utf8",
@@ -845,7 +845,7 @@ test("station: only the strict sidecar and exactly the pair are accepted", () =>
   NodeAssert.match(cli(["check-station", wrongVersion.out, "--sha", STATION, "--version", "9.9.9"]).stderr, /outside conn-server-9.9.9-linux-x64/);
 });
 
-test("station-verify.sh: runs the extracted executable and SDK host after the read-only checks", { skip: !runsHere && "needs Linux x86-64" }, () => {
+test("conn-server-verify.sh: runs the extracted executable and SDK host after the read-only checks", { skip: !runsHere && "needs Linux x86-64" }, () => {
   const { out, digest } = stationPair();
   const ok = verify(out, [digest]);
   NodeAssert.equal(ok.status, 0, `${ok.stdout}${ok.stderr}`);
@@ -870,7 +870,7 @@ test("station-verify.sh: runs the extracted executable and SDK host after the re
   NodeAssert.equal(verify(host.out).status, 1);
 });
 
-test("station-verify.sh: refuses to run downloads while a GitHub token is set", () => {
+test("conn-server-verify.sh: refuses to run downloads while a GitHub token is set", () => {
   const { out } = stationPair();
   const result = NodeChildProcess.spawnSync("bash", [VERIFY, out, STATION, V], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmp(), GITHUB_TOKEN: "x" } });
   NodeAssert.equal(result.status, 1);

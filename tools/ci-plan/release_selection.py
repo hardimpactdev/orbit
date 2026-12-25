@@ -5,8 +5,8 @@
 `select()` answers, for a list of changed paths, three separate things:
 
 - `current_releases`: what a main push would build and publish today: plan.py's Orbit binaries
-  (ci.yml), unchanged, and the Linux Agent Station when `station_linux` selects it
-  (station-linux.yml, while builds-main is on). Versioned Conn Server releases stay tag-gated
+  (ci.yml), unchanged, and the Linux Conn Server when `station_linux` selects it
+  (conn-server-linux.yml, while builds-main is on). Versioned Conn Server releases stay tag-gated
   (conn-server-release.yml) and Conn's clients have none.
 - `artifacts`: the dry-run target. Each shipped artifact (COMPONENTS) whose bytes the change can
   reach through its real build: today's planner for Orbit's binaries, the resolved Cargo graphs
@@ -88,10 +88,12 @@ def logical_artifact(name):
 
 
 STATION = (STATION_LINUX, STATION_DARWIN)
-LINUX_SERVER_WORKFLOWS = (".github/workflows/station-linux.yml", ".github/workflows/conn-server-linux.yml")
+LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
+LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"
+# The names a diff from a commit before the rename still carries.
 PACKAGING_ALIASES = {
-    LINUX_SERVER_WORKFLOWS[1]: LINUX_SERVER_WORKFLOWS[0],
-    ".github/workflows/conn-server-linux-build.yml": ".github/workflows/station-linux-build.yml",
+    ".github/workflows/station-linux.yml": LINUX_SERVER_WORKFLOW,
+    ".github/workflows/station-linux-build.yml": LINUX_SERVER_BUILD,
 }
 
 # plan.BINARIES -> artifacts. ci.yml builds orbit-agent for Linux (release-binaries) and macOS
@@ -137,10 +139,10 @@ PACKAGING = {
     f"{IOS}/scripts/build-core.sh": ((COMMANDER_IOS,), "builds ConnCore.xcframework from conn-ffi"),
     f"{IOS}/scripts/ios-bindings.sh": ((COMMANDER_IOS,), "generates the committed Swift bindings"),
     **{path: ((STATION_LINUX,), why) for path, why in (
-        (LINUX_SERVER_WORKFLOWS[0], "builds, publishes and verifies the Linux Station on main"),
-        (".github/workflows/station-linux-build.yml",
-         "the Linux Station build and archive checks that pull requests and main both run"),
-        (f"{SERVER}/tools/release/station-verify.sh", "verifies the Linux Station archive before and after upload"),
+        (LINUX_SERVER_WORKFLOW, "builds, publishes and verifies the Linux Conn Server on main"),
+        (LINUX_SERVER_BUILD, "the Linux Conn Server build and archive checks that main runs"),
+        (f"{SERVER}/tools/release/conn-server-verify.sh",
+         "verifies the Linux Conn Server archive before and after upload"),
     )},
 }
 PACKAGING_TREES = {
@@ -154,8 +156,8 @@ RELEASE_WORKFLOWS = {
         "release-binaries": (HUB, TECHNICIAN_LINUX, DNS_LINUX), "release-agent-darwin": (TECHNICIAN_DARWIN,)},
     ".github/workflows/conn-server-release.yml": {"linux": (STATION_LINUX,), "macos": (STATION_DARWIN,)},
     ".github/workflows/apple-signing-inputs.yml": {
-        "build-station": (STATION_DARWIN,),
-        "build-commander": (COMMANDER_MACOS,),
+        "build-conn-server": (STATION_DARWIN,),
+        "build-conn": (COMMANDER_MACOS,),
         "build-remote-control": (REMOTE_CONTROL,),
         "build-orbit": (ORBIT_MACOS,),
     },
@@ -972,13 +974,13 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     }
 
 
-# The workflows whose Linux jobs build the Linux Station (RELEASE_WORKFLOWS).
+# The workflows whose Linux jobs build the Linux Conn Server (RELEASE_WORKFLOWS).
 STATION_WORKFLOWS = tuple(path for path, jobs in RELEASE_WORKFLOWS.items()
                           if any(STATION_LINUX in ids for ids in jobs.values()))
 
 
 def _station_verdict(result, before, selection):
-    """Whether a change selects the Linux Station, and why. `before` is the uncertainty list before
+    """Whether a change selects the Linux Conn Server, and why. `before` is the uncertainty list before
     the Conn rules ran. Conservative: a cold run of every check (a CI definition or the selector
     changed, an import-sized diff, no base), an unknown path outside conn/, or any doubt the Conn
     rules or the Station's release workflows raised selects it. The Conn rules place unknown Conn
@@ -998,10 +1000,9 @@ def _station_verdict(result, before, selection):
 
 def station_linux(root: Path, paths: list[str], *, base: str | None = None, graph=None,
                   selection=None, generated_unchanged: bool = False) -> dict:
-    """The Linux Station part of `select()` alone: {"selected": bool, "reasons": [...]}.
+    """The Linux Conn Server part of `select()` alone: {"selected": bool, "reasons": [...]}.
 
-    The one decision both ci.yml's pull request and merge group check (station.py plan) and
-    station-linux.yml's main push (station.py select) use. It runs only the Conn rules and the
+    The decision conn-server-linux.yml's main push (conn_server.py select) uses. It runs only the Conn rules and the
     Station's release workflows, not plan.py's per-path Orbit attribution. `graph` is a callable
     that returns a ConnGraph and `selection` a surfaces.Selection of the same paths, so a caller
     that already loaded Conn's Cargo graphs for its plan reads them once per run."""

@@ -904,10 +904,10 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
                     step.deferred = DEFERRED_REASON
         manifest = ["--manifest-path", "crates/conn-hub-api/Cargo.toml"]
         steps += [
-            Step("conn-gateway-api", "generated client current", "conn/apps/server",
+            Step("conn-hub-api", "generated client current", "conn/apps/server",
                  ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"],
                  conn_cargo_env()),
-            Step("conn-gateway-api", "test", "conn/apps/server",
+            Step("conn-hub-api", "test", "conn/apps/server",
                  ["cargo", "test", "--locked", *manifest, "-p", "conn-hub-api"],
                  conn_cargo_env(), deferred=DEFERRED_REASON),
         ]

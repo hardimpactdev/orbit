@@ -1,10 +1,10 @@
-"""The Linux Agent Station's selection, as station-linux.yml's main push reads it.
+"""The Linux Conn Server's selection, as conn-server-linux.yml's main push reads it.
 
-    python3 tools/ci-plan/station.py select <base|all>
+    python3 tools/ci-plan/conn_server.py select <base|all>
 
 `select` prints `selected=`, `publish=` (the builds-main switch) and `reasons=` (JSON) for that
 run's `GITHUB_OUTPUT`, and writes the reasons to standard error. `all`, a push without a base,
-selects the Station, because every check would run.
+selects the Conn Server, because every check would run.
 
 plan.py stays the fleet's planner with its own imports (test_planner_reuse.py), so this module,
 not plan.py, imports the release selector.
@@ -40,7 +40,7 @@ class Graph:
 
 
 def decide(root: Path, base: str):
-    """(plan.py's Orbit plan, the surfaces selection, the Station decision) for HEAD against `base`."""
+    """(plan.py's Orbit plan, the surfaces selection, the Linux Conn Server decision) for HEAD against `base`."""
     graph = Graph(root)
     if base == "all":
         orbit, selection = plan.plan_all(root)
@@ -49,9 +49,9 @@ def decide(root: Path, base: str):
     selection = surfaces.select(changed, root, graph.graphs)
     full = bool(selection.full)
     orbit = plan.with_base(root, base, selection.orbit_paths, full)
-    station = release_selection.station_linux(root, sorted(changed), base=base, graph=graph.conn,
-                                               selection=selection)
-    return orbit, selection, station
+    server = release_selection.station_linux(root, sorted(changed), base=base, graph=graph.conn,
+                                             selection=selection)
+    return orbit, selection, server
 
 
 def main(argv=None) -> int:
@@ -62,15 +62,15 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     root = Path(plan.run("git", "rev-parse", "--show-toplevel").decode().strip()).resolve()
     try:
-        _, _, station = decide(root, args.base)
+        _, _, server = decide(root, args.base)
     except ValueError as error:
-        print(f"::error::Linux Station selection refused: {error}", file=sys.stderr)
+        print(f"::error::Linux Conn Server selection refused: {error}", file=sys.stderr)
         return 1
-    for reason in station["reasons"]:
-        print(f"station-linux: {reason}", file=sys.stderr)
-    print(f"selected={json.dumps(station['selected'])}")
+    for reason in server["reasons"]:
+        print(f"conn-server-linux: {reason}", file=sys.stderr)
+    print(f"selected={json.dumps(server['selected'])}")
     print(f"publish={json.dumps(publishing.enabled('builds-main'))}")
-    print(f"reasons={json.dumps(station['reasons'], separators=(',', ':'))}")
+    print(f"reasons={json.dumps(server['reasons'], separators=(',', ':'))}")
     return 0
 
 

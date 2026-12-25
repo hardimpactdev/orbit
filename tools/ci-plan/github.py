@@ -55,7 +55,8 @@ CONN_SERVER = LinuxServerWorkflow(
      "Linux Conn Server archive / Release selection graphs"),
     "Select Linux Conn Server", "Verify Linux Conn Server archive",
 )
-SERVER_WORKFLOWS = {spec.path: spec for spec in (STATION, CONN_SERVER)}
+# CONN_SERVER is the live workflow. STATION names the runs of commits before the rename.
+SERVER_WORKFLOWS = {spec.path: spec for spec in (CONN_SERVER, STATION)}
 
 # Every input that defines what a run checks and how Required checks judges it: the root
 # workflow, each workflow it calls, the selector and gate (tools/ci-plan), the import record and
@@ -561,7 +562,7 @@ def prunable_builds(rows, published_commit, *, now=None):
         yield [asset]
 
 
-NOTES = ("Commit-keyed Orbit Gateway, agent and DNS builds, and Linux Agent Station archives, from main. "
+NOTES = ("Commit-keyed Orbit Gateway, agent and DNS builds, and Linux Conn Server archives, from main. "
          "Not versioned releases.")
 REHEARSAL_NOTES = ("Rehearsal builds only, isolated from builds-main. Nothing in production discovers, "
                    "pins or deploys these assets. Not versioned releases.")
@@ -702,14 +703,14 @@ def publish(directory, sha, packages, *, channel=MAIN):
                     raise
 
 
-# ---------------------------------------------------------------- the Linux Agent Station
+# ---------------------------------------------------------------- the Linux Conn Server
 #
-# station-linux.yml publishes the Linux Agent Station to the same rolling release, through its own
+# conn-server-linux.yml publishes the Linux Conn Server to the same rolling release, through its own
 # path: its own allowlist, pair validation, lock and retention. Nothing here touches a Gateway or
 # Agent asset, and publish()/prunable_builds() above never match a Station name.
 
 STATION_REPOSITORY = "hardimpactdev/orbit"
-STATION_WORKFLOW = STATION.path
+STATION_WORKFLOW = CONN_SERVER.path
 STATION_PLATFORM = "linux-x86_64"
 STATION_ASSET = re.compile(
     rf"orbit-station-(?P<commit>[0-9a-f]{{40}})-{STATION_PLATFORM}\.tar\.gz(?P<sidecar>\.sha256)?")
@@ -772,7 +773,7 @@ def station_trusted_run(sha, environ=None):
 
 
 VERDICT = "Checks verdict"
-STATION_CHECKS = STATION.checks
+STATION_CHECKS = CONN_SERVER.checks
 # How long the guard waits for ci.yml's own main push run of the commit to finish. Past this the
 # Station run fails at stage selection; a full rerun after ci.yml finished publishes it.
 CHECKS_WAIT_SECONDS = 5 * 60 * 60

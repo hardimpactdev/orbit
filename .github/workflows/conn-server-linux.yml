@@ -1,28 +1,27 @@
-name: Linux Station
+name: Linux Conn Server
 
-# Publishes the Linux Agent Station for each main push that changes it, as
+# Publishes the Linux Conn Server for each main push that changes it, as
 # orbit-station-<sha>-linux-x86_64.tar.gz and its .sha256 on Orbit's rolling builds-main release
-# (the cross-product verification guide, "Linux Agent Station on builds-main"). No version bump,
+# (the cross-product verification guide, "Linux Conn Server on builds-main"). No version bump,
 # tag or second release channel.
 #
-# - Select: tools/ci-plan/station.py select, the same decision ci.yml's pull request and merge group
-#   check uses (release_selection.station_linux), diffed from the trusted release baseline
+# - Select: tools/ci-plan/conn_server.py select (release_selection.station_linux), diffed from the trusted release baseline
 #   (github.py release-base: the last successful Hub promotion; the push base only until the first
 #   promotion). An uncertain selection counts as selected.
 # - Protected checks: before publication, github.py station-checks requires ci.yml's own run for
 #   this main push (latest run and attempt, waiting while it is pending) to have passed Checks
 #   verdict. No waiver.
-# - Build: station-linux-build.yml builds and verifies the Linux Station tarball once, overlapping
+# - Build: conn-server-linux-build.yml builds and verifies the Linux Conn Server tarball once, overlapping
 #   with `checks`, while `publish` waits for both `checks` and `build` to succeed.
 # - Publish: the only job with contents: write. It takes this run attempt's artifact only and
 #   uploads through github.py station-publish, which refuses before any write while builds-main is
 #   off in tools/ci-plan/publishing.json. Verified bytes are immutable.
-# - Verify Linux Station archive: a clean read-only job downloads the pair anonymously and checks
-#   it (tools/release/station-verify.sh). Only this job's success makes the commit consumable.
-# - Prune: after that verification only, keep the newest 20 complete Station pairs by main history.
+# - Verify Linux Conn Server archive: a clean read-only job downloads the pair anonymously and checks
+#   it (tools/release/conn-server-verify.sh). Only this job's success makes the commit consumable.
+# - Prune: after that verification only, keep the newest 20 complete Conn Server pairs by main history.
 #
 # Each job's summary names the commit and its failing stage. This workflow is separate from ci.yml:
-# no ci.yml job needs it, so a red Station never blocks, skips or cancels an Orbit build,
+# no ci.yml job needs it, so a red Conn Server build never blocks, skips or cancels an Orbit build,
 # publication, Required checks or deployment. It signs nothing. The Technician guard in
 # crates/hub-projects/src/github/release/signing.rs reads only ci.yml's runs.
 
@@ -30,7 +29,7 @@ on:
   push:
     branches: [main]
 
-# Each main push runs to completion. Station mutations serialize on github.py's lock asset, so no
+# Each main push runs to completion. Conn Server mutations serialize on github.py's lock asset, so no
 # eligible run is cancelled or dropped by a pending concurrency group.
 permissions: {}
 
@@ -39,7 +38,7 @@ env:
 
 jobs:
   plan:
-    name: Select Linux Station
+    name: Select Linux Conn Server
     if: github.repository == 'hardimpactdev/orbit' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -54,7 +53,7 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Select the Linux Station
+      - name: Select the Linux Conn Server
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
@@ -73,16 +72,16 @@ jobs:
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=1 origin "$base"
           fi
-          python3 tools/ci-plan/station.py select "$base" | tee -a "$GITHUB_OUTPUT"
+          python3 tools/ci-plan/conn_server.py select "$base" | tee -a "$GITHUB_OUTPUT"
           {
-            echo "### Linux Station for \`$GITHUB_SHA\`"
+            echo "### Linux Conn Server for \`$GITHUB_SHA\`"
             sed -n 's/^selected=/Selected: /p; s/^publish=/builds-main publishing: /p' "$GITHUB_OUTPUT" | tail -n 2
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Report the failed stage
         if: failure()
         run: |
-          echo "::error::Linux Station for $GITHUB_SHA failed at stage: selection"
-          echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: selection" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Linux Conn Server for $GITHUB_SHA failed at stage: selection"
+          echo "### Linux Conn Server failed for \`$GITHUB_SHA\` at stage: selection" >> "$GITHUB_STEP_SUMMARY"
 
   checks:
     name: Require protected checks
@@ -116,21 +115,21 @@ jobs:
       - name: Report the failed stage
         if: failure()
         run: |
-          echo "::error::Linux Station for $GITHUB_SHA failed at stage: selection (protected checks)"
-          echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: selection (protected checks)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Linux Conn Server for $GITHUB_SHA failed at stage: selection (protected checks)"
+          echo "### Linux Conn Server failed for \`$GITHUB_SHA\` at stage: selection (protected checks)" >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build Linux Station
+    name: Build Linux Conn Server
     needs: [plan]
     if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true'
     permissions:
       contents: read
-    uses: ./.github/workflows/station-linux-build.yml
+    uses: ./.github/workflows/conn-server-linux-build.yml
     with:
       upload: true
 
   publish:
-    name: Publish Linux Station archive
+    name: Publish Linux Conn Server archive
     needs: [plan, checks, build]
     if: >-
       needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true'
@@ -166,7 +165,7 @@ jobs:
         with:
           name: station-linux-x86_64-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/station/
-      - name: Upload the Linux Station pair to builds-main
+      - name: Upload the Linux Conn Server pair to builds-main
         id: upload
         env:
           GH_TOKEN: ${{ github.token }}
@@ -177,13 +176,13 @@ jobs:
       - name: Report the failed stage
         if: failure()
         run: |
-          echo "::error::Linux Station for $GITHUB_SHA failed at stage: upload"
-          echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: upload" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Linux Conn Server for $GITHUB_SHA failed at stage: upload"
+          echo "### Linux Conn Server failed for \`$GITHUB_SHA\` at stage: upload" >> "$GITHUB_STEP_SUMMARY"
 
   verify:
     # Consumers (#155) require this exact job name to have executed and succeeded in the latest
     # full attempt of this workflow's push run for the commit.
-    name: Verify Linux Station archive
+    name: Verify Linux Conn Server archive
     needs: [plan, build, publish]
     if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true' && needs.publish.result == 'success'
     runs-on: ubuntu-24.04
@@ -234,9 +233,9 @@ jobs:
           set -euo pipefail
           [[ "$SHA256" =~ ^[0-9a-f]{64}$ && "$SHA256" == "$BUILD_SHA256" ]] \
             || { echo "::error::published sha256 '$SHA256' is not the verified build's '$BUILD_SHA256'"; exit 1; }
-          tools/release/station-verify.sh "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"
+          tools/release/conn-server-verify.sh "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"
           {
-            echo "### Linux Station verified for \`$GITHUB_SHA\`"
+            echo "### Linux Conn Server verified for \`$GITHUB_SHA\`"
             echo "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
             echo "conn-server $VERSION, sha256 $SHA256"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -244,11 +243,11 @@ jobs:
         if: failure()
         working-directory: .
         run: |
-          echo "::error::Linux Station for $GITHUB_SHA failed at stage: verification"
-          echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: verification" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Linux Conn Server for $GITHUB_SHA failed at stage: verification"
+          echo "### Linux Conn Server failed for \`$GITHUB_SHA\` at stage: verification" >> "$GITHUB_STEP_SUMMARY"
 
   prune:
-    name: Prune Linux Station builds
+    name: Prune Linux Conn Server builds
     needs: [plan, publish, verify]
     if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true' && needs.verify.result == 'success'
     runs-on: ubuntu-24.04
@@ -261,12 +260,12 @@ jobs:
           persist-credentials: false
           # Retention ranks pairs by main's first-parent history.
           fetch-depth: 0
-      - name: Keep the newest 20 complete Station pairs
+      - name: Keep the newest 20 complete Conn Server pairs
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/ci-plan/github.py station-prune "$GITHUB_SHA"
       - name: Report the failed stage
         if: failure()
         run: |
-          echo "::error::Linux Station for $GITHUB_SHA failed at stage: retention (the verified pair stays published)"
-          echo "### Linux Station retention failed for \`$GITHUB_SHA\` (the verified pair stays published)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Linux Conn Server for $GITHUB_SHA failed at stage: retention (the verified pair stays published)"
+          echo "### Linux Conn Server retention failed for \`$GITHUB_SHA\` (the verified pair stays published)" >> "$GITHUB_STEP_SUMMARY"

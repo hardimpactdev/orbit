@@ -1,7 +1,7 @@
 // Pull request jobs run on GitHub-hosted runners (with seven reviewed self-hosted macOS CI
 // opt-in exceptions, all on orbit-nick behind ORBIT_NICK_CI_ENABLED: ci.yml macos-agent and
 // release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos, conn-ios-checks.yml
-// apple, and apple-signing-inputs.yml build-station/build-commander; plus the two reviewed
+// apple, and apple-signing-inputs.yml build-conn-server/build-conn; plus the two reviewed
 // conn-server-release.yml macOS jobs macos and verify-signed on orbit-nick):
 // node --test tools/release/workflows.test.mjs
 // Reads every workflow of the repository that holds this folder (Orbit's .github and the Conn
@@ -146,7 +146,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(reviewed.job, raw)).length, 1, `${reviewed.workflow} ${raw}`);
     }
     // Refused: exact expression copied to an unapproved job in the same workflow.
-    for (const otherJob of ["plan", "lint", "verdict", "required", "publish", "checks", "attest-station", "verify-station", "other"]) {
+    for (const otherJob of ["plan", "lint", "verdict", "required", "publish", "checks", "attest-conn-server", "verify-conn-server", "other"]) {
       if (otherJob === reviewed.job) continue;
       NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, makeDoc(otherJob)).length, 1, `${reviewed.workflow} ${otherJob}`);
     }
@@ -323,8 +323,8 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  *   - `.github/workflows/macos-ipc.yml` `swift`,
  *   - `.github/workflows/conn-gpui-checks.yml` `macos`,
  *   - `.github/workflows/conn-ios-checks.yml` `apple`,
- *   - `.github/workflows/apple-signing-inputs.yml` `build-station`,
- *   - `.github/workflows/apple-signing-inputs.yml` `build-commander`;
+ *   - `.github/workflows/apple-signing-inputs.yml` `build-conn-server`,
+ *   - `.github/workflows/apple-signing-inputs.yml` `build-conn`;
  * - The two reviewed `conn-server-release.yml` macOS jobs under
  *   `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
  *   - `.github/workflows/conn-server-release.yml` `macos`,
@@ -340,8 +340,8 @@ const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/macos-ipc.yml swift",
   ".github/workflows/conn-gpui-checks.yml macos",
   ".github/workflows/conn-ios-checks.yml apple",
-  ".github/workflows/apple-signing-inputs.yml build-station",
-  ".github/workflows/apple-signing-inputs.yml build-commander",
+  ".github/workflows/apple-signing-inputs.yml build-conn-server",
+  ".github/workflows/apple-signing-inputs.yml build-conn",
   ".github/workflows/apple-signing-inputs.yml build-orbit",
   ".github/workflows/apple-signing-inputs.yml build-ios",
   ".github/workflows/conn-server-release.yml macos",
@@ -361,7 +361,7 @@ test("workflows: no self-hosted job outside the reviewed list; attest/draft/inta
     if (NodePath.basename(file) === "conn-server-ci.yml") NodeAssert.deepEqual(selfHosted, [], path);
     if (NodePath.basename(file) === "conn-checks.yml") NodeAssert.deepEqual(selfHosted, [], path);
     if (NodePath.basename(file) === "macos-ipc.yml") NodeAssert.deepEqual(selfHosted, ["swift"], path);
-    if (NodePath.basename(file) === "apple-signing-inputs.yml") NodeAssert.deepEqual(selfHosted, ["build-station", "build-commander", "build-orbit", "build-ios"], path);
+    if (NodePath.basename(file) === "apple-signing-inputs.yml") NodeAssert.deepEqual(selfHosted, ["build-conn-server", "build-conn", "build-orbit", "build-ios"], path);
     if (NodePath.basename(file) === "conn-server-release.yml") NodeAssert.deepEqual(selfHosted, ["macos", "verify-signed"], path);
     NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${path} names the signing Mac's runner`);
   }
@@ -475,8 +475,8 @@ test("signed intake stages the app only when both Linux files match the build", 
   }
 });
 
-// ---- the Linux Agent Station on builds-main ---------------------------------------------------
-// station-linux.yml (main) and station-linux-build.yml (shared with ci.yml's pull request check):
+// ---- the Linux Conn Server on builds-main ---------------------------------------------------
+// conn-server-linux.yml (main) and conn-server-linux-build.yml:
 // the release Linux job's pins, hosted runners, pinned actions, no persisted credentials, write
 // access only where the pair is published or pruned, and the consumer's job name.
 
@@ -501,7 +501,7 @@ function jobBlocks(text) {
 const envValue = (text, key) => new RegExp(`^ {2}${key}: "([^"]+)"`, "m").exec(text)?.[1];
 
 test("station: the shared build reuses the release Linux job's pins and locked steps", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
-  const build = stationFile("station-linux-build.yml");
+  const build = stationFile("conn-server-linux-build.yml");
   const release = stationFile("conn-server-release.yml");
   NodeAssert.equal(envValue(build, "RUST_TOOLCHAIN"), "1.99.1");
   NodeAssert.equal(envValue(build, "RUST_TOOLCHAIN"), envValue(release, "RUST_TOOLCHAIN"));
@@ -539,19 +539,19 @@ test("station: the shared build reuses the release Linux job's pins and locked s
 });
 
 test("station: hosted runners, pinned actions, no persisted credentials, writes only to publish and prune", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
-  for (const name of ["station-linux.yml", "station-linux-build.yml"]) {
+  for (const name of ["conn-server-linux.yml", "conn-server-linux-build.yml"]) {
     const text = stationFile(name);
     NodeAssert.doesNotMatch(text, /self-hosted|orbit-nick|orbit-mini|secrets\./, name);
     for (const runsOn of text.matchAll(/runs-on: (.+)/g)) NodeAssert.equal(runsOn[1].trim(), "ubuntu-24.04", name);
     for (const uses of text.matchAll(/uses: (\S+)/g)) {
-      if (uses[1].startsWith("./")) NodeAssert.equal(uses[1], "./.github/workflows/station-linux-build.yml");
+      if (uses[1].startsWith("./")) NodeAssert.equal(uses[1], "./.github/workflows/conn-server-linux-build.yml");
       else NodeAssert.match(uses[1], /^[\w.-]+\/[\w.-]+(?:\/[\w.-]+)?@[0-9a-f]{40}$/, `${name}: ${uses[1]}`);
     }
     const checkouts = [...text.matchAll(/uses: actions\/checkout@/g)].length;
     NodeAssert.ok(checkouts > 0);
     NodeAssert.equal([...text.matchAll(/persist-credentials: false/g)].length, checkouts, name);
   }
-  const station = stationFile("station-linux.yml");
+  const station = stationFile("conn-server-linux.yml");
   const jobs = jobBlocks(station);
   NodeAssert.deepEqual(Object.keys(jobs), ["plan", "checks", "build", "publish", "verify", "prune"]);
   NodeAssert.match(jobs.checks, /github\.py station-checks "\$GITHUB_SHA"/);
@@ -560,18 +560,18 @@ test("station: hosted runners, pinned actions, no persisted credentials, writes 
   for (const [job, block] of Object.entries(jobs)) {
     NodeAssert.equal(/contents: write/.test(block), job === "publish" || job === "prune", job);
   }
-  NodeAssert.doesNotMatch(stationFile("station-linux-build.yml"), /contents: write/);
-  NodeAssert.match(jobs.verify, /^ {4}name: Verify Linux Station archive$/m);
+  NodeAssert.doesNotMatch(stationFile("conn-server-linux-build.yml"), /contents: write/);
+  NodeAssert.match(jobs.verify, /^ {4}name: Verify Linux Conn Server archive$/m);
   NodeAssert.doesNotMatch(jobs.verify, /GH_TOKEN|github\.token/);
   NodeAssert.match(jobs.verify, /releases\/download\/builds-main\/\$name/);
-  NodeAssert.match(jobs.verify, /tools\/release\/station-verify\.sh "\$RUNNER_TEMP\/download" "\$GITHUB_SHA" "\$VERSION" "\$SHA256"/);
+  NodeAssert.match(jobs.verify, /tools\/release\/conn-server-verify\.sh "\$RUNNER_TEMP\/download" "\$GITHUB_SHA" "\$VERSION" "\$SHA256"/);
   NodeAssert.match(station, /^on:\n {2}push:\n {4}branches: \[main\]\n/m);
   NodeAssert.doesNotMatch(station, /^concurrency:/m);
 });
 
 test("station: the verifier and the commands the workflows run exist", () => {
-  const verify = NodePath.join(here, "station-verify.sh");
-  NodeAssert.ok(NodeFS.statSync(verify).mode & 0o100, "station-verify.sh is executable");
+  const verify = NodePath.join(here, "conn-server-verify.sh");
+  NodeAssert.ok(NodeFS.statSync(verify).mode & 0o100, "conn-server-verify.sh is executable");
   const text = NodeFS.readFileSync(verify, "utf8");
   for (const piece of ["release.mjs\" check-station", "sha256sum --check --strict", "--version", '"t":"ready"', "@anthropic-ai/claude-agent-sdk", "env -i \"HOME="]) {
     NodeAssert.ok(text.includes(piece), piece);

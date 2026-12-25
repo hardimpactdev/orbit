@@ -1205,7 +1205,7 @@ STATION_SHA = "5" * 40
 STATION_ENV = {
     "GITHUB_REPOSITORY": "hardimpactdev/orbit", "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
     "GITHUB_SHA": STATION_SHA, "GITHUB_RUN_ID": "900", "GITHUB_RUN_ATTEMPT": "1",
-    "GITHUB_WORKFLOW_REF": "hardimpactdev/orbit/.github/workflows/station-linux.yml@refs/heads/main",
+    "GITHUB_WORKFLOW_REF": "hardimpactdev/orbit/.github/workflows/conn-server-linux.yml@refs/heads/main",
 }
 
 
@@ -1437,7 +1437,7 @@ class StationPublisherTests(unittest.TestCase):
             "stale or other commit": {"GITHUB_SHA": "6" * 40},
             "other workflow": {"GITHUB_WORKFLOW_REF": "hardimpactdev/orbit/.github/workflows/ci.yml@refs/heads/main"},
             "workflow from a branch": {"GITHUB_WORKFLOW_REF":
-                                       "hardimpactdev/orbit/.github/workflows/station-linux.yml@refs/heads/x"},
+                                       "hardimpactdev/orbit/.github/workflows/conn-server-linux.yml@refs/heads/x"},
         }
         for label, change in cases.items():
             with self.subTest(label), patch.dict(os.environ, change):
@@ -1871,7 +1871,7 @@ class FakeQueue:
                "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}, **change}
         if calls is None:
             calls = [{"path": f"{REPO}/{name}@{head}", "sha": head, "ref": run["head_branch"]}
-                     for name in (".github/workflows/station-linux-build.yml", ".github/workflows/conn-server-checks.yml")]
+                     for name in (".github/workflows/conn-server-linux-build.yml", ".github/workflows/conn-server-checks.yml")]
         record = {"id": run_id, "run_attempt": attempt, "head_sha": head, "event": run["event"], "path": run["path"],
                   "referenced_workflows": calls, **(recorded or {})}
         self.groups.append((run, record, jobs if jobs is not None else StationProtectedChecksTests.passing()))
@@ -1927,7 +1927,7 @@ class StationProtectedChecksTests(unittest.TestCase):
     PR that adds the Station's trusted build workflow, or edits ci.yml and tools/ci-plan, can publish."""
 
     ENV = {"GITHUB_REPOSITORY": REPO, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
-           "GITHUB_SHA": MAIN_SHA, "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/station-linux.yml@refs/heads/main"}
+           "GITHUB_SHA": MAIN_SHA, "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/conn-server-linux.yml@refs/heads/main"}
 
     @staticmethod
     def passing(*, station="success", reproduce="success", compare="success", required="success", verdict="success", graphs="success"):
@@ -1975,6 +1975,12 @@ class StationProtectedChecksTests(unittest.TestCase):
             with self.assertRaises(github.StationError) as failure:
                 github.station_trusted_run(MAIN_SHA, self.ENV | {"GITHUB_WORKFLOW_REF": forged})
             self.assertNotIn(forged, str(failure.exception))
+        # The live publisher, and the name it had on older commits, each as one whole contract.
+        self.assertEqual(github.station_trusted_run(MAIN_SHA, self.ENV), github.CONN_SERVER)
+        self.assertEqual(github.station_trusted_run(
+            MAIN_SHA, self.ENV | {"GITHUB_WORKFLOW_REF": ref.replace("conn-server-linux", "station-linux")}), github.STATION)
+        self.assertTrue((Path(__file__).resolve().parents[2] / github.CONN_SERVER.path).is_file())
+        self.assertTrue((Path(__file__).resolve().parents[2] / github.CONN_SERVER.build).is_file())
 
     def test_a_pending_main_push_run_is_waited_for_not_lost(self):
         queue = FakeQueue(self)

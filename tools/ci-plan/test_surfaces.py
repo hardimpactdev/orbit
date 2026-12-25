@@ -35,7 +35,7 @@ LAYOUT = {
         "conn/apps/server/crates/conn-server": ("conn-server", True, [("conn/apps/server/crates/conn-ws", None), (API, None)]),
         API: ("conn-hub-api", False, []),
     },
-    "conn-gateway-api": {
+    "conn-hub-api": {
         "conn/apps/server/crates/conn-hub-api": ("conn-hub-api", True, []),
     },
     "conn-decode-check": {
@@ -264,7 +264,7 @@ class SelectorTests(unittest.TestCase):
         conn-core, the Conn Server or iOS. The shared crate it splits from still reaches them all."""
         shared = "contracts/hub-shared-operations"
         layout = {key: dict(packages) for key, packages in LAYOUT.items()}
-        for key in ("conn-core", "conn-desktop", "conn-server", "conn-gateway-api"):
+        for key in ("conn-core", "conn-desktop", "conn-server", "conn-hub-api"):
             name, member, deps = layout[key][API]
             layout[key][API] = (name, member, [*deps, (shared, None)])
             layout[key][shared] = ("orbit-hub-shared-operations", False, [])
@@ -290,7 +290,7 @@ class SelectorTests(unittest.TestCase):
                 for heavy in ("conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci"):
                     self.assertNotIn(heavy, jobs)
                 conn = result.conn_jobs()
-                self.assertTrue(conn["conn_contracts"] and conn["conn_gateway_api"] and conn["conn_typescript"])
+                self.assertTrue(conn["conn_contracts"] and conn["conn_hub_api"] and conn["conn_typescript"])
                 self.assertFalse(result.full or result.unknown)
                 self.assertEqual(result.orbit_paths, {path})
                 orbit = plan.plan(workspace, None, result.orbit_paths)

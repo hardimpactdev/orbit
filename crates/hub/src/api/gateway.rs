@@ -171,7 +171,7 @@ mod tests {
     }
 
     /// The served document is the checked-in `docs/openapi.json`, byte for byte, so a build that embeds a stale copy
-    /// fails here. Clients generate from that file (Conn's `conn-gateway-api` pins its sha256). With
+    /// fails here. Clients generate from that file (Conn's `conn-hub-api` pins its sha256). With
     /// `ORBIT_OPENAPI_EXPORT=<file>`, the test writes the served body and its digest header there, for
     /// `contracts/check-hub-api.sh` to compare with the clients' pins.
     #[laravel::test(app = crate::app::testing)]
