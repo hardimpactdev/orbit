@@ -15,7 +15,7 @@
 #   - Enables sccache (if installed), CARGO_INCREMENTAL=0, and line-tables-only debuginfo for faster dev/test links.
 #   - Runs dev/fanout/fanout-prune.sh --quiet before starting and refuses (exit 11) if free disk < 20 GiB. Below that
 #     floor it first reclaims disposable, git-ignored build caches inside the repository (MIG_CARGO_WORKSPACE_ROOT,
-#     default this checkout): target/gateway-negative, target/conn-gateway-api, target/conn-root, the release folders
+#     default this checkout): target/gateway-negative, target/conn-hub-api, target/conn-root, the release folders
 #     (kept for a release build) and the debug/incremental folders (unused under CARGO_INCREMENTAL=0), stopping at
 #     the floor. MIG_CARGO_WORKSPACE_PRUNE=0 turns this off. Every build holds a shared per-checkout lock
 #     ($MIG_SLOT_DIR/workspace-<sha256 of the checkout>.lock) while cargo runs; pruning needs it exclusively and
@@ -223,7 +223,7 @@ floor = int(floor)
 if not os.path.isabs(root):
     sys.exit(0)
 TARGETS = ("target", "conn/apps/server/target", "conn/target", "contracts/target")
-candidates = ["target/gateway-negative", "target/conn-gateway-api", "target/conn-root"]
+candidates = ["target/gateway-negative", "target/conn-hub-api", "target/conn-root"]
 if release_build != "1":
     candidates += [t + "/release" for t in TARGETS]
 candidates += [t + "/debug/incremental" for t in TARGETS]

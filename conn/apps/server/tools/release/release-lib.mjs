@@ -372,10 +372,10 @@ export function checksumLine(text, name) {
   return match[1];
 }
 
-// ---- the Linux Agent Station on builds-main ---------------------------------------------------
+// ---- the Linux Conn Server on builds-main ---------------------------------------------------
 //
-// station-linux.yml publishes the linux tarball's bytes unchanged, keyed by the main commit, to
-// Orbit's rolling builds-main release (monorepo/README.md, "Linux Agent Station on builds-main").
+// conn-server-linux.yml publishes the linux tarball's bytes unchanged, keyed by the main commit, to
+// Orbit's rolling builds-main release (monorepo/README.md, "Linux Conn Server on builds-main").
 // The same checks run on the build's output and, after upload, on the anonymous download.
 
 export const STATION_PLATFORM = "linux-x86_64";
@@ -1261,8 +1261,8 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
  * - `.github/workflows/macos-ipc.yml` `swift`
  * - `.github/workflows/conn-gpui-checks.yml` `macos`
  * - `.github/workflows/conn-ios-checks.yml` `apple`
- * - `.github/workflows/apple-signing-inputs.yml` `build-station`
- * - `.github/workflows/apple-signing-inputs.yml` `build-commander`
+ * - `.github/workflows/apple-signing-inputs.yml` `build-conn-server`
+ * - `.github/workflows/apple-signing-inputs.yml` `build-conn`
  * Each routes to its fixed self-hosted runner label only under its exact expression on
  * `hardimpactdev/orbit` for trusted human same-repo PRs, same-repo PRs from
  * `orbit-nckrtl[bot]` (user ID 331678173) including reruns by owner `nckrtl`, human pushes to `main`, or
@@ -1306,13 +1306,13 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
   }),
   Object.freeze({
     workflow: ".github/workflows/apple-signing-inputs.yml",
-    job: "build-station",
+    job: "build-conn-server",
     allowWorkflowCall: true,
     runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),
   Object.freeze({
     workflow: ".github/workflows/apple-signing-inputs.yml",
-    job: "build-commander",
+    job: "build-conn",
     allowWorkflowCall: true,
     runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),

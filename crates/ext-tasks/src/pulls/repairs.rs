@@ -587,6 +587,7 @@ mod tests {
             "Conn checks / lint",
             "Linux Station archive / Linux Station archive",
             "Linux Station archive / Linux Station reproducibility",
+            "Linux Conn Server archive / Linux Conn Server archive",
         ] {
             assert!(!aggregate(name), "{name}");
         }

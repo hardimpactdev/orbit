@@ -897,7 +897,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 # Checks: the contracts lane, the API lane, the panels lane's TypeScript step, Swamp.
                 out = check.ci_plan.outputs(orbit, conn)
                 self.assertEqual(json.loads(out["selected"]), ["conn-checks", "lint", "swamp"])
-                self.assertEqual((out["conn_contracts"], out["conn_gateway_api"], out["conn_typescript"]),
+                self.assertEqual((out["conn_contracts"], out["conn_hub_api"], out["conn_typescript"]),
                                  (True, True, True))
                 # Releases: none, whatever the publishing switch says.
                 self.assertEqual((orbit.packages, orbit.releases, orbit.docs), ([], [], False))
@@ -1049,7 +1049,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         api = surfaces.GATEWAY_API
         users = {"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
         # The core, Desktop and Server graphs each resolve it as a path package used by both clients.
-        (api_folder,) = GRAPHS.members["conn-gateway-api"]
+        (api_folder,) = GRAPHS.members["conn-hub-api"]
         self.assertEqual(api_folder, api)
         for ws in surfaces.PRIMARY:
             self.assertIn(api, GRAPHS.packages[ws], ws)
@@ -1143,7 +1143,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         import yaml
 
         names = ("conn-server-checks.yml", "conn-server-ci.yml", "conn-server-release.yml",
-                 "station-linux-build.yml", "apple-signing-inputs.yml")
+                 "conn-server-linux-build.yml", "apple-signing-inputs.yml")
         seen = 0
         for name in names:
             for job_name, job in yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"].items():
@@ -1157,7 +1157,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                             self.assertNotIn("filter", options)
         self.assertGreater(seen, 0)
         # The server's path packages outside conn/apps/server are in the tree.
-        workspaces = ("conn-server", "conn-gateway-api", "conn-decode-check")
+        workspaces = ("conn-server", "conn-hub-api", "conn-decode-check")
         outside = {f for ws in workspaces for f in GRAPHS.packages[ws] if not f.startswith("conn/apps/server/")}
         self.assertEqual(outside, {SHARED_OPERATIONS, "contracts/github-pr"})
         for folder in sorted(outside):
@@ -2089,8 +2089,8 @@ esac
                                 else ("conn-server-checks", "conn_server")),
                 "conn-server-release-tools": ("conn-server-checks", "conn_server"),
                 "conn-ios": ("conn-ios", "conn_ios_rust" if step.label == "UniFFI bindings current" else "conn_ios"),
-                "api-contract": ("conn-checks", "conn_gateway_api"),
-                "conn-gateway-api": ("conn-checks", "conn_gateway_api"),
+                "api-contract": ("conn-checks", "conn_hub_api"),
+                "conn-hub-api": ("conn-checks", "conn_hub_api"),
                 "contracts": ("conn-checks", "conn_contracts"),
                 "remote-control": ("remote-control", None),
                 "orbit-core-yaml-nightly": ("rust", "core_yaml_nightly"),
@@ -2192,9 +2192,9 @@ esac
                 local = [s for s in steps if not s.deferred and not s.needs]
                 self.assertFalse({"conn-core", "conn-server", "conn-ios"} & {s.group for s in local})
                 self.assertTrue(any(s.argv[-1] == "api-drift" for s in local))
-                self.assertEqual([(s.cwd, s.argv) for s in local if s.group == "conn-gateway-api"], [
+                self.assertEqual([(s.cwd, s.argv) for s in local if s.group == "conn-hub-api"], [
                     ("conn/apps/server", ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"])])
-                self.assertIn(("conn-gateway-api", "test"), {(s.group, s.label) for s in steps if s.deferred})
+                self.assertIn(("conn-hub-api", "test"), {(s.group, s.label) for s in steps if s.deferred})
                 self.assert_owners(paths, steps, {"conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci", "conn-checks"})
         for extra in (f"{api}/src/held_session.rs", f"{api}/Cargo.toml", "conn/crates/conn-ffi/src/lib.rs",
                       "conn/apps/server/crates/conn-server/src/lib.rs", "contracts/hub-shared-operations/src/lib.rs"):

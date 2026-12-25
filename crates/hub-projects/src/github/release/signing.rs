@@ -315,7 +315,8 @@ impl SigningProduct {
         }
     }
 
-    // Keep each generation whole.
+    // The names the live workflow uses for Conn Server and Conn. `contract` keeps the ones that runs
+    // of older commits carry, and the Orbit Agent's current ones. Keep each generation whole.
     fn harmonized_contract(self) -> Option<&'static ProductContract> {
         match self {
             Self::AgentStation => Some(&ProductContract {
@@ -5682,7 +5683,7 @@ mod tests {
             }),
         }];
 
-        // End-to-end Commander discovery accepts build-commander on configured `macos-runner-b` in `Default`.
+        // End-to-end Commander discovery accepts build-conn on configured `macos-runner-b` in `Default`.
         assert!(matches!(
             verify_product_in_run(
                 SigningProduct::Commander,

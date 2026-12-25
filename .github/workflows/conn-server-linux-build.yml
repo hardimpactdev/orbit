@@ -1,9 +1,9 @@
-name: Linux Station build
+name: Linux Conn Server build
 
-# The Linux Agent Station (Conn Server) archive: conn/apps/server/tools/release-tarball.mjs for
+# The Linux Conn Server archive: conn/apps/server/tools/release-tarball.mjs for
 # linux-x64 (x86_64-unknown-linux-musl), with the same locked steps and pins as
-# conn-server-release.yml's Linux job, then the archive verifier (tools/release/station-verify.sh)
-# on the commit-keyed pair. Called by station-linux.yml on main pushes.
+# conn-server-release.yml's Linux job, then the archive verifier (tools/release/conn-server-verify.sh)
+# on the commit-keyed pair. Called by conn-server-linux.yml on main pushes.
 #
 # Read only: no job here holds a write permission or persists credentials.
 
@@ -43,7 +43,7 @@ defaults:
 
 jobs:
   archive:
-    name: Linux Station archive
+    name: Linux Conn Server archive
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -107,7 +107,7 @@ jobs:
           cp "$RUNNER_TEMP/build-a/$n_linuxTarball" "$RUNNER_TEMP/station/$archive"
           digest="$(sha256sum "$RUNNER_TEMP/station/$archive" | cut -d ' ' -f 1)"
           printf '%s  %s\n' "$digest" "$archive" > "$RUNNER_TEMP/station/$archive.sha256"
-          tools/release/station-verify.sh "$RUNNER_TEMP/station" "$GITHUB_SHA" "$VERSION" "$digest"
+          tools/release/conn-server-verify.sh "$RUNNER_TEMP/station" "$GITHUB_SHA" "$VERSION" "$digest"
           {
             echo "sha256=$digest"
           } >> "$GITHUB_OUTPUT"
@@ -128,5 +128,5 @@ jobs:
       - name: Report the failed stage
         if: failure()
         run: |
-          echo "::error::Linux Station for $GITHUB_SHA failed at stage: build"
-          echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: build" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Linux Conn Server for $GITHUB_SHA failed at stage: build"
+          echo "### Linux Conn Server failed for \`$GITHUB_SHA\` at stage: build" >> "$GITHUB_STEP_SUMMARY"

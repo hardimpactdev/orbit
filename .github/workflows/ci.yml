@@ -9,7 +9,7 @@ name: CI
 # the reviewed macOS self-hosted opt-ins on `orbit-studio` (fast physical Macs: Studio + Nick,
 # behind `ORBIT_NICK_CI_ENABLED`: `ci.yml`'s `macos-agent`, `conn-gpui-checks.yml`'s `macos`,
 # `ci.yml`'s `release-agent-darwin`, `conn-ios-checks.yml`'s `apple`, and
-# `apple-signing-inputs.yml`'s `build-station`, `build-commander`, `build-orbit`, and `build-ios`)
+# `apple-signing-inputs.yml`'s `build-conn-server`, `build-conn`, `build-orbit`, and `build-ios`)
 # and `orbit-mini-vm` (light Mini VM slots, behind `ORBIT_MINI_VM_ENABLED`: `macos-ipc.yml`'s
 # `swift`; never a build the Hub signs), plus the isolated main Linux release builder
 # (`release-binaries` on `orbit-linux-release`). `screen-helpers` (`ConnScreenTests`, which opens
@@ -22,9 +22,8 @@ name: CI
 # hosted `xcode-27` otherwise. Only a
 # main push that changed an Orbit binary publishes, and only Orbit binaries, and only while the
 # reviewed switch tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main
-# builds). The Linux Agent Station is checked here for pull requests and merge groups
-# (`station-linux`) and built and published on main by its own station-linux.yml, which no job
-# here needs. Release and Apple signing selection diff from the last successful Hub promotion
+# builds). The Linux Conn Server is built and published on main by its own conn-server-linux.yml,
+# which no job here needs. Release and Apple signing selection diff from the last successful Hub promotion
 # (github.py release-base), not the push's `before`; after Required checks, the Release candidate
 # job checks this attempt's candidate is complete (release_manifest.py prepare). Nothing needs it.
 
@@ -67,7 +66,7 @@ jobs:
       conn_gpui_macos: ${{ steps.plan.outputs.conn_gpui_macos }}
       conn_gpui_scripts: ${{ steps.plan.outputs.conn_gpui_scripts }}
       conn_server_packages: ${{ steps.plan.outputs.conn_server_packages }}
-      conn_gateway_api: ${{ steps.plan.outputs.conn_gateway_api }}
+      conn_hub_api: ${{ steps.plan.outputs.conn_hub_api }}
       conn_contracts: ${{ steps.plan.outputs.conn_contracts }}
       conn_typescript: ${{ steps.plan.outputs.conn_typescript }}
       conn_decode_check: ${{ steps.plan.outputs.conn_decode_check }}
@@ -924,7 +923,7 @@ jobs:
       panel_starter: ${{ needs.plan.outputs.conn_panel_starter == 'true' }}
       overlay: ${{ needs.plan.outputs.conn_overlay == 'true' }}
       typescript: ${{ needs.plan.outputs.conn_typescript == 'true' }}
-      gateway_api: ${{ needs.plan.outputs.conn_gateway_api == 'true' }}
+      gateway_api: ${{ needs.plan.outputs.conn_hub_api == 'true' }}
       contracts: ${{ needs.plan.outputs.conn_contracts == 'true' }}
       decode_check: ${{ needs.plan.outputs.conn_decode_check == 'true' }}
       docs: ${{ needs.plan.outputs.conn_docs == 'true' }}

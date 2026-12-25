@@ -477,20 +477,20 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(asp.TARGETS[rs.ORBIT_MACOS]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.COMMANDER_IOS]["signing_enabled"])
         self.assertEqual(
-            asp.COMMANDER_AUTHORIZE_STEP_NAME,
-            "Authorize pinned Commander signing input",
+            asp.CONN_AUTHORIZE_STEP_NAME,
+            "Authorize pinned Conn signing input",
         )
         self.assertEqual(
-            asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
-            "Record unpinned Commander bootstrap readiness",
+            asp.CONN_UNPINNED_BOOTSTRAP_STEP_NAME,
+            "Record unpinned Conn bootstrap readiness",
         )
         self.assertIn(
-            asp.COMMANDER_AUTHORIZE_STEP_NAME,
+            asp.CONN_AUTHORIZE_STEP_NAME,
             asp.TARGETS[rs.COMMANDER_MACOS]["verify_steps"],
         )
         self.assertEqual(
             asp.TARGETS[rs.COMMANDER_MACOS]["unpinned_bootstrap_step"],
-            asp.COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
+            asp.CONN_UNPINNED_BOOTSTRAP_STEP_NAME,
         )
         self.assertEqual(asp.POLAR_OUTPUT_KEY, "apple_deliver_polar")
         self.assertEqual(asp.CHROMIUM_OUTPUT_KEY, "apple_deliver_chromium")
@@ -503,6 +503,13 @@ class SelectionTests(unittest.TestCase):
         )
         for spec in asp.TARGETS.values():
             self.assertFalse(spec["verified_artifact_prefix"].startswith("release-"))
+        # The live workflow writes the new names for Conn Server and Conn. The Orbit Agent keeps its
+        # `technician` signing names, and runs of older commits stay readable by their own contract.
+        self.assertEqual({target: spec["verified_artifact_prefix"].removeprefix("apple-signing-verified-")
+                          for target, spec in asp.TARGETS.items() if spec != asp.LEGACY_TARGETS[target]},
+                         {rs.STATION_DARWIN: "conn-server-darwin-arm64", rs.COMMANDER_MACOS: "conn-darwin-arm64"})
+        for target, spec in asp.LEGACY_TARGETS.items():
+            self.assertEqual(asp.SIGNING_CONTRACTS[target], spec)
 
     def test_commander_verify_step_accepts_legacy_and_nested_cef_host_layouts(self):
         import yaml
@@ -510,20 +517,20 @@ class SelectionTests(unittest.TestCase):
         wf = yaml.safe_load(
             (ROOT / ".github/workflows/apple-signing-inputs.yml").read_text(encoding="utf-8")
         )
-        steps = wf["jobs"]["verify-commander"]["steps"]
+        steps = wf["jobs"]["verify-conn"]["steps"]
         names = [step.get("name") for step in steps]
         for step_name in asp.TARGETS[rs.COMMANDER_MACOS]["verify_steps"]:
             self.assertIn(step_name, names)
         script = next(
             step["run"] for step in steps
-            if step.get("name") == "Verify Commander provenance and bundle"
+            if step.get("name") == "Verify Conn provenance and bundle"
         )
         # Both layouts are named, and the nested host carries its own bundle identifier.
         self.assertIn('Contents/Helpers/Commander CEF Host.app/', script)
         self.assertIn('"com.nckrtl.conn.cef-host"', script)
         self.assertIn('expected_host_macos = {"conn-cef-host", "conn-cef-helper", "conn-cef-renderer"}', script)
         self.assertIn('nested_macos = {"conn-app", "conn-browser-panel", "conn-database-helper"}', script)
-        self.assertIn("mixed Commander layout", script)
+        self.assertIn("mixed Conn layout", script)
         # conn-panel-service is an optional, non-empty flat helper in both layouts; the exact
         # required sets above stay unchanged so bundles without it remain valid.
         self.assertIn('optional_macos = {"conn-panel-service"}', script)

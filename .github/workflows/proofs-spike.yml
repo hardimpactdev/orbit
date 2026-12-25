@@ -68,7 +68,7 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun test ./proofs/offline/
-      - name: Resolve latest Linux Station from builds-main
+      - name: Resolve latest Linux Conn Server from builds-main
         id: station
         env:
           GH_TOKEN: ${{ github.token }}

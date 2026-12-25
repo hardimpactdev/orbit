@@ -197,8 +197,8 @@ class RealSourceTests(unittest.TestCase):
             ("ci.yml", "release-agent-darwin"): "cargo build --locked --release -p orbit-agent",
             ("conn-server-release.yml", "linux"): "node tools/release-tarball.mjs --out dist",
             ("conn-server-release.yml", "macos"): "release-tarball.mjs --platform macos-arm64",
-            ("apple-signing-inputs.yml", "build-station"): "release-tarball.mjs --platform macos-arm64",
-            ("apple-signing-inputs.yml", "build-commander"): "scripts/bundle-app.sh --unsigned-release",
+            ("apple-signing-inputs.yml", "build-conn-server"): "release-tarball.mjs --platform macos-arm64",
+            ("apple-signing-inputs.yml", "build-conn"): "scripts/bundle-app.sh --unsigned-release",
             ("apple-signing-inputs.yml", "build-remote-control"): "tools/build-app.sh --unsigned",
             ("apple-signing-inputs.yml", "build-orbit"): "apps/macos/scripts/bundle-unsigned.sh",
         }
@@ -438,7 +438,7 @@ class ScenarioTests(unittest.TestCase):
     def assertSelects(self, result, artifacts, current=()):
         self.assertEqual(result["uncertainties"], [], result)
         self.assertEqual(set(result["artifacts"]), set(artifacts), result["artifacts"])
-        # station-linux.yml releases the Linux Station on main whenever it is selected (builds-main on).
+        # conn-server-linux.yml releases the Linux Conn Server on main whenever it is selected (builds-main on).
         current = set(current) | ({STATION_LINUX} & set(artifacts))
         self.assertEqual(set(result["current_releases"]), current)
         for reasons in result["artifacts"].values():
@@ -748,7 +748,7 @@ class ScenarioTests(unittest.TestCase):
             outputs = plan.outputs(orbit, selection)
             expected = [a for b in json.loads(outputs["releases"]) for a in rs.BINARY_ARTIFACTS[b]]
             result = select(*paths, generated_unchanged=True)
-            if result["station_linux"]["selected"]:  # station-linux.yml's main release, beside ci.yml's
+            if result["station_linux"]["selected"]:  # conn-server-linux.yml's main release, beside ci.yml's
                 expected.append(STATION_LINUX)
             self.assertEqual(set(result["current_releases"]), set(expected), paths)
             self.assertEqual(result["checks"], json.loads(outputs["selected"]), paths)
@@ -777,20 +777,21 @@ def no_graph():
 
 
 class StationLinuxOfflineTests(unittest.TestCase):
-    """The Linux Station decision for paths placed without Cargo: always run, also in the plan job."""
+    """The Linux Conn Server decision for paths placed without Cargo: always run, also in the plan job."""
 
     def station(self, *paths, **options):
         return rs.station_linux(ROOT, list(paths), graph=no_graph, **options)
 
     def test_its_own_workflows_and_verifier_select_it(self):
-        for path in (".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml",
-                     ".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml"):
+        # A diff from before the rename still carries the station-linux names.
+        for path in (".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml",
+                     ".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml"):
             result = self.station(path)
             self.assertTrue(result["selected"], path)
             self.assertTrue(any(reason.startswith(f"{path}:") for reason in result["reasons"]), result)
-        self.assertEqual(rs.PACKAGING[f"{rs.SERVER}/tools/release/station-verify.sh"][0], (STATION_LINUX,))
-        for path in (".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml",
-                     f"{rs.SERVER}/tools/release/station-verify.sh"):
+        self.assertEqual(rs.PACKAGING[f"{rs.SERVER}/tools/release/conn-server-verify.sh"][0], (STATION_LINUX,))
+        for path in (".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml",
+                     f"{rs.SERVER}/tools/release/conn-server-verify.sh"):
             self.assertTrue((ROOT / path).exists(), path)
 
     def test_ci_definitions_the_selector_and_unknown_paths_select_it_conservatively(self):
@@ -840,7 +841,7 @@ class RehearsalSwitchTests(unittest.TestCase):
     """builds-rehearsal is its own switch: the production release a main push would make follows
     builds-main alone, whatever the rehearsal switch says."""
 
-    PATH = ".github/workflows/station-linux.yml"  # placed without Cargo, and selects the Linux Station
+    PATH = ".github/workflows/conn-server-linux.yml"  # placed without Cargo, and selects the Linux Conn Server
 
     def select_with(self, main, rehearsal):
         import tempfile
@@ -869,7 +870,7 @@ class RehearsalSwitchTests(unittest.TestCase):
 
 @real_graph
 class StationLinuxGraphTests(unittest.TestCase):
-    """The Linux Station decision on this tree's real Cargo graphs, and its agreement with select()."""
+    """The Linux Conn Server decision on this tree's real Cargo graphs, and its agreement with select()."""
 
     STATION_ONLY = (
         "conn/apps/server/crates/conn-server/src/main.rs",
@@ -877,8 +878,8 @@ class StationLinuxGraphTests(unittest.TestCase):
         "conn/apps/server/helpers/sdk-host/package-lock.json",  # the SDK pin
         "conn/apps/server/crates/conn-preview/chrome.json",  # the Chrome pin
         rs.TARBALL, f"{rs.SERVER}/tools/sealed-env.mjs", f"{rs.SERVER}/tools/release/release.mjs",
-        f"{rs.SERVER}/tools/release/release-lib.mjs", f"{rs.SERVER}/tools/release/station-verify.sh",
-        ".github/workflows/station-linux.yml",
+        f"{rs.SERVER}/tools/release/release-lib.mjs", f"{rs.SERVER}/tools/release/conn-server-verify.sh",
+        ".github/workflows/conn-server-linux.yml",
     )
     NOT_SELECTED = (
         ("docs/concepts/vpn.mdx",), ("conn/docs/index.mdx",), ("conn/apps/server/docs/scope.md",),

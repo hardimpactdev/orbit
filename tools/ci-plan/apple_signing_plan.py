@@ -16,14 +16,14 @@ set is copied onto Orbit nodes by `crates/agent/src/executor/instance/fleet/runt
 
 Targets and signing posture:
 - `remote-control-darwin-arm64`: standalone Orbit Remote Control.app with its nested helper.
-- `station-darwin-arm64`: production automatic signing enabled (Agent Station, Conn Server.app).
+- `station-darwin-arm64`: production automatic signing enabled (Conn Server.app).
 - `technician-darwin-arm64`: production automatic signing enabled (Darwin Technician, `Orbit Agent.app`),
   reusing the exact unsigned `.zip` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
-- `commander-darwin-arm64`: eligible-only production automatic signing enabled (Commander Desktop,
+- `commander-darwin-arm64`: eligible-only production automatic signing enabled (Conn for Mac,
   Commander.app). ONLY verified official unsigned builds (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   the approved matching signed CEF release tuple (`cef_pin_status == "pinned"`) execute
-  `Authorize pinned Commander signing input` and upload
-  `apple-signing-verified-commander-darwin-arm64-<run_id>-<run_attempt>`;
+  `Authorize pinned Conn signing input` and upload
+  `apple-signing-verified-conn-darwin-arm64-<run_id>-<run_attempt>`;
   `unpinned-bootstrap` builds never authorize signing and never upload a verified artifact.
 - `commander-ios-arm64` (`apple_deliver_polar`): builds, attests, and verifies unsigned Conn iOS
   (`Conn.app`) signing input in `apple-signing-inputs.yml` (`build-ios` -> `attest-ios` ->
@@ -61,8 +61,8 @@ CHROMIUM_OUTPUT_KEY = "apple_deliver_chromium"
 CHROMIUM_AUTHORIZE_JOB_NAME = "Required checks"
 CHROMIUM_AUTHORIZE_STEP_NAME = "Authorize pinned Chromium runtime"
 CHROMIUM_RELEASE_ASSET_NAME = "conn-cef-macos-arm64.zip"
-COMMANDER_AUTHORIZE_STEP_NAME = "Authorize pinned Commander signing input"
-COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME = "Record unpinned Commander bootstrap readiness"
+CONN_AUTHORIZE_STEP_NAME = "Authorize pinned Conn signing input"
+CONN_UNPINNED_BOOTSTRAP_STEP_NAME = "Record unpinned Conn bootstrap readiness"
 CEF_VERSION_RE = re.compile(
     r"^(?P<ver>\d+\.\d+\.\d+)\+g(?P<rev>[0-9a-f]{7,})\+chromium-\d+\.\d+\.\d+\.\d+$"
 )
@@ -71,7 +71,8 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # Canonical Hub correlation contract for workflow-side Apple signing inputs.
 # Final verified artifacts are uploaded ONLY by their isolated, pinned, no-checkout verify jobs
 # AFTER `gh attestation verify` and archive/manifest invariants succeed.
-TARGETS = {
+# LEGACY_TARGETS holds the names that runs of commits before the renames carry.
+LEGACY_TARGETS = {
     rs.STATION_DARWIN: {
         "output_key": "apple_sign_station",
         "signing_enabled": True,
@@ -110,11 +111,11 @@ TARGETS = {
         "verify_job": f"{CALLER_JOB_NAME} / Verify Commander unsigned provenance",
         "verify_steps": (
             "Verify Commander provenance and bundle",
-            COMMANDER_AUTHORIZE_STEP_NAME,
+            "Authorize pinned Commander signing input",
             "Upload verified Commander signing input",
             "Confirm verified Commander artifact record",
         ),
-        "unpinned_bootstrap_step": COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME,
+        "unpinned_bootstrap_step": "Record unpinned Commander bootstrap readiness",
     },
     rs.ORBIT_MACOS: {
         "output_key": "apple_sign_orbit",
@@ -161,10 +162,8 @@ TARGETS = {
 }
 
 
-# Index the complete CI contract by the spelling of the target. TARGETS stays
-# the live workflow's vocabulary. iOS keeps its own neutral job and step names.
 def _harmonized_target(target, legacy_label, label):
-    spec = TARGETS[target].copy()
+    spec = LEGACY_TARGETS[target].copy()
     for key in ("build_job", "attest_job", "verify_job", "unpinned_bootstrap_step"):
         if key in spec:
             spec[key] = spec[key].replace(legacy_label, label)
@@ -174,14 +173,24 @@ def _harmonized_target(target, legacy_label, label):
     return spec
 
 
+HARMONIZED_TARGETS = {target: _harmonized_target(target, old, new) for target, old, new in (
+    (rs.STATION_DARWIN, "Station", "Conn Server"),
+    (rs.TECHNICIAN_DARWIN, "Darwin Technician", "Orbit Agent"),
+    (rs.COMMANDER_MACOS, "Commander", "Conn"),
+    (rs.COMMANDER_IOS, "iOS", "iOS"),
+)}
+# The live workflow's vocabulary, by release ID. The Hub refuses a run that mixes the two spellings
+# of one product, so a product moves with all its jobs, steps and artifacts or not at all. The Orbit
+# Agent keeps its `technician` signing names, and iOS its artifact prefix (a Hub release pipeline
+# names it), until the release assets are renamed.
+TARGETS = {
+    **LEGACY_TARGETS,
+    **{target: HARMONIZED_TARGETS[target] for target in (rs.STATION_DARWIN, rs.COMMANDER_MACOS)},
+}
+# Both complete contracts, indexed by the spelling of the target.
 SIGNING_CONTRACTS = {
-    **TARGETS,
-    **{rs.HARMONIZED_IDS[target]: _harmonized_target(target, old, new) for target, old, new in (
-        (rs.STATION_DARWIN, "Station", "Conn Server"),
-        (rs.TECHNICIAN_DARWIN, "Darwin Technician", "Orbit Agent"),
-        (rs.COMMANDER_MACOS, "Commander", "Conn"),
-        (rs.COMMANDER_IOS, "iOS", "iOS"),
-    )},
+    **LEGACY_TARGETS,
+    **{rs.HARMONIZED_IDS[target]: spec for target, spec in HARMONIZED_TARGETS.items()},
 }
 
 
@@ -275,8 +284,8 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
       `current_releases` includes it (guaranteeing `release-agent-darwin` built the `.tar.gz`
       in this same CI run with no duplicate build).
     - `commander-darwin-arm64` runs when `release_selection` selects it; eligible for Hub
-      automatic signing ONLY when `verify-commander` confirms `cef_pin_status == "pinned"`
-      (matching signed CEF release tuple) and executes `Authorize pinned Commander signing input` +
+      automatic signing ONLY when `verify-conn` confirms `cef_pin_status == "pinned"`
+      (matching signed CEF release tuple) and executes `Authorize pinned Conn signing input` +
       verified upload (`unpinned-bootstrap` builds never upload a verified artifact and are never
       eligible).
     - `commander-ios-arm64` (`apple_deliver_polar`) is true when `release_selection` selects it

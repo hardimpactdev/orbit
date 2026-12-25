@@ -6,19 +6,19 @@ name: Apple signing inputs
 # commit of the last successful Hub promotion (`github.py release-base`), never the previous push's
 # `before`, so a failed or unpromoted earlier push cannot drop a Mac target's signing input:
 #
-# - Station (`station-darwin-arm64`, automatic signing enabled): builds the exact official
+# - Conn Server (`station-darwin-arm64`, automatic signing enabled): builds the exact official
 #   unsigned `Conn Server.app` ZIP and JSON manifest (per `conn-server-release.yml`, with
 #   `tag: null` and `PUBLISH_APPROVED` unchanged at `false`).
 # - Darwin Technician (`technician-darwin-arm64`, automatic signing enabled): reuses the exact
 #   `orbit-agent-<sha>-darwin-arm64.zip` bytes already built by `ci.yml`'s
 #   `release-agent-darwin` job (no duplicate build, no `.sha256` inside the verified artifact),
 #   bound to that job's attempt (`technician_build_attempt`) and SHA-256 (`technician_build_sha256`).
-# - Commander Desktop (`commander-darwin-arm64`, verified eligible pinned input; Hub signing
+# - Conn for Mac (`commander-darwin-arm64`, verified eligible pinned input; Hub signing
 #   activation remains gated pending real same-team Mac end-to-end guest proof): packages
 #   official unsigned `Commander.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
 #   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`. ONLY verified builds carrying the
 #   approved matching signed Chromium (CEF) release tuple (`cef_pin_status=pinned`) authorize and
-#   upload `apple-signing-verified-commander-darwin-arm64-<run_id>-<run_attempt>`;
+#   upload `apple-signing-verified-conn-darwin-arm64-<run_id>-<run_attempt>`;
 #   `unpinned-bootstrap` builds (when the fixed `cef-<ver>-g<rev>` prerelease does not yet exist)
 #   never authorize signing and never upload a verified signing artifact.
 #
@@ -33,7 +33,7 @@ name: Apple signing inputs
 # - `workflow_call` only (no `push`, `pull_request`, `workflow_dispatch`, `schedule`, or tags).
 # - Every job independently requires `github.event_name == 'push' && github.ref == 'refs/heads/main'
 #   && github.repository == 'hardimpactdev/orbit'`.
-# - Build jobs (`build-station`, `build-commander`, `build-orbit`, `build-ios` on `orbit-studio`
+# - Build jobs (`build-conn-server`, `build-conn`, `build-orbit`, `build-ios` on `orbit-studio`
 #   behind `ORBIT_NICK_CI_ENABLED == 'true'`) run on dedicated repo-level runners on
 #   trusted canonical `main` pushes (reusing the exact `macos-agent` trust predicate), and on
 #   GitHub-hosted `xcode-27` otherwise.
@@ -50,7 +50,7 @@ on:
   workflow_call:
     inputs:
       station:
-        description: Build, attest, and verify unsigned Station (Conn Server.app) input
+        description: Build, attest, and verify unsigned Conn Server (Conn Server.app) input
         type: boolean
         default: false
       technician:
@@ -58,7 +58,7 @@ on:
         type: boolean
         default: false
       commander:
-        description: Build, attest, and verify unsigned Commander Desktop (Commander.app) signing input (eligible only when pinned CEF release matches)
+        description: Build, attest, and verify unsigned Conn for Mac (Commander.app) signing input (eligible only when pinned CEF release matches)
         type: boolean
         default: false
       orbit:
@@ -83,14 +83,14 @@ on:
         default: ""
     outputs:
       station_attempt:
-        description: Run attempt in which Verify Station unsigned provenance succeeded
-        value: ${{ jobs.verify-station.outputs.run_attempt }}
+        description: Run attempt in which Verify Conn Server unsigned provenance succeeded
+        value: ${{ jobs.verify-conn-server.outputs.run_attempt }}
       technician_attempt:
         description: Run attempt in which Verify Darwin Technician provenance succeeded
-        value: ${{ jobs.verify-technician.outputs.run_attempt }}
+        value: ${{ jobs.verify-agent.outputs.run_attempt }}
       commander_attempt:
-        description: Run attempt in which Verify Commander unsigned provenance succeeded
-        value: ${{ jobs.verify-commander.outputs.run_attempt }}
+        description: Run attempt in which Verify Conn unsigned provenance succeeded
+        value: ${{ jobs.verify-conn.outputs.run_attempt }}
       orbit_attempt:
         description: Run attempt in which Verify Orbit unsigned provenance succeeded
         value: ${{ jobs.verify-orbit.outputs.run_attempt }}
@@ -104,26 +104,26 @@ on:
       # ci.yml's release candidate (release_manifest.py prepare). They stay signing inputs: never
       # signed distributables, which only the Hub's signing produces.
       station_sha256:
-        description: SHA-256 of the verified unsigned Station ZIP
-        value: ${{ jobs.verify-station.outputs.zip_sha256 }}
+        description: SHA-256 of the verified unsigned Conn Server ZIP
+        value: ${{ jobs.verify-conn-server.outputs.zip_sha256 }}
       station_artifact_id:
-        description: Artifact ID of the verified Station signing input
-        value: ${{ jobs.verify-station.outputs.artifact_id }}
+        description: Artifact ID of the verified Conn Server signing input
+        value: ${{ jobs.verify-conn-server.outputs.artifact_id }}
       technician_sha256:
         description: SHA-256 of the verified unsigned Darwin Technician ZIP (equals technician_build_sha256)
-        value: ${{ jobs.verify-technician.outputs.archive_sha256 }}
+        value: ${{ jobs.verify-agent.outputs.archive_sha256 }}
       technician_artifact_id:
         description: Artifact ID of the verified Darwin Technician signing input
-        value: ${{ jobs.verify-technician.outputs.artifact_id }}
+        value: ${{ jobs.verify-agent.outputs.artifact_id }}
       commander_sha256:
-        description: SHA-256 of the verified unsigned Commander ZIP (pinned CEF release only)
-        value: ${{ jobs.verify-commander.outputs.zip_sha256 }}
+        description: SHA-256 of the verified unsigned Conn ZIP (pinned CEF release only)
+        value: ${{ jobs.verify-conn.outputs.zip_sha256 }}
       commander_artifact_id:
-        description: Artifact ID of the verified Commander signing input (empty for unpinned-bootstrap builds)
-        value: ${{ jobs.verify-commander.outputs.artifact_id }}
+        description: Artifact ID of the verified Conn signing input (empty for unpinned-bootstrap builds)
+        value: ${{ jobs.verify-conn.outputs.artifact_id }}
       commander_cef_pin_status:
-        description: Chromium pin status verify-commander found (pinned, or unpinned-bootstrap, which is never a signing input)
-        value: ${{ jobs.verify-commander.outputs.cef_pin_status }}
+        description: Chromium pin status verify-conn found (pinned, or unpinned-bootstrap, which is never a signing input)
+        value: ${{ jobs.verify-conn.outputs.cef_pin_status }}
       orbit_sha256:
         description: SHA-256 of the verified unsigned Orbit ZIP
         value: ${{ jobs.verify-orbit.outputs.zip_sha256 }}
@@ -156,10 +156,10 @@ env:
 
 jobs:
   # ----------------------------------------------------------------------------
-  # Station (station-darwin-arm64) — production signing enabled
+  # Conn Server (station-darwin-arm64) — production signing enabled
   # ----------------------------------------------------------------------------
-  build-station:
-    name: Build Station unsigned (macos-arm64)
+  build-conn-server:
+    name: Build Conn Server unsigned (macos-arm64)
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.station
@@ -255,7 +255,7 @@ jobs:
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
           echo "orbit-studio routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
-          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::build-station requires macOS 27 with the macOS 27 SDK"; exit 1; }
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::build-conn-server requires macOS 27 with the macOS 27 SDK"; exit 1; }
 
       - name: Reset self-hosted workspace
         if: runner.environment != 'github-hosted'
@@ -439,16 +439,16 @@ jobs:
             --repository "$GITHUB_REPOSITORY"
           want="$(printf '%s\n' "$n_unsignedManifest" "$n_unsignedZip" | sort)"
           actual="$(find dist/unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | sort)"
-          [ "$actual" = "$want" ] || { echo "::error::unexpected staged Station files: $actual"; exit 1; }
+          [ "$actual" = "$want" ] || { echo "::error::unexpected staged Conn Server files: $actual"; exit 1; }
           if find dist/unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in dist/unsigned"
             exit 1
           fi
 
-      - name: Upload staged Station unsigned app
+      - name: Upload staged Conn Server unsigned app
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: apple-signing-stage-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-server-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.CONN_SERVER }}/dist/unsigned/
           if-no-files-found: error
           retention-days: 1
@@ -472,9 +472,9 @@ jobs:
             rm -rf -- conn/apps/server/dist
           fi
 
-  attest-station:
-    name: Attest Station unsigned provenance
-    needs: build-station
+  attest-conn-server:
+    name: Attest Conn Server unsigned provenance
+    needs: build-conn-server
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.station
@@ -489,11 +489,11 @@ jobs:
       - name: Require same run attempt
         id: same_attempt
         env:
-          BUILD_ATTEMPT: ${{ needs.build-station.outputs.run_attempt }}
+          BUILD_ATTEMPT: ${{ needs.build-conn-server.outputs.run_attempt }}
         run: |
           set -euo pipefail
           if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused in Attest Station unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            msg="Partial workflow rerun refused in Attest Conn Server unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
             echo "::error::$msg"
             {
               echo "### Partial Workflow Rerun Refused"
@@ -503,39 +503,39 @@ jobs:
           fi
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      - name: Download staged Station unsigned app
+      - name: Download staged Conn Server unsigned app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: apple-signing-stage-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-server-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: unsigned
 
-      - name: Assert exact Station unsigned files
+      - name: Assert exact Conn Server unsigned files
         env:
-          VERSION: ${{ needs.build-station.outputs.version }}
+          VERSION: ${{ needs.build-conn-server.outputs.version }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
-            || { echo "::error::invalid Station version: $VERSION"; exit 1; }
+            || { echo "::error::invalid Conn Server version: $VERSION"; exit 1; }
           zip="conn-server-$VERSION-macos-arm64-unsigned.zip"
           manifest="conn-server-$VERSION-macos-arm64-unsigned.json"
           want="$(printf '%s\n' "$manifest" "$zip" | sort)"
           actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)"
-          [ "$actual" = "$want" ] || { echo "::error::unexpected Station files: $actual"; exit 1; }
+          [ "$actual" = "$want" ] || { echo "::error::unexpected Conn Server files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
             exit 1
           fi
 
-      - name: Attest Station unsigned files
+      - name: Attest Conn Server unsigned files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            unsigned/conn-server-${{ needs.build-station.outputs.version }}-macos-arm64-unsigned.zip
-            unsigned/conn-server-${{ needs.build-station.outputs.version }}-macos-arm64-unsigned.json
+            unsigned/conn-server-${{ needs.build-conn-server.outputs.version }}-macos-arm64-unsigned.zip
+            unsigned/conn-server-${{ needs.build-conn-server.outputs.version }}-macos-arm64-unsigned.json
 
-  verify-station:
-    name: Verify Station unsigned provenance
-    needs: [build-station, attest-station]
+  verify-conn-server:
+    name: Verify Conn Server unsigned provenance
+    needs: [build-conn-server, attest-conn-server]
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.station
@@ -555,12 +555,12 @@ jobs:
       - name: Require same run attempt
         id: same_attempt
         env:
-          BUILD_ATTEMPT: ${{ needs.build-station.outputs.run_attempt }}
-          ATTEST_ATTEMPT: ${{ needs.attest-station.outputs.run_attempt }}
+          BUILD_ATTEMPT: ${{ needs.build-conn-server.outputs.run_attempt }}
+          ATTEST_ATTEMPT: ${{ needs.attest-conn-server.outputs.run_attempt }}
         run: |
           set -euo pipefail
           if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$ATTEST_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused in Verify Station unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            msg="Partial workflow rerun refused in Verify Conn Server unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
             echo "::error::$msg"
             {
               echo "### Partial Workflow Rerun Refused"
@@ -570,22 +570,22 @@ jobs:
           fi
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      - name: Download staged Station unsigned app
+      - name: Download staged Conn Server unsigned app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: apple-signing-stage-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-server-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: verified
 
-      - name: Verify Station provenance and manifest
+      - name: Verify Conn Server provenance and manifest
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build-station.outputs.version }}
+          VERSION: ${{ needs.build-conn-server.outputs.version }}
           TARGET: station-darwin-arm64
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
-            || { echo "::error::invalid Station version: $VERSION"; exit 1; }
+            || { echo "::error::invalid Conn Server version: $VERSION"; exit 1; }
           zip_name="conn-server-$VERSION-macos-arm64-unsigned.zip"
           manifest_name="conn-server-$VERSION-macos-arm64-unsigned.json"
           want="$(printf '%s\n' "$manifest_name" "$zip_name" | sort)"
@@ -685,7 +685,7 @@ jobs:
               or (manifest.get("zip") or {}).get("sha256") != zip_digest
               or (manifest.get("zip") or {}).get("bytes") != zip_path.stat().st_size
           ):
-              raise SystemExit("Station unsigned manifest failed consistency checks")
+              raise SystemExit("Conn Server unsigned manifest failed consistency checks")
 
           with zip_path.open("rb") as fh:
               if fh.read(4) != b"PK\x03\x04":
@@ -693,7 +693,7 @@ jobs:
           with zipfile.ZipFile(zip_path) as zf:
               names = zf.namelist()
               if any("_CodeSignature" in name for name in names):
-                  raise SystemExit(f"{zip_name}: unsigned Station archive contains _CodeSignature")
+                  raise SystemExit(f"{zip_name}: unsigned Conn Server archive contains _CodeSignature")
               for required in ("Conn Server.app/Contents/Info.plist", "Conn Server.app/Contents/MacOS/conn-server"):
                   if required not in names:
                       raise SystemExit(f"{zip_name}: missing {required}")
@@ -714,20 +714,20 @@ jobs:
               out.write(f"manifest_bytes={manifest_path.stat().st_size}\n")
           PY
 
-      - name: Upload verified Station signing input
+      - name: Upload verified Conn Server signing input
         id: upload_verified
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: apple-signing-verified-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-verified-conn-server-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: verified/
           if-no-files-found: error
           retention-days: 7
 
-      - name: Confirm verified Station artifact record
+      - name: Confirm verified Conn Server artifact record
         id: confirm_artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: apple-signing-verified-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          ARTIFACT_NAME: apple-signing-verified-conn-server-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           ARTIFACT_ID: ${{ steps.upload_verified.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ steps.upload_verified.outputs.artifact-digest }}
           ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
@@ -864,9 +864,9 @@ jobs:
               out.write(f"artifact_digest={artifact_digest}\n")
           PY
           case "$ARTIFACT_NAME" in
-            apple-signing-verified-station-darwin-arm64-*)
+            apple-signing-verified-conn-server-darwin-arm64-*)
               {
-                echo "### Verified Station Signing Input"
+                echo "### Verified Conn Server Signing Input"
                 echo "- Target: \`station-darwin-arm64\`"
                 echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
                 echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
@@ -883,9 +883,9 @@ jobs:
                 echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
               } >> "$GITHUB_STEP_SUMMARY"
               ;;
-            apple-signing-verified-commander-darwin-arm64-*)
+            apple-signing-verified-conn-darwin-arm64-*)
               {
-                echo "### Verified Commander Signing Input (Pinned CEF Release)"
+                echo "### Verified Conn Signing Input (Pinned CEF Release)"
                 echo "- Target: \`commander-darwin-arm64\` (verified eligible pinned signing input; eligible for Hub automatic signing)"
                 echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`)"
                 echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
@@ -931,7 +931,7 @@ jobs:
   # Reuses the exact `orbit-agent-<sha>-darwin-arm64.zip` (unsigned `Orbit Agent.app`)
   # from ci.yml's `release-agent-darwin` job without rebuilding or altering bytes.
   # ----------------------------------------------------------------------------
-  attest-technician:
+  attest-agent:
     name: Attest Darwin Technician provenance
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -1069,9 +1069,9 @@ jobs:
         with:
           subject-path: unsigned/orbit-agent-${{ github.sha }}-darwin-arm64.zip
 
-  verify-technician:
+  verify-agent:
     name: Verify Darwin Technician provenance
-    needs: attest-technician
+    needs: attest-agent
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.technician
@@ -1091,7 +1091,7 @@ jobs:
         id: same_attempt
         env:
           BUILD_ATTEMPT: ${{ inputs.technician_build_attempt }}
-          ATTEST_ATTEMPT: ${{ needs.attest-technician.outputs.run_attempt }}
+          ATTEST_ATTEMPT: ${{ needs.attest-agent.outputs.run_attempt }}
         run: |
           set -euo pipefail
           if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$ATTEST_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
@@ -1323,15 +1323,15 @@ jobs:
         run: *confirm_verified_artifact
 
   # ----------------------------------------------------------------------------
-  # Commander Desktop (commander-darwin-arm64) — eligible-only automatic signing
+  # Conn for Mac (commander-darwin-arm64) — eligible-only automatic signing
   # Official unsigned `Commander.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   # the verified matching signed CEF release tuple (`cef_pin_status=pinned`)
-  # authorizes and uploads `apple-signing-verified-commander-darwin-arm64-*`.
+  # authorizes and uploads `apple-signing-verified-conn-darwin-arm64-*`.
   # `unpinned-bootstrap` builds (HTTP 404 before a fixed CEF prerelease exists)
   # omit `OrbitCef*`, skip upload/authorization, and are never eligible.
   # ----------------------------------------------------------------------------
-  build-commander:
-    name: Build Commander unsigned (macos-arm64)
+  build-conn:
+    name: Build Conn unsigned (macos-arm64)
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.commander
@@ -1432,7 +1432,7 @@ jobs:
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
           echo "orbit-nick routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
-          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::build-commander requires macOS 27 with the macOS 27 SDK"; exit 1; }
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::build-conn requires macOS 27 with the macOS 27 SDK"; exit 1; }
 
       - name: Reset self-hosted workspace
         if: runner.environment != 'github-hosted'
@@ -1571,7 +1571,7 @@ jobs:
           sw_vers; rustc --version; bun --version
           version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "conn-app") | .version')"
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
-            || { echo "::error::invalid Commander version: $version"; exit 1; }
+            || { echo "::error::invalid Conn version: $version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
@@ -1632,7 +1632,7 @@ jobs:
           if status == 404:
               print(
                   f"::notice::Fixed Chromium release {tag} is not published yet (HTTP 404); "
-                  f"assembling bootstrap readiness-only Commander bundle without OrbitCef* Info.plist pins "
+                  f"assembling bootstrap readiness-only Conn bundle without OrbitCef* Info.plist pins "
                   f"(never signable until {tag} is published)."
               )
               emit("unpinned-bootstrap")
@@ -1719,16 +1719,16 @@ jobs:
             --version "$VERSION" --commit "$GITHUB_SHA" ${cef_args[@]+"${cef_args[@]}"} \
             --zip "dist/unsigned/$zip_name"
           actual="$(find dist/unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
-          [ "$actual" = "$zip_name" ] || { echo "::error::unexpected staged Commander files: $actual"; exit 1; }
+          [ "$actual" = "$zip_name" ] || { echo "::error::unexpected staged Conn files: $actual"; exit 1; }
           if find dist/unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in dist/unsigned"
             exit 1
           fi
 
-      - name: Upload staged Commander unsigned app
+      - name: Upload staged Conn unsigned app
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: apple-signing-stage-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.CONN_GPUI }}/dist/unsigned/
           if-no-files-found: error
           retention-days: 1
@@ -1752,9 +1752,9 @@ jobs:
             rm -rf -- conn/apps/gpui/dist
           fi
 
-  attest-commander:
-    name: Attest Commander unsigned provenance
-    needs: build-commander
+  attest-conn:
+    name: Attest Conn unsigned provenance
+    needs: build-conn
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.commander
@@ -1769,11 +1769,11 @@ jobs:
       - name: Require same run attempt
         id: same_attempt
         env:
-          BUILD_ATTEMPT: ${{ needs.build-commander.outputs.run_attempt }}
+          BUILD_ATTEMPT: ${{ needs.build-conn.outputs.run_attempt }}
         run: |
           set -euo pipefail
           if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused in Attest Commander unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            msg="Partial workflow rerun refused in Attest Conn unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
             echo "::error::$msg"
             {
               echo "### Partial Workflow Rerun Refused"
@@ -1783,35 +1783,35 @@ jobs:
           fi
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      - name: Download staged Commander unsigned app
+      - name: Download staged Conn unsigned app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: apple-signing-stage-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: unsigned
 
-      - name: Assert exact Commander unsigned file
+      - name: Assert exact Conn unsigned file
         env:
-          VERSION: ${{ needs.build-commander.outputs.version }}
+          VERSION: ${{ needs.build-conn.outputs.version }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
-            || { echo "::error::invalid Commander version: $VERSION"; exit 1; }
+            || { echo "::error::invalid Conn version: $VERSION"; exit 1; }
           zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
           actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
-          [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Commander files: $actual"; exit 1; }
+          [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Conn files: $actual"; exit 1; }
           if find unsigned -mindepth 1 \! -type f | grep -q .; then
             echo "::error::non-regular entries in unsigned/"
             exit 1
           fi
 
-      - name: Attest Commander unsigned archive
+      - name: Attest Conn unsigned archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: unsigned/conn-gpui-${{ needs.build-commander.outputs.version }}-macos-arm64-unsigned.zip
+          subject-path: unsigned/conn-gpui-${{ needs.build-conn.outputs.version }}-macos-arm64-unsigned.zip
 
-  verify-commander:
-    name: Verify Commander unsigned provenance
-    needs: [build-commander, attest-commander]
+  verify-conn:
+    name: Verify Conn unsigned provenance
+    needs: [build-conn, attest-conn]
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.commander
@@ -1831,12 +1831,12 @@ jobs:
       - name: Require same run attempt
         id: same_attempt
         env:
-          BUILD_ATTEMPT: ${{ needs.build-commander.outputs.run_attempt }}
-          ATTEST_ATTEMPT: ${{ needs.attest-commander.outputs.run_attempt }}
+          BUILD_ATTEMPT: ${{ needs.build-conn.outputs.run_attempt }}
+          ATTEST_ATTEMPT: ${{ needs.attest-conn.outputs.run_attempt }}
         run: |
           set -euo pipefail
           if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$ATTEST_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused in Verify Commander unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            msg="Partial workflow rerun refused in Verify Conn unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
             echo "::error::$msg"
             {
               echo "### Partial Workflow Rerun Refused"
@@ -1846,27 +1846,27 @@ jobs:
           fi
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      - name: Download staged Commander unsigned app
+      - name: Download staged Conn unsigned app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: apple-signing-stage-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: verified
 
-      - name: Verify Commander provenance and bundle
+      - name: Verify Conn provenance and bundle
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build-commander.outputs.version }}
-          CEF_PIN_STATUS: ${{ needs.build-commander.outputs.cef_pin_status }}
-          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
-          CEF_VERSION: ${{ needs.build-commander.outputs.cef_version }}
-          CEF_ARCHIVE_SHA256: ${{ needs.build-commander.outputs.cef_archive_sha256 }}
-          CEF_ARCHIVE_BYTES: ${{ needs.build-commander.outputs.cef_archive_bytes }}
+          VERSION: ${{ needs.build-conn.outputs.version }}
+          CEF_PIN_STATUS: ${{ needs.build-conn.outputs.cef_pin_status }}
+          CEF_RELEASE_TAG: ${{ needs.build-conn.outputs.cef_release_tag }}
+          CEF_VERSION: ${{ needs.build-conn.outputs.cef_version }}
+          CEF_ARCHIVE_SHA256: ${{ needs.build-conn.outputs.cef_archive_sha256 }}
+          CEF_ARCHIVE_BYTES: ${{ needs.build-conn.outputs.cef_archive_bytes }}
           TARGET: commander-darwin-arm64
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
-            || { echo "::error::invalid Commander version: $VERSION"; exit 1; }
+            || { echo "::error::invalid Conn version: $VERSION"; exit 1; }
           zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
           actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
@@ -1955,7 +1955,7 @@ jobs:
           with zipfile.ZipFile(zip_path) as zf:
               names = zf.namelist()
               if any("_CodeSignature" in name for name in names):
-                  raise SystemExit(f"{zip_name}: unsigned Commander archive contains _CodeSignature")
+                  raise SystemExit(f"{zip_name}: unsigned Conn archive contains _CodeSignature")
               app_root = "Commander.app/"
               outside = sorted(name for name in names if not name.startswith(app_root))
               if outside:
@@ -1995,7 +1995,7 @@ jobs:
               if has_host:
                   if macos_entries & {"conn-cef-helper", "conn-cef-renderer"}:
                       raise SystemExit(
-                          f"{zip_name}: mixed Commander layout: flat CEF helpers in Contents/MacOS "
+                          f"{zip_name}: mixed Conn layout: flat CEF helpers in Contents/MacOS "
                           f"alongside nested Commander CEF Host.app"
                       )
                   if required_macos_entries != nested_macos:
@@ -2094,56 +2094,56 @@ jobs:
               out.write(f"cef_pin_status={cef_pin_status}\n")
           PY
 
-      - name: Authorize pinned Commander signing input
+      - name: Authorize pinned Conn signing input
         if: steps.verify.outputs.cef_pin_status == 'pinned'
         env:
-          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
-          CEF_VERSION: ${{ needs.build-commander.outputs.cef_version }}
-          CEF_ARCHIVE_SHA256: ${{ needs.build-commander.outputs.cef_archive_sha256 }}
-          CEF_ARCHIVE_BYTES: ${{ needs.build-commander.outputs.cef_archive_bytes }}
+          CEF_RELEASE_TAG: ${{ needs.build-conn.outputs.cef_release_tag }}
+          CEF_VERSION: ${{ needs.build-conn.outputs.cef_version }}
+          CEF_ARCHIVE_SHA256: ${{ needs.build-conn.outputs.cef_archive_sha256 }}
+          CEF_ARCHIVE_BYTES: ${{ needs.build-conn.outputs.cef_archive_bytes }}
         run: |
           set -euo pipefail
-          echo "Authorized pinned Commander signing input for commit $GITHUB_SHA (run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, CEF release $CEF_RELEASE_TAG, version $CEF_VERSION, sha256 $CEF_ARCHIVE_SHA256, bytes $CEF_ARCHIVE_BYTES)"
+          echo "Authorized pinned Conn signing input for commit $GITHUB_SHA (run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, CEF release $CEF_RELEASE_TAG, version $CEF_VERSION, sha256 $CEF_ARCHIVE_SHA256, bytes $CEF_ARCHIVE_BYTES)"
 
-      - name: Upload verified Commander signing input
+      - name: Upload verified Conn signing input
         id: upload_verified
         if: steps.verify.outputs.cef_pin_status == 'pinned'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: apple-signing-verified-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-verified-conn-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: verified/
           if-no-files-found: error
           retention-days: 7
 
-      - name: Confirm verified Commander artifact record
+      - name: Confirm verified Conn artifact record
         id: confirm_artifact
         if: steps.verify.outputs.cef_pin_status == 'pinned'
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: apple-signing-verified-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          ARTIFACT_NAME: apple-signing-verified-conn-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           ARTIFACT_ID: ${{ steps.upload_verified.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ steps.upload_verified.outputs.artifact-digest }}
           ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
           ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
           ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
           CEF_PIN_STATUS: ${{ steps.verify.outputs.cef_pin_status }}
-          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
+          CEF_RELEASE_TAG: ${{ needs.build-conn.outputs.cef_release_tag }}
         run: *confirm_verified_artifact
 
-      - name: Record unpinned Commander bootstrap readiness
+      - name: Record unpinned Conn bootstrap readiness
         if: steps.verify.outputs.cef_pin_status == 'unpinned-bootstrap'
         env:
-          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
+          CEF_RELEASE_TAG: ${{ needs.build-conn.outputs.cef_release_tag }}
           ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
           ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
           ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
         run: |
           set -euo pipefail
           {
-            echo "### Unpinned Commander Bootstrap Readiness (Not Eligible for Signing)"
+            echo "### Unpinned Conn Bootstrap Readiness (Not Eligible for Signing)"
             echo "- Target: \`commander-darwin-arm64\` (\`cef_pin_status=unpinned-bootstrap\`)"
             echo "- Fixed Chromium release \`$CEF_RELEASE_TAG\` was not published yet when this build ran."
-            echo "- No verified signing artifact (\`apple-signing-verified-commander-darwin-arm64-*\`) was uploaded; this build is never eligible for Hub signing."
+            echo "- No verified signing artifact (\`apple-signing-verified-conn-darwin-arm64-*\`) was uploaded; this build is never eligible for Hub signing."
             echo "- Staged ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
             echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -2940,7 +2940,7 @@ jobs:
       && github.repository == 'hardimpactdev/orbit' && inputs.ios
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` (Mac Studio only) when
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
-    # exact trust predicate from `build-commander`); hosted xcode-27 otherwise.
+    # exact trust predicate from `build-conn`); hosted xcode-27 otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_NICK_CI_ENABLED == 'true'

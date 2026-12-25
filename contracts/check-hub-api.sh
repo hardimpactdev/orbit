@@ -105,7 +105,7 @@
 set -euo pipefail
 # shellcheck source=contracts/check-hub-lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/check-hub-lib.sh"
-target="${CONN_GATEWAY_API_TARGET:-$repo/target/conn-gateway-api}"
+target="${CONN_HUB_API_TARGET:-$repo/target/conn-hub-api}"
 conn_target="${CONN_ROOT_TARGET:-$repo/target/conn-root}"
 contracts_target="${CONTRACTS_TARGET:-$repo/contracts/target}"
 
@@ -439,7 +439,7 @@ copy() { # copy <name> -> the copied crate dir
 # built for another copy would point elsewhere. All under the ignored negative root, apart from
 # the checkout's own targets.
 negative_targets
-negative_target="$negative_root/conn-gateway-api"
+negative_target="$negative_root/conn-hub-api"
 
 # src_unchanged <step> <copy>: nothing is generated for a `contract` id, so the copy's regenerated
 # src/ is byte-identical to the checkout's, and nothing pins the whole document.

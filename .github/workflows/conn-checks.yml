@@ -117,7 +117,7 @@ jobs:
         run: |
           {
             echo "CONN_ROOT_TARGET=$GITHUB_WORKSPACE/conn/target"
-            echo "CONN_GATEWAY_API_TARGET=$GITHUB_WORKSPACE/conn/apps/server/crates/conn-hub-api/target"
+            echo "CONN_HUB_API_TARGET=$GITHUB_WORKSPACE/conn/apps/server/crates/conn-hub-api/target"
           } >> "$GITHUB_ENV"
       # The server's sealed test runner (conn/apps/server/.cargo/config.toml) runs on Node.
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -162,7 +162,7 @@ jobs:
             contracts -> target
             conn -> target
             conn/apps/server/crates/conn-hub-api -> target
-          shared-key: conn-gateway-api-v3
+          shared-key: conn-hub-api-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The inventory (2b, api-drift) reads Swamp's cases with the proof runner's YAML loader.
       - name: Ensure PyYAML is available
@@ -248,8 +248,8 @@ jobs:
           workspaces: |
             contracts -> ../target/gateway-negative/contracts-export
             conn -> ../target/gateway-negative/conn-root
-            conn/apps/server/crates/conn-hub-api -> ../../../../target/gateway-negative/conn-gateway-api
-          shared-key: conn-gateway-api-neg-v2
+            conn/apps/server/crates/conn-hub-api -> ../../../../target/gateway-negative/conn-hub-api
+          shared-key: conn-hub-api-neg-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Proof n runs the exporter offline (`CARGO_NET_OFFLINE=true`), so populate the locked crate
       # registry for contracts/ before running the negative proofs.
@@ -362,7 +362,7 @@ jobs:
           fi
       # Real Cargo release-selection and Apple signing-plan graphs (~25s, metadata only):
       # catches manifest/lockfile changes that pull unintended crates into shipped binaries
-      # even when the Linux Station archive job itself is not selected.
+      # even when the Linux Conn Server archive job itself is not selected.
       - name: Release selection and Apple signing graph tests
         run: |
           set -euo pipefail

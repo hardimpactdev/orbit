@@ -65,7 +65,7 @@ needs the Developer ID identity.
   treated as GitHub-hosted): `.github/workflows/ci.yml` `macos-agent` and `release-agent-darwin`,
   `.github/workflows/macos-ipc.yml` `swift`, `.github/workflows/conn-gpui-checks.yml` `macos`,
   `.github/workflows/conn-ios-checks.yml` `apple`, and `.github/workflows/apple-signing-inputs.yml`
-  `build-station` and `build-commander` (all gated by `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
+  `build-conn-server` and `build-conn` (all gated by `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
   plus **two** release macOS jobs under `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON`
   (`.github/workflows/conn-server-release.yml` `macos` and `verify-signed`, gated by
   `ORBIT_NICK_CI_ENABLED` -> `orbit-nick` only for `workflow_dispatch` or `conn-server-v*` tag

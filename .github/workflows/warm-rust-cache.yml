@@ -227,7 +227,7 @@ jobs:
             contracts -> target
             conn -> target
             conn/apps/server/crates/conn-hub-api -> target
-          shared-key: conn-gateway-api-v3
+          shared-key: conn-hub-api-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Warm Gateway API workspaces
         if: steps.cache.outputs.cache-hit != 'true'
@@ -422,8 +422,8 @@ jobs:
           workspaces: |
             contracts -> ../target/gateway-negative/contracts-export
             conn -> ../target/gateway-negative/conn-root
-            conn/apps/server/crates/conn-hub-api -> ../../../../target/gateway-negative/conn-gateway-api
-          shared-key: conn-gateway-api-neg-v2
+            conn/apps/server/crates/conn-hub-api -> ../../../../target/gateway-negative/conn-hub-api
+          shared-key: conn-hub-api-neg-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Warm negative-proof workspaces
         if: steps.cache.outputs.cache-hit != 'true'
@@ -431,4 +431,4 @@ jobs:
           set -euo pipefail
           (cd contracts && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/contracts-export" cargo build --locked -p orbit-hub-openapi)
           (cd conn && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/conn-root" cargo test --locked -p conn-orbit --lib --no-run)
-          (cd conn/apps/server/crates/conn-hub-api && CARGO_TARGET_DIR="$PWD/../../../../target/gateway-negative/conn-gateway-api" cargo test --locked --no-run)
+          (cd conn/apps/server/crates/conn-hub-api && CARGO_TARGET_DIR="$PWD/../../../../target/gateway-negative/conn-hub-api" cargo test --locked --no-run)

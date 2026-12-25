@@ -45,7 +45,7 @@ class CargoWorkspace:
 # Orbit's root workspace is planned by plan.py; it has no path edge to or from Conn
 # (test_surfaces checks that against the real graphs).
 CONN_WORKSPACES = (
-    CargoWorkspace("conn-gateway-api", "conn/apps/server/crates/conn-hub-api"),
+    CargoWorkspace("conn-hub-api", "conn/apps/server/crates/conn-hub-api"),
     CargoWorkspace("conn-decode-check", "conn/apps/server/fixtures/decode-check"),
     CargoWorkspace("conn-server", "conn/apps/server"),
     CargoWorkspace("conn-desktop", "conn/apps/gpui"),
@@ -704,7 +704,7 @@ class Selection:
             "conn_server": self.server,
             "conn_server_packages": server_pkgs,
             "conn_server_release": self.server_release,
-            "conn_gateway_api": self.gateway_api,
+            "conn_hub_api": self.gateway_api,
             "conn_contracts": self.contracts,
             "conn_typescript": self.typescript,
             "conn_decode_check": self.decode_check,
@@ -947,7 +947,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             whole.update(ws.key for ws in CONN_WORKSPACES)
             hit = True
         if path.startswith(SERVER_WIDE_PREFIXES):
-            whole.update({"conn-server", "conn-gateway-api", "conn-decode-check"})
+            whole.update({"conn-server", "conn-hub-api", "conn-decode-check"})
             hit = True
         if path.startswith("conn/apps/server/helpers/sdk-host/"):
             result.server = result.server_release = True
@@ -1049,7 +1049,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if srv_own:
             result.server = True
             result.server_packages |= srv_own
-        result.gateway_api |= bool(own & set(g.members["conn-gateway-api"]))
+        result.gateway_api |= bool(own & set(g.members["conn-hub-api"]))
         result.decode_check |= bool(own & set(g.members["conn-decode-check"]))
     if seeds or whole:
         g = graph()
@@ -1073,7 +1073,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             if srv_affected:
                 result.server = True
                 result.server_packages |= srv_affected
-        result.gateway_api |= bool(affected & set(g.members["conn-gateway-api"]))
+        result.gateway_api |= bool(affected & set(g.members["conn-hub-api"]))
         result.decode_check |= bool(affected & set(g.members["conn-decode-check"]))
         # The committed Swift bindings are generated from conn-ffi's build, not its tests.
         built = g.built(seeds | {f for key in whole for f in g.members[key]})

@@ -173,24 +173,22 @@ run publishes both with their `.sha256` files, never as Latest. See
 [release handoff](../../../monorepo/README.md#builds-and-releases).
 
 Main builds. A push to `main` that changes the Linux server runs
-`.github/workflows/station-linux.yml`. A change selects the server when `release_selection.py`
+`.github/workflows/conn-server-linux.yml`. A change selects the server when `release_selection.py`
 selects `station-linux-x86_64`, and conservatively when that is uncertain. That workflow builds
-this tarball with the locked musl and Node steps above (`station-linux-build.yml`). It publishes
+this tarball with the locked musl and Node steps above (`conn-server-linux-build.yml`). It publishes
 the bytes unchanged to Orbit's rolling `builds-main` release as
 `https://github.com/hardimpactdev/orbit/releases/download/builds-main/orbit-station-<sha>-linux-x86_64.tar.gz`,
 where `<sha>` is the full 40-character main commit. It also publishes
 `orbit-station-<sha>-linux-x86_64.tar.gz.sha256`, which holds the lowercase SHA-256, two spaces,
 that exact basename and one LF, so `sha256sum --check --strict` works on it. Inside the archive
 is the versioned `conn-server-<version>-linux-x64/` folder. The job
-`Verify Linux Station archive` then downloads the pair and checks it with
-`tools/release/station-verify.sh`. These builds need no version bump or tag and are not
+`Verify Linux Conn Server archive` then downloads the pair and checks it with
+`tools/release/conn-server-verify.sh`. These builds need no version bump or tag and are not
 versioned releases. `builds-main` keeps the newest 20 complete pairs. A failed build, upload or
 verification shows as a red run that names the commit and stage. The last verified pair stays in
 place and Orbit's Gateway and Agent releases continue. Rerun the whole workflow for that commit
-to recover. Published bytes never change: a rebuild with other bytes fails. Pull requests that
-change the server must pass the same build, plus a two-build reproducibility check, before they
-merge. Installing on Instances belongs to #155. The contract, failure handling and consumer rules
-are in the [monorepo guide](../../../monorepo/README.md#linux-agent-station-on-builds-main).
+to recover. Published bytes never change: a rebuild with other bytes fails. Installing on
+Instances belongs to #155. The contract, failure handling and consumer rules are in the [monorepo guide](../../../monorepo/README.md#linux-conn-server-on-builds-main).
 
 ## Crates
 
