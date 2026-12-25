@@ -1537,10 +1537,11 @@ fn refresh_environment_commands(
         if !active {
             continue;
         }
-        run(
-            "/",
+        attach::restart_changed(
+            "restart",
             limits::UNIT_RESTART.as_secs(),
-            &["systemctl", "restart", unit],
+            std::slice::from_ref(unit),
+            |secs, argv| run("/", secs, argv),
         )
         .map_err(|_| {
             ActionError::coded(
@@ -3250,6 +3251,16 @@ mod tests {
                 .any(|c| c.iter().any(|a| a == "config:cache")),
             "worker role should still rebuild config:cache: {worker_calls:?}"
         );
+        // Each restart follows a reset of that unit's start count, so keys set in a row never leave it down.
+        for unit in &restart {
+            let at = |verb: &str| {
+                worker_calls
+                    .iter()
+                    .position(|c| c[1..] == [verb, "--", unit.as_str()])
+                    .unwrap_or_else(|| panic!("no {verb} of {unit}: {worker_calls:?}"))
+            };
+            assert!(at("reset-failed") < at("restart"), "{worker_calls:?}");
+        }
 
         // Combined and Web roles still reload FrankenPHP.
         for role in [ReleaseRole::Combined, ReleaseRole::Web] {
