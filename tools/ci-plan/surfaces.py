@@ -304,7 +304,7 @@ SCREEN_HELPER = REMOTE_CONTROL + "macos"
 SCREEN_PROTOCOL_VECTORS = "contracts/screen-transport/fixtures/"
 REMOTE_CONTROL_INPUTS = (
     "contracts/screen-transport/",
-    "crates/proto/", "crates/core-yaml/", "contracts/hub-shared-operations/", "contracts/hub-operations/",
+    "crates/proto/", "crates/atomic-file/", "crates/core-yaml/", "contracts/hub-shared-operations/", "contracts/hub-operations/",
 )
 RUST_BUILD_CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
 # The standalone build runs from apps/remote-control. Cargo and rustup also

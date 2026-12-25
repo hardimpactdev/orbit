@@ -26,7 +26,7 @@
 //!   resumes it, so it gets a fresh `config`, decoder record and keyframe at once.
 //! - **Clipboard.** A clipboard reply goes only to the viewer that asked for it. One asked for by
 //!   a replaced viewer goes to no one.
-//! - **Switch-off.** When `screen.json` turns the screen view off, the hub closes the viewer with
+//! - **Switch-off.** When `config.json` turns the screen view off, the hub closes the viewer with
 //!   [`CLOSE_SCREEN_DISABLED`] and hangs up on the helper, which releases every held key and
 //!   button when its client leaves. The watcher tells the hub; nothing polls.
 
@@ -887,7 +887,7 @@ async fn upstream(
     drop(reader);
 }
 
-/// Returns once `screen.json` no longer turns the screen view on: off, unreadable or invalid.
+/// Returns once `config.json` no longer turns the screen view on: off, unreadable or invalid.
 async fn until_switched_off(snapshot: &mut watch::Receiver<Snapshot>) {
     // A closed channel means the watcher stopped: keep the current state.
     let _ = snapshot.wait_for(|s| !s.enabled()).await;

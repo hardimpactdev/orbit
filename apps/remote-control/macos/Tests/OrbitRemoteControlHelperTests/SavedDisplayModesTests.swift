@@ -1,6 +1,6 @@
 import CoreGraphics
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 final class SavedDisplayModesTests: XCTestCase {
     private struct FakeMode: Equatable {

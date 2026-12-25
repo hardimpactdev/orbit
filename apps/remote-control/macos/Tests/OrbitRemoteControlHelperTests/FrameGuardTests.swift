@@ -2,7 +2,7 @@ import CoreMedia
 import CoreVideo
 import VideoToolbox
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 final class FrameGuardTests: XCTestCase {
     func testKeepsAtMostOneFrameInFlightAndDropsOlderPending() {

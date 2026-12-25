@@ -75,7 +75,7 @@ impl Snapshot {
         })
     }
 
-    /// Whether `screen.json` turns the screen view on. Unreadable is off.
+    /// Whether `config.json` turns the screen view on. Unreadable is off.
     #[must_use]
     pub fn enabled(&self) -> bool {
         self.screen.as_ref().is_ok_and(|s| s.enabled)

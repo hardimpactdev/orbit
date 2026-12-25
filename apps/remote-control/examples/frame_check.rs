@@ -90,10 +90,7 @@ async fn check(binary: &Path, live: Option<&Path>) -> Result<String, String> {
         u8::try_from(i).unwrap_or(0) ^ 0x5a
     }));
     let orbit = home.join(".orbit/remote-control");
-    let run = home.join(".conn/run");
-    for dir in [&orbit, &run] {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    std::fs::create_dir_all(&orbit).map_err(|e| format!("{}: {e}", orbit.display()))?;
     let write = |path: PathBuf, text: String| {
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
     };
@@ -105,9 +102,9 @@ async fn check(binary: &Path, live: Option<&Path>) -> Result<String, String> {
         orbit.join("instance.json"),
         format!(r#"{{"instance_id": {INSTANCE}}}"#),
     )?;
-    let socket = live.map_or_else(|| run.join("screen.sock"), Path::to_path_buf);
+    let socket = live.map_or_else(|| orbit.join("screen.sock"), Path::to_path_buf);
     write(
-        home.join(".conn/screen.json"),
+        orbit.join("config.json"),
         serde_json::json!({"enabled": true, "socket_path": socket}).to_string(),
     )?;
     if live.is_none() {
@@ -116,6 +113,7 @@ async fn check(binary: &Path, live: Option<&Path>) -> Result<String, String> {
     }
 
     let mut child = Command::new(binary)
+        .env_remove("ORBIT_REMOTE_CONTROL_CONFIG_PATH")
         .args([
             "serve",
             "--listen",
@@ -137,7 +135,8 @@ async fn check(binary: &Path, live: Option<&Path>) -> Result<String, String> {
         let mut addr_tx = Some(addr_tx);
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             eprintln!("  | {line}");
-            if let Some(addr) = line.strip_prefix("orbit-remote-control: listening on ")
+            // Every log line starts with the time and the pid.
+            if let Some((_, addr)) = line.split_once(" orbit-remote-control: listening on ")
                 && let Some(tx) = addr_tx.take()
             {
                 let _ = tx.send(addr.to_owned());

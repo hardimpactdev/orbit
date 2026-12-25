@@ -38,7 +38,7 @@ An example `node.json` for a host on the fleet network follows.
 
 - The service waits for the Technician to confirm the node identity and retries binding TCP port 3780 on that address, logging at most every 30 seconds while it waits. It then binds UDP on the same address once. If UDP fails, it logs why and serves TCP and WebSocket alone. The descriptor returns `{"version":1,"node":"mini"}`.
 - Only a v2 Hub token for this node works. The TCP peer must be in the configured WireGuard network and match the signed viewer `wireguard_ip`. Only this address can use the UDP offer. VM tokens work only in a VM.
-- **Allow Remote Control** writes `~/.orbit/remote-control/screen.json`. First install creates it with `{"enabled":true}`. Reinstall preserves the switch. Turning it off closes the current stream with 4403 and refuses connections until you turn it back on. It leaves Hub settings unchanged. The helper uses `screen.sock` and answers permission probes on `status.sock` in the same folder. A host ignores socket overrides.
+- **Allow Remote Control** writes `~/.orbit/remote-control/config.json`. First install creates it with `{"enabled":true}`. Reinstall preserves the switch. Turning it off closes the current stream with 4403 and refuses connections until you turn it back on. It leaves Hub settings unchanged. The helper uses `screen.sock` and answers permission probes on `status.sock` in the same folder. A host ignores socket overrides.
 - The service connects to the root Technician at `/var/run/orbit-remote-control.sock`. The Technician checks the console UID and validates the connecting process’s audit token against the delivered Developer ID team and bundle identifier. The [local link](../../crates/proto/src/host_link.rs) carries readiness, the local switch, individual permission flags, the viewing node and revocations. Orbit Agent pushes changes to Orbit.app on its existing local subscription. A red menu bar dot indicates a live viewer. Open the flyout to see which node is watching. Only readiness goes to Hub. Video goes directly to the viewer.
 - Losing the link immediately ends the viewer and blocks new admissions. The service retries every 250 ms. After a disconnect, only tokens issued after reconnection work. An unscoped `remote_control.drop_peer` ends that viewer’s TCP and UDP session and blocks its address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. It replays the remaining time before each activation, including after a restart. An order naming an Instance affects only that VM.
 - The node reports `ready` when the service is listening, the switch is on, the helper answers and all three permissions are granted. A missing grant produces `needs_permissions`. A paused host or unavailable service or helper produces `not_running`. While paused, the service still checks permissions for Settings.
@@ -52,7 +52,7 @@ An example `node.json` for a host on the fleet network follows.
 | Stream | `GET /screen/ws` with `Authorization: Bearer <Hub token>`. It carries the screen protocol of `conn-ws::screen`, copied in `src/protocol.rs`. |
 | Hub key | `~/.orbit/remote-control/hub.pub`: the Hub's 32-byte ed25519 public key as base64 (standard or URL-safe, padded or not) or 64 hex digits. Technician writes it. |
 | Instance | `~/.orbit/remote-control/instance.json`: `{"instance_id": n}`. Technician writes it. |
-| Screen switch | `~/.conn/screen.json`, shared with Factory: `{"enabled": true}` turns the screen view on. Off when missing. `socket_path` names another helper socket. |
+| Screen switch | `~/.orbit/remote-control/config.json`: `{"enabled": true}` turns the screen view on. Off when missing. `socket_path` names another helper socket. |
 
 The service watches all three files with FSEvents and polls nothing. A change takes effect without a restart,
 including a write to a temporary file that is then renamed over the old one. When `hub.pub` or `instance.json` is
@@ -77,7 +77,7 @@ Both ends answer pings. The guest pings every 5 seconds and closes after 15 seco
 | `401` | `malformed_token`, `bad_signature`, `unknown_version`, `unknown_scope`, `wrong_instance`, `expired` | `orbit_proto::remote_control::verify` refused the token. |
 | `401` | `issued_before_start` | The token's `iat` (seconds × 1000) is at or before the service's start or the host's last reconnection, in Unix milliseconds. |
 | `401` | `replayed` | Its `jti` was accepted before. |
-| `403` | `screen_disabled` | `screen.json` has the screen view off. |
+| `403` | `screen_disabled` | `config.json` has the screen view off. |
 | `502` | `helper_unavailable` | The helper's socket did not accept. |
 
 Each `jti` is consumed atomically, once, and remembered until `exp` + 5 s, when the verifier refuses the token
@@ -90,7 +90,7 @@ same second as the start counts as before it, and the client asks the Hub for a 
 | --- | --- |
 | `4409` | A newer viewer took over. The old socket closes cleanly, so a viewer that reconnects replaces its own stale session. |
 | `4401` | The key or identity changed, the host link closed or the Technician revoked the viewer. |
-| `4403` | `screen.json` turned the screen view off. |
+| `4403` | `config.json` turned the screen view off. |
 | `1011` | The helper went away, or another dialer took the helper over. |
 | `1008` | The viewer did not read its control messages. |
 
@@ -165,9 +165,13 @@ While video waits for a recovery keyframe (deltas dropped, a lost frame, or Comm
 
 The viewer reports completed video every 125 ms while frames arrive. If the oldest unacknowledged frame reaches 500 ms, the service switches back to the WebSocket and asks the helper for a fresh keyframe. A new `config` epoch or decoder record clears the unacknowledged frames, since the viewer never reports the frames of an old one. Every fallback logs why: the service names the overdue frame or the missing bind, and Commander writes `event=udp_fallback reason=` with `udp_stop`, `socket_error` or `bind_failed` to `handover.log`. An idle screen with no outstanding frames can stay on UDP indefinitely. Since all feedback goes over the WebSocket, a still or paused screen sends no datagram either way, so the viewer sends its bind datagram again after each 25 s without one; the service ignores the repeat. It keeps a relay's flow open: the Technician's VM relay drops a flow after 60 s without traffic, which would otherwise end UDP for good on the next frame. Each second that carries video, `screen_transport` logs the carrier, frames, packets and resends; an idle second logs nothing. Closing or replacing the viewer discards the binding and resend history.
 
-## Coexisting with Factory
+## Upgrading from earlier versions
 
-Host mode leaves Factory Portal, its switch, socket and LaunchAgent alone. In a VM the helpers share `~/.conn/run/screen.sock`. The VM installer boots out `com.nckrtl.remote-control` and
+`install` and `serve` move an earlier switch to `~/.orbit/remote-control/config.json` (mode 0600), with its state. A VM takes it from `~/.conn/screen.json`, or else from `~/.orbit/remote-control/screen.json`. A host takes it only from `~/.orbit/remote-control/screen.json`. Orbit.app does the same on a host when it reads or saves the switch. An existing `config.json` always wins and is never replaced, and `hub.pub`, `instance.json` and `node.json` stay as they are. A `socket_path` naming the old default `~/.conn/run/screen.sock` is dropped. `install` stops on an old switch it cannot read.
+
+Run `install` after replacing the app in a VM: the LaunchAgents name the helper's socket and the logs. Then check that **Orbit Remote Control Helper** still has Screen Recording and Accessibility, on every managed Mac and in every VM template, and grant them again where macOS asks.
+
+Host mode leaves Factory Portal, its switch, socket and LaunchAgent alone. The VM installer boots out `com.nckrtl.remote-control` and
 `com.nckrtl.conn-screen` and removes both plists from `~/Library/LaunchAgents` so they stay unloaded at login.
 
 ## Build
@@ -190,7 +194,7 @@ For a live check in a Mac VM, run the frame check against a real helper socket:
 cargo build --release --locked --manifest-path apps/remote-control/Cargo.toml --example frame_check
 apps/remote-control/target/release/examples/frame_check \
   "apps/remote-control/target/bundle/Orbit Remote Control.app/Contents/MacOS/orbit-remote-control" \
-  --helper-socket ~/.conn/run/screen.sock
+  --helper-socket ~/.orbit/remote-control/screen.sock
 ```
 
 ## Install
@@ -204,12 +208,12 @@ Run this as the user who logs in to the VM's desktop:
 It writes and loads two LaunchAgents in `gui/<uid>`, booting out older copies first:
 
 - `dev.hardimpact.orbit.remote-control`: the service, `orbit-remote-control serve`, with `RunAtLoad` and `KeepAlive`. It logs to
-  `~/Library/Logs/remote-control.log`: each line starts with the UTC time to the millisecond and `pid=`, and a
+  `~/Library/Logs/orbit-remote-control.log`: each line starts with the UTC time to the millisecond and `pid=`, and a
   serving process first logs `starting version=… commit=…`, the commit `build-app.sh` stamped as `OrbitSourceCommit`.
-- `dev.hardimpact.orbit.remote-control.helper`: the helper, socket-activated on `~/.conn/run/screen.sock` (mode 0600, in a 0700 folder),
-  with no `KeepAlive`. It logs to `~/Library/Logs/remote-control-helper.log`.
+- `dev.hardimpact.orbit.remote-control.helper`: the helper, socket-activated on `~/.orbit/remote-control/screen.sock` (mode 0600, in a 0700 folder),
+  with no `KeepAlive`. It logs to `~/Library/Logs/orbit-remote-control-helper.log`.
 
-It creates `~/.orbit/remote-control` with mode 0700 and leaves `screen.json` alone.
+It creates `~/.orbit/remote-control` with mode 0700. It leaves an existing `config.json` alone, and in a VM creates none.
 
 ## Service flags
 
@@ -219,6 +223,8 @@ It creates `~/.orbit/remote-control` with mode 0700 and leaves `screen.json` alo
 | `--listen <addr:port>` | VM only. Listen elsewhere. Default `0.0.0.0:3780`. |
 | `--gateway <ip>` | VM only. Accept only this peer instead of the looked-up default gateway. |
 | `--home <dir>` | Read the files under another home. Default `$HOME`. |
+
+`ORBIT_REMOTE_CONTROL_CONFIG_PATH` names another `config.json` by absolute path, for `serve` and `install`. `install` writes it into the service's LaunchAgent. Nothing is migrated into that file, and Orbit.app keeps using the standard one.
 
 ## Checks
 

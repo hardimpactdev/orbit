@@ -7,7 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::config::{self, Paths};
+use orbit_atomic_file::Publish;
+
+use crate::config::{self, CONFIG_PATH_ENV, Paths};
 
 /// The service's launchd label and bundle id.
 pub const SERVICE_LABEL: &str = "dev.hardimpact.orbit.remote-control";
@@ -59,7 +61,7 @@ pub fn install(
     uid: u32,
     launchctl: impl Fn(&[&str]) -> io::Result<bool>,
 ) -> Result<String, String> {
-    install_mode(app, home, uid, launchctl, Mode::Vm)
+    install_mode(app, home, uid, launchctl, Mode::Vm, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,12 +70,17 @@ pub enum Mode {
     Vm,
 }
 
+/// [`install`] for either mode. `config` is the value of [`CONFIG_PATH_ENV`]: the installed service gets it too.
+///
+/// # Errors
+/// What failed, in a sentence.
 pub fn install_mode(
     app: &Path,
     home: &Path,
     uid: u32,
     launchctl: impl Fn(&[&str]) -> io::Result<bool>,
     mode: Mode,
+    config: Option<PathBuf>,
 ) -> Result<String, String> {
     let app =
         std::fs::canonicalize(app).map_err(|e| format!("cannot find {}: {e}", app.display()))?;
@@ -105,7 +112,8 @@ pub fn install_mode(
     let paths = match mode {
         Mode::Vm => Paths::under(home),
         Mode::Host => Paths::host(home),
-    };
+    }
+    .with_config(config)?;
     let (service_template, helper_template) = if mode == Mode::Host {
         // Specialize only the installed plists. The signed templates also serve VM installs.
         let service = service_template.replace("<!-- HOST_ARGUMENT -->", "<string>--host</string>");
@@ -130,6 +138,24 @@ pub fn install_mode(
     } else {
         (service_template, helper_template)
     };
+    let service_template = if paths.screen == Paths::under(home).screen {
+        service_template
+    } else {
+        // launchd passes the service none of this shell's environment.
+        let service = service_template.replace(
+            "<!-- ENVIRONMENT -->",
+            &format!(
+                "<key>EnvironmentVariables</key><dict>\n\t\t<key>{CONFIG_PATH_ENV}</key><string>__CONFIG_PATH__</string></dict>"
+            ),
+        );
+        if service == service_template {
+            return Err(format!(
+                "this LaunchAgent template does not support {CONFIG_PATH_ENV}"
+            ));
+        }
+        service
+    };
+    config::migrate(&paths).map_err(|e| format!("cannot migrate the screen switch: {e}"))?;
     let screen = config::load_screen(&paths.screen).map_err(|e| format!("cannot read {e}"))?;
     let socket = screen
         .socket_path
@@ -140,7 +166,8 @@ pub fn install_mode(
         &service_template,
         &[
             ("__EXECUTABLE_PATH__", &app.join(SERVICE_EXECUTABLE)),
-            ("__LOG_PATH__", &logs.join("remote-control.log")),
+            ("__CONFIG_PATH__", &paths.screen),
+            ("__LOG_PATH__", &logs.join("orbit-remote-control.log")),
         ],
     )?;
     let helper_plist = render(
@@ -149,7 +176,10 @@ pub fn install_mode(
             ("__APP_PATH__", &helper),
             ("__SOCKET_PATH__", &socket),
             ("__STATUS_PATH__", &socket.with_file_name("status.sock")),
-            ("__LOG_PATH__", &logs.join("remote-control-helper.log")),
+            (
+                "__LOG_PATH__",
+                &logs.join("orbit-remote-control-helper.log"),
+            ),
         ],
     )?;
 
@@ -174,20 +204,18 @@ pub fn install_mode(
         launchctl(&["bootout", &format!("{domain}/{label}")])
             .map_err(|e| format!("cannot boot out {label}: {e}"))
     };
-    if mode == Mode::Host
-        && !paths
-            .screen
-            .try_exists()
-            .map_err(write_error(&paths.screen))?
-    {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&paths.screen)
-            .and_then(|mut file| file.write_all(br#"{"enabled":true}"#))
-            .map_err(write_error(&paths.screen))?;
+    if mode == Mode::Host {
+        // A switch that exists keeps its state.
+        match Publish::new(0o600)
+            .create_parent(0o700)
+            .no_replace()
+            .write(&paths.screen, br#"{"enabled":true}"#)
+        {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(write_error(&paths.screen)(e));
+            }
+            _ => {}
+        }
     }
     if mode == Mode::Vm {
         // launchd reads these again at login. Neither old job may reclaim the socket.
@@ -222,7 +250,7 @@ pub fn install_mode(
 }
 
 /// Makes the socket's folder private, since the helper refuses one others may enter. A new
-/// folder, or the default `~/.conn/run`, becomes 0700; an existing custom folder is left as it is.
+/// folder, or the default `~/.orbit/remote-control`, becomes 0700; an existing custom folder is left as it is.
 fn prepare_socket_dir(dir: &Path, is_default: bool) -> io::Result<()> {
     let existed = std::fs::symlink_metadata(dir).is_ok();
     config::create_private_dir(dir)?;
@@ -328,12 +356,18 @@ mod tests {
                     Ok(true)
                 },
                 Mode::Host,
+                None,
             )
             .unwrap()
         };
         install();
         let paths = Paths::host(&home);
         assert!(config::load_screen(&paths.screen).unwrap().enabled);
+        let mode = std::fs::metadata(&paths.screen)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
         std::fs::write(&paths.screen, br#"{"enabled":false}"#).unwrap();
         install();
         assert!(!config::load_screen(&paths.screen).unwrap().enabled);
@@ -354,6 +388,59 @@ mod tests {
         assert!(helper.contains("<string>--socket</string>"));
         assert!(helper.contains(".orbit/remote-control/screen.sock"));
         assert!(helper.contains(".orbit/remote-control/status.sock"));
+        assert!(helper.contains("/Library/Logs/orbit-remote-control-helper.log<"));
+        assert!(plist(SERVICE_LABEL).contains("/Library/Logs/orbit-remote-control.log<"));
+        assert!(!plist(SERVICE_LABEL).contains(CONFIG_PATH_ENV));
+    }
+
+    #[test]
+    fn install_moves_the_switch_before_it_would_create_or_read_one() {
+        for (mode, old, enabled) in [
+            (Mode::Host, ".orbit/remote-control/screen.json", false),
+            (Mode::Vm, ".conn/screen.json", true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let old = home.join(old);
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            let app = fake_app(root.path());
+            let install = || install_mode(&app, &home, 501, |_| Ok(true), mode, None);
+
+            // A switch nobody can read is never replaced by the host's default, on.
+            std::fs::write(&old, "{").unwrap();
+            assert!(install().unwrap_err().contains("cannot migrate"));
+            std::fs::write(&old, format!(r#"{{"enabled":{enabled}}}"#)).unwrap();
+            install().unwrap();
+            let config = home.join(".orbit/remote-control/config.json");
+            assert_eq!(config::load_screen(&config).unwrap().enabled, enabled);
+            assert!(!old.exists());
+        }
+    }
+
+    #[test]
+    fn install_hands_the_config_override_to_the_service() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let app = fake_app(root.path());
+        let config = root.path().join("a & b/remote.json");
+        let install = |config: &Path| {
+            install_mode(
+                &app,
+                &home,
+                501,
+                |_| Ok(true),
+                Mode::Host,
+                Some(config.into()),
+            )
+        };
+        assert!(install(Path::new("remote.json")).is_err());
+        install(&config).unwrap();
+        assert!(config::load_screen(&config).unwrap().enabled);
+        assert!(!Paths::host(&home).screen.exists());
+        let service = home.join(format!("Library/LaunchAgents/{SERVICE_LABEL}.plist"));
+        let service = std::fs::read_to_string(service).unwrap();
+        assert!(service.contains(&format!("<key>{CONFIG_PATH_ENV}</key><string>")));
+        assert!(service.contains("a &amp; b/remote.json</string>"));
     }
 
     #[test]
@@ -401,20 +488,27 @@ mod tests {
             "{}/Contents/MacOS/orbit-remote-control-helper",
             app.join(HELPER_BUNDLE).display()
         )));
-        assert!(helper.contains(&home.join(".conn/run/screen.sock").display().to_string()));
+        assert!(
+            helper.contains(
+                &home
+                    .join(".orbit/remote-control/screen.sock")
+                    .display()
+                    .to_string()
+            )
+        );
         let service =
             std::fs::read_to_string(agents.join("dev.hardimpact.orbit.remote-control.plist"))
                 .unwrap();
         assert!(service.contains("<string>dev.hardimpact.orbit.remote-control</string>"));
         assert!(service.contains(&app.join(SERVICE_EXECUTABLE).display().to_string()));
-        for dir in [home.join(".conn/run"), home.join(".orbit/remote-control")] {
-            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "{}", dir.display());
-        }
+        let dir = home.join(".orbit/remote-control");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
         assert!(
-            !home.join(".conn/screen.json").exists(),
-            "screen.json is left alone"
+            !dir.join("config.json").exists(),
+            "a VM's missing switch stays off"
         );
+        assert!(!home.join(".conn").exists());
     }
 
     #[test]

@@ -135,7 +135,8 @@ fi
 /// pending kickstart cannot kill the new server. Re-registering the server clears launchd's throttle.
 ///
 /// `$4` = `scrub` seals a template instead: the server stays unloaded, and its state, the Instance files and the
-/// managed proxy block that [`INSTALL_FILES`] wrote to `.zshenv` are removed.
+/// managed proxy block that [`INSTALL_FILES`] wrote to `.zshenv` are removed. Remote Control keeps `config.json`, the
+/// template's own switch, and the socket launchd listens on.
 const CONN_RESTART_SCRIPT: &str = concat!(
     "set -eu\n",
     select_conn_label!(),
@@ -179,7 +180,7 @@ fi
 if [ "${4:-}" = scrub ]; then
     [ -f "$plist" ] && ! loaded "$label" && ! loaded "$reload_label" || exit 1
     /bin/rm -f -- "$home/.config/orbit/instance" "$home/.config/orbit/model.env" "$home/.codex/config.toml"
-    /bin/rm -rf -- "$home/.orbit/remote-control"
+    /bin/rm -f -- "$home/.orbit/remote-control/hub.pub" "$home/.orbit/remote-control/instance.json"
     profile="$home/.zshenv"
     if [ -f "$profile" ]; then
         umask 077

@@ -26,7 +26,7 @@ final class Session: VideoSink, @unchecked Sendable {
 
     init(fd: Int32, id: Int, onEnd: @escaping (Session) -> Void) {
         self.id = id
-        self.queue = DispatchQueue(label: "com.nckrtl.conn-screen.session.\(id)", qos: .userInteractive)
+        self.queue = DispatchQueue(label: "dev.hardimpact.orbit.remote-control.helper.session.\(id)", qos: .userInteractive)
         self.pipeline = VideoPipeline(queue: queue, owner: id)
         self.onEnd = onEnd
         pipeline.sink = self

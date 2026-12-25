@@ -11,7 +11,7 @@ Serves the Mac's display as H.264 (its own, or a virtual one sized to the viewer
 input for Remote Control, over a Unix socket.
 
   --socket <path>         The socket to bind when launchd did not pass one
-                          (default: ~/.conn/run/screen.sock).
+                          (default: ~/.orbit/remote-control/screen.sock).
   --request-permissions   Ask for Screen Recording, Accessibility and event posting, print
                           the three states and exit.
   --self-test             Capture and encode the main display until the first IDR and its
@@ -69,7 +69,7 @@ func parseArguments(_ arguments: [String]) throws -> Mode {
 
 /// Captures the main display until the first IDR and its avcC, then exits.
 final class SelfTest: VideoSink, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.nckrtl.conn-screen.self-test", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "dev.hardimpact.orbit.remote-control.helper.self-test", qos: .userInteractive)
     private let pipeline: VideoPipeline
     private var avcConfigBytes: Int?
     private var encodedSize = ""

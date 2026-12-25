@@ -1072,6 +1072,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "orbit-atomic-file"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "orbit-core-yaml"
 version = "0.1.0"
 dependencies = [
@@ -1367,6 +1374,7 @@ dependencies = [
  "ipnet",
  "libc",
  "notify",
+ "orbit-atomic-file",
  "orbit-proto",
  "screen-transport",
  "serde",

@@ -64,8 +64,8 @@ service_bin="$target/release/remote-control"
 echo "build-app: building the helper" >&2
 helper_build=(swift build -c release --arch arm64 --package-path "$here/macos" --scratch-path "$work/swift-build")
 "${helper_build[@]}" >&2 || fail "swift build of the helper failed"
-helper_bin="$("${helper_build[@]}" --show-bin-path)/ConnScreen"
-[[ -x "$helper_bin" ]] || fail "swift build made no ConnScreen binary at $helper_bin"
+helper_bin="$("${helper_build[@]}" --show-bin-path)/OrbitRemoteControlHelper"
+[[ -x "$helper_bin" ]] || fail "swift build made no OrbitRemoteControlHelper binary at $helper_bin"
 
 app="$work/$NAME.app"
 helper="$app/Contents/Helpers/$HELPER_NAME.app"

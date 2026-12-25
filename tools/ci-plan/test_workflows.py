@@ -3600,7 +3600,7 @@ class WorkflowTests(unittest.TestCase):
                         resources = ROOT / "apps/remote-control" / ("macos/Resources" if nested else "resources")
                         agent = plistlib.loads((resources / f"{identifier}.plist").read_bytes())
                         if nested and mismatch in info:
-                            info[mismatch] = "ConnScreen"
+                            info[mismatch] = "OrbitRemoteControlHelper"
                         if nested and mismatch == "ProgramArguments":
                             agent[mismatch] = ["__EXECUTABLE_PATH__", "serve"]
                         for path, data, mode in (("Info.plist", plistlib.dumps(info), 0o100644),

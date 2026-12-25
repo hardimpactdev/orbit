@@ -4,7 +4,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use remote_control::{
     auth::Gate,
-    config::Paths,
+    config::{self, CONFIG_PATH_ENV, Paths},
     gateway::PeerFilter,
     hub::Hub,
     install,
@@ -18,7 +18,8 @@ const USAGE: &str = "usage:
       In a VM, allow the default gateway or --gateway on the guest listener.
   orbit-remote-control install [--host] [--app <Orbit Remote Control.app>]
       Install and load the service's and the helper's LaunchAgents for this user.
-  orbit-remote-control --version";
+  orbit-remote-control --version
+  ORBIT_REMOTE_CONTROL_CONFIG_PATH names another config.json for serve and install.";
 
 fn main() {
     // Tokens issued at or before this moment are refused.
@@ -48,6 +49,11 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
+}
+
+/// The `config.json` to use in place of the standard one.
+fn config_path() -> Option<PathBuf> {
+    std::env::var_os(CONFIG_PATH_ENV).map(PathBuf::from)
 }
 
 /// `--flag value` pairs; `None` on anything else.
@@ -107,7 +113,21 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
         let host = host || paths.node.as_ref().is_some_and(
             |p| !matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
         );
-        let paths = if host { paths } else { Paths::under(&home) };
+        let paths = if host { paths } else { Paths::under(&home) }
+            .with_config(config_path())
+            .map_err(std::io::Error::other)?;
+        match config::migrate(&paths) {
+            Ok(None) => {}
+            Ok(Some(old)) => remote_control::log!(
+                "orbit-remote-control: moved {} to {}",
+                old.display(),
+                paths.screen.display()
+            ),
+            // The switch then reads as off. The service still answers with its descriptor.
+            Err(error) => {
+                remote_control::log!("orbit-remote-control: cannot migrate the switch: {error}");
+            }
+        }
         let (snapshot, _watching) = watch::spawn(paths)?;
         let service = Arc::new(Service {
             hub: Hub::new(snapshot.clone()),
@@ -203,7 +223,7 @@ fn run_install(args: &[String]) -> i32 {
         }
         Ok(status.success())
     };
-    match install::install_mode(&app, &home, uid, launchctl, mode) {
+    match install::install_mode(&app, &home, uid, launchctl, mode, config_path()) {
         Ok(message) => {
             println!("{message}");
             0

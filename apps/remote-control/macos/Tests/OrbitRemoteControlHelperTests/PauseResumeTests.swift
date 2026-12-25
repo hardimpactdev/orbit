@@ -3,7 +3,7 @@ import CoreVideo
 import ScreenCaptureKit
 import VideoToolbox
 import XCTest
-@testable import ConnScreen
+@testable import OrbitRemoteControlHelper
 
 /// `pause` stops capture and encoding but keeps the display, the virtual one too; nothing
 /// restarts video while paused; `resume` applies what was asked meanwhile and sends a fresh

@@ -2630,7 +2630,7 @@ class MacTaskCheckProfile(unittest.TestCase):
                 self.assertEqual(local, expected)
 
     def test_screen_helper_requires_swift_on_mac(self):
-        steps = self.profiled(surfaces.SCREEN_HELPER + "/Sources/ConnScreen/Encoder.swift")
+        steps = self.profiled(surfaces.SCREEN_HELPER + "/Sources/OrbitRemoteControlHelper/Encoder.swift")
         swift, = [s for s in steps if s.argv[0] == "swift"]
         self.assertFalse(swift.needs or swift.deferred)
         with patch.dict(swift.env, PATH=""):
@@ -2642,7 +2642,7 @@ class MacTaskCheckProfile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             package = surfaces.SCREEN_HELPER
-            steps = self.profiled(package + "/Tests/ConnScreenTests/FrameGuardTests.swift")
+            steps = self.profiled(package + "/Tests/OrbitRemoteControlHelperTests/FrameGuardTests.swift")
             swift, = [s for s in steps if s.group == "remote-control" and s.cwd == "."]
             self.assertFalse(swift.deferred or swift.needs)
             self.assertEqual(swift.argv, ["swift", "test", "--package-path", package])
