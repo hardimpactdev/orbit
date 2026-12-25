@@ -1,17 +1,17 @@
 import { isIPv4 } from "node:net";
-import { command, exec, script, type World } from "./incus";
-import type { App } from "./topology";
+import { backingFree, exec, script, type World } from "./incus";
+import type { Node } from "./topology";
 
 export const project = (prod: boolean) => (prod ? "orbit-releases" : "orbit-instances");
 const releases = ["--project", project(true)];
 
-export function inventory(w: World, node: App, prod: boolean) {
+export function inventory(w: World, node: Node, prod: boolean) {
   const list = sampleInventory(w, node, prod);
   if (list === null) throw Error(node + " incomplete Incus inventory");
   return list;
 }
 
-export function sampleInventory(w: World, node: App, prod: boolean) {
+export function sampleInventory(w: World, node: Node, prod: boolean) {
   const list = exec(w, node, ["incus", "list", "--project", project(prod), "--format=json"]);
   return parseInventory(list);
 }
@@ -46,7 +46,7 @@ export function parseInventory(list: string) {
 
 export type Container = ReturnType<typeof inventory>[number];
 
-export function snapshots(w: World, node: App, id: number): string[] {
+export function snapshots(w: World, node: Node, id: number): string[] {
   const list = exec(w, node, [
     "incus",
     "snapshot",
@@ -59,7 +59,7 @@ export function snapshots(w: World, node: App, id: number): string[] {
   return list ? list.split("\n") : [];
 }
 
-export function backend(w: World, node: App, container: Container, domain: string, path: "/" | "/up") {
+export function backend(w: World, node: Node, container: Container, domain: string, path: "/" | "/up") {
   const { address, name } = container;
   if (!address || !isIPv4(address) || !/^instance-\d+-[0-9a-f]{12}$/.test(name))
     throw Error("invalid container address or name");
@@ -92,7 +92,7 @@ sha256sum "$body"
   return { ...container, head, path, status_code: +status, body_sha256, at: Date.now() };
 }
 
-export function capacity(w: World, node: App) {
+export function capacity(w: World, node: Node) {
   const [available, size, free] = script(
     w,
     node,
@@ -103,7 +103,7 @@ df -B1 --output=size,avail /var/lib/orbit/release-pool | tail -1
   )
     .split(/\s+/)
     .map(Number);
-  const backing = Number(command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1));
+  const backing = backingFree(w);
   const resources = { available: available * 1024, size, free, backing };
   // The product owns build memory admission. Check the actual pool and its backing filesystem.
   if (!(available > 0 && size >= free && free >= Math.max(2 ** 30, size / 10) && backing >= 2 ** 30))

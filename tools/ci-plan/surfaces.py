@@ -350,6 +350,14 @@ ORBIT_KNOWN = (
     "Cargo.toml", "Cargo.lock", "clippy.toml", *RUST_BUILD_CONFIG, *TRUSTED_PROSE,
 )
 
+# What proofs/offline/ reads. The live proofs themselves need Incus and never run in CI jobs.
+PROOFS_OFFLINE = ("proofs/", ".github/workflows/proofs-spike.yml", "crates/hub/Cargo.toml", "crates/agent/Cargo.toml")
+
+
+def proofs_offline_input(path: str) -> bool:
+    return any(path == p or (p.endswith("/") and path.startswith(p)) for p in PROOFS_OFFLINE)
+
+
 # Root CI jobs that check (not release). plan.py emits a subset; gate.py requires exactly it.
 def is_prose(path: str) -> bool:
     """The exempt standalone prose: TRUSTED_PROSE and IOS_DOCS, which no CI job reads."""
@@ -693,6 +701,7 @@ class Selection:
     screen_helper: bool = False
     static_php: bool = False  # static PHP definition, pins and script tests (in tooling)
     provider_proofs: bool = False  # offline tests of the isolated provider package checks (in tooling)
+    proofs_offline: bool = False  # the live proof engine's offline tests (Bun, no Incus), in tooling
     full: list[str] = field(default_factory=list)  # why every check runs
     clean: bool = False  # run without restored caches
     unknown: list[str] = field(default_factory=list)
@@ -725,6 +734,7 @@ class Selection:
             "conn_release_tools": self.release_tools and not self.server,
             "static_php": self.static_php,
             "provider_proofs": self.provider_proofs,
+            "proofs_offline": self.proofs_offline,
             "gateway_inventory": self.gateway_inventory,
             # The tooling job's own checks (actionlint, the ci-plan and monorepo tests, verify-import),
             # which run whenever the job did before the inventory step joined it.
@@ -732,7 +742,7 @@ class Selection:
         }
 
     def tooling_checks(self) -> bool:
-        return self.tooling or self.static_php or (self.release_tools and not self.server)
+        return self.tooling or self.static_php or self.proofs_offline or (self.release_tools and not self.server)
 
     def jobs(self) -> set[str]:
         jobs = set()
@@ -771,7 +781,7 @@ def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
         server_release=True, gateway_api=True, contracts=True, typescript=True, decode_check=False,
         panels=set(panel_folders(root)), panel_starter=True, overlay=True, conn_docs=True,
         ios=True, ios_rust=True, tooling=True, macos_ipc=True, remote_control=True, static_php=True, gateway_inventory=True,
-        provider_proofs=True,
+        provider_proofs=True, proofs_offline=True,
         screen_helper=True, full=[reason], clean=clean,
     )
 
@@ -846,6 +856,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             result.static_php = True
         if path.startswith(PROVIDER_PROOFS):
             result.provider_proofs = True
+        if proofs_offline_input(path):
+            result.proofs_offline = True
         if path in PROJECT_ACTION_FILES:
             result.tooling = True  # monorepo/test_check.py keeps the two files equivalent
         if path == PLANNER_LAUNCHER:

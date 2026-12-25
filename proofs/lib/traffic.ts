@@ -1,4 +1,4 @@
-import { exec, script, type World } from "./incus";
+import { exec, execAsync, script, settle, type World } from "./incus";
 
 export function listen(w: World, port: number) {
   exec(w, "app-dev", [
@@ -13,19 +13,32 @@ export function listen(w: World, port: number) {
 
 // Only a connect timeout is a candidate drop. ECONNREFUSED, bad routes,
 // missing tools and failures of the outer Incus command stay errors.
-export function probe(w: World, peer: "allowed" | "denied" | "app-dev", port: number) {
+type Peer = "allowed" | "denied" | "app-dev";
+function connection(w: World, peer: Peer, port: number) {
   const host = peer === "app-dev" ? "127.0.0.1" : w.ips["app-dev"];
-  const output = exec(
-    w,
-    peer,
-    ["bash", "-s", "--", host, String(port)],
-    `
+  const input = `
 timeout 2 bash -c 'exec 3<>/dev/tcp/$1/$2' connect "$1" "$2" 2>&1
 printf 'connect=%s' "$?"
-`,
-    10,
+`;
+  return { host, args: ["bash", "-s", "--", host, String(port)], input };
+}
+
+export function probe(w: World, peer: Peer, port: number) {
+  const { host, args, input } = connection(w, peer, port);
+  return { peer, host, port, output: exec(w, peer, args, input, 10) };
+}
+
+// Rules do not change within one stage, so its connections can wait out their
+// drop timeouts together. Each is still a fresh connection with its own result.
+export function probeAll(w: World, targets: readonly (readonly [Peer, number])[]) {
+  return settle(
+    targets.map(async ([peer, port]) => {
+      const { host, args, input } = connection(w, peer, port);
+      return { peer, host, port, output: await execAsync(w, peer, args, input, 10) };
+    }),
+    [],
+    "probe failed",
   );
-  return { peer, host, port, output };
 }
 
 export function inputRules(w: World) {

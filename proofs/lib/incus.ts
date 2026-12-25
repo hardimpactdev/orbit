@@ -19,13 +19,39 @@ export type World = {
   WORLD_API_URL: string;
   attestation_digest?: string;
   runner_forwarding?: boolean;
+  // Where the guests live. Absent fields mean Incus's default project and a
+  // disposable pool named after the world.
+  project?: string;
+  pool?: string;
+  // Fixed bridge address and recipe key of the golden template, when there is one.
+  cidr?: string;
+  slot?: number;
+  golden?: string;
+  phases?: Record<string, number>;
 };
+
+export const project = process.env.ORBIT_PROOF_PROJECT || "default";
+export const sharedPool = process.env.ORBIT_PROOF_POOL || undefined;
+export const poolOf = (w: World) => w.pool ?? w.id;
+// App volumes always live on Btrfs, as subvolumes. A golden topology keeps one
+// such pool per slot, which only one world at a time can use. Block volumes on the
+// shared ZFS pool would do too, but removing a zvol that is still open blocks every
+// other zvol change on that zpool, including those of unrelated Incus projects.
+export const volumePool = (w: Pick<World, "id" | "topology" | "slot" | "cidr">) =>
+  w.cidr ? `golden-${w.topology}-${w.slot ?? 0}` : w.id;
+// Every client call names its project. The host's active project is never read or
+// changed. Only `query` refuses the flag, so its paths carry the project instead.
+export const client = (...args: string[]) =>
+  args[0] === "query" ? ["incus", ...args] : ["incus", "--project", project, ...args];
+export const scoped = (path: string) => path + (path.includes("?") ? "&" : "?") + "project=" + project;
 
 export const statePath = process.env.WORLD_STATE || "/tmp/orbit-proof.json";
 export function readWorld(path = statePath): World {
   const w = JSON.parse(readFileSync(path, "utf8"));
   if (!/^op[0-9a-f]{12}$/.test(w.id)) throw Error("invalid world identifier");
   if (!!w.release !== !!spec(w).managed) throw Error("invalid world build");
+  if ((w.project ?? "default") !== project)
+    throw Error(`world belongs to Incus project ${w.project ?? "default"}, set ORBIT_PROOF_PROJECT`);
   return w;
 }
 
@@ -34,20 +60,40 @@ function failure(label: string, code: unknown, stderr: string) {
   return Error(`${label} failed (${code}): ${scrub(stderr).trim().slice(-4096)}`);
 }
 
-// Independent guest work only. Never propagate execFile's error, which
+// Independent work that may overlap. Never propagate execFile's error, which
 // includes the command line and unredacted stderr.
-export function guestStep(guest: Guest, phase: string, args: string[], seconds: number) {
-  return new Promise<void>((resolve, reject) => {
-    execFile(
+export function commandAsync(args: string[], label: string, seconds = 240, input = "") {
+  return new Promise<string>((resolve, reject) => {
+    const child = execFile(
       "timeout",
       ["-k", "5", String(seconds), ...args],
       { maxBuffer: 8 * 1024 * 1024 },
-      (error, _, stderr) => {
-        if (error) reject(failure(guest + " " + phase, error.code, stderr));
-        else resolve();
+      (error, stdout, stderr) => {
+        if (error) reject(failure(label, error.code, stderr));
+        else resolve(stdout.trim());
       },
-    ).stdin?.end();
+    );
+    // A child that exits before reading its input reports through its own status.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
   });
+}
+export const incusAsync = (...args: string[]) => commandAsync(client(...args), "incus " + args[0]);
+export async function guestStep(guest: Guest, phase: string, args: string[], seconds: number) {
+  await commandAsync(args, guest + " " + phase, seconds);
+}
+export async function post(path: string, body: object) {
+  await incusAsync("query", "-X", "POST", "--wait", "-d", JSON.stringify(body), scoped(path));
+}
+
+// Let every sibling finish before a failure can start teardown.
+export async function settle<T>(work: Promise<T>[], errors: unknown[] = [], message = "world setup failed") {
+  const values: T[] = [];
+  for (const result of await Promise.allSettled(work))
+    if (result.status === "rejected") errors.push(result.reason);
+    else values.push(result.value);
+  if (errors.length) throw new AggregateError(errors, message);
+  return values;
 }
 
 export function command(args: string[], input = "", seconds = 30, step?: Step) {
@@ -58,14 +104,14 @@ export function command(args: string[], input = "", seconds = 30, step?: Step) {
     stdout: "pipe",
   });
   if (!p.success) {
-    const label = step ? step.guest + " " + step.phase : args[0] === "incus" ? "incus " + args[1] : args[0];
+    const label = step ? step.guest + " " + step.phase : args[0] === "incus" ? "incus " + args[args[1] === "--project" ? 3 : 1] : args[0];
     throw failure(label, p.exitCode, p.stderr.toString());
   }
   return p.stdout.toString().trim();
 }
-export const incus = (...args: string[]) => command(["incus", ...args], "", 240);
+export const incus = (...args: string[]) => command(client(...args), "", 240);
 function guestCommand(w: World, guest: Guest, args: string[]) {
-  return ["incus", "exec", w.id + "-" + guest, "-T", "--", ...args];
+  return client("exec", w.id + "-" + guest, "-T", "--", ...args);
 }
 export function exec(w: World, guest: Guest, args: string[], input = "", seconds = 30) {
   const tool = args[0];
@@ -95,6 +141,9 @@ export async function installPackages(w: World, guest: Guest, packages: string[]
   await guestStep(guest, "apt update", guestCommand(w, guest, update), 180);
   await guestStep(guest, "apt install", guestCommand(w, guest, install), 360);
 }
+export function execAsync(w: World, guest: Guest, args: string[], input = "", seconds = 30) {
+  return commandAsync(guestCommand(w, guest, args), guest + " command", seconds, input);
+}
 export function script(w: World, guest: Guest, source: string, seconds = 30) {
   return exec(w, guest, ["bash", "-eu", "-o", "pipefail", "-s"], source, seconds);
 }
@@ -109,7 +158,16 @@ export async function until(label: string, seconds: number, check: () => boolean
       if (!retryErrors) throw error;
       cause = error;
     }
-    await Bun.sleep(500);
+    await Bun.sleep(100);
   } while (performance.now() < deadline);
   throw Error(label + " timed out", { cause });
+}
+
+// Free bytes behind the guests' disks: the filesystem that holds directories and
+// loop files, and the shared pool when there is one.
+export function backingFree(w: World) {
+  const host = Number(command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1));
+  if (!w.pool) return host;
+  const { space } = JSON.parse(incus("query", "/1.0/storage-pools/" + w.pool + "/resources"));
+  return Math.min(host, Number(space.total) - Number(space.used ?? 0));
 }

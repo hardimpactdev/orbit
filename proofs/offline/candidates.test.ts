@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { cargoArgs } from "../build";
 import { builtGateway, hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
@@ -53,15 +53,16 @@ test("managed staging keeps A selected and B raw with a bare digest and distinct
     expect(verifiedBuild(dir, true)).toEqual(build);
     expect(() => builtGateway(dir, "{}")).toThrow("missing build output");
     expect(b.commit.slice(0, 12)).not.toBe(build_sha.slice(0, 12));
-    const { upload, setup } = layout(build);
+    const { upload, initial, current, texts } = layout(build);
+    const short = build_sha.slice(0, 12);
     expect(upload).toBe(root + "/artifacts/" + b.commit);
-    command(["bash", "-eu"], setup.replaceAll(root, dir));
-    expect(readlinkSync(dir + "/current")).toBe(build_sha.slice(0, 12));
-    expect(JSON.parse(readFileSync(dir + "/current/release.json", "utf8"))).toEqual({
+    expect(initial).toBe(`${root}/${short}/bin/orbit-hub`);
+    expect(current).toEqual({ path: root + "/current", target: short });
+    expect(JSON.parse(texts[`${root}/${short}/release.json`])).toEqual({
       commit: build_sha,
       sha256: locked["orbit-hub"],
     });
-    expect(readFileSync(dir + "/artifacts/" + b.commit + "/sha256", "utf8")).toBe(release.sha256);
+    expect(texts[upload + "/sha256"]).toBe(release.sha256);
     writeFileSync(gateway + "-b", binary(build_sha));
     expect(() => verifiedBuild(dir, true)).toThrow("invalid Gateway release pair");
     release.sha256 = hash(gateway);

@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { withCleanup } from "../lib/diagnostics";
 import { api, get, observe, subscribe, uuid, operationFact, ruleFact } from "../lib/api";
-import { inputRules, listen, probe, removeHandle, withAgentPaused } from "../lib/traffic";
+import { inputRules, listen, probe, probeAll, removeHandle, withAgentPaused } from "../lib/traffic";
 import { record } from "../lib/evidence";
 
 const path = "/nodes/app-dev/firewall-rules";
@@ -23,29 +23,25 @@ test(
       });
       const stored = () => get(w, list)[0].rules;
 
-      function traffic(
+      async function traffic(
         stage: string,
         expected: "both" | "only-allowed" | "none",
         first?: ReturnType<typeof probe>,
       ) {
-        const probes: ReturnType<typeof probe>[] = [];
+        const targets = [
+          ...(["allowed", "denied"] as const).flatMap((peer) => [...ports, 22].map((port) => [peer, port] as const)),
+          ...ports.map((port) => ["app-dev", port] as const),
+        ].filter(([peer, port]) => first?.peer !== peer || first.port !== port);
+        const probes = [...(first ? [first] : []), ...(await probeAll(w, targets))];
         facts.push({ stage, probes });
-        for (const peer of ["allowed", "denied"] as const) {
-          for (const port of ports) {
-            const sample = first?.peer === peer && first.port === port ? first : probe(w, peer, port);
-            probes.push(sample);
-            const open =
-              expected === "both" || (expected === "only-allowed" && peer === "allowed" && port === 19410);
-            expect(sample.output).toBe(open ? "connect=0" : "connect=124");
-          }
-          const route = probe(w, peer, 22);
-          probes.push(route);
-          expect(route.output).toBe("connect=0");
-        }
-        for (const port of ports) {
-          const listener = probe(w, "app-dev", port);
-          probes.push(listener);
-          expect(listener.output).toBe("connect=0");
+        expect(probes).toHaveLength(8);
+        for (const { peer, port, output } of probes) {
+          const open =
+            peer === "app-dev" ||
+            port === 22 ||
+            expected === "both" ||
+            (expected === "only-allowed" && peer === "allowed" && port === 19410);
+          expect({ peer, port, output }).toEqual({ peer, port, output: open ? "connect=0" : "connect=124" });
         }
       }
 
@@ -111,17 +107,17 @@ test(
             listen(w, port);
             controls.push(await mutate(body("allow", port), "applied"));
           }
-          traffic("positive controls", "both");
+          await traffic("positive controls", "both");
           for (const control of controls) await mutate(control.rule, "removed");
 
           const denies: Awaited<ReturnType<typeof mutate>>[] = [];
           for (const port of ports) denies.push(await mutate(body("deny", port, "any", "broad"), "applied"));
-          traffic("broad denies", "none");
+          await traffic("broad denies", "none");
           for (const { id, status, code } of denies)
             outcomes.push({ id: "applied-deny", lane: "N", operation: id, status, code });
 
           const allow = await mutate(body("allow", 19410, source, "first"), "applied");
-          traffic("restricted allow", "only-allowed");
+          await traffic("restricted allow", "only-allowed");
           const cached = stored().map(ruleFact);
           facts.push({ cached });
           expect(cached).toContainEqual(
@@ -169,7 +165,7 @@ test(
           expect(repeat.id).not.toBe(allow.id);
           expect(repeat.rule).toBe(allow.rule);
           expect(stored().find((r: any) => r.id === allow.rule)?.label).toBe("renamed");
-          traffic("repeat", "only-allowed");
+          await traffic("repeat", "only-allowed");
           outcomes.push({
             id: "unchanged-repeat",
             lane: "N",
@@ -193,7 +189,7 @@ test(
             const after = records();
             expect(after.ids).toEqual(before.ids);
             expect(after.rules.map(ruleFact)).toEqual(before.rules.map(ruleFact));
-            traffic(id, "only-allowed");
+            await traffic(id, "only-allowed");
             outcomes.push({ id, lane: "GW", status: String(reply.status), code: reply.code });
           }
 
@@ -203,9 +199,9 @@ test(
               .map((r: any) => r.id)
               .sort(),
           ).toEqual(denies.map((d) => d.rule).sort());
-          traffic("deleted", "none");
+          await traffic("deleted", "none");
           const again = await mutate(body("allow", 19410, source, "sabotage"), "applied");
-          traffic("restored", "only-allowed");
+          await traffic("restored", "only-allowed");
           outcomes.push({
             id: "applied-allow",
             lane: "N",
@@ -231,7 +227,7 @@ test(
             return sample;
           });
           // Reuse the one connection attempted while reconciliation was suspended.
-          traffic("sabotage", "none", sabotaged);
+          await traffic("sabotage", "none", sabotaged);
         },
         async () => {
           try {

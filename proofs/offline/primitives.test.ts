@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { coverage, bind } from "../diff";
+import { bind } from "../diff";
 import { parseInventory } from "../lib/containers";
 import { diagnostic, protect, serialize, withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
@@ -83,19 +83,6 @@ test("redaction covers environment, URL, PEM, headers and bare tokens", () => {
   expect(output).toContain("connection refused");
 });
 
-test("chart comparison matches complete tuples, permits repeats and lists gaps", () => {
-  const chart = JSON.parse(command(["python3", "docs/flows/check.py", "--outcomes", "firewall-rule/create"]));
-  const allow = { id: "applied-allow", lane: "N", status: "succeeded", code: "applied" };
-  const result = coverage([allow, allow], chart);
-  expect(result.covered).toEqual([allow.id]);
-  expect(result.unexercised).toHaveLength(chart.length - 1);
-  expect(result.unexercised).toContain("applied-deny");
-  expect(() => coverage([], chart)).toThrow();
-  expect(() => coverage([allow], [])).toThrow("mismatch");
-  for (const field of Object.keys(allow))
-    expect(() => coverage([{ ...allow, [field]: "wrong" }], chart)).toThrow("mismatch");
-});
-
 test("diff requires exactly one --chart family/command before reading proof state", async () => {
   const invalid = ["", "create", "/create", "rule/", "rule/a/b", "../create", "rule/..", "rule/a b", "--x/y"];
   for (const chart of invalid)
@@ -153,12 +140,19 @@ test("binding checks the expected chart independently of the world, build and pr
     passed: true,
   };
   bind(binding, w, build, live, chart);
+  // Outcomes are a record. Neither missing nor unknown ones affect identity.
+  bind({ ...binding, outcomes: [{ id: "not-in-any-chart" }] }, w, build, live, chart);
   bind({ ...binding, chart: other }, w, build, live, other);
   expect(() => bind(binding, w, build, live, other)).toThrow("another chart");
   for (const change of [{ pid: 19 }, { staged: "bad" }, { sha256: "bad" }]) {
     const identity = { ...live, processes: [{ ...processes[0], ...change }] };
     expect(() => bind({ ...binding, identity }, w, build, live, chart)).toThrow();
+    expect(() => bind({ ...binding, initial: identity }, w, build, live, chart)).toThrow("identity");
   }
+  expect(() => bind(binding, w, build, { ...live, digest: "0".repeat(64) }, chart)).toThrow("identity");
+  expect(() => bind(binding, { ...w, golden: "f".repeat(64) }, build, live, chart)).toThrow("identity");
+  const release = { commit: "1".repeat(40), sha256: "2".repeat(64) };
+  expect(() => bind({ ...binding, release }, w, { ...build, release }, live, chart)).toThrow("wrong candidate");
   for (const change of [
     { passed: false },
     { passed: 1 },

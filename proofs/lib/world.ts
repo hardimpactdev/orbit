@@ -1,33 +1,45 @@
 import { readFileSync, existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, createHash } from "node:crypto";
 import {
+  client,
   command,
+  commandAsync,
   exec,
+  execAsync,
   guestStep,
   members,
   nested,
   incus,
+  incusAsync,
   installPackages,
+  poolOf,
+  project,
   readWorld,
+  scoped,
   script,
+  settle,
+  sharedPool,
   until,
+  volumePool,
+  type Guest,
   type World,
 } from "./incus";
-import { bin, hash, sha, verifiedBuild } from "./candidates";
+import { bin, sha, verifiedBuild } from "./candidates";
 import {
+  allVolumes,
   attachPool,
   createPool,
   installedStation,
+  maskApparmor,
   nestedSetting,
-  volumes,
   prepareApp,
   resolveStation,
   stageStation,
 } from "./apps";
 import { api, get, observe, Events, uuid } from "./api";
-
-import { origin } from "../instance/fixtures";
-import { appNodes, apps, spec, type App, type Node, type Topology } from "./topology";
+import * as golden from "./golden";
+import { originRepository, originServer } from "../instance/fixtures";
+import { appNodes, devNodes, spec, subnet, type Node, type Topology } from "./topology";
 
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
@@ -54,31 +66,51 @@ export function verifyProcess(expected: string, before: string, after: string, h
 export function identityDigest(w: World, processes: unknown) {
   return createHash("sha256")
     .update(
-      JSON.stringify([w.build_sha, w.image_fingerprint, processes, w.id, w.topology, w.commits, w.ips, w.release]),
+      JSON.stringify([
+        w.build_sha,
+        w.image_fingerprint,
+        processes,
+        w.id,
+        w.topology,
+        w.commits,
+        w.ips,
+        w.release,
+        w.golden,
+      ]),
     )
     .digest("hex");
 }
 
-export function attest(w: World) {
+export async function attest(w: World) {
   if (sha() !== w.build_sha) throw Error("checkout changed");
-  const processes = services(w).map(([guest, service, dir]) => {
-    const pid = () => exec(w, guest, ["systemctl", "show", service, "-p", "MainPID", "--value"]);
-    const before = pid();
-    if (!/^[1-9]\d*$/.test(before)) throw Error(service + " absent");
-    const sums = exec(w, guest, ["sha256sum", `${dir}/${service}`, `/proc/${before}/exe`])
-      .split("\n")
-      .map((line) => line.split(" ")[0]);
-    verifyProcess(w.candidates[service], before, pid(), [hash(bin + "/" + service), ...sums]);
-    return { guest, service, pid: Number(before), staged: sums[0], sha256: sums[1] };
-  });
+  const processes = await settle(
+    services(w).map(async ([guest, service, dir]) => {
+      const pid = () => execAsync(w, guest, ["systemctl", "show", service, "-p", "MainPID", "--value"]);
+      const before = await pid();
+      if (!/^[1-9]\d*$/.test(before)) throw Error(service + " absent");
+      const [host, inside] = await Promise.all([
+        commandAsync(["sha256sum", bin + "/" + service], "candidate hash"),
+        execAsync(w, guest, ["sha256sum", `${dir}/${service}`, `/proc/${before}/exe`]),
+      ]);
+      const [candidate, staged, running] = (host + "\n" + inside).split("\n").map((line) => line.split(" ")[0]);
+      verifyProcess(w.candidates[service], before, await pid(), [candidate, staged, running]);
+      return { guest, service, pid: Number(before), staged, sha256: running };
+    }),
+    [],
+    "attestation failed",
+  );
   const digest = identityDigest(w, processes);
   const memory_bytes = Object.fromEntries(
-    members(w).map((g) => {
-      const state = JSON.parse(incus("query", "/1.0/instances/" + w.id + "-" + g + "/state"));
-      const usage = state.memory.usage;
-      if (!Number.isSafeInteger(usage) || usage <= 0) throw Error("missing memory measurement");
-      return [g, usage];
-    }),
+    await settle(
+      members(w).map(async (g) => {
+        const state = JSON.parse(
+          await incusAsync("query", scoped("/1.0/instances/" + w.id + "-" + g + "/state")),
+        );
+        const usage = state.memory.usage;
+        if (!Number.isSafeInteger(usage) || usage <= 0) throw Error("missing memory measurement");
+        return [g, usage] as const;
+      }),
+    ),
   );
   return { build_sha: w.build_sha, processes, digest, memory_bytes };
 }
@@ -88,21 +120,53 @@ export function attest(w: World) {
 export function layout(w: Pick<World, "build_sha" | "release" | "candidates">) {
   const b = w.release!;
   const a = w.build_sha.slice(0, 12);
-  const version = JSON.stringify({ commit: w.build_sha, sha256: w.candidates["orbit-hub"] });
   const upload = root + "/artifacts/" + b.commit;
+  const version = JSON.stringify({ commit: w.build_sha, sha256: w.candidates["orbit-hub"] });
   return {
     upload,
-    setup: `install -d ${root}/${a}/bin ${upload}
-ln -s ${a} ${root}/current
-echo '${version}' >${root}/${a}/release.json
-printf %s ${b.sha256} >${upload}/sha256`,
+    initial: `${root}/${a}/bin/orbit-hub`,
+    current: { path: root + "/current", target: a },
+    texts: { [`${root}/${a}/release.json`]: version + "\n", [upload + "/sha256"]: b.sha256 },
   };
 }
 
-function configure(w: World, cidr: string) {
+// Incus writes into a stopped guest's root as readily as a running one. A cold
+// world stages the Gateway and lets enrollment install the Agents. A clone also
+// gets its Agents replaced, before anything in it can run an older candidate.
+async function stageCandidates(w: World, guests: readonly Guest[]) {
+  const push = (guest: Guest, source: string, target: string) =>
+    commandAsync(
+      client("file", "push", "--quiet", "--create-dirs", "--mode", "0755", source, w.id + "-" + guest + target),
+      guest + " candidate push",
+    );
+  await settle(
+    guests.map(async (guest) => {
+      if (guest !== "gateway") return void (await push(guest, bin + "/orbit-agent", agent + "/orbit-agent"));
+      const nats = process.env.ORBIT_TEST_NATS_SERVER || Bun.which("nats-server") || "nats-server";
+      const managed = w.release && layout(w);
+      await push(guest, bin + "/orbit-hub", managed ? managed.initial : runtime + "/orbit-hub");
+      await push(guest, bin + "/orbit-agent", "/opt/orbit-agent/candidate/bin/orbit-agent");
+      await push(guest, nats, runtime + "/nats-server");
+      if (!managed) return;
+      await push(guest, bin + "/orbit-hub-b", managed.upload + "/orbit-hub");
+      const name = w.id + "-gateway";
+      for (const [path, text] of Object.entries(managed.texts))
+        await commandAsync(
+          client("file", "push", "--quiet", "--mode", "0644", "-", name + path),
+          "release layout",
+          30,
+          text,
+        );
+      const { path, target } = managed.current;
+      await incusAsync("file", "create", "--type=symlink", name + path, target);
+    }),
+  );
+}
+
+async function configure(w: World, cidr: string) {
   const gateway = gatewayDir(w);
   const unit = readFileSync("crates/agent/assets/systemd/nats-server.service", "utf8");
-  const managed = w.release && layout(w);
+  const managed = !!w.release;
   const ip = w.ips.gateway;
   script(
     w,
@@ -113,45 +177,10 @@ useradd --system --user-group --home-dir /var/lib/nats --shell /usr/sbin/nologin
 install -d -o nats -g nats -m0700 /var/lib/nats
 install -d -o root -g nats -m0750 /etc/nats
 ln -s candidate /opt/orbit-agent/current
-${managed?.setup ?? ""}
 ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/hub
 `,
   );
-  if (managed)
-    incus(
-      "file",
-      "push",
-      bin + "/orbit-hub-b",
-      w.id + "-gateway" + managed.upload + "/orbit-hub",
-      "--mode",
-      "0755",
-    );
-  for (const [name, dir] of [
-    ["orbit-hub", gateway],
-    ["orbit-agent", agent],
-  ])
-    incus(
-      "file",
-      "push",
-      bin + "/" + name,
-      w.id +
-        "-gateway" +
-        dir
-          .replace("/orbit-agent/current", "/orbit-agent/candidate")
-          .replace(root + "/current", root + "/" + w.build_sha.slice(0, 12)) +
-        "/" +
-        name,
-      "--mode",
-      "0755",
-    );
-  incus(
-    "file",
-    "push",
-    process.env.ORBIT_TEST_NATS_SERVER || Bun.which("nats-server") || "nats-server",
-    w.id + "-gateway" + runtime + "/nats-server",
-    "--mode",
-    "0755",
-  );
+  await stageCandidates(w, ["gateway"]);
   const pub = exec(w, "gateway", ["cat", "/etc/orbit/ssh/hub.pub"]);
   for (const node of appNodes(w)) {
     script(w, node, "install -d -m700 /root/.ssh; ssh-keygen -A; systemctl enable --now ssh");
@@ -233,16 +262,40 @@ async function ready(w: World, enrolled: boolean) {
       });
 }
 
-export function disks(w: World, restore: boolean, run = incus) {
+// Guest roots and app volumes are one state. Stop every writer, move them all,
+// then start. A guest root alone cannot rewind the pools mounted inside it.
+export async function disks(
+  w: World,
+  restore: boolean,
+  run: (...args: string[]) => Promise<string> = incusAsync,
+  running = true,
+) {
   const names = members(w).map((g) => w.id + "-" + g);
+  const disks = allVolumes(w).map((v) => v.volume);
+  const pool = volumePool(w);
+  const all = (work: Promise<string>[]) => settle(work, [], restore ? "world reset failed" : "snapshot failed");
   // Verify every owner before stopping anything, including after a saved
   // state file has outlived its original instances.
-  for (const name of names) {
-    if (run("config", "get", name, "user.proof") !== w.id) throw Error("guest ownership mismatch");
+  const owners = await all([
+    ...names.map((n) => run("config", "get", n, "user.proof")),
+    ...disks.map((v) => run("storage", "volume", "get", pool, v, "user.proof")),
+  ]);
+  if (owners.some((owner) => owner !== w.id)) throw Error("guest ownership mismatch");
+  if (running) await all(names.map((n) => run("stop", n, ...(restore ? ["--force"] : ["--timeout", "60"]))));
+  const verb = restore ? "restore" : "create";
+  await all([
+    ...names.map((n) => run("snapshot", verb, n, "enrolled")),
+    ...disks.map((v) => run("storage", "volume", "snapshot", verb, pool, v, "enrolled")),
+  ]);
+  await all(names.map((n) => run("start", n)));
+}
+
+export function forwardDropped(run = command) {
+  try {
+    return run(["sudo", "-n", "iptables", "-w", "5", "-S", "FORWARD"]).split("\n").includes("-P FORWARD DROP");
+  } catch {
+    return false;
   }
-  for (const name of names) run("stop", name, "--timeout", "60");
-  for (const name of names) run("snapshot", restore ? "restore" : "create", name, "enrolled");
-  for (const name of names) run("start", name);
 }
 
 // Docker can leave the hosted runner's iptables FORWARD policy at DROP.
@@ -265,13 +318,6 @@ export function runnerForwarding(id: string, add: boolean, run = command) {
     const owner = ["-m", "comment", "--comment", tag];
     run([...tool, add ? "-I" : "-D", "FORWARD", ...match, ...owner, "-j", "ACCEPT"]);
   }
-}
-
-// Never let up fail into teardown while another guest or Operation is busy.
-async function settle(work: Promise<void>[], errors: unknown[] = []) {
-  for (const result of await Promise.allSettled(work))
-    if (result.status === "rejected") errors.push(result.reason);
-  if (errors.length) throw new AggregateError(errors, "world setup failed");
 }
 
 function admitNode(w: World, name: Node): string {
@@ -322,40 +368,66 @@ export async function enroll(w: World, admit = admitNode, wait = waitForNode) {
   );
 }
 
-async function provision(w: World) {
-  const tag = "user.proof=" + w.id;
-  if (nested(w)) createPool(w);
-  else incus("storage", "create", w.id, "dir", tag);
-  incus("network", "create", w.id, "ipv4.address=auto", "ipv4.nat=true", "ipv6.address=none", tag);
+async function timed<T>(w: World, phase: string, work: () => T | Promise<T>): Promise<T> {
+  const start = performance.now();
+  try {
+    return await work();
+  } finally {
+    const ms = Math.round(performance.now() - start);
+    (w.phases ??= {})[phase] = ms;
+    console.error(`${phase}: ${(ms / 1000).toFixed(1)}s`);
+  }
+}
+
+function createNetwork(w: World) {
+  const address = w.cidr ?? "auto";
+  const taken = () =>
+    JSON.parse(incus("query", "/1.0/networks?recursion=1")).some(
+      (n: any) => n.name !== w.id && n.config?.["ipv4.address"] === w.cidr,
+    );
+  if (w.cidr && taken()) throw Error(`${w.cidr} is in use by another world, pass a free --slot`);
+  incus(
+    "network",
+    "create",
+    w.id,
+    "ipv4.address=" + address,
+    "ipv4.nat=true",
+    "ipv6.address=none",
+    "user.proof=" + w.id,
+  );
   const bridge = incus("network", "get", w.id, "ipv4.address");
   if (!/^10\.\d+\.\d+\.1\/24$/.test(bridge)) throw Error("unexpected bridge range");
   if (w.runner_forwarding) runnerForwarding(w.id, true);
-  const prefix = bridge.slice(0, -4);
+  members(w).forEach((g, i) => (w.ips[g] = bridge.slice(0, -4) + (11 + i)));
+  w.WORLD_API_URL = `http://${w.ips.gateway}:8080/api/v1`;
+}
+
+async function createGuests(w: World) {
+  if (nested(w)) createPool(w);
+  else if (!w.pool) incus("storage", "create", w.id, "dir", "user.proof=" + w.id);
   const limits = spec(w).memory;
-  // At most four guests, one subprocess per guest. Pool and bridge creation
-  // precede the fan-out. NIC and volume mutations stay synchronous.
-  const guests = members(w).map(async (g, i) => {
+  // At most five guests, one subprocess per guest. Pool and bridge creation
+  // precede the fan-out.
+  const guests = members(w).map(async (g) => {
     console.error("Creating", g);
     const name = w.id + "-" + g;
-    w.ips[g] = prefix + (11 + i);
     await guestStep(
       g,
       "init",
-      [
-        "incus",
+      client(
         "init",
         "local:proof-base",
         name,
         "--no-profiles",
         "-s",
-        w.id,
+        poolOf(w),
         "-c",
-        tag,
+        "user.proof=" + w.id,
         "-c",
         "security.nesting=true",
         "-c",
         "limits.memory=" + limits[g] + "MiB",
-      ],
+      ),
       240,
     );
     if (incus("config", "get", name, "volatile.base_image") !== w.image_fingerprint)
@@ -371,8 +443,9 @@ async function provision(w: World) {
       "name=eth0",
       "ipv4.address=" + w.ips[g],
     );
-    if (nested(w) && appNodes(w).some((n) => n === g)) attachPool(w, g as App);
-    await guestStep(g, "start", ["incus", "start", name], 240);
+    const app = nested(w) && appNodes(w).find((n) => n === g);
+    if (app) await attachPool(w, app);
+    await guestStep(g, "start", client("start", name), 240);
     await until(
       g + " address",
       90,
@@ -381,7 +454,7 @@ async function provision(w: World) {
       },
       true,
     );
-    if (nested(w) && appNodes(w).some((n) => n === g)) prepareApp(w, g as App);
+    if (app) prepareApp(w, app);
     if (nested(w) || g === "gateway" || g === "app-dev") {
       console.error("Installing packages on", g);
       const packages =
@@ -406,31 +479,73 @@ async function provision(w: World) {
     }
   });
   await settle(guests);
+}
+
+// Everything a golden template keeps: packages, keys, configuration and enrollment.
+async function enrolledWorld(w: World) {
+  await timed(w, "guests", () => createGuests(w));
   if (nested(w)) {
-    w.commits = origin(w);
-    const appDevs = apps.filter((n) => spec(w).roles[n] === "app-dev");
-    if (appDevs.length) {
-      w.station = resolveStation();
-      for (const node of appDevs) stageStation(w, node);
-    }
+    await originServer(w);
+    for (const node of devNodes(w)) stageStation(w, node);
   }
-  w.WORLD_API_URL = `http://${w.ips.gateway}:8080/api/v1`;
   console.error("Configuring Gateway and NATS");
-  configure(w, prefix + "0/24");
+  await configure(w, w.ips.gateway.replace(/\.\d+$/, ".0/24"));
   await ready(w, false);
-  await enroll(w);
-  if (nested(w)) {
-    for (const node of apps.filter((n) => spec(w).roles[n] === "app-dev"))
-      if (installedStation(w, node) !== w.station!.sha256) throw Error("Station install mismatch");
-  } else {
-    await ready(w, true);
-    disks(w, false);
+  await timed(w, "enroll", () => enroll(w));
+  await ready(w, true);
+}
+
+async function provision(w: World) {
+  createNetwork(w);
+  if (nested(w)) maskApparmor(w);
+  const station = nested(w) && devNodes(w).length > 0;
+  if (!w.cidr) {
+    if (station) w.station = resolveStation();
+    await enrolledWorld(w);
+    await timed(w, "snapshot", () => disks(w, false));
+    return;
   }
+  const found = golden.inventory();
+  const usable = () => {
+    w.golden = golden.recipe(w, spec(w));
+    return golden.complete(w, found);
+  };
+  const warm =
+    station && !process.env.WORLD_STATION_COMMIT
+      ? golden.stations(w, found).some((pin) => ((w.station = pin), usable()))
+      : false;
+  if (!warm && station) w.station = resolveStation();
+  if (!warm && !usable())
+    await timed(w, "bake", async () => {
+      await enrolledWorld(w);
+      // The version directories belong to one candidate. Every clone lays out its own.
+      if (w.release) script(w, "gateway", `systemctl stop orbit-hub\nrm -rf ${root}`);
+      await golden.publish(w);
+    });
+  await timed(w, "clone", () => golden.clone(w));
+  await timed(w, "candidates", () => stageCandidates(w, ["gateway", ...appNodes(w)]));
+  // The clones have not started yet, so their reset point costs no extra restart.
+  await timed(w, "snapshot and start", () => disks(w, false, incusAsync, false));
+}
+
+// Work a restored or cloned world repeats, because it names this world or this start.
+async function resume(w: World) {
+  await timed(w, "ready", () => ready(w, true));
+  if (!nested(w)) return;
+  await timed(w, "origin", async () => {
+    w.commits = await originRepository(w);
+  });
+  for (const node of devNodes(w))
+    if (installedStation(w, node) !== w.station!.sha256) throw Error("Station install mismatch");
 }
 
 // Only delete tagged resources. The initial state predates even the first create.
-export function down(w: World, run = incus, host = command) {
-  const errors = [];
+export async function down(
+  w: World,
+  run: (...args: string[]) => Promise<string> = incusAsync,
+  host = command,
+) {
+  const errors: unknown[] = [];
   if (w.runner_forwarding) {
     try {
       runnerForwarding(w.id, false, host);
@@ -438,47 +553,54 @@ export function down(w: World, run = incus, host = command) {
       errors.push(e);
     }
   }
-  for (const kind of ["", "network", "storage"]) {
-    const args = kind ? [kind] : [];
+  const existing = new Set<string>();
+  async function owned(collection: string, names: string[]) {
     try {
-      const collection = kind === "storage" ? "storage-pools" : kind === "network" ? "networks" : "instances";
-      const resources = JSON.parse(run("query", "/1.0/" + collection + "?recursion=1"));
-      for (const r of resources) {
+      const rows = JSON.parse(await run("query", scoped("/1.0/" + collection + "?recursion=1")));
+      return rows.flatMap((r: any) => {
         if (!r?.name) throw Error("incomplete " + collection + " inventory");
-        if (!(kind ? r.name === w.id : members(w).some((g) => r.name === w.id + "-" + g))) continue;
+        existing.add(r.name);
+        if (!names.includes(r.name)) return [];
         if (!r.config) {
           errors.push(Error("unknown owner of " + r.name));
-          continue;
+          return [];
         }
-        if (r.config["user.proof"] !== w.id) continue;
-        try {
-          if (kind === "storage" && nested(w)) {
-            const custom = JSON.parse(
-              run("query", "/1.0/storage-pools/" + w.id + "/volumes/custom?recursion=1"),
-            );
-            for (const v of custom) {
-              if (!v?.name || !v.config) throw Error("incomplete volume inventory");
-              if (
-                v.config["user.proof"] !== w.id ||
-                !apps.some((a) => volumes(w, a).some((x) => x.volume === v.name))
-              )
-                continue;
-              try {
-                run("storage", "volume", "delete", w.id, v.name);
-              } catch (e) {
-                errors.push(e);
-              }
-            }
-          }
-          run(...args, "delete", r.name, ...(kind ? [] : ["--force"]));
-        } catch (e) {
-          errors.push(e);
-        }
-      }
+        return r.config["user.proof"] === w.id ? [r.name as string] : [];
+      }) as string[];
     } catch (e) {
       errors.push(e);
+      return [];
     }
   }
+  async function remove(names: string[], args: (name: string) => string[]) {
+    for (const result of await Promise.allSettled(names.map((name) => run(...args(name)))))
+      if (result.status === "rejected") errors.push(result.reason);
+  }
+  const guests = await owned(
+    "instances",
+    members(w).map((g) => w.id + "-" + g),
+  );
+  await remove(guests, (name) => ["delete", name, "--force"]);
+  // Guests hold the bridge and the volumes, so those can only go now.
+  // A golden world's volumes sit in a pool that outlives it. Neither pool exists yet
+  // after an early failure, and Incus refuses to list the volumes of a missing one.
+  const pools = await owned("storage-pools", [w.id]);
+  const kept = !!w.cidr && existing.has(volumePool(w));
+  await Promise.all([
+    owned("networks", [w.id]).then((names) => remove(names, (name) => ["network", "delete", name])),
+    (async () => {
+      const names = allVolumes(w).map((v) => v.volume);
+      if (names.length && (kept || pools.length))
+        await remove(await owned(`storage-pools/${volumePool(w)}/volumes/custom`, names), (name) => [
+          "storage",
+          "volume",
+          "delete",
+          volumePool(w),
+          name,
+        ]);
+      await remove(pools, (name) => ["storage", "delete", name]);
+    })(),
+  ]);
   if (nested(w)) {
     // Even a failed create may have left a loop or mount. Report both
     // without detaching anything or masking earlier deletion errors.
@@ -497,7 +619,8 @@ export function down(w: World, run = incus, host = command) {
   if (errors.length) throw new AggregateError(errors, "world cleanup incomplete");
 }
 
-export async function manage(action: string, path: string, topology?: Topology) {
+export async function manage(action: string, path: string, topology?: Topology, slot = 0) {
+  if (action === "prune-golden") return golden.prune();
   if (action === "down" && !existsSync(path)) return { removed: false };
   if (action === "up") {
     if (!topology) throw Error("missing topology");
@@ -505,6 +628,8 @@ export async function manage(action: string, path: string, topology?: Topology) 
     const image_fingerprint = process.env.WORLD_IMAGE_FINGERPRINT;
     if (!image_fingerprint || !/^[0-9a-f]{64}$/.test(image_fingerprint))
       throw Error("missing or invalid proof image fingerprint");
+    if (golden.enabled && !sharedPool) throw Error("golden worlds need ORBIT_PROOF_POOL");
+    const forwarding = process.env.WORLD_RUNNER_FORWARDING;
     writeFileSync(
       path,
       JSON.stringify({
@@ -513,34 +638,33 @@ export async function manage(action: string, path: string, topology?: Topology) 
         image_fingerprint,
         topology,
         ips: {},
-        runner_forwarding: process.env.WORLD_RUNNER_FORWARDING === "1",
+        runner_forwarding: forwarding ? forwarding === "1" : forwardDropped(),
+        project,
+        pool: sharedPool,
+        ...(golden.enabled && { slot, cidr: subnet(topology, slot) }),
       }),
       { flag: "wx", mode: 0o600 },
     );
   }
   const w = readWorld(path);
   if (action === "down") {
-    down(w);
+    await down(w);
     unlinkSync(path);
     return { removed: true };
   }
   if (action === "up") await provision(w);
   else if (!w.attestation_digest) throw Error("incomplete world");
-  if (action === "reset") {
-    // A guest root snapshot cannot rewind external nested pools.
-    if (nested(w)) {
-      down(w);
-      w.ips = {} as World["ips"];
-      await provision(w);
-    } else disks(w, true);
-  }
-  if (action !== "attest") await ready(w, true);
-  const evidence = attest(w);
   if (action === "attest") {
+    const evidence = await attest(w);
     if (evidence.digest !== w.attestation_digest) throw Error("processes changed since start");
     return evidence;
   }
-  w.attestation_digest = evidence.digest;
+  if (action === "reset") {
+    w.phases = {};
+    await timed(w, "restore", () => disks(w, true));
+  }
+  await resume(w);
+  w.attestation_digest = (await timed(w, "attest", () => attest(w))).digest;
   const temp = path + "." + w.id;
   writeFileSync(temp, JSON.stringify(w), { flag: "wx", mode: 0o600 });
   renameSync(temp, path);

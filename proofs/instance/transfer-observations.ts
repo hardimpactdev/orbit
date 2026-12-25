@@ -1,5 +1,15 @@
-import { command, exec, incus, members, script, type World } from "../lib/incus";
-import type { App } from "../lib/topology";
+import {
+  backingFree,
+  exec,
+  execAsync,
+  incusAsync,
+  members,
+  scoped,
+  script,
+  settle,
+  type World,
+} from "../lib/incus";
+import { spec, type App, type Guest, type Node } from "../lib/topology";
 import { inventory, project } from "../lib/containers";
 import { markerPath, transferDomain } from "./fixtures";
 
@@ -112,17 +122,19 @@ ${prod ? "" : `git -c safe.directory=/srv/workspace ls-files --others --exclude-
   };
 }
 
-// The nested pools, JetStream, and both archive staging directories share the
-// outer Btrfs filesystem. Its free space and the backing filesystem can differ.
+// The nested pools always share one outer Btrfs filesystem. In a disposable world
+// JetStream and both archive staging directories are on it too. Otherwise those are
+// on the shared pool, and the tightest filesystem sets the limit.
 export function freeDisk(w: World) {
-  const [used, free] = exec(w, "gateway", ["df", "-B1", "--output=used,avail", "/var/lib/nats"])
-    .split("\n")
-    .at(-1)!
-    .trim()
-    .split(/\s+/)
-    .map(Number);
-  const backing = Number(command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1));
-  return { used, free, backing };
+  const read = (guest: Guest, path: string) =>
+    exec(w, guest, ["df", "-B1", "--output=used,avail", path]).split("\n").at(-1)!.trim().split(/\s+/).map(Number);
+  const samples = [read("gateway", "/var/lib/nats")];
+  if (w.pool) samples.push(read("app-a", "/var/lib/orbit/" + spec(w).pools!["app-a"]![0]));
+  return {
+    used: samples.reduce((sum, [used]) => sum + used, 0),
+    free: Math.min(...samples.map(([, free]) => free)),
+    backing: backingFree(w),
+  };
 }
 
 export function payloadSize(w: World, prod: boolean, container: string) {
@@ -134,24 +146,29 @@ export function payloadSize(w: World, prod: boolean, container: string) {
 }
 
 export function usage(w: World) {
-  return members(w).map((guest) => {
-    const { memory } = JSON.parse(incus("query", "/1.0/instances/" + w.id + "-" + guest + "/state"));
-    const sizes = script(
-      w,
-      guest,
-      `
-du -sx -B1 /
-${guest.startsWith("app-") ? "du -s -B1 /var/lib/orbit/instance-pool /var/lib/orbit/release-pool" : ""}
-`,
-      90,
-    )
-      .split("\n")
-      .map((s) => Number(s.split("\t")[0]));
-    return {
-      guest,
-      memory: memory.usage,
-      memory_peak: memory.usage_peak,
-      disk: sizes.reduce((a, b) => a + b, 0),
-    };
-  });
+  return settle(
+    members(w).map(async (guest) => {
+      const [state, sizes] = await Promise.all([
+        incusAsync("query", scoped("/1.0/instances/" + w.id + "-" + guest + "/state")),
+        execAsync(
+          w,
+          guest,
+          ["bash", "-eu", "-s"],
+          ["/", ...(spec(w).pools![guest as Node] ?? []).map((path) => "/var/lib/orbit/" + path)]
+            .map((path) => "du -sx -B1 " + path)
+            .join("\n"),
+          90,
+        ),
+      ]);
+      const { memory } = JSON.parse(state);
+      return {
+        guest,
+        memory: memory.usage,
+        memory_peak: memory.usage_peak,
+        disk: sizes.split("\n").reduce((sum, line) => sum + Number(line.split("\t")[0]), 0),
+      };
+    }),
+    [],
+    "usage sample failed",
+  );
 }
