@@ -61,13 +61,13 @@ S
 chmod +x "$stub/systemctl"
 
 sys_log=$stub/systemctl.log
-dropin_dir=$stub/etc/systemd/system/orbit-gateway.service.d
+dropin_dir=$stub/etc/systemd/system/orbit-hub.service.d
 gw_proxy() {
   env PATH="$stub:$PATH" FAKE_SYSTEMCTL_LOG="$sys_log" \
     sh -c "$GATEWAY_PROXY_SH" proxy "$@" 2>&1
 }
 
-out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.253.0.1:3128" "$INNER_NO_PROXY" "orbit-gateway"); rc=$?
+out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.253.0.1:3128" "$INNER_NO_PROXY" "orbit-hub"); rc=$?
 check "first write exits 0" "$rc" 0
 check "first write reports update" "$out" "orbit-egress-proxy.conf updated (http://10.253.0.1:3128)"
 dropin="$dropin_dir/orbit-egress-proxy.conf"
@@ -84,37 +84,37 @@ Environment="http_proxy=http://10.253.0.1:3128"
 Environment="https_proxy=http://10.253.0.1:3128"
 Environment="no_proxy=localhost,127.0.0.1,::1,10.232.2.0/24"'
 check "rendered drop-in matches expected content" "$(cat "$dropin")" "$want_dropin"
-check "first write runs daemon-reload then try-restart" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-gateway;"
+check "first write runs daemon-reload then try-restart" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-hub;"
 
 : >"$sys_log"
-out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.253.0.1:3128" "$INNER_NO_PROXY" "orbit-gateway"); rc=$?
+out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.253.0.1:3128" "$INNER_NO_PROXY" "orbit-hub"); rc=$?
 check "second identical run exits 0" "$rc" 0
 check "second identical run prints nothing" "$out" ""
 check "second identical run does not reload or restart" "$(cat "$sys_log")" ""
 
 # Trailing slash normalizes to the same URL: still a no-op.
-out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.253.0.1:3128/" "$INNER_NO_PROXY" "orbit-gateway"); rc=$?
+out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.253.0.1:3128/" "$INNER_NO_PROXY" "orbit-hub"); rc=$?
 check "trailing slash normalizes without reload" "$rc:$(cat "$sys_log")" "0:"
 
 # Proxy change (e.g. Shark/Sabre inner proxy) updates file and reloads + restarts.
-out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.232.2.1:3128" "$INNER_NO_PROXY" "orbit-gateway"); rc=$?
+out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.232.2.1:3128" "$INNER_NO_PROXY" "orbit-hub"); rc=$?
 check "proxy update exits 0" "$rc" 0
 check "proxy update writes new address" "$(grep -c 'HTTPS_PROXY=http://10.232.2.1:3128' "$dropin")" "1"
-check "proxy update runs daemon-reload then try-restart" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-gateway;"
+check "proxy update runs daemon-reload then try-restart" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-hub;"
 
 # NO_PROXY change updates file and reloads + restarts.
 : >"$sys_log"
-out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.232.2.1:3128" "localhost,127.0.0.1,::1,10.232.2.0/24,.test" "orbit-gateway"); rc=$?
+out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.232.2.1:3128" "localhost,127.0.0.1,::1,10.232.2.0/24,.test" "orbit-hub"); rc=$?
 check "NO_PROXY update exits 0" "$rc" 0
-check "NO_PROXY update runs daemon-reload then try-restart" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-gateway;"
+check "NO_PROXY update runs daemon-reload then try-restart" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-hub;"
 
-# Custom prefix follows Orbit's naming rule (<prefix>-egress-proxy.conf, <prefix>-gateway).
+# Custom prefix follows Orbit's naming rule (<prefix>-egress-proxy.conf, <prefix>-hub).
 : >"$sys_log"
-alt_dir=$stub/etc/systemd/system/orbit-alt-gateway.service.d
+alt_dir=$stub/etc/systemd/system/orbit-alt-hub.service.d
 out=$(gw_proxy "$alt_dir" "orbit-alt" "http://10.253.0.1:3128" "$INNER_NO_PROXY"); rc=$?
 check "custom prefix exits 0" "$rc" 0
 check "custom prefix file name" "$([ -f "$alt_dir/orbit-alt-egress-proxy.conf" ] && echo yes || echo no)" "yes"
-check "custom prefix restarts <prefix>-gateway" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-alt-gateway;"
+check "custom prefix restarts <prefix>-hub" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-alt-hub;"
 
 # Validation rejects malformed inputs without writing or restarting.
 : >"$sys_log"
@@ -151,7 +151,7 @@ gh_check() {
   env PATH="$stub:$PATH" \
     HTTPS_PROXY="http://198.51.100.9:3128" HTTP_PROXY="http://198.51.100.9:3128" NO_PROXY="decoy" \
     FAKE_CURL_LOG="$curl_log" "$@" \
-    sh -c "$GATEWAY_GITHUB_CHECK_SH" github orbit-gateway 10.232.2.0/24 "$fake_proc" 2>&1
+    sh -c "$GATEWAY_GITHUB_CHECK_SH" github orbit-hub 10.232.2.0/24 "$fake_proc" 2>&1
 }
 
 out=$(gh_check FAKE_MAIN_PID=4242 FAKE_CURL_CODE=200); rc=$?
@@ -183,6 +183,6 @@ check "github check fails when curl exits non-zero" "$rc" 1
 
 # --- 4. inner-setup.sh includes the gateway drop-in ---
 check "inner-setup.sh writes orbit-egress-proxy.conf for gateway" \
-  "$(grep -c '/etc/systemd/system/orbit-gateway.service.d/orbit-egress-proxy.conf' "$HERE/inner-setup.sh")" "1"
+  "$(grep -c '/etc/systemd/system/orbit-hub.service.d/orbit-egress-proxy.conf' "$HERE/inner-setup.sh")" "1"
 
 exit "$fail"

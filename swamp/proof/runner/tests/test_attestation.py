@@ -91,7 +91,7 @@ class AttestationTest(unittest.TestCase):
         self.assertEqual(placement['participating'], ['app-dev', 'app-prod'])
         self.assertEqual(placement['roles'], {'app-dev': ['app-dev', 'database'], 'app-prod': ['app-prod'], 'gateway': []})
         self.assertEqual(runner.running_digests(placement), {
-            'gateway orbit-gateway.service': GATEWAY_SHA,
+            'gateway orbit-hub.service': GATEWAY_SHA,
             'app-dev orbit-agent.service': AGENT_SHA,
             'app-prod orbit-agent.service': AGENT_SHA,
         })

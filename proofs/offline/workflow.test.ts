@@ -36,7 +36,7 @@ test("scheduled main sweep and PR proofs share a single hosted build, image and 
 test("Station pin resolution validates strict hex tuples and sidecars offline", () => {
   const commit = "e712ee31b697fc56600b5f6d84b1e03faf39647e";
   const digest = "2f27e65b5acecc20124d32c1827d2037018a36af1695d4e2e16a922f1a2b36b6";
-  const filename = `orbit-station-${commit}-linux-x86_64.tar.gz`;
+  const filename = `conn-server-${commit}-linux-x86_64.tar.gz`;
   expect(resolveStation({ WORLD_STATION_COMMIT: commit, WORLD_STATION_SHA256: digest })).toEqual({
     commit,
     sha256: digest,
@@ -48,13 +48,13 @@ test("Station pin resolution validates strict hex tuples and sidecars offline", 
   expect(() => parseStationSidecar(`${digest}  wrong.tar.gz`, filename)).toThrow();
   const picked = selectLatestStation([
     {
-      name: `orbit-station-${"a".repeat(40)}-linux-x86_64.tar.gz`,
+      name: `conn-server-${"a".repeat(40)}-linux-x86_64.tar.gz`,
       state: "uploaded",
       size: 1000,
       updated_at: "2026-12-20T00:00:00Z",
     },
     {
-      name: `orbit-station-${"a".repeat(40)}-linux-x86_64.tar.gz.sha256`,
+      name: `conn-server-${"a".repeat(40)}-linux-x86_64.tar.gz.sha256`,
       state: "uploaded",
       size: 120,
       browser_download_url: "https://example.invalid/old.sha256",

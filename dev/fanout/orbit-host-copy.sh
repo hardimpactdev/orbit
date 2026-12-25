@@ -107,8 +107,7 @@ if [ -n "$RUNTIME_FROM" ]; then
   head=$(runtime_on "$dst_host" "incus exec --project $PROJECT $dst_ct -- git -C /srv/workspace -c 'safe.directory=*' rev-parse HEAD" </dev/null)
   [ "$commit" = "$head" ] || die "$src_host:$src_ct runs a runtime of ${commit:0:12}; $dst_host:$dst_ct is at ${head:0:12}. Bring them to one commit first."
   say "relaying the runtime of ${commit:0:12} from $src_host:$src_ct to $dst_host:$dst_ct ($dst_lan)"
-  # Under the name the workspace builds, and as new as this relay: orbit-runtime-refresh takes the newer binary.
-  pack="incus exec --project $PROJECT $src_ct -- tar -cf - --transform 's/^orbit-gateway\$/orbit-hub/' -C /srv/orbit-runtime/current/bin orbit-gateway -C /srv/orbit-agent/current/bin orbit-agent </dev/null"
+  pack="incus exec --project $PROJECT $src_ct -- tar -cf - -C /srv/orbit-runtime/current/bin orbit-hub -C /srv/orbit-agent/current/bin orbit-agent </dev/null"
   prepare="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- mkdir -p /srv/workspace/target/release </dev/null"
   unpack="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- tar -C /srv/workspace/target/release -xmf -"
   if [ "$src_host" = "$dst_host" ]; then

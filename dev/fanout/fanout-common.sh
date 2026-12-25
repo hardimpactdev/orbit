@@ -352,20 +352,20 @@ s=$(curl -fsS --noproxy "*" -m 5 "$url/api/v1/gateway/status") || { echo "status
 printf "%s" "$s" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"data\"]; ok=d.get(\"database_ok\") and d.get(\"nats_connected\"); print(\"health 200, database_ok %s, nats_connected %s, version %s\" % (d.get(\"database_ok\"), d.get(\"nats_connected\"), d.get(\"version\"))); sys.exit(0 if ok else 1)"'
 gateway_health() { ig "$1" "$INNER_GATEWAY" bash -c "$GATEWAY_HEALTH_SH" health "$GATEWAY_URL" "${2:-ready}"; }
 
-# The inner orbit-gateway unit restarts every 2 s, but systemd's default start limit (5 starts in 10 s) gives up when NATS
+# The inner orbit-hub unit restarts every 2 s, but systemd's default start limit (5 starts in 10 s) gives up when NATS
 # needs longer on a cold boot. It also runs under ProtectSystem=strict and writes temporary known_hosts files under /tmp
 # during SSH bootstrap (node:add). Keep both settings in one idempotent drop-in.
 # shellcheck disable=SC2016 # expanded in the inner guest
-GATEWAY_UNIT_FIX='set -e; d=/etc/systemd/system/orbit-gateway.service.d; f=$d/zz-fanout-start-limit.conf
+GATEWAY_UNIT_FIX='set -e; d=/etc/systemd/system/orbit-hub.service.d; f=$d/zz-fanout-start-limit.conf
 want=$(printf "[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nReadWritePaths=/tmp\n")
 mkdir -p "$d"
 if [ ! -f "$f" ] || [ "$(cat "$f")" != "$want" ]; then
   printf "%s\n" "$want" > "$f"
   systemctl daemon-reload
-  systemctl try-restart orbit-gateway
+  systemctl try-restart orbit-hub
   echo "drop-in updated"
 fi
-if systemctl is-failed --quiet orbit-gateway; then systemctl reset-failed orbit-gateway; systemctl start orbit-gateway; echo "restarted"; fi'
+if systemctl is-failed --quiet orbit-hub; then systemctl reset-failed orbit-hub; systemctl start orbit-hub; echo "restarted"; fi'
 gateway_unit_fix() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_UNIT_FIX" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
 # Waits for the container's systemd, the inner guests and a healthy inner Gateway.
@@ -493,9 +493,9 @@ set_value ORBIT_WIREGUARD_CIDR "$cidr"
 [ -z "$nats_ws_pem" ] || set_value ORBIT_NATS_WS_PEM "$nats_ws_pem"
 # Callers are known by their WireGuard address; the Gateway reads no bearer token.
 if grep -q "^ORBIT_TOKEN=" "$f"; then sed -i "/^ORBIT_TOKEN=/d" "$f"; echo "ORBIT_TOKEN removed from $f"; changed=1; fi
-[ "$changed" = 0 ] || systemctl try-restart orbit-gateway'
+[ "$changed" = 0 ] || systemctl try-restart orbit-hub'
 gateway_env_ensure() {
-  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" "$INNER_GATEWAY" "$INNER_GATEWAY_ADDRESS" "$INNER_WIREGUARD_CIDR" "$INNER_REALTIME_URL" "$INNER_NATS_WS_PEM" | sed "s/^/[$PROG] $1 inner gateway: /"
+  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/hub.env "$INNER_DOMAIN_SUFFIX" "$INNER_GATEWAY" "$INNER_GATEWAY_ADDRESS" "$INNER_WIREGUARD_CIDR" "$INNER_REALTIME_URL" "$INNER_NATS_WS_PEM" | sed "s/^/[$PROG] $1 inner gateway: /"
 }
 
 # Reads the inner fleet's egress proxy from the inner guests' container environment (the same place inner-setup.sh sets it,
@@ -511,21 +511,21 @@ done
 exit 1'
 inner_proxy_of() { cx "$1" sh -c "$INNER_PROXY_LOOKUP_SH" proxy "$INNER_GATEWAY" app-dev app-prod; }
 
-# The install prefix of the inner Gateway (ORBIT_NAME_PREFIX in gateway.env, defaulting to INNER_NAME_PREFIX).
+# The install prefix of the inner Gateway (ORBIT_NAME_PREFIX in hub.env, defaulting to INNER_NAME_PREFIX).
 inner_gateway_prefix() { # inner_gateway_prefix <ct>
   local p
-  p=$(ig "$1" "$INNER_GATEWAY" sed -n 's/^ORBIT_NAME_PREFIX=//p' /etc/orbit/gateway.env 2>/dev/null | tail -n 1 || true)
+  p=$(ig "$1" "$INNER_GATEWAY" sed -n 's/^ORBIT_NAME_PREFIX=//p' /etc/orbit/hub.env 2>/dev/null | tail -n 1 || true)
   p=${p//$'\r'/}
   printf '%s\n' "${p:-$INNER_NAME_PREFIX}"
 }
 
 # The inner Gateway's egress proxy drop-in: the inner fleet has no DNS, and systemd does not pass the container's
-# environment.* keys on to services, so orbit-gateway needs the fleet's proxy in a unit drop-in to reach GitHub
+# environment.* keys on to services, so orbit-hub needs the fleet's proxy in a unit drop-in to reach GitHub
 # (api.github.com), with NO_PROXY for the inner fleet addresses. Reloads and restarts only when the file changed.
-# Arguments: $1 drop-in folder, $2 prefix, $3 proxy URL, $4 NO_PROXY list, $5 unit (default <prefix>-gateway).
+# Arguments: $1 drop-in folder, $2 prefix, $3 proxy URL, $4 NO_PROXY list, $5 unit (default <prefix>-hub).
 # shellcheck disable=SC2016 # expanded in the inner guest
 GATEWAY_PROXY_SH='set -e
-dir=$1; prefix=$2; proxy=$3; noproxy=$4; unit=${5:-${prefix}-gateway}
+dir=$1; prefix=$2; proxy=$3; noproxy=$4; unit=${5:-${prefix}-hub}
 case "$prefix" in ""|*[!a-z0-9-]*|-*|*-) echo "invalid prefix: $prefix" >&2; exit 1 ;; esac
 rest=${proxy#http://}
 [ "$rest" != "$proxy" ] || { echo "invalid proxy URL (want http://<host>:<port>): $proxy" >&2; exit 1; }
@@ -557,17 +557,17 @@ gateway_proxy_ensure() {
   if [ "$DRY_RUN" = 1 ]; then say "dry run: would ensure the inner Gateway egress proxy drop-in in $ct"; return 0; fi
   proxy=$(inner_proxy_of "$ct") || die "cannot read the inner egress proxy in $ct (environment.HTTPS_PROXY on $INNER_GATEWAY or app-dev)"
   prefix=$(inner_gateway_prefix "$ct")
-  unit="${prefix}-gateway"
+  unit="${prefix}-hub"
   ig "$ct" "$INNER_GATEWAY" sh -c "$GATEWAY_PROXY_SH" proxy "/etc/systemd/system/${unit}.service.d" "$prefix" "$proxy" "$INNER_NO_PROXY" "$unit" \
     | sed "s/^/[$PROG] $ct inner gateway: /"
 }
 
 # Verifies that the running inner Gateway process has HTTPS_PROXY (and NO_PROXY covering the inner fleet) in its live
 # environment and can reach https://api.github.com through that proxy. Never reads or prints secrets from environ.
-# Arguments: $1 unit (default orbit-gateway), $2 expected NO_PROXY entry (default 10.232.2.0/24), $3 proc root (default /proc).
+# Arguments: $1 unit (default orbit-hub), $2 expected NO_PROXY entry (default 10.232.2.0/24), $3 proc root (default /proc).
 # shellcheck disable=SC2016 # expanded in the inner guest
 GATEWAY_GITHUB_CHECK_SH='set -e
-unit=${1:-orbit-gateway}; fleet_cidr=${2:-10.232.2.0/24}; proc_root=${3:-/proc}
+unit=${1:-orbit-hub}; fleet_cidr=${2:-10.232.2.0/24}; proc_root=${3:-/proc}
 pid=$(systemctl show -p MainPID --value "$unit")
 case "$pid" in ""|0|*[!0-9]*) echo "$unit is not running (MainPID=${pid:-none})"; exit 1 ;; esac
 env_file="$proc_root/$pid/environ"
@@ -580,33 +580,33 @@ noproxy=$(tr "\0" "\n" < "$env_file" | sed -n "s/^NO_PROXY=//p" | tail -n 1)
 case ",$noproxy," in *",$fleet_cidr,"*) ;; *) echo "$unit (pid $pid) NO_PROXY missing $fleet_cidr (${noproxy:-unset})"; exit 1 ;; esac
 code=$(env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy \
   HTTPS_PROXY="$proxy" NO_PROXY="$noproxy" \
-  curl -sS -o /dev/null -m 20 -H "User-Agent: orbit-gateway" -w "%{http_code}" https://api.github.com/rate_limit 2>&1) \
+  curl -sS -o /dev/null -m 20 -H "User-Agent: orbit-hub" -w "%{http_code}" https://api.github.com/rate_limit 2>&1) \
   || { echo "https://api.github.com/rate_limit via $proxy failed: $code"; exit 1; }
 [ "$code" = 200 ] || { echo "https://api.github.com/rate_limit via $proxy returned HTTP $code"; exit 1; }
 echo "api.github.com $code via $proxy (NO_PROXY=$noproxy)"'
 gateway_github_check() {
   local ct=$1 prefix unit
   prefix=$(inner_gateway_prefix "$ct")
-  unit="${prefix}-gateway"
+  unit="${prefix}-hub"
   ig "$ct" "$INNER_GATEWAY" sh -c "$GATEWAY_GITHUB_CHECK_SH" github "$unit" "10.232.2.0/24"
 }
 
 # Set up NATS authentication (and WebSocket TLS when ORBIT_REALTIME_URL + ORBIT_NATS_WS_PEM are set) in the inner
-# gateway guest when the runtime has `orbit-gateway nats-config`.
-# Store ORBIT_NATS_SEED (base64: and 32 random bytes, never printed) in gateway.env and render the authorization
+# gateway guest when the runtime has `orbit-hub nats-config`.
+# Store ORBIT_NATS_SEED (base64: and 32 random bytes, never printed) in hub.env and render the authorization
 # (public keys only) in /etc/nats/nats-auth.conf, included by nats.conf. Idempotent: the seed is made once, the
 # authorization (and WSS leaf cert) re-rendered on every call, the pre-auth JetStream store moved only once.
 # shellcheck disable=SC2016 # expanded in the inner guest
-NATS_AUTH_SH='set -e; env=/etc/orbit/gateway.env; bin=/opt/orbit-runtime/current/bin/orbit-gateway; conf=/etc/nats/nats.conf
+NATS_AUTH_SH='set -e; env=/etc/orbit/hub.env; bin=/opt/orbit-runtime/current/bin/orbit-hub; conf=/etc/nats/nats.conf
 grep -q nats-config "$bin" || exit 0
 if ! grep -q "^ORBIT_NATS_SEED=" "$env"; then
   (umask 077; printf "ORBIT_NATS_SEED=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$env"); echo "ORBIT_NATS_SEED added to $env"
 fi
-install -d -m 0750 -o orbit-gateway -g orbit-gateway /var/lib/orbit
+install -d -m 0750 -o orbit-hub -g orbit-hub /var/lib/orbit
 install -d -m 0750 -o root -g nats /etc/nats
 (set -a; . "$env"; set +a; umask 077; "$bin" nats-config > /etc/nats/nats-auth.conf.next)
-for f in /var/lib/orbit/gateway.db /var/lib/orbit/gateway.db-wal /var/lib/orbit/gateway.db-shm; do
-  [ ! -e "$f" ] || chown orbit-gateway:orbit-gateway "$f"
+for f in /var/lib/orbit/hub.db /var/lib/orbit/hub.db-wal /var/lib/orbit/hub.db-shm; do
+  [ ! -e "$f" ] || chown orbit-hub:orbit-hub "$f"
 done
 ws_pem=$(sed -n "s/^ORBIT_NATS_WS_PEM=//p" "$env" | tail -n 1 || true)
 if [ -n "$ws_pem" ] && [ -f "$ws_pem" ]; then
@@ -618,7 +618,7 @@ chmod 0640 /etc/nats/nats-auth.conf.next
 mv -f /etc/nats/nats-auth.conf.next /etc/nats/nats-auth.conf
 if ! grep -q "^include nats-auth.conf" "$conf"; then
   printf "include nats-auth.conf\n" >> "$conf"
-  systemctl stop orbit-gateway nats-server 2>/dev/null || true
+  systemctl stop orbit-hub nats-server 2>/dev/null || true
   if [ -d /var/lib/nats ]; then
     aside=/var/lib/nats-pre-auth-$(date -u +%Y%m%dT%H%M%SZ); mv /var/lib/nats "$aside"
     echo "NATS authentication on; old store moved to $aside"
@@ -627,7 +627,7 @@ if ! grep -q "^include nats-auth.conf" "$conf"; then
   fi
   install -d -m 0700 -o nats -g nats /var/lib/nats
 fi
-systemctl restart nats-server; systemctl reset-failed orbit-gateway 2>/dev/null || true; systemctl restart orbit-gateway'
+systemctl restart nats-server; systemctl reset-failed orbit-hub 2>/dev/null || true; systemctl restart orbit-hub'
 nats_auth_ensure() { ig "$1" "$INNER_GATEWAY" bash -c "$NATS_AUTH_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
 # Trust the inner Fleet Root CA in the gateway guest's system trust store so TLS clients inside gateway (such as
@@ -648,16 +648,16 @@ gateway_ca_trust() {
   ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_CA_TRUST_SH" ca "$GATEWAY_URL" | sed "s/^/[$PROG] $1 inner gateway: /"
 }
 
-# A gateway.db the current Gateway cannot start on, replaced by a fresh one. The schema migration
+# A hub.db the current Gateway cannot start on, replaced by a fresh one. The schema migration
 # (crates/hub-core/database/migrations/2026_12_07_000000_schema.rs) adopts a database only when it records that migration
 # or all 40 migrations of the earlier chain. Anything else with a `nodes` table is refused: a rusqlite database (no or an
 # empty `migrations` table) and one an older laravel-rust runtime left part-way through the chain (a base built before
-# the schema baseline, seen with 28 of 40 on 2026-12-08). Stop orbit-gateway, move gateway.db, -wal and -shm aside
+# the schema baseline, seen with 28 of 40 on 2026-12-08). Stop orbit-hub, move hub.db, -wal and -shm aside
 # (/var/lib/orbit/pre-schema-<time>/), and start it again: it builds a fresh database, and fanout-fleet.py join adds the
 # inner nodes again. Run it after the runtime switch: an older runtime may still start on the old database.
 # Arguments: $1 the state folder (default /var/lib/orbit).
 # shellcheck disable=SC2016 # expanded in the inner guest
-GATEWAY_DB_SH='set -e; d=${1:-/var/lib/orbit}; db=$d/gateway.db
+GATEWAY_DB_SH='set -e; d=${1:-/var/lib/orbit}; db=$d/hub.db
 [ -f "$db" ] || exit 0
 python3 - "$db" <<PY && exit 0
 import sqlite3, sys
@@ -669,12 +669,12 @@ ran = {r[0] for r in c.execute("select migration from migrations")} if "migratio
 adoptable = "2026_12_07_000000_schema" in ran or len(ran) >= 40
 sys.exit(0 if adoptable else 1)
 PY
-systemctl stop orbit-gateway
+systemctl stop orbit-hub
 aside=$d/pre-schema-$(date -u +%Y%m%dT%H%M%SZ); mkdir -m 0700 "$aside"
 for f in "$db" "$db-wal" "$db-shm"; do [ ! -e "$f" ] || mv "$f" "$aside/"; done
-chown -R orbit-gateway:orbit-gateway "$aside"
-systemctl reset-failed orbit-gateway 2>/dev/null || true; systemctl start orbit-gateway
-echo "gateway.db the schema migration cannot adopt moved aside to $aside; the Gateway starts on a fresh one"'
+chown -R orbit-hub:orbit-hub "$aside"
+systemctl reset-failed orbit-hub 2>/dev/null || true; systemctl start orbit-hub
+echo "hub.db the schema migration cannot adopt moved aside to $aside; the Gateway starts on a fresh one"'
 gateway_db_ready() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_DB_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
 # The container's copies of the fan-out tools it runs itself: the runtime refresh, the fleet tool and the inner setup.
@@ -734,7 +734,7 @@ base_limits() { # base_limits <ct>
 # One line per inner node: online, agent, roles. Fails when a node is offline or a role is not active.
 fleet_check() { cx "$1" "$FLEET_TOOL" check; }
 
-# Running-binary attestation (fanout-fleet.py attest --json): the SHA-256 of /proc/<MainPID>/exe of orbit-gateway.service and
+# Running-binary attestation (fanout-fleet.py attest --json): the SHA-256 of /proc/<MainPID>/exe of orbit-hub.service and
 # of each inner node's orbit-agent.service against the staged builds. Prints the evidence JSON. Exits 0 when every process
 # runs its staged binary, 10 when one runs a stale binary, 12 when the evidence is unobservable (MainPID 0 and the like).
 fleet_attest() { # fleet_attest <ct> [node...]

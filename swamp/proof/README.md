@@ -62,7 +62,7 @@ python3 swamp/proof/runner/runner.py slice --families gateway,operation,node,dat
 A read-only API step uses GET, HEAD, or OPTIONS and expects `request: none`. Run write methods and MCP proofs on a disposable clone. A failed assertion in `act` stops the case before it sends another request.
 
 After each batch's reset and setup, immediately before its cases, the runner attests the fleet. It hashes
-`/proc/<MainPID>/exe` of `orbit-gateway.service` and of `orbit-agent.service` on each participating app node, compares
+`/proc/<MainPID>/exe` of `orbit-hub.service` and of `orbit-agent.service` on each participating app node, compares
 them with the staged builds, and records every node's active roles. Each case receipt's `proof` holds that evidence, the
 case's deterministic fixture digest (its expanded definition, batch setup and runner inputs) and the run's identity. The
 verdict JSON lists the selected cases' digests. A stale binary or unobservable evidence, such as `MainPID` 0, leaves the

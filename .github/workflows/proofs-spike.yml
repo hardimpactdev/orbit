@@ -87,7 +87,7 @@ jobs:
           assets = github.assets(release["id"])
           by_name = {a["name"]: a for a in assets if a.get("state") == "uploaded"}
           for sha in chain:
-              name = f"orbit-station-{sha}-linux-x86_64.tar.gz"
+              name = f"conn-server-{sha}-linux-x86_64.tar.gz"
               archive = by_name.get(name)
               sidecar = by_name.get(name + ".sha256")
               if not archive or not sidecar:
@@ -106,7 +106,7 @@ jobs:
               print(f"commit={sha}")
               print(f"sha256={m.group(1)}")
               sys.exit(0)
-          raise SystemExit("No complete orbit-station pair found on builds-main for origin/main first-parent chain")
+          raise SystemExit("No complete conn-server pair found on builds-main for origin/main first-parent chain")
           PY
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

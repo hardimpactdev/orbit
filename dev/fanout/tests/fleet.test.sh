@@ -569,9 +569,9 @@ class FakeGuests:
 
 
 def healthy_guests():
-    pids = {("gateway", "orbit-gateway.service"): "101", ("app-dev", "orbit-agent.service"): "202",
+    pids = {("gateway", "orbit-hub.service"): "101", ("app-dev", "orbit-agent.service"): "202",
             ("app-prod", "orbit-agent.service"): "303"}
-    files = {("gateway", "/opt/orbit-runtime/current/bin/orbit-gateway"): GW_BIN,
+    files = {("gateway", "/opt/orbit-runtime/current/bin/orbit-hub"): GW_BIN,
              ("gateway", "/opt/orbit-agent/current/bin/orbit-agent"): AGENT_BIN,
              ("gateway", "/proc/101/exe"): GW_BIN, ("app-dev", "/proc/202/exe"): AGENT_BIN,
              ("app-prod", "/proc/303/exe"): AGENT_BIN}
@@ -656,7 +656,7 @@ class AttestTest(unittest.TestCase):
         self.assertTrue(evidence["ok"])
         procs = self.by_guest(evidence)
         self.assertEqual(procs["gateway"]["role"], "hub")
-        self.assertEqual(procs["gateway"]["unit"], "orbit-gateway.service")
+        self.assertEqual(procs["gateway"]["unit"], "orbit-hub.service")
         self.assertEqual(procs["gateway"]["running_sha256"], GW_BIN)
         self.assertEqual(procs["app-dev"]["role"], "technician")
         self.assertEqual(procs["app-dev"]["pid"], 202)
@@ -705,7 +705,7 @@ class AttestTest(unittest.TestCase):
     def test_unobservable_wins_over_stale(self):
         pids, files = healthy_guests()
         files[("app-prod", "/proc/303/exe")] = STALE_BIN
-        pids[("gateway", "orbit-gateway.service")] = "0"
+        pids[("gateway", "orbit-hub.service")] = "0"
         code, _evidence = self.run_attest(pids, files)
         self.assertEqual(code, fleet.EXIT_UNOBSERVABLE)
 
@@ -1002,12 +1002,14 @@ trap 'rm -rf "$tmp"' EXIT
 export RT_TEST="$tmp/runtime" PATH="$tmp:$PATH"
 mkdir -p "$RT_TEST/cache" "$tmp/release"
 sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$tmp/release|" \
-    -e "s|^GW_ENV=.*|GW_ENV=$tmp/etc/orbit/gateway.env|" \
+    -e "s|^GW_ENV=.*|GW_ENV=$tmp/etc/orbit/hub.env|" \
+    -e "s|^GW_UNIT=.*|GW_UNIT=$tmp/orbit-hub.service|" \
     -e "s|^NATS_CONF=.*|NATS_CONF=$tmp/etc/nats/nats.conf|" \
     -e "s|^NATS_AUTH=.*|NATS_AUTH=$tmp/etc/nats/nats-auth.conf|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
     -e "s|/proc/\$pid/exe|$tmp/running/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
 mkdir "$tmp/running"
+: >"$tmp/orbit-hub.service"
 cat >"$tmp/chown" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >>"$RT_TEST/chown.log"
@@ -1043,24 +1045,28 @@ refresh() {
 }
 nats="$RT_TEST/cache/nats-server-v$(sed -n 's/^NATS_VERSION=//p' "$tmp/refresh")"
 echo nats >"$nats"; chmod +x "$nats"
-echo gateway >"$tmp/release/orbit-gateway"
+echo gateway >"$tmp/release/orbit-hub"
 echo agent >"$tmp/release/orbit-agent"
-refresh $'nats-server\norbit-gateway\n'
+refresh $'nats-server\norbit-hub\n'
 echo newer >"$tmp/release/orbit-agent"
 refresh ''
-echo newer >"$tmp/release/orbit-gateway"
-refresh $'orbit-gateway\n'
+echo newer >"$tmp/release/orbit-hub"
+refresh $'orbit-hub\n'
 echo newer >"$nats"
 refresh $'nats-server\n'
-# The workspace builds orbit-hub; the inner guest keeps its orbit-gateway name. The binary built last wins.
-echo hub >"$tmp/release/orbit-hub"; touch -d '+1 minute' "$tmp/release/orbit-hub"
-refresh $'orbit-gateway\n'
-[ "$(cat "$RT_TEST/current/bin/orbit-gateway")" = hub ] && [ ! -e "$RT_TEST/current/bin/orbit-hub" ]
-echo former >"$tmp/release/orbit-gateway"; touch -d '+2 minutes' "$tmp/release/orbit-gateway"
-refresh $'orbit-gateway\n'
-[ "$(cat "$RT_TEST/current/bin/orbit-gateway")" = former ]
-rm "$tmp/release/orbit-hub"
-for unit in nats-server orbit-gateway; do
+# A fleet seeded with the former unit is refused before anything is published.
+before=$(readlink "$RT_TEST/current")
+echo refused >"$tmp/release/orbit-hub"
+mv "$tmp/orbit-hub.service" "$tmp/former.service"
+if TEST_COMMIT=refused bash "$tmp/refresh" 2>"$RT_TEST/err"; then
+    echo "FAIL: a guest without orbit-hub.service must be refused" >&2
+    exit 1
+fi
+grep -q 'no orbit-hub.service' "$RT_TEST/err"
+[ "$(readlink "$RT_TEST/current")" = "$before" ]
+mv "$tmp/former.service" "$tmp/orbit-hub.service"
+echo newer >"$tmp/release/orbit-hub"
+for unit in nats-server orbit-hub; do
     refresh "$unit"$'\n' "$unit"
     refresh '' "$unit" "$unit"
     echo stale >"$tmp/running/$unit"
@@ -1069,7 +1075,7 @@ done
 
 # Broker config rendering, validation, atomic replacement, and restart ordering in orbit-runtime-refresh.
 mkdir -p "$tmp/etc/orbit" "$tmp/etc/nats"
-cat >"$tmp/etc/orbit/gateway.env" <<ENV
+cat >"$tmp/etc/orbit/hub.env" <<ENV
 ORBIT_NATS_SEED=base64:dGVzdHNlZWQ=
 ORBIT_REALTIME_URL=wss://10.232.2.11:8443
 ORBIT_NATS_WS_PEM=$tmp/etc/nats/ws.pem
@@ -1110,7 +1116,7 @@ chmod +x "$nats"
 
 write_gateway_stub() {
     local body=$1 tag=$2
-    cat >"$tmp/release/orbit-gateway" <<GW
+    cat >"$tmp/release/orbit-hub" <<GW
 #!/bin/sh
 # build=$tag
 if [ "\${1:-}" = "nats-config" ]; then
@@ -1127,28 +1133,28 @@ if [ "\${1:-}" = "nats-config" ]; then
 fi
 exit 0
 GW
-    chmod +x "$tmp/release/orbit-gateway"
+    chmod +x "$tmp/release/orbit-hub"
 }
 
 # 1. Unchanged config: file is NOT rewritten (same inode), nats-server is NOT validated or restarted for config.
 write_gateway_stub "old-auth" "v1"
 before_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
-refresh $'nats-server\norbit-gateway\n'
+refresh $'nats-server\norbit-hub\n'
 # First run restarted nats-server because we replaced the nats binary with the validator stub;
 # live auth must still be untouched (same inode) and no validation ran.
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
 [ ! -e "$RT_TEST/validated-auth" ]
-# Second run with only orbit-gateway binary changing and still identical config: only orbit-gateway restarts.
+# Second run with only orbit-hub binary changing and still identical config: only orbit-hub restarts.
 write_gateway_stub "old-auth" "v2"
-refresh $'orbit-gateway\n'
+refresh $'orbit-hub\n'
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
-diff -u <(printf 'restart orbit-gateway\n') "$RT_TEST/events"
+diff -u <(printf 'restart orbit-hub\n') "$RT_TEST/events"
 
 # 2. Changed config: validated against temp config before touching live file, replaced atomically keeping owner/mode,
-#    and nats-server restarts BEFORE orbit-gateway even though nats-server binary did not change.
+#    and nats-server restarts BEFORE orbit-hub even though nats-server binary did not change.
 want_owner=$(stat -c '%u:%g' "$tmp/etc/nats/nats-auth.conf")
 write_gateway_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v3"
-refresh $'nats-server\norbit-gateway\n'
+refresh $'nats-server\norbit-hub\n'
 after_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
 [ "$after_ino" != "$before_ino" ]
 [ "$(stat -c '%a' "$tmp/etc/nats/nats-auth.conf")" = "640" ]
@@ -1156,7 +1162,7 @@ grep -q "^$want_owner .*\\.nats-auth\\.conf\\." "$RT_TEST/chown.log"
 diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$tmp/etc/nats/nats-auth.conf"
 diff -u <(printf 'old-auth wss://10.232.2.11:8443\n') "$RT_TEST/live-during-validate"
 diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$RT_TEST/validated-auth"
-diff -u <(printf 'validate\nrestart nats-server\nrestart orbit-gateway\n') "$RT_TEST/events"
+diff -u <(printf 'validate\nrestart nats-server\nrestart orbit-hub\n') "$RT_TEST/events"
 
 # 3. Renewed PEM with identical auth text: validates and restarts nats-server without rewriting nats-auth.conf.
 pem_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
@@ -1194,15 +1200,15 @@ grep -q "failed to render NATS broker config" "$RT_TEST/err"
 [ ! -s "$RT_TEST/restarts" ]
 
 # 6. Binary without nats-config subcommand (old runtime): render skipped, file untouched, only gateway restarts.
-cat >"$tmp/release/orbit-gateway" <<'OLDGW'
+cat >"$tmp/release/orbit-hub" <<'OLDGW'
 #!/bin/sh
 # legacy runtime without subcommand
 exit 0
 OLDGW
-chmod +x "$tmp/release/orbit-gateway"
-refresh $'orbit-gateway\n'
+chmod +x "$tmp/release/orbit-hub"
+refresh $'orbit-hub\n'
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$good_ino" ]
-diff -u <(printf 'restart orbit-gateway\n') "$RT_TEST/events"
+diff -u <(printf 'restart orbit-hub\n') "$RT_TEST/events"
 
 # 7. fanout-common.sh runtime_install pushes tooling BEFORE invoking orbit-runtime-refresh.
 mkdir -p "$tmp/fanout"

@@ -1,4 +1,4 @@
-"""Unit tests for the `candidate_station` step: the candidate Station mounted over the approved one on the proof node."""
+"""Unit tests for the `candidate_conn_server` step: the candidate Conn Server mounted over the approved one on the proof node."""
 import hashlib
 import json
 import shlex
@@ -16,7 +16,7 @@ import fleet as fleet_module  # noqa: E402
 import registry  # noqa: E402
 import runner  # noqa: E402
 import steps  # noqa: E402
-from step_ops import candidate_station as station  # noqa: E402
+from step_ops import candidate_conn_server as conn_server  # noqa: E402
 
 PINNED_SHA = '9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08'
 COMMIT = 'c' * 40
@@ -29,13 +29,13 @@ def identity(sha256=PINNED_SHA, commit=COMMIT, size=42_000_000):
 
 class Fleet:
     """Records the node commands and the file copies; `have` says whether the node already holds the tarball, and
-    `station` is the node's `conn-server.json` text (None when the node holds no approved Station)."""
+    `conn_server` is the node's `conn-server.json` text (None when the node holds no approved Conn Server)."""
 
-    def __init__(self, have=False, fail=None, station=None):
+    def __init__(self, have=False, fail=None, conn_server=None):
         self.nodes = {'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'}}
         self.have = have
         self.fail = fail
-        self.station = identity() if station is None else station
+        self.conn_server = identity() if conn_server is None else conn_server
         self.calls = []
         self.reads = []
         self.puts = []
@@ -44,9 +44,9 @@ class Fleet:
         words = shlex.split(command)
         if words[:2] == ['cat', '--']:
             self.reads.append((node, words[2], read))
-            if not self.station:
+            if not self.conn_server:
                 return subprocess.CompletedProcess([], 1, '', 'cat: No such file or directory')
-            return subprocess.CompletedProcess([], 0, self.station, '')
+            return subprocess.CompletedProcess([], 0, self.conn_server, '')
         self.calls.append((node, command, stdin_text))
         if words[:2] == ['bash', '-c'] and words[3:4] == ['install'] and self.fail == 'install':
             return subprocess.CompletedProcess([], 1, '', 'tar: bad archive')
@@ -68,25 +68,25 @@ def build(folder, body=b'candidate'):
     return path, digest
 
 
-class ApprovedStationTest(unittest.TestCase):
-    def test_the_node_station_json_is_the_proof_identity(self):
-        self.assertEqual(station.approved(identity()),
+class ApprovedConnServerTest(unittest.TestCase):
+    def test_the_node_conn_server_json_is_the_proof_identity(self):
+        self.assertEqual(conn_server.approved(identity()),
                          {'commit': COMMIT, 'sha256': PINNED_SHA, 'bytes': 42_000_000})
 
     def test_no_or_an_unverified_identity_fails_closed(self):
-        with self.assertRaisesRegex(steps.Infra, 'no approved Station release'):
-            station.approved('')
-        with self.assertRaisesRegex(steps.Infra, 'no approved Station release'):
-            station.approved('[]')
+        with self.assertRaisesRegex(steps.Infra, 'no approved Conn Server release'):
+            conn_server.approved('')
+        with self.assertRaisesRegex(steps.Infra, 'no approved Conn Server release'):
+            conn_server.approved('[]')
         for bad in (identity(sha256='short'), identity(commit='main'), identity(size=0), identity(size=True),
                     json.dumps({'commit': COMMIT, 'sha256': PINNED_SHA}), identity(sha256=PINNED_SHA.upper())):
-            with self.assertRaisesRegex(steps.Infra, 'not a verified Station identity', msg=bad):
-                station.approved(bad)
+            with self.assertRaisesRegex(steps.Infra, 'not a verified Conn Server identity', msg=bad):
+                conn_server.approved(bad)
 
-    def test_the_catalog_is_no_longer_a_station_source(self):
-        self.assertFalse(hasattr(station, 'CATALOG'))
-        self.assertFalse(hasattr(station, 'pinned'))
-        catalog = station.fleet.CHECKOUT / 'crates' / 'core-yaml' / 'core.yaml'
+    def test_the_catalog_is_no_longer_a_conn_server_source(self):
+        self.assertFalse(hasattr(conn_server, 'CATALOG'))
+        self.assertFalse(hasattr(conn_server, 'pinned'))
+        catalog = conn_server.fleet.CHECKOUT / 'crates' / 'core-yaml' / 'core.yaml'
         if catalog.is_file():
             self.assertNotIn('\n  conn-server:\n', catalog.read_text())
 
@@ -95,92 +95,92 @@ class TarballTest(unittest.TestCase):
     def test_the_only_tarball_in_the_default_folder_is_found(self):
         with tempfile.TemporaryDirectory() as folder:
             path, _ = build(folder)
-            self.assertEqual(station.find_tarball({}, {}, Path(folder)), path)
+            self.assertEqual(conn_server.find_tarball({}, {}, Path(folder)), path)
 
     def test_no_tarball_or_two_tarballs_are_refused_with_the_way_to_build_one(self):
         with tempfile.TemporaryDirectory() as folder:
             with self.assertRaisesRegex(steps.Infra, 'found 0'):
-                station.find_tarball({}, {}, Path(folder))
+                conn_server.find_tarball({}, {}, Path(folder))
             (Path(folder) / 'conn-server-0.7.3-linux-x64.tar.gz').write_bytes(b'a')
             (Path(folder) / 'conn-server-0.7.4-linux-x64.tar.gz').write_bytes(b'b')
             with self.assertRaisesRegex(steps.Infra, 'found 2'):
-                station.find_tarball({}, {}, Path(folder))
+                conn_server.find_tarball({}, {}, Path(folder))
 
     def test_an_argument_or_the_environment_names_the_tarball(self):
         with tempfile.TemporaryDirectory() as folder:
             path, _ = build(folder)
-            self.assertEqual(station.find_tarball({'tarball': str(path)}, {}), path)
-            self.assertEqual(station.find_tarball({}, {station.TARBALL_ENV: str(path)}), path)
+            self.assertEqual(conn_server.find_tarball({'tarball': str(path)}, {}), path)
+            self.assertEqual(conn_server.find_tarball({}, {conn_server.TARBALL_ENV: str(path)}), path)
             with self.assertRaisesRegex(steps.Infra, 'no candidate tarball'):
-                station.find_tarball({'tarball': str(path) + '.missing'}, {})
+                conn_server.find_tarball({'tarball': str(path) + '.missing'}, {})
 
     def test_the_digest_must_match_the_sidecar_and_differ_from_the_pin(self):
         with tempfile.TemporaryDirectory() as folder:
             path, digest = build(folder)
-            self.assertEqual(station.checked_digest(path, {'sha256': PINNED_SHA}), digest)
+            self.assertEqual(conn_server.checked_digest(path, {'sha256': PINNED_SHA}), digest)
             self.assertRaisesRegex(steps.Infra, 'proves nothing',
-                                   station.checked_digest, path, {'sha256': digest})
+                                   conn_server.checked_digest, path, {'sha256': digest})
             Path(str(path) + '.sha256').write_text('0' * 64 + f'  {path.name}\n')
-            self.assertRaisesRegex(steps.Infra, 'does not match', station.checked_digest, path, {'sha256': PINNED_SHA})
+            self.assertRaisesRegex(steps.Infra, 'does not match', conn_server.checked_digest, path, {'sha256': PINNED_SHA})
             Path(str(path) + '.sha256').unlink()
-            self.assertRaisesRegex(steps.Infra, 'missing', station.checked_digest, path, {'sha256': PINNED_SHA})
+            self.assertRaisesRegex(steps.Infra, 'missing', conn_server.checked_digest, path, {'sha256': PINNED_SHA})
 
 
 class SettingsTest(unittest.TestCase):
     def test_a_custom_codex_instance_becomes_a_provider_instances_entry(self):
-        text = station.settings_seed({'codex-work': {'driver': 'codex'}})
+        text = conn_server.settings_seed({'codex-work': {'driver': 'codex'}})
         self.assertEqual(json.loads(text), {'providerInstances': {'codex-work': {'driver': 'codex'}}})
-        self.assertEqual(station.settings_seed(None), '')
+        self.assertEqual(conn_server.settings_seed(None), '')
 
     def test_an_unknown_driver_a_bad_ID_or_an_extra_key_is_refused(self):
         for bad in ({'codex-work': {'driver': 'gemini'}}, {'-x': {'driver': 'codex'}},
                     {'codex-work': {'driver': 'codex', 'config': {}}}, {'codex-work': 'codex'}, ['codex-work']):
             with self.assertRaises(steps.Infra, msg=bad):
-                station.settings_seed(bad)
+                conn_server.settings_seed(bad)
 
 
 class StepTest(unittest.TestCase):
     def run_step(self, fleet, args, folder):
         run = runner.Run(fleet, None, Path(folder) / 'evidence', target='gateway')
-        with patch.object(station, 'TARBALL_DIR', Path(folder) / 'tarballs'):
-            return run, station.candidate_station(run, args)
+        with patch.object(conn_server, 'TARBALL_DIR', Path(folder) / 'tarballs'):
+            return run, conn_server.candidate_conn_server(run, args)
 
     def prepared(self, folder, body=b'candidate'):
         (Path(folder) / 'tarballs').mkdir()
         return build(Path(folder) / 'tarballs', body)
 
     def test_the_step_is_registered_as_a_global_setup_step_that_binds_its_digest(self):
-        definition = registry.table()['candidate_station']
+        definition = registry.table()['candidate_conn_server']
         self.assertEqual((definition.phases, definition.lock, definition.names_node), (('setup',), 'global', True))
-        self.assertEqual(definition.binds({'as': 'station'}), ('station.sha256',))
+        self.assertEqual(definition.binds({'as': 'conn_server'}), ('conn_server.sha256',))
         self.assertEqual(definition.required, frozenset({'as'}))
 
-    def test_it_copies_installs_and_mounts_the_candidate_over_the_approved_station_and_binds_the_digest(self):
+    def test_it_copies_installs_and_mounts_the_candidate_over_the_approved_conn_server_and_binds_the_digest(self):
         with tempfile.TemporaryDirectory() as folder:
             _, digest = self.prepared(folder)
             fleet = Fleet()
             run, failures = self.run_step(
-                fleet, {'as': 'station', 'provider_instances': {'codex-work': {'driver': 'codex'}}}, folder)
+                fleet, {'as': 'conn_server', 'provider_instances': {'codex-work': {'driver': 'codex'}}}, folder)
             self.assertEqual(failures, [])
-            self.assertEqual(run.names['station.sha256'], digest)
+            self.assertEqual(run.names['conn_server.sha256'], digest)
             self.assertEqual(fleet.reads, [('app-dev', '/var/lib/orbit/agent/conn-server.json', True)])
             self.assertEqual([(node, remote) for node, _, remote in fleet.puts],
-                             [('app-dev', f'/opt/orbit-proof-station/{digest}.tar.gz')])
+                             [('app-dev', f'/opt/orbit-proof-conn-server/{digest}.tar.gz')])
             install = [call for call in fleet.calls if shlex.split(call[1])[3:4] == ['install']]
             self.assertEqual(len(install), 1)
             words = shlex.split(install[0][1])
-            self.assertEqual(words[4:7], ['/opt/orbit-proof-station', digest, words[6]])
-            self.assertTrue(words[6].startswith(f'/opt/orbit-proof-station/{digest[:16]}-'))
+            self.assertEqual(words[4:7], ['/opt/orbit-proof-conn-server', digest, words[6]])
+            self.assertTrue(words[6].startswith(f'/opt/orbit-proof-conn-server/{digest[:16]}-'))
             self.assertEqual(json.loads(words[7]), {'providerInstances': {'codex-work': {'driver': 'codex'}}})
-            self.assertEqual(install[0][2], station.WRAPPER)
+            self.assertEqual(install[0][2], conn_server.WRAPPER)
             activate = [call for call in fleet.calls if shlex.split(call[1])[3:4] == ['activate']]
             self.assertEqual(shlex.split(activate[0][1])[4:],
                              ['orbit-instances', words[6], f'/opt/orbit-runtime/conn-server/{PINNED_SHA}'])
             # The device goes away again when the case ends, and the evidence names what ran.
             self.assertEqual(len(run.background), 1)
             run.background[0].finish()
-            self.assertIn('profile device remove default orbit-proof-station', fleet.calls[-1][1])
-            evidence = json.loads((run.evidence / 'candidate-station.json').read_text())
+            self.assertIn('profile device remove default orbit-proof-conn-server', fleet.calls[-1][1])
+            evidence = json.loads((run.evidence / 'candidate-conn-server.json').read_text())
             self.assertEqual(
                 (evidence['sha256'], evidence['approved_commit'], evidence['approved_sha256'], evidence['approved_bytes']),
                 (digest, COMMIT, PINNED_SHA, 42_000_000))
@@ -189,7 +189,7 @@ class StepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.prepared(folder)
             fleet = Fleet(have=True)
-            self.assertEqual(self.run_step(fleet, {'as': 'station'}, folder)[1], [])
+            self.assertEqual(self.run_step(fleet, {'as': 'conn_server'}, folder)[1], [])
             self.assertEqual(fleet.puts, [])
             install = [call for call in fleet.calls if shlex.split(call[1])[3:4] == ['install']]
             self.assertEqual(shlex.split(install[0][1])[7], '')
@@ -201,26 +201,26 @@ class StepTest(unittest.TestCase):
                 self.prepared(folder)
                 fleet = Fleet(fail=fail)
                 run = runner.Run(fleet, None, Path(folder) / 'evidence', target='gateway')
-                with patch.object(station, 'TARBALL_DIR', Path(folder) / 'tarballs'):
+                with patch.object(conn_server, 'TARBALL_DIR', Path(folder) / 'tarballs'):
                     with self.assertRaises(steps.Infra):
-                        station.candidate_station(run, {'as': 'station'})
+                        conn_server.candidate_conn_server(run, {'as': 'conn_server'})
                 self.assertEqual(len(run.background), 1, fail)
 
     def test_the_approved_archive_as_a_candidate_is_refused_before_anything_reaches_the_node(self):
         with tempfile.TemporaryDirectory() as folder:
             _, digest = self.prepared(folder)
-            fleet = Fleet(station=identity(sha256=digest))
+            fleet = Fleet(conn_server=identity(sha256=digest))
             with self.assertRaisesRegex(steps.Infra, 'proves nothing'):
-                self.run_step(fleet, {'as': 'station'}, folder)
+                self.run_step(fleet, {'as': 'conn_server'}, folder)
             self.assertEqual((fleet.calls, fleet.puts), ([], []))
 
-    def test_a_node_without_an_approved_station_fails_closed_before_anything_reaches_it(self):
+    def test_a_node_without_an_approved_conn_server_fails_closed_before_anything_reaches_it(self):
         with tempfile.TemporaryDirectory() as folder:
             self.prepared(folder)
             for text in ('', '{"commit": "main"}'):
-                fleet = Fleet(station=text)
+                fleet = Fleet(conn_server=text)
                 with self.assertRaises(steps.Infra):
-                    self.run_step(fleet, {'as': 'station'}, folder)
+                    self.run_step(fleet, {'as': 'conn_server'}, folder)
                 self.assertEqual((fleet.calls, fleet.puts), ([], []))
 
 
@@ -230,7 +230,7 @@ class WrapperTest(unittest.TestCase):
     def folder(self, seed):
         folder = tempfile.TemporaryDirectory()
         root = Path(folder.name)
-        (root / 'conn-server').write_text(station.WRAPPER)
+        (root / 'conn-server').write_text(conn_server.WRAPPER)
         (root / 'conn-server').chmod(0o755)
         (root / 'conn-server.candidate').write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
         (root / 'conn-server.candidate').chmod(0o755)
@@ -248,7 +248,7 @@ class WrapperTest(unittest.TestCase):
             self.assertEqual(json.loads((base / 'settings.json').read_text())['providerInstances']['codex-work'],
                              {'driver': 'codex'})
             self.assertEqual((base.stat().st_mode & 0o777), 0o700)
-            # Settings that exist already are the Station's own: they are left as they are.
+            # Settings that exist already are the Conn Server's own: they are left as they are.
             (base / 'settings.json').write_text('{}')
             subprocess.run([str(root / 'conn-server'), *args], capture_output=True, text=True, check=True)
             self.assertEqual((base / 'settings.json').read_text(), '{}')

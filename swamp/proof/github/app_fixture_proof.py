@@ -6,7 +6,7 @@ recorded GitHub REST answers on 127.0.0.1:18787 and drives the Gateway's HTTP AP
 sync, the signed webhook and its Actions observation hint, destroy and adopt. The Gateway must run with ORBIT_GITHUB_API_URL=http://127.0.0.1:18787
 (the clone is disposable; never point a real Gateway at this). No request reaches github.com.
 
-    python3 app_fixture_proof.py --key test_app_key.pem [--api http://10.232.2.11:8080] [--env /etc/orbit/gateway.env]
+    python3 app_fixture_proof.py --key test_app_key.pem [--api http://10.232.2.11:8080] [--env /etc/orbit/hub.env]
     python3 app_fixture_proof.py --key test_app_key.pem --serve
 
 `--serve` only serves the recorded answers until stopped. The runner's `github_app_fixture` step uses it to adopt the
@@ -264,8 +264,8 @@ def main() -> int:
     ap.add_argument("--key", required=True)
     ap.add_argument("--api", default="http://10.232.2.11:8080")
     ap.add_argument("--peer-address", default="10.232.2.99")
-    ap.add_argument("--env", default="/etc/orbit/gateway.env")
-    ap.add_argument("--unit", default="orbit-gateway")
+    ap.add_argument("--env", default="/etc/orbit/hub.env")
+    ap.add_argument("--unit", default="orbit-hub")
     ap.add_argument("--serve", action="store_true", help="only serve the recorded GitHub answers until stopped")
     args = ap.parse_args()
     pem = open(args.key).read()

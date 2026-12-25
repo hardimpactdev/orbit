@@ -9,7 +9,7 @@ export type StationPin = { commit: string; sha256: string };
 
 const COMMIT_RE = /^[0-9a-f]{40}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
-const STATION_ASSET_RE = /^orbit-station-([0-9a-f]{40})-linux-x86_64\.tar\.gz$/;
+const STATION_ASSET_RE = /^conn-server-([0-9a-f]{40})-linux-x86_64\.tar\.gz$/;
 const MAX_STATION_BYTES = 256 * 1024 * 1024;
 const MAX_SIDECAR_BYTES = 512;
 
@@ -61,7 +61,7 @@ export function selectLatestStation(assets: ReleaseAsset[]): {
     });
   }
   candidates.sort((a, b) => b.stamp.localeCompare(a.stamp) || b.commit.localeCompare(a.commit));
-  if (!candidates.length) throw Error("no complete orbit-station pair published on builds-main");
+  if (!candidates.length) throw Error("no complete conn-server pair published on builds-main");
   const { commit, filename, sha256Url } = candidates[0];
   return { commit, filename, sha256Url };
 }
@@ -191,7 +191,7 @@ install -d /var/cache/orbit/runtime-parts /var/lib/orbit/agent
 cd /var/cache/orbit/runtime-parts
 test ! -e /opt/orbit-runtime/conn-server/current
 curl -fsSL --proto '=https' --max-time 180 --max-filesize 536870912 \
-  https://github.com/hardimpactdev/orbit/releases/download/builds-main/orbit-station-${commit}-linux-x86_64.tar.gz -o ${sha256}
+  https://github.com/hardimpactdev/orbit/releases/download/builds-main/conn-server-${commit}-linux-x86_64.tar.gz -o ${sha256}
 echo "${sha256}  ${sha256}" | sha256sum -c -
 printf '{"commit":"${commit}","sha256":"${sha256}","bytes":%s}' "$(stat -c %s ${sha256})" >/var/lib/orbit/agent/conn-server.json
 `,

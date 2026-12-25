@@ -886,8 +886,8 @@ SQLITE_HELPER = (
 
 @registry.step('sqlite_facts', ('expect',), {'query'}, {'expect', 'lacks_substring', 'db'}, lock='read')
 def sqlite_facts(run, args):
-    """Run a read-only SQLite query against gateway:/var/lib/orbit/gateway.db and check safe facts."""
-    db_path = str(args.get('db', '/var/lib/orbit/gateway.db'))
+    """Run a read-only SQLite query against gateway:/var/lib/orbit/hub.db and check safe facts."""
+    db_path = str(args.get('db', '/var/lib/orbit/hub.db'))
     cmd = shlex.join(['python3', '-c', SQLITE_HELPER, db_path, str(args['query'])])
     done = run.fleet.sh('gateway', cmd, timeout=30, read=True)
     if done.returncode != 0:
@@ -1207,7 +1207,7 @@ import step_ops.rollout_conn_server  # noqa: E402, F401
 import step_ops.private_network  # noqa: E402, F401
 import step_ops.github_fixture  # noqa: E402, F401
 import step_ops.scripted_model  # noqa: E402, F401
-import step_ops.candidate_station  # noqa: E402, F401
+import step_ops.candidate_conn_server  # noqa: E402, F401
 import step_ops.php_bridge_http  # noqa: E402, F401
 import step_ops.conn_event_path  # noqa: E402, F401
 import step_ops.transfer  # noqa: E402, F401

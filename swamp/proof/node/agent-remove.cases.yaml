@@ -128,6 +128,6 @@ cases:
             test ! -e /etc/orbit/agent.env &&
             test ! -e /etc/orbit/nats.nkey &&
             test ! -e /var/lib/orbit/agent &&
-            test -f /etc/orbit/gateway.env &&
-            test -f /var/lib/orbit/gateway.db &&
+            test -f /etc/orbit/hub.env &&
+            test -f /var/lib/orbit/hub.db &&
             (! command -v nft >/dev/null 2>&1 || ! nft list table inet orbit_firewall >/dev/null 2>&1)

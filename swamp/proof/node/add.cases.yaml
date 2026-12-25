@@ -199,5 +199,5 @@ cases:
           cmd: >-
             systemctl is-active --quiet orbit-agent.service &&
             test ! -e /etc/ssh/sshd_config.d/01-orbit.conf &&
-            test -f /etc/orbit/gateway.env
+            test -f /etc/orbit/hub.env
 

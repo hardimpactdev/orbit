@@ -50,8 +50,8 @@ fx_api() {
 	local method=$1 path=$2 body=${3:-} out
 	# shellcheck disable=SC2016 # expanded inside the Gateway's container
 	out=$(printf '%s' "$body" | fx_inner gateway bash -c '
-		address=$(sed -n "s/^ORBIT_SERVING_ADDRESS=//p" /etc/orbit/gateway.env)
-		listen=$(sed -n "s/^ORBIT_LISTEN=//p" /etc/orbit/gateway.env)
+		address=$(sed -n "s/^ORBIT_SERVING_ADDRESS=//p" /etc/orbit/hub.env)
+		listen=$(sed -n "s/^ORBIT_LISTEN=//p" /etc/orbit/hub.env)
 		[ -n "$address" ] && [ -n "$listen" ] || exit 1
 		args=(-sS --noproxy "*" -X "$1" -w "\n%{http_code}")
 		if [ "$3" = 1 ]; then args+=(-H "Content-Type: application/json" --data-binary @-); fi

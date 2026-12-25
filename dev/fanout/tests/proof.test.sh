@@ -16,7 +16,7 @@ check "attestation runs before the command" \
   "$(awk '/^attest_running$/{a=NR} /"\$\{x\[@\]\}" <\/dev\/null/{c=NR} END{print (a && c > a) ? "yes" : "no"}' "$HERE/fanout-proof.sh")" yes
 check "the record keeps the attestation" "$(grep -c 'r\["attestation"\]=json.loads' "$HERE/fanout-proof.sh")" 1
 
-OK_JSON='{"failure": null, "ok": true, "processes": [{"guest": "gateway", "unit": "orbit-gateway.service", "status": "ok", "running_sha256": "aaaa"}]}'
+OK_JSON='{"failure": null, "ok": true, "processes": [{"guest": "gateway", "unit": "orbit-hub.service", "status": "ok", "running_sha256": "aaaa"}]}'
 STALE_JSON='{"failure": "infrastructure: a running process executes a stale binary", "ok": false, "processes": [{"guest": "app-dev", "status": "stale"}]}'
 ZERO_JSON='{"failure": "infrastructure: running-binary evidence unobservable", "ok": false, "processes": [{"guest": "app-dev", "pid": 0, "status": "unobservable"}]}'
 

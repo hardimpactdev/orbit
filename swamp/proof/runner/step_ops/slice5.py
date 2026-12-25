@@ -200,8 +200,8 @@ import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 
 commit, candidate = sys.argv[1:]
-root = Path('/opt/orbit-gateway')
-binary = root / commit[:12] / 'bin/orbit-gateway'
+root = Path('/opt/orbit-hub')
+binary = root / commit[:12] / 'bin/orbit-hub'
 binary.parent.mkdir(parents=True)
 shutil.copyfile('/run/s5-gateway-build', binary)
 binary.chmod(0o755)
@@ -221,16 +221,16 @@ for sha, artifact, valid_digest in (
         continue
     directory = root / 'artifacts' / sha
     directory.mkdir(parents=True)
-    shutil.copyfile(artifact, directory / 'orbit-gateway')
-    with (directory / 'orbit-gateway').open('rb') as file:
+    shutil.copyfile(artifact, directory / 'orbit-hub')
+    with (directory / 'orbit-hub').open('rb') as file:
         candidate_digest = hashlib.file_digest(file, 'sha256').hexdigest()
     (directory / 'sha256').write_text((candidate_digest if valid_digest else '0' * 64) + '\n')
-dropin = Path('/etc/systemd/system/orbit-gateway.service.d/99-slice5-managed.conf')
+dropin = Path('/etc/systemd/system/orbit-hub.service.d/99-slice5-managed.conf')
 dropin.parent.mkdir(exist_ok=True)
-dropin.write_text('[Service]\nUser=root\nReadWritePaths=/opt/orbit-gateway\n'
-                  'ExecStart=\nExecStart=/opt/orbit-gateway/current/bin/orbit-gateway\n')
+dropin.write_text('[Service]\nUser=root\nReadWritePaths=/opt/orbit-hub\n'
+                  'ExecStart=\nExecStart=/opt/orbit-hub/current/bin/orbit-hub\n')
 subprocess.run(['systemctl', 'daemon-reload'], check=True)
-subprocess.run(['systemctl', 'restart', 'orbit-gateway.service'], check=True)
+subprocess.run(['systemctl', 'restart', 'orbit-hub.service'], check=True)
 '''
     done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script, commit, candidate]), timeout=60)
     if done.returncode:
@@ -354,7 +354,7 @@ def bad_agent_pins(run, _args):
            'sha256': digest.stdout.split()[0]}
     script = r'''
 import json, sqlite3, sys
-with sqlite3.connect('/var/lib/orbit/gateway.db', timeout=10) as connection:
+with sqlite3.connect('/var/lib/orbit/hub.db', timeout=10) as connection:
     changed = connection.execute(
         "UPDATE tools SET desired_version = 's5-bad-release', release = ? "
         "WHERE manager = 'agent' AND package = 'orbit-agent' AND node IN ('app-dev', 'app-prod')",
@@ -425,13 +425,13 @@ def gateway_restart(run, args):
     """Restart the clone Gateway; with `retry_due`, make the stored deferred retry due first."""
     if not getattr(run.fleet, 'slice5_clone', False):
         raise steps.Infra('gateway_restart requires the disposable slice5 runner')
-    command = 'systemctl stop orbit-gateway.service'
+    command = 'systemctl stop orbit-hub.service'
     if args.get('retry_due'):
-        command += ' && ' + shlex.join(['python3', '-c', RETRY_DUE, '/var/lib/orbit/gateway.db'])
-    command += ' && systemctl start orbit-gateway.service'
+        command += ' && ' + shlex.join(['python3', '-c', RETRY_DUE, '/var/lib/orbit/hub.db'])
+    command += ' && systemctl start orbit-hub.service'
     done = run.fleet.sh('gateway', command, timeout=60)
     if done.returncode:
-        run.fleet.sh('gateway', 'systemctl start orbit-gateway.service', timeout=60)
+        run.fleet.sh('gateway', 'systemctl start orbit-hub.service', timeout=60)
         return [f'gateway: restart failed: {done.stderr.strip()[-240:]}']
     run.fleet.wait_gateway_ready()
     return []

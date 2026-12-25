@@ -17,8 +17,8 @@ holds the inner fleet), where `incus` reaches the inner guests. API requests run
   fanout-fleet.py check   one line per node: online, agent, roles, then the running-binary attestation. Exits 1 when a node
                           is offline, a role is not active, or the attestation fails.
   fanout-fleet.py attest [--json] [node...]
-                          running-binary attestation: the SHA-256 of /proc/<MainPID>/exe of orbit-gateway.service in the
-                          gateway guest against its staged /opt/orbit-runtime/current/bin/orbit-gateway, and of
+                          running-binary attestation: the SHA-256 of /proc/<MainPID>/exe of orbit-hub.service in the
+                          gateway guest against its staged /opt/orbit-runtime/current/bin/orbit-hub, and of
                           orbit-agent.service on each participating node (every app node by default) against the Gateway's
                           /opt/orbit-agent/current/bin/orbit-agent. A matching VERSION or `current` symlink proves nothing
                           about the process that runs. Exits 0 when every process runs its expected binary, 10 when one runs
@@ -43,7 +43,7 @@ API = "http://10.232.2.11:8080/api/v1"
 GATEWAY = "gateway"
 AGENT = "/opt/orbit-agent"
 RUNTIME = "/opt/orbit-runtime"
-GATEWAY_UNIT = "orbit-gateway.service"
+GATEWAY_UNIT = "orbit-hub.service"
 AGENT_UNIT = "orbit-agent.service"
 EXIT_STALE = 10
 EXIT_UNOBSERVABLE = 12
@@ -279,7 +279,7 @@ printf '%s\n' "$version" "$agent_hash" "$staged_hash" "$pid" "$live"
 def inspect_guest(name):
     unit = GATEWAY_UNIT if name == GATEWAY else AGENT_UNIT
     agent = f"{AGENT}/current/bin/orbit-agent"
-    staged = f"{RUNTIME}/current/bin/orbit-gateway" if name == GATEWAY else agent
+    staged = f"{RUNTIME}/current/bin/orbit-hub" if name == GATEWAY else agent
     result = guest(name, "sh", "-c", INSPECT, "inspect", unit, staged, agent, f"{AGENT}/current", check=False)
     fields = result.stdout.splitlines() if result.returncode == 0 else []
     version, agent_hash, staged_hash, raw, live = fields if len(fields) == 5 else [""] * 5
@@ -310,7 +310,7 @@ def attest(nodes=None, *, observations=None):
     observations = observations or inspect_fleet(nodes or NODES)
     gateway_expected = observations[GATEWAY]["staged"]
     agent_expected = observations[GATEWAY]["agent"][1]
-    targets = [(GATEWAY, "hub", GATEWAY_UNIT, gateway_expected, f"{RUNTIME}/current/bin/orbit-gateway")]
+    targets = [(GATEWAY, "hub", GATEWAY_UNIT, gateway_expected, f"{RUNTIME}/current/bin/orbit-hub")]
     targets += [(name, "technician", AGENT_UNIT, agent_expected, f"{AGENT}/current/bin/orbit-agent")
                 for name in (nodes or list(NODES))]
     processes = []

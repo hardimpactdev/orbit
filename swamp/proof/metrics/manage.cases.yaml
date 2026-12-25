@@ -726,7 +726,7 @@ cases:
 
             proc_id = int(sys.argv[1])
             raw_key = None
-            with open('/etc/orbit/gateway.env', 'r', encoding='utf-8') as f:
+            with open('/etc/orbit/hub.env', 'r', encoding='utf-8') as f:
                 for line in f:
                     if line.startswith('APP_KEY='):
                         raw_key = line.split('=', 1)[1].strip().strip('"').strip("'")
@@ -735,7 +735,7 @@ cases:
             key = base64.b64decode(raw_key[len('base64:'):]) if raw_key.startswith('base64:') else raw_key.encode('utf-8')
             assert len(key) == 32, 'unexpected AES-256 key length'
 
-            with sqlite3.connect('/var/lib/orbit/gateway.db', timeout=30) as con:
+            with sqlite3.connect('/var/lib/orbit/hub.db', timeout=30) as con:
                 row = con.execute('SELECT spec FROM processes WHERE id = ?', (proc_id,)).fetchone()
                 assert row is not None, f'process {proc_id} not found'
                 payload = json.loads(base64.b64decode(row[0].strip()))

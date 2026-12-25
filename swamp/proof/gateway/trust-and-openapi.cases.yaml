@@ -99,7 +99,7 @@ cases:
     summary: >-
       GET /api/v1/gateway/agent-assets/{commit}?platform=darwin-arm64 refuses commits without a verified
       retained signed Darwin Technician archive with 409 gateway.agent_asset_not_ready (or 503
-      gateway.agent_assets_disabled when ORBIT_GATEWAY_RELEASE_URL is unset) without unsigned fallback;
+      gateway.agent_assets_disabled when ORBIT_HUB_RELEASE_URL is unset) without unsigned fallback;
       darwin-arm64 downloads refuse missing, unbound, or invalid grants with 403 gateway.agent_asset_forbidden.
     act:
       - api:

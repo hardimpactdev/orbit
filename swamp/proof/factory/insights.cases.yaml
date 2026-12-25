@@ -173,7 +173,7 @@ cases:
           stdin: |
             import json, sqlite3, sys
             project = int(sys.argv[1])
-            with sqlite3.connect('/var/lib/orbit/gateway.db', timeout=30) as db:
+            with sqlite3.connect('/var/lib/orbit/hub.db', timeout=30) as db:
                 ids = []
                 for outcome, age in [('failed', 2), ('rolled_back', 2), ('verified', 2), (None, 2), ('verified', 30)]:
                     at = db.execute("SELECT datetime('now', ?)", (f'-{age} hours',)).fetchone()[0]

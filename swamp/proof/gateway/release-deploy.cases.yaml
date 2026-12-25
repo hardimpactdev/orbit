@@ -70,7 +70,7 @@ cases:
                   - {path: data.pause.error_code, equals: gateway.release_prepare_failed}
           - node_sh:
               on: gateway
-              cmd: 'test "$(readlink /opt/orbit-gateway/current)" = "${previous}" && test ! -e /opt/orbit-gateway/aaaaaaaaaaaa'
+              cmd: 'test "$(readlink /opt/orbit-hub/current)" = "${previous}" && test ! -e /opt/orbit-hub/aaaaaaaaaaaa'
       - act:
           - api:
               method: POST
@@ -83,10 +83,10 @@ cases:
           - node_sh:
               on: gateway
               cmd: >-
-                test "$(readlink /opt/orbit-gateway/current)" = "${previous}" &&
+                test "$(readlink /opt/orbit-hub/current)" = "${previous}" &&
                 python3 -c 'import sqlite3, sys; conn = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True);
                 assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)'
-                '/opt/orbit-gateway/${previous}/backups/${release_op}/hub.db'
+                '/opt/orbit-hub/${previous}/backups/${release_op}/hub.db'
           - api:
               method: GET
               path: gateway/release-automation
@@ -168,7 +168,7 @@ cases:
           - gateway_release_result: {operation: '${rollback_op}', outcome: verified}
           - node_sh:
               on: gateway
-              cmd: 'test "$(readlink /opt/orbit-gateway/current)" = "${previous}"'
+              cmd: 'test "$(readlink /opt/orbit-hub/current)" = "${previous}"'
           - node_sh:
               on: gateway
               cmd: 'cat /etc/nats/nats-auth.conf'

@@ -92,7 +92,7 @@ pub(crate) async fn run(fleet: &Fleet) -> Result<()> {
     )
     .await?;
     let result = async {
-        guest("gateway", &["systemctl", "restart", "orbit-gateway"]).await?;
+        guest("gateway", &["systemctl", "restart", "orbit-hub"]).await?;
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -112,7 +112,7 @@ pub(crate) async fn run(fleet: &Fleet) -> Result<()> {
         &["systemctl", "unset-environment", "ORBIT_GITHUB_API_URL"],
     )
     .await;
-    let restart = guest("gateway", &["systemctl", "restart", "orbit-gateway"]).await;
+    let restart = guest("gateway", &["systemctl", "restart", "orbit-hub"]).await;
     fixture.abort();
     cleanup?;
     restart?;
