@@ -13,6 +13,11 @@ struct MarkdownView: View, Equatable {
     var onTemplate: ((String) -> Void)? = nil
     /// The feed entry this text belongs to: while it streams, its finished blocks are reused.
     var cacheID: String? = nil
+    /// Set on the view of one block of a longer text (`blockPiece`). Each block is its own
+    /// equatable view, so text appended to a streaming reply evaluates and lays out only the
+    /// blocks it changed.
+    private var piece: MarkdownBlock?
+    private var pieceIsFirst = false
     @Environment(\.connTheme) private var theme
     /// A linked thread's project title, for the project tile in front of a thread link.
     @Environment(\.threadLinkProject) private var threadLinkProject
@@ -21,6 +26,17 @@ struct MarkdownView: View, Equatable {
         lhs.source == rhs.source && lhs.fillsWidth == rhs.fillsWidth && lhs.muted == rhs.muted
             && lhs.recordStyle == rhs.recordStyle && lhs.messageStyle == rhs.messageStyle
             && lhs.cacheID == rhs.cacheID && (lhs.onTemplate == nil) == (rhs.onTemplate == nil)
+            && lhs.pieceIsFirst == rhs.pieceIsFirst && lhs.piece == rhs.piece
+    }
+
+    /// This view's styling around one of its blocks. It carries no source or cache id: only the
+    /// block decides whether it is drawn again.
+    private func blockPiece(_ block: MarkdownBlock, first: Bool) -> MarkdownView {
+        var view = MarkdownView(source: "", fillsWidth: fillsWidth, muted: muted, recordStyle: recordStyle,
+                                messageStyle: messageStyle, onTemplate: onTemplate)
+        view.piece = block
+        view.pieceIsFirst = first
+        return view
     }
 
     /// Lab `.m-md`: 16/23, `.m-md[data-muted]`: 15/21, and in the feed the thread text at 1.6.
@@ -57,8 +73,11 @@ struct MarkdownView: View, Equatable {
     }
 
     var body: some View {
-        let _ = BodyCount.tick("Markdown")
-        if messageStyle == .user {
+        if let piece {
+            let _ = BodyCount.tick("md.block")
+            blockView(piece, first: pieceIsFirst)
+        } else if messageStyle == .user {
+            let _ = BodyCount.tick("Markdown")
             Text(verbatim: source)
                 .font(bodyFont)
                 .foregroundStyle(textColor)
@@ -66,6 +85,7 @@ struct MarkdownView: View, Equatable {
                 .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
                 .modifier(MessageTextSelection(on: messageStyle == nil))
         } else {
+            let _ = BodyCount.tick("Markdown")
             markdown
         }
     }
@@ -74,7 +94,8 @@ struct MarkdownView: View, Equatable {
         let blocks = MarkdownCache.blocks(source, id: cacheID)
         return VStack(alignment: .leading, spacing: blockSpacing) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                blockView(block, first: index == 0)
+                blockPiece(block, first: index == 0)
+                    .equatable()
                     .padding(.top, recordStyle ? recordGap(blocks, index) : 0)
             }
         }
@@ -257,11 +278,15 @@ struct MarkdownView: View, Equatable {
         return MarkdownCache.inline(key) { buildInlineText(raw) }
     }
 
+    /// A Markdown link to a thread. Built once: a regex literal is parsed again each time it runs.
+    private static let threadLinkTarget = /\]\(<?((?:t3-thread|conn):\/\/[^\s>)]+)>?\)/
+
     /// The project title of each thread linked in `raw`, so the cache rebuilds once the thread list
     /// knows them. Empty without thread links.
     private func linkProjects(in raw: String) -> [String] {
-        guard raw.contains("thread"), let threadLinkProject else { return [] }
-        return raw.matches(of: /\]\(<?((?:t3-thread|conn):\/\/[^\s>)]+)>?\)/).compactMap { match in
+        // Only text with a link target is searched; the word "thread" alone is common in a reply.
+        guard raw.contains("thread://") || raw.contains("conn://"), let threadLinkProject else { return [] }
+        return raw.matches(of: Self.threadLinkTarget).compactMap { match in
             URL(string: String(match.1)).flatMap(ThreadLink.init(url:)).map { threadLinkProject($0.threadId) ?? "" }
         }
     }
@@ -397,6 +422,23 @@ enum MarkdownBlock {
     case template(ArtifactTemplate, String)
     case codeBlock(language: String?, code: String)
     case list([(marker: String, text: String)])
+}
+
+extension MarkdownBlock: Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case let (.heading(level, text), .heading(otherLevel, otherText)): level == otherLevel && text == otherText
+        case let (.paragraph(text), .paragraph(other)), let (.quote(text), .quote(other)): text == other
+        case let (.table(rows), .table(other)): rows == other
+        case let (.template(template, raw), .template(otherTemplate, otherRaw)):
+            raw == otherRaw && template.name == otherTemplate.name && template.prompt == otherTemplate.prompt
+        case let (.codeBlock(language, code), .codeBlock(otherLanguage, otherCode)):
+            language == otherLanguage && code == otherCode
+        case let (.list(items), .list(other)):
+            items.count == other.count && zip(items, other).allSatisfy { $0.marker == $1.marker && $0.text == $1.text }
+        default: false
+        }
+    }
 }
 
 typealias InlineText = (text: Text, hasChip: Bool, padX: CGFloat, padY: CGFloat)

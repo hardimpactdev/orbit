@@ -9,6 +9,14 @@ use std::time::{Duration, Instant};
 /// 50 ms (~20 Hz) keeps SwiftUI smooth while always flushing the latest state.
 pub(crate) const COALESCE_WINDOW: Duration = Duration::from_millis(50);
 
+/// Minimum interval between `on_thread` callbacks while the only change is text appended to a
+/// streaming message or thought.
+///
+/// Each callback redraws the streaming row, so this cadence sets what a visible reply costs the
+/// phone. The first text after a quiet window still publishes at once, and anything else (a
+/// message that completed, an approval, a send) keeps [`COALESCE_WINDOW`].
+pub(crate) const STREAMED_TEXT_WINDOW: Duration = Duration::from_millis(80);
+
 /// Coalesces shell snapshots and thread changes so each channel publishes at most once every
 /// [`COALESCE_WINDOW`], always with the latest state.
 ///
@@ -21,6 +29,8 @@ pub(crate) struct SnapshotCoalescer {
     shell_dirty: bool,
     last_thread_emit: HashMap<String, Instant>,
     dirty_threads: HashSet<String>,
+    /// The changed threads whose every change since their last publication is streamed text.
+    text_only_threads: HashSet<String>,
 }
 
 impl SnapshotCoalescer {
@@ -45,8 +55,18 @@ impl SnapshotCoalescer {
 
     /// Marks `thread_id` changed; it publishes once its window allows.
     pub(crate) fn mark_thread(&mut self, thread_id: &str) {
+        self.text_only_threads.remove(thread_id);
         if !self.dirty_threads.contains(thread_id) {
             self.dirty_threads.insert(thread_id.to_owned());
+        }
+    }
+
+    /// Marks `thread_id` changed by text appended to a streaming item. It publishes once
+    /// [`STREAMED_TEXT_WINDOW`] allows, or [`COALESCE_WINDOW`] when something else changed too.
+    pub(crate) fn mark_thread_text(&mut self, thread_id: &str) {
+        if !self.dirty_threads.contains(thread_id) {
+            self.dirty_threads.insert(thread_id.to_owned());
+            self.text_only_threads.insert(thread_id.to_owned());
         }
     }
 
@@ -59,13 +79,19 @@ impl SnapshotCoalescer {
     /// Drops any pending change and timing history for `thread_id` (called on `close_thread`).
     pub(crate) fn cancel_thread(&mut self, thread_id: &str) {
         self.dirty_threads.remove(thread_id);
+        self.text_only_threads.remove(thread_id);
         self.last_thread_emit.remove(thread_id);
     }
 
     fn thread_due_at(&self, thread_id: &str) -> Option<Instant> {
+        let window = if self.text_only_threads.contains(thread_id) {
+            STREAMED_TEXT_WINDOW
+        } else {
+            COALESCE_WINDOW
+        };
         self.last_thread_emit
             .get(thread_id)
-            .map(|last| *last + COALESCE_WINDOW)
+            .map(|last| *last + window)
     }
 
     /// Returns the earliest instant when any buffered snapshot or changed thread becomes due.
@@ -108,6 +134,7 @@ impl SnapshotCoalescer {
         due.sort();
         for id in &due {
             self.dirty_threads.remove(id);
+            self.text_only_threads.remove(id);
             self.last_thread_emit.insert(id.clone(), now);
         }
         due
@@ -233,6 +260,48 @@ pub(crate) mod tests {
             "500 changes publish once, and only the changed thread"
         );
         assert!(coalescer.next_deadline().is_none());
+    }
+
+    #[test]
+    fn streamed_text_waits_its_own_window_and_any_other_change_shortens_it() {
+        let mut coalescer = SnapshotCoalescer::default();
+        let t0 = Instant::now();
+
+        coalescer.mark_thread_text("t1");
+        assert_eq!(
+            coalescer.drain_due_threads(t0),
+            vec!["t1".to_owned()],
+            "the first text after a quiet window is due at once"
+        );
+
+        coalescer.mark_thread_text("t1");
+        assert!(
+            coalescer.drain_due_threads(t0 + COALESCE_WINDOW).is_empty(),
+            "appended text alone waits for the text window"
+        );
+        assert_eq!(coalescer.next_deadline(), Some(t0 + STREAMED_TEXT_WINDOW));
+        assert_eq!(
+            coalescer.drain_due_threads(t0 + STREAMED_TEXT_WINDOW),
+            vec!["t1".to_owned()]
+        );
+
+        let t1 = t0 + STREAMED_TEXT_WINDOW;
+        coalescer.mark_thread_text("t1");
+        coalescer.mark_thread("t1");
+        coalescer.mark_thread_text("t1");
+        assert_eq!(
+            coalescer.drain_due_threads(t1 + COALESCE_WINDOW),
+            vec!["t1".to_owned()],
+            "a completed message or an approval beside the text keeps the short window"
+        );
+
+        coalescer.mark_thread_text("t1");
+        coalescer.force_thread("t1");
+        assert_eq!(
+            coalescer.drain_due_threads(t1 + COALESCE_WINDOW + Duration::from_millis(1)),
+            vec!["t1".to_owned()],
+            "a send does not wait behind streamed text"
+        );
     }
 
     #[test]

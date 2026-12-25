@@ -2776,6 +2776,24 @@ impl PumpState {
                         | OrchestrationV2ThreadStreamItem::Synchronized(_)
                 );
                 let is_snapshot = matches!(item, OrchestrationV2ThreadStreamItem::Snapshot(_));
+                // Text appended to a streaming item: the only change that publishes at the
+                // slower streamed-text cadence. A preview that starts or ends does not.
+                let appended_text = matches!(
+                    &item,
+                    OrchestrationV2ThreadStreamItem::LivePreview(preview) if preview.action == "append"
+                );
+                // An item's first streamed text shows at once: it never waits for a window that
+                // the run's start or the user's own message opened just before it.
+                let first_text = match &item {
+                    OrchestrationV2ThreadStreamItem::LivePreview(preview) => {
+                        self.thread(&thread_id).is_some_and(|state| {
+                            state
+                                .live_preview(&preview.item_id)
+                                .is_none_or(|shown| shown.text.is_empty())
+                        })
+                    }
+                    _ => false,
+                };
                 if is_snapshot {
                     self.history_failed.remove(&thread_id);
                 }
@@ -2819,7 +2837,13 @@ impl PumpState {
                 let meta = open.then(|| self.resolve_thread_meta(&thread_id)).flatten();
                 let emit = changed || force_emit || meta != meta_before;
                 if open && emit {
-                    self.coalescer.mark_thread(&thread_id);
+                    if first_text && changed {
+                        self.coalescer.force_thread(&thread_id);
+                    } else if appended_text && meta == meta_before {
+                        self.coalescer.mark_thread_text(&thread_id);
+                    } else {
+                        self.coalescer.mark_thread(&thread_id);
+                    }
                 }
                 if force_emit {
                     conn_client::perf_log!(
