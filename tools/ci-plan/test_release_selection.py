@@ -666,7 +666,7 @@ class ScenarioTests(unittest.TestCase):
         result = select(rs.CORE_YAML, handler, *docs)
         self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         self.assertEqual(result["manifest_simulation"]["artifacts"],
-                         {HUB: ["orbit-gateway: release input in this diff (plan.py)"]})
+                         {HUB: ["orbit-hub: release input in this diff (plan.py)"]})
         # The recipe is still named past the limit, so its reasons stay attributed.
         self.assertTrue(any(r.startswith(rs.CORE_YAML) for r in result["artifacts"][TECHNICIAN_LINUX]))
         self.assertEqual(select(rs.CORE_YAML, *docs)["manifest_simulation"]["artifacts"], {})

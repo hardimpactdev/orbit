@@ -74,7 +74,7 @@ Each message is on `<prefix>.events.<type>`:
 
 ## Gateway setup for the subscription
 
-The NATS server needs a WebSocket listener for a browser (add to `nats.conf`, next to `orbit-gateway nats-config`):
+The NATS server needs a WebSocket listener for a browser (add to `nats.conf`, next to `orbit-hub nats-config`):
 
 ```
 websocket { listen: "0.0.0.0:4223", tls { cert_file: "...", key_file: "..." } }

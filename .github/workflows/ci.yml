@@ -268,6 +268,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: python3 -m unittest discover -s tools/ci-plan
       - run: python3 -m unittest discover -s tools -p test_main_deploy_ready.py
+      - run: python3 -m unittest discover -s scripts -p test_migrate_hub_host.py
 
   rust-clippy:
     name: Rust clippy and audit
@@ -1119,7 +1120,7 @@ jobs:
         env:
           RELEASES: ${{ needs.plan.outputs.releases }}
           RELEASE_PACKAGES: ${{ needs.plan.outputs.release_packages }}
-          ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.sha }}
+          ORBIT_HUB_BUILD_COMMIT: ${{ github.sha }}
           ORBIT_DNS_BUILD_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -1129,7 +1130,7 @@ jobs:
           cargo_args=()
           for binary in "${binaries[@]}"; do
             case "$binary" in
-              orbit-gateway|orbit-agent|orbit-dns)
+              orbit-hub|orbit-agent|orbit-dns)
                 package=$(jq -er --arg binary "$binary" '.[$binary] | strings | select(length > 0)' <<<"$RELEASE_PACKAGES")
                 cargo_args+=(-p "$package" --bin "$binary")
                 ;;
@@ -1146,10 +1147,14 @@ jobs:
           for binary in "${binaries[@]}"; do
             asset="$binary-$GITHUB_SHA-linux-x86_64"
             case "$binary" in
-              orbit-gateway)
-                cp "$target_dir/release/orbit-gateway" assets/orbit-gateway
-                ./assets/orbit-gateway --version | grep -Fx "orbit-gateway $GITHUB_SHA"
-                mv assets/orbit-gateway "assets/$asset"
+              orbit-hub)
+                cp "$target_dir/release/orbit-hub" assets/orbit-hub
+                ./assets/orbit-hub --version | grep -Fx "orbit-hub $GITHUB_SHA"
+                mv assets/orbit-hub "assets/$asset"
+                # The same bytes under the name Hubs, Agents and rollbacks from before the rename resolve.
+                former="orbit-gateway-$GITHUB_SHA-linux-x86_64"
+                cp "assets/$asset" "assets/$former"
+                (cd assets && sha256sum "$former" > "$former.sha256")
                 ;;
               orbit-dns)
                 cp "$target_dir/release/orbit-dns" assets/orbit-dns

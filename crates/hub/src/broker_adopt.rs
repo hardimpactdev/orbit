@@ -1,4 +1,4 @@
-//! `orbit-gateway broker-adopt` and `broker-unadopt`: adopt an installed NATS broker in place, and undo that record.
+//! `orbit-hub broker-adopt` and `broker-unadopt`: adopt an installed NATS broker in place, and undo that record.
 //!
 //! `broker-adopt --node <name>` resolves the node, runs the read-only installed-broker probe
 //! ([`orbit_hub_core::broker_probe::run_adoption`]) against the settings it would record, and only when all five
@@ -27,9 +27,9 @@ use orbit_hub_core::{EffectiveBroker, nats_auth, nats_config};
 pub(crate) const ADOPT: &str = "broker-adopt";
 pub(crate) const UNADOPT: &str = "broker-unadopt";
 
-pub(crate) const ADOPT_USAGE: &str = "usage: orbit-gateway broker-adopt --node <name> [--owner hub|external] \
+pub(crate) const ADOPT_USAGE: &str = "usage: orbit-hub broker-adopt --node <name> [--owner hub|external] \
      [--hub-url <url>] [--agent-url <url>] [--ca <root.pem>]";
-pub(crate) const UNADOPT_USAGE: &str = "usage: orbit-gateway broker-unadopt --node <name>";
+pub(crate) const UNADOPT_USAGE: &str = "usage: orbit-hub broker-unadopt --node <name>";
 
 /// `broker-adopt`'s arguments. Unset URLs default to the Hub's effective broker; an unset owner to `hub` for the
 /// serving Hub and `external` for a managed node.

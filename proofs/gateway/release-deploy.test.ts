@@ -16,7 +16,7 @@ test(
   "gateway:release:deploy verifies takeover, rollback and automatic recovery",
   () =>
     record("release", "gateway/release-deploy", async (w, { facts, outcomes }, initial) => {
-      const a = { commit: w.build_sha, sha256: w.candidates["orbit-gateway"] };
+      const a = { commit: w.build_sha, sha256: w.candidates["orbit-hub"] };
       const b = w.release!;
       const [gateway, agent] = initial.processes;
       const operation = (id: string) => get(w, "/operations/" + id);

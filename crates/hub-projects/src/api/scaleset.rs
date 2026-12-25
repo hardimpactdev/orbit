@@ -207,7 +207,7 @@ async fn start_proof(state: Inject<AppState>, body: Bytes) -> ApiResult<Response
 
     // Atomically verify durable single-proof / quarantine gate and record both the Operation and
     // its durable non-secret ownership row in one SQLite transaction.
-    let owner_name = format!("orbit-gateway-{}", validated.run_id);
+    let owner_name = format!("orbit-hub-{}", validated.run_id);
     let repository_full = validated.approved_job.repository_full_name();
     let op = db::transaction(async |_| {
         if let Some(existing) = sdb::active_or_quarantined().await? {

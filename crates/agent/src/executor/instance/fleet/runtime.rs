@@ -240,7 +240,7 @@ pub struct Runtime {
     pub kept: Option<&'static str>,
     pub gateway: Built,
     pub agent: Built,
-    /// What a publish handed over: the SHA-256 of `orbit-gateway` and `orbit-agent`, which the identity must then show.
+    /// What a publish handed over: the SHA-256 of `orbit-hub` and `orbit-agent`, which the identity must then show.
     pub expected: Option<(String, String)>,
     /// Why a faster source was not used.
     pub notes: Vec<String>,
@@ -484,8 +484,14 @@ pub(super) fn ensure(
         .map(|(b, _)| b.names())
         .collect();
     tool(sh, RUNTIME_REFRESH, "runtime")?;
+    // The name the Gateway's binary goes into target/release under; none when it is already there.
+    let mut gateway_name = fetched
+        .contains(&Binary::Gateway)
+        .then(|| Binary::Gateway.names().executable);
     if let Some(gateway) = builds.iter_mut().find(|b| b.role == Binary::Gateway) {
-        gateway.cargo_package = gateway_package(sh, budget)?;
+        let (package, executable) = gateway_target(sh, budget)?;
+        gateway.cargo_package = package;
+        gateway_name = Some(executable);
     }
     if !builds.is_empty() {
         let secs = budget.secs(sh, budget::BUILD, "build")?;
@@ -495,6 +501,9 @@ pub(super) fn ensure(
     }
     for binary in &fetched {
         install(sh, binary.names()).map_err(|e| unhealthy("runtime", e))?;
+    }
+    if let Some(name) = gateway_name {
+        share_name(sh, Binary::Gateway.names(), name).map_err(|e| unhealthy("runtime", e))?;
     }
     let _ = sh.outer(30, &["rm", "-rf", "--", staging]);
     let (gateway_sha256, agent_sha256) = release_digests(sh).ok_or_else(|| {
@@ -514,19 +523,25 @@ pub(super) fn ensure(
     publish(sh, budget, pending_path, pending, notes, &origin.tools)
 }
 
-/// The checkout can be on either side of the crate move, independently of the running Agent.
-fn gateway_package(sh: &mut impl Inside, budget: &Budget) -> Result<&'static str, ActionError> {
+/// The checkout's Cargo package and executable of the Gateway. The checkout can be on either side of the crate move and
+/// of the binary's rename, independently of the running Agent.
+fn gateway_target(
+    sh: &mut impl Inside,
+    budget: &Budget,
+) -> Result<(&'static str, &'static str), ActionError> {
     let secs = budget.secs(sh, 30, "build")?;
     let manifests = as_agent(
         sh,
         secs,
-        r#"for crate in gateway hub; do if test -f "crates/$crate/Cargo.toml"; then echo "$crate"; fi; done"#,
+        r#"for crate in gateway hub; do if test -f "crates/$crate/Cargo.toml"; then echo "$crate"; fi; done; if grep -qsx 'name = "orbit-gateway"' crates/hub/Cargo.toml; then echo former; fi"#,
     )
     .map_err(|_| unhealthy("build", "could not check the Gateway and Hub manifests"))?;
+    let names = Binary::Gateway.names();
     match manifests.trim() {
-        "gateway" => Ok("orbit-gateway"),
-        "hub" => Ok(Binary::Gateway.names().cargo_package),
-        "gateway\nhub" => Err(unhealthy(
+        "gateway" => Ok(("orbit-gateway", "orbit-gateway")),
+        "hub" => Ok((names.cargo_package, names.executable)),
+        "hub\nformer" => Ok((names.cargo_package, "orbit-gateway")),
+        "gateway\nhub" | "gateway\nhub\nformer" => Err(unhealthy(
             "build",
             "both crates/gateway/Cargo.toml and crates/hub/Cargo.toml exist",
         )),
@@ -579,19 +594,18 @@ fn publish(
     })
 }
 
-/// The SHA-256 of `target/release/orbit-gateway` and `orbit-agent`; none unless both are there.
+/// The SHA-256 of `target/release/orbit-hub` and `orbit-agent`; none unless both are there. An Agent from before the
+/// rename left the Gateway's binary only under its former name.
 fn release_digests(sh: &mut impl Inside) -> Option<(String, String)> {
-    let out = sh
-        .outer(
-            120,
-            &[
-                "sha256sum",
-                "--",
-                &format!("{RELEASE}/{}", Binary::Gateway.names().executable),
-                &format!("{RELEASE}/{}", Binary::Agent.names().executable),
-            ],
-        )
-        .ok()?;
+    let gateway = Binary::Gateway.names();
+    let agent = format!("{RELEASE}/{}", Binary::Agent.names().executable);
+    let out = [gateway.executable]
+        .into_iter()
+        .chain(gateway.former)
+        .find_map(|name| {
+            let gateway = format!("{RELEASE}/{name}");
+            sh.outer(120, &["sha256sum", "--", &gateway, &agent]).ok()
+        })?;
     let mut digests = out.lines().filter_map(|l| l.split_whitespace().next());
     let (g, a) = (digests.next()?, digests.next()?);
     (published::is_hex(g, 64) && published::is_hex(a, 64)).then(|| (g.to_owned(), a.to_owned()))
@@ -847,6 +861,31 @@ fn install(sh: &mut impl Inside, binary: BinaryNames) -> Result<(), String> {
     .map(drop)
 }
 
+/// Puts the binary that is in `target/release` as `name` there under its other name too. The rest of the step reads the
+/// current one, and `orbit-runtime-refresh` of a main deploy from before the rename reads only the former.
+fn share_name(sh: &mut impl Inside, binary: BinaryNames, name: &str) -> Result<(), String> {
+    let Some(former) = binary.former else {
+        return Ok(());
+    };
+    let other = if name == former {
+        binary.executable
+    } else {
+        former
+    };
+    sh.outer(
+        30,
+        &[
+            "ln",
+            "-f",
+            "-T",
+            "--",
+            &format!("{RELEASE}/{name}"),
+            &format!("{RELEASE}/{other}"),
+        ],
+    )
+    .map(drop)
+}
+
 /// Run the isolated launcher with two synthetic Git blobs and no sibling modules.
 #[cfg(test)]
 pub(super) fn run_planner(base: &str, source: &str, target: &str) -> Result<String, String> {
@@ -1050,8 +1089,10 @@ systemctl() {{
 
     #[derive(Default)]
     struct Container {
-        /// No probe is expected unless the test supplies a checkout.
-        manifests: Option<&'static [&'static str]>,
+        /// The checkout's crate folders and their manifests. No probe is expected unless the test supplies them.
+        manifests: Option<&'static [(&'static str, &'static str)]>,
+        /// `(from, to)` of every second name given in `target/release`.
+        shared: Vec<(String, String)>,
         pushed: Vec<String>,
         pushed_tools: Vec<String>,
         checked: Vec<(String, String)>,
@@ -1115,10 +1156,10 @@ systemctl() {{
                 ["su", .., cmd] if cmd.contains("cargo build") => self.builds.push(cmd.to_string()),
                 ["su", "-", "agent", "-c", cmd] if cmd.contains("Cargo.toml") => {
                     let workspace = tempfile::tempdir().unwrap();
-                    for name in self.manifests.expect("unexpected manifest probe") {
+                    for (name, manifest) in self.manifests.expect("unexpected manifest probe") {
                         let dir = workspace.path().join("crates").join(name);
                         std::fs::create_dir_all(&dir).unwrap();
-                        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+                        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
                     }
                     let probe = cmd.strip_prefix("cd /srv/workspace && ").unwrap();
                     let output = std::process::Command::new("sh")
@@ -1147,6 +1188,14 @@ systemctl() {{
                     assert_eq!(*source, format!("{RELEASE}/.{name}.published"));
                     self.installed.push(dest.to_string());
                 }
+                ["ln", "-f", "-T", "--", from, to] => {
+                    let name = |path: &str| {
+                        path.strip_prefix(&format!("{RELEASE}/"))
+                            .unwrap()
+                            .to_owned()
+                    };
+                    self.shared.push((name(from), name(to)));
+                }
                 _ => {}
             }
             Ok(String::new())
@@ -1155,11 +1204,25 @@ systemctl() {{
 
     #[test]
     fn local_build_requires_exactly_one_gateway_or_hub_manifest() {
+        const HUB: &str = "[package]\nname = \"orbit-hub\"\n\n[[bin]]\nname = \"orbit-hub\"\n";
+        const FORMER: &str =
+            "[package]\nname = \"orbit-hub\"\n\n[[bin]]\nname = \"orbit-gateway\"\n";
         for (manifests, expected) in [
-            (&["gateway"] as &[_], Ok("orbit-gateway")),
-            (&["hub"], Ok("orbit-hub")),
             (
-                &["gateway", "hub"],
+                &[("gateway", "")] as &[_],
+                Ok(("orbit-gateway", "orbit-gateway", "orbit-hub")),
+            ),
+            (
+                &[("hub", HUB)],
+                Ok(("orbit-hub", "orbit-hub", "orbit-gateway")),
+            ),
+            // A commit between the crate move and the binary's rename.
+            (
+                &[("hub", FORMER)],
+                Ok(("orbit-hub", "orbit-gateway", "orbit-hub")),
+            ),
+            (
+                &[("gateway", ""), ("hub", FORMER)],
                 Err("both crates/gateway/Cargo.toml and crates/hub/Cargo.toml exist"),
             ),
             (
@@ -1186,8 +1249,9 @@ systemctl() {{
                 "/pending",
             );
             match expected {
-                Ok(package) => {
+                Ok((package, built, shared)) => {
                     result.unwrap();
+                    assert_eq!(sh.shared, [(built.to_owned(), shared.to_owned())]);
                     assert_eq!(
                         sh.builds,
                         [format!(
@@ -1215,8 +1279,8 @@ systemctl() {{
             build_command(&[names]),
             format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p build-package")
         );
-        let renamed = runtime_releases(r#"releases=["renamed-file"]"#, &[names]).unwrap();
-        assert!(names.changed_in(&renamed));
+        let former = runtime_releases(r#"releases=["former-file"]"#, &[names]).unwrap();
+        assert!(names.changed_in(&former));
         let plan = r#"releases=["build-package","planner-token","installed-bin","published-file"]"#;
         let changed = runtime_releases(plan, &[names]).unwrap();
         assert_eq!(changed, ["planner-token"]);
@@ -1255,7 +1319,7 @@ systemctl() {{
         let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
         let release = dir.path().join("release");
         let staged = dir.path().join("staged");
-        let published = release.join(".orbit-gateway.published");
+        let published = release.join(".orbit-hub.published");
         for (version, accepted) in [
             (format!("orbit-hub {COMMIT}"), true),
             (format!("orbit-gateway {COMMIT}"), true),
@@ -1274,7 +1338,7 @@ systemctl() {{
                 .arg(&staged)
                 .args([&digest, COMMIT])
                 .arg(&release)
-                .arg("orbit-gateway")
+                .arg("orbit-hub")
                 .output()
                 .unwrap();
             assert_eq!(out.status.success(), accepted, "{version}: {out:?}");
@@ -1290,7 +1354,7 @@ systemctl() {{
                 batches: 0,
             };
             let mut sh = Container {
-                manifests: fail_gateway.then_some(&["gateway"]),
+                manifests: fail_gateway.then_some(&[("gateway", "")]),
                 ..Container::default()
             };
             let runtime = ensure(
@@ -1332,12 +1396,7 @@ systemctl() {{
             assert!(matches!(runtime.agent, Built::Published { .. }));
             if fail_gateway {
                 assert!(matches!(runtime.gateway, Built::Build { .. }));
-                assert!(
-                    runtime
-                        .notes
-                        .iter()
-                        .any(|n| n == "orbit-gateway: bad checksum")
-                );
+                assert!(runtime.notes.iter().any(|n| n == "orbit-hub: bad checksum"));
                 assert_eq!(
                     sh.builds,
                     [format!(
@@ -1345,6 +1404,10 @@ systemctl() {{
                     )]
                 );
             } else {
+                assert_eq!(
+                    sh.shared,
+                    [("orbit-hub".to_owned(), "orbit-gateway".to_owned())]
+                );
                 assert!(matches!(runtime.gateway, Built::Published { .. }));
                 assert!(sh.builds.is_empty());
             }
@@ -1353,7 +1416,7 @@ systemctl() {{
 
     const OLD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
-    /// The newest `orbit-gateway` pair is the commit's own; the newest `orbit-agent` pair is at [`OLD`].
+    /// The newest `orbit-hub` pair is the commit's own; the newest `orbit-agent` pair is at [`OLD`].
     struct StaleAgent {
         fetched: Vec<(Binary, String)>,
     }
@@ -1385,7 +1448,7 @@ systemctl() {{
     }
 
     /// A candidate whose own planner crashes is incompatible: its old `orbit-agent` is never fetched and builds
-    /// locally, while the current `orbit-gateway` pair still installs.
+    /// locally, while the current `orbit-hub` pair still installs.
     #[test]
     fn a_crashed_historical_planner_rejects_the_old_agent_and_keeps_the_current_gateway() {
         for error in [
@@ -1430,7 +1493,7 @@ systemctl() {{
             sh.pushed,
             [staged("/stage", Binary::Gateway.names(), COMMIT)]
         );
-        assert_eq!(sh.installed, [format!("{RELEASE}/orbit-gateway")]);
+        assert_eq!(sh.installed, [format!("{RELEASE}/orbit-hub")]);
         assert!(matches!(&runtime.gateway, Built::Published { commit, .. } if commit == COMMIT));
         assert!(matches!(&runtime.agent, Built::Build { commit } if commit == COMMIT));
         assert_eq!(

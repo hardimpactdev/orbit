@@ -352,7 +352,7 @@ pub async fn run_macos_assignment(
 
     // 3. Persist durable Scale Set intent and bind assignment BEFORE calling `create_scale_set`.
     let set_record_id = Uuid::new_v4();
-    let owner_name = format!("orbit-gateway-{}", cfg.run_id);
+    let owner_name = format!("orbit-hub-{}", cfg.run_id);
     let repository_full = cfg.approved_job.repository_full_name();
     if let Err(err) = mdb::insert_set(
         &NewSetRecord {

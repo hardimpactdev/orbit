@@ -28,7 +28,7 @@ TARGET = "x86_64-unknown-linux-gnu"
 PROOF = "orbit-slice6-proof"
 # Published Linux release token -> Cargo package, in release output order.
 RELEASE_PACKAGES = {
-    "orbit-gateway": "orbit-hub",
+    "orbit-hub": "orbit-hub",
     "orbit-agent": "orbit-agent",
     "orbit-dns": "orbit-dns",
 }
@@ -396,7 +396,7 @@ class Plan:
             "macos_agent": RELEASE_PACKAGES["orbit-agent"] in self.packages,
             "doctests": " ".join(self.doctests),
             "releases": json.dumps(self.releases, separators=(",", ":")),
-            "gateway_changed": "orbit-gateway" in self.releases,
+            "gateway_changed": "orbit-hub" in self.releases,
             "agent_changed": "orbit-agent" in self.releases,
             "dns_changed": "orbit-dns" in self.releases,
             "docs": self.docs,
@@ -421,7 +421,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
         # The Gateway embeds and serves docs/openapi.json, and build.rs reads it to generate the
         # inputs checked by mcp_tests.rs. The fixtures in contracts/ reach Orbit only through
         # test includes (above); the checker scripts and the contracts workspace not at all.
-        gateway = RELEASE_PACKAGES["orbit-gateway"]
+        gateway = RELEASE_PACKAGES["orbit-hub"]
         sources.add(gateway)
         release.add(gateway)
     if changed & DARWIN_AGENT_PACKAGING:

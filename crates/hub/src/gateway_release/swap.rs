@@ -57,11 +57,15 @@ fn layout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Layout>, D::
 
 impl Plan {
     fn previous_layout(&self) -> &Layout {
-        self.previous_layout.as_ref().unwrap_or(&LAYOUTS[0])
+        self.previous_layout
+            .as_ref()
+            .unwrap_or_else(|| install::legacy(&LAYOUTS))
     }
 
     fn target_layout(&self) -> &Layout {
-        self.target_layout.as_ref().unwrap_or(&LAYOUTS[0])
+        self.target_layout
+            .as_ref()
+            .unwrap_or_else(|| install::legacy(&LAYOUTS))
     }
 
     pub(super) fn validate(&self) -> Result<()> {
@@ -69,8 +73,9 @@ impl Plan {
     }
 
     fn validate_in(&self, layouts: &[Layout; 2]) -> Result<()> {
-        let previous = self.previous_layout.as_ref().unwrap_or(&layouts[0]);
-        let target = self.target_layout.as_ref().unwrap_or(&layouts[0]);
+        let legacy = install::legacy(layouts);
+        let previous = self.previous_layout.as_ref().unwrap_or(legacy);
+        let target = self.target_layout.as_ref().unwrap_or(legacy);
         ensure!(
             install::is_hex(&self.previous, 40)
                 && install::is_hex(&self.target, 40)
@@ -465,7 +470,7 @@ async fn service_pid(layout: &Layout) -> Option<u32> {
         .filter(|&pid| pid != 0)
 }
 
-/// The unit whose main process is this Hub: `<prefix>-gateway.service` or `<prefix>-hub.service`.
+/// The unit whose main process is this Hub: `<prefix>-hub.service` or `<prefix>-gateway.service`.
 pub(crate) async fn serving_unit() -> Result<&'static str> {
     let main_pids = [
         service_pid(&LAYOUTS[0]).await,
@@ -614,7 +619,7 @@ pub(crate) fn main(path: &Path) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!(
-                "orbit-gateway release swap: {}",
+                "orbit-hub release swap: {}",
                 orbit_redact::redact_credentials(&format!("{err:#}"))
             );
             ExitCode::FAILURE
@@ -639,7 +644,7 @@ mod tests {
             snapshot: root.join("snapshot"),
             restore_from: None,
             rollback: false,
-            database: root.join("gateway.db"),
+            database: root.join("hub.db"),
             health_url: "http://127.0.0.1:8080/health".into(),
         }
     }
@@ -695,8 +700,11 @@ mod tests {
     fn a_hub_restarts_only_the_prefixed_unit_that_runs_it() {
         let layouts = install::layouts(Path::new("/opt"), "orbit-alt");
         let unit = |main_pids| unit_of(&layouts, main_pids, 42);
-        assert_eq!(unit([Some(42), None]).unwrap(), "orbit-alt-gateway.service");
-        assert_eq!(unit([Some(7), Some(42)]).unwrap(), "orbit-alt-hub.service");
+        assert_eq!(unit([Some(42), None]).unwrap(), "orbit-alt-hub.service");
+        assert_eq!(
+            unit([Some(7), Some(42)]).unwrap(),
+            "orbit-alt-gateway.service"
+        );
         assert!(unit([Some(7), None]).is_err());
     }
 
@@ -733,7 +741,7 @@ mod tests {
     async fn worker_rejects_corrupt_and_invalid_plans_before_locking_or_calling_systemd() {
         let dir = tempfile::tempdir().unwrap();
         let layouts = install::layouts(dir.path(), "orbit");
-        let root = &layouts[0].root;
+        let root = &install::legacy(&layouts).root;
         let plan = plan(root);
         let path = plan_path(root, plan.operation);
         let reject = async || {
@@ -780,9 +788,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut plan = plan(dir.path());
         let path = plan_path(dir.path(), plan.operation);
-        plan.root = LAYOUTS[0].root.clone();
-        plan.previous_layout = Some(LAYOUTS[0].clone());
-        plan.target_layout = Some(LAYOUTS[1].clone());
+        let [hub, gateway] = &*LAYOUTS;
+        plan.root = gateway.root.clone();
+        plan.previous_layout = Some(gateway.clone());
+        plan.target_layout = Some(hub.clone());
         plan.validate().unwrap();
         let valid = serde_json::to_value(&plan).unwrap();
         for (field, value) in [
@@ -917,7 +926,7 @@ mod tests {
     }
 
     fn bridge(layouts: &[Layout; 2], rollback: bool) -> Plan {
-        let [gateway, hub] = layouts;
+        let [hub, gateway] = layouts;
         let (previous, target) = if rollback {
             (hub, gateway)
         } else {

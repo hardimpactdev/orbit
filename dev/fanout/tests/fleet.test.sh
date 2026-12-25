@@ -1052,6 +1052,14 @@ echo newer >"$tmp/release/orbit-gateway"
 refresh $'orbit-gateway\n'
 echo newer >"$nats"
 refresh $'nats-server\n'
+# The workspace builds orbit-hub; the inner guest keeps its orbit-gateway name. The binary built last wins.
+echo hub >"$tmp/release/orbit-hub"; touch -d '+1 minute' "$tmp/release/orbit-hub"
+refresh $'orbit-gateway\n'
+[ "$(cat "$RT_TEST/current/bin/orbit-gateway")" = hub ] && [ ! -e "$RT_TEST/current/bin/orbit-hub" ]
+echo former >"$tmp/release/orbit-gateway"; touch -d '+2 minutes' "$tmp/release/orbit-gateway"
+refresh $'orbit-gateway\n'
+[ "$(cat "$RT_TEST/current/bin/orbit-gateway")" = former ]
+rm "$tmp/release/orbit-hub"
 for unit in nats-server orbit-gateway; do
     refresh "$unit"$'\n' "$unit"
     refresh '' "$unit" "$unit"

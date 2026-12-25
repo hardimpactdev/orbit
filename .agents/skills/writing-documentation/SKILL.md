@@ -19,7 +19,7 @@ Check `docs/docs.json` for navigation and `docs/openapi.json` for the HTTP API c
 These pages are Orbit's documentation, and Orbit is the only product they describe. Use the repository root as the working directory for Orbit. Conn docs and Conn diagrams have their own guides under `conn/`.
 
 - Use Orbit terminology for Orbit features. Name Conn when linking to the client or its own documentation. Never mention a rebuild, a port, a migration, slices, move steps, legacy behavior, or an old or new Orbit. Never compare the current behavior with an earlier Orbit in page text.
-- Use plain Orbit names: `orbit-agent`, `orbit-gateway`, `orbit.>` subjects, `.orbit` domains, `/opt/orbit-runtime`. Name prefixes that config adds for shared nodes never appear in docs.
+- Use plain Orbit names: `orbit-agent`, `orbit-hub`, `orbit.>` subjects, `.orbit` domains, `/opt/orbit-runtime`. Name prefixes that config adds for shared nodes never appear in docs.
 - A flow chart copied from an earlier Orbit chart may carry an `<Accordion title="Changes from Orbit">` under it that lists what changed. That note is the only place for such a comparison, and it uses only Orbit names.
 - Describe a planned endpoint with `<Note>This endpoint is being built.</Note>`, not by naming the project or plan that builds it.
 - Before finishing, this prints nothing (from the repository root): `grep -rniE "legacy|migrat|old orbit|slice|rebuil" docs --include='*.mdx' --include='*.mmd' --include='*.json' --exclude-dir=design | grep -viE "migrations"`.

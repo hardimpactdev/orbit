@@ -102,7 +102,7 @@ test("pull requests select proof inputs without triggering on unrelated changes"
 });
 
 test("every checkout and the candidate build use the workflow commit", () => {
-  expect(workflow.env.ORBIT_GATEWAY_BUILD_COMMIT).toBe("${{ github.sha }}");
+  expect(workflow.env.ORBIT_HUB_BUILD_COMMIT).toBe("${{ github.sha }}");
   for (const { steps } of Object.values<any>(jobs)) {
     const checkout = steps.find((s: any) => s.uses?.startsWith("actions/checkout@"));
     expect(checkout.with.ref).toBe("${{ github.sha }}");
@@ -147,14 +147,14 @@ test("candidate transport preserves only the locked executable set and original 
     const build_sha = sha();
     const commit = testStamp(build_sha);
     function stage(name: string, stamp: string) {
-      writeFileSync(source + "/" + name, "#!/bin/sh\necho orbit-gateway " + stamp + "\n", { mode: 0o755 });
+      writeFileSync(source + "/" + name, "#!/bin/sh\necho orbit-hub " + stamp + "\n", { mode: 0o755 });
       return hash(source + "/" + name);
     }
     const candidates = {
-      "orbit-gateway": stage("orbit-gateway", build_sha),
+      "orbit-hub": stage("orbit-hub", build_sha),
       "orbit-agent": stage("orbit-agent", "agent"),
     };
-    const release = { commit, sha256: stage("orbit-gateway-b", commit) };
+    const release = { commit, sha256: stage("orbit-hub-b", commit) };
     const locked = JSON.stringify({ build_sha, candidates, release });
     writeFileSync(source + "/" + manifest, locked);
     writeFileSync(source + "/unrelated", "do not upload");
@@ -164,8 +164,8 @@ test("candidate transport preserves only the locked executable set and original 
     const restore = () => step("traffic", "Restore locked candidates", dir, { ...env, DIGEST: digest });
     expect(restore()).toBe(0);
     const dest = env.WORLD_BIN;
-    expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-gateway", "orbit-gateway-b", manifest]);
-    for (const name of [...Object.keys(candidates), "orbit-gateway-b"])
+    expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-hub", "orbit-hub-b", manifest]);
+    for (const name of [...Object.keys(candidates), "orbit-hub-b"])
       expect(statSync(dest + "/" + name).mode & 0o777).toBe(0o755);
     expect(readFileSync(dest + "/" + manifest, "utf8")).toBe(locked);
     expect(verifiedBuild(dest)).toEqual({ build_sha, candidates });

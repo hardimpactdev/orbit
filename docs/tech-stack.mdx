@@ -11,7 +11,7 @@ The control plane, node agent, and system libraries live in one Cargo workspace 
 
 | Crate | Binary or library | Purpose |
 | --- | --- | --- |
-| `crates/hub` | `orbit-gateway` | HTTP API, MCP server, extension registry and switches, WireGuard peer identity and node access grants, `laravel-rust` SQLite data layer, encrypted secrets, and Operation orchestration. |
+| `crates/hub` | `orbit-hub` | HTTP API, MCP server, extension registry and switches, WireGuard peer identity and node access grants, `laravel-rust` SQLite data layer, encrypted secrets, and Operation orchestration. |
 | `crates/extension` | `orbit-extension` | Extension trait, switch registry, store trait, MCP tool descriptors, and refusal types for optional `crates/ext-*` extension crates. |
 | `crates/agent` | `orbit-agent` | Node daemon containing the `observer` and `executor` modules, including self-update as a core Tool. |
 | `crates/proto` | `orbit-proto` | Shared message types, role list, and NATS subject and JetStream stream builders. |
@@ -51,7 +51,7 @@ Orbit combines its Rust binaries with proven Linux services on managed nodes.
 | **Reverb** | Upstream Laravel Reverb (`orbit-reverb`) container per `websocket` node, hot-reloading a bind-mounted `apps.json` fed from NATS KV `orbit_websocket_apps`. |
 | **WireGuard** | Connects fleet nodes in a hub-and-peer private network managed by the `vpn` role. |
 | **nftables** | Enforces per-node operator firewall rules managed directly over kernel netlink. |
-| **systemd** | Supervises `orbit-gateway`, NATS, `orbit-agent`, Instance Processes, and Schedules on Linux nodes and inside containers. |
+| **systemd** | Supervises `orbit-hub`, NATS, `orbit-agent`, Instance Processes, and Schedules on Linux nodes and inside containers. |
 | **Mintlify** | Builds and serves this documentation site from `docs/`. |
 
 ## Static PHP build

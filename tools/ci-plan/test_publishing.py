@@ -122,7 +122,7 @@ class PublishingSwitchTests(unittest.TestCase):
 class WorkflowPublicationTests(unittest.TestCase):
     def outputs(self, publish):
         # The plan of the whole import as a main push (monorepo/test_check.py plans it for real).
-        return {"selected": json.dumps(sorted(CHECK_JOBS)), "releases": '["orbit-gateway","orbit-agent"]',
+        return {"selected": json.dumps(sorted(CHECK_JOBS)), "releases": '["orbit-hub","orbit-agent"]',
                 "gateway_changed": True, "agent_changed": True, "publish": publish}
 
     def test_ci_main_push_publishes_nothing_while_off_and_everything_after_opt_in(self):
@@ -149,7 +149,7 @@ class WorkflowPublicationTests(unittest.TestCase):
         self.assertIs(publish, True)
 
         def outputs(gateway, agent):
-            releases = [n for n, on in (("orbit-gateway", gateway), ("orbit-agent", agent)) if on]
+            releases = [n for n, on in (("orbit-hub", gateway), ("orbit-agent", agent)) if on]
             return {"selected": json.dumps(sorted(CHECK_JOBS)), "releases": json.dumps(releases),
                     "gateway_changed": gateway, "agent_changed": agent, "publish": publish}
 

@@ -131,9 +131,9 @@ sequenceDiagram
   opt Admitted Gateway release
     G->>G: Verify SHA-256 and back up SQLite
     %%> Requirements:
-    %%> - a release lives in `/opt/<prefix>-gateway` with `<prefix>-gateway.service`, or in `/opt/<prefix>-hub` with `<prefix>-hub.service`; `<prefix>` is `ORBIT_NAME_PREFIX`, `orbit` by default
+    %%> - a release lives in `/opt/<prefix>-hub` as `bin/orbit-hub` with `<prefix>-hub.service`, or in `/opt/<prefix>-gateway` as `bin/orbit-gateway` with `<prefix>-gateway.service`; `<prefix>` is `ORBIT_NAME_PREFIX`, `orbit` by default
     %%> - the running binary's path selects the serving layout; a staged pair or retained version selects its own, and a download installs into the serving one
-    %%> - a backup restores from `gateway.db` or `hub.db`, and never when it holds both
+    %%> - a backup holds the database as `hub.db`. It restores from `hub.db` or `gateway.db`, and never when it holds both
     alt Preparation or journal failure
       %% outcome: prepare-failed | G | failed | gateway.release_prepare_failed | Preparation failed before switching.
       %% outcome: invalid-journal | G | failed | gateway.release_journal_invalid | The release journal is invalid.
@@ -141,7 +141,7 @@ sequenceDiagram
     else Prepared
       G->>U: Switch atomically, restart and probe health
       %%> Requirements:
-      %%> - the updater runs the launching release's binary in the unit `<prefix>-gateway-release-<operation>` or `<prefix>-hub-release-<operation>`, with `-recover` appended for its one recovery attempt
+      %%> - the updater runs the launching release's binary in the unit `<prefix>-hub-release-<operation>` or `<prefix>-gateway-release-<operation>`, after its layout, with `-recover` appended for its one recovery attempt
       %%> - a deploy first renders, validates and reloads the Hub's own local NATS broker config: only when the Hub's broker is not external and the live config already admits this Hub's keys. Another fleet's broker on the host is never written or reloaded
       %%> - either service resumes an interrupted switch from the launching layout's journal
       %%> - a Gateway refuses to start when `gateway.db` and `hub.db` compete in the folder of `ORBIT_DB`, also when the configured one does not exist yet

@@ -1,7 +1,7 @@
 //! The Fleet Root CA and each node's intermediate CA.
 //!
 //! The Gateway holds one Fleet Root CA, its key encrypted with `APP_KEY` in SQLite. It makes one when it first needs
-//! one ([`root`]), or an operator gives it one: `orbit-gateway fleet-ca generate` or `orbit-gateway fleet-ca import`
+//! one ([`root`]), or an operator gives it one: `orbit-hub fleet-ca generate` or `orbit-hub fleet-ca import`
 //! ([`generate`], [`import`]). An imported root is any CA certificate with its private key, such as an RSA-4096 root
 //! that devices already trust.
 //!

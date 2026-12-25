@@ -11,9 +11,9 @@ use zeroize::Zeroizing;
 
 use super::install::write_secret;
 
-/// The name new snapshots use, which every retained release can restore. A snapshot may also hold
-/// the database under the other of [`DATABASE_NAMES`].
-pub(crate) const DATABASE: &str = "gateway.db";
+/// The name new snapshots use. A snapshot of a release from before the rename holds the database
+/// under the other of [`DATABASE_NAMES`], and still restores.
+pub(crate) const DATABASE: &str = "hub.db";
 const SECRETS: [(&str, &str); 2] = [("APP_KEY", "app.key"), ("ORBIT_NATS_SEED", "nats.seed")];
 
 /// VACUUM INTO sees committed WAL data while the Gateway is still serving.
@@ -403,8 +403,9 @@ mod tests {
         .await
         .unwrap();
         drop(app);
-        // A release of the renamed Hub saves its database as `hub.db`.
-        fs::rename(source.join(DATABASE), source.join("hub.db")).unwrap();
+        assert!(source.join("hub.db").is_file());
+        // A release from before the rename saved its database as `gateway.db`.
+        fs::rename(source.join(DATABASE), source.join("gateway.db")).unwrap();
 
         // Model a stopped process with committed writes still in the WAL.
         let leave_wal = |value: i64| {

@@ -860,7 +860,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             {"orbit-hub-shared-operations", "orbit-hub", "orbit-hub-core", "orbit-proto", "orbit-agent"}
             <= set(orbit.packages)
         )
-        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent"])
+        self.assertEqual(orbit.releases, ["orbit-hub", "orbit-agent"])
         self.assertTrue(orbit.swamp)
         out = check.ci_plan.outputs(orbit, conn)
         self.assertEqual((out["gateway_changed"], out["agent_changed"]), (True, True))
@@ -1039,7 +1039,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         orbit, _ = check.selection(["contracts/realtime-auth.json"])
         self.assertTrue({"orbit-hub", "orbit-hub-core"} <= set(orbit.packages))
         orbit, _ = check.selection(["docs/openapi.json"])
-        self.assertIn("orbit-gateway", orbit.releases)
+        self.assertIn("orbit-hub", orbit.releases)
 
     def test_gateway_api_generator_inputs_and_sources_reach_every_user(self):
         """conn-orbit and conn-server use conn-hub-api by path, and its generator writes the
@@ -1087,7 +1087,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertFalse(result.server or result.gpui or result.ios)
         # Orbit's API document releases the Gateway alone, as before: the agent deploys independently.
         orbit, _ = check.selection([surfaces.GATEWAY_API_DOCUMENT])
-        self.assertEqual(orbit.releases, ["orbit-gateway"])
+        self.assertEqual(orbit.releases, ["orbit-hub"])
         # Unrelated docs keep their own narrow selection, alone and beside the generator.
         docs = ("docs/concepts/fleet-releases.mdx", "conn/docs/README.md", "contracts/README.md",
                 "monorepo/README.md", "conn/apps/ios/README.md", "conn/apps/server/README.md")
@@ -1403,7 +1403,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             "monorepo/check.py",
         }
         orbit, selection = plan.plan_paths(ROOT, changed, "HEAD")
-        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent", "orbit-dns"])
+        self.assertEqual(orbit.releases, ["orbit-hub", "orbit-agent", "orbit-dns"])
         self.assertTrue(selection.full and selection.clean)
         with tempfile.TemporaryDirectory() as directory:
             switches = Path(directory) / "publishing.json"
@@ -1474,7 +1474,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
     def test_provider_reporter_inputs_select_offline_checks_without_changing_releases(self):
         sdk = "conn/apps/server/helpers/sdk-host/package-lock.json"
-        for path, releases in ((sdk, []), ("crates/http/src/lib.rs", ["orbit-gateway", "orbit-agent"])):
+        for path, releases in ((sdk, []), ("crates/http/src/lib.rs", ["orbit-hub", "orbit-agent"])):
             with self.subTest(path=path):
                 orbit, selection = check.ci_plan.plan_paths(ROOT, {path})
                 out = check.ci_plan.outputs(orbit, selection)
@@ -1523,7 +1523,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/lib.rs"})
         out = check.ci_plan.outputs(orbit, selection)
         self.assertTrue(out["core_yaml_nightly"] and out["macos_agent"])
-        self.assertEqual(json.loads(out["releases"]), ["orbit-gateway", "orbit-agent"])
+        self.assertEqual(json.loads(out["releases"]), ["orbit-hub", "orbit-agent"])
         # Mixed: each check once.
         found, _ = labels("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift", "tools/static-php/build.py",
                           "crates/core-yaml/src/bin/nightly/tests.rs")

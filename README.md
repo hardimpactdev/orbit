@@ -17,7 +17,7 @@ For contributor checks and release ownership, see [verifying a cross-product cha
 ## Repository layout
 
 ```text
-crates/hub*            Hub control plane (orbit-gateway): HTTP API (/api/v1), MCP (/mcp), SQLite WAL, auth, convergence
+crates/hub*            Hub control plane (orbit-hub): HTTP API (/api/v1), MCP (/mcp), SQLite WAL, auth, convergence
 crates/hub-core/       Core Hub state, access rules, NATS config, and SQLite migrations (database/migrations/)
 crates/ext-*           Optional Hub extensions (tasks, conn, ai-router, analytics, documents, factory, metrics, vault, …)
 crates/agent*          Orbit Agent (orbit-agent): Linux and macOS observer/executor binary

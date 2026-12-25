@@ -851,7 +851,7 @@ def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], package
         if any(p.startswith(folder + "/") for p in changed):
             sources.add(name)
     if "docs/openapi.json" in changed:
-        sources.add(ci_plan.RELEASE_PACKAGES["orbit-gateway"])
+        sources.add(ci_plan.RELEASE_PACKAGES["orbit-hub"])
     if any(p.startswith(ci_plan.NODE_FILES) and not p.endswith(".md") for p in changed):
         sources.add(ci_plan.RELEASE_PACKAGES["orbit-agent"])
     if any(p.startswith("dev/fanout/") for p in changed):

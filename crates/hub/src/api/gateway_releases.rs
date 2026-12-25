@@ -423,12 +423,12 @@ mod tests {
             .route("/repos/hardimpactdev/orbit/releases/tags/builds-main", get(async || Json(json!({"id": 1}))))
             .route("/repos/hardimpactdev/orbit/releases/assets/1", get(async || "abc"))
             .route("/repos/hardimpactdev/orbit/releases/assets/2", get(async || {
-                format!("{}  orbit-gateway-{SHA}-linux-x86_64\n", "0".repeat(64))
+                format!("{}  orbit-hub-{SHA}-linux-x86_64\n", "0".repeat(64))
             }))
             .route("/repos/hardimpactdev/orbit/releases/1/assets", get(move || {
                 let phase = phase.load(Ordering::Relaxed);
                 async move {
-                    let name = format!("orbit-gateway-{SHA}-linux-x86_64");
+                    let name = format!("orbit-hub-{SHA}-linux-x86_64");
                     let binary = json!({"id": 1, "name": name, "size": 3, "state": "uploaded"});
                     let checksum = json!({"id": 2, "name": format!("{name}.sha256"), "size": 140, "state": "uploaded"});
                     match phase {

@@ -797,7 +797,7 @@ impl Host for System {
             })?;
             // The client's own connect retry waits for the listener; no poll loop here.
             let connect = async_nats::ConnectOptions::with_nkey(seed.to_string())
-                .name("orbit-gateway-handoff")
+                .name("orbit-hub-handoff")
                 .retry_on_initial_connect()
                 .connect(url.as_str());
             let client = tokio::time::timeout(wait, connect)

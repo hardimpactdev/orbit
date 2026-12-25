@@ -10,7 +10,7 @@ The code still carries older names for the same things.
 
 | Name | Also called | Code |
 | --- | --- | --- |
-| Hub | Gateway | `crates/hub*`, `crates/ext-*`; binary `orbit-gateway` |
+| Hub | Gateway | `crates/hub*`, `crates/ext-*`; binary `orbit-hub` |
 | Orbit Agent | Technician, node agent | `crates/agent*`; binary `orbit-agent` |
 | Conn Server | Station, Agent Station, Factory | `conn/apps/server`; binary `conn-server` |
 | Conn for Mac | Commander, Conn Desktop | `conn/apps/gpui`; binary `conn` |

@@ -1010,7 +1010,7 @@ async fn execute_with_owned(
     sdb::set_phase(operation_id, Phase::CreatingSession, Utc::now())
         .await
         .map_err(db_job_err)?;
-    let owner_name = format!("orbit-gateway-{}", cfg.run_id);
+    let owner_name = format!("orbit-hub-{}", cfg.run_id);
     let mut session = client
         .create_session(scale_set.id, &owner_name)
         .await

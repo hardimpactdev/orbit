@@ -100,7 +100,7 @@ PACKAGING_ALIASES = {
 # (release-agent-darwin) from the same `agent_changed`, so both follow the agent. orbit-dns builds for
 # Linux only (release-binaries, `dns_changed`).
 BINARY_ARTIFACTS = {
-    "orbit-gateway": (HUB,),
+    "orbit-hub": (HUB,),
     "orbit-agent": (TECHNICIAN_LINUX, TECHNICIAN_DARWIN),
     "orbit-dns": (DNS_LINUX,),
 }

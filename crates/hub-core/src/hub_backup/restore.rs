@@ -1,4 +1,4 @@
-//! The read side of a Hub backup, for `orbit-gateway hub-restore` on a new host.
+//! The read side of a Hub backup, for `orbit-hub hub-restore` on a new host.
 //!
 //! [`fetch`] reads exactly the generation the operator selected, decrypts and authenticates both
 //! objects and checks every digest and size the pointer and manifest name. It reads nothing outside
@@ -113,7 +113,7 @@ impl fmt::Display for RestoreError {
             Self::PointerMissing(key) => write!(f, "{key} does not exist"),
             Self::PointerVersion { key, version } => write!(
                 f,
-                "{key} has pointer version {version}; this orbit-gateway reads only version {POINTER_VERSION}"
+                "{key} has pointer version {version}; this orbit-hub reads only version {POINTER_VERSION}"
             ),
             Self::PointerInvalid(key) => write!(f, "{key} is not a valid Hub backup pointer"),
             Self::ObjectMissing(key) => write!(f, "{key} does not exist"),

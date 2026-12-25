@@ -8,19 +8,19 @@ import { command } from "../lib/incus";
 import { layout, root } from "../lib/world";
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const build_sha = sha();
-const binary = (commit: string) => "#!/bin/sh\necho orbit-gateway " + commit + "\n";
+const binary = (commit: string) => "#!/bin/sh\necho orbit-hub " + commit + "\n";
 const stamp = testStamp(build_sha);
 const a = { commit: build_sha, sha256: digest(binary(build_sha)) };
 const b = { commit: stamp, sha256: digest(binary(stamp)) };
-const candidates = { "orbit-gateway": a.sha256, "orbit-agent": digest("Agent") };
+const candidates = { "orbit-hub": a.sha256, "orbit-agent": digest("Agent") };
 
 test("proof builds select Cargo packages independently of emitted binaries", () => {
-  const packages = { "orbit-gateway": "orbit-hub", "orbit-agent": "orbit-agent" };
-  expect(cargoArgs(["orbit-gateway", "orbit-agent"], packages)).toEqual([
+  const packages = { "orbit-hub": "orbit-hub", "orbit-agent": "orbit-agent" };
+  expect(cargoArgs(["orbit-hub", "orbit-agent"], packages)).toEqual([
     "-p",
     "orbit-hub",
     "--bin",
-    "orbit-gateway",
+    "orbit-hub",
     "-p",
     "orbit-agent",
     "--bin",
@@ -30,7 +30,7 @@ test("proof builds select Cargo packages independently of emitted binaries", () 
 
 test("candidate package selectors match both Cargo manifests", () => {
   for (const [crate, binary] of [
-    ["hub", "orbit-gateway"],
+    ["hub", "orbit-hub"],
     ["agent", "orbit-agent"],
   ] as const) {
     const manifest = readFileSync(`crates/${crate}/Cargo.toml`, "utf8");
@@ -42,12 +42,12 @@ test("candidate package selectors match both Cargo manifests", () => {
 test("managed staging keeps A selected and B raw with a bare digest and distinct verified stamp", () => {
   const dir = mkdtempSync(tmpdir() + "/release-");
   try {
-    const gateway = dir + "/orbit-gateway";
+    const gateway = dir + "/orbit-hub";
     writeFileSync(gateway, binary(build_sha), { mode: 0o755 });
     writeFileSync(gateway + "-b", binary(b.commit), { mode: 0o755 });
     writeFileSync(dir + "/orbit-agent", "Agent");
     const release = { commit: b.commit, sha256: hash(gateway + "-b") };
-    const locked = { ...candidates, "orbit-gateway": hash(gateway) };
+    const locked = { ...candidates, "orbit-hub": hash(gateway) };
     const build = { build_sha, candidates: locked, release };
     writeFileSync(dir + "/" + manifest, JSON.stringify(build));
     expect(verifiedBuild(dir, true)).toEqual(build);
@@ -59,7 +59,7 @@ test("managed staging keeps A selected and B raw with a bare digest and distinct
     expect(readlinkSync(dir + "/current")).toBe(build_sha.slice(0, 12));
     expect(JSON.parse(readFileSync(dir + "/current/release.json", "utf8"))).toEqual({
       commit: build_sha,
-      sha256: locked["orbit-gateway"],
+      sha256: locked["orbit-hub"],
     });
     expect(readFileSync(dir + "/artifacts/" + b.commit + "/sha256", "utf8")).toBe(release.sha256);
     writeFileSync(gateway + "-b", binary(build_sha));

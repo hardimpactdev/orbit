@@ -208,7 +208,7 @@ impl laravel::http::IntoResponse for Refusal {
 /// The Gateway opens the database read-only when the arguments include `--dry-run`.
 #[derive(Debug)]
 pub struct OfflineCommand {
-    /// The command name after `orbit-gateway`.
+    /// The command name after `orbit-hub`.
     pub name: &'static str,
     /// Runs the command and returns its output for stdout.
     pub run: fn(Connection, Vec<OsString>) -> BoxFuture<'static, laravel::Result<String>>,

@@ -474,7 +474,7 @@ pub fn serve(
             });
             // Record events only inform clients; a lost publisher loses no state.
             laravel::task::spawn(crate::realtime::run((*state).clone()));
-            tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
+            tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
             Ok(())
         });
     with_mcp(builder)
@@ -975,7 +975,7 @@ mod tests {
 
     #[test]
     fn the_gateway_database_is_wal_and_migrates_once() {
-        let dir = std::env::temp_dir().join(format!("orbit-gateway-wal-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orbit-hub-wal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gateway.db");
         let app = configure(
@@ -1434,7 +1434,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> (std::path::PathBuf, Application) {
-        let dir = std::env::temp_dir().join(format!("orbit-gateway-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orbit-hub-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let app = configure(
@@ -2238,7 +2238,7 @@ mod tests {
                 repository_id: 2,
                 scale_set_name: "orbit-proof-1",
                 runner_group_id: 1,
-                owner_name: "orbit-gateway",
+                owner_name: "orbit-hub",
                 image_alias: "orbit-ci-base",
                 image_fingerprint: "deadbeef",
             };

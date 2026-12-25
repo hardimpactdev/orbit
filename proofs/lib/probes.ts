@@ -2,7 +2,7 @@ import { exec, script, type World } from "./incus";
 import { root } from "./world";
 
 // Keep both PID samples. A restart during hashing invalidates the observation.
-export function processSample(w: World, service: "orbit-agent" | "orbit-gateway") {
+export function processSample(w: World, service: "orbit-agent" | "orbit-hub") {
   const guest = service === "orbit-agent" ? "app-dev" : "gateway";
   const [pid, sha256, after] = script(
     w,
@@ -37,12 +37,12 @@ export function health(w: World, host: string) {
 }
 
 export function gatewaySample(w: World) {
-  const process = processSample(w, "orbit-gateway");
+  const process = processSample(w, "orbit-hub");
   const current = exec(w, "gateway", ["readlink", root + "/current"]);
-  const staged = exec(w, "gateway", ["sha256sum", root + "/current/bin/orbit-gateway"]).split(" ")[0];
+  const staged = exec(w, "gateway", ["sha256sum", root + "/current/bin/orbit-hub"]).split(" ")[0];
   const bridge = health(w, w.ips.gateway);
   const loopback = health(w, "127.0.0.1");
-  const pid = exec(w, "gateway", ["systemctl", "show", "orbit-gateway", "-p", "MainPID", "--value"]);
+  const pid = exec(w, "gateway", ["systemctl", "show", "orbit-hub", "-p", "MainPID", "--value"]);
   return { process, current, staged, bridge, loopback, pid: Number(pid) };
 }
 

@@ -110,8 +110,8 @@ Ubuntu 26.04 on the outer clone and managed app guests.
 If `dpkg --audit` reports a damaged package in the copied `app-dev` guest, repair the guest before taking its `base`
 snapshot. The Tool cases expect APT to leave packages outside the requested Tool alone.
 
-For the native updater case (`gateway:release:deploy`), build `orbit-gateway` from the exact clone runtime commit with
-`ORBIT_GATEWAY_BUILD_COMMIT` set to that full SHA, and copy the executable into `/home/agent/s5-gateway-build` in the
+For the native updater case (`gateway:release:deploy`), build `orbit-hub` from the exact clone runtime commit with
+`ORBIT_HUB_BUILD_COMMIT` set to that full SHA, and copy the executable into `/home/agent/s5-gateway-build` in the
 assigned clone. Build the same source with the fixture stamp `cccccccccccccccccccccccccccccccccccccccc` and copy it to
 `/home/agent/s5-gateway-candidate` to exercise the successful release and manual rollback.
 

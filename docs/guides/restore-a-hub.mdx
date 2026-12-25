@@ -1,13 +1,13 @@
 ---
 title: "Restore a Hub"
-description: "Restore the Hub's database from an encrypted backup onto a new host with orbit-gateway hub-restore, set its serving identity, and check the Hub before reopening access."
+description: "Restore the Hub's database from an encrypted backup onto a new host with orbit-hub hub-restore, set its serving identity, and check the Hub before reopening access."
 ---
 
-When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLite database on a new host from one of its [hourly encrypted backups](/concepts/hub-backups). The command needs no existing database, no running Gateway and no NATS connection. It downloads one backup, verifies it, and installs it at the path you name.
+When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite database on a new host from one of its [hourly encrypted backups](/concepts/hub-backups). The command needs no existing database, no running Gateway and no NATS connection. It downloads one backup, verifies it, and installs it at the path you name.
 
 ## Before you start
 
-- The new host, with the `orbit-gateway` binary installed and the Gateway not running.
+- The new host, with the `orbit-hub` binary installed and the Gateway not running.
 - The secrets you keep in escrow, as [Keys to keep off the Hub](/concepts/hub-backups#keys-to-keep-off-the-hub) lists: `ORBIT_HUB_BACKUP_KEY`, read-only S3 recovery credentials, `APP_KEY` and `ORBIT_NATS_SEED`.
 - The S3 endpoint, bucket and region the old Hub used for release artifact storage.
 - A record of access changes made after the backup you restore, as [Changes after the backup](/concepts/hub-backups#changes-after-the-backup) explains.
@@ -38,7 +38,7 @@ When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLit
     Run `hub-restore` with the database path the new Gateway will use (its `ORBIT_DB`):
 
     ```bash
-    orbit-gateway hub-restore --generation latest --database /var/lib/orbit/orbit.db
+    orbit-hub hub-restore --generation latest --database /var/lib/orbit/orbit.db
     ```
 
     The command refuses to start when the database file, its `-wal` file or its `-shm` file already exists, so it never overwrites a database. It also refuses to write `gateway.db` beside a `hub.db`, or the reverse, because a Gateway does not start while both compete. It then:
@@ -68,7 +68,7 @@ When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLit
     When the new host uses a different node name or address, name the new identity:
 
     ```bash
-    orbit-gateway hub-restore --generation latest --database /var/lib/orbit/orbit.db \
+    orbit-hub hub-restore --generation latest --database /var/lib/orbit/orbit.db \
       --serving-node hub-2 --serving-address 10.8.0.20
     ```
 
