@@ -982,6 +982,34 @@ pub(crate) fn activate_app(pid: u32) -> bool {
     }
 }
 
+/// The running apps with this `CFBundleIdentifier`, this process left out.
+pub(crate) fn running_apps(bundle_id: &str) -> Vec<Started> {
+    #[cfg(target_os = "macos")]
+    let pids = mac::running_apps(bundle_id);
+    #[cfg(not(target_os = "macos"))]
+    let pids: Vec<u32> = {
+        let _ = bundle_id;
+        Vec::new()
+    };
+    pids.into_iter()
+        .filter(|pid| *pid != std::process::id())
+        .filter_map(identity_of)
+        .collect()
+}
+
+/// The process `pid` as it runs now, told apart from a later one that reuses its id.
+pub(crate) fn identity_of(pid: u32) -> Option<Started> {
+    process_start_time(pid).map(|start_time| Started { pid, start_time })
+}
+
+/// Asks the app `pid` to quit, as the system's own Quit does: it saves and shuts down cleanly.
+pub(crate) fn quit_app(pid: u32) {
+    #[cfg(target_os = "macos")]
+    mac::quit_app(pid);
+    #[cfg(not(target_os = "macos"))]
+    let _ = pid;
+}
+
 /// Whether this app is the active app.
 pub(crate) fn app_active() -> bool {
     #[cfg(target_os = "macos")]
@@ -1333,6 +1361,38 @@ mod mac {
         let pid = i32::try_from(pid).ok()?;
         // SAFETY: takes a `pid_t` and returns the app or nil.
         unsafe { objc2::msg_send![class, runningApplicationWithProcessIdentifier: pid] }
+    }
+
+    pub(super) fn running_apps(bundle_id: &str) -> Vec<u32> {
+        let Some(class) = AnyClass::get(c"NSRunningApplication") else {
+            return Vec::new();
+        };
+        let bundle_id = objc2_foundation::NSString::from_str(bundle_id);
+        // SAFETY: `+runningApplicationsWithBundleIdentifier:` takes an `NSString` and returns an
+        // `NSArray` of `NSRunningApplication`, whose `count` is an `NSUInteger`, whose
+        // `objectAtIndex:` is called below that count, and whose `processIdentifier` is a `pid_t`.
+        unsafe {
+            let apps: Option<Retained<AnyObject>> =
+                objc2::msg_send![class, runningApplicationsWithBundleIdentifier: &*bundle_id];
+            let Some(apps) = apps else {
+                return Vec::new();
+            };
+            let count: usize = objc2::msg_send![&*apps, count];
+            (0..count)
+                .filter_map(|index| {
+                    let app: Retained<AnyObject> = objc2::msg_send![&*apps, objectAtIndex: index];
+                    let pid: i32 = objc2::msg_send![&*app, processIdentifier];
+                    u32::try_from(pid).ok().filter(|pid| *pid > 0)
+                })
+                .collect()
+        }
+    }
+
+    pub(super) fn quit_app(pid: u32) {
+        if let Some(app) = running_app(pid) {
+            // SAFETY: `-[NSRunningApplication terminate]` takes nothing and returns a `BOOL`.
+            let _: bool = unsafe { objc2::msg_send![&*app, terminate] };
+        }
     }
 
     pub(super) fn activate_app(pid: u32) -> bool {

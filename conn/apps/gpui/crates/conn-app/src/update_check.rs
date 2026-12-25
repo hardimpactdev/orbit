@@ -147,6 +147,20 @@ pub(crate) fn app_bundle_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
     Some(bundle_dir.to_path_buf())
 }
 
+/// Whether this process runs from the release app's bundle ([`CONN_BUNDLE`]'s identifier).
+#[must_use]
+pub(crate) fn runs_as_release() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| app_bundle_root_from_exe(&exe))
+        .and_then(|bundle| plist::Value::from_file(bundle.join("Contents").join("Info.plist")).ok())
+        .is_some_and(|info| {
+            info.as_dictionary()
+                .and_then(|dict| dict.get(PLIST_KEY_BUNDLE_IDENTIFIER)?.as_string())
+                == Some(CONN_BUNDLE.1)
+        })
+}
+
 /// Whether this process runs from a bundle that answers `conn-dev://` links and not `conn://`: the
 /// links it copies carry the scheme that leads back to it.
 #[must_use]

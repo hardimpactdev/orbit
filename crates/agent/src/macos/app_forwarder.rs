@@ -8,12 +8,12 @@
 //! - **Detection.** Its `Info.plist` carries the installed release's `OrbitSourceCommit`, so
 //!   Commander shows its update button.
 //! - **Click.** Commander opens the path with `--handover-from <pid>` and waits for a copy that
-//!   takes its window over. `Conn.app` has another signing identity and cannot, so the forwarder
-//!   asks Commander to quit as Cmd+Q would, waits for it to exit, and opens `Conn.app`.
+//!   takes its window over. The forwarder opens `Conn.app`, which asks a running Commander to quit
+//!   before it reads any shared state (`commander_transition` in Conn).
 //! - **Pre-warm.** Commander also opens the path by itself, with `--handover-prewarm`. That is no
 //!   click: the forwarder exits and nothing happens.
-//! - **Restart.** Commander's own fallback, or a Dock item, opens the path with no handover
-//!   arguments: the forwarder opens `Conn.app`.
+//! - **Restart.** Commander's own fallback once it exited, Finder or a Dock item open the path with
+//!   no handover arguments: the forwarder opens `Conn.app`.
 //!
 //! It is written only while Commander runs, names itself with its own bundle ID, and is removed by
 //! the next install that finds Commander gone.
@@ -33,34 +33,13 @@ pub(crate) const COMMANDER_EXECUTABLE: &str = "conn-app";
 const FORWARDER_BUNDLE_ID: &str = "dev.hardimpact.conn.commander-forwarder";
 const EXECUTABLE: &str = "conn-forwarder";
 
-/// Quits the Commander named by `--handover-from` through AppKit, as the system's own Quit does,
-/// and only when that process is a Commander.
+/// Opens `Conn.app`, except for Commander's own pre-warm.
 const SCRIPT: &str = r#"#!/bin/sh
 # Written by Orbit when it replaced Commander.app with Conn.app: opens Conn.app instead.
-app="$(dirname "$0")/../../../Conn.app"
-from=""
-previous=""
 for arg in "$@"; do
   [ "$arg" != "--handover-prewarm" ] || exit 0
-  [ "$previous" != "--handover-from" ] || from="$arg"
-  previous="$arg"
 done
-if [ -n "$from" ]; then
-  case "$from" in *[!0-9]*) exit 1 ;; esac
-  /usr/bin/osascript -l JavaScript -e 'function run(argv) {
-    ObjC.import("AppKit");
-    const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]));
-    if (app.isNil() || ObjC.unwrap(app.bundleIdentifier) !== "com.nckrtl.conn") throw new Error("not Commander");
-    app.terminate;
-  }' "$from" > /dev/null 2>&1 || exit 1
-  tries=0
-  while kill -0 "$from" 2> /dev/null; do
-    [ "$tries" -lt 300 ] || exit 1
-    tries=$((tries + 1))
-    sleep 0.05
-  done
-fi
-exec /usr/bin/open "$app"
+exec /usr/bin/open "$(dirname "$0")/../../../Conn.app"
 "#;
 
 fn info_plist(source_commit: &str, release_version: &str) -> String {
@@ -181,69 +160,42 @@ mod tests {
         assert!(!is_forwarder(&tmp.path().join("Gone.app")));
     }
 
-    /// The script with the system tools stubbed: which arguments quit Commander, which open
-    /// `Conn.app`, and which do nothing.
+    /// The script with `open` stubbed: a pre-warm does nothing, any other launch opens `Conn.app`.
     #[test]
-    fn the_script_ignores_a_prewarm_and_quits_commander_before_opening_conn() {
+    fn the_script_opens_conn_for_every_launch_but_a_prewarm() {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("log");
-        let stub = |name: &str, body: &str| {
-            let path = tmp.path().join(name);
-            fs::write(
-                &path,
-                format!("#!/bin/sh\n{body}\n").replace("LOG", log.to_str().unwrap()),
-            )
-            .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-            path.to_str().unwrap().to_owned()
-        };
-        let open = stub("open", "echo \"open $(basename \"$1\")\" >> LOG");
-        // The last argument is the pid; quitting is ending that process.
-        let quit = stub(
-            "osascript",
-            "for pid in \"$@\"; do :; done; echo quit >> LOG; kill \"$pid\"",
-        );
+        let open = tmp.path().join("open");
+        fs::write(
+            &open,
+            format!("#!/bin/sh\nbasename \"$1\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
         let macos = tmp.path().join("Commander.app/Contents/MacOS");
         fs::create_dir_all(&macos).unwrap();
         let script = macos.join(EXECUTABLE);
         fs::write(
             &script,
-            SCRIPT
-                .replace("/usr/bin/osascript", &quit)
-                .replace("/usr/bin/open", &open),
+            SCRIPT.replace("/usr/bin/open", open.to_str().unwrap()),
         )
         .unwrap();
-        let run = |args: &[&str]| {
+        for (args, opened) in [
+            (&[][..], "Conn.app\n"),
+            (
+                &["--handover-from", "1", "--handover-nonce", "ab"],
+                "Conn.app\n",
+            ),
+            (&["--handover-from", "1", "--handover-prewarm"], ""),
+        ] {
             let _ = fs::remove_file(&log);
             let status = Command::new("/bin/sh")
                 .arg(&script)
                 .args(args)
                 .status()
                 .unwrap();
-            (
-                status.success(),
-                fs::read_to_string(&log).unwrap_or_default(),
-            )
-        };
-
-        assert_eq!(run(&[]), (true, "open Conn.app\n".to_owned()));
-        assert_eq!(
-            run(&["--handover-from", "1", "--handover-prewarm"]),
-            (true, String::new())
-        );
-        assert_eq!(
-            run(&["--handover-from", "1; true"]),
-            (false, String::new()),
-            "only a process id"
-        );
-        // Reaped as it exits, as launchd reaps a real app.
-        let mut commander = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        let pid = commander.id().to_string();
-        let reaper = std::thread::spawn(move || commander.wait());
-        assert_eq!(
-            run(&["--handover-from", &pid, "--handover-nonce", "ab"]),
-            (true, "quit\nopen Conn.app\n".to_owned())
-        );
-        reaper.join().unwrap().unwrap();
+            assert!(status.success());
+            assert_eq!(fs::read_to_string(&log).unwrap_or_default(), opened);
+        }
     }
 }

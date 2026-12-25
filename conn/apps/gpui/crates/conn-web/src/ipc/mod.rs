@@ -14,6 +14,7 @@
 
 mod auth;
 mod process;
+mod retire;
 mod ring;
 mod sys;
 mod transport;
@@ -24,6 +25,7 @@ pub use auth::{
     own_signing_identifier,
 };
 pub use process::{ProcessIncarnation, process_incarnation};
+pub use retire::{Retired, retire_server};
 pub use ring::{
     FrameRingReader, FrameRingWriter, MAX_DIMENSION, ReadOutcome, RingGeometry, SLOTS,
     descriptor_is_read_only, probe_writable_mapping,

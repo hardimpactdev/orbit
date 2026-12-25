@@ -7,6 +7,7 @@ mod automation;
 #[cfg(all(target_os = "macos", feature = "badge-bench"))]
 mod badge_bench;
 mod colour_space;
+mod commander_transition;
 pub(crate) use conn_client::commands;
 mod drafts;
 pub(crate) use conn_panel_files::editor_settings;
@@ -222,6 +223,10 @@ fn main() {
     // Capture the canonical `.app` install path and launch-time commit SHA once at startup,
     // before Orbit's silent `macos.app_install` swap can rename the running bundle on disk.
     let running_bundle = update_check::RunningBundle::detect_at_launch();
+    if guest.is_none() {
+        // Before any state is read: a Commander from before the rename writes the same files.
+        commander_transition::own_the_state();
+    }
     if conn_client::perf::enabled()
         && let Some(started) = process_start_epoch_ms()
     {
