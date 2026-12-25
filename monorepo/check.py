@@ -318,6 +318,11 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("static-php", "pins name their definition", ".", [sys.executable, "-I", "tools/static-php/build.py", "verify-pins"]),
             Step("static-php", "build and proof script tests", ".", [sys.executable, "-m", "unittest", "discover", "-s", "tools/static-php", "-p", "test_*.py"]),
         ]
+    if sel.provider_proofs:
+        # CI's tooling step. The checks themselves need vendor archives and run by hand (audit-ai-cli-providers).
+        steps += [Step("provider-proofs", f"{name} unit tests", ".",
+                       [sys.executable, "-m", "unittest", "discover", "-s", f"tools/provider-proofs/{name}"])
+                  for name in PROVIDER_PROOF_SUITES]
     if orbit.docs:
         steps += [
             Step("orbit-docs", "flows build", ".", ["python3", "docs/flows/build.py"]),
@@ -883,6 +888,7 @@ def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_p
     ))
 
 
+PROVIDER_PROOF_SUITES = ("ai-router-release", "managed-cli")
 GENERATED_API = {f"{surfaces.GATEWAY_API}/{name}" for name in
                  ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")}
 
@@ -922,7 +928,10 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
         ("orbit-docs", "flow renderer test"): any(
             p.startswith("tools/sequence-diagram/") or p in surfaces.CONN_RENDERER_FILES
             or p in ("docs/flow.js", "docs/sequence-diagram.js", "docs/flows/render_test.mjs") for p in paths),
-        ("orbit-swamp", "runner unit tests"): any(p.startswith("swamp/proof/runner/") for p in paths),
+        ("orbit-swamp", "runner unit tests"): any(
+            p.startswith(("swamp/proof/runner/", *surfaces.SWAMP_FIXTURES)) for p in paths),
+        **{("provider-proofs", f"{name} unit tests"): any(p.startswith("tools/provider-proofs/") for p in paths)
+           for name in PROVIDER_PROOF_SUITES},
         ("conn-ios", "iOS script tests"): any(p.startswith("conn/apps/ios/scripts/") for p in paths),
     }
     for step in list(steps):

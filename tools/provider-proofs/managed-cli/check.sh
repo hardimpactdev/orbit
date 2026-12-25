@@ -1,7 +1,7 @@
 #!/bin/bash -p
-# Isolated check for the 3 Swamp managed CLI verification cases.
+# Isolated check of the managed CLI packages core.yaml pins.
 # Stages verified archives on the host, then runs all unpacking, binary execution,
-# loopback stubbing, Swamp runner assertions, and negative controls inside a
+# loopback stubbing, assertions, and negative controls inside a
 # no-privilege private root (uid/gid 60001, NoNewPrivs, zero caps) and loopback-only netns.
 set -euo pipefail
 export PATH=/usr/bin:/bin
@@ -14,7 +14,7 @@ repo=$(cd -- "${BASH_SOURCE[0]%/*}/../../.." && pwd -P)
 usage() {
   cat <<'USAGE'
 Usage:
-  swamp/proof/managed-cli/check.sh [options]
+  tools/provider-proofs/managed-cli/check.sh [options]
 
 Options:
   --self-test              Run isolated offline fixtures and mutation checks.
@@ -85,16 +85,7 @@ input="$stage/input"
 cd "$repo"
 /usr/bin/cp --parents --no-dereference \
   crates/core-yaml/core.yaml \
-  swamp/proof/batches.yaml \
-  swamp/proof/ai-router/setup.cases.yaml \
-  swamp/proof/instance/php_bridge_http_fixture.py \
-  swamp/proof/instance/create.cases.yaml \
-  swamp/proof/runner/fleet.py \
-  swamp/proof/runner/registry.py \
-  swamp/proof/runner/spec.py \
-  swamp/proof/runner/steps.py \
-  swamp/proof/runner/step_ops/*.py \
-  swamp/proof/managed-cli/{check,test_check}.py \
+  tools/provider-proofs/managed-cli/{check,test_check}.py \
   "$input" || { echo "CHECK ERROR stage=stage-inputs reason=copy-failed" >&2; exit 2; }
 
 inner_args=()
@@ -105,7 +96,7 @@ if (( self_test == 1 )); then
   fi
   inner_args=(--self-test)
 else
-  pins_tsv=$(/usr/bin/python3 swamp/proof/managed-cli/check.py --platform "$platform" --print-pins crates/core-yaml/core.yaml) || exit 2
+  pins_tsv=$(/usr/bin/python3 tools/provider-proofs/managed-cli/check.py --platform "$platform" --print-pins crates/core-yaml/core.yaml) || exit 2
   inner_args=(--platform "$platform")
   while IFS=$'\t' read -r name ver sha; do
     case $name in
@@ -162,7 +153,7 @@ setup='
 inside='
   cd /tmp/work
   /bin/tar -xf - --no-same-owner
-  exec /usr/bin/python3 /tmp/work/swamp/proof/managed-cli/check.py "$@" </dev/null
+  exec /usr/bin/python3 /tmp/work/tools/provider-proofs/managed-cli/check.py "$@" </dev/null
 '
 
 isolated_timeout_secs=300

@@ -316,6 +316,10 @@ REMOTE_CONTROL_CONFIG = RUST_BUILD_CONFIG | {"apps/" + path for path in RUST_BUI
 # The static PHP definition, its pins and the build and proof scripts, whose tests also read the
 # publishing workflow. Validated in tooling; static-php.yml builds, proves and publishes on main.
 STATIC_PHP = ("tools/static-php/", ".github/workflows/static-php.yml")
+# The isolated provider package checks. CI runs their offline tests, which read core.yaml's pins, in tooling.
+PROVIDER_PROOFS = ("tools/provider-proofs/", "crates/core-yaml/core.yaml")
+# Fixtures outside swamp/ that the Swamp proof steps load.
+SWAMP_FIXTURES = ("proofs/fixtures/php-bridge/", "crates/agent/tests/fixtures/rollout_conn_server.py")
 RELEASE_TOOL_WORKFLOWS = ".github/workflows/"
 
 # The iPhone app's standalone prose: outside every Xcode target (project.yml lists the sources),
@@ -688,6 +692,7 @@ class Selection:
     remote_control: bool = False
     screen_helper: bool = False
     static_php: bool = False  # static PHP definition, pins and script tests (in tooling)
+    provider_proofs: bool = False  # offline tests of the isolated provider package checks (in tooling)
     full: list[str] = field(default_factory=list)  # why every check runs
     clean: bool = False  # run without restored caches
     unknown: list[str] = field(default_factory=list)
@@ -719,6 +724,7 @@ class Selection:
             "conn_ios_rust": self.ios_rust,
             "conn_release_tools": self.release_tools and not self.server,
             "static_php": self.static_php,
+            "provider_proofs": self.provider_proofs,
             "gateway_inventory": self.gateway_inventory,
             # The tooling job's own checks (actionlint, the ci-plan and monorepo tests, verify-import),
             # which run whenever the job did before the inventory step joined it.
@@ -730,7 +736,7 @@ class Selection:
 
     def jobs(self) -> set[str]:
         jobs = set()
-        if self.tooling_checks() or self.gateway_inventory:
+        if self.tooling_checks() or self.gateway_inventory or self.provider_proofs:
             jobs.add("tooling")
         if self.macos_ipc:
             jobs.add("macos-ipc")
@@ -765,6 +771,7 @@ def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
         server_release=True, gateway_api=True, contracts=True, typescript=True, decode_check=False,
         panels=set(panel_folders(root)), panel_starter=True, overlay=True, conn_docs=True,
         ios=True, ios_rust=True, tooling=True, macos_ipc=True, remote_control=True, static_php=True, gateway_inventory=True,
+        provider_proofs=True,
         screen_helper=True, full=[reason], clean=clean,
     )
 
@@ -837,6 +844,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             result.macos_ipc = True
         if path.startswith(STATIC_PHP):
             result.static_php = True
+        if path.startswith(PROVIDER_PROOFS):
+            result.provider_proofs = True
         if path in PROJECT_ACTION_FILES:
             result.tooling = True  # monorepo/test_check.py keeps the two files equivalent
         if path == PLANNER_LAUNCHER:

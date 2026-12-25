@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Isolated check for the 3 Swamp managed CLI verification cases.
+"""Isolated check of the managed Claude Code, Codex, Antigravity and Grok packages.
 
-Reuses the real Swamp proof loader (`swamp/proof/runner/spec.py`) and `node_sh`
-assertion runner (`swamp/proof/runner/steps.py`) against the verified `core.yaml`
-Claude Code, Codex, Antigravity and Grok inputs inside a no-privilege private root and loopback-only
-network namespace.
+Installs the exact inputs `crates/core-yaml/core.yaml` pins and runs three cases against them inside a no-privilege
+private root and loopback-only network namespace: Codex lists the router's catalogue, a fresh copy runs the pinned
+Claude Code, and two nested guests find both CLIs. `core.yaml` is the only version authority: every expected path,
+version and request below is built from its pins.
 """
 import argparse
 import copy
@@ -26,22 +26,12 @@ import threading
 import urllib.error
 import urllib.request
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RUNNER_DIR = REPO_ROOT / 'swamp/proof/runner'
-if str(RUNNER_DIR) not in sys.path:
-    sys.path.insert(0, str(RUNNER_DIR))
-
-import spec as swamp_spec  # noqa: E402
-import steps as swamp_steps  # noqa: E402
-
-CASE_CODEX_CATALOG = ('swamp/proof/ai-router/setup.cases.yaml', 'forwarding-serves-codex-its-catalogue-in-a-dev-instance')
-CASE_CLAUDE_COPY = ('swamp/proof/instance/create.cases.yaml', 'fresh-copy-runs-the-pinned-claude-code')
-CASE_NESTED_GUESTS = ('swamp/proof/instance/create.cases.yaml', 'nested-default-staged-promoted-two-copies-retry-and-teardown')
 
 LINUX = 'linux-x64'
 DARWIN = 'darwin-arm64'
@@ -52,6 +42,12 @@ SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 EXPECTED_UID = 60001
 FORWARDER_PORT = 8319
 SYNTHETIC_TOKEN = 'synthetic-orbit-managed-cli-proof-token'
+# What the token becomes in captured output. Seeing it means a command printed the token.
+REDACTED = '[REDACTED]'
+RUNTIME_ROOT = Path('/opt/orbit-runtime')
+CODEX_CONFIG = Path('/etc/codex/config.toml')
+LOCAL_CLAUDE = Path('/usr/local/bin/claude')
+CATALOG_SLUG = 'proof-codex-model'
 
 
 class CheckError(Exception):
@@ -79,8 +75,47 @@ class Pin:
         return 'bin/codex' if self.name == 'codex' else self.cli
 
 
+@dataclass(frozen=True)
+class ShellCheck:
+    """A shell script that must exit 0 and print every `contains` text and no `lacks` text."""
+    name: str
+    script: str
+    contains: tuple[str, ...]
+    lacks: tuple[str, ...] = ()
+    timeout: int = 60
+
+
+@dataclass(frozen=True)
+class CodexCatalogCase:
+    id: str
+    routes: dict
+    act: ShellCheck
+    config: ShellCheck
+    requests: ShellCheck
+
+
+@dataclass(frozen=True)
+class ClaudeCopyCase:
+    id: str
+    act: ShellCheck
+    release: ShellCheck
+
+
+@dataclass(frozen=True)
+class NestedGuestsCase:
+    id: str
+    guest: ShellCheck
+
+
+@dataclass(frozen=True)
+class Cases:
+    codex_catalog: CodexCatalogCase
+    claude_copy: ClaudeCopyCase
+    nested_guests: NestedGuestsCase
+
+
 def _sanitize_reason(text: str, limit: int = 200) -> str:
-    cleaned = str(text).replace(SYNTHETIC_TOKEN, '[REDACTED]')
+    cleaned = str(text).replace(SYNTHETIC_TOKEN, REDACTED)
     cleaned = re.sub(r'[\x00-\x1f\x7f]+', ' ', cleaned).strip()
     if len(cleaned) > limit:
         return cleaned[: limit - 3] + '...'
@@ -412,161 +447,167 @@ def verify_isolation(canary_path: str | None) -> dict:
     }
 
 
-def _find_case(loaded_spec, case_id: str):
-    for case in loaded_spec.cases:
-        if case.id == case_id:
-            return case
-    if case_id in loaded_spec.pending:
-        return loaded_spec.pending[case_id]
-    if case_id in loaded_spec.waiting:
-        return loaded_spec.waiting[case_id]
-    raise CheckError(f'unknown Swamp proof case: {case_id}')
+# Codex as the Conn Server runs it: where PATH finds it, its Code Mode host, its version, then the router's catalogue.
+# Codex reads ROUTER_TOKEN from its environment. The listing stays in a variable: only the proof model's slug prints.
+CODEX_CATALOG_SCRIPT = r"""
+p=$(command -v codex) && echo "codex-resolved=$(readlink -f "$p")" || echo codex-missing
+[ -x "$(dirname "$(readlink -f "$p")")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing
+echo "codex-version=$(codex --version)"
+models=$(codex debug models 2>/dev/null) || echo codex-models-failed
+printf '%s\n' "$models" | grep -o '"slug":"@SLUG@"' | head -n 1
+"""
+
+# Claude through the Conn Server's PATH, then through both runtime PATH shapes: a container's own selection (bin) and
+# the default profile's (current/bin).
+CLAUDE_COPY_SCRIPT = r"""
+check() {
+  p=$(command -v claude) || { echo "$1-missing"; return; }
+  echo "$1-resolved=$(readlink -f "$p")"
+  echo "$1-version=$(claude --version)"
+  case "$p" in /usr/local/*) echo "$1-local=$p";; esac
+}
+check conn
+(PATH=@RUNTIME@/bin:/usr/bin:/bin; check bin)
+(PATH=@RUNTIME@/current/bin:/usr/bin:/bin; check current)
+if [ -e @LOCAL_CLAUDE@ ]; then echo local-claude=present; else echo local-claude=absent; fi
+"""
+
+# Each guest answers for itself: a wrong Codex path or a missing Code Mode host prints its own marker.
+NESTED_GUEST_SCRIPT = r"""
+for t in claude codex; do
+  p=$(command -v $t) && echo "$t-resolved=$(readlink -f "$p")" || echo $t-missing
+done
+codex=$(readlink -f "$(command -v codex)")
+[ "$codex" = @CODEX@ ] || echo codex-wrong-path
+[ -x "$(dirname "$codex")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing
+echo "codex-version=$(codex --version)"
+"""
 
 
-def load_swamp_cases(repo_root: Path) -> dict:
-    batches = repo_root / 'swamp/proof/batches.yaml'
-    ai_spec = swamp_spec.load(repo_root / CASE_CODEX_CATALOG[0], batches)
-    inst_spec = swamp_spec.load(repo_root / CASE_CLAUDE_COPY[0], batches)
+def _fill(script: str, **values) -> str:
+    for key, value in values.items():
+        script = script.replace(f'@{key}@', str(value))
+    return script
+
+
+def catalog_routes(version: str) -> dict:
+    """The stand-in router: Codex's own catalogue only for the pinned client version, a plain list without one."""
+    model = {
+        'slug': CATALOG_SLUG, 'display_name': 'Proof Codex Model', 'visibility': 'list', 'supported_in_api': True,
+        'priority': 1, 'shell_type': 'shell_command', 'support_verbosity': False,
+        'truncation_policy': {'mode': 'tokens', 'limit': 10000},
+        'supported_reasoning_levels': [{'effort': 'medium', 'description': 'Balanced'}],
+        'experimental_supported_tools': [],
+        'model_messages': {'instructions_template': 'You are a proof model.', 'instructions_variables': None},
+    }
     return {
-        'codex_catalog': _find_case(ai_spec, CASE_CODEX_CATALOG[1]),
-        'claude_copy': _find_case(inst_spec, CASE_CLAUDE_COPY[1]),
-        'nested_guests': _find_case(inst_spec, CASE_NESTED_GUESTS[1]),
+        f'GET /v1/models?client_version={version}': {'status': 200, 'body': {'models': [model]}},
+        'GET /v1/models': {'status': 200, 'body': {'object': 'list', 'data': [{'id': CATALOG_SLUG}]}},
+        '*': {'status': 200, 'body': {}},
     }
 
 
-def extract_http_stub_routes(codex_case) -> dict:
-    for step in codex_case.setup:
-        if step.name == 'http_stub' and step.args.get('as') == 'cliproxy':
-            return copy.deepcopy(step.args['routes'])
-    raise CheckError(f'{codex_case.id}: missing cliproxy http_stub setup step')
+def build_cases(pins: dict[str, Pin], runtime_root: Path = RUNTIME_ROOT, config_path: Path = CODEX_CONFIG,
+                local_claude: Path = LOCAL_CLAUDE) -> Cases:
+    """The three cases, with every version taken from `pins`. Owners are the production ones."""
+    claude, codex = pins['claude-code'], pins['codex']
+    claude_bin = f'{runtime_root}/claude/{claude.version}/claude'
+    codex_bin = f'{runtime_root}/codex/{codex.version}/bin/codex'
+    codex_found = (f'codex-resolved={codex_bin}', 'code-mode-host=present', f'codex-version=codex-cli {codex.version}')
+    return Cases(
+        codex_catalog=CodexCatalogCase(
+            id='forwarding-serves-codex-its-catalogue-in-a-dev-instance',
+            routes=catalog_routes(codex.version),
+            act=ShellCheck(
+                'codex-catalog', _fill(CODEX_CATALOG_SCRIPT, SLUG=CATALOG_SLUG),
+                contains=(*codex_found, f'"slug":"{CATALOG_SLUG}"'),
+                lacks=('codex-missing', 'codex-models-failed', 'code-mode-host=missing'), timeout=120),
+            config=ShellCheck(
+                'codex-config', f'stat -c "%U %a" {config_path}; cat {config_path}',
+                contains=('root 644', 'model_provider = "orbit"', '[model_providers.orbit.auth]', f':{FORWARDER_PORT}/v1'),
+                lacks=('env_key', REDACTED)),
+            requests=ShellCheck('router-requests', 'cat', contains=(f'/v1/models?client_version={codex.version}',)),
+        ),
+        claude_copy=ClaudeCopyCase(
+            id='fresh-copy-runs-the-pinned-claude-code',
+            act=ShellCheck(
+                'claude-copy', _fill(CLAUDE_COPY_SCRIPT, RUNTIME=runtime_root, LOCAL_CLAUDE=local_claude),
+                contains=(*(line for path in ('conn', 'bin', 'current') for line in (
+                    f'{path}-resolved={claude_bin}', f'{path}-version={claude.version} (Claude Code)')),
+                    'local-claude=absent'),
+                lacks=('-missing', '-local=', '/usr/local'), timeout=120),
+            release=ShellCheck(
+                'claude-release',
+                f"stat -c '%U %a %n' {claude_bin}; readlink {runtime_root}/claude/current {runtime_root}/bin/claude",
+                contains=(f'root 755 {claude_bin}', claude.version, '../claude/current/claude')),
+        ),
+        nested_guests=NestedGuestsCase(
+            id='nested-default-staged-promoted-two-copies-retry-and-teardown',
+            guest=ShellCheck(
+                'nested-guest', _fill(NESTED_GUEST_SCRIPT, CODEX=codex_bin),
+                contains=(f'claude-resolved={claude_bin}', *codex_found),
+                lacks=('-missing', 'codex-wrong-path', 'code-mode-host=missing'), timeout=120),
+        ),
+    )
 
 
-def extract_codex_inner_check_and_grep(codex_case) -> tuple[str, str]:
-    stdin_text = codex_case.stages[0].act[0].args.get('stdin') or ''
-    check_match = re.search(r"sh -c '\n(.*?)\n'", stdin_text, flags=re.DOTALL)
-    if not check_match:
-        raise CheckError(f'{codex_case.id}: could not extract inner sh -c check from act[0].stdin')
-    grep_lines = [line for line in stdin_text.splitlines() if 'grep -o' in line and 'models' in line]
-    if not grep_lines:
-        raise CheckError(f'{codex_case.id}: could not extract models grep line from act[0].stdin')
-    return check_match.group(1), grep_lines[-1]
+def _run_shell(cmd: str, *, timeout: int, stdin_text: str | None = None, env: dict[str, str] | None = None,
+               cwd: str | None = None) -> subprocess.CompletedProcess:
+    """Run `cmd` in its own process group, kill the whole group on a timeout and redact the synthetic token."""
+    args = ['/bin/sh', '-c', cmd]
+    try:
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                env=env, cwd=cwd, start_new_session=True)
+    except OSError as exc:
+        raise CheckError(f'failed to execute shell: {type(exc).__name__}') from exc
 
-
-def extract_claude_inner_script(claude_case) -> str:
-    stdin_text = claude_case.stages[0].act[0].args.get('stdin') or ''
-    match = re.search(r"INNER='\n(.*?)\n'", stdin_text, flags=re.DOTALL)
-    if not match:
-        raise CheckError(f'{claude_case.id}: could not extract INNER script from act[0].stdin')
-    return match.group(1)
-
-
-def extract_nested_guest_step_and_script(nested_case):
-    for step in nested_case.stages[0].act:
-        if step.name == 'node_sh' and 'codex-code-mode-host' in str(step.args.get('cmd', '')):
-            cmd = str(step.args['cmd'])
-            match = re.search(r"sh -c '\n(.*?)\n'\nGUEST", cmd, flags=re.DOTALL)
-            if not match:
-                raise CheckError(f'{nested_case.id}: could not extract inner guest script from node_sh cmd')
-            return step, match.group(1)
-    raise CheckError(f'{nested_case.id}: missing nested guest runtime node_sh step')
-
-
-class _LocalFleet:
-    """Minimal Fleet adapter for swamp/proof/runner/steps.py `node_sh`."""
-
-    def __init__(self, env: dict[str, str] | None = None, cwd: str | None = None):
-        self.env = env
-        self.cwd = cwd
-
-    def sh(self, node: str, cmd: str, timeout: int = 60, stdin_text: str | None = None):
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
         try:
-            proc = subprocess.Popen(
-                ['/bin/sh', '-c', cmd],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=self.env,
-                cwd=self.cwd,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            raise CheckError(f'failed to execute shell for {node}: {type(exc).__name__}') from exc
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, _ = proc.communicate()
+        return subprocess.CompletedProcess(args, 124, (out or '').replace(SYNTHETIC_TOKEN, REDACTED),
+                                           f'command timed out after {timeout}s')
 
-        try:
-            stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            out, _ = proc.communicate()
-            return subprocess.CompletedProcess(
-                args=['/bin/sh', '-c', cmd],
-                returncode=124,
-                stdout=(out or '').replace(SYNTHETIC_TOKEN, '[REDACTED]'),
-                stderr=f'command timed out after {timeout}s',
-            )
-
-        stdout = (stdout or '').replace(SYNTHETIC_TOKEN, '[REDACTED]')
-        stderr = (stderr or '').replace(SYNTHETIC_TOKEN, '[REDACTED]')
-        if proc.returncode < 0:
-            sig_note = f'terminated by signal {-proc.returncode}'
-            stderr = f'{sig_note}; {stderr.strip()}' if stderr.strip() else sig_note
-        return subprocess.CompletedProcess(['/bin/sh', '-c', cmd], proc.returncode, stdout, stderr)
+    stdout = (stdout or '').replace(SYNTHETIC_TOKEN, REDACTED)
+    stderr = (stderr or '').replace(SYNTHETIC_TOKEN, REDACTED)
+    if proc.returncode < 0:
+        sig_note = f'terminated by signal {-proc.returncode}'
+        stderr = f'{sig_note}; {stderr.strip()}' if stderr.strip() else sig_note
+    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
 
 
-class _LocalRun:
-    def __init__(self, fleet: _LocalFleet):
-        self.fleet = fleet
-        self.names: dict[str, str] = {}
+def run_shell_check(check: ShellCheck, *, env: dict[str, str] | None = None, cwd: str | None = None,
+                    stdin_text: str | None = None) -> tuple[list[str], str]:
+    """Run a check. Returns every expectation it missed, and its (redacted) output."""
+    done = _run_shell(check.script, timeout=check.timeout, stdin_text=stdin_text, env=env, cwd=cwd)
+    failures = []
+    if done.returncode != 0:
+        failures.append(f'{check.name}: exit {done.returncode}, expected 0 (stderr: {done.stderr.strip()[-240:]})')
+    failures += [f'{check.name}: stdout missing {needle!r}' for needle in check.contains if needle not in done.stdout]
+    failures += [f'{check.name}: stdout unexpectedly contains {needle!r}' for needle in check.lacks
+                 if needle in done.stdout]
+    return failures, done.stdout
 
 
-def run_node_sh_assertions(step_args: dict, cmd: str, *, env: dict[str, str] | None = None,
-                           cwd: str | None = None, stdin_text: str | None = None,
-                           contains_override: list[str] | None = None,
-                           timeout_override: int | None = None) -> tuple[list[str], str]:
-    """Run `cmd` and evaluate it with the real `swamp/proof/runner/steps.py:node_sh`."""
-    captured: dict[str, str] = {'stdout': ''}
-
-    class _CapturingFleet(_LocalFleet):
-        def sh(self, node: str, command: str, timeout: int = 60, stdin_text: str | None = None):
-            done = super().sh(node, command, timeout=timeout, stdin_text=stdin_text)
-            captured['stdout'] = done.stdout
-            return done
-
-    adapted = copy.deepcopy(step_args)
-    adapted['cmd'] = cmd
-    if stdin_text is not None:
-        adapted['stdin'] = stdin_text
-    else:
-        adapted.pop('stdin', None)
-    if contains_override is not None:
-        adapted['contains'] = list(contains_override)
-    if timeout_override is not None:
-        adapted['timeout'] = timeout_override
-
-    run = _LocalRun(_CapturingFleet(env=env, cwd=cwd))
-    failures = swamp_steps.node_sh(run, adapted)
-    return failures, captured['stdout']
-
-
-def adapt_unprivileged_contains(contains: list[str]) -> tuple[list[str], list[str]]:
+def adapt_unprivileged_contains(contains: tuple[str, ...]) -> tuple[tuple[str, ...], list[str]]:
     """Strip only the `root ` owner prefix for unprivileged uid 60001 while keeping mode and path."""
     adapted: list[str] = []
     skipped_owner: list[str] = []
-    for item in contains:
-        text = str(item)
+    for text in contains:
         if text.startswith('root '):
             skipped_owner.append(text)
             adapted.append(text[len('root '):])
         else:
             adapted.append(text)
-    return adapted, skipped_owner
+    return tuple(adapted), skipped_owner
 
 
 class LoopbackStubServer:
-    """Loopback-only HTTP stub matching `swamp/proof/runner/steps.py` STUB_SERVER_CODE routing."""
+    """Loopback-only HTTP stub. A route key is `METHOD path?query`, then the bare path, then `*`; it records requests."""
 
     def __init__(self, routes: dict, port: int = 0):
         self.routes = copy.deepcopy(routes)
@@ -591,7 +632,7 @@ class LoopbackStubServer:
                     self._send(200, payload)
                     return
                 with parent._lock:
-                    path = self.path.replace(SYNTHETIC_TOKEN, '[REDACTED]')
+                    path = self.path.replace(SYNTHETIC_TOKEN, REDACTED)
                     parent.recorded.append({'method': self.command, 'path': path, 'body_len': len(raw)})
                     parent.auth_headers.append(self.headers.get('Authorization'))
                 key = f'{self.command} {self.path}'
@@ -673,57 +714,31 @@ def _clean_env(scratch_home: Path, path_value: str, extra: dict[str, str] | None
     return env
 
 
-def run_case_codex_catalog(codex_case, codex_pin: Pin, runtime_root: Path, config_path: Path,
-                           *, routes_override: dict | None = None, port: int = FORWARDER_PORT,
-                           act_contains_override: list[str] | None = None,
-                           stub_expect_override: list[str] | None = None) -> dict:
-    routes = extract_http_stub_routes(codex_case) if routes_override is None else routes_override
-    inner_check, grep_line = extract_codex_inner_check_and_grep(codex_case)
-    act_step = codex_case.stages[0].act[0]
-    expect_config_step = codex_case.stages[0].expect[0]
-    expect_stub_step = codex_case.stages[0].expect[1]
-
-    with LoopbackStubServer(routes, port=port) as stub:
+def run_case_codex_catalog(case: CodexCatalogCase, codex_pin: Pin, runtime_root: Path, config_path: Path,
+                           *, port: int = FORWARDER_PORT) -> dict:
+    with LoopbackStubServer(case.routes, port=port) as stub:
         write_codex_config(config_path, stub.port)
         with tempfile.TemporaryDirectory(prefix='codex-case-home-') as home_dir:
             home = Path(home_dir)
-            act_cmd = (
-                f'{inner_check}\n'
-                'models=$(codex debug models 2>/dev/null) || echo codex-models-failed\n'
-                f'{grep_line}\n'
-            )
-            act_failures, act_stdout = run_node_sh_assertions(
-                act_step.args,
-                act_cmd,
+            act_failures, act_stdout = run_shell_check(
+                case.act,
                 env=_clean_env(home, _conn_path(runtime_root), {'ROUTER_TOKEN': SYNTHETIC_TOKEN}),
                 cwd=str(home),
-                contains_override=act_contains_override,
             )
 
-        cfg_contains, skipped_owner = adapt_unprivileged_contains(expect_config_step.args.get('contains') or [])
+        cfg_contains, skipped_owner = adapt_unprivileged_contains(case.config.contains)
         if stub.port != FORWARDER_PORT:
-            cfg_contains = [item.replace(f':{FORWARDER_PORT}/v1', f':{stub.port}/v1') for item in cfg_contains]
-        cfg_failures, _ = run_node_sh_assertions(
-            expect_config_step.args,
-            f'stat -c "%U %a" {config_path}; cat {config_path}',
-            contains_override=cfg_contains,
-        )
+            cfg_contains = tuple(item.replace(f':{FORWARDER_PORT}/v1', f':{stub.port}/v1') for item in cfg_contains)
+        cfg_failures, _ = run_shell_check(replace(case.config, contains=cfg_contains))
 
-        # Fetch /__stub/requests via loopback with no proxy, then validate via real `steps.node_sh`.
+        # Fetch /__stub/requests via loopback with no proxy.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(f'http://127.0.0.1:{stub.port}/__stub/requests', timeout=5) as resp:
                 stub_requests_body = resp.read().decode('utf-8')
         except (OSError, urllib.error.URLError) as exc:
             raise CheckError(f'loopback stub requests query failed ({type(exc).__name__})') from exc
-
-        stub_contains = stub_expect_override if stub_expect_override is not None else expect_stub_step.args.get('contains')
-        stub_failures, _ = run_node_sh_assertions(
-            expect_stub_step.args,
-            'cat',
-            stdin_text=stub_requests_body,
-            contains_override=stub_contains,
-        )
+        stub_failures, _ = run_shell_check(case.requests, stdin_text=stub_requests_body)
 
         exact_expected_path = f'/v1/models?client_version={codex_pin.version}'
         exact_failures: list[str] = []
@@ -737,7 +752,7 @@ def run_case_codex_catalog(codex_case, codex_pin: Pin, runtime_root: Path, confi
                 exact_failures.append('stub did not receive expected Bearer synthetic ROUTER_TOKEN')
 
         return {
-            'case': codex_case.id,
+            'case': case.id,
             'act_failures': act_failures,
             'config_failures': cfg_failures,
             'stub_expect_failures': stub_failures,
@@ -749,30 +764,17 @@ def run_case_codex_catalog(codex_case, codex_pin: Pin, runtime_root: Path, confi
         }
 
 
-def run_case_claude_copy(claude_case, runtime_root: Path, *, act_contains_override: list[str] | None = None) -> dict:
-    act_step = claude_case.stages[0].act[0]
-    expect_step = claude_case.stages[0].expect[0]
-    inner_script = extract_claude_inner_script(claude_case)
-
+def run_case_claude_copy(case: ClaudeCopyCase, runtime_root: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix='claude-case-home-') as home_dir:
         home = Path(home_dir)
-        act_failures, act_stdout = run_node_sh_assertions(
-            act_step.args,
-            inner_script,
-            env=_clean_env(home, _conn_path(runtime_root)),
-            cwd=str(home),
-            contains_override=act_contains_override,
-        )
+        act_failures, act_stdout = run_shell_check(
+            case.act, env=_clean_env(home, _conn_path(runtime_root)), cwd=str(home))
 
-    exp_contains, skipped_owner = adapt_unprivileged_contains(expect_step.args.get('contains') or [])
-    exp_failures, exp_stdout = run_node_sh_assertions(
-        expect_step.args,
-        str(expect_step.args['cmd']),
-        contains_override=exp_contains,
-    )
+    exp_contains, skipped_owner = adapt_unprivileged_contains(case.release.contains)
+    exp_failures, exp_stdout = run_shell_check(replace(case.release, contains=exp_contains))
 
     return {
-        'case': claude_case.id,
+        'case': case.id,
         'act_failures': act_failures,
         'expect_failures': exp_failures,
         'skipped_root_owner_checks': skipped_owner,
@@ -782,21 +784,15 @@ def run_case_claude_copy(claude_case, runtime_root: Path, *, act_contains_overri
     }
 
 
-def run_case_nested_guests(nested_case, runtime_root: Path, *, contains_override: list[str] | None = None) -> dict:
-    guest_step, guest_script = extract_nested_guest_step_and_script(nested_case)
+def run_case_nested_guests(case: NestedGuestsCase, runtime_root: Path) -> dict:
     per_guest: dict[str, dict] = {}
     all_failures: list[str] = []
 
     for guest_label in ('instance-staged', 'instance-one'):
         with tempfile.TemporaryDirectory(prefix=f'nested-{guest_label}-') as home_dir:
             home = Path(home_dir)
-            failures, stdout = run_node_sh_assertions(
-                guest_step.args,
-                guest_script,
-                env=_clean_env(home, _conn_path(runtime_root)),
-                cwd=str(home),
-                contains_override=contains_override,
-            )
+            failures, stdout = run_shell_check(
+                case.guest, env=_clean_env(home, _conn_path(runtime_root)), cwd=str(home))
             per_guest[guest_label] = {
                 'failures': failures,
                 'stdout': stdout.strip().splitlines(),
@@ -804,7 +800,7 @@ def run_case_nested_guests(nested_case, runtime_root: Path, *, contains_override
             all_failures.extend(f'{guest_label}: {f}' for f in failures)
 
     return {
-        'case': nested_case.id,
+        'case': case.id,
         'guests': per_guest,
         'all_failures': all_failures,
     }
@@ -861,30 +857,27 @@ def run_archive_safety_negatives() -> list[str]:
     return failures
 
 
-def _missing_failures(node: str, needles: list[str]) -> list[str]:
-    return [f'node_sh {node}: stdout missing {needle!r}' for needle in needles]
+def _missing_failures(check: ShellCheck, needles) -> list[str]:
+    return [f'{check.name}: stdout missing {needle!r}' for needle in needles]
 
 
-def _helper_missing_failures(node: str) -> list[str]:
+def _helper_missing_failures(check: ShellCheck) -> list[str]:
     return [
-        f"node_sh {node}: stdout missing 'code-mode-host=present'",
-        f"node_sh {node}: stdout unexpectedly contains 'code-mode-host=missing'",
+        *_missing_failures(check, ['code-mode-host=present']),
+        f"{check.name}: stdout unexpectedly contains 'code-mode-host=missing'",
     ]
 
 
-def _stale_needles(contains: list[str], pin_ver: str) -> tuple[list[str], list[str]]:
-    orig = [str(x) for x in contains]
-    stale = [x.replace(pin_ver, '0.0.0-stale') for x in orig]
-    changed = [s for o, s in zip(orig, stale) if o != s]
-    return stale, changed
+def _stale(check: ShellCheck, pin_ver: str) -> tuple[ShellCheck, list[str]]:
+    """The check with its expected version made stale, and the expectations that changed."""
+    contains = tuple(text.replace(pin_ver, '0.0.0-stale') for text in check.contains)
+    return replace(check, contains=contains), [new for old, new in zip(check.contains, contains) if new != old]
 
 
-def _check_codex_helper_mutation(cases: dict, pins: dict[str, Pin],
+def _check_codex_helper_mutation(cases: Cases, pins: dict[str, Pin],
                                  runtime_root: Path, config_path: Path, *,
                                  port: int, expected_pkg_keyword: str) -> tuple[bool, str]:
     codex_pin = pins['codex']
-    act1_node = cases['codex_catalog'].stages[0].act[0].args['on']
-    guest_node = extract_nested_guest_step_and_script(cases['nested_guests'])[0].args['on']
 
     pkg_fails = validate_installed_packages(runtime_root, pins)
     pkg_ok = (
@@ -893,8 +886,8 @@ def _check_codex_helper_mutation(cases: dict, pins: dict[str, Pin],
         and expected_pkg_keyword in pkg_fails[0]
     )
 
-    case1_res = run_case_codex_catalog(cases['codex_catalog'], codex_pin, runtime_root, config_path, port=port)
-    want_case1 = _helper_missing_failures(act1_node)
+    case1_res = run_case_codex_catalog(cases.codex_catalog, codex_pin, runtime_root, config_path, port=port)
+    want_case1 = _helper_missing_failures(cases.codex_catalog.act)
     case1_ok = (
         case1_res['act_failures'] == want_case1
         and not case1_res['config_failures']
@@ -902,8 +895,8 @@ def _check_codex_helper_mutation(cases: dict, pins: dict[str, Pin],
         and not case1_res['exact_stub_failures']
     )
 
-    nested_res = run_case_nested_guests(cases['nested_guests'], runtime_root)
-    want_nested = _helper_missing_failures(guest_node)
+    nested_res = run_case_nested_guests(cases.nested_guests, runtime_root)
+    want_nested = _helper_missing_failures(cases.nested_guests.guest)
     nested_ok = all(g['failures'] == want_nested for g in nested_res['guests'].values())
 
     detail = (
@@ -914,7 +907,7 @@ def _check_codex_helper_mutation(cases: dict, pins: dict[str, Pin],
     return pkg_ok and case1_ok and nested_ok, detail
 
 
-def run_negative_controls(cases: dict, pins: dict[str, Pin],
+def run_negative_controls(cases: Cases, pins: dict[str, Pin],
                           runtime_root: Path, config_path: Path,
                           *, port: int = FORWARDER_PORT,
                           baseline_failures: list[str] | None = None) -> dict[str, dict]:
@@ -925,10 +918,7 @@ def run_negative_controls(cases: dict, pins: dict[str, Pin],
         results[name] = {'passed': passed, 'detail': detail}
 
     orig_config = config_path.read_text(encoding='utf-8') if config_path.exists() else None
-    act1_step = cases['codex_catalog'].stages[0].act[0]
-    stub_step = cases['codex_catalog'].stages[0].expect[1]
-    act2_step = cases['claude_copy'].stages[0].act[0]
-    guest_step, _ = extract_nested_guest_step_and_script(cases['nested_guests'])
+    catalog, claude_copy, nested = cases.codex_catalog, cases.claude_copy, cases.nested_guests
 
     try:
         # 0. Establish unmutated input passes before judging mutations
@@ -936,9 +926,9 @@ def run_negative_controls(cases: dict, pins: dict[str, Pin],
             baseline_failures = (
                 validate_installed_packages(runtime_root, pins)
                 + validate_runtime_symlinks(runtime_root, pins)
-                + run_case_codex_catalog(cases['codex_catalog'], codex_pin, runtime_root, config_path, port=port)['all_failures']
-                + run_case_claude_copy(cases['claude_copy'], runtime_root)['all_failures']
-                + run_case_nested_guests(cases['nested_guests'], runtime_root)['all_failures']
+                + run_case_codex_catalog(cases.codex_catalog, codex_pin, runtime_root, config_path, port=port)['all_failures']
+                + run_case_claude_copy(cases.claude_copy, runtime_root)['all_failures']
+                + run_case_nested_guests(cases.nested_guests, runtime_root)['all_failures']
             )
         baseline_ok = not baseline_failures
         record(
@@ -951,35 +941,21 @@ def run_negative_controls(cases: dict, pins: dict[str, Pin],
             return results
 
         # 1. Wrong stub route / mismatched client_version
-        wrong_routes = {
-            'GET /v1/models?client_version=0.0.0-wrong': {
-                'status': 200,
-                'body': {'models': [{'slug': 'proof-codex-model'}]},
-            },
-            '*': {'status': 200, 'body': {}},
-        }
+        wrong_request = '/v1/models?client_version=0.0.0-wrong'
+        wrong_requests = replace(catalog.requests, contains=(wrong_request,))
         wrong_route_res = run_case_codex_catalog(
-            cases['codex_catalog'],
-            codex_pin,
-            runtime_root,
-            config_path,
-            routes_override=wrong_routes,
-            port=port,
-            stub_expect_override=['/v1/models?client_version=0.0.0-wrong'],
-        )
-        slug_missing = f"node_sh {act1_step.args['on']}: stdout missing '\"slug\":\"proof-codex-model\"'"
+            replace(catalog, routes=catalog_routes('0.0.0-wrong'), requests=wrong_requests),
+            codex_pin, runtime_root, config_path, port=port)
+        slug_missing = _missing_failures(catalog.act, [f'"slug":"{CATALOG_SLUG}"'])[0]
         allowed_wrong_act = {
             slug_missing,
-            f"node_sh {act1_step.args['on']}: stdout unexpectedly contains 'codex-models-failed'",
+            f"{catalog.act.name}: stdout unexpectedly contains 'codex-models-failed'",
         }
         wrong_act_ok = (
             slug_missing in wrong_route_res['act_failures']
             and set(wrong_route_res['act_failures']).issubset(allowed_wrong_act)
         )
-        wrong_stub_ok = wrong_route_res['stub_expect_failures'] == _missing_failures(
-            stub_step.args['on'],
-            ['/v1/models?client_version=0.0.0-wrong'],
-        )
+        wrong_stub_ok = wrong_route_res['stub_expect_failures'] == _missing_failures(wrong_requests, [wrong_request])
         wrong_rest_ok = not wrong_route_res['config_failures'] and not wrong_route_res['exact_stub_failures']
         record(
             'wrong_stub_route_version',
@@ -989,36 +965,29 @@ def run_negative_controls(cases: dict, pins: dict[str, Pin],
             f'rest_ok={wrong_rest_ok}',
         )
 
-        # 2. Stale case expectation version (reuses the same full case runners; fails ONLY on stale version needles)
-        stale1, changed1 = _stale_needles(act1_step.args.get('contains') or [], codex_pin.version)
-        res_stale1 = run_case_codex_catalog(
-            cases['codex_catalog'],
-            codex_pin,
-            runtime_root,
-            config_path,
-            port=port,
-            act_contains_override=stale1,
-        )
+        # 2. Stale expected version (the same full case runners; fails ONLY on the stale expectations)
+        stale1, changed1 = _stale(catalog.act, codex_pin.version)
+        res_stale1 = run_case_codex_catalog(replace(catalog, act=stale1), codex_pin, runtime_root, config_path, port=port)
         stale1_ok = (
             bool(changed1)
-            and not any('proof-codex-model' in s for s in changed1)
-            and res_stale1['act_failures'] == _missing_failures(act1_step.args['on'], changed1)
+            and not any(CATALOG_SLUG in s for s in changed1)
+            and res_stale1['act_failures'] == _missing_failures(stale1, changed1)
             and not res_stale1['config_failures']
             and not res_stale1['stub_expect_failures']
             and not res_stale1['exact_stub_failures']
         )
 
-        stale2, changed2 = _stale_needles(act2_step.args.get('contains') or [], claude_pin.version)
-        res_stale2 = run_case_claude_copy(cases['claude_copy'], runtime_root, act_contains_override=stale2)
+        stale2, changed2 = _stale(claude_copy.act, claude_pin.version)
+        res_stale2 = run_case_claude_copy(replace(claude_copy, act=stale2), runtime_root)
         stale2_ok = (
             bool(changed2)
-            and res_stale2['act_failures'] == _missing_failures(act2_step.args['on'], changed2)
+            and res_stale2['act_failures'] == _missing_failures(stale2, changed2)
             and not res_stale2['expect_failures']
         )
 
-        stale3, changed3 = _stale_needles(guest_step.args.get('contains') or [], codex_pin.version)
-        res_stale3 = run_case_nested_guests(cases['nested_guests'], runtime_root, contains_override=stale3)
-        want_stale3 = _missing_failures(guest_step.args['on'], changed3)
+        stale3, changed3 = _stale(nested.guest, codex_pin.version)
+        res_stale3 = run_case_nested_guests(replace(nested, guest=stale3), runtime_root)
+        want_stale3 = _missing_failures(stale3, changed3)
         stale3_ok = bool(changed3) and all(g['failures'] == want_stale3 for g in res_stale3['guests'].values())
 
         record(
@@ -1087,7 +1056,7 @@ def run_negative_controls(cases: dict, pins: dict[str, Pin],
                 sym_fails = validate_runtime_symlinks(runtime_root, pins)
                 sym_ok = any(str(link_path) in f and repr(bad_target) in f for f in sym_fails)
                 if kind == 'codex_current':
-                    case_res = run_case_nested_guests(cases['nested_guests'], runtime_root)
+                    case_res = run_case_nested_guests(cases.nested_guests, runtime_root)
                     no_exit_err = not any(': exit ' in f for f in case_res['all_failures'])
                     case_ok = no_exit_err and all(
                         any('codex-resolved=' in f for f in g['failures'])
@@ -1096,7 +1065,7 @@ def run_negative_controls(cases: dict, pins: dict[str, Pin],
                     )
                     case_fails = case_res['all_failures']
                 else:
-                    case_res = run_case_claude_copy(cases['claude_copy'], runtime_root)
+                    case_res = run_case_claude_copy(cases.claude_copy, runtime_root)
                     no_exit_err = not any(': exit ' in f for f in case_res['all_failures'])
                     act_f = case_res['act_failures']
                     exp_f = case_res['expect_failures']
@@ -1179,8 +1148,7 @@ def cmd_self_test(ctx: dict[str, str]) -> int:
 def cmd_run(platform: str, ctx: dict[str, str]) -> int:
     ctx['stage'] = 'isolation'
     iso = verify_isolation(os.environ.get('PROOF_CANARY'))
-    runtime_root = Path('/opt/orbit-runtime')
-    config_path = Path('/etc/codex/config.toml')
+    runtime_root, config_path = RUNTIME_ROOT, CODEX_CONFIG
 
     ctx['stage'] = 'load_pins'
     pins = load_pins(REPO_ROOT / 'crates/core-yaml/core.yaml', platform)
@@ -1201,14 +1169,13 @@ def cmd_run(platform: str, ctx: dict[str, str]) -> int:
 
     ctx['stage'] = 'acp_versions'
     check_acp_versions(runtime_root, pins)
-    ctx['stage'] = 'load_cases'
-    cases = load_swamp_cases(REPO_ROOT)
+    cases = build_cases(pins)
     ctx['stage'] = 'case1_codex_catalog'
-    case1 = run_case_codex_catalog(cases['codex_catalog'], codex_pin, runtime_root, config_path)
+    case1 = run_case_codex_catalog(cases.codex_catalog, codex_pin, runtime_root, config_path)
     ctx['stage'] = 'case2_claude_copy'
-    case2 = run_case_claude_copy(cases['claude_copy'], runtime_root)
+    case2 = run_case_claude_copy(cases.claude_copy, runtime_root)
     ctx['stage'] = 'case3_nested_guests'
-    case3 = run_case_nested_guests(cases['nested_guests'], runtime_root)
+    case3 = run_case_nested_guests(cases.nested_guests, runtime_root)
 
     ctx['stage'] = 'negative_controls'
     baseline_failures = (
@@ -1277,7 +1244,7 @@ def cmd_run(platform: str, ctx: dict[str, str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Isolated check for the 3 Swamp managed CLI verification cases.')
+    parser = argparse.ArgumentParser(description='Isolated check of the managed CLI packages core.yaml pins.')
     parser.add_argument('--print-pins', metavar='CORE_YAML', help='Print local package identities as TSV.')
     parser.add_argument('--self-test', action='store_true', help='Run isolation and offline fixture checks.')
     parser.add_argument('--platform', choices=(LINUX, DARWIN), default=LINUX)

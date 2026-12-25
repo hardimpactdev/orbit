@@ -482,7 +482,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
         tests.discard(PROOF)
     # The TypeScript bridge contract reaches neither the Gateway nor Swamp: its own check runs it.
     swamp = all_tests or "docs/openapi.json" in changed or any(
-        p.startswith("swamp/") or (p.startswith("contracts/") and not p.startswith(surfaces.TYPESCRIPT))
+        p.startswith(("swamp/", *surfaces.SWAMP_FIXTURES)) or (p.startswith("contracts/") and not p.startswith(surfaces.TYPESCRIPT))
         for p in swamp_paths)
     # The Orbit docs job rebuilds the shared renderer, checks both sites' copies and exercises both
     # chart corpora and both site adapters.

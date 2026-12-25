@@ -1,17 +1,17 @@
-"""`rollout_conn_server`: give an inner guest a stand-in for its own Conn Server (`swamp/proof/node/rollout_conn_server.py`).
+"""`rollout_conn_server`: give an inner guest a stand-in for its own Conn Server
+(`crates/agent/tests/fixtures/rollout_conn_server.py`).
 
 It runs as `conn-server.service` outside the Station release tree: the Hub keeps its provider CLIs current and never
 replaces the server. The step returns once the Agent has reported it. It also names the Grok model `core.yaml` approves
 as `${grok_model}`, so approving another one edits no proof. The case writes the AI Router's URL to its `router` file.
 """
-from pathlib import Path
 import shlex
 
 import fleet
 import registry
 import yaml
 
-SERVER = Path(__file__).resolve().parents[2] / 'node' / 'rollout_conn_server.py'
+SERVER = fleet.CHECKOUT / 'crates' / 'agent' / 'tests' / 'fixtures' / 'rollout_conn_server.py'
 CORE_YAML = fleet.CHECKOUT / 'crates' / 'core-yaml' / 'core.yaml'
 ENVIRONMENT = '00000000-0000-4000-8000-000000000003'
 ANSWERS = ('yes', 'no', 'off')

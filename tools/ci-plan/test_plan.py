@@ -275,6 +275,14 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.releases, [])
         result = plan(self.workspace, None, {"docs/openapi.json"})
         self.assertTrue(result.swamp)
+        # The fixtures the Swamp steps load from outside swamp/. The Agent's own is a test file: it releases nothing.
+        result = plan(self.workspace, None, {"proofs/fixtures/php-bridge/laravel-app/composer.lock"})
+        self.assertEqual((result.swamp, result.packages, result.releases), (True, [], []))
+        result = plan(self.workspace, None, {"crates/agent/tests/fixtures/rollout_conn_server.py"})
+        self.assertTrue(result.swamp)
+        self.assertIn("orbit-agent", result.packages)
+        self.assertEqual(result.releases, [])
+        self.assertFalse(plan(self.workspace, None, {"proofs/world.ts"}).swamp)
 
     def test_full_runs_every_orbit_check_without_releasing(self):
         result = plan(self.workspace, None, set(), full=True)

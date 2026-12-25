@@ -1834,7 +1834,7 @@ mod tests {
         const ROUTER: &str = "http://router.test:8317";
         let source = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../swamp/proof/node/rollout_conn_server.py"
+            "/tests/fixtures/rollout_conn_server.py"
         );
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_owned();

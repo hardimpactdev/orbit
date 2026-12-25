@@ -1,9 +1,10 @@
 """Real Laravel and Symfony responses through the pinned PHP Data Bridge, and the checks they must pass.
 
-The `php_bridge_http` step stages a checked-in app (`php_bridge_apps/`) into a disposable development Instance, starts
-a classic FrankenPHP sibling with `PHP_DATA_BRIDGE=off` next to the managed web service, and sends the same three
-requests to both. This module holds what does not need a fleet: the app sources and their lock digests, the shell the
-step runs in the container, and the per-response assertions. It keeps raw diagnostics and bodies out of its facts.
+The `php_bridge_http` step stages a checked-in app (`proofs/fixtures/php-bridge/`) into a disposable development
+Instance, starts a classic FrankenPHP sibling with `PHP_DATA_BRIDGE=off` next to the managed web service, and sends the
+same three requests to both. This module holds what does not need a fleet: the app sources and their lock digests, the
+shell the step runs in the container, and the per-response assertions. It keeps raw diagnostics and bodies out of its
+facts.
 """
 import base64
 import binascii
@@ -15,7 +16,7 @@ import shlex
 import tarfile
 from pathlib import Path
 
-APPS_DIR = Path(__file__).resolve().parent / 'php_bridge_apps'
+APPS_DIR = Path(__file__).resolve().parents[3] / 'proofs/fixtures/php-bridge'
 
 # The pinned bridge (crates/core-yaml/core.yaml `php-data-bridge`); a test keeps the two in step.
 BRIDGE_VERSION = '0.3.1'

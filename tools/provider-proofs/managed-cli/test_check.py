@@ -1,4 +1,4 @@
-"""Offline unit tests for the isolated Swamp managed CLI verification helpers."""
+"""Offline unit tests for the isolated managed CLI check."""
 import io
 import json
 import os
@@ -97,27 +97,46 @@ class ManagedCliCheckTests(unittest.TestCase):
                 mc.load_pins(core)
             self.assertNotIn('synthetic-secret', str(failure.exception))
 
-    def test_loads_all_three_swamp_cases_and_extracts_steps(self):
-        cases = mc.load_swamp_cases(REPO_ROOT)
-        self.assertEqual(cases['codex_catalog'].id, mc.CASE_CODEX_CATALOG[1])
-        self.assertEqual(cases['claude_copy'].id, mc.CASE_CLAUDE_COPY[1])
-        self.assertEqual(cases['nested_guests'].id, mc.CASE_NESTED_GUESTS[1])
-        self.assertIsNotNone(cases['nested_guests'].pending)
+    def test_cases_take_every_version_from_the_pins(self):
+        pins = mc.load_pins(CORE)
+        pins['claude-code'] = replace(pins['claude-code'], version='9.8.7')
+        pins['codex'] = replace(pins['codex'], version='6.5.4')
+        cases = mc.build_cases(pins)
+        claude, codex = '/opt/orbit-runtime/claude/9.8.7/claude', '/opt/orbit-runtime/codex/6.5.4/bin/codex'
+        catalog, copy, nested = cases.codex_catalog, cases.claude_copy, cases.nested_guests
 
-        routes = mc.extract_http_stub_routes(cases['codex_catalog'])
-        self.assertIn('*', routes)
-        self.assertTrue(any(k.startswith('GET /v1/models?client_version=') for k in routes))
+        self.assertEqual(set(catalog.routes), {'GET /v1/models?client_version=6.5.4', 'GET /v1/models', '*'})
+        self.assertEqual(catalog.act.contains, (
+            f'codex-resolved={codex}', 'code-mode-host=present', 'codex-version=codex-cli 6.5.4',
+            '"slug":"proof-codex-model"'))
+        self.assertEqual(catalog.config.contains, (
+            'root 644', 'model_provider = "orbit"', '[model_providers.orbit.auth]', ':8319/v1'))
+        self.assertEqual(catalog.requests.contains, ('/v1/models?client_version=6.5.4',))
+        self.assertEqual(copy.act.contains, (
+            f'conn-resolved={claude}', 'conn-version=9.8.7 (Claude Code)',
+            f'bin-resolved={claude}', 'bin-version=9.8.7 (Claude Code)',
+            f'current-resolved={claude}', 'current-version=9.8.7 (Claude Code)', 'local-claude=absent'))
+        self.assertEqual(copy.release.contains, (f'root 755 {claude}', '9.8.7', '../claude/current/claude'))
+        self.assertEqual(nested.guest.contains, (
+            f'claude-resolved={claude}', f'codex-resolved={codex}', 'code-mode-host=present',
+            'codex-version=codex-cli 6.5.4'))
+        self.assertIn(f'[ "$codex" = {codex} ] || echo codex-wrong-path', nested.guest.script)
+        for check in (catalog.act, catalog.config, catalog.requests, copy.act, copy.release, nested.guest):
+            self.assertNotRegex(check.script, '@[A-Z_]+@')
 
-        inner_check, grep_line = mc.extract_codex_inner_check_and_grep(cases['codex_catalog'])
-        self.assertIn('codex-code-mode-host', inner_check)
-        self.assertIn('proof-codex-model', grep_line)
-
-        claude_inner = mc.extract_claude_inner_script(cases['claude_copy'])
-        self.assertIn('local-claude=absent', claude_inner)
-
-        step, guest_script = mc.extract_nested_guest_step_and_script(cases['nested_guests'])
-        self.assertEqual(step.name, 'node_sh')
-        self.assertIn('codex-code-mode-host', guest_script)
+    def test_codex_config_check_rejects_an_env_key_or_a_token_in_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'config.toml'
+            mc.write_codex_config(config, mc.FORWARDER_PORT)
+            check = mc.build_cases(mc.load_pins(CORE), config_path=config).codex_catalog.config
+            check = replace(check, contains=mc.adapt_unprivileged_contains(check.contains)[0])
+            self.assertEqual(mc.run_shell_check(check)[0], [])
+            good = config.read_text()
+            for line, needle in (('env_key = "ROUTER_TOKEN"', 'env_key'), (f'token = "{mc.SYNTHETIC_TOKEN}"', mc.REDACTED)):
+                config.write_text(good + line + '\n')
+                failures, stdout = mc.run_shell_check(check)
+                self.assertEqual(failures, [f'codex-config: stdout unexpectedly contains {needle!r}'])
+                self.assertNotIn(mc.SYNTHETIC_TOKEN, stdout)
 
     def test_tarball_member_safety(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,51 +245,40 @@ class ManagedCliCheckTests(unittest.TestCase):
                 path.write_text(original)
 
     def test_adapt_unprivileged_contains_preserves_mode_and_versioned_path(self):
-        adapted, skipped = mc.adapt_unprivileged_contains([
+        adapted, skipped = mc.adapt_unprivileged_contains((
             'root 755 /opt/orbit-runtime/claude/9.9.1/claude',
             '9.9.1',
             '../claude/current/claude',
-        ])
-        self.assertEqual(adapted, ['755 /opt/orbit-runtime/claude/9.9.1/claude', '9.9.1', '../claude/current/claude'])
+        ))
+        self.assertEqual(adapted, ('755 /opt/orbit-runtime/claude/9.9.1/claude', '9.9.1', '../claude/current/claude'))
         self.assertEqual(skipped, ['root 755 /opt/orbit-runtime/claude/9.9.1/claude'])
 
-    def test_loopback_stub_and_real_runner_node_sh_catch_wrong_route(self):
-        routes = {
-            'GET /v1/models?client_version=1.2.3': {'status': 200, 'body': {'models': [{'slug': 'proof-codex-model'}]}},
-            '*': {'status': 200, 'body': {}},
-        }
+    def test_loopback_stub_serves_the_pinned_route_and_the_request_check_catches_a_wrong_one(self):
+        routes = mc.catalog_routes('1.2.3')
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with mc.LoopbackStubServer(routes, port=0) as stub:
             with opener.open(f'http://127.0.0.1:{stub.port}/v1/models?client_version=1.2.3', timeout=5) as resp:
                 body = resp.read().decode('utf-8')
             self.assertIn('proof-codex-model', body)
+            with opener.open(f'http://127.0.0.1:{stub.port}/v1/models?client_version=9.9.9', timeout=5) as resp:
+                self.assertEqual(json.load(resp), {})
 
             with opener.open(f'http://127.0.0.1:{stub.port}/__stub/requests', timeout=5) as resp:
                 reqs = resp.read().decode('utf-8')
 
-            ok_fails, _ = mc.run_node_sh_assertions(
-                {'on': 'gateway', 'contains': ['/v1/models?client_version=1.2.3']},
-                'cat',
-                stdin_text=reqs,
-            )
-            self.assertEqual(ok_fails, [])
-
-            stale_fails, _ = mc.run_node_sh_assertions(
-                {'on': 'gateway', 'contains': ['/v1/models?client_version=9.9.9-stale']},
-                'cat',
-                stdin_text=reqs,
-            )
-            self.assertTrue(stale_fails)
+            check = mc.ShellCheck('router-requests', 'cat', contains=('/v1/models?client_version=1.2.3',))
+            self.assertEqual(mc.run_shell_check(check, stdin_text=reqs)[0], [])
+            wrong = replace(check, contains=('/v1/models?client_version=8.8.8',))
+            self.assertEqual(mc.run_shell_check(wrong, stdin_text=reqs)[0],
+                             ["router-requests: stdout missing '/v1/models?client_version=8.8.8'"])
             with opener.open(f'http://127.0.0.1:{stub.port}/?key={mc.SYNTHETIC_TOKEN}', timeout=5):
                 pass
             self.assertEqual(stub.recorded[-1]['path'], '/?key=[REDACTED]')
 
-    def test_node_sh_timeout_classifies_hang_and_redacts_token(self):
-        fails, stdout = mc.run_node_sh_assertions(
-            {'on': 'app-dev', 'contains': ['never-printed']},
-            'printf "%s\n" "$ROUTER_TOKEN"; (sleep 30) & wait',
+    def test_shell_check_timeout_classifies_hang_and_redacts_token(self):
+        fails, stdout = mc.run_shell_check(
+            mc.ShellCheck('hang', 'printf "%s\n" "$ROUTER_TOKEN"; (sleep 30) & wait', contains=('never-printed',), timeout=1),
             env={'ROUTER_TOKEN': mc.SYNTHETIC_TOKEN, 'PATH': '/usr/bin:/bin'},
-            timeout_override=1,
         )
         self.assertTrue(any('exit 124' in f and 'command timed out after 1s' in f for f in fails), fails)
         self.assertIn('[REDACTED]', stdout)
@@ -307,13 +315,7 @@ class ManagedCliCheckTests(unittest.TestCase):
             )
             codex_bin.write_text(codex_script, encoding='utf-8')
             os.chmod(codex_bin, 0o755)
-            # Use the shipped Swamp scripts, routes and assertions with a private runtime.
-            cases = mc.load_swamp_cases(REPO_ROOT)
-            for case in cases.values():
-                for step in case.stages[0].act + case.stages[0].expect:
-                    if step.name == 'node_sh':
-                        text = json.dumps(step.args).replace('/opt/orbit-runtime', str(rt))
-                        step.args = json.loads(text.replace('/usr/local/bin/claude', str(root / 'local/claude')))
+            cases = mc.build_cases(pins, rt, cfg, root / 'local/claude')
 
             # 1. With working fake CLIs, unmutated baseline and all negative controls must pass.
             neg_ok = mc.run_negative_controls(cases, pins, rt, cfg, port=0)

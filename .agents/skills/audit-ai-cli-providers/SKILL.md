@@ -7,7 +7,7 @@ description: Turn a list of new AI CLI, SDK, model and AI Router releases (Claud
 
 Conn Server and Orbit run six vendor inputs: four CLIs, the Claude Agent SDK and the AI Router (CLIProxyAPI). Each vendor's official CLI, SDK or release is the authority on its own behavior. Conn's server, storage and wire are Conn's own design.
 
-Server paths and commands start in `conn/apps/server/`. Scanner, recipe and Swamp commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Conn build safety](../../../conn/AGENTS.md#build-safety) before Cargo.
+Server paths and commands start in `conn/apps/server/`. Scanner, recipe, provider proof and Swamp commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Conn build safety](../../../conn/AGENTS.md#build-safety) before Cargo.
 
 ## Choose the mode
 
@@ -54,7 +54,7 @@ Read only the guide for the affected input. The guides own the exact commands; d
 | New model | vendor documentation | `approved.models.<provider>.<family>`, with its price in `approved.model-prices.<id>` | per affected CLI: listing, launch by exact ID, effort levels, full turn | [New models](references/models.md) |
 | AI Router | GitHub release asset `CLIProxyAPI_<version>_linux_amd64.tar.gz`, SHA-256 in `checksums.txt` | `approved.ai-router` | control-versus-candidate router check | [AI Router](references/ai-router.md) |
 
-After any change to a CLI pin in `core.yaml`, also run the [managed CLI Swamp check](references/managed-cli.md).
+After any change to a CLI pin in `core.yaml`, also run the [managed CLI check](references/managed-cli.md).
 
 **Two digest families.** npm and Antigravity feeds publish SHA-512. `core.yaml` pins the SHA-256 of the same file. Never compare one algorithm with the other. Verify each digest against its own source and record both in the pull request. The scanner enforces this per source (`feeds.rs`).
 
@@ -67,7 +67,7 @@ After any change to a CLI pin in `core.yaml`, also run the [managed CLI Swamp ch
 - Start with the affected native replay. Keep existing fixtures, supported versions and capability assertions. Never weaken a check or accept a regression because a candidate fails.
 - Run isolated proofs on a dedicated Linux feature Instance. Verify source, platform and publisher integrity for control and candidate before you run either. If verification or isolation is unavailable, report the gap and stop at source review or replay for that item.
 - Use one Station build, identical synthetic loopback services, fresh disposable state, HOME, project and thread, dummy credentials and no external egress. Select the enabled `providerInstances[id]` entry and target it explicitly. Run a real turn, not only a handshake. Trace it to the child PID, resolved executable or module path, version and digest. Reject mismatches. Stop only processes you started and remove only your own files.
-- **Label evidence precisely:** source review, native replay, stub conformance, isolated synthetic package proof, isolated stand-in router check, local Swamp recipe check, and unproven live behavior (credentials, real APIs, model quality). A handshake alone does not prove turn completion.
+- **Label evidence precisely:** source review, native replay, stub conformance, isolated synthetic package proof, isolated stand-in router check, isolated managed CLI check, and unproven live behavior (credentials, real APIs, model quality). A handshake alone does not prove turn completion.
 - **Separate setup gaps from findings.** Exit `2`, missing fixtures, missing prerequisites and retired upstream adapters are setup or coverage gaps. A red comparison on a real launch, route or protocol change is a finding.
 
 ### Diagnose
@@ -92,7 +92,7 @@ Change only what passed. Each change keeps its URL and digest together.
 
 | Item | Edit |
 | --- | --- |
-| CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256. The version is also named in the `shipped_clis_require_exact_pairs` test (`crates/core-yaml/src/provider.rs`) and, for Claude Code and Codex, in the Swamp cases the [managed CLI check](references/managed-cli.md) lists |
+| CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256. The version is also named in the `shipped_clis_require_exact_pairs` test (`crates/core-yaml/src/provider.rs`) and, for Claude Code and Codex, in the Swamp cases `swamp/proof/ai-router/setup.cases.yaml` and `swamp/proof/instance/create.cases.yaml`. The [managed CLI check](references/managed-cli.md) reads only `core.yaml`, so it does not catch an old version in those cases |
 | Agent SDK | `helpers/sdk-host/package.json` and the exact module's `version`, `resolved` and `integrity` in its `package-lock.json` |
 | AI Router | `approved.ai-router`: `version`, `url` and `sha256` together |
 | Model | the line `approved.models.<provider>.<family>` and the model's list price in `approved.model-prices.<id>`. An update with only a new model changes just those, unless a check found something to repair |

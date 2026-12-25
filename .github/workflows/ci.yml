@@ -77,6 +77,7 @@ jobs:
       conn_ios: ${{ steps.plan.outputs.conn_ios }}
       conn_ios_rust: ${{ steps.plan.outputs.conn_ios_rust }}
       static_php: ${{ steps.plan.outputs.static_php }}
+      provider_proofs: ${{ steps.plan.outputs.provider_proofs }}
       conn_release_tools: ${{ steps.plan.outputs.conn_release_tools }}
       gateway_inventory: ${{ steps.plan.outputs.gateway_inventory }}
       tooling_checks: ${{ steps.plan.outputs.tooling_checks }}
@@ -863,19 +864,26 @@ jobs:
         if: needs.plan.outputs.conn_release_tools == 'true'
         working-directory: conn/apps/server
         run: node --test tools/release/*.test.mjs
+      - name: Ensure PyYAML is available for the provider checks and the Gateway inventory
+        if: needs.plan.outputs.provider_proofs == 'true' || needs.plan.outputs.gateway_inventory == 'true'
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+      # The offline tests of the isolated provider package checks. The checks themselves need vendor archives
+      # and run by hand (.agents/skills/audit-ai-cli-providers).
+      - name: Provider package check tests
+        if: needs.plan.outputs.provider_proofs == 'true'
+        run: |
+          python3 -m unittest discover -s tools/provider-proofs/ai-router-release
+          python3 -m unittest discover -s tools/provider-proofs/managed-cli
       # The static Gateway inventory, without a build: every Gateway call in Conn's and Orbit's clients
       # (Rust, Swift, TypeScript, scripts, panel manifests) is a documented operation or an evidence-backed
       # gap; every documented operation is registered in source, defined once and proved by Swamp; and
       # every test and source anchor the API gate scripts run by name still exists (gate_names.py; its
       # tests run in the plan job with the rest of tools/ci-plan). The join of the real router's
       # catalogue and the negative proofs run in conn-checks.yml's API job.
-      - name: Ensure PyYAML is available for the Gateway inventory
-        if: needs.plan.outputs.gateway_inventory == 'true'
-        run: |
-          if ! python3 -c 'import yaml' 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends python3-yaml
-          fi
       - name: Gateway inventory, callers and gate test names (static)
         if: needs.plan.outputs.gateway_inventory == 'true'
         run: |

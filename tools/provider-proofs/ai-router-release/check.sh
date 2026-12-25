@@ -14,7 +14,7 @@ repo=$(cd -- "${BASH_SOURCE[0]%/*}/../../.." && pwd -P)
 usage() {
   cat <<'USAGE'
 Usage:
-  swamp/proof/ai-router-release/check.sh --control-archive FILE \
+  tools/provider-proofs/ai-router-release/check.sh --control-archive FILE \
     [--candidate-version VERSION --candidate-sha256 HEX --candidate-archive FILE] \
     [--model PROVIDER=MODEL_ID[:LEVEL,LEVEL...]]...
 
@@ -76,7 +76,7 @@ if (( given )); then
 fi
 
 cd "$repo"
-control=$(/usr/bin/python3 -I swamp/proof/ai-router-release/check.py print-control crates/core-yaml/core.yaml) || exit 2
+control=$(/usr/bin/python3 -I tools/provider-proofs/ai-router-release/check.py print-control crates/core-yaml/core.yaml) || exit 2
 IFS=$'\t' read -r control_version control_sha _ <<< "$control"
 [[ ${opt[candidate-version]:-} != "$control_version" ]] ||
   { echo "The candidate is the approved version; leave it out to check models on it" >&2; exit 2; }
@@ -85,7 +85,7 @@ stage=$(/usr/bin/mktemp -d /tmp/orbit-ai-router-release.XXXXXXXX)
 trap '/usr/bin/rm -rf -- "$stage"' EXIT
 input="$stage/input"
 /usr/bin/mkdir -p "$input/archives"
-/usr/bin/cp --parents --no-dereference crates/core-yaml/core.yaml swamp/proof/ai-router-release/check.py "$input" ||
+/usr/bin/cp --parents --no-dereference crates/core-yaml/core.yaml tools/provider-proofs/ai-router-release/check.py "$input" ||
   { echo "CHECK ERROR stage=stage-inputs reason=copy-failed" >&2; exit 2; }
 
 for side in "${sides[@]}"; do
@@ -130,7 +130,7 @@ setup='
 inside='
   cd /tmp/work
   /bin/tar -xf - --no-same-owner
-  exec /usr/bin/python3 -I /tmp/work/swamp/proof/ai-router-release/check.py run \
+  exec /usr/bin/python3 -I /tmp/work/tools/provider-proofs/ai-router-release/check.py run \
     --core-yaml /tmp/work/crates/core-yaml/core.yaml --work /tmp/work/run \
     --control-archive /tmp/work/archives/control.tar.gz "$@" </dev/null
 '
