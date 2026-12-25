@@ -145,7 +145,6 @@ pub(crate) fn list_item(
         "snoozed": snoozed,
         "snoozedUntil": snoozed_until,
         "pinned": !shell["pinnedAt"].is_null(),
-        "blockedOnThreadWait": shell["blockedOnThreadWait"] == true,
         "pendingBackgroundTasks": background_work(&shell["pendingBackgroundTasks"]),
         "parentThreadId": shell["lineage"]["parentThreadId"],
         "relationshipToParent": shell["lineage"]["relationshipToParent"],
@@ -254,7 +253,6 @@ pub(crate) fn thread_detail_from_read(
         detail["lastWorkProgressAt"] = json!(at);
     }
     detail["pendingRequests"] = Value::Array(read.pending_requests.clone());
-    detail["blockedOnThreadWait"] = json!(read.blocked_on_thread_wait);
     detail["pendingBackgroundTasks"] = background_work(&read.pending_background_tasks);
     detail
 }
@@ -309,7 +307,6 @@ fn thread_detail_with(
         "snoozed": snoozed,
         "snoozedUntil": snoozed_until,
         "pinned": !thread["pinnedAt"].is_null(),
-        "blockedOnThreadWait": false,
         "pendingBackgroundTasks": [],
         "createdAt": thread["createdAt"],
         "updatedAt": summary.updated_at,

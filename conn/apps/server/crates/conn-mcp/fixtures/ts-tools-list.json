@@ -1785,16 +1785,6 @@
                       }
                     ]
                   },
-                  "blockedOnThreadWait": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
                   "pendingBackgroundTasks": {
                     "anyOf": [
                       {
@@ -2484,16 +2474,6 @@
                   ]
                 },
                 "pinned": {
-                  "anyOf": [
-                    {
-                      "type": "boolean"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "blockedOnThreadWait": {
                   "anyOf": [
                     {
                       "type": "boolean"

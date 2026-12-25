@@ -1195,9 +1195,8 @@ pub struct ThreadReadPage {
     pub messages: Vec<Value>,
     pub has_more: bool,
     pub has_earlier: bool,
-    /// The stored shell's `pendingBackgroundTasks` and `blockedOnThreadWait`, as a thread list reads them.
+    /// The stored shell's `pendingBackgroundTasks`, as a thread list reads them.
     pub pending_background_tasks: Value,
-    pub blocked_on_thread_wait: bool,
 }
 
 fn unsupported<T: Send + 'static, E: Send + 'static>(

@@ -356,10 +356,10 @@ pub(crate) const GOAL_SLASH_COMMAND: SlashCommand = SlashCommand {
 
 /// Whether `driver` runs native `/goal` commands. Mirrors the server's `native_goal`
 /// (`conn-engine` `commands/message.rs`), which treats `/goal` as a goal command only for
-/// Codex and Claude threads.
+/// Codex, Claude and Antigravity threads.
 #[must_use]
 pub(crate) fn goal_command_supported(driver: Option<&str>) -> bool {
-    matches!(driver, Some("codex" | "claudeAgent"))
+    matches!(driver, Some("codex" | "claudeAgent" | "antigravity"))
 }
 
 /// The `/` menu catalog: [`BUILTIN_SLASH_COMMANDS`], plus `/goal` in name order when the
@@ -812,11 +812,16 @@ mod tests {
     }
 
     #[test]
-    fn goal_shows_only_for_claude_and_codex() {
-        assert!(goal_command_supported(Some("claudeAgent")));
-        assert!(goal_command_supported(Some("codex")));
-        for driver in [Some("grok"), Some("antigravity"), Some("opencode"), None] {
-            assert!(!goal_command_supported(driver), "{driver:?} has no /goal");
+    fn goal_shows_only_for_claude_codex_and_antigravity() {
+        let offered = |driver| {
+            filter_slash_commands("goal", goal_command_supported(driver))
+                .contains(&&GOAL_SLASH_COMMAND)
+        };
+        for driver in ["claudeAgent", "codex", "antigravity"] {
+            assert!(offered(Some(driver)), "{driver} has /goal");
+        }
+        for driver in [Some("grok"), Some("opencode"), None] {
+            assert!(!offered(driver), "{driver:?} has no /goal");
         }
     }
 

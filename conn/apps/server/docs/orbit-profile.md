@@ -216,7 +216,8 @@ status and content type. The same in all but one state. Fixed on the way: the sh
 `running` where T3 shows `queued` while a message waits, and a SIGTERM ended a running turn
 where T3 continues it on the next start; and since 2026-11-15 a Codex subagent that ends after
 its turn wakes the agent with a new turn, as in T3 (before, Orbit read idle where T3 read
-active). No known difference is left.
+active). One known difference is left: the Conn Server no longer sends `blockedOnThreadWait`,
+which it only ever sent as `false`; Orbit reads a missing one as `false`.
 
 ### 1c. The agent itself, through `/mcp`
 

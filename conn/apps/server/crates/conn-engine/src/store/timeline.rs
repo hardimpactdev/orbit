@@ -844,7 +844,6 @@ impl StoreRead<'_> {
             has_more: sink.has_more,
             has_earlier: sink.has_earlier,
             pending_background_tasks: shell["pendingBackgroundTasks"].clone(),
-            blocked_on_thread_wait: shell["blockedOnThreadWait"] == true,
         }))
     }
 

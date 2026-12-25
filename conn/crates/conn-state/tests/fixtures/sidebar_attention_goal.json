@@ -317,22 +317,13 @@
       "expect": "waiting"
     },
     {
-      "name": "thread_wait",
+      "name": "legacy_thread_wait_reads_as_working",
       "thread": {
         "status": "running",
         "blockedOnThreadWait": true
       },
       "child": null,
-      "expect": "waiting"
-    },
-    {
-      "name": "thread_wait_ignored_when_not_running",
-      "thread": {
-        "status": "idle",
-        "blockedOnThreadWait": true
-      },
-      "child": null,
-      "expect": null
+      "expect": "working"
     },
     {
       "name": "working",
@@ -604,19 +595,6 @@
       },
       "child": null,
       "expect": "goal_paused"
-    },
-    {
-      "name": "goal_beats_thread_wait",
-      "thread": {
-        "status": "running",
-        "blockedOnThreadWait": true,
-        "goal": {
-          "objective": "Ship the sidebar goal badge",
-          "status": "blocked"
-        }
-      },
-      "child": null,
-      "expect": "goal_blocked"
     },
     {
       "name": "goal_beats_parked_work",

@@ -2970,8 +2970,6 @@ pub struct OrchestrationV2ThreadShell {
         with = "crate::support::double_option"
     )]
     pub activity_run_status: Option<Option<OrchestrationV2ThreadShellActivityRunStatus>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_on_thread_wait: Option<bool>,
     pub status: OrchestrationV2ShellThreadStatus,
     #[serde(
         default,

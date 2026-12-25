@@ -280,7 +280,6 @@ def build_parity_dataset(demo_app: Path, hello: Path) -> dict:
             "latestRunStopRequested": False,
             "latestRunBackgroundWake": False,
             "activeRunId": run_id if activity_run_status in ("preparing", "starting", "running") else None,
-            "blockedOnThreadWait": False,
             "activityRunStatus": activity_run_status,
             "activityRunStartedAt": created_at if activity_run_status else None,
             "status": status,
