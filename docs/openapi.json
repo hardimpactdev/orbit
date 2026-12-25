@@ -28752,7 +28752,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "$ref": "#/components/schemas/PullRequestList"
                     }
                   }
                 }
@@ -28828,7 +28828,15 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "type": "object",
+                      "required": [
+                        "entry"
+                      ],
+                      "properties": {
+                        "entry": {
+                          "$ref": "#/components/schemas/PullRequestEntry"
+                        }
+                      }
                     }
                   }
                 }
@@ -44295,6 +44303,379 @@
         },
         "description": "Top-level tasks matching the Project, mode and attention filters before lane, status and pagination.",
         "title": "TaskLaneCounts"
+      },
+      "PullRequestCheckCounts": {
+        "type": "object",
+        "required": [
+          "passed",
+          "total"
+        ],
+        "properties": {
+          "passed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Checks that ended as success, neutral or skipped."
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Every check run and commit status, whatever its state."
+          }
+        },
+        "description": "How many checks of the head commit passed, over every check run and commit status in GitHub's rollup.",
+        "title": "PullRequestCheckCounts"
+      },
+      "PullRequestTask": {
+        "type": "object",
+        "required": [
+          "id",
+          "number",
+          "projectCode"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Task ID, the key in routes."
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task's permanent number within its Project."
+          },
+          "projectCode": {
+            "type": "string",
+            "description": "The Project's current short code. With `number` it makes the short ID, such as `ORB-12`."
+          },
+          "tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The tokens the task card shows. Left out when nothing was recorded."
+          }
+        },
+        "description": "The Orbit task that published a pull request, also after it ended or was archived. When several did, the one with the highest ID.",
+        "title": "PullRequestTask"
+      },
+      "PullRequestEntry": {
+        "type": "object",
+        "required": [
+          "projectId",
+          "projectSlug",
+          "projectTitle",
+          "projectCode",
+          "repositoryId",
+          "host",
+          "repository",
+          "number",
+          "title",
+          "url",
+          "state",
+          "isDraft",
+          "headBranch",
+          "headSha",
+          "baseBranch",
+          "labels",
+          "requestedReviewers",
+          "requestedTeams",
+          "additions",
+          "deletions",
+          "changedFiles",
+          "commentCount",
+          "viewerReviewRequested",
+          "createdAt",
+          "updatedAt",
+          "syncedAt"
+        ],
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Orbit Project ID as text."
+          },
+          "projectSlug": {
+            "type": "string",
+            "description": "Project slug, used in `{project}` routes."
+          },
+          "projectTitle": {
+            "type": "string",
+            "description": "Project name."
+          },
+          "projectCode": {
+            "type": "string",
+            "description": "Project short code."
+          },
+          "repositoryId": {
+            "type": "integer",
+            "description": "GitHub's repository ID."
+          },
+          "host": {
+            "type": "string",
+            "description": "Source host, `github.com`."
+          },
+          "repository": {
+            "type": "string",
+            "description": "Repository as `owner/name`."
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pull request number."
+          },
+          "title": {
+            "type": "string",
+            "description": "Title."
+          },
+          "url": {
+            "type": "string",
+            "description": "Link on GitHub."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "open",
+              "closed",
+              "merged"
+            ],
+            "description": "Lifecycle state."
+          },
+          "isDraft": {
+            "type": "boolean",
+            "description": "Whether the pull request is a draft."
+          },
+          "headBranch": {
+            "type": "string",
+            "description": "Head branch."
+          },
+          "headSha": {
+            "type": "string",
+            "description": "Head commit."
+          },
+          "baseBranch": {
+            "type": "string",
+            "description": "Base branch."
+          },
+          "author": {
+            "type": "object",
+            "required": [
+              "login"
+            ],
+            "properties": {
+              "login": {
+                "type": "string",
+                "description": "GitHub login."
+              },
+              "name": {
+                "type": "string",
+                "description": "Display name."
+              },
+              "avatarUrl": {
+                "type": "string",
+                "description": "Avatar link."
+              },
+              "isBot": {
+                "type": "boolean",
+                "description": "Set for a bot or App account."
+              }
+            },
+            "description": "Author."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "Label name."
+                },
+                "color": {
+                  "type": "string",
+                  "description": "Six hex digits without `#`."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "Label description."
+                }
+              }
+            },
+            "description": "Labels."
+          },
+          "requestedReviewers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Logins asked to review."
+          },
+          "requestedTeams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Teams asked to review, as `org/team`."
+          },
+          "reviewDecision": {
+            "type": "string",
+            "enum": [
+              "approved",
+              "changes-requested",
+              "review-required"
+            ],
+            "description": "Review decision."
+          },
+          "checksState": {
+            "type": "string",
+            "enum": [
+              "passing",
+              "failing",
+              "pending"
+            ],
+            "description": "Check result of the head commit. Left out when it has no checks or they are unknown."
+          },
+          "checkCounts": {
+            "$ref": "#/components/schemas/PullRequestCheckCounts"
+          },
+          "task": {
+            "$ref": "#/components/schemas/PullRequestTask"
+          },
+          "mergeability": {
+            "type": "string",
+            "enum": [
+              "mergeable",
+              "conflicting",
+              "unknown"
+            ],
+            "description": "Whether GitHub can merge it."
+          },
+          "additions": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Added lines."
+          },
+          "deletions": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Deleted lines."
+          },
+          "changedFiles": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Changed files."
+          },
+          "commentCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Comments."
+          },
+          "linkedTaskIds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Reserved. Use `task`."
+          },
+          "viewerReviewRequested": {
+            "type": "boolean",
+            "description": "Whether the caller's connected GitHub user is asked to review."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation time."
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "GitHub's last update time."
+          },
+          "mergedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Merge time."
+          },
+          "closedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Close time."
+          },
+          "syncedAt": {
+            "type": "string",
+            "description": "When the Hub last read this pull request."
+          }
+        },
+        "description": "One projected pull request. An optional field is left out when its value is unknown.",
+        "title": "PullRequestEntry"
+      },
+      "PullRequestList": {
+        "type": "object",
+        "required": [
+          "entries",
+          "truncated",
+          "canWrite",
+          "sync"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PullRequestEntry"
+            },
+            "description": "Ordered by `(updatedAt DESC, repositoryId ASC, number DESC)`."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether more entries follow."
+          },
+          "nextCursor": {
+            "type": "string",
+            "description": "Opaque cursor of the next page. Left out on the last page."
+          },
+          "viewerLogin": {
+            "type": "string",
+            "description": "The caller's connected GitHub login."
+          },
+          "canWrite": {
+            "type": "boolean",
+            "description": "Whether the calling device may make personal GitHub writes."
+          },
+          "sync": {
+            "type": "object",
+            "required": [
+              "trackedProjects",
+              "syncedProjects",
+              "degraded"
+            ],
+            "properties": {
+              "trackedProjects": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Projects that read through the GitHub App."
+              },
+              "syncedProjects": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Projects with at least one completed full sync."
+              },
+              "lastSyncedAt": {
+                "type": "string",
+                "description": "The last completed full sync of any Project. A full sync runs every 10 minutes."
+              },
+              "degraded": {
+                "type": "boolean",
+                "description": "Whether a Project is rate limited or could not be verified."
+              },
+              "notice": {
+                "type": "string",
+                "description": "Why the projection is degraded."
+              }
+            },
+            "description": "Freshness of the projection."
+          }
+        },
+        "description": "A page of projected pull requests and how fresh the projection is.",
+        "title": "PullRequestList"
       }
     }
   }

@@ -21,9 +21,12 @@ pub enum Permission {
     Checks,
     /// GitHub Actions runs and jobs, for the Hub's Actions observation.
     Actions,
-    /// Pull request summaries, details, diffs, checks, and commit statuses.
+    /// Pull request summaries, activity and diffs. The check rollup hangs under a commit, and in a private repository
+    /// GitHub resolves a commit only with `contents: read`; `checks` and `statuses` then cover its entries.
     PullRequests,
-    /// Minimal pull-requests-only read fallback when checks/statuses are not granted.
+    /// [`Self::PullRequests`] with `actions: read`, which the workflow name of each check run needs.
+    PullRequestDetail,
+    /// Pull requests without their checks, where the installation grants less than [`Self::PullRequests`].
     PullRequestsMinimal,
     /// Pull request file contents expansion (`contents: read` + `pull_requests: read`).
     PullRequestContents,
@@ -37,11 +40,14 @@ impl Permission {
             Self::Contents => BTreeMap::from([("contents".to_owned(), "read".to_owned())]),
             Self::Checks => BTreeMap::from([("checks".to_owned(), "read".to_owned())]),
             Self::Actions => BTreeMap::from([("actions".to_owned(), "read".to_owned())]),
-            Self::PullRequests => BTreeMap::from([
-                ("pull_requests".to_owned(), "read".to_owned()),
-                ("checks".to_owned(), "read".to_owned()),
-                ("statuses".to_owned(), "read".to_owned()),
-            ]),
+            Self::PullRequests => ["pull_requests", "contents", "checks", "statuses"]
+                .map(|name| (name.to_owned(), "read".to_owned()))
+                .into(),
+            Self::PullRequestDetail => {
+                let mut grant = Self::PullRequests.grant();
+                grant.insert("actions".to_owned(), "read".to_owned());
+                grant
+            }
             Self::PullRequestsMinimal => {
                 BTreeMap::from([("pull_requests".to_owned(), "read".to_owned())])
             }

@@ -399,3 +399,58 @@ async fn a_task_sums_its_known_usage_and_counts_its_objectives(_app: Application
     run("UPDATE tasks SET objectives = NULL").await;
     assert_eq!(show(id).await.unwrap()["objective_counts"], Value::Null);
 }
+
+/// `pull-request:list` names the publishing task of each entry through this read.
+#[laravel::test(app = app)]
+async fn a_pull_request_names_the_task_that_published_it(_app: Application) {
+    use orbit_extension::task_pull_requests::{PullRequestRef, TaskPullRequests as _};
+
+    projects().await;
+    fake("awake").await;
+    run("UPDATE projects SET code = 'SHO' WHERE id = 1").await;
+    let mut tasks = Vec::new();
+    // #1 has two tasks, #3 is another repository's, #4 is another Project's.
+    for (project, repository, pull) in [
+        (1, "acme/shop", 1),
+        (1, "Acme/Shop", 1),
+        (1, "acme/shop", 2),
+        (1, "acme/other", 3),
+        (2, "acme/shop", 4),
+    ] {
+        let id = created(project).await;
+        publication(id, repository, pull).await;
+        tasks.push(id);
+    }
+    agent(tasks[0], "implementer", None, &[Some(usage(0))]).await;
+    agent(
+        tasks[1],
+        "implementer",
+        Some(usage(0)),
+        &[Some(usage(0)), Some(usage(0))],
+    )
+    .await;
+    agent(tasks[1], "reviewer", Some(usage(0)), &[]).await;
+    agent(tasks[2], "implementer", Some(usage(1)), &[]).await;
+    store::end(tasks[1], TaskStatus::Completed, Utc::now())
+        .await
+        .unwrap();
+    run("UPDATE tasks SET archived_at = ended_at").await;
+
+    let wanted = |pull: i64| PullRequestRef {
+        project: 1,
+        url: format!("https://github.com/acme/shop/pull/{pull}"),
+    };
+    let named = crate::merged::PullRequests
+        .published_by((1..=5).map(wanted).collect())
+        .await
+        .unwrap();
+    let first = named[0].as_ref().unwrap();
+    let card = show(tasks[1]).await.unwrap();
+    assert_eq!((first.id, first.number), (tasks[1], 2));
+    assert_eq!(first.project_code, "SHO");
+    assert_eq!(first.tokens, Some(3 * 1237));
+    assert_eq!(json!(first.tokens), card["tokens"]);
+    let second = named[1].as_ref().unwrap();
+    assert_eq!((second.id, second.tokens), (tasks[2], None));
+    assert_eq!(named[2..], [None, None, None]);
+}

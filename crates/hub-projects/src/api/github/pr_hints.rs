@@ -73,14 +73,8 @@ pub(super) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
         "check_run" | "check_suite" => {
             let action = payload.get("action").and_then(Value::as_str);
             if event == "check_run" {
+                // A green check moves the counts too, so every completed one counts.
                 if action != Some("completed") {
-                    return;
-                }
-                if payload
-                    .pointer("/check_run/conclusion")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| matches!(c, "success" | "neutral" | "skipped"))
-                {
                     return;
                 }
             } else if !matches!(action, Some("requested" | "completed")) {
@@ -124,5 +118,32 @@ pub(super) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::hint;
+    use crate::github::pull_requests::observe::PrObserver;
+
+    #[test]
+    fn every_completed_check_run_hints_its_pull_request_whatever_its_result() {
+        for (action, conclusion, expected) in [
+            ("completed", json!("success"), vec![(5, 7)]),
+            ("completed", json!("neutral"), vec![(5, 7)]),
+            ("completed", json!("skipped"), vec![(5, 7)]),
+            ("completed", json!("failure"), vec![(5, 7)]),
+            ("created", json!(null), vec![]),
+        ] {
+            let observer = PrObserver::default();
+            let body = json!({
+                "action": action, "repository": {"id": 5},
+                "check_run": {"conclusion": conclusion, "pull_requests": [{"number": 7}]}
+            });
+            hint(&observer, "check_run", body.to_string().as_bytes());
+            assert_eq!(observer.hinted_prs(), expected, "{action} {conclusion}");
+        }
     }
 }

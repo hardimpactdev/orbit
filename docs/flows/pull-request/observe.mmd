@@ -20,20 +20,37 @@ sequenceDiagram
     %%> What it does:
     %%> - runs only after HMAC verification, delivery handling, and GUID recording
     %%> - never blocks, retries, or changes the webhook reply
-    %%> - resolves non-green completed check_run, requested/completed check_suite, and status head SHAs through the head_sha index
-  else Hub startup, manual refresh, or periodic safety tick
-    T-)G: Reconcile all tracked GitHub App projects<br/>startup · POST /api/v1/pull-requests/refresh · scheduled pass
+    %%> - resolves every completed check_run whatever its result, requested/completed check_suite, and status head SHAs through the head_sha index
+    Note over G: Wait out the pull request's 5-second window<br/>all its hints become one read
+    %%> Window:
+    %%> - the first hint opens it and later hints do not extend it
+    %%> - a hint that arrives after the read started opens the next one, so the last event is never lost
+  else Hub startup or 10-minute safety tick
+    T-)G: Reconcile all tracked GitHub App projects<br/>hints never delay or restart the tick
+  else manual refresh or a personal GitHub write
+    T-)G: Reconcile all projects, one project, or one PR at once<br/>POST /api/v1/pull-requests/refresh
   end
-  Note over G: Coalesce per repository<br/>dirty PR numbers · dirty SHAs · full flag
-  G->>GH: Reuse or mint repository-scoped ReadCache token<br/>pull_requests:read · checks:read · statuses:read
-  alt authorization lost (401 · 403 · 404 without rate limit)
+  opt project paused by a rate limit
+    Note over G: Hold the project's safety sync and hinted reads<br/>until the retry time, then run them
+  end
+  G->>GH: Reuse or mint a read-only token for one repository<br/>pull_requests · contents · checks · statuses
+  %%> Permissions:
+  %%> - the check rollup hangs under a commit, and GitHub resolves a commit of a private repository only with `contents: read`
+  %%> - the detail view adds `actions: read` for the workflow name of each check run
+  %%> - an installation that did not accept one of them gets the next narrower token; its checks are then missing, not empty
+  alt authorization lost (401 · 403 without rate limit · not installed)
     GH--xG: Installation or repository access denied
     G->>D: Mark source unknown & purge revoked projections
   else rate limited (403 · 429)
     GH--xG: Rate limit or Retry-After
     G->>D: Mark source rate_limited until reset<br/>existing projection kept as stale
+    Note over G: Pause the project & hold its unfinished work<br/>first page, closed page, and hinted reads alike
   else authorized
     G->>GH: Viewer-free GraphQL read<br/>OrbitInstallationPrSummary · OrbitInstallationPrListPage
-    GH-->>G: Authoritative PR summaries & check rollups
-    G->>D: Upsert changed rows & publish opaque pull_request.invalidated<br/>only when row_hash changed
+    GH-->>G: Authoritative PR summaries, check rollups & counts by state
+    %%> Checks:
+    %%> - `passed` counts success, neutral and skipped; `total` counts every check run and commit status
+    %%> - an empty rollup means no checks and clears the stored ones
+    %%> - a rollup missing from a partial answer keeps the stored state and counts of the same head commit, and clears them for a new one; it never purges
+    G->>D: Upsert rows & publish one opaque pull_request.invalidated per pass<br/>only when a stored value changed, a count alone included
   end

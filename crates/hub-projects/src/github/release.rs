@@ -1011,6 +1011,7 @@ mod tests {
         let make_answer = |status: StatusCode, body: serde_json::Value| super::super::Answer {
             status,
             headers: Default::default(),
+            rate_limit: None,
             body: serde_json::to_vec(&body).unwrap(),
         };
         let not_found = make_answer(

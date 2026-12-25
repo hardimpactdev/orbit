@@ -37,6 +37,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 orbit-hub-test-support = { path = "../hub-test-support" }
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 test-fixtures = []

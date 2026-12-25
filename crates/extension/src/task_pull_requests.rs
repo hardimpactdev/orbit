@@ -1,5 +1,5 @@
-//! The Tasks extension's own reaction to its pull requests (`task/publish-and-merge`), reached from every verified
-//! GitHub delivery.
+//! The Tasks extension's side of its pull requests: its reaction to every verified GitHub delivery
+//! (`task/publish-and-merge`), and which task published a pull request (`pull-request/list`).
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
@@ -7,7 +7,29 @@ use orbit_proto::instance_check::Commit;
 
 use crate::HostResult;
 
-/// Pull request events the Tasks extension owns.
+/// A pull request to find the publishing task of.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PullRequestRef {
+    /// The Project it is listed under.
+    pub project: i64,
+    /// Its GitHub link, which names the repository and the number.
+    pub url: String,
+}
+
+/// The task that published a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishingTask {
+    /// Task ID.
+    pub id: i64,
+    /// The task's permanent number within its Project.
+    pub number: i64,
+    /// The Project's current short code.
+    pub project_code: String,
+    /// The tokens its card shows; `None` when nothing was recorded.
+    pub tokens: Option<u64>,
+}
+
+/// What the Tasks extension knows and does about pull requests.
 pub trait TaskPullRequests: Send + Sync + 'static {
     /// Pull request `number` in Project `project`'s repository closed as merged into `base` (the delivery's base
     /// branch, when it names one) at `merged_at`, with `head` as its merged head when known. The open task that
@@ -39,4 +61,11 @@ pub trait TaskPullRequests: Send + Sync + 'static {
     /// then shows the pull request reopened (nothing changes) or merged (the merge is recorded instead), or an end already
     /// waits for its safety wake. Answers how many tasks it matched; a standalone pull request matches none.
     fn closed_unmerged(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<usize>>;
+
+    /// The task that published each of `pulls`, in their order, in one query for all of them. An ended or archived task
+    /// counts too; of several, the highest task ID. All `None` with the extension off.
+    fn published_by(
+        &self,
+        pulls: Vec<PullRequestRef>,
+    ) -> BoxFuture<'_, HostResult<Vec<Option<PublishingTask>>>>;
 }

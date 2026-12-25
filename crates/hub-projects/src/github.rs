@@ -240,6 +240,8 @@ pub(crate) struct Answer {
     status: StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
+    /// Set when the shared client recognized this answer as a primary or secondary rate limit.
+    rate_limit: Option<orbit_github_api::RateLimit>,
 }
 
 impl Answer {
@@ -253,6 +255,10 @@ impl Answer {
 
     pub(crate) fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+
+    pub(crate) fn rate_limit(&self) -> Option<orbit_github_api::RateLimit> {
+        self.rate_limit
     }
 
     pub(crate) fn json<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
@@ -288,6 +294,7 @@ pub(super) async fn send_bounded(request: PendingRequest, limit: usize) -> Resul
     Ok(Answer {
         status: response.status(),
         headers: response.headers().clone(),
+        rate_limit: response.rate_limit(),
         body: response.into_body(),
     })
 }
@@ -306,6 +313,7 @@ pub(super) async fn send_checked(
     Ok(Answer {
         status: response.status(),
         headers: response.headers().clone(),
+        rate_limit: response.rate_limit(),
         body: response.into_body(),
     })
 }

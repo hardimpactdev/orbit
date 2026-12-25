@@ -4,7 +4,8 @@ use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
 use laravel::http::client::{self, FakeResponse, Request};
-use orbit_github_pr::wire::PullRequestState;
+use orbit_github_pr::normalize::HeadChecks;
+use orbit_github_pr::wire::{PullRequestCheckCounts, PullRequestState};
 use serde_json::{Value, json};
 
 use crate::api::tests::{call, state};
@@ -71,7 +72,13 @@ fn sample_pr(
         requested_reviewers: Vec::new(),
         requested_teams: Vec::new(),
         review_decision: Some("approved".to_owned()),
-        checks_state: Some("passing".to_owned()),
+        checks: HeadChecks::Known {
+            state: Some("passing".to_owned()),
+            counts: Some(PullRequestCheckCounts {
+                passed: 3,
+                total: 3,
+            }),
+        },
         mergeability: Some("mergeable".to_owned()),
         additions: 12,
         deletions: 3,
@@ -174,6 +181,8 @@ async fn list_filters_paginates_and_deduplicates_unchanged_upserts(app: Applicat
     assert_eq!(entries2[0]["number"], 10);
     assert_eq!(body2["data"]["truncated"], false);
 
+    assert_eq!(entries2[0]["checkCounts"], json!({"passed": 3, "total": 3}));
+
     // Merged filter returns #9
     let (status, merged) = call(&s, Method::GET, "/api/v1/pull-requests?state=merged", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -184,6 +193,42 @@ async fn list_filters_paginates_and_deduplicates_unchanged_upserts(app: Applicat
     let (status, err) = call(&s, Method::GET, "/api/v1/pull-requests?state=bogus", None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(err["error"]["code"], "validation.failed");
+}
+
+/// The columns a row had before check counts existed. Without the Tasks extension no entry names a task.
+#[laravel::test(app = crate::app::testing)]
+async fn a_row_stored_before_check_counts_still_lists(app: Application) {
+    let s = state(&app).await;
+    let project = seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+    for (statement, id) in [
+        (
+            "INSERT INTO pr_sources (project_id, installation_id, repository_id, repository, state, updated_at)
+             VALUES (?1, 100, 500, 'hardimpactdev/orbit', 'current', '2026-12-17 10:00:00+00:00')",
+            project.id,
+        ),
+        (
+            "INSERT INTO pull_requests (project_id, repository_id, number, repository, title, url, state, head_branch,
+                                        head_sha, base_branch, checks_state, created_at, updated_at, synced_at, row_hash)
+             VALUES (?1, 500, 7, 'hardimpactdev/orbit', 'Old', 'https://github.com/hardimpactdev/orbit/pull/7', 'open',
+                     'old', 'abc', 'main', 'passing', 't', 't', 't', 'h')",
+            project.id,
+        ),
+    ] {
+        crate::db::sql(statement)
+            .unwrap()
+            .bind(id)
+            .statement()
+            .await
+            .unwrap();
+    }
+    let (status, body) = call(&s, Method::GET, "/api/v1/pull-requests", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = body["data"]["entries"][0].as_object().unwrap();
+    assert_eq!(
+        (&entry["number"], &entry["checksState"]),
+        (&json!(7), &json!("passing"))
+    );
+    assert!(!entry.contains_key("checkCounts") && !entry.contains_key("task"));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -236,6 +281,16 @@ async fn uninstall_purge_and_head_sha_resolution_work(app: Application) {
     );
 }
 
+/// GitHub's mint answer: a token with exactly the permissions the request asked for.
+fn minted(req: &Request, token: &str) -> FakeResponse {
+    let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
+    FakeResponse::default().status(201).json(json!({
+        "token": token,
+        "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+        "permissions": body["permissions"],
+    }))
+}
+
 /// GitHub answering installation, token, GraphQL and diff reads for `hardimpactdev/orbit#383`,
 /// whose head is `SHA_A` and base is `SHA_B`.
 fn mock_github_pr_383() -> impl Sized {
@@ -246,17 +301,7 @@ fn mock_github_pr_383() -> impl Sized {
         )
         .with(
             "api.github.com/app/installations/42/access_tokens",
-            FakeResponse::default()
-                .status(201)
-                .json(json!({
-                    "token": "ghs_test_token",
-                    "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
-                    "permissions": {
-                        "pull_requests": "read",
-                        "checks": "read",
-                        "statuses": "read"
-                    }
-                })),
+            |req: &Request| minted(req, "ghs_test_token"),
         )
         .with(
             "api.github.com/graphql",
@@ -583,12 +628,12 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
 
 /// Minimal in-memory `tracing::Subscriber` that captures formatted event fields for leakage tests.
 #[derive(Clone, Default)]
-struct CaptureLogs {
+pub(crate) struct CaptureLogs {
     lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl CaptureLogs {
-    fn snapshot(&self) -> String {
+    pub(crate) fn snapshot(&self) -> String {
         self.lines.lock().expect("capture logs lock").join("\n")
     }
 }
@@ -697,15 +742,7 @@ async fn graphql_errors_redact_credentials_in_logs_and_502_responses(app: Applic
         )
         .with(
             "api.github.com/app/installations/42/access_tokens",
-            FakeResponse::default().status(201).json(json!({
-                "token": leaked_ghs,
-                "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
-                "permissions": {
-                    "pull_requests": "read",
-                    "checks": "read",
-                    "statuses": "read"
-                }
-            })),
+            move |req: &Request| minted(req, leaked_ghs),
         )
         .with("api.github.com/graphql", move |req: &Request| {
             let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
@@ -802,15 +839,7 @@ async fn graphql_resolver_errors_distinguish_502_404_and_usable_partial_data(app
         )
         .with(
             "api.github.com/app/installations/42/access_tokens",
-            FakeResponse::default().status(201).json(json!({
-                "token": "ghs_test_token_1234567890abcdef",
-                "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
-                "permissions": {
-                    "pull_requests": "read",
-                    "checks": "read",
-                    "statuses": "read"
-                }
-            })),
+            |req: &Request| minted(req, "ghs_test_token_1234567890abcdef"),
         )
         .with("api.github.com/graphql", |req: &Request| {
             let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
