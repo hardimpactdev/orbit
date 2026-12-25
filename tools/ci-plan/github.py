@@ -844,7 +844,7 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
     """ci.yml's own run for the push of `sha` to main: its latest run and attempt must pass
     Checks verdict (every selected check job succeeded or was proved). Returns as soon as Checks
     verdict succeeds without waiting on unrelated downstream release/signing builds (such as
-    Commander unsigned), and fails closed if Checks verdict fails/skips or the run concludes
+    Conn unsigned), and fails closed if Checks verdict fails/skips or the run concludes
     non-success without a passing Checks verdict."""
     sleep, now = sleep or time.sleep, now or time.time
     workflow = WORKFLOW.rsplit("/", 1)[1]

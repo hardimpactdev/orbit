@@ -312,6 +312,18 @@ pub async fn run_prune_with_config(
     // even if S3 storage is not yet configured — strictly scoped to `options.artifact_keys` (when
     // specified) and excluding any artifact key whose ledger query failed.
     if let Some(local_root) = options.local_storage_root {
+        // A retained directory belongs to both keys of a renamed product, so a ledger that failed for
+        // one of them blocks the other as well.
+        for keys in [
+            ArtifactKey::macos_conn_keys(),
+            ArtifactKey::macos_conn_server_keys(),
+            ArtifactKey::macos_agent_keys(),
+        ] {
+            let keys = keys.map(|key| key.as_str());
+            if keys.iter().any(|key| failed_artifact_keys.contains(key)) {
+                failed_artifact_keys.extend(keys);
+            }
+        }
         let allowed_artifact_keys: Option<BTreeSet<String>> = match &options.artifact_keys {
             Some(requested) => Some(
                 requested
@@ -837,16 +849,11 @@ fn delivery_app_id_artifact_keys(
         .get(app_id)
         .cloned()
         .unwrap_or_default();
-    let fallback = match app_id {
-        "commander" | "conn" => Some(ArtifactKey::macos_commander()),
-        "station" | "conn-server" => Some(ArtifactKey::macos_station()),
-        "orbit" => Some(ArtifactKey::macos_orbit()),
-        "remote-control" => Some(ArtifactKey::macos_remote_control()),
-        "technician" | "agent" => Some(ArtifactKey::macos_technician()),
-        other => ArtifactKey::macos(other).ok(),
-    };
-    if let Some(key) = fallback {
-        keys.insert(key);
+    match app_id {
+        "commander" | "conn" => keys.extend(ArtifactKey::macos_conn_keys()),
+        "station" | "conn-server" => keys.extend(ArtifactKey::macos_conn_server_keys()),
+        "technician" | "agent" => keys.extend(ArtifactKey::macos_agent_keys()),
+        other => keys.extend(ArtifactKey::macos(other).ok()),
     }
     keys
 }

@@ -113,8 +113,8 @@ fn builtin_display_name(app: ApprovedMacApp) -> &'static str {
 
 fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
     match app {
-        ApprovedMacApp::Commander => ArtifactKey::macos_commander(),
-        ApprovedMacApp::Station => ArtifactKey::macos_station(),
+        ApprovedMacApp::Commander => ArtifactKey::macos_conn(),
+        ApprovedMacApp::Station => ArtifactKey::macos_conn_server(),
         ApprovedMacApp::Orbit => ArtifactKey::macos_orbit(),
         ApprovedMacApp::RemoteControl => ArtifactKey::macos_remote_control(),
     }
@@ -246,6 +246,23 @@ impl ManagedAppSpec {
             has_delivery_config: true,
             restart_if_running: app == ApprovedMacApp::Station,
         }
+    }
+
+    /// The keys a delivered publication can sit under, in the order they are read. A renamed built-in
+    /// app has two: its older key serves until the current one has a publication, also when a
+    /// configured pipeline still names the older one.
+    fn publication_keys(&self) -> Vec<ArtifactKey> {
+        if self.builtin.is_some() {
+            for keys in [
+                ArtifactKey::macos_conn_keys(),
+                ArtifactKey::macos_conn_server_keys(),
+            ] {
+                if keys.contains(&self.artifact_key) {
+                    return keys.into();
+                }
+            }
+        }
+        vec![self.artifact_key.clone()]
     }
 
     fn is_remote_control(&self) -> bool {
@@ -705,11 +722,10 @@ pub(crate) async fn reconcile_with_options(
     let mut shifted_artifact_keys: Vec<ArtifactKey> = Vec::new();
 
     for spec in &managed_apps {
-        let artifact_key = spec.artifact_key.clone();
         let mut app_report = AppReconcileReport::default();
 
-        let latest = match target_publication(spec).await {
-            Ok(Some(latest)) => latest,
+        let (artifact_key, latest) = match target_publication(spec).await {
+            Ok(Some(found)) => found,
             Ok(None) => {
                 report.merge_spec(spec, app_report);
                 continue;
@@ -860,7 +876,7 @@ pub(crate) async fn reconcile_with_options(
         }
 
         if pins_shifted {
-            shifted_artifact_keys.push(artifact_key);
+            shifted_artifact_keys.extend(spec.publication_keys());
         }
         report.merge_spec(spec, app_report);
     }
@@ -892,15 +908,19 @@ pub(crate) async fn reconcile_with_options(
     report
 }
 
-/// The latest active publication `spec` delivers.
-async fn target_publication(spec: &ManagedAppSpec) -> Result<Option<PublicationRecord>, String> {
-    Ok(
-        storage_config::list_active_publications(&spec.artifact_key.as_str())
+/// The latest active publication `spec` delivers, with the key it was published under.
+async fn target_publication(
+    spec: &ManagedAppSpec,
+) -> Result<Option<(ArtifactKey, PublicationRecord)>, String> {
+    for key in spec.publication_keys() {
+        let latest = storage_config::latest_active_publication(&key.as_str())
             .await
-            .map_err(|err| format!("list active {} publications: {err}", spec.target_id))?
-            .into_iter()
-            .next(),
-    )
+            .map_err(|err| format!("read latest active {} publication: {err}", spec.target_id))?;
+        if let Some(latest) = latest {
+            return Ok(Some((key, latest)));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone)]

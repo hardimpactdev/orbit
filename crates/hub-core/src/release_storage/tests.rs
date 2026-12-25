@@ -2933,36 +2933,190 @@ async fn station_prune(standalone: bool, key: ArtifactKey) {
 }
 
 #[tokio::test]
-async fn pruner_scopes_harmonized_delivery_pins_to_the_same_storage_keys() {
+async fn pruner_scopes_delivery_pins_to_both_storage_keys_of_a_renamed_product() {
     let app = test_app_in_memory();
     app.scope(async || {
         let now = Utc::now();
         db::insert_node("workstation-mac-3", "10.44.0.12", &[], now)
             .await
             .unwrap();
-        let installed = commit_sha(0x22);
-        let apps = [
-            ("conn", "macos/commander"),
-            ("agent", "macos/technician"),
-            ("conn-server", "macos/station"),
-        ];
-        for (app, _) in apps {
+        for (idx, (app, keys)) in (0x22u8..).zip([
+            ("conn", ["macos/conn", "macos/commander"]),
+            ("agent", ["macos/agent", "macos/technician"]),
+            ("station", ["macos/conn-server", "macos/station"]),
+        ]) {
+            let installed = commit_sha(idx);
             let tool = db::tools::ensure_orbit_app_enrolled("workstation-mac-3", app, None, now)
                 .await
                 .unwrap();
             db::tools::mark_orbit_app_installed(tool.id, &installed, None, false, now)
                 .await
                 .unwrap();
+            let pins = super::prune::collect_protected_pins(&PruneOptions::default())
+                .await
+                .unwrap();
+            for key in keys {
+                assert_eq!(
+                    pins.scoped_revisions[key],
+                    BTreeSet::from([installed.clone()]),
+                    "{app} {key}"
+                );
+            }
         }
-        let pins = super::prune::collect_protected_pins(&PruneOptions::default())
+    })
+    .await;
+}
+
+/// The first releases under `macos/conn` must not cost the revisions a Mac still runs or can roll back
+/// to, which sit under `macos/commander`, in S3 or on Hub disk.
+#[tokio::test]
+async fn pruning_across_a_renamed_key_keeps_live_and_rollback_revisions() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("macos-signing-retained");
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b.create(&root).expect("create root");
+
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 1
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+            let dest = mock.destination();
+            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+            let base = Utc
+                .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+                .single()
+                .expect("base");
+
+            // Older key: r1 stale, r2 rollback, r3 installed, r4 newest. Current key: r5, then r6.
+            let older = ArtifactKey::macos_commander();
+            let current = ArtifactKey::macos_conn();
+            let mut releases = Vec::new();
+            for idx in 1u8..=6 {
+                let key = if idx <= 4 { &older } else { &current };
+                let sha = commit_sha(0x70 + idx);
+                let bytes = format!("PK\x03\x04conn-{idx}").into_bytes();
+                let path = tmp.path().join(format!("{idx}.zip"));
+                std::fs::write(&path, &bytes).expect("write");
+                let at = base + TimeDelta::minutes(i64::from(idx));
+                mock.state.lock().expect("state").fixed_last_modified = Some(at);
+                let request = PublishRequest {
+                    artifact_key: key.clone(),
+                    revision: &sha,
+                    archive_filename: "conn.zip",
+                    archive_path: &path,
+                    expected_sha256: &sha256_hex(&bytes),
+                    expected_bytes: bytes.len() as u64,
+                    signing_operation_id: None,
+                    metadata: json!({}),
+                };
+                publish_artifact_with_options(&s3, &request, 64 * 1024, at)
+                    .await
+                    .expect("publish");
+                let op =
+                    Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0700 + u128::from(idx));
+                write_app_retained_dir(
+                    &root,
+                    op,
+                    "commander",
+                    "dev.hardimpact.conn",
+                    &sha,
+                    &bytes,
+                    idx,
+                );
+                releases.push((key.clone(), sha, root.join(op.to_string())));
+            }
+
+            db::insert_node("workstation-mac-4", "10.44.0.12", &[], base)
+                .await
+                .unwrap();
+            let tool =
+                db::tools::ensure_orbit_app_enrolled("workstation-mac-4", "commander", None, base)
+                    .await
+                    .unwrap();
+            for idx in [1, 2] {
+                db::tools::mark_orbit_app_installed(tool.id, &releases[idx].1, None, false, base)
+                    .await
+                    .unwrap();
+            }
+
+            let in_s3 = |idx: usize| {
+                let (key, sha, _) = &releases[idx];
+                let prefix = format!("{key}/{sha}/");
+                let state = mock.state.lock().expect("state");
+                state.objects.keys().any(|name| name.starts_with(&prefix))
+            };
+            let local = || -> Vec<bool> { releases.iter().map(|(.., dir)| dir.exists()).collect() };
+            let options = PruneOptions {
+                local_storage_root: Some(&root),
+                now: Utc::now() + TimeDelta::hours(1),
+                ..PruneOptions::default()
+            };
+
+            // A ledger that cannot be read for the older key keeps every retained directory of the
+            // product, though the current key reads fine.
+            db::sql(
+                "UPDATE release_publications SET published_at = 'corrupt' WHERE artifact_key = ?1",
+            )
+            .unwrap()
+            .bind(older.as_str())
+            .update()
             .await
             .unwrap();
-        for (_, key) in apps {
-            assert_eq!(
-                pins.scoped_revisions[key],
-                BTreeSet::from([installed.clone()])
-            );
-        }
+            let blocked = run_prune(Some(&mock.client), &options).await;
+            assert!(!blocked.errors.is_empty(), "{blocked:?}");
+            assert_eq!(local(), [true; 6]);
+            for (idx, (_, sha, _)) in releases.iter().enumerate() {
+                let at = base + TimeDelta::minutes(i64::try_from(idx).unwrap() + 1);
+                db::sql("UPDATE release_publications SET published_at = ?1 WHERE revision = ?2")
+                    .unwrap()
+                    .bind(db::ts(at))
+                    .bind(sha.as_str())
+                    .update()
+                    .await
+                    .unwrap();
+            }
+
+            // What a signing of r6 runs: only the current key is named, yet disk is shared.
+            let signed = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![current.clone()]),
+                    newly_published: Some((current.clone(), releases[5].1.clone())),
+                    ..options.clone()
+                },
+            )
+            .await;
+            assert!(signed.errors.is_empty(), "{:?}", signed.errors);
+            assert_eq!(local(), [false, true, true, false, false, true]);
+
+            // A full prune drops only the stale revision of the older key.
+            let full = run_prune(Some(&mock.client), &options).await;
+            assert!(full.errors.is_empty(), "{:?}", full.errors);
+            let kept: Vec<bool> = (0..6).map(in_s3).collect();
+            assert_eq!(kept, [false, true, true, true, false, true]);
+            assert_eq!(local(), [false, true, true, false, false, true]);
+        })
+        .await;
     })
     .await;
 }
@@ -2971,8 +3125,24 @@ async fn pruner_scopes_harmonized_delivery_pins_to_the_same_storage_keys() {
 fn generic_artifact_key_validates_slugs_refuses_hub_backups_and_preserves_s3_prefixes() {
     let sha = commit_sha(0x42);
 
-    // Byte-identical S3 prefixes for all legacy built-in keys + arbitrary custom `macos/acme-app`.
+    // Byte-identical S3 prefixes for all built-in keys, current and older, + arbitrary custom
+    // `macos/acme-app`.
     let expected = [
+        (
+            ArtifactKey::macos_conn(),
+            "macos/conn",
+            format!("macos/conn/{sha}/"),
+        ),
+        (
+            ArtifactKey::macos_conn_server(),
+            "macos/conn-server",
+            format!("macos/conn-server/{sha}/"),
+        ),
+        (
+            ArtifactKey::macos_agent(),
+            "macos/agent",
+            format!("macos/agent/{sha}/"),
+        ),
         (
             ArtifactKey::macos_commander(),
             "macos/commander",

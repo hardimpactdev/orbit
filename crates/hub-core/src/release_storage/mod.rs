@@ -2,9 +2,14 @@
 //! max-`N` retention pruning (S3 + Hub local retained signing disk).
 //!
 //! ## Immutable Key Layout
-//! - `macos/commander/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
-//! - `macos/station/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
-//! - `macos/technician/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `macos/conn/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `macos/conn-server/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `macos/agent/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `macos/{commander,station,technician}/<commit_40hex>/<filename>`: releases of the same three
+//!   products published before those keys. Read, presigned, protected and pruned; Orbit's own signing
+//!   never writes them.
+//! - `macos/orbit/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `macos/remote-control/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/chromium/<cef_version>/<platform>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `linux/conn-server/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `linux/station/<commit_40hex>/<filename>`: Linux Conn Server releases mirrored before
@@ -142,7 +147,55 @@ impl ArtifactKey {
         Self::new(ArtifactNamespace::Static, slug)
     }
 
-    /// Built-in helper constructor for `macos/commander`.
+    /// Built-in helper constructor for `macos/conn`, where new Conn for Mac releases go.
+    #[must_use]
+    pub fn macos_conn() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "conn".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `macos/conn-server`, where new macOS Conn Server releases go.
+    #[must_use]
+    pub fn macos_conn_server() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "conn-server".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `macos/agent`, where new macOS Orbit Agent releases go.
+    #[must_use]
+    pub fn macos_agent() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "agent".to_owned(),
+        }
+    }
+
+    /// Every key that can hold a Conn for Mac macOS release: [`Self::macos_conn`], then the older
+    /// [`Self::macos_commander`].
+    #[must_use]
+    pub fn macos_conn_keys() -> [Self; 2] {
+        [Self::macos_conn(), Self::macos_commander()]
+    }
+
+    /// Every key that can hold a Conn Server macOS release: [`Self::macos_conn_server`], then the older
+    /// [`Self::macos_station`].
+    #[must_use]
+    pub fn macos_conn_server_keys() -> [Self; 2] {
+        [Self::macos_conn_server(), Self::macos_station()]
+    }
+
+    /// Every key that can hold an Orbit Agent macOS release: [`Self::macos_agent`], then the older
+    /// [`Self::macos_technician`].
+    #[must_use]
+    pub fn macos_agent_keys() -> [Self; 2] {
+        [Self::macos_agent(), Self::macos_technician()]
+    }
+
+    /// Built-in helper constructor for `macos/commander`, Conn for Mac's older key.
     #[must_use]
     pub fn macos_commander() -> Self {
         Self {
@@ -151,7 +204,7 @@ impl ArtifactKey {
         }
     }
 
-    /// Built-in helper constructor for `macos/station`.
+    /// Built-in helper constructor for `macos/station`, the macOS Conn Server's older key.
     #[must_use]
     pub fn macos_station() -> Self {
         Self {
@@ -178,7 +231,7 @@ impl ArtifactKey {
         }
     }
 
-    /// Built-in helper constructor for `macos/technician`.
+    /// Built-in helper constructor for `macos/technician`, the macOS Orbit Agent's older key.
     #[must_use]
     pub fn macos_technician() -> Self {
         Self {

@@ -433,7 +433,7 @@ class WorkflowTests(unittest.TestCase):
         from test_publishing import required, simulate_ci
         out = {"selected": json.dumps(["lint", "rust", "rust-clippy"]), "releases": '["orbit-dns"]',
                "gateway_changed": False, "agent_changed": False, "dns_changed": True, "publish": True,
-               "apple_sign_technician": True}
+               "apple_sign_agent": True}
         needs = simulate_ci(out)
         self.assertEqual({job: needs[job]["result"] for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS)},
                          {"release-binaries": "success", "release-agent-darwin": "skipped", "publish": "success",
@@ -3010,9 +3010,9 @@ class WorkflowTests(unittest.TestCase):
         # Exact contract alignment with apple_signing_plan.TARGETS.
         prefix = f"{asp.CALLER_JOB_NAME} / "
         for target, (build_key, attest_key, verify_key) in (
-            (rs.STATION_DARWIN, ("build-conn-server", "attest-conn-server", "verify-conn-server")),
-            (rs.TECHNICIAN_DARWIN, (None, "attest-agent", "verify-agent")),
-            (rs.COMMANDER_MACOS, ("build-conn", "attest-conn", "verify-conn")),
+            (rs.CONN_SERVER_DARWIN, ("build-conn-server", "attest-conn-server", "verify-conn-server")),
+            (rs.AGENT_DARWIN, (None, "attest-agent", "verify-agent")),
+            (rs.CONN_MACOS, ("build-conn", "attest-conn", "verify-conn")),
             (rs.REMOTE_CONTROL, ("build-remote-control", "attest-remote-control", "verify-remote-control")),
             (rs.ORBIT_MACOS, ("build-orbit", "attest-orbit", "verify-orbit")),
             (rs.COMMANDER_IOS, ("build-ios", "attest-ios", "verify-ios")),
@@ -3050,12 +3050,12 @@ class WorkflowTests(unittest.TestCase):
         # Every job's `if:` refuses PRs, merge groups, dispatches, tags, non-main branches, and forks.
         for job_name, job in jobs.items():
             target_flag = (
-                "station" if job_name.endswith("-conn-server") else
-                "technician" if job_name.endswith("-agent") else
+                "conn_server" if job_name.endswith("-conn-server") else
+                "agent" if job_name.endswith("-agent") else
                 "remote_control" if "remote-control" in job_name else
                 "orbit" if "orbit" in job_name else
                 "ios" if job_name.endswith("-ios") else
-                "commander"
+                "conn"
             )
             good = {
                 "github.event_name": "push",
@@ -3335,17 +3335,17 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertEqual(dl["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}", job_key)
 
-        # Reusable workflow exports per-target attempts and accepts technician_build_attempt.
-        self.assertIn("technician_build_attempt", wf["on"]["workflow_call"]["inputs"])
+        # Reusable workflow exports per-target attempts and accepts agent_build_attempt.
+        self.assertIn("agent_build_attempt", wf["on"]["workflow_call"]["inputs"])
         self.assertEqual(
-            self.jobs["apple-signing-inputs"]["with"]["technician_build_attempt"],
+            self.jobs["apple-signing-inputs"]["with"]["agent_build_attempt"],
             "${{ needs.release-agent-darwin.outputs.run_attempt || '' }}",
         )
         self.assertEqual(
             set(wf["on"]["workflow_call"]["outputs"]),
-            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt", "remote_control_attempt", "ios_attempt",
-             *(f"{target}_{key}" for target in ("station", "technician", "commander", "orbit", "remote_control", "ios")
-               for key in ("sha256", "artifact_id")), "commander_cef_pin_status"},
+            {"conn_server_attempt", "agent_attempt", "conn_attempt", "orbit_attempt", "remote_control_attempt", "ios_attempt",
+             *(f"{target}_{key}" for target in ("conn_server", "agent", "conn", "orbit", "remote_control", "ios")
+               for key in ("sha256", "artifact_id")), "conn_cef_pin_status"},
         )
 
         # 2. Execute the real "Require same run attempt" step scripts across publish, attest-*, verify-*.
@@ -3729,7 +3729,7 @@ class WorkflowTests(unittest.TestCase):
         # ---- 2. Technician verify ----
         tech_verify = next(
             s["run"] for s in wf["jobs"]["verify-agent"]["steps"]
-            if s.get("name") == "Verify Darwin Technician provenance and archive"
+            if s.get("name") == "Verify Orbit Agent provenance and archive"
         )
 
         def run_technician(mutate=None):
@@ -4285,7 +4285,7 @@ class WorkflowTests(unittest.TestCase):
         #      from orphaned attempt 1 artifacts ----
         tech_confirm = next(
             s["run"] for s in wf["jobs"]["verify-agent"]["steps"]
-            if s.get("name") == "Confirm verified Darwin Technician artifact record"
+            if s.get("name") == "Confirm verified Orbit Agent artifact record"
         )
         cmd_confirm = next(
             s["run"] for s in wf["jobs"]["verify-conn"]["steps"]
@@ -4313,7 +4313,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(station_confirm, ios_confirm)
 
         confirm_targets = {
-            "station": (
+            "conn-server": (
                 station_confirm,
                 "conn-server-darwin-arm64",
                 "### Verified Conn Server Signing Input",
@@ -4326,17 +4326,17 @@ class WorkflowTests(unittest.TestCase):
                     "MANIFEST_BYTES": "567",
                 },
             ),
-            "technician": (
+            "agent": (
                 tech_confirm,
-                "technician-darwin-arm64",
-                "### Verified Darwin Technician Signing Input",
+                "agent-darwin-arm64",
+                "### Verified Orbit Agent Signing Input",
                 {
                     "ARCHIVE_NAME": f"orbit-agent-{sha}-darwin-arm64.zip",
                     "ARCHIVE_SHA256": "c" * 64,
                     "ARCHIVE_BYTES": "1234",
                 },
             ),
-            "commander": (
+            "conn": (
                 cmd_confirm,
                 "conn-darwin-arm64",
                 "### Verified Conn Signing Input (Pinned CEF Release)",
@@ -4390,7 +4390,7 @@ class WorkflowTests(unittest.TestCase):
         def run_confirm(
             upload_digest,
             *,
-            target="station",
+            target="conn-server",
             duplicate=False,
             expired=False,
             wrong_branch=False,
@@ -4521,7 +4521,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("artifact_digest=sha256:" + "b" * 64 + "\n", out)
 
         # Transient read-after-upload 404 -> valid succeeds with short bounded backoff across all 4 targets.
-        for target_key in ("station", "technician", "commander", "orbit"):
+        for target_key in ("conn-server", "agent", "conn", "orbit"):
             target_slug = confirm_targets[target_key][1]
             art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
             valid_record = {
@@ -4551,7 +4551,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(f"artifact_name={art_name}\n", out)
 
         # List-only transient HTTP 404 -> valid retries ONLY the run-artifacts endpoint (never re-fetches artifact by ID).
-        for target_key in ("station", "technician", "commander", "orbit"):
+        for target_key in ("conn-server", "agent", "conn", "orbit"):
             target_slug = confirm_targets[target_key][1]
             art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
             valid_record = {
@@ -4578,14 +4578,14 @@ class WorkflowTests(unittest.TestCase):
         # Unexpected artifact name prefix fails closed before writing any summary.
         proc, _, calls, sleeps = run_confirm(
             "b" * 64,
-            target="station",
+            target="conn-server",
             artifact_name_override=f"apple-signing-verified-unknown-darwin-arm64-{run_id}-{run_attempt}",
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(sleeps, [])
 
         # Full rerun (attempt 2): coexisting orphaned attempt-1 artifact in run-artifacts does not confuse attempt 2.
-        proc, _, calls, sleeps = run_confirm("b" * 64, target="technician", prior_attempt_artifact=True)
+        proc, _, calls, sleeps = run_confirm("b" * 64, target="agent", prior_attempt_artifact=True)
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertEqual(calls, ["artifact", "run-artifacts"])
         self.assertEqual(sleeps, [])
@@ -4593,7 +4593,7 @@ class WorkflowTests(unittest.TestCase):
         # Persistent 404 exhausts the bounded retry schedule and fails closed.
         proc, _, calls, sleeps = run_confirm(
             "b" * 64,
-            target="technician",
+            target="agent",
             artifact_responses=[http_resp(404, '{"message":"Not Found"}', reason="Not Found")],
         )
         self.assertNotEqual(proc.returncode, 0)
@@ -4603,7 +4603,7 @@ class WorkflowTests(unittest.TestCase):
         # Persistent absence in run-artifacts exhausts the bounded retry schedule without re-fetching artifact by ID.
         proc, _, calls, sleeps = run_confirm(
             "b" * 64,
-            target="technician",
+            target="agent",
             run_artifacts_responses=[{"stdout": json.dumps([{"artifacts": []}]), "stderr": "", "rc": 0}],
         )
         self.assertNotEqual(proc.returncode, 0)
@@ -5177,10 +5177,10 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         self.assertIn("needs.plan.outputs.agent_changed == 'true'", self.jobs["release-agent-darwin"]["if"])
         self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs["release-binaries"]["if"])
         signing = self.jobs["apple-signing-inputs"]["with"]
-        self.assertEqual(signing["technician_build_sha256"], "${{ needs.release-agent-darwin.outputs.sha256 || '' }}")
+        self.assertEqual(signing["agent_build_sha256"], "${{ needs.release-agent-darwin.outputs.sha256 || '' }}")
         self.assertEqual(self.jobs["release-agent-darwin"]["outputs"]["sha256"], "${{ steps.build.outputs.sha256 }}")
         inputs = load("apple-signing-inputs.yml")["on"]["workflow_call"]["inputs"]
-        self.assertIn("technician_build_sha256", inputs)
+        self.assertIn("agent_build_sha256", inputs)
 
     def test_partial_rerun_rejection_is_preserved(self):
         guard = next(step for step in self.jobs["publish"]["steps"]

@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 use super::{ArchiveFormat, SignError, error_code};
 use crate::api::constant_time_eq;
+use crate::release_storage::ArtifactKey;
 
 /// Current schema version for persisted [`RetainedBinding`] records.
 pub(super) const BINDING_SCHEMA_VERSION: u32 = 1;
@@ -1193,16 +1194,17 @@ struct LocalCandidate {
 }
 
 impl RetainedBinding {
-    fn artifact_key(&self) -> String {
-        match self.target.as_str() {
-            "commander" => "macos/commander".to_owned(),
-            "agent-station" => "macos/station".to_owned(),
-            "remote-control" => "macos/remote-control".to_owned(),
-            "orbit-app" => "macos/orbit".to_owned(),
-            "darwin-technician" => "macos/technician".to_owned(),
-            "chromium-cef-arm64" => "macos/chromium".to_owned(),
-            other => format!("macos/{other}"),
-        }
+    /// The `artifact_key`s this output can be published under, the one new releases go to first.
+    fn artifact_keys(&self) -> Vec<String> {
+        let keys = match self.target.as_str() {
+            "commander" | "conn" => ArtifactKey::macos_conn_keys(),
+            "agent-station" | "conn-server" => ArtifactKey::macos_conn_server_keys(),
+            "darwin-technician" | "agent" => ArtifactKey::macos_agent_keys(),
+            "orbit-app" => return vec![ArtifactKey::macos_orbit().as_str()],
+            "chromium-cef-arm64" => return vec![ArtifactKey::macos_chromium().as_str()],
+            other => return vec![format!("macos/{other}")],
+        };
+        keys.iter().map(ArtifactKey::as_str).collect()
     }
 
     fn retention_revision(&self) -> String {
@@ -1259,7 +1261,7 @@ pub fn prune_retained(
         message: format!("read retained signing storage root: {err}"),
     })?;
 
-    let mut by_artifact: BTreeMap<String, Vec<LocalCandidate>> = BTreeMap::new();
+    let mut by_artifact: BTreeMap<Vec<String>, Vec<LocalCandidate>> = BTreeMap::new();
     for name in entries {
         if name == "." || name == ".." || name.starts_with(".staging-") {
             continue;
@@ -1315,9 +1317,9 @@ pub fn prune_retained(
             .or_else(|_| fstat_fd(op_fd.as_fd()).map(|st| stat_mtime(&st)))
             .unwrap_or(policy.now);
 
-        let artifact_key = binding.artifact_key();
+        let artifact_keys = binding.artifact_keys();
         if let Some(allowed) = &policy.allowed_artifact_keys
-            && !allowed.contains(&artifact_key)
+            && !artifact_keys.iter().any(|key| allowed.contains(key))
         {
             report.kept_dirs += 1;
             continue;
@@ -1325,12 +1327,12 @@ pub fn prune_retained(
         let revision = binding.retention_revision();
         let archive_sha256 = binding.receipt_sha256().as_str().to_owned();
         by_artifact
-            .entry(artifact_key.clone())
+            .entry(artifact_keys.clone())
             .or_default()
             .push(LocalCandidate {
                 op_id,
                 dir_name: name,
-                artifact_key,
+                artifact_key: artifact_keys[0].clone(),
                 revision,
                 archive_sha256,
                 mtime,
@@ -1343,18 +1345,19 @@ pub fn prune_retained(
     let cutoff = policy.now - grace_delta;
 
     let mut removed_any = false;
-    for (artifact_key, mut candidates) in by_artifact {
+    for (artifact_keys, mut candidates) in by_artifact {
         // Order newest-first by `(mtime DESC, op_id DESC)` so local top-N works identically even
         // when S3 release storage is not configured yet.
         candidates.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.op_id.cmp(&a.op_id)));
 
-        let mut keep_revisions: BTreeSet<String> = policy
-            .keep_revisions_by_artifact
-            .get(&artifact_key)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(scoped) = policy.protected_scoped_revisions.get(&artifact_key) {
-            keep_revisions.extend(scoped.iter().cloned());
+        let mut keep_revisions: BTreeSet<String> = BTreeSet::new();
+        for artifact_key in &artifact_keys {
+            for kept in [
+                &policy.keep_revisions_by_artifact,
+                &policy.protected_scoped_revisions,
+            ] {
+                keep_revisions.extend(kept.get(artifact_key).into_iter().flatten().cloned());
+            }
         }
 
         // Select top-N distinct revisions present on local disk when the ledger keep set does not

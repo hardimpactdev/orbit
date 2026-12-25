@@ -791,16 +791,6 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 retained_tech.binary_sha256(),
                 retained_tech.archive_sha256()
             );
-            assert_eq!(
-                crate::gateway_release::release_storage::product_artifact(
-                    SigningProduct::DarwinTechnician,
-                    COMMIT_1
-                ),
-                Some((
-                    orbit_hub_core::release_storage::ArtifactKey::macos_technician(),
-                    format!("orbit-agent-{COMMIT_1}-darwin-arm64.zip"),
-                ))
-            );
             assert_eq!(fs::metadata(&st_dir).unwrap().mode() & 0o7777, 0o700);
             assert_eq!(
                 fs::metadata(st_dir.join("signed.zip")).unwrap().mode() & 0o7777,
@@ -6790,12 +6780,44 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
             .join(rec.operation_id.to_string())
             .join("signed.zip");
         assert_eq!(fs::read(path).unwrap(), SIGNED_REMOTE_CONTROL_ZIP);
-        let (storage, filename) =
-            crate::gateway_release::release_storage::product_artifact(product, COMMIT_1).unwrap();
-        assert_eq!(storage.as_str(), "macos/remote-control");
-        assert_eq!(filename, "orbit-remote-control-macos-arm64.zip");
     })
     .await;
+}
+
+#[test]
+fn signed_products_publish_under_the_current_storage_keys() {
+    let agent_zip = format!("orbit-agent-{COMMIT_1}-darwin-arm64.zip");
+    for (product, key, filename) in [
+        (
+            SigningProduct::Commander,
+            "macos/conn",
+            "conn-macos-arm64.zip",
+        ),
+        (
+            SigningProduct::AgentStation,
+            "macos/conn-server",
+            "conn-server-macos-arm64.zip",
+        ),
+        (
+            SigningProduct::DarwinTechnician,
+            "macos/agent",
+            agent_zip.as_str(),
+        ),
+        (
+            SigningProduct::OrbitApp,
+            "macos/orbit",
+            "orbit-macos-arm64.zip",
+        ),
+        (
+            SigningProduct::RemoteControl,
+            "macos/remote-control",
+            "orbit-remote-control-macos-arm64.zip",
+        ),
+    ] {
+        let (storage, name) =
+            crate::gateway_release::release_storage::product_artifact(product, COMMIT_1).unwrap();
+        assert_eq!((storage.as_str().as_str(), name.as_str()), (key, filename));
+    }
 }
 
 #[test]

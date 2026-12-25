@@ -138,11 +138,11 @@ class ReleaseBaseTests(unittest.TestCase):
     def _select(self, root, paths, *, base=None):
         artifacts = []
         if self.STATION_PATH in paths:
-            artifacts += [rs.STATION_LINUX, rs.STATION_DARWIN]
+            artifacts += [rs.STATION_LINUX, rs.CONN_SERVER_DARWIN]
         if self.TECHNICIAN_PATH in paths:
-            artifacts += [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN]
+            artifacts += [rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN]
         return {"artifacts": {a: ["reason"] for a in artifacts},
-                "current_releases": [a for a in artifacts if a.startswith("technician")],
+                "current_releases": [a for a in artifacts if a in (rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN)],
                 "uncertainties": []}
 
     def _plan(self, root, base):
@@ -153,8 +153,8 @@ class ReleaseBaseTests(unittest.TestCase):
     def test_intervening_failed_pushes_stay_in_the_promoted_diff(self):
         root, c = self._history()
         from_promoted = self._plan(root, c["P"])
-        self.assertTrue(from_promoted["apple_sign_station"])
-        self.assertTrue(from_promoted["apple_sign_technician"])
+        self.assertTrue(from_promoted["apple_sign_conn_server"])
+        self.assertTrue(from_promoted["apple_sign_agent"])
         # The previous push's `before` (G) would have dropped both failed pushes' signing inputs.
         from_before = self._plan(root, c["G"])
         self.assertEqual(from_before, asp.empty_outputs())
@@ -162,11 +162,11 @@ class ReleaseBaseTests(unittest.TestCase):
     def test_missed_promotion_keeps_every_unpromoted_change(self):
         root, c = self._history()
         # F's CI passed but the Hub never promoted it: the baseline is still P.
-        self.assertTrue(self._plan(root, c["P"])["apple_sign_station"])
+        self.assertTrue(self._plan(root, c["P"])["apple_sign_conn_server"])
         # Only once F is promoted does the Station drop out of the signing selection.
         promoted_f = self._plan(root, c["F"])
-        self.assertFalse(promoted_f["apple_sign_station"])
-        self.assertTrue(promoted_f["apple_sign_technician"])
+        self.assertFalse(promoted_f["apple_sign_conn_server"])
+        self.assertTrue(promoted_f["apple_sign_agent"])
 
     def test_release_base_validation_gates_signing(self):
         sha = "a" * 40
@@ -199,12 +199,12 @@ class SelectionTests(unittest.TestCase):
         cases = [
             (
                 "station only",
-                [rs.STATION_LINUX, rs.STATION_DARWIN],
+                [rs.STATION_LINUX, rs.CONN_SERVER_DARWIN],
                 [],
                 {
-                    "apple_sign_station": True,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": True,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -213,12 +213,12 @@ class SelectionTests(unittest.TestCase):
             ),
             (
                 "technician with current_releases",
-                [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN],
-                [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN],
+                [rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN],
+                [rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN],
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": True,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": True,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -227,12 +227,12 @@ class SelectionTests(unittest.TestCase):
             ),
             (
                 "technician without current_releases (workflow-only edit where release-agent-darwin skips)",
-                [rs.TECHNICIAN_DARWIN],
+                [rs.AGENT_DARWIN],
                 [],
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -241,12 +241,12 @@ class SelectionTests(unittest.TestCase):
             ),
             (
                 "commander only",
-                [rs.COMMANDER_MACOS],
+                [rs.CONN_MACOS],
                 [],
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": True,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": True,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -258,9 +258,9 @@ class SelectionTests(unittest.TestCase):
                 [rs.ORBIT_MACOS],
                 [],
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": True,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -269,12 +269,12 @@ class SelectionTests(unittest.TestCase):
             ),
             (
                 "Conn.icns affects station and commander only",
-                [rs.STATION_DARWIN, rs.COMMANDER_MACOS],
+                [rs.CONN_SERVER_DARWIN, rs.CONN_MACOS],
                 [],
                 {
-                    "apple_sign_station": True,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": True,
+                    "apple_sign_conn_server": True,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": True,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -286,9 +286,9 @@ class SelectionTests(unittest.TestCase):
                 [rs.HUB],
                 [rs.HUB],
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -300,9 +300,9 @@ class SelectionTests(unittest.TestCase):
                 [rs.COMMANDER_IOS],
                 [],
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": True,
@@ -314,9 +314,9 @@ class SelectionTests(unittest.TestCase):
                 [],
                 [],
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -342,7 +342,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_egress_only_keeps_technician_signing_without_remote_control(self):
         def orbit(root, paths, result, current, base, unknown):
-            result.add((rs.TECHNICIAN_DARWIN,), "agent uses orbit-proto", paths[0])
+            result.add((rs.AGENT_DARWIN,), "agent uses orbit-proto", paths[0])
             return {"releases": {"orbit-agent"}, "gated": set(), "attributed": {}}
 
         with (
@@ -353,7 +353,7 @@ class SelectionTests(unittest.TestCase):
         ):
             egress = "crates/proto/src/egress.rs"
             selected, _ = asp.select_targets(ROOT, [egress])
-            self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_technician": True})
+            self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_agent": True})
             mixed, _ = asp.select_targets(ROOT, [egress, "crates/proto/src/lib.rs"])
             self.assertEqual(mixed, selected | {"apple_sign_remote_control": True})
 
@@ -402,9 +402,9 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(
                     parsed,
                     {
-                        "apple_sign_station": "false",
-                        "apple_sign_technician": "false",
-                        "apple_sign_commander": "false",
+                        "apple_sign_conn_server": "false",
+                        "apple_sign_agent": "false",
+                        "apple_sign_conn": "false",
                         "apple_sign_orbit": "false",
                         "apple_sign_remote_control": "false",
                         "apple_deliver_polar": "false",
@@ -446,22 +446,22 @@ class SelectionTests(unittest.TestCase):
         with mock.patch.object(rs, "select", return_value=selection):
             outputs, _ = asp.select_targets(ROOT, ["changed"])
             self.assertEqual({key for key, value in outputs.items() if value},
-                             {"apple_sign_station", "apple_sign_technician", "apple_sign_commander", "apple_deliver_polar"})
-            selection["current_releases"] = [rs.TECHNICIAN_DARWIN]
-            self.assertFalse(asp.select_targets(ROOT, ["changed"])[0]["apple_sign_technician"])
+                             {"apple_sign_conn_server", "apple_sign_agent", "apple_sign_conn", "apple_deliver_polar"})
+            selection["current_releases"] = ["technician-darwin-arm64"]
+            self.assertFalse(asp.select_targets(ROOT, ["changed"])[0]["apple_sign_agent"])
 
     def test_contract_constants_and_verified_artifact_names(self):
         self.assertEqual(
-            asp.verified_artifact_name(rs.STATION_DARWIN, 12345, 2),
-            "apple-signing-verified-station-darwin-arm64-12345-2",
+            asp.verified_artifact_name(rs.CONN_SERVER_DARWIN, 12345, 2),
+            "apple-signing-verified-conn-server-darwin-arm64-12345-2",
         )
         self.assertEqual(
-            asp.verified_artifact_name(rs.TECHNICIAN_DARWIN, 12345, 2),
-            "apple-signing-verified-technician-darwin-arm64-12345-2",
+            asp.verified_artifact_name(rs.AGENT_DARWIN, 12345, 2),
+            "apple-signing-verified-agent-darwin-arm64-12345-2",
         )
         self.assertEqual(
-            asp.verified_artifact_name(rs.COMMANDER_MACOS, 12345, 2),
-            "apple-signing-verified-commander-darwin-arm64-12345-2",
+            asp.verified_artifact_name(rs.CONN_MACOS, 12345, 2),
+            "apple-signing-verified-conn-darwin-arm64-12345-2",
         )
         self.assertEqual(
             asp.verified_artifact_name(rs.ORBIT_MACOS, 12345, 2),
@@ -471,9 +471,9 @@ class SelectionTests(unittest.TestCase):
             asp.verified_artifact_name(rs.COMMANDER_IOS, 12345, 2),
             "apple-signing-verified-commander-ios-arm64-12345-2",
         )
-        self.assertTrue(asp.TARGETS[rs.STATION_DARWIN]["signing_enabled"])
-        self.assertTrue(asp.TARGETS[rs.TECHNICIAN_DARWIN]["signing_enabled"])
-        self.assertTrue(asp.TARGETS[rs.COMMANDER_MACOS]["signing_enabled"])
+        self.assertTrue(asp.TARGETS[rs.CONN_SERVER_DARWIN]["signing_enabled"])
+        self.assertTrue(asp.TARGETS[rs.AGENT_DARWIN]["signing_enabled"])
+        self.assertTrue(asp.TARGETS[rs.CONN_MACOS]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.ORBIT_MACOS]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.COMMANDER_IOS]["signing_enabled"])
         self.assertEqual(
@@ -486,10 +486,10 @@ class SelectionTests(unittest.TestCase):
         )
         self.assertIn(
             asp.CONN_AUTHORIZE_STEP_NAME,
-            asp.TARGETS[rs.COMMANDER_MACOS]["verify_steps"],
+            asp.TARGETS[rs.CONN_MACOS]["verify_steps"],
         )
         self.assertEqual(
-            asp.TARGETS[rs.COMMANDER_MACOS]["unpinned_bootstrap_step"],
+            asp.TARGETS[rs.CONN_MACOS]["unpinned_bootstrap_step"],
             asp.CONN_UNPINNED_BOOTSTRAP_STEP_NAME,
         )
         self.assertEqual(asp.POLAR_OUTPUT_KEY, "apple_deliver_polar")
@@ -503,13 +503,22 @@ class SelectionTests(unittest.TestCase):
         )
         for spec in asp.TARGETS.values():
             self.assertFalse(spec["verified_artifact_prefix"].startswith("release-"))
-        # The live workflow writes the new names for Conn Server and Conn. The Orbit Agent keeps its
-        # `technician` signing names, and runs of older commits stay readable by their own contract.
-        self.assertEqual({target: spec["verified_artifact_prefix"].removeprefix("apple-signing-verified-")
-                          for target, spec in asp.TARGETS.items() if spec != asp.LEGACY_TARGETS[target]},
-                         {rs.STATION_DARWIN: "conn-server-darwin-arm64", rs.COMMANDER_MACOS: "conn-darwin-arm64"})
-        for target, spec in asp.LEGACY_TARGETS.items():
-            self.assertEqual(asp.SIGNING_CONTRACTS[target], spec)
+        # Runs of commits before the renames stay readable by their own complete contract.
+        legacy = {
+            "station-darwin-arm64": (rs.CONN_SERVER_DARWIN, "Station"),
+            "technician-darwin-arm64": (rs.AGENT_DARWIN, "Darwin Technician"),
+            "commander-darwin-arm64": (rs.CONN_MACOS, "Commander"),
+        }
+        self.assertEqual(set(asp.LEGACY_TARGETS), set(legacy))
+        for name, (target, label) in legacy.items():
+            spec = asp.SIGNING_CONTRACTS[name]
+            self.assertEqual(asp.verified_artifact_name(name, 12345, 2), f"apple-signing-verified-{name}-12345-2")
+            self.assertEqual(spec["output_key"], asp.TARGETS[target]["output_key"])
+            self.assertTrue(all(label in step for step in spec["verify_steps"]), spec["verify_steps"])
+            self.assertIn(label, spec["attest_job"])
+            self.assertEqual(rs.logical_artifact(name), target)
+        self.assertEqual(asp.LEGACY_TARGETS["technician-darwin-arm64"]["stage_artifact_prefix"],
+                         "release-orbit-agent-darwin-arm64-attempt")
 
     def test_commander_verify_step_accepts_legacy_and_nested_cef_host_layouts(self):
         import yaml
@@ -519,7 +528,7 @@ class SelectionTests(unittest.TestCase):
         )
         steps = wf["jobs"]["verify-conn"]["steps"]
         names = [step.get("name") for step in steps]
-        for step_name in asp.TARGETS[rs.COMMANDER_MACOS]["verify_steps"]:
+        for step_name in asp.TARGETS[rs.CONN_MACOS]["verify_steps"]:
             self.assertIn(step_name, names)
         script = next(
             step["run"] for step in steps
@@ -654,9 +663,9 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(
             selected,
             {
-                "apple_sign_station": False,
-                "apple_sign_technician": False,
-                "apple_sign_commander": False,
+                "apple_sign_conn_server": False,
+                "apple_sign_agent": False,
+                "apple_sign_conn": False,
                 "apple_sign_orbit": False,
                 "apple_sign_remote_control": False,
                 "apple_deliver_polar": False,
@@ -665,7 +674,7 @@ class SelectionTests(unittest.TestCase):
         )
 
         # Changing only conn/apps/gpui/Cargo.toml's workspace version (without changing chromium-pin.json)
-        # triggers ONLY apple_sign_commander (never apple_deliver_chromium), deterministically.
+        # triggers ONLY apple_sign_conn (never apple_deliver_chromium), deterministically.
         gpui_toml = (ROOT / "conn/apps/gpui/Cargo.toml").read_text(encoding="utf-8")
         older_gpui_toml = gpui_toml.replace('version = "0.1.0"', 'version = "0.0.9"', 1)
         self.assertNotEqual(older_gpui_toml, gpui_toml)
@@ -675,9 +684,9 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(
             selected,
             {
-                "apple_sign_station": False,
-                "apple_sign_technician": False,
-                "apple_sign_commander": True,
+                "apple_sign_conn_server": False,
+                "apple_sign_agent": False,
+                "apple_sign_conn": True,
                 "apple_sign_orbit": False,
                 "apple_sign_remote_control": False,
                 "apple_deliver_polar": False,
@@ -690,9 +699,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/server/crates/conn-server/src/main.rs",
                 {
-                    "apple_sign_station": True,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": True,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -702,9 +711,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "crates/agent/src/lib.rs",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": True,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": True,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -714,9 +723,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/gpui/crates/conn-app/src/main.rs",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": True,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": True,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -726,9 +735,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/gpui/icons/Conn.icns",
                 {
-                    "apple_sign_station": True,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": True,
+                    "apple_sign_conn_server": True,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": True,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -738,9 +747,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/ios/project.yml",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": True,
@@ -750,9 +759,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/crates/conn-ffi/src/lib.rs",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": True,
@@ -762,9 +771,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/gpui/scripts/bundle-app.sh",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": True,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": True,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -774,9 +783,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/gpui/scripts/chromium_runtime.py",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -786,9 +795,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/gpui/scripts/test_mini_sign_chromium_runtime.py",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -798,9 +807,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/gpui/scripts/test-bundle-app.sh",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -810,9 +819,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/ios/scripts/check_project.py",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -822,9 +831,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "conn/apps/ios/scripts/test_ios_release.py",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -834,9 +843,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "crates/hub/src/main.rs",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -846,9 +855,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "apps/macos/Sources/OrbitApp/OrbitApp.swift",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": True,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -858,9 +867,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "apps/macos/Resources/Orbit.icns",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": True,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": True,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": True,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -870,9 +879,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "scripts/package-orbit-agent-app.sh",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": True,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": True,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -882,9 +891,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "apps/macos/Tests/OrbitCoreTests/ModelsTests.swift",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -894,9 +903,9 @@ class SelectionTests(unittest.TestCase):
             (
                 "docs/start.mdx",
                 {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": False,
+                    "apple_sign_conn_server": False,
+                    "apple_sign_agent": False,
+                    "apple_sign_conn": False,
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
@@ -946,7 +955,7 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(path=path):
                 selected, uncertainties = asp.select_targets(ROOT, [path], base="HEAD")
                 self.assertEqual(uncertainties, [])
-                self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_technician": True})
+                self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_agent": True})
             with self.subTest(embedded_agent_script=path):
                 self.assertIn(path, includes)
                 orbit, sel = plan.plan_paths(ROOT, {path}, base="HEAD")
@@ -960,8 +969,8 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(set(json.loads(out["selected"])), expected)
                 rs_out = rs.select(ROOT, [path], base="HEAD")
                 self.assertEqual(rs_out["uncertainties"], [])
-                self.assertEqual(set(rs_out["artifacts"]), {rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN})
-                self.assertEqual(rs_out["current_releases"], [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN])
+                self.assertEqual(set(rs_out["artifacts"]), {rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN})
+                self.assertEqual(rs_out["current_releases"], [rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN])
 
 
 if __name__ == "__main__":

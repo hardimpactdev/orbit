@@ -5,7 +5,7 @@
 
 `<release-base>` is the trusted release baseline that `github.py release-base` resolves: the source
 commit of the last successful Hub promotion (kind `promoted`), never the previous push's `before`, so an
-intervening failed or unpromoted push cannot drop an earlier Apple signing or Darwin Technician change.
+intervening failed or unpromoted push cannot drop an earlier Apple signing or Orbit Agent change.
 Only while no promotion has been recorded yet is it the push base (kind `push`). Any other kind
 (`all`, or a missing one) plans no signing input: CI never signs everything for lack of a baseline.
 
@@ -16,10 +16,10 @@ set is copied onto Orbit nodes by `crates/agent/src/executor/instance/fleet/runt
 
 Targets and signing posture:
 - `remote-control-darwin-arm64`: standalone Orbit Remote Control.app with its nested helper.
-- `station-darwin-arm64`: production automatic signing enabled (Conn Server.app).
-- `technician-darwin-arm64`: production automatic signing enabled (Darwin Technician, `Orbit Agent.app`),
+- `conn-server-darwin-arm64`: production automatic signing enabled (Conn Server.app).
+- `agent-darwin-arm64`: production automatic signing enabled (`Orbit Agent.app`),
   reusing the exact unsigned `.zip` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
-- `commander-darwin-arm64`: eligible-only production automatic signing enabled (Conn for Mac,
+- `conn-darwin-arm64`: eligible-only production automatic signing enabled (Conn for Mac,
   Conn.app). ONLY verified official unsigned builds (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   the approved matching signed CEF release tuple (`cef_pin_status == "pinned"`) execute
   `Authorize pinned Conn signing input` and upload
@@ -71,51 +71,53 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # Canonical Hub correlation contract for workflow-side Apple signing inputs.
 # Final verified artifacts are uploaded ONLY by their isolated, pinned, no-checkout verify jobs
 # AFTER `gh attestation verify` and archive/manifest invariants succeed.
-# LEGACY_TARGETS holds the names that runs of commits before the renames carry.
-LEGACY_TARGETS = {
-    rs.STATION_DARWIN: {
-        "output_key": "apple_sign_station",
+# TARGETS is the live workflow's vocabulary, by release ID. The Hub refuses a run that mixes the two
+# spellings of one product, so a product moves with all its jobs, steps and artifacts or not at all. iOS
+# keeps its artifact prefix, which a Hub release pipeline names.
+TARGETS = {
+    rs.CONN_SERVER_DARWIN: {
+        "output_key": "apple_sign_conn_server",
         "signing_enabled": True,
-        "stage_artifact_prefix": "apple-signing-stage-station-darwin-arm64",
-        "verified_artifact_prefix": "apple-signing-verified-station-darwin-arm64",
-        "build_job": f"{CALLER_JOB_NAME} / Build Station unsigned (macos-arm64)",
-        "attest_job": f"{CALLER_JOB_NAME} / Attest Station unsigned provenance",
-        "verify_job": f"{CALLER_JOB_NAME} / Verify Station unsigned provenance",
+        "stage_artifact_prefix": "apple-signing-stage-conn-server-darwin-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-conn-server-darwin-arm64",
+        "build_job": f"{CALLER_JOB_NAME} / Build Conn Server unsigned (macos-arm64)",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest Conn Server unsigned provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify Conn Server unsigned provenance",
         "verify_steps": (
-            "Verify Station provenance and manifest",
-            "Upload verified Station signing input",
-            "Confirm verified Station artifact record",
+            "Verify Conn Server provenance and manifest",
+            "Upload verified Conn Server signing input",
+            "Confirm verified Conn Server artifact record",
         ),
     },
-    rs.TECHNICIAN_DARWIN: {
-        "output_key": "apple_sign_technician",
+    rs.AGENT_DARWIN: {
+        "output_key": "apple_sign_agent",
         "signing_enabled": True,
         "stage_artifact_prefix": "release-orbit-agent-darwin-arm64-attempt",
-        "verified_artifact_prefix": "apple-signing-verified-technician-darwin-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-agent-darwin-arm64",
         "build_job": "Build orbit-agent for macOS",
-        "attest_job": f"{CALLER_JOB_NAME} / Attest Darwin Technician provenance",
-        "verify_job": f"{CALLER_JOB_NAME} / Verify Darwin Technician provenance",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest Orbit Agent provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify Orbit Agent provenance",
         "verify_steps": (
-            "Verify Darwin Technician provenance and archive",
-            "Upload verified Darwin Technician signing input",
-            "Confirm verified Darwin Technician artifact record",
+            "Verify Orbit Agent provenance and archive",
+            "Upload verified Orbit Agent signing input",
+            "Confirm verified Orbit Agent artifact record",
         ),
     },
-    rs.COMMANDER_MACOS: {
-        "output_key": "apple_sign_commander",
+    rs.CONN_MACOS: {
+        "output_key": "apple_sign_conn",
         "signing_enabled": True,
-        "stage_artifact_prefix": "apple-signing-stage-commander-darwin-arm64",
-        "verified_artifact_prefix": "apple-signing-verified-commander-darwin-arm64",
-        "build_job": f"{CALLER_JOB_NAME} / Build Commander unsigned (macos-arm64)",
-        "attest_job": f"{CALLER_JOB_NAME} / Attest Commander unsigned provenance",
-        "verify_job": f"{CALLER_JOB_NAME} / Verify Commander unsigned provenance",
+        "stage_artifact_prefix": "apple-signing-stage-conn-darwin-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-conn-darwin-arm64",
+        "build_job": f"{CALLER_JOB_NAME} / Build Conn unsigned (macos-arm64)",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest Conn unsigned provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify Conn unsigned provenance",
         "verify_steps": (
-            "Verify Commander provenance and bundle",
-            "Authorize pinned Commander signing input",
-            "Upload verified Commander signing input",
-            "Confirm verified Commander artifact record",
+            "Verify Conn provenance and bundle",
+            CONN_AUTHORIZE_STEP_NAME,
+            "Upload verified Conn signing input",
+            "Confirm verified Conn artifact record",
         ),
-        "unpinned_bootstrap_step": "Record unpinned Commander bootstrap readiness",
+        "unpinned_bootstrap_step": CONN_UNPINNED_BOOTSTRAP_STEP_NAME,
     },
     rs.ORBIT_MACOS: {
         "output_key": "apple_sign_orbit",
@@ -162,35 +164,30 @@ LEGACY_TARGETS = {
 }
 
 
-def _harmonized_target(target, legacy_label, label):
-    spec = LEGACY_TARGETS[target].copy()
+def _respelled(target, label, other_label):
+    """The contract of `target` in its other spelling (rs.OTHER_IDS)."""
+    spec = TARGETS[target].copy()
     for key in ("build_job", "attest_job", "verify_job", "unpinned_bootstrap_step"):
         if key in spec:
-            spec[key] = spec[key].replace(legacy_label, label)
-    spec["verify_steps"] = tuple(step.replace(legacy_label, label) for step in spec["verify_steps"])
+            spec[key] = spec[key].replace(label, other_label)
+    spec["verify_steps"] = tuple(step.replace(label, other_label) for step in spec["verify_steps"])
     for key in ("stage_artifact_prefix", "verified_artifact_prefix"):
-        spec[key] = spec[key].replace(target, rs.HARMONIZED_IDS[target])
+        if spec[key].startswith("apple-signing-"):  # the Orbit Agent stages ci.yml's release artifact
+            spec[key] = spec[key].replace(target, rs.OTHER_IDS[target])
     return spec
 
 
-HARMONIZED_TARGETS = {target: _harmonized_target(target, old, new) for target, old, new in (
-    (rs.STATION_DARWIN, "Station", "Conn Server"),
-    (rs.TECHNICIAN_DARWIN, "Darwin Technician", "Orbit Agent"),
-    (rs.COMMANDER_MACOS, "Commander", "Conn"),
-    (rs.COMMANDER_IOS, "iOS", "iOS"),
+# The names that runs of commits before the renames carry, by the older spelling of the target.
+LEGACY_TARGETS = {rs.OTHER_IDS[target]: _respelled(target, label, legacy) for target, label, legacy in (
+    (rs.CONN_SERVER_DARWIN, "Conn Server", "Station"),
+    (rs.AGENT_DARWIN, "Orbit Agent", "Darwin Technician"),
+    (rs.CONN_MACOS, "Conn", "Commander"),
 )}
-# The live workflow's vocabulary, by release ID. The Hub refuses a run that mixes the two spellings
-# of one product, so a product moves with all its jobs, steps and artifacts or not at all. The Orbit
-# Agent keeps its `technician` signing names, and iOS its artifact prefix (a Hub release pipeline
-# names it), until the release assets are renamed.
-TARGETS = {
-    **LEGACY_TARGETS,
-    **{target: HARMONIZED_TARGETS[target] for target in (rs.STATION_DARWIN, rs.COMMANDER_MACOS)},
-}
-# Both complete contracts, indexed by the spelling of the target.
+# Every complete contract, indexed by the spelling of the target.
 SIGNING_CONTRACTS = {
+    **TARGETS,
     **LEGACY_TARGETS,
-    **{rs.HARMONIZED_IDS[target]: spec for target, spec in HARMONIZED_TARGETS.items()},
+    rs.OTHER_IDS[rs.COMMANDER_IOS]: _respelled(rs.COMMANDER_IOS, "iOS", "iOS"),
 }
 
 
@@ -279,11 +276,11 @@ def is_eligible_main_push(*, event: str, ref: str, repository: str, base: str | 
 def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> tuple[dict[str, bool], list[str]]:
     """Map changed paths to the Apple signing-input booleans using `release_selection.select`.
 
-    - `station-darwin-arm64` runs when `release_selection` selects it.
-    - `technician-darwin-arm64` runs when `release_selection` selects it AND `plan.py`'s
+    - `conn-server-darwin-arm64` runs when `release_selection` selects it.
+    - `agent-darwin-arm64` runs when `release_selection` selects it AND `plan.py`'s
       `current_releases` includes it (guaranteeing `release-agent-darwin` built the `.tar.gz`
       in this same CI run with no duplicate build).
-    - `commander-darwin-arm64` runs when `release_selection` selects it; eligible for Hub
+    - `conn-darwin-arm64` runs when `release_selection` selects it; eligible for Hub
       automatic signing ONLY when `verify-conn` confirms `cef_pin_status == "pinned"`
       (matching signed CEF release tuple) and executes `Authorize pinned Conn signing input` +
       verified upload (`unpinned-bootstrap` builds never upload a verified artifact and are never
@@ -307,7 +304,7 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
         spec = SIGNING_CONTRACTS.get(target)
         if spec is None:
             continue
-        if rs.logical_artifact(target) == rs.TECHNICIAN_DARWIN and target not in answer["current_releases"]:
+        if rs.logical_artifact(target) == rs.AGENT_DARWIN and target not in answer["current_releases"]:
             continue
         selected[spec["output_key"]] = True
     return selected, list(answer["uncertainties"])
@@ -345,12 +342,12 @@ def main(argv: list[str] | None = None) -> int:
                 and agent_base != args.base
                 and FULL_SHA.fullmatch(agent_base)
                 and not ZERO_SHA.fullmatch(agent_base)
-                and not outputs.get("apple_sign_technician")
+                and not outputs.get("apple_sign_agent")
             ):
                 agent_changed = sorted(plan.changed_paths(root, agent_base))
                 agent_outputs, _ = select_targets(root, agent_changed, base=agent_base)
-                if agent_outputs.get("apple_sign_technician"):
-                    outputs["apple_sign_technician"] = True
+                if agent_outputs.get("apple_sign_agent"):
+                    outputs["apple_sign_agent"] = True
 
     for note in uncertainties:
         print(f"apple-signing-plan note (non-blocking): {note}", file=sys.stderr)
