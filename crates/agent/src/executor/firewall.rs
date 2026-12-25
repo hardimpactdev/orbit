@@ -2188,6 +2188,40 @@ pub(crate) mod tests {
         assert_eq!(labels(cut_over), all);
     }
 
+    /// A Hub restart loses the answer to a rename the node carried out: the Hub keeps the former name while the node holds
+    /// the new one. Removing the role by the Hub's name, in either direction, leaves no record and no broker port.
+    #[test]
+    fn removing_the_hub_role_after_an_interrupted_rename_closes_its_broker_ports() {
+        use crate::executor::role;
+        use serde_json::json;
+
+        for (held, renamed) in [("gateway", "hub"), ("hub", "gateway")] {
+            let ctx = crate::executor::tests::ctx();
+            let kernel = TestKernel::default();
+            let ports = || {
+                kernel
+                    .host(&ctx.roles)
+                    .firewall(PolicyMode::Enforce, Some(test_ports()))
+                    .policy
+                    .role_ports
+                    .len()
+            };
+            role::add(&ctx, &json!({"role": held})).unwrap();
+            role::add(&ctx, &json!({"role": renamed})).unwrap();
+            assert_eq!(role::installed_roles(&ctx.roles.role_marks()), [renamed]);
+            assert_eq!(ports(), 3, "a rename keeps the broker ports open");
+
+            let removed = role::remove(&ctx, &json!({"role": held})).unwrap();
+            assert_eq!(removed["kept_for"], json!([]), "{held}");
+            assert!(
+                role::installed_roles(&ctx.roles.role_marks()).is_empty(),
+                "{held}"
+            );
+            assert_eq!(ports(), 0, "{held}");
+            fs::remove_dir_all(&ctx.roles.state).unwrap();
+        }
+    }
+
     #[test]
     fn the_table_follows_the_name_prefix() {
         assert_eq!(table("orbit"), "orbit_firewall");

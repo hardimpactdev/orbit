@@ -436,6 +436,9 @@ fn write_mark(mark: &str, digest: &str) -> Result<(), String> {
 
 /// Params `{"role": ..., "purge": bool}`. Stops and removes what the role installed. Data a
 /// role keeps (the PostgreSQL volume and password) goes only with `purge: true`.
+///
+/// The Hub's role goes under whichever name the node recorded it ([`adopt_name`]): a rename the Hub did not see finish
+/// leaves the node the other name, and the Hub never sends this order for a rename.
 pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
     let ports = super::firewall::parse_ports(params)?;
@@ -445,6 +448,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
         _ => return Err("params.purge must be a boolean".into()),
     };
     let _lock = lock(&ctx.roles)?;
+    adopt_name(&ctx.roles, role)?;
     let s = &ctx.roles.effective();
     let remaining = installed_roles(&s.role_marks())
         .into_iter()

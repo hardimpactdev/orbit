@@ -591,7 +591,7 @@ mod tests {
     }
 
     /// The Hub renames its role, or an older Hub names it as before: the node's record moves to the order's name with
-    /// its digest, no step runs, and removing the name the node no longer uses keeps the role.
+    /// its digest, and no step runs.
     #[test]
     fn renaming_the_hub_role_moves_its_record_without_running_a_step() {
         let ctx = ctx();
@@ -638,12 +638,6 @@ mod tests {
         let refused = converge_for_test(&ctx, &both).unwrap_err();
         assert!(refused.contains("name one role"), "{refused}");
         assert_eq!(marks(), [("gateway".into(), digest.clone())]);
-        converge_for_test(&ctx, &json!({"roles": ["hub"]})).unwrap();
-
-        let removed = role::remove(&ctx, &json!({"role": "gateway"})).unwrap();
-        assert_eq!(removed["steps"], json!([]));
-        assert_eq!(removed["kept_for"], json!(["hub"]));
-        assert_eq!(marks(), [("hub".into(), digest)]);
         let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
 
