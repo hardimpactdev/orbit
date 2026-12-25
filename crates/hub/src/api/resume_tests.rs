@@ -2778,6 +2778,34 @@ fn a_role_add_at_a_restart_ends_interrupted_and_fails_its_role() {
     );
 }
 
+/// A rename of the Hub's role the restart cut off leaves the node the one name it had, `active` or `failed`, so the next
+/// converge orders that name alone.
+#[test]
+fn a_hub_role_rename_at_a_restart_keeps_one_name() {
+    for held in ["active", "failed"] {
+        interrupted_during(
+            async |agent| {
+                lone(agent).await;
+                db::set_role("lone", "gateway", held, Utc::now())
+                    .await
+                    .unwrap();
+                (
+                    Method::POST,
+                    "/api/v1/nodes/lone/roles".into(),
+                    Some(json!({"role": "hub"})),
+                )
+            },
+            async |_, runs| {
+                assert_eq!(of(&runs, action::ROLE_ADD).len(), 1);
+                let node = db::get_node("lone").await.unwrap().unwrap();
+                let mut ordered = operations::converge::Target::of(&node, None).roles;
+                ordered.retain(|(role, _)| orbit_proto::is_hub_role(role));
+                assert_eq!(ordered, [("gateway".to_owned(), held.to_owned())]);
+            },
+        );
+    }
+}
+
 /// A database create the restart cut off ends `operation.interrupted`; the database it held `pending` turns `failed`,
 /// so its destroy or a new create is admitted.
 #[test]

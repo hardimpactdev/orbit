@@ -27,7 +27,7 @@ sequenceDiagram
   %%> - refuses protected roles `vpn` and `nats` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`); both can still be given at `node:add`, and `nats` moves only through dedicated broker adoption and relocation (later work)
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
   %%> - checks singleton ownership (`hub` or `gateway`, `vpn`, `websocket`, `nats` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
-  %%> - `hub` and `gateway` name one role: adding one to the node that holds the other renames it, and is refused (`409 node_role.claim_busy`) while the held name is `pending` or `removing`
+  %%> - `hub` and `gateway` name one role: adding one to the node that holds the other renames it, and is refused (`409 node_role.claim_busy`) while the held name is `pending` or `removing`; a rename that fails, or that a Hub restart interrupts, leaves only the name the node held
   %%> - claims the node lock and verifies no running node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`) holds the node (`409 operation.target_busy`)
   %%> - returns `500` (`internal`) on a database error
   alt caller refused

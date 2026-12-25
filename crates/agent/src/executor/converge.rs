@@ -175,6 +175,13 @@ pub(super) fn converge_with_hooks(
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
         return Err(format!("unknown role: {bad}"));
     }
+    // One role under two names: an order names it once, or the node would record it twice.
+    if [orbit_proto::HUB_ROLE, orbit_proto::LEGACY_HUB_ROLE]
+        .iter()
+        .all(|name| p.roles.iter().any(|r| r == name))
+    {
+        return Err("invalid roles: hub and gateway name one role; order one of them".into());
+    }
     if let Some(rs) = &p.settings {
         rs.validate()
             .map_err(|e| format!("invalid settings: {e}"))?;
@@ -237,11 +244,7 @@ pub(super) fn converge_with_hooks(
     }
     // Before the node is read, so a role recorded under its other name is in sync under the one the Hub uses.
     for name in &p.roles {
-        if !orbit_proto::other_hub_role_name(name)
-            .is_some_and(|other| p.roles.iter().any(|r| r == other))
-        {
-            role::adopt_name(&plan_settings, name)?;
-        }
+        role::adopt_name(&plan_settings, name)?;
     }
     let mut before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
@@ -624,6 +627,18 @@ mod tests {
             assert!(out["state"]["roles"][order]["applied"].is_string());
             assert_eq!(marks(), [(order.into(), digest.clone())]);
         }
+
+        // A Hub that restarted during a rename keeps the former name: a full converge under it leaves that mark alone.
+        let full = json!({"roles": ["gateway"], "full": true});
+        let out = converge_for_test(&ctx, &full).unwrap();
+        assert_eq!(out["roles"]["gateway"]["status"], "converged");
+        assert_eq!(marks(), [("gateway".into(), digest.clone())]);
+        // An order with both names is refused before it writes a second mark.
+        let both = json!({"roles": ["hub", "gateway"], "full": true});
+        let refused = converge_for_test(&ctx, &both).unwrap_err();
+        assert!(refused.contains("name one role"), "{refused}");
+        assert_eq!(marks(), [("gateway".into(), digest.clone())]);
+        converge_for_test(&ctx, &json!({"roles": ["hub"]})).unwrap();
 
         let removed = role::remove(&ctx, &json!({"role": "gateway"})).unwrap();
         assert_eq!(removed["steps"], json!([]));

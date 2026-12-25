@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::{body::Bytes, extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
-use orbit_proto::is_singleton_role;
+use orbit_proto::{is_singleton_role, ownership_name};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -113,14 +113,14 @@ async fn admit(
                 format!("Role [{role}] is already assigned to node [{holder}]."),
             ));
         }
-        if let Some(holder) = batch_singletons.get(role) {
+        if let Some(holder) = batch_singletons.get(ownership_name(role)) {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "node.role_conflict",
                 format!("Role [{role}] is already assigned to node [{holder}]."),
             ));
         }
-        batch_singletons.insert(role.clone(), node.name.clone());
+        batch_singletons.insert(ownership_name(role).to_owned(), node.name.clone());
     }
     Ok(target)
 }
@@ -2713,22 +2713,42 @@ mod tests {
         // Neither node checked in, so neither blocks the other via `other_role_holder`, yet
         // converging both in one batch must refuse with `node.role_conflict`.
         nats_fixture_is_refused().await;
-        for singleton in ["vpn"] {
-            let (a, b) = (format!("{singleton}-a"), format!("{singleton}-b"));
-            node(&a, &[(singleton, "failed")]).await;
+        node("bystander", &[("app-dev", "active")]).await;
+        // The Hub's role is one singleton under both of its names.
+        for (held, singleton) in [("vpn", "vpn"), ("gateway", "hub"), ("hub", "gateway")] {
+            let (a, b) = (format!("{held}-a"), format!("{held}-b"));
+            node(&a, &[(held, "failed")]).await;
             node(&b, &[(singleton, "failed")]).await;
             let (status, body) = post(
                 &state,
                 "/api/v1/nodes/converge",
-                Some(json!({"nodes": [&a, &b]})),
+                Some(json!({"nodes": ["bystander", &a, &b]})),
             )
             .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
             assert_eq!(body["error"]["code"], "node.role_conflict");
+            let refusal = format!("Role [{singleton}] is already assigned to node [{a}].");
+            assert_eq!(body["error"]["message"], refusal);
+
+            // A job already past admission plans no work for the second holder either.
+            let mut targets = Vec::new();
+            for name in [&a, &b] {
+                let node = db::get_node(name).await.unwrap().unwrap();
+                targets.push(crate::operations::converge::Target::of(&node, None));
+            }
             assert_eq!(
-                body["error"]["message"],
-                format!("Role [{singleton}] is already assigned to node [{a}].")
+                targets[1].roles[0].0, singleton,
+                "orders keep the held name"
             );
+            let claim = state
+                .locks
+                .try_claim_all(crate::locks::ResourceKind::Node, &[a.clone(), b.clone()])
+                .unwrap();
+            let error = crate::operations::converge::run((*state).clone(), targets, false)
+                .await
+                .unwrap_err();
+            drop(claim);
+            assert!(error.message().contains(&refusal), "{error}");
         }
     }
 

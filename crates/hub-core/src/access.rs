@@ -140,8 +140,9 @@ pub fn resolve_peer_ip(socket_ip: IpAddr, headers: &axum::http::HeaderMap) -> (I
 }
 
 /// The DNS names the Hub answers to: `localhost`, `hub.<ORBIT_DOMAIN_SUFFIX>`, the older
-/// `gateway.<ORBIT_DOMAIN_SUFFIX>` until every client has moved off it, the release origin's host and the names in
-/// `ORBIT_HUB_HOSTS` (or `ORBIT_GATEWAY_HOSTS`).
+/// `gateway.<ORBIT_DOMAIN_SUFFIX>` until every client has moved off it, the private names the zone gives the Hub
+/// whatever the suffix ([`crate::vpn_zone::HUB_NAMES`]), the release origin's host and the names in `ORBIT_HUB_HOSTS`
+/// (or `ORBIT_GATEWAY_HOSTS`).
 ///
 /// A browser sends the name in its address bar as `Host`. A page on another name that DNS rebinding points at the
 /// Gateway's address is same-origin to the browser, so its requests carry that foreign name. An IP literal cannot be
@@ -157,14 +158,17 @@ impl Default for HubHosts {
 }
 
 impl HubHosts {
-    /// `localhost` and the Hub's private names under `domain_suffix`.
+    /// `localhost`, the Hub's names under `domain_suffix` and its fixed private names.
     pub fn for_suffix(domain_suffix: &str) -> Self {
         let suffix = domain_suffix.to_ascii_lowercase();
-        Self(vec![
+        let hosts = Self(vec![
             "localhost".to_owned(),
             format!("hub.{suffix}"),
             format!("gateway.{suffix}"),
-        ])
+        ]);
+        crate::vpn_zone::HUB_NAMES
+            .into_iter()
+            .fold(hosts, |hosts, name| hosts.with(name))
     }
 
     /// The names for `domain_suffix` and those `ORBIT_HUB_HOSTS` (or `ORBIT_GATEWAY_HOSTS`) adds.

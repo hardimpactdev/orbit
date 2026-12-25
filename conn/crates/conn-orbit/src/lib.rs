@@ -65,7 +65,8 @@ pub use client::{
 };
 pub use conn_contract::brief_proposal::ProposalObjective;
 pub use documents::{
-    OrbitDocument, OrbitDocumentBody, OrbitDocumentError, OrbitDocumentFormat, OrbitDocumentsClient,
+    OrbitDocument, OrbitDocumentBody, OrbitDocumentError, OrbitDocumentFormat,
+    OrbitDocumentsClient, document_of_url, starts_document_url,
 };
 pub use fleet::{
     EnvironmentConnectPlan, OrbitFleet, OrbitFleetClient, OrbitFleetInstance, OrbitHeldSession,

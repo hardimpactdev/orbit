@@ -409,6 +409,24 @@ mod origin_tests {
         )
     }
 
+    /// The zone publishes the fixed private names whatever `ORBIT_DOMAIN_SUFFIX` is, and agents and clients use them: a
+    /// Hub under another suffix admits both, beside its own names and a release origin still at the older one.
+    #[test]
+    fn a_custom_domain_suffix_admits_the_fixed_private_names() {
+        let hosts = HubHosts::for_suffix("mesh").with("gateway.orbit");
+        let admitted = |host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.append("host", host.parse().unwrap());
+            origin_allowed(&hosts, &headers, &Uri::from_static("/api/v1/nodes"), false)
+        };
+        for host in ["hub.orbit", "gateway.orbit", "hub.mesh", "gateway.mesh"] {
+            assert!(admitted(host), "{host}");
+        }
+        for host in ["hub.orbit.mesh", "evil.hub.orbit", "node.orbit", "hub.test"] {
+            assert!(!admitted(host), "{host}");
+        }
+    }
+
     #[test]
     fn requests_to_the_gateways_own_names_and_addresses_pass() {
         // Agents and scripts: a host, no browser headers.

@@ -400,21 +400,12 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
         Ok(out)
     }
     .await;
-    let renamed = match orbit_proto::other_hub_role_name(role) {
-        Some(former) => db::get_role(node, former)
-            .await
-            .map_err(db_err)?
-            .is_some_and(|held| held.status == "active"),
-        None => false,
+    let now = Utc::now();
+    let recorded = match &outcome {
+        Ok(_) => db::set_role(node, role, "active", now).await,
+        Err(_) => db::fail_role_add(node, role, now).await,
     };
-    if outcome.is_err() && renamed {
-        db::delete_role(node, role).await.map_err(db_err)?;
-    } else {
-        let status = if outcome.is_ok() { "active" } else { "failed" };
-        db::set_role(node, role, status, Utc::now())
-            .await
-            .map_err(db_err)?;
-    }
+    recorded.map_err(db_err)?;
     if outcome.is_ok() && role == "app-dev" {
         orbit_hub_core::extensions::reconcile_enabled_runtimes().await;
     }

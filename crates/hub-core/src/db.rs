@@ -828,6 +828,18 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
     .await
 }
 
+/// What a `role.add` that did not finish leaves: the role `failed`. When it was a rename of the Hub's role
+/// ([`orbit_proto::other_hub_role_name`]), the row under the new name goes and the node keeps the one it had, so no
+/// node is ever left with both names.
+pub async fn fail_role_add(node: &str, role: &str, now: DateTime<Utc>) -> Result<()> {
+    if let Some(former) = orbit_proto::other_hub_role_name(role)
+        && get_role(node, former).await?.is_some()
+    {
+        return delete_role(node, role).await;
+    }
+    set_role(node, role, "failed", now).await
+}
+
 /// Marks each `pending` role of `node` in `roles` as `failed`.
 pub async fn fail_pending_roles(node: &str, roles: &[String]) -> Result<()> {
     for role in roles {

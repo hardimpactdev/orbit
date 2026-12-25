@@ -265,6 +265,13 @@ pub fn other_hub_role_name(role: &str) -> Option<&'static str> {
     }
 }
 
+/// The one name `role` is owned under: [`HUB_ROLE`] for the Hub's role under either name, else `role` itself. Compare
+/// singleton owners by it; an order or a message keeps the name the role is recorded under.
+#[must_use]
+pub fn ownership_name(role: &str) -> &str {
+    if is_hub_role(role) { HUB_ROLE } else { role }
+}
+
 /// Unordered role pairs that cannot share a node, ported from Orbit's `RoleRegistry`. The two names of the Hub's role
 /// are such a pair too: a node holds it under one name.
 pub const ROLE_CONFLICT_PAIRS: &[(&str, &str)] = &[
@@ -1804,6 +1811,8 @@ mod tests {
         assert_eq!(other_hub_role_name("hub"), Some("gateway"));
         assert_eq!(other_hub_role_name("gateway"), Some("hub"));
         assert!(roles_conflict("hub", "gateway"));
+        assert_eq!(ownership_name("gateway"), ownership_name("hub"));
+        assert_eq!(ownership_name("vpn"), "vpn");
         for &role in ROLES.iter().filter(|role| !is_hub_role(role)) {
             assert_eq!(other_hub_role_name(role), None, "{role}");
             assert_eq!(
