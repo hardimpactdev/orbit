@@ -45,6 +45,10 @@ sequenceDiagram
       A->>N: Check the release and stage the agent swap
       %%> The agent answers `unchanged` when the pin already matches. On macOS, dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` grant, and confirms the reported executable `binary_sha256` against the signed binary digest (`tool.agent_runtime_drift` on mismatch). For a swap, the Gateway waits for the heartbeat that confirms the desired version and binary digest.
     end
+    opt macOS package
+      A->>N: Run the package manager<br/>brew · brew-cask · mas · user managers
+      %%> On macOS, a write to another developer's app that App Management blocks fails with `tool.app_management_denied`, which names the app, the permission and where to turn it on. The agent reports it only when macOS refused a change that ownership and file flags allow; any other manager failure stays `tool.manager_failed`.
+    end
     alt install succeeds
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Record result & publish events<br/>Tool: installed · owned · tool.updated

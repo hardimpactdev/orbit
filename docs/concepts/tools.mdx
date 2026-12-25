@@ -183,6 +183,17 @@ Because Linux Swamp fan-out clones do not run macOS `launchd` or `/usr/bin/codes
 
 Before registering a bundled `dev.hardimpact.orbit-agent` daemon through `SMAppService`, `Orbit.app` applies the same `/usr/bin/codesign` policy to its resolved `/Applications/Orbit.app/Contents/MacOS/orbit-agent` executable and refuses registration without touching Service Management on any missing, symlinked, ad-hoc, or non-matching signature. Live local IPC sockets and externally managed `/opt/orbit-agent` installations keep precedence and bypass bundled registration checks, and developer builds outside `/Applications/Orbit.app` continue to connect to a running socket without registering. Both the Swift registration gate and the DMG verification scripts run natively in CI under the `macos-ipc` job (`apps/macos/scripts/test-ipc.sh`).
 
+### macOS app permissions
+
+To install, adopt, update or remove another developer's app, Orbit Agent needs the macOS **App Management** permission. Some casks also quit their app through System Events first, which needs **Automation** access to it. `Orbit.app` shows both under **Settings > App management**, with **Allow** and a link to the matching Privacy & Security page. Grant them to **Orbit Agent**.
+
+The status is what the agent observed itself, and it starts as "Not checked" each time the agent starts:
+
+- **App Management** has no public call that reads it, and macOS posts a notification for each denied write. The agent tests it only when you click **Allow**, with an ownership change that sets nothing on another developer's running app. It also learns from real Tool writes: a denial, or a successful change to an app macOS guards. After a change in System Settings, the row can stay out of date until the next of these.
+- **Automation** is read without a prompt when Settings opens and after a cask write. macOS answers only while System Events is running, and the agent never starts it. Clicking **Allow** lets macOS ask you.
+
+A write that App Management blocks fails with `tool.app_management_denied`. The agent reports it only when macOS refused a change that ownership and file flags allow. When the primary user's `sudo` needs a password, cask writes run with `HOMEBREW_NO_SUDO`, so Homebrew reports the refused step and not a failed `sudo` retry.
+
 ## Agent actions
 
 The Gateway sends these actions to the node's agent. Each result reports the installed version, its source, and digests so a repeat with the same intent is `unchanged` and the Gateway can compare it with the observer.

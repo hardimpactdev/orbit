@@ -5,6 +5,7 @@ use core_foundation::{
     base::{CFType, CFTypeRef, TCFType},
     data::CFData,
     dictionary::CFDictionary,
+    number::CFNumber,
     string::CFString,
 };
 use orbit_proto::macos_signing::ApprovedBundle;
@@ -13,6 +14,7 @@ use tokio::net::UnixStream;
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     static kSecGuestAttributeAudit: CFTypeRef;
+    static kSecGuestAttributePid: CFTypeRef;
     fn SecCodeCopyGuestWithAttributes(
         host: CFTypeRef,
         attributes: CFTypeRef,
@@ -45,7 +47,23 @@ pub(super) fn signed(stream: &UnixStream, team: &str) -> bool {
     }
     // SAFETY: Security exports this immutable CFString for the life of the program.
     let key = unsafe { CFType::wrap_under_get_rule(kSecGuestAttributeAudit) };
-    let attributes = CFDictionary::from_CFType_pairs(&[(key, CFData::from_buffer(&token))]);
+    meets(
+        key,
+        CFData::from_buffer(&token).as_CFType(),
+        &ApprovedBundle::RemoteControl.designated_requirement(team),
+    )
+}
+
+/// Whether the running process `pid` has a valid signature that meets `requirement`.
+pub(crate) fn process_meets(pid: i32, requirement: &str) -> bool {
+    // SAFETY: Security exports this immutable CFString for the life of the program.
+    let key = unsafe { CFType::wrap_under_get_rule(kSecGuestAttributePid) };
+    meets(key, CFNumber::from(pid).as_CFType(), requirement)
+}
+
+/// Whether the process that `key` and `value` select has a valid signature that meets `requirement`.
+fn meets(key: CFType, value: CFType, requirement: &str) -> bool {
+    let attributes = CFDictionary::from_CFType_pairs(&[(key, value)]);
     let mut code = ptr::null();
     // SAFETY: null selects the system host. The dictionary is live and the output is writable.
     if unsafe {
@@ -57,7 +75,7 @@ pub(super) fn signed(stream: &UnixStream, team: &str) -> bool {
     }
     // SAFETY: successful Copy returns a retained non-null SecCode.
     let code = unsafe { CFType::wrap_under_create_rule(code) };
-    let text = CFString::new(&ApprovedBundle::RemoteControl.designated_requirement(team));
+    let text = CFString::new(requirement);
     let mut requirement = ptr::null();
     // SAFETY: text is a live CFString and the requirement output is writable.
     if unsafe { SecRequirementCreateWithString(text.as_CFTypeRef(), 0, &raw mut requirement) } != 0

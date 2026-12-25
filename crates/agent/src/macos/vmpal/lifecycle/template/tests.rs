@@ -589,6 +589,10 @@ fn mac_provider_template_inspection_waits_for_a_deleted_task_vm() {
     }
 }
 
+/// Room for the wait's 250 ms pause and a second list. macOS ends a sleep over 100 ms late in a process that launchd
+/// started, as it starts a task check.
+const SECOND_LIST: Duration = Duration::from_secs(1);
+
 #[test]
 fn mac_provider_template_inspection_still_refuses_a_busy_mac() {
     let mac = Mac::new();
@@ -598,7 +602,7 @@ fn mac_provider_template_inspection_still_refuses_a_busy_mac() {
         ..Default::default()
     };
     mac.disks.borrow_mut().insert(TASK.into(), task);
-    let wait = Duration::from_millis(300);
+    let wait = SECOND_LIST;
     let inspect = |wait| mac.worker("inspect").inspect(mac.request(), wait).err();
     assert_eq!(inspect(wait), Some("Mac is busy"));
     assert!(mac.lists.get() > 1);
@@ -639,7 +643,7 @@ fn mac_provider_template_inspection_wait_ends_with_its_order() {
 fn mac_provider_template_inspection_bounds_a_stalled_second_list() {
     let ended = Some("template order cancelled or expired");
     for (end, wait, reason) in [
-        ("limit", Duration::from_millis(400), Some("Mac is busy")),
+        ("limit", SECOND_LIST, Some("Mac is busy")),
         ("cancel", Duration::from_mins(1), ended),
         ("expiry", Duration::from_mins(1), ended),
     ] {
@@ -648,14 +652,14 @@ fn mac_provider_template_inspection_bounds_a_stalled_second_list() {
         mac.fault.set("stall");
         let mut worker = mac.worker("inspect");
         if end == "expiry" {
-            worker.expires_at = Utc::now() + chrono::Duration::milliseconds(400);
+            worker.expires_at = Utc::now() + SECOND_LIST;
         }
         let started = Instant::now();
         std::thread::scope(|scope| {
             if end == "cancel" {
                 let cancel = &mac.cancel;
                 scope.spawn(move || {
-                    std::thread::sleep(Duration::from_millis(400));
+                    std::thread::sleep(SECOND_LIST);
                     cancel.store(true, Ordering::Release);
                 });
             }

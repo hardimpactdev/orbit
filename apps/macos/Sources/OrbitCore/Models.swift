@@ -83,6 +83,41 @@ public struct RemoteControlStatus: Codable, Sendable, Equatable {
     }
 }
 
+/// The macOS permissions Orbit Agent needs to manage apps, as the agent itself observed them.
+public struct AppPermissions: Codable, Sendable, Equatable {
+    /// What a permission row shows.
+    public enum Access: Sendable, Equatable {
+        case allowed, denied
+        /// Orbit Agent has no evidence either way.
+        case notChecked
+        /// Orbit Agent does not report this permission.
+        case unavailable
+    }
+
+    public enum Permission: String, Sendable {
+        case appManagement = "app_management"
+        case automation
+    }
+
+    private let appManagement: String?
+    private let automation: String?
+
+    enum CodingKeys: String, CodingKey {
+        case appManagement = "app_management"
+        case automation
+    }
+
+    public func access(_ permission: Permission) -> Access {
+        switch permission == .appManagement ? appManagement : automation {
+        case nil: .unavailable
+        case "allowed": .allowed
+        case "denied": .denied
+        // Also a state that only a newer agent knows.
+        default: .notChecked
+        }
+    }
+}
+
 public struct AgentStatus: Codable, Sendable, Equatable {
     public let enrolled: Bool
     public let online: Bool
@@ -97,12 +132,15 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     public let networks: [NetworkProfile]
     public let activity: [ActivityEntry]
     public let remoteControl: RemoteControlStatus?
+    /// `nil` from an agent older than the App management settings.
+    public let appPermissions: AppPermissions?
 
     enum CodingKeys: String, CodingKey {
         case enrolled, online, node, ip, version, os, arch, metrics, networks, activity
         case osVersion = "os_version"
         case autoMaintain = "auto_maintain"
         case remoteControl = "remote_control"
+        case appPermissions = "app_permissions"
     }
 }
 

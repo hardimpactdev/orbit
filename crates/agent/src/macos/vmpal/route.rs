@@ -914,7 +914,7 @@ pub(crate) mod fake {
 
     /// How many loopback ports a test's setup tries before it gives up on finding one that is also free on the private
     /// address.
-    const CLAIM_ATTEMPTS: usize = 5;
+    pub(crate) const CLAIM_ATTEMPTS: usize = 5;
 
     /// Takes the socket a test claimed on exactly `at`, if one waits there, with `SO_REUSEADDR` set as the route's own
     /// bind sets it.
@@ -1061,8 +1061,10 @@ pub(crate) mod fake {
         panic!("route open conflicted in {CLAIM_ATTEMPTS} attempts: {conflicts:?}");
     }
 
-    /// Runs a test's `attempt` again, from its own setup, while one of its own binds of a port it had to leave unbound
-    /// meets another socket (`AddrInUse`). Any other error, and every failed assertion, ends the test.
+    /// Runs a test's `attempt` again, from its own setup, while one of its own sockets cannot get its address: another
+    /// socket took a port the test had to leave unbound (`AddrInUse`), or the host has no such address or no free port
+    /// now (`AddrNotAvailable`), as when a VM bridge goes away on a Mac that runs VMs. So `attempt` picks its
+    /// [`stand_in`] itself. Any other error, and every failed assertion, ends the test.
     pub(crate) fn retry_taken_port(mut attempt: impl FnMut() -> std::io::Result<()>) {
         for _ in 0..CLAIM_ATTEMPTS {
             match attempt() {
@@ -1072,10 +1074,14 @@ pub(crate) mod fake {
                         "another socket took a port the test chose ({e}); its setup starts again"
                     );
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                    eprintln!("the host lost an address or port ({e}); the setup starts again");
+                    std::thread::sleep(Duration::from_millis(250));
+                }
                 Err(e) => panic!("{e}"),
             }
         }
-        panic!("another socket took the test's port in {CLAIM_ATTEMPTS} attempts");
+        panic!("the test's sockets got no address in {CLAIM_ATTEMPTS} attempts");
     }
 
     /// A port nothing holds on loopback or on `listen` now, for a test that must leave it unbound for a while.
@@ -1343,30 +1349,45 @@ pub(crate) mod fake {
     }
 
     /// A connection to `at` from source address `from`, so the route sees `from` as its peer.
-    pub(crate) fn connect_from(from: Ipv4Addr, at: SocketAddrV4) -> TcpStream {
+    ///
+    /// # Errors
+    /// The host cannot bind `from` or connect it; [`retry_taken_port`] says when the test starts again.
+    pub(crate) fn connect_from(from: Ipv4Addr, at: SocketAddrV4) -> std::io::Result<TcpStream> {
+        let failed = |call: &str, e: std::io::Error| {
+            std::io::Error::new(e.kind(), format!("{call} from {from} to {at}: {e}"))
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()
             .expect("runtime");
-        let stream = runtime
-            .block_on(async {
-                let socket = TcpSocket::new_v4()?;
-                socket.bind(SocketAddrV4::new(from, 0).into())?;
-                socket.connect(at.into()).await?.into_std()
-            })
-            .expect("connect from the peer address");
-        stream.set_nonblocking(false).expect("blocking");
-        stream
+        let stream = runtime.block_on(async {
+            let socket = TcpSocket::new_v4()?;
+            socket
+                .bind(SocketAddrV4::new(from, 0).into())
+                .map_err(|e| failed("bind", e))?;
+            let stream = socket.connect(at.into()).await;
+            stream.map_err(|e| failed("connect", e))?.into_std()
+        })?;
+        stream.set_nonblocking(false)?;
+        Ok(stream)
     }
 
     /// As [`open_stream`], from peer address `from`.
-    pub(crate) fn open_stream_from(from: Ipv4Addr, at: SocketAddrV4, bearer: &str) -> TcpStream {
-        stream_on(connect_from(from, at), at, bearer)
+    pub(crate) fn open_stream_from(
+        from: Ipv4Addr,
+        at: SocketAddrV4,
+        bearer: &str,
+    ) -> std::io::Result<TcpStream> {
+        Ok(stream_on(connect_from(from, at)?, at, bearer))
     }
 
     /// Whether the route closes a connection from `from` to `at` without forwarding it: the request is never answered.
-    pub(crate) fn refused_from(from: Ipv4Addr, at: SocketAddrV4, bearer: &str) -> bool {
-        let mut stream = connect_from(from, at);
+    pub(crate) fn refused_from(
+        from: Ipv4Addr,
+        at: SocketAddrV4,
+        bearer: &str,
+    ) -> std::io::Result<bool> {
+        let mut stream = connect_from(from, at)?;
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -1375,7 +1396,7 @@ pub(crate) mod fake {
             stream,
             "GET /stream HTTP/1.1\r\nHost: {at}\r\nAuthorization: Bearer {bearer}\r\n\r\n"
         );
-        ended(&mut stream)
+        Ok(ended(&mut stream))
     }
 
     /// Routes that admit only `listen` and read refusal deadlines from `clock`.
@@ -2689,159 +2710,189 @@ mod tests {
     /// route sees as the connection's peer.
     const PEER_A: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
+    /// A host that loses the address costs the test its attempt, not its result.
+    #[test]
+    fn a_peer_address_the_host_lacks_starts_the_setup_again() {
+        // TEST-NET-1: no host has it.
+        let mut from = Ipv4Addr::new(192, 0, 2, 1);
+        let holder = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, holder.local_addr().unwrap().port());
+        let mut failures = Vec::new();
+        retry_taken_port(|| {
+            let source = std::mem::replace(&mut from, PEER_A);
+            let connected = connect_from(source, at).map(|_| ());
+            failures.extend(connected.as_ref().err().map(ToString::to_string));
+            connected
+        });
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].starts_with("bind from 192.0.2.1"),
+            "{failures:?}"
+        );
+    }
+
     #[test]
     fn drop_peer_closes_only_that_peers_remote_control_connections_on_that_instance() {
-        let Some((_, listen)) = stand_in() else {
-            return;
-        };
-        let peer_b = listen;
-        let routes = routes_for(listen);
-        let (_rc7, rc7_at) = open_claimed_guest(
-            &routes,
-            listen,
-            Key::remote_control(7),
-            "env-rc-7",
-            &[TOKEN],
-        );
-        let (_rc8, rc8_at) = open_claimed_guest(
-            &routes,
-            listen,
-            Key::remote_control(8),
-            "env-rc-8",
-            &[TOKEN],
-        );
-        // The Instance's Conn route (Factory's route) is open on the same address beside it.
-        let (_conn7, conn7_at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
+        retry_taken_port(|| {
+            let Some((_, listen)) = stand_in() else {
+                return Ok(());
+            };
+            let peer_b = listen;
+            let routes = routes_for(listen);
+            let (_rc7, rc7_at) = open_claimed_guest(
+                &routes,
+                listen,
+                Key::remote_control(7),
+                "env-rc-7",
+                &[TOKEN],
+            );
+            let (_rc8, rc8_at) = open_claimed_guest(
+                &routes,
+                listen,
+                Key::remote_control(8),
+                "env-rc-8",
+                &[TOKEN],
+            );
+            // The Instance's Conn route (Factory's route) is open on the same address beside it.
+            let (_conn7, conn7_at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
 
-        let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN);
-        let mut a7_second = open_stream_from(PEER_A, rc7_at, TOKEN);
-        let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN);
-        let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN);
-        let mut a_conn = open_stream_from(PEER_A, conn7_at, TOKEN);
-        for stream in [&mut a7, &mut a7_second, &mut b7, &mut a8, &mut a_conn] {
-            assert_eq!(echo(stream, b"before"), b"before");
-        }
+            let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN)?;
+            let mut a7_second = open_stream_from(PEER_A, rc7_at, TOKEN)?;
+            let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN)?;
+            let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN)?;
+            let mut a_conn = open_stream_from(PEER_A, conn7_at, TOKEN)?;
+            for stream in [&mut a7, &mut a7_second, &mut b7, &mut a8, &mut a_conn] {
+                assert_eq!(echo(stream, b"before"), b"before");
+            }
 
-        assert_eq!(routes.drop_peer(Some(7), PEER_A), 2);
-        assert!(ended(&mut a7), "the peer's connection closes");
-        assert!(ended(&mut a7_second), "every connection of the peer closes");
-        assert_eq!(echo(&mut b7, b"other peer"), b"other peer");
-        assert_eq!(echo(&mut a8, b"other instance"), b"other instance");
-        assert_eq!(echo(&mut a_conn, b"conn route"), b"conn route");
-        // The Conn route tracks no peer: the dropped peer still connects to it.
-        let mut a_conn_new = open_stream_from(PEER_A, conn7_at, TOKEN);
-        assert_eq!(echo(&mut a_conn_new, b"new conn"), b"new conn");
-        // Another peer still connects to the Instance's Remote Control.
-        let mut b7_new = open_stream_from(peer_b, rc7_at, TOKEN);
-        assert_eq!(echo(&mut b7_new, b"new"), b"new");
-        // A second drop finds nothing left to close.
-        assert_eq!(routes.drop_peer(Some(7), PEER_A), 0);
-        for key in [Key::remote_control(7), Key::remote_control(8), 7.into()] {
-            assert!(routes.active(key), "{key} still forwards");
-        }
-        routes.close(7);
-        routes.close(8);
+            assert_eq!(routes.drop_peer(Some(7), PEER_A), 2);
+            assert!(ended(&mut a7), "the peer's connection closes");
+            assert!(ended(&mut a7_second), "every connection of the peer closes");
+            assert_eq!(echo(&mut b7, b"other peer"), b"other peer");
+            assert_eq!(echo(&mut a8, b"other instance"), b"other instance");
+            assert_eq!(echo(&mut a_conn, b"conn route"), b"conn route");
+            // The Conn route tracks no peer: the dropped peer still connects to it.
+            let mut a_conn_new = open_stream_from(PEER_A, conn7_at, TOKEN)?;
+            assert_eq!(echo(&mut a_conn_new, b"new conn"), b"new conn");
+            // Another peer still connects to the Instance's Remote Control.
+            let mut b7_new = open_stream_from(peer_b, rc7_at, TOKEN)?;
+            assert_eq!(echo(&mut b7_new, b"new"), b"new");
+            // A second drop finds nothing left to close.
+            assert_eq!(routes.drop_peer(Some(7), PEER_A), 0);
+            for key in [Key::remote_control(7), Key::remote_control(8), 7.into()] {
+                assert!(routes.active(key), "{key} still forwards");
+            }
+            routes.close(7);
+            routes.close(8);
+            Ok(())
+        });
     }
 
     #[test]
     fn drop_peer_without_an_instance_closes_the_peer_on_every_instance() {
-        let Some((_, listen)) = stand_in() else {
-            return;
-        };
-        let peer_b = listen;
-        let routes = routes_for(listen);
-        let (_rc7, rc7_at) = open_claimed_guest(
-            &routes,
-            listen,
-            Key::remote_control(7),
-            "env-rc-7",
-            &[TOKEN],
-        );
-        let (_rc8, rc8_at) = open_claimed_guest(
-            &routes,
-            listen,
-            Key::remote_control(8),
-            "env-rc-8",
-            &[TOKEN],
-        );
-        let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN);
-        let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN);
-        let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN);
-        let mut b8 = open_stream_from(peer_b, rc8_at, TOKEN);
+        retry_taken_port(|| {
+            let Some((_, listen)) = stand_in() else {
+                return Ok(());
+            };
+            let peer_b = listen;
+            let routes = routes_for(listen);
+            let (_rc7, rc7_at) = open_claimed_guest(
+                &routes,
+                listen,
+                Key::remote_control(7),
+                "env-rc-7",
+                &[TOKEN],
+            );
+            let (_rc8, rc8_at) = open_claimed_guest(
+                &routes,
+                listen,
+                Key::remote_control(8),
+                "env-rc-8",
+                &[TOKEN],
+            );
+            let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN)?;
+            let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN)?;
+            let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN)?;
+            let mut b8 = open_stream_from(peer_b, rc8_at, TOKEN)?;
 
-        assert_eq!(routes.drop_peer(None, PEER_A), 2);
-        assert!(ended(&mut a7));
-        assert!(ended(&mut a8));
-        assert_eq!(echo(&mut b7, b"seven"), b"seven");
-        assert_eq!(echo(&mut b8, b"eight"), b"eight");
-        assert!(refused_from(PEER_A, rc7_at, TOKEN));
-        assert!(refused_from(PEER_A, rc8_at, TOKEN));
-        routes.close(7);
-        routes.close(8);
+            assert_eq!(routes.drop_peer(None, PEER_A), 2);
+            assert!(ended(&mut a7));
+            assert!(ended(&mut a8));
+            assert_eq!(echo(&mut b7, b"seven"), b"seven");
+            assert_eq!(echo(&mut b8, b"eight"), b"eight");
+            assert!(refused_from(PEER_A, rc7_at, TOKEN)?);
+            assert!(refused_from(PEER_A, rc8_at, TOKEN)?);
+            routes.close(7);
+            routes.close(8);
+            Ok(())
+        });
     }
 
     #[test]
     fn a_dropped_peer_is_refused_for_70_seconds_then_accepted() {
         assert_eq!(DROP_REFUSAL, Duration::from_secs(70));
-        let Some((_, listen)) = stand_in() else {
-            return;
-        };
-        let peer_b = listen;
-        let now = Arc::new(Mutex::new(Instant::now()));
-        let routes = routes_with_clock(listen, Arc::clone(&now));
-        let (_rc7, rc7_at) = open_claimed_guest(
-            &routes,
-            listen,
-            Key::remote_control(7),
-            "env-rc-7",
-            &[TOKEN],
-        );
-        let (_rc8, rc8_at) = open_claimed_guest(
-            &routes,
-            listen,
-            Key::remote_control(8),
-            "env-rc-8",
-            &[TOKEN],
-        );
-        let advance = |by: Duration| *now.lock().unwrap() += by;
+        retry_taken_port(|| {
+            let Some((_, listen)) = stand_in() else {
+                return Ok(());
+            };
+            let peer_b = listen;
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let routes = routes_with_clock(listen, Arc::clone(&now));
+            let (_rc7, rc7_at) = open_claimed_guest(
+                &routes,
+                listen,
+                Key::remote_control(7),
+                "env-rc-7",
+                &[TOKEN],
+            );
+            let (_rc8, rc8_at) = open_claimed_guest(
+                &routes,
+                listen,
+                Key::remote_control(8),
+                "env-rc-8",
+                &[TOKEN],
+            );
+            let advance = |by: Duration| *now.lock().unwrap() += by;
 
-        assert_eq!(routes.drop_peer(Some(7), PEER_A), 0);
-        assert!(refused_from(PEER_A, rc7_at, TOKEN), "refused at once");
-        // Only that peer, and only on that Instance.
-        let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN);
-        assert_eq!(echo(&mut b7, b"b"), b"b");
-        let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN);
-        assert_eq!(echo(&mut a8, b"a8"), b"a8");
+            assert_eq!(routes.drop_peer(Some(7), PEER_A), 0);
+            assert!(refused_from(PEER_A, rc7_at, TOKEN)?, "refused at once");
+            // Only that peer, and only on that Instance.
+            let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN)?;
+            assert_eq!(echo(&mut b7, b"b"), b"b");
+            let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN)?;
+            assert_eq!(echo(&mut a8, b"a8"), b"a8");
 
-        advance(DROP_REFUSAL - Duration::from_millis(1));
-        assert!(
-            refused_from(PEER_A, rc7_at, TOKEN),
-            "refused until the deadline"
-        );
-        advance(Duration::from_millis(1));
-        let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN);
-        assert_eq!(echo(&mut a7, b"after"), b"after");
+            advance(DROP_REFUSAL - Duration::from_millis(1));
+            assert!(
+                refused_from(PEER_A, rc7_at, TOKEN)?,
+                "refused until the deadline"
+            );
+            advance(Duration::from_millis(1));
+            let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN)?;
+            assert_eq!(echo(&mut a7, b"after"), b"after");
 
-        // A drop on every Instance refuses the peer everywhere for 70 s; a later drop on one Instance runs its own
-        // deadline from its own time.
-        assert_eq!(routes.drop_peer(None, PEER_A), 2);
-        advance(Duration::from_secs(30));
-        routes.drop_peer(Some(8), PEER_A);
-        advance(Duration::from_secs(39));
-        assert!(refused_from(PEER_A, rc7_at, TOKEN));
-        assert!(refused_from(PEER_A, rc8_at, TOKEN));
-        advance(Duration::from_secs(1));
-        let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN);
-        assert_eq!(echo(&mut a7, b"seven"), b"seven");
-        assert!(
-            refused_from(PEER_A, rc8_at, TOKEN),
-            "the later drop on 8 still runs"
-        );
-        advance(Duration::from_secs(30));
-        let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN);
-        assert_eq!(echo(&mut a8, b"eight"), b"eight");
-        routes.close(7);
-        routes.close(8);
+            // A drop on every Instance refuses the peer everywhere for 70 s; a later drop on one Instance runs its own
+            // deadline from its own time.
+            assert_eq!(routes.drop_peer(None, PEER_A), 2);
+            advance(Duration::from_secs(30));
+            routes.drop_peer(Some(8), PEER_A);
+            advance(Duration::from_secs(39));
+            assert!(refused_from(PEER_A, rc7_at, TOKEN)?);
+            assert!(refused_from(PEER_A, rc8_at, TOKEN)?);
+            advance(Duration::from_secs(1));
+            let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN)?;
+            assert_eq!(echo(&mut a7, b"seven"), b"seven");
+            assert!(
+                refused_from(PEER_A, rc8_at, TOKEN)?,
+                "the later drop on 8 still runs"
+            );
+            advance(Duration::from_secs(30));
+            let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN)?;
+            assert_eq!(echo(&mut a8, b"eight"), b"eight");
+            routes.close(7);
+            routes.close(8);
+            Ok(())
+        });
     }
 
     #[test]

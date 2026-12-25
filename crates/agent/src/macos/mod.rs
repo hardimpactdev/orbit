@@ -3,6 +3,7 @@
 
 mod ai_forwarder;
 pub(crate) mod app_install;
+pub(crate) mod app_permissions;
 pub(crate) mod app_scan;
 pub(crate) mod app_sign;
 pub mod config;

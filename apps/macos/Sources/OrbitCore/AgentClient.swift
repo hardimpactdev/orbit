@@ -310,6 +310,17 @@ public struct AgentClient: Sendable {
         )
     }
 
+    /// The user clicked "Allow": Orbit Agent tests App Management, or macOS asks about Automation.
+    public func requestPermission(_ permission: AppPermissions.Permission) throws {
+        let _: [String: AppPermissions] = try callRaw(
+            method: "permissions.request", params: ["permission": permission.rawValue])
+    }
+
+    /// Reads Automation without a prompt. It never tests App Management.
+    public func readAutomationPermission() throws {
+        let _: [String: AppPermissions] = try callRaw(method: "permissions.read_automation", params: [:])
+    }
+
     static func trustsPeer(uid: uid_t, at path: String, currentUID: uid_t) -> Bool {
         uid == 0 || (path != daemonSocket && uid == currentUID)
     }
@@ -390,8 +401,16 @@ public struct AgentClient: Sendable {
     }
 
     private func callRaw<T: Codable & Sendable>(method: String, params: [String: Any]) throws -> T {
-        // Package scans and upgrades may take several minutes. Readiness probes should fail promptly.
-        let receiveTimeoutSecs = method.hasPrefix("tools.") ? 900 : (method == "status" ? 5 : 60)
+        let receiveTimeoutSecs =
+            switch method {
+            // Package scans and upgrades may take several minutes.
+            case _ where method.hasPrefix("tools."): 900
+            // Readiness probes should fail promptly.
+            case "status": 5
+            // Orbit Agent waits 110 seconds for the user to answer macOS.
+            case "permissions.request": 120
+            default: 60
+            }
         let fd = try openSocket(receiveTimeoutSecs: receiveTimeoutSecs)
         defer { Darwin.close(fd) }
 
@@ -490,6 +509,8 @@ extension AgentClientError {
             case "tool.package_invalid": "Check the package name or tap for this manager."
             case "tool.manager_unsupported": "This Mac doesn't support that manager."
             case "tool.package_already_installed": "Already installed. Search again to adopt this package."
+            case "tool.app_management_denied":
+                "macOS blocked this change. Allow App Management for Orbit Agent in Orbit's Settings, then try again."
             case "tool.package_absent", "tool.not_observed": "Orbit hasn't detected this package on this Mac."
             default:
                 switch status {

@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::fake::{FakeHost, FakeOrigin, ok};
 use super::lifecycle::CmdOutput;
-use super::route::fake::{claim, routes_for};
+use super::route::fake::{CLAIM_ATTEMPTS, claim, routes_for};
 use super::*;
 use instance_inventory::Request;
 use serde_json::json;
@@ -36,10 +36,18 @@ impl Mac {
             .vms
             .borrow_mut()
             .insert(names::clone_name(instance));
-        let hold = |key| {
-            let socket = claim(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-            self.routes.hold(key, socket.at).unwrap();
-            socket.at.port()
+        // On macOS a wildcard bind elsewhere can take the port between the claim and the hold, as `open_claimed_guest`
+        // describes. Only this setup repeats.
+        let hold = |key: Key| {
+            for _ in 0..CLAIM_ATTEMPTS {
+                let socket = claim(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+                match self.routes.hold(key, socket.at) {
+                    Ok(()) => return socket.at.port(),
+                    Err(e) if e.starts_with("conn.listen_conflict") => {}
+                    Err(e) => panic!("failed to hold {}: {e}", socket.at),
+                }
+            }
+            panic!("no loopback port stayed free in {CLAIM_ATTEMPTS} attempts")
         };
         let reservation = Reservation {
             port: hold(Key::from(instance)),

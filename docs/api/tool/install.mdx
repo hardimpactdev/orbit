@@ -123,4 +123,5 @@ The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored
 | `tool.rollback_failed` | Rolling back the Tool or bringing its Processes back up failed. The node needs a person. |
 | `tool.agent_signature_invalid` | On macOS, the candidate `orbit-agent` binary failed strict Developer ID Application signature verification before activation. |
 | `tool.agent_migration_pending` | On macOS, a non-agent Tool write was deferred because `orbit-agent` is still awaiting fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`. |
+| `tool.app_management_denied` | On macOS, App Management blocked Orbit Agent from changing another developer's app. Turn on Orbit Agent in **System Settings > Privacy & Security > App Management**, then try again. See [macOS app permissions](/concepts/tools#macos-app-permissions). |
 | `tool.manager_failed` | The order timed out or failed without a Tool code. |

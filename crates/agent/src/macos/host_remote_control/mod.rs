@@ -1,7 +1,7 @@
 //! Converge intent and signed app delivery may arrive in either order. The
 //! Technician persists the intent independently of the app-install receipt.
 #[cfg(target_os = "macos")]
-mod signature;
+pub(crate) mod signature;
 mod user;
 #[cfg(target_os = "macos")]
 pub(crate) use user::user_main;

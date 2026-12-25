@@ -18,6 +18,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, watch};
 
+use super::app_permissions::{Permission, WriteError};
 use super::config::{self, SavedConfig};
 use super::host;
 use super::host_remote_control::Supervisor;
@@ -419,6 +420,7 @@ fn status_json(state: &IpcState) -> Value {
         "auto_maintain": saved.auto_maintain,
         "networks": networks,
         "remote_control": state.remote_control.get().map(|s| s.snapshot()).unwrap_or_default(),
+        "app_permissions": state.sync.permissions.snapshot(),
         "activity": activity,
     })
 }
@@ -437,21 +439,56 @@ fn snapshot_event_json(state: &IpcState) -> Value {
     })
 }
 
+/// A refused request: the text `Orbit.app` shows, and a code where the cause has one.
+#[derive(Debug, PartialEq, Eq)]
+struct IpcError {
+    message: String,
+    code: Option<&'static str>,
+}
+
+impl From<String> for IpcError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: None,
+        }
+    }
+}
+
+impl From<&str> for IpcError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<WriteError> for IpcError {
+    fn from(error: WriteError) -> Self {
+        Self {
+            message: error.to_string(),
+            code: matches!(error, WriteError::AppManagement(_)).then(|| error.code()),
+        }
+    }
+}
+
 async fn handle(state: Arc<IpcState>, req: IpcRequest) -> Value {
     let is_upgrade = req.method == "tools.upgrade";
     match handle_inner(Arc::clone(&state), req).await {
         Ok(data) => json!({ "ok": true, "data": data }),
         Err(error) => {
             if is_upgrade {
-                let detail = orbit_redact::redact_tail_bytes(&error, ACTIVITY_DETAIL_BYTES);
+                let detail = orbit_redact::redact_tail_bytes(&error.message, ACTIVITY_DETAIL_BYTES);
                 state.record_activity("update", "Tool upgrade failed", Some(detail), "error");
             }
-            json!({ "ok": false, "error": error })
+            let mut answer = json!({ "ok": false, "error": error.message });
+            if let Some(code) = error.code {
+                answer["error_code"] = json!(code);
+            }
+            answer
         }
     }
 }
 
-async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, String> {
+async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, IpcError> {
     match req.method.as_str() {
         "tools.scan" | "tools.check_updates" => {
             let manual = req.method == "tools.check_updates"
@@ -513,18 +550,26 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             let managed = state.sync.managed_inventory();
             let current_snapshot = state.sync.snapshot();
             let primary_user = state.saved_clone().primary_user;
+            let sync = Arc::clone(&state.sync);
             let (upgraded, out) = tokio::task::spawn_blocking(move || {
                 let resolved = host::resolve_managed_upgrades(
                     &names,
                     &current_snapshot.tools,
                     &managed.tools,
                 )?;
-                let out = host::upgrade_managed_tools(primary_user.as_deref(), &resolved)?;
+                let user = primary_user.as_deref();
+                let mut outputs = Vec::with_capacity(resolved.len());
+                for (manager, package) in &resolved {
+                    outputs.push(sync.permissions.observe_write(user, manager, package, || {
+                        host::upgrade_tool(user, manager, package)
+                    })?);
+                }
+                let out = outputs.join("\n");
                 let labels: Vec<String> = resolved
                     .into_iter()
                     .map(|(m, p)| format!("{m}:{p}"))
                     .collect();
-                Ok::<_, String>((labels, out))
+                Ok::<_, IpcError>((labels, out))
             })
             .await
             .map_err(|e| format!("panic: {e}"))??;
@@ -586,9 +631,33 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             state.record_activity("restart", format!("{past} {label}"), None, "ok");
             Ok(json!({ "label": label, "output": out.trim() }))
         }
+        // "Allow" in `Orbit.app` Settings: the only thing that tests App Management or lets macOS ask for Automation.
+        "permissions.request" | "permissions.read_automation" => {
+            if state.awaiting_fixed_path {
+                return Err(
+                    "orbit-agent fixed-path activation is pending; finish agent update before granting permissions"
+                        .into(),
+                );
+            }
+            tokio::task::spawn_blocking(move || {
+                let primary_user = state.saved_clone().primary_user;
+                let permissions = &state.sync.permissions;
+                let snapshot = if req.method == "permissions.request" {
+                    let permission = Permission::deserialize(&req.params["permission"])
+                        .map_err(|_| "params.permission must be app_management or automation")?;
+                    permissions.request(permission, primary_user.as_deref())?
+                } else {
+                    permissions.refresh_automation(primary_user.as_deref())
+                };
+                Ok(json!({ "app_permissions": snapshot }))
+            })
+            .await
+            .map_err(|e| format!("panic: {e}"))?
+        }
         _ => tokio::task::spawn_blocking(move || handle_sync(&state, &req))
             .await
-            .map_err(|e| format!("panic: {e}"))?,
+            .map_err(|e| format!("panic: {e}"))?
+            .map_err(IpcError::from),
     }
 }
 
@@ -696,9 +765,17 @@ mod tests {
     }
 
     fn state_with(dir: &Path, wireguard: WireGuardManager) -> Arc<IpcState> {
+        let sync = Arc::new(MacSync::new(dir.to_string_lossy()));
+        state_with_sync(dir, wireguard, sync)
+    }
+
+    fn state_with_sync(
+        dir: &Path,
+        wireguard: WireGuardManager,
+        sync: Arc<MacSync>,
+    ) -> Arc<IpcState> {
         let (enroll_tx, _) = watch::channel(None);
         let state_dir = dir.to_string_lossy().into_owned();
-        let sync = Arc::new(MacSync::new(&state_dir));
         Arc::new(IpcState {
             state_dir,
             started_at: Utc::now(),
@@ -805,6 +882,53 @@ mod tests {
                 .starts_with("Connected to home on utun"),
             "connect records its interface"
         );
+    }
+
+    /// `Orbit.app` sees what the agent observed. Only its "Allow" tests App Management or lets macOS prompt.
+    #[tokio::test]
+    async fn permissions_reach_the_app_and_only_allow_tests_them() {
+        use super::super::app_permissions::{Access, tests::FakeProbe};
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let app = dir.path().join("Rex.app");
+        std::fs::create_dir(&app).unwrap();
+        let probe = FakeProbe {
+            guarded: vec![app],
+            write_error: Some(libc::EPERM),
+            automation: Some(Access::Allowed),
+            ..FakeProbe::default()
+        };
+        let sync = probe.sync(&dir.path().to_string_lossy());
+        let st = state_with_sync(dir.path(), WireGuardManager::new(dir.path()), sync);
+        let socket = dir.path().join("agent.sock");
+        tokio::spawn(serve(bind(&socket).unwrap(), Arc::clone(&st)));
+        let permissions = |answer: Value| answer["data"]["app_permissions"].clone();
+        let shown = |app_management: &str, automation: &str| json!({"app_management": app_management, "automation": automation});
+
+        let (status, _) = request(&socket, "status", json!({})).await;
+        assert_eq!(permissions(status), shown("unknown", "unknown"));
+        let (scan, _) = request(&socket, "tools.scan", json!({})).await;
+        assert_eq!(scan["ok"], true, "{scan}");
+        assert_eq!(
+            snapshot_event_json(&st)["data"]["status"]["app_permissions"],
+            shown("unknown", "unknown")
+        );
+        assert!(probe.calls().is_empty(), "reads ask macOS nothing");
+
+        let (read, _) = request(&socket, "permissions.read_automation", json!({})).await;
+        assert_eq!(permissions(read), shown("unknown", "allowed"));
+        assert_eq!(probe.calls(), ["read"]);
+
+        let allow = json!({"permission": "app_management"});
+        let (denied, _) = request(&socket, "permissions.request", allow).await;
+        assert_eq!(permissions(denied), shown("denied", "allowed"));
+        assert_eq!(probe.calls(), ["write"]);
+        let (status, _) = request(&socket, "status", json!({})).await;
+        assert_eq!(permissions(status), shown("denied", "allowed"));
+
+        let (refused, _) = request(&socket, "permissions.request", json!({})).await;
+        assert_eq!(refused["ok"], false);
+        assert!(probe.calls().is_empty());
     }
 
     #[test]
