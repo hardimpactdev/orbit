@@ -11,7 +11,7 @@
 //! - **Remote Control** ([`ReleaseTarget::RemoteControl`], `Orbit Remote Control.app`,
 //!   with exactly one sealed `Orbit Remote Control Helper.app`)
 //! - **Agent Station** ([`ReleaseTarget::AgentStation`], `Conn Server.app`, `.zip`,
-//!   `com.nckrtl.conn-server`)
+//!   `dev.hardimpact.conn.server`)
 //! - **Commander** ([`ReleaseTarget::Commander`], `Conn.app`, `.zip`, `dev.hardimpact.conn`,
 //!   exactly one helper layout: the legacy four flat helpers `conn-browser-panel`,
 //!   `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer`, or `conn-browser-panel`,
@@ -669,7 +669,7 @@ pub mod error_code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReleaseTarget {
-    /// Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`) — operable
+    /// Agent Station (`Conn Server.app`, `dev.hardimpact.conn.server`) — operable
     /// `.app` release target.
     AgentStation,
     /// Standalone Orbit Remote Control.app.

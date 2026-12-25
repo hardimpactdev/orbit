@@ -186,7 +186,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     );
     assert_eq!(station.bundle, ApprovedBundle::Station);
     assert_eq!(station.bundle_name(), "Conn Server.app");
-    assert_eq!(station.bundle_id(), "com.nckrtl.conn-server");
+    assert_eq!(station.bundle_id(), "dev.hardimpact.conn.server");
     assert_eq!(station.executable_name(), "conn-server");
     assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
     assert_eq!(station.helper_layouts, &[&[][..]]);
@@ -197,7 +197,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(
         station.designated_requirement(TRUSTED_TEAM_ID),
         format!(
-            r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}""#
+            r#"anchor apple generic and identifier "dev.hardimpact.conn.server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}""#
         )
     );
 
@@ -617,7 +617,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     assert_eq!(signed.operation.node, SIGNING_HOST);
     assert_eq!(signed.operation.kind, action::MACOS_APP_SIGN);
     assert_eq!(signed.policy.bundle, ApprovedBundle::Station);
-    assert_eq!(signed.receipt.bundle_id, "com.nckrtl.conn-server");
+    assert_eq!(signed.receipt.bundle_id, "dev.hardimpact.conn.server");
     assert_eq!(signed.receipt.team_id, TRUSTED_TEAM_ID);
     assert!(signed.receipt.signed_helpers.is_empty());
     assert_eq!(signed.receipt.sha256, sha256_hex(SIGNED_ZIP));
@@ -1971,7 +1971,7 @@ async fn darwin_technician_bad_receipts_and_non_gzip_output_are_rejected_and_cle
             json!({
                 "_replace": {
                     "bundle": "station",
-                    "bundle_id": "com.nckrtl.conn-server",
+                    "bundle_id": "dev.hardimpact.conn.server",
                     "team_id": TRUSTED_TEAM_ID,
                     "signed_helpers": [],
                     "sha256": sha256_hex(SIGNED_TAR_GZ),

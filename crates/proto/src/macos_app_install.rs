@@ -112,7 +112,7 @@ pub enum ApprovedMacApp {
     /// `Commander.app` (`com.nckrtl.conn`), stays installable for rollback. The variant keeps its
     /// historical `commander` wire slug.
     Commander,
-    /// Conn Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`).
+    /// Conn Agent Station (`Conn Server.app`, `dev.hardimpact.conn.server`).
     Station,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`).
     Orbit,
@@ -1273,7 +1273,7 @@ mod tests {
         assert_eq!(app.slug(), "station");
         assert_eq!(app.id(), "station");
         assert_eq!(app.bundle(), ApprovedBundle::Station);
-        assert_eq!(app.bundle_id(), "com.nckrtl.conn-server");
+        assert_eq!(app.bundle_id(), "dev.hardimpact.conn.server");
         assert_eq!(app.app_name(), "Conn Server.app");
         assert_eq!(app.executable_name(), "conn-server");
         assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-server");
@@ -1379,7 +1379,7 @@ mod tests {
             allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
             expected_archive_sha256: SAMPLE_SHA.into(),
             expected_archive_bytes: 18_500_000,
-            expected_bundle_id: "com.nckrtl.conn-server".into(),
+            expected_bundle_id: "dev.hardimpact.conn.server".into(),
             expected_team_id: "TEAMID1234".into(),
             expected_cef_runtime: None,
             install_scope: MacAppInstallScope::Applications,

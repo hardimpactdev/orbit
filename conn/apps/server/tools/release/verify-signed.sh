@@ -17,7 +17,7 @@
 # Contents/Resources, on a throwaway runner only.
 set -euo pipefail
 
-BUNDLE_ID="com.nckrtl.conn-server"
+BUNDLE_ID="dev.hardimpact.conn.server"
 APP="Conn Server.app"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 fail() { echo "verify-signed: $*" >&2; exit 1; }

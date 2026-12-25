@@ -10,7 +10,7 @@ import * as NodeZlib from "node:zlib";
 
 export const TAG_PREFIX = "conn-server-v";
 export const BUNDLE_NAME = "Conn Server.app";
-export const BUNDLE_ID = "com.nckrtl.conn-server";
+export const BUNDLE_ID = "dev.hardimpact.conn.server";
 export const EXECUTABLE = "conn-server";
 export const CODE_SIGNATURE_DIR = `${BUNDLE_NAME}/Contents/_CodeSignature`;
 export const APP_EXECUTABLE = `${BUNDLE_NAME}/Contents/MacOS/${EXECUTABLE}`;

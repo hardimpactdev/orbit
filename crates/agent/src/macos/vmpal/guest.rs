@@ -14,7 +14,8 @@
 //!   be absent or empty; `instance.create` makes it and checks the repository out there.
 //! - The signed Conn Server bundle in `~/Applications` with executable [`GUEST_CONN_USER_BINARY`]. At create time
 //!   the clone follows the host's released bundle. A missing user bundle fails creation. The per-user LaunchAgent
-//!   [`GUEST_CONN_LAUNCH_AGENT`] runs that executable on `127.0.0.1:3773` with state in [`GUEST_CONN_STATE`].
+//!   [`GUEST_CONN_LAUNCH_AGENT`], or [`GUEST_CONN_LEGACY_LAUNCH_AGENT`] in an older template, runs that executable on
+//!   `127.0.0.1:3773` with state in [`GUEST_CONN_STATE`]. A `<label>-reload` job beside it may watch `model.env`.
 //!   The job reads `~/.config/orbit/model.env` when it starts. Creation restarts it on fresh state. The state
 //!   folder's parent, `/opt/conn-server`, is owned by the guest account: the restart removes and recreates the state
 //!   folder (`0700`) without administrator rights, so every clone gets its own environment id and signing keys.
@@ -72,7 +73,10 @@ pub(crate) const GUEST_WORKSPACE: &str = orbit_proto::INSTANCE_WORKSPACE;
 /// this folder (`existing_folder`, no project row); [`GUEST_WORKSPACE`] is the path the guest's commands use.
 pub(crate) const GUEST_CONN_WORKSPACE_ROOT: &str = "/Users/Shared/srv/workspace";
 /// The guest account's LaunchAgent that runs Conn Server.
-pub(crate) const GUEST_CONN_LAUNCH_AGENT: &str = "com.nckrtl.conn-server";
+pub(crate) const GUEST_CONN_LAUNCH_AGENT: &str = "dev.hardimpact.conn.server";
+/// The label of that LaunchAgent in a template baked before [`GUEST_CONN_LAUNCH_AGENT`]. It is used only where the
+/// current one is not installed.
+pub(crate) const GUEST_CONN_LEGACY_LAUNCH_AGENT: &str = "com.nckrtl.conn-server";
 
 /// A fixed script's wait for the guest: a Git read, a bundle unpack or export, or a receipt read.
 pub(crate) const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -213,6 +217,20 @@ pub(in crate::macos) fn provider_server(home: &Path) -> Option<std::path::PathBu
         p.metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
+}
+
+/// The label of the Conn Server LaunchAgent installed in the maintenance guest, and its definition.
+#[cfg(target_os = "macos")]
+pub(in crate::macos) fn provider_launch_agent(
+    home: &Path,
+) -> Option<(&'static str, std::path::PathBuf)> {
+    [GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_LEGACY_LAUNCH_AGENT]
+        .into_iter()
+        .map(|label| {
+            let plist = home.join(format!("Library/LaunchAgents/{label}.plist"));
+            (label, plist)
+        })
+        .find(|(_, plist)| plist.is_file())
 }
 
 /// A `/bin/sh -c` script, run as `sh -c <script> _ <args>...`, that execs the first candidate that is an executable
@@ -510,6 +528,21 @@ mod tests {
 
     use super::super::lifecycle::fake::{FakeHost, exit_error, ok};
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_provider_guest_uses_the_installed_conn_label() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        assert_eq!(provider_launch_agent(home.path()), None);
+        // The current label wins over the earlier one.
+        for label in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
+            let plist = agents.join(format!("{label}.plist"));
+            std::fs::write(&plist, "").unwrap();
+            assert_eq!(provider_launch_agent(home.path()), Some((label, plist)));
+        }
+    }
 
     /// A Mac whose VM-owning account cannot be resolved.
     struct NoAccount;

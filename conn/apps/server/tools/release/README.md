@@ -126,7 +126,7 @@ needs the Developer ID identity.
   requirement (`node release.mjs requirement` prints it):
 
   ```text
-  anchor apple generic and identifier "com.nckrtl.conn-server"
+  anchor apple generic and identifier "dev.hardimpact.conn.server"
     and certificate 1[field.1.2.840.113635.100.6.2.6] exists
     and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
     and certificate leaf[subject.OU] = "9SVJ4SYB9B"
@@ -627,5 +627,6 @@ release must prove each one first.
   OpenSSH only).
 - That `xcode-27` (GitHub-hosted, macOS 27) can run the GPUI checks within 90 minutes from a cold cache,
   with the CEF download, for every event.
-- TCC grants keyed by the bundle id `com.nckrtl.conn-server`. The id is unchanged; DROP-IN.md
-  says what is still unproven there.
+- TCC grants keyed by the bundle id `dev.hardimpact.conn.server`. The id was
+  `com.nckrtl.conn-server` before, so grants given to that id do not carry over; DROP-IN.md says
+  what is still unproven there.

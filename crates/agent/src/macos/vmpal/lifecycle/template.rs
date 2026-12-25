@@ -30,9 +30,10 @@ use super::super::{
 };
 use super::{
     CONN_READY_SECS, CONN_RESTART_SCRIPT, CmdOutput, DELIVERY_TIMEOUT, GUEST_CONN_LAUNCH_AGENT,
-    GUEST_CONN_STATE, GUEST_MODEL_ENV, GuestFile, Host, INSTALL_FILES, VmEntry, VmpalCommand,
-    checked, guest_command, guest_environment, isolate, list, proxy_environment, restart_conn,
-    start_vm, stop_vm, stopped_identity, validate_template_name, verified,
+    GUEST_CONN_LEGACY_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_MODEL_ENV, GuestFile, Host,
+    INSTALL_FILES, VmEntry, VmpalCommand, checked, guest_command, guest_environment, isolate, list,
+    proxy_environment, restart_conn, start_vm, stop_vm, stopped_identity, validate_template_name,
+    verified,
 };
 use crate::cli::{ProviderFailure, ProviderPhase};
 use crate::journal::Journal;
@@ -524,6 +525,7 @@ impl Worker<'_> {
                         CONN_RESTART_SCRIPT,
                         "orbit-guest",
                         GUEST_CONN_LAUNCH_AGENT,
+                        GUEST_CONN_LEGACY_LAUNCH_AGENT,
                         GUEST_CONN_STATE,
                         "scrub",
                     ],

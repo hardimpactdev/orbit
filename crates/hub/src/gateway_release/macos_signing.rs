@@ -108,6 +108,8 @@ pub(crate) struct StationProofSpec {
     pub operator_node: Option<&'static str>,
     /// Closed macOS release target (`AgentStation`).
     pub target: ReleaseTarget,
+    /// `CFBundleIdentifier` inside the pinned archive, which predates the current default.
+    pub bundle_id: &'static str,
     /// Approved source repository (`hardimpactdev/orbit`).
     pub repository: &'static str,
     /// Pinned semantic release version (`0.7.7`).
@@ -134,6 +136,7 @@ pub(crate) const APPROVED_STATION_PROOF: StationProofSpec = StationProofSpec {
     route: STATION_PROOF_ROUTE,
     operator_node: None,
     target: ReleaseTarget::AgentStation,
+    bundle_id: "com.nckrtl.conn-server",
     repository: APPROVED_REPOSITORY,
     version: "0.7.7",
     source_commit: "a45eea0f8018a427559b236e70d9c4165bebef39",
@@ -238,7 +241,7 @@ pub(crate) fn canonical_approval_bytes(
         spec.repository,
         policy.id,
         policy.bundle_name(),
-        policy.bundle_id(),
+        spec.bundle_id,
         team_id,
         spec.version,
         spec.source_commit,
@@ -440,6 +443,7 @@ async fn handle_station_proof(
         spec.source_commit,
         expected_sha256,
     )
+    .and_then(|release| release.with_bundle_id(spec.bundle_id))
     .map_err(sign_error_to_api)?;
     let sign_request =
         SignReleaseRequest::new(release, spec.idempotency_key).map_err(sign_error_to_api)?;

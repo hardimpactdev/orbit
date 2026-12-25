@@ -54,10 +54,7 @@ fn run(phase: ProviderPhase) -> Step<bool> {
         .ok_or(Approved)?;
     let account = host::account_by_uid(uid).map_err(|_| Guest)?;
     let root = account.home.join(".orbit-runtime");
-    let label = guest::GUEST_CONN_LAUNCH_AGENT;
-    let source = account
-        .home
-        .join(format!("Library/LaunchAgents/{label}.plist"));
+    let (label, source) = guest::provider_launch_agent(&account.home).ok_or(ConnServer)?;
     let binary = guest::provider_server(&account.home).ok_or(ConnServer)?;
     if binary != Path::new(guest::GUEST_CONN_LEGACY_BINARY) {
         let app = binary

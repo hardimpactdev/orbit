@@ -421,7 +421,7 @@ test("signed comparison: only _CodeSignature and the executable's signature may 
 
 test("signature details: Developer ID, team, runtime and timestamp are required", () => {
   const good = `Executable=/x/Conn Server.app/Contents/MacOS/conn-server
-Identifier=com.nckrtl.conn-server
+Identifier=dev.hardimpact.conn.server
 Format=app bundle with Mach-O thin (arm64)
 CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded
 Signature size=9000
@@ -442,7 +442,7 @@ TeamIdentifier=9SVJ4SYB9B
   NodeAssert.ok(R.signatureProblems(good.replace("Apple Root CA", "Example Root CA"), want).some((p) => /chain/.test(p)));
   NodeAssert.ok(R.signatureProblems(good.replace("(9SVJ4SYB9B)\nAuthority=Developer", "(OTHERTEAM1)\nAuthority=Developer"), want).some((p) => /chain/.test(p)));
   NodeAssert.ok(R.signatureProblems(good.replace("Authority=Apple Root CA\n", "Authority=Apple Root CA\nAuthority=Extra\n"), want).some((p) => /chain/.test(p)));
-  const adhoc = `Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 size=1 flags=0x10002(adhoc,runtime) hashes=1\nSignature=adhoc\nTeamIdentifier=not set\n`;
+  const adhoc = `Identifier=dev.hardimpact.conn.server\nCodeDirectory v=20500 size=1 flags=0x10002(adhoc,runtime) hashes=1\nSignature=adhoc\nTeamIdentifier=not set\n`;
   NodeAssert.deepEqual(R.signatureProblems(adhoc, { identifier: R.BUNDLE_ID, adhoc: true }), []);
   // An ad-hoc signature never passes as a release signature.
   NodeAssert.ok(R.signatureProblems(adhoc, want).length >= 2);
@@ -451,19 +451,19 @@ TeamIdentifier=9SVJ4SYB9B
 test("designated requirement: Apple anchor, Developer ID intermediate and leaf OIDs, team and identifier", () => {
   NodeAssert.equal(
     R.designatedRequirement(),
-    'anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B"',
+    'anchor apple generic and identifier "dev.hardimpact.conn.server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B"',
   );
   NodeAssert.equal(cli(["requirement"]).stdout.trim(), R.designatedRequirement());
   // As `codesign -d -r-` prints it: `exists` as a comment.
   const printed = `Executable=/x/Conn Server.app/Contents/MacOS/conn-server
-designated => anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B"
+designated => anchor apple generic and identifier "dev.hardimpact.conn.server" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B"
 `;
   NodeAssert.deepEqual(R.requirementProblems(printed), []);
   // codesign's default Developer ID requirement also accepts a Mac App Store leaf: not ours.
-  const appleDefault = 'designated => anchor apple generic and identifier "com.nckrtl.conn-server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")';
+  const appleDefault = 'designated => anchor apple generic and identifier "dev.hardimpact.conn.server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")';
   NodeAssert.equal(R.requirementProblems(appleDefault).length, 1);
   NodeAssert.equal(R.requirementProblems(printed.replace("9SVJ4SYB9B", "OTHERTEAM1")).length, 1);
-  NodeAssert.equal(R.requirementProblems(printed.replace("com.nckrtl.conn-server", "com.example.other")).length, 1);
+  NodeAssert.equal(R.requirementProblems(printed.replace("dev.hardimpact.conn.server", "com.example.other")).length, 1);
   NodeAssert.equal(R.requirementProblems(printed.replace("anchor apple generic", "anchor trusted")).length, 1);
   NodeAssert.equal(R.requirementProblems(printed.replace("6.2.6", "6.2.1")).length, 1);
   NodeAssert.equal(R.requirementProblems('designated => cdhash H"0123"').length, 1);

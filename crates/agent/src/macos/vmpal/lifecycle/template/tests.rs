@@ -96,6 +96,10 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
 }
 impl Mac {
     fn new() -> Self {
+        Self::with_label("dev.hardimpact.conn.server")
+    }
+    /// A Mac whose template runs Conn Server under `label`.
+    fn with_label(label: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         for path in [
@@ -107,7 +111,7 @@ impl Mac {
             fs::create_dir_all(home.join(path)).unwrap();
         }
         for file in [
-            "Library/LaunchAgents/com.nckrtl.conn-server.plist",
+            &format!("Library/LaunchAgents/{label}.plist"),
             GUEST_INSTANCE_FILE,
             GUEST_MODEL_ENV,
             ".codex/config.toml",
@@ -385,8 +389,8 @@ impl Host for Mac {
                             args[1] = args[1].replace("/bin/launchctl", "fake_launchctl");
                             args[1] =
                                 format!("fake_launchctl() {{ [ \"$1\" != print ]; }}\n{}", args[1]);
-                            assert_eq!(args[4], GUEST_CONN_STATE);
-                            args[4] = home.join("state").display().to_string();
+                            assert_eq!(args[5], GUEST_CONN_STATE);
+                            args[5] = home.join("state").display().to_string();
                         }
                         let status = std::process::Command::new("/bin/sh")
                             .args(args)
@@ -770,6 +774,15 @@ fn mac_provider_template_promotes_after_clean_fresh_boot_and_repeat_is_unchanged
     let disks = mac.disks.borrow();
     assert_ne!(disks[GOLD].id, active);
     assert_eq!(disks[GOLD].installed, Some(earlier.digest()));
+}
+
+#[test]
+fn mac_provider_template_with_the_earlier_conn_label_is_scrubbed_and_promoted() {
+    let mac = Mac::with_label("com.nckrtl.conn-server");
+    // The scrub refuses a guest without the plist of the job it seals.
+    let result = mac.refresh(&mac.admit());
+    assert!(result.ok, "{result:?}");
+    assert!(mac.events.borrow().iter().any(|event| event == "scrub"));
 }
 
 #[test]

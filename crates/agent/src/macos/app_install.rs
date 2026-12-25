@@ -7040,7 +7040,7 @@ mod tests {
             allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
             expected_archive_sha256: archive_sha.into(),
             expected_archive_bytes: archive_bytes,
-            expected_bundle_id: "com.nckrtl.conn-server".into(),
+            expected_bundle_id: "dev.hardimpact.conn.server".into(),
             expected_team_id: TRUSTED_TEAM_ID.into(),
             expected_cef_runtime: None,
             install_scope: MacAppInstallScope::Applications,
@@ -7128,7 +7128,7 @@ mod tests {
         let mut orders = Vec::with_capacity(specs.len());
         for &(version, commit, path) in specs {
             let (zip, sha) = build_station_zip(
-                "com.nckrtl.conn-server",
+                "dev.hardimpact.conn.server",
                 version,
                 commit,
                 Some("AppIcon"),
@@ -7159,7 +7159,8 @@ mod tests {
 
     #[tokio::test]
     async fn station_valid_bundle_installs_short_circuits_and_upgrades_with_rollback() {
-        // Upgrade from a signed release with the retired helper to a helper-free Station.
+        // Upgrade from a signed release with the earlier bundle ID and the retired helper to a
+        // helper-free Station with the current ID.
         let (v1_zip, v1_sha) = build_station_zip_with_portal(
             "com.nckrtl.conn-server",
             "0.8.1",
@@ -7170,7 +7171,7 @@ mod tests {
             true,
         );
         let (v2_zip, v2_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             "0.8.2",
             COMMIT_V2,
             Some("AppIcon.icns"),
@@ -7249,13 +7250,15 @@ mod tests {
 
         // Initial install of Conn Server.app v1 with restart_if_running = true kickstarts the
         // loaded running LaunchAgent onto the new bundle and clears running_relaunch_needed.
-        let order_v1 = make_station_order(
+        let mut order_v1 = make_station_order(
             "0.8.1",
             COMMIT_V1,
             p_v1.len() as u64,
             &v1_sha,
             "station-v1.zip",
         );
+        order_v1.expected_bundle_id = "com.nckrtl.conn-server".into();
+        *verifier.bundle_id_override.lock().unwrap() = Some(order_v1.expected_bundle_id.clone());
         let receipt_v1: AppInstallReceipt = serde_json::from_value(
             run_with_deps(
                 &env,
@@ -7317,6 +7320,7 @@ mod tests {
                 replacement_pid: Some((1003, live_exec_path.clone())),
             },
         );
+        *verifier.bundle_id_override.lock().unwrap() = None;
         let order_v2 = make_station_order(
             "0.8.2",
             COMMIT_V2,
@@ -7363,6 +7367,7 @@ mod tests {
                 .join(ApprovedHelper::FactoryPortal.relative_path())
                 .is_file()
         );
+        *verifier.bundle_id_override.lock().unwrap() = Some(order_v1.expected_bundle_id.clone());
         let spec = resolve_install_spec(&env, &order_v1).unwrap();
         verify_bundle_against_order(
             &previous,
@@ -7382,47 +7387,53 @@ mod tests {
 
     #[tokio::test]
     async fn station_restart_requested_and_done_kickstarts_running_job() {
-        let (fetcher, server, orders) =
-            spawn_station_archives(&[("0.8.1", COMMIT_V1, "v1.zip")]).await;
-        let tmp = tempfile::tempdir().unwrap();
-        let env = test_env(&tmp);
-        let uid = env.primary_user_uid().unwrap();
-        let live_app = env.system_applications_dir.join("Conn Server.app");
-        let live_exec = live_app.join("Contents/MacOS/conn-server");
-        let target = format!("gui/{uid}/com.t3tools.t3code.service");
+        for label in [
+            "dev.hardimpact.conn.server",
+            "com.nckrtl.conn-server",
+            "com.t3tools.t3code.service",
+        ] {
+            let (fetcher, server, orders) =
+                spawn_station_archives(&[("0.8.1", COMMIT_V1, "v1.zip")]).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let uid = env.primary_user_uid().unwrap();
+            let live_app = env.system_applications_dir.join("Conn Server.app");
+            let live_exec = live_app.join("Contents/MacOS/conn-server");
+            let target = format!("gui/{uid}/{label}");
 
-        let verifier = Arc::new(FakeVerifier::new(live_app));
-        verifier.running.store(true, Ordering::SeqCst);
-        verifier.set_launchd_job(
-            &target,
-            FakeLaunchdJob {
-                print_before: fake_launchctl_print(&target, "running", Some(2001), &live_exec),
-                print_after: Some(fake_launchctl_print(
-                    &target,
-                    "running",
-                    Some(2002),
-                    &live_exec,
-                )),
-                replacement_pid: Some((2002, live_exec)),
-            },
-        );
+            let verifier = Arc::new(FakeVerifier::new(live_app));
+            verifier.running.store(true, Ordering::SeqCst);
+            verifier.set_launchd_job(
+                &target,
+                FakeLaunchdJob {
+                    print_before: fake_launchctl_print(&target, "running", Some(2001), &live_exec),
+                    print_after: Some(fake_launchctl_print(
+                        &target,
+                        "running",
+                        Some(2002),
+                        &live_exec,
+                    )),
+                    replacement_pid: Some((2002, live_exec)),
+                },
+            );
 
-        let receipt: AppInstallReceipt = serde_json::from_value(
-            run_with_deps(
-                &env,
-                &fetcher,
-                verifier.clone(),
-                &serde_json::to_value(&orders[0]).unwrap(),
-                &RunControls::default(),
+            let receipt: AppInstallReceipt = serde_json::from_value(
+                run_with_deps(
+                    &env,
+                    &fetcher,
+                    verifier.clone(),
+                    &serde_json::to_value(&orders[0]).unwrap(),
+                    &RunControls::default(),
+                )
+                .await
+                .expect("restart requested and done should succeed"),
             )
-            .await
-            .expect("restart requested and done should succeed"),
-        )
-        .unwrap();
-        assert!(!receipt.running_relaunch_needed);
-        assert_eq!(*verifier.kickstart_calls.lock().unwrap(), vec![target]);
+            .unwrap();
+            assert!(!receipt.running_relaunch_needed);
+            assert_eq!(*verifier.kickstart_calls.lock().unwrap(), vec![target]);
 
-        server.abort();
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -7618,7 +7629,7 @@ mod tests {
     #[tokio::test]
     async fn station_rejects_missing_icon_wrong_bundle_id_extra_helper_and_cef_runtime() {
         let (missing_icns, sha_missing_icns) = build_station_zip(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
@@ -7626,7 +7637,7 @@ mod tests {
             None,
         );
         let (empty_icns, sha_empty_icns) = build_station_zip(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
@@ -7634,7 +7645,7 @@ mod tests {
             None,
         );
         let (wrong_icon_key, sha_wrong_icon_key) = build_station_zip(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
             Some("Conn"),
@@ -7650,7 +7661,7 @@ mod tests {
             None,
         );
         let (extra_helper_zip, sha_extra_helper) = build_station_zip(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
@@ -7658,7 +7669,7 @@ mod tests {
             Some("conn-cef-helper"),
         );
         let (valid_zip, sha_valid) = build_station_zip(
-            "com.nckrtl.conn-server",
+            "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),

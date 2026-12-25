@@ -122,7 +122,7 @@ function setupFixture(t, {
 echo "codesign $*" >> ${JSON.stringify(logFile)}
 case "$1" in
   -dv)
-    echo "Identifier=com.nckrtl.conn-server" >&2
+    echo "Identifier=dev.hardimpact.conn.server" >&2
     exit 0
     ;;
   --force|--verify)

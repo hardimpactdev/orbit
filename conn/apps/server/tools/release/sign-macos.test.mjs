@@ -72,7 +72,7 @@ const PLIST = (commit = SHA) => `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>conn-server</string>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn-server</string>
+  <key>CFBundleIdentifier</key><string>dev.hardimpact.conn.server</string>
   <key>CFBundleName</key><string>Conn Server</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${V}</string>
@@ -408,7 +408,7 @@ test("signer: signs with the release's designated requirement and no entitlement
 // ---- verify-signed.sh with stand-in codesign -------------------------------------------------
 
 const DETAILS = `Executable=/x/Conn Server.app/Contents/MacOS/conn-server
-Identifier=com.nckrtl.conn-server
+Identifier=dev.hardimpact.conn.server
 CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded
 Authority=Developer ID Application: Example (9SVJ4SYB9B)
 Authority=Developer ID Certification Authority
@@ -504,7 +504,7 @@ test("verify-signed: tests the explicit Developer ID requirement and refuses ent
   // codesign says the requirement is not met (another team, a non-Apple anchor, ...).
   NodeAssert.notEqual(verify({ FAKE_VERIFY: "3" }).status, 0);
   // Embedded requirement weaker than the release's: codesign's default, which also takes a Mac App Store leaf.
-  const weak = verify({ FAKE_DR: 'designated => anchor apple generic and identifier "com.nckrtl.conn-server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")' });
+  const weak = verify({ FAKE_DR: 'designated => anchor apple generic and identifier "dev.hardimpact.conn.server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")' });
   NodeAssert.notEqual(weak.status, 0);
   NodeAssert.match(weak.stderr, /designated requirement is/);
   const entitled = verify({ FAKE_ENTITLEMENTS: '<?xml version="1.0"?><plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>' });

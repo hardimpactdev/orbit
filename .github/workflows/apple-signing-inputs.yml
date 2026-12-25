@@ -699,7 +699,7 @@ jobs:
                       raise SystemExit(f"{zip_name}: missing {required}")
               info = plistlib.loads(zf.read("Conn Server.app/Contents/Info.plist"))
               if (
-                  info.get("CFBundleIdentifier") != "com.nckrtl.conn-server"
+                  info.get("CFBundleIdentifier") != "dev.hardimpact.conn.server"
                   or info.get("CFBundleShortVersionString") != version
                   or info.get("ConnServerCommit") != sha
               ):

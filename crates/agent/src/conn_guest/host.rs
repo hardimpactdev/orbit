@@ -29,9 +29,13 @@ pub type ConnServerCli<'a> =
 
 /// The systemd unit a Linux host Conn Server runs as.
 pub const SYSTEMD_UNIT: &str = "conn-server.service";
-/// The launchd job labels a macOS host Conn Server runs as: Conn Server, then a T3 server, whose CLI takes the same
-/// `auth session` commands.
-pub const LAUNCHD_LABELS: [&str; 2] = ["com.nckrtl.conn-server", "com.t3tools.t3code.service"];
+/// The launchd job labels a macOS host Conn Server runs as: Conn Server, Conn Server under its earlier label, then a T3
+/// server, whose CLI takes the same `auth session` commands.
+pub const LAUNCHD_LABELS: [&str; 3] = [
+    "dev.hardimpact.conn.server",
+    "com.nckrtl.conn-server",
+    "com.t3tools.t3code.service",
+];
 /// The file in a Conn Server's state folder that names its environment.
 pub const ENVIRONMENT_ID_FILE: &str = "environment-id";
 /// The prefix of the subject the Gateway issues a held session under; 32 lowercase hex digits follow.
@@ -840,6 +844,14 @@ impl LiveHost {
     }
 }
 
+/// The Conn Server job definitions in one launchd folder.
+fn launchd_plists(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    LAUNCHD_LABELS
+        .into_iter()
+        .map(|label| folder.join(format!("{label}.plist")))
+        .filter(|path| path.is_file())
+}
+
 fn read_text(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
@@ -852,20 +864,12 @@ impl HostSystem for LiveHost {
                 plist_json(path).and_then(|job| parse_launchd_job(path, &job, owner))
             };
             for owner in self.owners() {
-                for label in LAUNCHD_LABELS {
-                    let path = owner
-                        .home
-                        .join(format!("Library/LaunchAgents/{label}.plist"));
-                    if path.is_file() {
-                        out.push(plist(&path, Some(&owner)));
-                    }
+                for path in launchd_plists(&owner.home.join("Library/LaunchAgents")) {
+                    out.push(plist(&path, Some(&owner)));
                 }
             }
-            for label in LAUNCHD_LABELS {
-                let path = PathBuf::from(format!("/Library/LaunchDaemons/{label}.plist"));
-                if path.is_file() {
-                    out.push(plist(&path, None));
-                }
+            for path in launchd_plists(Path::new("/Library/LaunchDaemons")) {
+                out.push(plist(&path, None));
             }
         } else {
             let mut add = |path: &Path, owner: Option<&Account>| {
