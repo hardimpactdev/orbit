@@ -270,6 +270,28 @@ fn replace_release_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
+/// Puts this release's own backup where [`undo_restore`] of any release looks for the original, unless that is still
+/// there. A helper that verified a restore has already dropped the original.
+pub(super) async fn recover_original(
+    database: &Path,
+    snapshot: &Path,
+    operation: Uuid,
+) -> Result<()> {
+    let original = original_path(database, operation);
+    if original.try_exists()? {
+        return Ok(());
+    }
+    let parent = database
+        .parent()
+        .context("missing Gateway database directory")?;
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    tokio::fs::copy(saved_database(snapshot)?, staged.path()).await?;
+    staged.as_file().sync_all()?;
+    staged.persist(original)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 /// Restores the exactly quiesced database after a failed explicit restore. The same hard link
 /// can also be present before the replacement happened, in which case rename is a no-op.
 pub(super) async fn undo_restore(database: &Path, operation: Uuid) -> Result<()> {

@@ -50,6 +50,16 @@ pub(super) struct Plan {
     pub health_url: String,
 }
 
+/// What became of the start at boot, beside the result in the journal.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Boot {
+    /// The helper that verified the target also gave it the start at boot.
+    HandedOver,
+    /// The target could not take it, so its verified result was withdrawn. Holds the reason.
+    Refused(String),
+}
+
 // Omission denotes a legacy plan. An explicit null is a corrupt layout.
 fn layout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Layout>, D::Error> {
     Layout::deserialize(de).map(Some)
@@ -116,7 +126,31 @@ impl Plan {
         journal(&self.root, self.operation).join("started.json")
     }
 
-    fn command(&self, recovery: bool) -> Command {
+    fn boot_path(&self) -> PathBuf {
+        journal(&self.root, self.operation).join("boot.json")
+    }
+
+    /// Withdraws a verified result: whichever Hub resumes the Operation now finds an interrupted swap to recover.
+    async fn withdraw(&self, reason: String) -> Result<()> {
+        if self.restore_from.is_some() {
+            backup::recover_original(&self.database, &self.snapshot, self.operation).await?;
+        }
+        install::write_json(&self.boot_path(), &Boot::Refused(reason))?;
+        std::fs::remove_file(self.result_path())?;
+        File::open(journal(&self.root, self.operation))?.sync_all()?;
+        Ok(())
+    }
+
+    /// The launching release's binary runs the helper. A running target of the other layout recovers with its own,
+    /// because a retained launching release may not know how to hand back the start at boot.
+    fn command(&self, recovery: bool, running: &str) -> Command {
+        let (runner, commit) =
+            if recovery && self.previous_layout() != self.target_layout() && running == self.target
+            {
+                (self.target_layout(), &self.target)
+            } else {
+                (self.previous_layout(), &self.previous)
+            };
         let mut command = Command::new("systemd-run");
         let suffix = if recovery { "-recover" } else { "" };
         let launching = self.previous_layout();
@@ -145,7 +179,7 @@ impl Plan {
         }
         command
             .arg("--")
-            .arg(install::binary(launching, &self.previous))
+            .arg(install::binary(runner, commit))
             .arg(ARG)
             .arg(plan_path(&self.root, self.operation));
         command
@@ -206,6 +240,39 @@ async fn after_helper(plan: Plan) -> Result<Option<ResultRecord>> {
 
 pub(super) async fn dispatch(plan: &Plan) -> Result<ResultRecord> {
     plan.validate()?;
+    let result = run_swap(plan).await?;
+    if let Some(result) = settle_boot(plan, result, &mut System::new(plan)?).await? {
+        return Ok(result);
+    }
+    // This stops the target, which is this process. The previous Gateway then settles the new result.
+    continue_swap(plan, async |plan| launch(plan, true).await)
+        .await
+        .context("the target Gateway could not take over the start at boot, and its recovery did not run")
+}
+
+/// A verified result is final once the target starts at boot. A helper of a retained release from before
+/// [`select_boot`] leaves that to the target. None when the target could not take it: the result is withdrawn.
+async fn settle_boot(
+    plan: &Plan,
+    result: ResultRecord,
+    host: &mut impl Host,
+) -> Result<Option<ResultRecord>> {
+    if result.outcome != Outcome::Verified
+        || plan.previous_layout() == plan.target_layout()
+        || install::read_json(&plan.boot_path())? == Some(Boot::HandedOver)
+    {
+        return Ok(Some(result));
+    }
+    let Err(err) = select_boot(host, plan.target_layout(), plan.previous_layout()).await else {
+        return Ok(Some(result));
+    };
+    let reason = format!("could not make the target Gateway start at boot: {err:#}");
+    tracing::error!(operation = %plan.operation, "{reason}; switching back");
+    plan.withdraw(reason).await?;
+    Ok(None)
+}
+
+async fn run_swap(plan: &Plan) -> Result<ResultRecord> {
     let recovery = plan.started_path().try_exists()?;
     let result = continue_swap(plan, async |plan| launch(plan, recovery).await).await;
     if !recovery && result.is_err() && plan.started_path().try_exists()? {
@@ -217,7 +284,7 @@ pub(super) async fn dispatch(plan: &Plan) -> Result<ResultRecord> {
 }
 
 async fn launch(plan: &Plan, recovery: bool) -> Result<()> {
-    let out = command_output(plan.command(recovery), SWAP_TIMEOUT).await?;
+    let out = command_output(plan.command(recovery, super::VERSION), SWAP_TIMEOUT).await?;
     ensure!(
         out.status.success(),
         "transient Gateway swap unit failed ({})",
@@ -293,11 +360,12 @@ async fn select_boot(host: &mut impl Host, selected: &Layout, other: &Layout) ->
     Ok(())
 }
 
-async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultRecord {
+/// `interrupted` says why an already started swap only recovers the previous Gateway.
+async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) -> ResultRecord {
     // Apply and reload the Hub host's own NATS broker config before flipping the Gateway symlink
     // or starting the new Hub. Rolling back the Hub does not revert the broker config because
     // the newer broker config is a superset that the older Hub accepts.
-    if !interrupted
+    if interrupted.is_none()
         && !plan.rollback
         && let Err(err) = host.apply_broker_config(&plan.target).await
     {
@@ -311,7 +379,9 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultR
     let previous = plan.previous_layout();
     let target = plan.target_layout();
     let candidate = async {
-        ensure!(!interrupted, "the release swap was interrupted");
+        if let Some(reason) = interrupted {
+            anyhow::bail!("{reason}");
+        }
         if previous != target || plan.restore_from.is_some() {
             host.stop(previous).await?;
         }
@@ -451,13 +521,6 @@ impl Host for System<'_> {
         systemctl(&["disable", &layout.service]).await?;
         Ok(())
     }
-}
-
-/// Settles the boot selection of a verified release. A helper of a retained release from before `select_boot` leaves
-/// it with the layout that launched it.
-pub(super) async fn confirm_boot(plan: &Plan) -> Result<()> {
-    let mut host = System::new(plan)?;
-    select_boot(&mut host, plan.target_layout(), plan.previous_layout()).await
 }
 
 impl<'a> System<'a> {
@@ -651,7 +714,14 @@ async fn run_worker(plan: &Plan, host: &mut impl Host) -> Result<()> {
         }
         install::write_json(&started, &true)?;
     }
-    let result = switch(plan, host, interrupted).await;
+    let reason = match install::read_json(&plan.boot_path())? {
+        Some(Boot::Refused(reason)) => reason,
+        _ => "the release swap was interrupted".into(),
+    };
+    let result = switch(plan, host, interrupted.then_some(reason.as_str())).await;
+    if result.outcome == Outcome::Verified && plan.previous_layout() != plan.target_layout() {
+        install::write_json(&plan.boot_path(), &Boot::HandedOver)?;
+    }
     install::write_json(&plan.result_path(), &result)?;
     if plan.restore_from.is_some() && result.outcome != Outcome::Failed {
         backup::forget_original(&plan.database, plan.operation)?;
@@ -717,7 +787,7 @@ mod tests {
         );
 
         for (recovery, suffix) in [(false, ""), (true, "-recover")] {
-            let command = plan.command(recovery);
+            let command = plan.command(recovery, &plan.previous);
             let command = command.as_std();
             assert_eq!(command.get_program(), "systemd-run");
             let args: Vec<_> = command
@@ -765,7 +835,7 @@ mod tests {
         let layouts = install::layouts(dir.path(), "orbit-alt");
         for rollback in [false, true] {
             let plan = bridge(&layouts, rollback);
-            let command = plan.command(true);
+            let command = plan.command(true, &plan.previous);
             let args: Vec<_> = command
                 .as_std()
                 .get_args()
@@ -896,9 +966,9 @@ mod tests {
         database: Option<(PathBuf, Uuid)>,
         unhealthy: Vec<String>,
         broker_config_error: Option<String>,
-        /// The units that start at boot, and the one systemd refuses to enable.
+        /// The units that start at boot, and the one systemctl call about them that fails once.
         enabled: std::collections::BTreeSet<String>,
-        enable_failure: Option<String>,
+        boot_failure: Option<&'static str>,
     }
 
     impl Fake {
@@ -909,26 +979,36 @@ mod tests {
                 .filter(|layout| self.enabled.contains(&layout.service))
                 .collect();
             assert_eq!(enabled.len(), 1, "{:?}", self.enabled);
+            assert!(self.boot_failure.is_none(), "the failure never happened");
             let commit = install::current(enabled[0]).unwrap().commit;
             (enabled[0].service.clone(), commit)
+        }
+
+        fn boot_call(&mut self, name: &str) -> Result<()> {
+            ensure!(
+                self.boot_failure
+                    .take_if(|failing| *failing == name)
+                    .is_none(),
+                "systemctl {name} failed"
+            );
+            Ok(())
         }
     }
 
     impl Host for Fake {
         async fn starts_at_boot(&mut self, layout: &Layout) -> Result<bool> {
+            self.boot_call("show")?;
             Ok(self.enabled.contains(&layout.service))
         }
 
         async fn enable(&mut self, layout: &Layout) -> Result<()> {
-            ensure!(
-                self.enable_failure.as_ref() != Some(&layout.service),
-                "unit enable failed"
-            );
+            self.boot_call("enable")?;
             self.enabled.insert(layout.service.clone());
             Ok(())
         }
 
         async fn disable(&mut self, layout: &Layout) -> Result<()> {
+            self.boot_call("disable")?;
             self.enabled.remove(&layout.service);
             Ok(())
         }
@@ -1081,7 +1161,7 @@ mod tests {
                 after_helper(plan.clone()).await.unwrap().unwrap()
             } else {
                 // Model a target disappearing between the preflight and restart.
-                switch(&plan, &mut host, false).await
+                switch(&plan, &mut host, None).await
             };
             assert_eq!(result.outcome, Outcome::SwitchedBack);
             assert_eq!(
@@ -1111,7 +1191,7 @@ mod tests {
             stop_failure: Some(plan.target_layout().service.clone()),
             ..Fake::default()
         };
-        let result = switch(&plan, &mut host, true).await;
+        let result = switch(&plan, &mut host, Some("interrupted")).await;
         assert_eq!(result.outcome, Outcome::Failed);
         assert_eq!(host.events, ["stop"]);
         assert_eq!(
@@ -1130,7 +1210,7 @@ mod tests {
             let target = plan.target_layout();
             let path = plan_path(&previous.root, plan.operation);
             for recovery in [false, true] {
-                let cmd = plan.command(recovery);
+                let cmd = plan.command(recovery, &plan.previous);
                 let args: Vec<_> = cmd.as_std().get_args().collect();
                 let suffix = if recovery { "-recover" } else { "" };
                 assert_eq!(
@@ -1209,7 +1289,9 @@ mod tests {
 
                 for change in [
                     (|plan, host| host.unhealthy.push(plan.target.clone())) as fn(&Plan, &mut Fake),
-                    |plan, host| host.enable_failure = Some(plan.target_layout().service.clone()),
+                    |_, host| host.boot_failure = Some("show"),
+                    |_, host| host.boot_failure = Some("enable"),
+                    |_, host| host.boot_failure = Some("disable"),
                     // The host lost power after the target took over the boot, before the result.
                     |plan, host| {
                         install::flip(&plan.target_layout().root, &plan.target).unwrap();
@@ -1228,6 +1310,140 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn numbers(database: &Path) -> Vec<i64> {
+        let db = rusqlite::Connection::open(database).unwrap();
+        let mut query = db.prepare("SELECT n FROM sample").unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// A retained Gateway from before `select_boot` moved the host to the Hub's layout, as it leaves the journal:
+    /// verified, with its own unit still the one that starts at boot, and without the original of a restore.
+    fn verified_by_an_old_helper(layouts: &[Layout; 2], restore: bool) -> (Plan, Fake) {
+        let mut plan = bridge(layouts, false);
+        let database = |path: &Path, n: i64| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; CREATE TABLE sample (n INTEGER); INSERT INTO sample VALUES ({n});"
+            ))
+            .unwrap();
+        };
+        database(&plan.snapshot.join("gateway.db"), 1);
+        // What the target serves: the restored database, or the shared one with a write of its own.
+        database(&plan.database, 2);
+        if restore {
+            plan.rollback = true;
+            plan.restore_from = Some(plan.root.join("restored"));
+            install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
+        }
+        install::flip(&plan.target_layout().root, &plan.target).unwrap();
+        install::write_json(&plan.started_path(), &true).unwrap();
+        let verified = ResultRecord::verified(plan.snapshot.clone());
+        install::write_json(&plan.result_path(), &verified).unwrap();
+        let host = Fake {
+            flip_links: true,
+            enabled: [plan.previous_layout().service.clone()].into(),
+            database: Some((plan.database.clone(), plan.operation)),
+            ..Fake::default()
+        };
+        (plan, host)
+    }
+
+    #[tokio::test]
+    async fn an_old_helpers_verified_result_is_final_only_once_the_target_starts_at_boot() {
+        for prefix in ["orbit", "orbit-alt"] {
+            for restore in [false, true] {
+                for failure in [None, Some("show"), Some("enable"), Some("disable")] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let layouts = install::layouts(dir.path(), prefix);
+                    let [hub, gateway] = &layouts;
+                    let (plan, mut host) = verified_by_an_old_helper(&layouts, restore);
+                    host.boot_failure = failure;
+                    let read = async || after_helper(plan.clone()).await.unwrap();
+
+                    let verified = read().await.unwrap();
+                    let settled = settle_boot(&plan, verified, &mut host).await.unwrap();
+                    let Some(call) = failure else {
+                        assert_eq!(settled.unwrap().outcome, Outcome::Verified);
+                        let boot = (hub.service.clone(), plan.target.clone());
+                        assert_eq!(host.boot(&layouts), boot);
+                        assert_eq!(numbers(&plan.database), [2]);
+                        continue;
+                    };
+                    // From here on no Hub that resumes this Operation can settle it as verified.
+                    assert!(settled.is_none());
+                    assert!(read().await.is_none());
+
+                    let result =
+                        continue_swap(&plan, async |plan| run_worker(plan, &mut host).await)
+                            .await
+                            .unwrap();
+                    assert_eq!(result.outcome, Outcome::SwitchedBack);
+                    let message = result.message.unwrap();
+                    assert!(
+                        message.contains(&format!("systemctl {call} failed")),
+                        "{message}"
+                    );
+                    assert_eq!(read().await.unwrap().outcome, Outcome::SwitchedBack);
+                    let boot = (gateway.service.clone(), plan.previous.clone());
+                    assert_eq!(host.boot(&layouts), boot);
+                    let stop = host
+                        .units
+                        .iter()
+                        .position(|unit| *unit == format!("stop {}", hub.service));
+                    let start = host
+                        .units
+                        .iter()
+                        .position(|unit| *unit == format!("restart {}", gateway.service));
+                    assert!(stop.unwrap() < start.unwrap(), "{:?}", host.units);
+                    // Without a restore both Gateways share one database. After one, the backup comes back.
+                    assert_eq!(numbers(&plan.database), [if restore { 1 } else { 2 }]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_target_that_the_helper_made_start_at_boot_is_never_switched_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let layouts = install::layouts(dir.path(), "orbit");
+        let plan = bridge(&layouts, false);
+        let mut host = Fake {
+            flip_links: true,
+            enabled: [plan.previous_layout().service.clone()].into(),
+            ..Fake::default()
+        };
+        run_worker(&plan, &mut host).await.unwrap();
+        let verified = after_helper(plan.clone()).await.unwrap().unwrap();
+        host.boot_failure = Some("show");
+        let settled = settle_boot(&plan, verified, &mut host).await.unwrap();
+        assert_eq!(settled.unwrap().outcome, Outcome::Verified);
+        assert_eq!(
+            host.boot_failure,
+            Some("show"),
+            "systemd was not asked again"
+        );
+    }
+
+    #[test]
+    fn a_running_target_recovers_with_its_own_binary_under_the_launchers_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = bridge(&install::layouts(dir.path(), "orbit"), false);
+        let runner = |recovery, running: &str| {
+            let command = plan.command(recovery, running);
+            let args: Vec<_> = command.as_std().get_args().map(PathBuf::from).collect();
+            let unit = args[0].to_str().unwrap().to_owned();
+            (unit, args[args.len() - 3].clone())
+        };
+        let unit = format!("--unit=orbit-gateway-release-{}-recover", plan.operation);
+        let target = install::binary(plan.target_layout(), &plan.target);
+        assert_eq!(runner(true, &plan.target), (unit.clone(), target));
+        let previous = install::binary(plan.previous_layout(), &plan.previous);
+        assert_eq!(runner(true, &plan.previous), (unit, previous.clone()));
+        assert_eq!(runner(false, &plan.target).1, previous);
     }
 
     #[tokio::test]
@@ -1290,7 +1506,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let plan = plan(root.path());
         let mut host = Fake::default();
-        let outcome = switch(&plan, &mut host, false).await;
+        let outcome = switch(&plan, &mut host, None).await;
         assert_eq!(outcome.outcome, Outcome::Verified);
         assert_eq!(
             host.events,
@@ -1311,7 +1527,7 @@ mod tests {
             broker_config_error: Some("nats-server -t failed Bearer synthetic-bridge-value".into()),
             ..Fake::default()
         };
-        let outcome = switch(&plan, &mut host, false).await;
+        let outcome = switch(&plan, &mut host, None).await;
         assert_eq!(outcome.outcome, Outcome::Failed);
         assert_eq!(
             outcome.error_code.as_deref(),
@@ -1334,7 +1550,7 @@ mod tests {
         let mut plan = plan(root.path());
         plan.rollback = true;
         let mut host = Fake::default();
-        let outcome = switch(&plan, &mut host, false).await;
+        let outcome = switch(&plan, &mut host, None).await;
         assert_eq!(outcome.outcome, Outcome::Verified);
         assert_eq!(
             host.events,
@@ -1353,7 +1569,7 @@ mod tests {
             unhealthy: vec![plan.target.clone()],
             ..Fake::default()
         };
-        let outcome = switch(&plan, &mut host, false).await;
+        let outcome = switch(&plan, &mut host, None).await;
         assert_eq!(outcome.outcome, Outcome::SwitchedBack);
         assert_eq!(
             host.events,
@@ -1378,7 +1594,7 @@ mod tests {
             unhealthy: vec![plan.target.clone()],
             ..Fake::default()
         };
-        let result = switch(&plan, &mut host, false).await;
+        let result = switch(&plan, &mut host, None).await;
         assert_eq!(result.outcome, Outcome::SwitchedBack);
         assert_eq!(
             host.events,
@@ -1396,7 +1612,7 @@ mod tests {
 
         host.events.clear();
         host.unhealthy = vec![plan.previous.clone()];
-        let result = switch(&plan, &mut host, true).await;
+        let result = switch(&plan, &mut host, Some("interrupted")).await;
         assert_eq!(result.outcome, Outcome::Failed);
         assert_eq!(
             host.events,
@@ -1421,7 +1637,8 @@ mod tests {
         let mut host = Fake::default();
         let recovered = continue_swap(&plan, async |plan| {
             let interrupted = install::read_json::<bool>(&plan.started_path())?.is_some();
-            let result = switch(plan, &mut host, interrupted).await;
+            let reason = interrupted.then_some("the release swap was interrupted");
+            let result = switch(plan, &mut host, reason).await;
             install::write_json(&journal.join("result.json"), &result)?;
             anyhow::bail!("unit exited after recording recovery")
         })
@@ -1466,7 +1683,7 @@ mod tests {
             let plan = plan.clone();
             async move { continue_swap(&plan, async |_| panic!("a second unit must not start")).await }
         });
-        let result = switch(&plan, &mut Fake::default(), false).await;
+        let result = switch(&plan, &mut Fake::default(), None).await;
         install::write_json(&plan.result_path(), &result).unwrap();
         drop(lock);
         let resumed = wait.await.unwrap().unwrap();
