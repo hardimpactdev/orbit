@@ -43,6 +43,10 @@ pub const NATS_SERVER_VERSION: &str = "2.15.2";
 pub const NATS_SERVER_LINUX_AMD64_SHA256: &str =
     "67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff";
 
+/// SHA-256 of the `nats-server` executable inside that archive, which a running broker's process is compared with.
+pub const NATS_SERVER_LINUX_AMD64_EXECUTABLE_SHA256: &str =
+    "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66";
+
 /// Secret text, such as a private key PEM. `Debug` prints `[REDACTED]`, and the memory is cleared on drop. It
 /// serializes as the plain string, so it belongs only inside a sealed order.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

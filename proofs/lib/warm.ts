@@ -13,11 +13,11 @@ async function finish(w: World, path: string, method: string, body: object) {
 
 // Every Node gets its role. A bare one gets an app role once and loses it again, since
 // the packages that leaves behind are what a proof would otherwise wait for. Docker
-// stays off until a role wants it.
+// and Varnish stay off until a role wants them.
 export async function warmNodes(w: World) {
   await settle(
     appNodes(w).map(async (node) => {
-      script(w, node, "systemctl disable --now docker.service docker.socket containerd.service", 60);
+      script(w, node, "systemctl disable --now docker.service docker.socket containerd.service varnish.service varnishncsa.service", 60);
       const role = spec(w).roles[node];
       await finish(w, `/nodes/${node}/roles`, "POST", { role: role ?? "app-prod" });
       if (!role) await finish(w, `/nodes/${node}/roles/app-prod`, "DELETE", { force: true });

@@ -14,11 +14,12 @@ type Expected = {
 
 // The steps every lifecycle proof repeats: admit an Operation and follow it to its end,
 // refuse a request and show that nothing was recorded, and keep both as evidence.
-export function lifecycle(w: World, { facts, outcomes }: Observations) {
+// `automatic` names the kind of Operation the Gateway may start by itself at any moment.
+export function lifecycle(w: World, { facts, outcomes }: Observations, automatic?: string) {
   const operations = () => {
     const page = api(w, "/operations?limit=200");
     expect(page.status).toBe(200);
-    return page.data.map((op: any) => op.id) as string[];
+    return page.data.filter((op: any) => op.kind !== automatic).map((op: any) => op.id) as string[];
   };
 
   function call(method: string, path: string, body?: object, options: Request = {}) {

@@ -11,7 +11,7 @@ use chrono::Utc;
 use orbit_proto::ActionError;
 use orbit_proto::hub_switch::{
     BrokerHandoffSide, BrokerHandoffStage, BrokerHandoffStep, BrokerPassiveInstall, HubEndpoints,
-    HubRetirement, HubSwitchError, HubSwitchPrepare, HubSwitchStep, RollbackReason,
+    HubRetirement, HubSwitchError, HubSwitchPhase, HubSwitchPrepare, HubSwitchStep, RollbackReason,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -44,28 +44,35 @@ fn failure(err: &anyhow::Error) -> ActionError {
     ActionError::coded(code, format!("{err:#}"))
 }
 
-fn stager(ctx: &Context) -> Stager<HubTarget> {
+fn target(ctx: &Context) -> HubTarget {
     let mut target = HubTarget::system(&ctx.roles);
     // The broker the daemon dialed: applying the same one again moves nothing.
     target.nats_url = Some(ctx.nats_url.clone());
+    target
+}
+
+/// A switch the running daemon follows at once instead of at its next start.
+fn stager(ctx: &Context) -> Stager<HubTarget> {
+    let mut target = target(ctx);
     if let Some(link) = &ctx.nats {
-        // The running daemon follows the switched broker at once instead of at its next start.
-        let (client, runtime) = (link.client.clone(), link.runtime.clone());
+        let link = link.clone();
         target = target.with_reconnect(move |url| {
-            let (client, url) = (client.clone(), url.to_owned());
-            runtime.spawn(async move {
-                if let Err(err) = client.set_server_pool(url.as_str()).await {
-                    tracing::warn!(%err, nats = %url, "set the switched NATS broker");
-                    return;
-                }
-                if let Err(err) = client.force_reconnect().await {
-                    tracing::warn!(%err, nats = %url, "reconnect to the switched NATS broker");
-                }
-            });
+            link.runtime
+                .spawn(reconnect(link.client.clone(), url.to_owned()));
             Ok(())
         });
     }
     Stager::new(Store::in_state_dir(&ctx.roles.state), target)
+}
+
+async fn reconnect(client: async_nats::Client, url: String) {
+    if let Err(err) = client.set_server_pool(url.as_str()).await {
+        tracing::warn!(%err, nats = %url, "set the switched NATS broker");
+        return;
+    }
+    if let Err(err) = client.force_reconnect().await {
+        tracing::warn!(%err, nats = %url, "reconnect to the switched NATS broker");
+    }
 }
 
 fn answer(outcome: &Outcome) -> Value {
@@ -95,13 +102,27 @@ pub fn prepare(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     Ok(out)
 }
 
-/// `hub_switch.execute`.
+/// `hub_switch.execute`. The daemon stays on the prior broker, which still has to carry this answer. [`follow`] moves it
+/// once the receipt is stored.
 pub fn execute(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let step: HubSwitchStep = input(params)?;
-    stager(ctx)
+    Stager::new(Store::in_state_dir(&ctx.roles.state), target(ctx))
         .switch(&step, Utc::now())
         .map(|outcome| answer(&outcome))
         .map_err(|err| failure(&err))
+}
+
+/// Moves the running daemon to the broker of the switch it has taken and answered. A switch that rolled back or was
+/// confirmed meanwhile moves nothing, so an execute order the journal answers again is safe to follow again.
+pub async fn follow(ctx: &Context) {
+    let Some(link) = &ctx.nats else { return };
+    match Store::in_state_dir(&ctx.roles.state).load() {
+        Ok(Some(state)) if state.phase == HubSwitchPhase::Switched => {
+            reconnect(link.client.clone(), state.effective().nats_url.clone()).await;
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(err = format!("{err:#}"), "read the hub switch to follow"),
+    }
 }
 
 /// `hub_switch.confirm`.

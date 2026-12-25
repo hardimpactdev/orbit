@@ -114,24 +114,29 @@ export function maskApparmor(w: World) {
     writeFileSync(nestedSetting(w), "N\n", { flag: "wx", mode: 0o444 });
 }
 
-export function createPool(w: World) {
+// A package installer syncs after every step. Nothing here outlives a host crash usefully,
+// so no write has to wait for the disk.
+const mountOptions = "btrfs.mount_options=user_subvol_rm_allowed,nobarrier";
+
+export function createPool(w: World, run = incus, host = command) {
   const name = volumePool(w);
   const kept = name !== w.id;
   if (kept) {
-    const pools = JSON.parse(incus("query", "/1.0/storage-pools?recursion=1"));
+    const pools = JSON.parse(run("query", "/1.0/storage-pools?recursion=1"));
     const pool = pools.find((p: any) => p.name === name);
     if (pool && (pool.driver !== "btrfs" || pool.config["user.proof-golden"] !== "pool"))
       throw Error(name + " is not a proof pool");
-    if (pool) return;
+    // Incus remounts a pool that was made without them.
+    if (pool) return void run("storage", "set", name, mountOptions);
   }
   // Incus owns the sparse loop file, mount and loop device for this tagged pool.
   // Check backing space too, since df on the loop cannot see host exhaustion.
-  const available = command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1);
+  const available = host(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1);
   // A kept pool also holds the template and the one that replaces it.
   const size = spec(w).poolGiB! * (kept ? 2 : 1);
   const required = size + 2;
   if (!(Number(available) >= required * 2 ** 30)) throw Error(`need ${required} GiB free for nested world`);
-  incus("storage", "create", name, "btrfs", `size=${size}GiB`, kept ? "user.proof-golden=pool" : "user.proof=" + w.id);
+  run("storage", "create", name, "btrfs", `size=${size}GiB`, mountOptions, kept ? "user.proof-golden=pool" : "user.proof=" + w.id);
 }
 
 // Shifted volumes keep plain owners on disk, so a clone fits any guest.

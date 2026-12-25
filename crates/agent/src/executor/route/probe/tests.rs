@@ -112,7 +112,11 @@ fn probe(address: &str, access: Option<Access>) -> Probe {
     }
 }
 
-async fn run(pki: &Pki, policy: Policy, access: Option<Access>) -> Result<ProbeReport, String> {
+async fn run(
+    pki: &Pki,
+    policy: Policy,
+    access: Option<Access>,
+) -> Result<ProbeReport, ActionError> {
     let address = site(pki, policy).await;
     let client = connector(&pki.root).unwrap();
     all(
@@ -146,18 +150,25 @@ async fn a_denied_direct_client_passes_only_when_the_policy_refuses() {
         .await
         .unwrap_err();
     assert!(
-        error.starts_with("route.probe_failed: shop.orbit at"),
+        error.code() == "route.probe_failed"
+            && error
+                .message()
+                .starts_with("route.probe_failed: shop.orbit at"),
         "{error}"
     );
     assert!(
-        error.contains("gave allowed where denied was expected"),
+        error
+            .message()
+            .contains("gave allowed where denied was expected"),
         "{error}"
     );
     let error = run(&pki, Policy::Refuse, Some(Access::Allowed))
         .await
         .unwrap_err();
     assert!(
-        error.contains("gave denied where allowed was expected"),
+        error
+            .message()
+            .contains("gave denied where allowed was expected"),
         "{error}"
     );
 }
@@ -174,7 +185,9 @@ async fn an_empty_policy_must_refuse_even_a_forwarded_loopback_claim() {
         .await
         .unwrap_err();
     assert!(
-        error.contains("gave allowed where denied was expected"),
+        error
+            .message()
+            .contains("gave allowed where denied was expected"),
         "{error}"
     );
 }
@@ -186,7 +199,9 @@ async fn only_the_policys_marked_refusal_counts_as_denied() {
         .await
         .unwrap_err();
     assert!(
-        error.contains("gave allowed where denied was expected"),
+        error
+            .message()
+            .contains("gave allowed where denied was expected"),
         "{error}"
     );
     run(&pki, Policy::ApplicationForbidden, Some(Access::Allowed))
@@ -209,11 +224,14 @@ async fn a_certificate_from_another_root_fails_the_probe() {
         .await
         .unwrap_err();
         assert!(
-            error.starts_with("route.probe_failed: shop.orbit at"),
+            error.code() == "route.probe_failed"
+                && error
+                    .message()
+                    .starts_with("route.probe_failed: shop.orbit at"),
             "{error}"
         );
         assert!(
-            error.to_ascii_lowercase().contains("certificate"),
+            error.message().to_ascii_lowercase().contains("certificate"),
             "{error}"
         );
     }
