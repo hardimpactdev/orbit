@@ -14,7 +14,7 @@ fi
 trap 'rm -rf -- "$package"' EXIT
 mkdir -p "$package/Sources/Orbit"
 cp -R Sources/OrbitCore "$package/Sources"
-cp Sources/Orbit/{DaemonRegistration,DesignTokens,OrbitMark,OrbitState,ToolInstaller,AgentSignature,RemoteControl}.swift "$package/Sources/Orbit"
+cp Sources/Orbit/{DaemonRegistration,DesignTokens,OrbitMark,OrbitState,ToolInstaller,AgentSignature,RemoteControl,KitStyle,SettingsView}.swift "$package/Sources/Orbit"
 cp -R Tests "$package"
 cat > "$package/Package.swift" <<'SWIFT'
 // swift-tools-version: 6.2

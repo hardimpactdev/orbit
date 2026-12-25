@@ -914,7 +914,7 @@ pub(crate) mod fake {
 
     /// How many loopback ports a test's setup tries before it gives up on finding one that is also free on the private
     /// address.
-    const CLAIM_ATTEMPTS: usize = 5;
+    pub(crate) const CLAIM_ATTEMPTS: usize = 5;
 
     /// Takes the socket a test claimed on exactly `at`, if one waits there, with `SO_REUSEADDR` set as the route's own
     /// bind sets it.
