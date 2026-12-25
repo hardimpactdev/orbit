@@ -812,6 +812,16 @@ impl Engine {
         // Ephemeral live preview frames never touch SQLite, never advance resume cursors,
         // and apply straight into the in-memory `ThreadState` overlay if held.
         if matches!(item, Item::LivePreview(_)) {
+            // A replace can arrive while a cold device window is loading. Keep it
+            // ahead of its appends, or the whole preview epoch would be lost.
+            if let Some((_, buffer)) = self.loading.get_mut(thread) {
+                buffer.push(BufferedItem {
+                    item,
+                    snapshot_floor: None,
+                    own_row: None,
+                });
+                return (false, false);
+            }
             let changed = self
                 .held
                 .get_mut(thread)
@@ -1206,6 +1216,17 @@ impl Engine {
         }
     }
 
+    /// The preview option is negotiated on the wire. Replace the request when
+    /// crossing rank zero, without invalidating an already synchronized window.
+    fn subscribe_at_rank(&mut self, id: &str, rank: u32) {
+        if self.subscribed.insert(id.to_owned(), rank).is_none() {
+            self.catching_up.insert(id.to_owned());
+        }
+        let generation = self.allocate_sub_generation(id);
+        self.connection
+            .subscribe_thread_from(id, self.resume_cursor(id), rank, generation);
+    }
+
     /// Subscribes a kept thread again after its stream ended, at its rank and committed cursor.
     /// False when the engine does not keep the thread.
     pub fn resubscribe(&mut self, id: &str) -> bool {
@@ -1263,21 +1284,8 @@ impl Engine {
         if let Some(ix) = self.index.get_mut(id) {
             ix.opened_at = now_ms();
         }
-        // The open thread catches up first.
-        let after = self.resume_cursor(id);
         if self.subscribed.get(id) != Some(&0) {
-            let generation = if self.subscribed.contains_key(id) {
-                self.sub_generation
-                    .get(id)
-                    .copied()
-                    .unwrap_or_else(|| self.allocate_sub_generation(id))
-            } else {
-                self.catching_up.insert(id.to_owned());
-                self.allocate_sub_generation(id)
-            };
-            self.connection
-                .subscribe_thread_from(id, after, 0, generation);
-            self.subscribed.insert(id.to_owned(), 0);
+            self.subscribe_at_rank(id, 0);
         }
         if !was_fill_eligible && self.is_synchronized(id) {
             self.fill(id);
@@ -1395,19 +1403,18 @@ impl Engine {
     pub fn close_thread(&mut self, id: &str) {
         self.cancel_page(id);
         self.open.retain(|open| open != id);
-        if !self.is_live_kept(id)
-            && !self.watched_parents.contains(id)
-            && !self.live_subagents.contains_key(id)
+        if (!self.settings.cover_active && self.settings.max_background_subscriptions == Some(0))
+            || !self.is_live_kept(id)
+                && !self.watched_parents.contains(id)
+                && !self.live_subagents.contains_key(id)
         {
             self.unsubscribe_only(id);
             if !self.is_kept(id) && !self.held.contains_key(id) {
                 self.forget(id, false);
             }
         } else {
-            if let Some(rank) = self.subscribed.get_mut(id) {
-                // The driver learns it too, so after a reconnect the open thread catches up first.
-                *rank = rank.saturating_add(1);
-                self.connection.rank_thread(id, *rank);
+            if self.subscribed.get(id) == Some(&0) {
+                self.subscribe_at_rank(id, 1);
             }
             self.revoke_fill_if_ineligible(id);
         }
@@ -1924,19 +1931,15 @@ impl Engine {
         for (id, rank) in ranked {
             match self.subscribed.get(&id) {
                 Some(now) if *now == rank => {}
+                Some(now) if *now == 0 || rank == 0 => {
+                    self.subscribe_at_rank(&id, rank);
+                }
                 // Only the order changes: a stream the server ended or refused stays down.
                 Some(_) => {
                     self.connection.rank_thread(&id, rank);
                     self.subscribed.insert(id, rank);
                 }
-                None => {
-                    let after = self.cursor(&id);
-                    let generation = self.allocate_sub_generation(&id);
-                    self.catching_up.insert(id.clone());
-                    self.connection
-                        .subscribe_thread_from(&id, after, rank, generation);
-                    self.subscribed.insert(id, rank);
-                }
+                None => self.subscribe_at_rank(&id, rank),
             }
         }
         // Unsubscribe background threads that fell outside the live cap, while keeping their
@@ -3438,7 +3441,10 @@ mod tests {
         assert!(engine.thread(&thread).is_none(), "left memory");
         open(&mut engine, &thread).await;
         let state = engine.thread(&thread).unwrap_or_else(|| panic!("reopened"));
-        assert!(state.synchronized, "already current, no marker will come");
+        assert!(
+            state.synchronized,
+            "preview renegotiation keeps the synchronized window"
+        );
         assert!(!state.entries.is_empty());
     }
 
@@ -4173,6 +4179,16 @@ mod tests {
         // Overflow kept threads stay in `kept` and retain their stored cursor on disk.
         assert!(engine.is_kept("idle-old"));
         assert_eq!(engine.cursor("idle-old"), Some(42));
+
+        let before = engine.sub_generation["working-1"];
+        open(&mut engine, "working-1").await;
+        let active = engine.sub_generation["working-1"];
+        assert_ne!(before, active, "opening renegotiates live previews");
+        engine.close_thread("working-1");
+        assert_ne!(
+            active, engine.sub_generation["working-1"],
+            "closing drops previews"
+        );
 
         // Opening an overflow idle thread subscribes it at rank 0; closing it unsubscribes
         // immediately without forgetting its cached rows.

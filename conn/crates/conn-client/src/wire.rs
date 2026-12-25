@@ -19,7 +19,7 @@ pub(crate) const MAX_JOINED_MESSAGE_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Maximum reconnect backoff delay.
-pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(10);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 /// Encodes one client wire frame to JSON text.
 pub(crate) fn encode_client_frame(frame: &FromClient) -> Result<String, serde_json::Error> {
@@ -214,7 +214,7 @@ pub(crate) fn decode_thread_stream_item(
     }
 }
 
-/// Exponential reconnect backoff starting at 250ms and capped at 10s.
+/// Exponential reconnect backoff starting at 250ms and capped at five minutes.
 #[derive(Debug, Clone)]
 pub(crate) struct Backoff {
     attempt: u32,
@@ -231,11 +231,22 @@ impl Backoff {
 
     /// Advances the attempt counter (starting at 1) and returns `(attempt, delay)`.
     pub(crate) fn next_delay(&mut self) -> (u32, Duration) {
+        self.next_for_platform(cfg!(target_os = "ios"))
+    }
+
+    fn next_for_platform(&mut self, mobile: bool) -> (u32, Duration) {
+        use std::hash::BuildHasher;
         let shift = self.attempt.min(16);
         let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
         let delay = INITIAL_BACKOFF.saturating_mul(multiplier).min(MAX_BACKOFF);
         self.attempt = self.attempt.saturating_add(1);
-        (self.attempt, delay)
+        if !mobile {
+            return (self.attempt, delay.min(Duration::from_secs(10)));
+        }
+        // Spread a fleet outage across the last quarter of each retry window.
+        let sample = std::collections::hash_map::RandomState::new().hash_one(self.attempt);
+        let jitter = sample % (u64::try_from(delay.as_millis()).unwrap_or(u64::MAX) / 4 + 1);
+        (self.attempt, delay - Duration::from_millis(jitter))
     }
 }
 
@@ -434,32 +445,18 @@ mod tests {
     }
 
     #[test]
-    fn backoff_doubles_and_caps_at_ten_seconds() {
+    fn backoff_spreads_attempts_and_resets_after_recovery() {
         let mut backoff = Backoff::new();
-        let expected = [
-            (1, Duration::from_millis(250)),
-            (2, Duration::from_millis(500)),
-            (3, Duration::from_secs(1)),
-            (4, Duration::from_secs(2)),
-            (5, Duration::from_secs(4)),
-            (6, Duration::from_secs(8)),
-            (7, Duration::from_secs(10)),
-            (8, Duration::from_secs(10)),
-        ];
-        for (want_attempt, want_delay) in expected {
-            let got = backoff.next_delay();
-            assert_eq!(
-                got,
-                (want_attempt, want_delay),
-                "backoff step {want_attempt} mismatch"
-            );
+        for attempt in 1..=16 {
+            let (n, delay) = backoff.next_for_platform(true);
+            let ceiling = (INITIAL_BACKOFF * (1 << (attempt - 1))).min(Duration::from_secs(300));
+            assert_eq!(n, attempt);
+            assert!((ceiling * 3 / 4..=ceiling).contains(&delay));
         }
         backoff.reset();
-        assert_eq!(
-            backoff.next_delay(),
-            (1, Duration::from_millis(250)),
-            "backoff must restart from 250ms after reset"
-        );
+        let (n, delay) = backoff.next_for_platform(true);
+        assert_eq!(n, 1);
+        assert!(delay <= INITIAL_BACKOFF);
     }
 
     #[test]

@@ -41,7 +41,11 @@ const TAG_PANELS_REQUESTS: &str = "panels.requests";
 const TAG_ANNOTATIONS_SUBSCRIBE: &str = "annotations.subscribe";
 const TAG_SUBSCRIBE_SERVER_CONFIG: &str = "subscribeServerConfig";
 const TAG_DISPATCH_COMMAND: &str = "orchestration.dispatchCommand";
-const PING_INTERVAL: Duration = Duration::from_secs(5);
+const PING_INTERVAL: Duration = if cfg!(target_os = "ios") {
+    Duration::from_secs(45)
+} else {
+    Duration::from_secs(5)
+};
 /// Store-owned background threads that may open (catch up) at once. The open thread (rank 0)
 /// never waits; the others queue by rank, so the visible state comes first and twenty threads
 /// do not compete for one socket and one server store at the same time.
@@ -63,7 +67,11 @@ const UDP_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Bounded liveness probe window on wake, foreground, or network-path changes.
 /// A healthy socket answers the ping well inside 1.5 s (zero teardown); a dead/blackholed
 /// socket triggers an immediate 0-backoff reconnect instead of stalling for 10-15 s.
-const PROBE_DEADLINE: Duration = Duration::from_millis(1500);
+const PROBE_DEADLINE: Duration = if cfg!(target_os = "ios") {
+    Duration::from_millis(750)
+} else {
+    Duration::from_millis(1500)
+};
 /// How many sessions a retry-safe call may be sent on before it fails with the session's error.
 const MAX_CALL_ATTEMPTS: u8 = 3;
 
@@ -116,8 +124,20 @@ pub(crate) enum Command {
     Probe {
         rebind_quic: bool,
     },
+    Pause(oneshot::Sender<()>),
+    Resume,
     Reconnect,
     Close,
+}
+
+impl Command {
+    /// Local cursor and priority updates must not mask a dead connection.
+    fn sends_frame(&self) -> bool {
+        !matches!(
+            self,
+            Self::SetThreadCursor { .. } | Self::RankThread { .. } | Self::Resume
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,6 +289,7 @@ struct DriverState {
     /// The session that just ended was closed by the server with `1008 access revoked`
     /// ([`is_access_revoked_close`]). Taken by the reconnect loop after each session.
     access_revoked: bool,
+    paused: bool,
     closed: bool,
 }
 
@@ -304,6 +325,7 @@ impl DriverState {
             generic_stream_ids: HashMap::new(),
             udp_negative_hint: None,
             access_revoked: false,
+            paused: false,
             closed: false,
         }
     }
@@ -615,6 +637,15 @@ impl DriverState {
             Command::CancelStream(stream_id) => {
                 self.pending_streams.retain(|s| s.stream_id != stream_id);
             }
+            Command::Pause(done) => {
+                self.paused = true;
+                let _ = done.send(());
+            }
+            Command::Resume => {
+                self.paused = false;
+                self.udp_negative_hint = None;
+                self.backoff.reset();
+            }
             Command::Probe { .. } => {
                 self.udp_negative_hint = None;
                 self.backoff.reset();
@@ -670,10 +701,16 @@ pub(crate) struct EnvironmentDiscovery {
 pub(crate) async fn fetch_environment_discovery(base: &url::Url) -> Option<EnvironmentDiscovery> {
     let url = base.join(".well-known/t3/environment").ok()?;
     // No redirects: the answer must come from this host, not one it points to.
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
+    static HTTP: std::sync::LazyLock<Result<reqwest::Client, reqwest::Error>> =
+        std::sync::LazyLock::new(|| {
+            let mut builder =
+                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            if cfg!(target_os = "ios") {
+                builder = builder.pool_idle_timeout(Duration::from_secs(2));
+            }
+            builder.build()
+        });
+    let http = HTTP.as_ref().ok()?;
     let response = http
         .get(url)
         .timeout(Duration::from_secs(10))
@@ -993,6 +1030,13 @@ pub(crate) async fn run(
 
     loop {
         drain_pending_commands(&mut state, &mut cmd_rx);
+        while state.paused && !state.closed {
+            let Some(cmd) = cmd_rx.recv().await else {
+                state.closed = true;
+                break;
+            };
+            state.handle_offline_command(cmd);
+        }
         if state.closed {
             break;
         }
@@ -1171,6 +1215,17 @@ pub(crate) async fn run(
             state.clear_active_streams();
             match outcome {
                 SessionOutcome::Closed => break,
+                SessionOutcome::Paused(done) => {
+                    let _ = done.send(());
+                    if events_tx
+                        .send(ClientEvent::Status(ConnectionStatus::Connecting))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 SessionOutcome::ReconnectNow => {
                     state.backoff.reset();
                     if events_tx
@@ -1311,6 +1366,17 @@ pub(crate) async fn run(
 
                 match outcome {
                     SessionOutcome::Closed => break,
+                    SessionOutcome::Paused(done) => {
+                        let _ = done.send(());
+                        if events_tx
+                            .send(ClientEvent::Status(ConnectionStatus::Connecting))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     SessionOutcome::ReconnectNow => {
                         state.backoff.reset();
                         if events_tx
@@ -1438,6 +1504,10 @@ async fn wait_backoff(
         tokio::select! {
             () = &mut sleep => return true,
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                Some(cmd @ Command::Pause(_)) => {
+                    state.handle_offline_command(cmd);
+                    return true;
+                }
                 Some(Command::Reconnect | Command::Probe { .. }) => {
                     state.udp_negative_hint = None;
                     state.backoff.reset();
@@ -1459,6 +1529,7 @@ async fn wait_backoff(
 }
 
 enum SessionOutcome {
+    Paused(oneshot::Sender<()>),
     Closed,
     ReconnectNow,
     Disconnected(String),
@@ -1498,6 +1569,7 @@ async fn run_session(
                         // Receiving any text frame (including multi-part snapshot chunks) proves
                         // the server connection is live; don't let keepalive drop a huge snapshot
                         // mid-transfer while the server is busy streaming frame parts.
+                        ping_interval.reset();
                         missed_pongs = 0;
                         probe_deadline = None;
                         let part_at = std::time::Instant::now();
@@ -1576,7 +1648,13 @@ async fn run_session(
                 return SessionOutcome::ReconnectNow;
             }
             maybe_cmd = cmd_rx.recv() => {
+                if maybe_cmd.as_ref().is_some_and(Command::sends_frame) {
+                    ping_interval.reset();
+                }
                 match maybe_cmd {
+                    Some(Command::Pause(done)) => {
+                        return pause_transport(state, &mut ws_write, done).await;
+                    }
                     Some(Command::Close) | None => {
                         state.closed = true;
                         let _ = send_client_frame(&mut ws_write, &FromClient::Eof).await;
@@ -1680,6 +1758,7 @@ async fn run_session_quic(
             maybe_msg = quic.recv_raw() => {
                 match maybe_msg {
                     Some((_lane, payload)) => {
+                        ping_interval.reset();
                         missed_pongs = 0;
                         probe_deadline = None;
                         let started_at = std::time::Instant::now();
@@ -1736,7 +1815,13 @@ async fn run_session_quic(
                 return SessionOutcome::ReconnectNow;
             }
             maybe_cmd = cmd_rx.recv() => {
+                if maybe_cmd.as_ref().is_some_and(Command::sends_frame) {
+                    ping_interval.reset();
+                }
                 match maybe_cmd {
+                    Some(Command::Pause(done)) => {
+                        return pause_transport(state, &mut writer, done).await;
+                    }
                     Some(Command::Close) | None => {
                         state.closed = true;
                         let _ = send_client_frame(&mut writer, &FromClient::Eof).await;
@@ -1800,6 +1885,7 @@ async fn run_session_v3(
             maybe_msg = ws_read.next() => {
                 match maybe_msg {
                     Some(frame) if frame.opcode() == OpCode::Binary => {
+                        ping_interval.reset();
                         missed_pongs = 0;
                         probe_deadline = None;
                         let started_at = std::time::Instant::now();
@@ -1860,7 +1946,13 @@ async fn run_session_v3(
                 return SessionOutcome::ReconnectNow;
             }
             maybe_cmd = cmd_rx.recv() => {
+                if maybe_cmd.as_ref().is_some_and(Command::sends_frame) {
+                    ping_interval.reset();
+                }
                 match maybe_cmd {
+                    Some(Command::Pause(done)) => {
+                        return pause_transport(state, &mut writer, done).await;
+                    }
                     Some(Command::Close) | None => {
                         state.closed = true;
                         let _ = send_client_frame(&mut writer, &FromClient::Eof).await;
@@ -1890,6 +1982,25 @@ async fn run_session_v3(
             }
         }
     }
+}
+
+/// Notify the server before dropping the transport. A blocked writer must
+/// never hold up suspension or delay a reconnect on the next foreground.
+async fn pause_transport<S: FrameSink>(
+    state: &mut DriverState,
+    writer: &mut S,
+    done: oneshot::Sender<()>,
+) -> SessionOutcome {
+    state.paused = true;
+    let requests: Vec<_> = state.in_flight_streams.keys().cloned().collect();
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        for request_id in requests {
+            send_client_frame(writer, &FromClient::Interrupt { request_id }).await?;
+        }
+        send_client_frame(writer, &FromClient::Eof).await
+    })
+    .await;
+    SessionOutcome::Paused(done)
 }
 
 async fn restore_subscriptions_and_pending<S>(
@@ -2098,7 +2209,8 @@ where
                 send_client_frame(ws_write, &FromClient::Interrupt { request_id }).await?;
             }
         }
-        Command::Probe { .. } | Command::Reconnect => {}
+        Command::Probe { .. } | Command::Reconnect | Command::Resume => {}
+        Command::Pause(done) => state.handle_offline_command(Command::Pause(done)),
         Command::Close => {
             state.closed = true;
         }
@@ -2963,6 +3075,41 @@ mod tests {
             state.thread_subs.get("t").and_then(|s| s.after_sequence),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn pause_interrupts_streams_and_preserves_the_committed_cursor() {
+        let mut state = state();
+        state.subscribe_from("visible".into(), Some(4), 0, 3);
+        let mut frames = Vec::new();
+        let sink = futures::sink::unfold(&mut frames, |frames, frame: Frame| async move {
+            frames.push(frame);
+            Ok::<_, WebSocketError>(frames)
+        });
+        let mut sink = std::pin::pin!(sink);
+        send_thread_subscribe(&mut state, "visible", &mut sink)
+            .await
+            .expect("subscribe");
+        let (done, _receipt) = oneshot::channel();
+        assert!(matches!(
+            pause_transport(&mut state, &mut sink, done).await,
+            SessionOutcome::Paused(_)
+        ));
+        state.clear_active_streams();
+        assert!(state.paused);
+        state.handle_offline_command(Command::Resume);
+        assert!(!state.paused);
+        restore_subscriptions_and_pending(&mut state, &mut sink)
+            .await
+            .expect("restore");
+        let frames: Vec<_> = frames
+            .iter()
+            .map(|frame| String::from_utf8_lossy(frame.payload()))
+            .collect();
+        assert!(frames[1].contains("Interrupt"));
+        assert!(frames[2].contains("Eof"));
+        assert!(frames[3].contains(r#""changesAfterSequence":4"#));
+        assert!(frames[3].contains(r#""acceptLivePreviews":true"#));
     }
 
     /// What `send_thread_subscribe` records when a subscribe goes out.

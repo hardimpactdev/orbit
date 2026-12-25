@@ -223,6 +223,8 @@ pub struct OrbitFleetNode {
     pub host: String,
     pub wireguard_ip: Option<String>,
     pub online: bool,
+    /// Only an explicit offline report should suppress automatic phone connections.
+    pub confirmed_offline: bool,
     pub version: Option<String>,
     /// Operating system reported by the Gateway (`"macos"`, `"linux"`, `"ipados"`).
     pub platform: Option<String>,
@@ -271,7 +273,7 @@ struct NodeRow {
     host: String,
     wireguard_ip: Option<String>,
     #[serde(default)]
-    online: bool,
+    online: Option<bool>,
     #[serde(default)]
     version: Option<String>,
     #[serde(default)]
@@ -296,7 +298,8 @@ impl From<NodeRow> for OrbitFleetNode {
             name: row.name,
             host: row.host,
             wireguard_ip: row.wireguard_ip,
-            online: row.online,
+            online: row.online.unwrap_or(false),
+            confirmed_offline: row.online == Some(false),
             version: row.version,
             platform: row.platform,
             remote_control: row.remote_control,

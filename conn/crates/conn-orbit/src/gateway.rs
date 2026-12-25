@@ -333,7 +333,12 @@ impl OrbitGateway {
         let hub = crate::hub_identity::HubIdentityCell::default();
         let tls = recording_http_tls_config(hub.clone())
             .map_err(|error| GatewayError::Network(error.to_string()))?;
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if cfg!(target_os = "ios") {
+            // Reuse connections within a fleet read, then release the idle sockets.
+            builder = builder.pool_idle_timeout(Duration::from_secs(2));
+        }
+        let http = builder
             .use_preconfigured_tls(tls)
             .redirect(reqwest::redirect::Policy::none())
             .build()

@@ -230,9 +230,15 @@ struct WorkspaceRootView: View {
         // fleet, so the machine chip can offer a Node that is up.
         .task(id: scenePhase == .active ? feedSignature(store.environmentId, store.status == .connected) : nil) {
             guard scenePhase == .active, store.environmentId != nil else { return }
-            while !Task.isCancelled {
+            if store.hasConnected && store.status == .connecting { return }
+            await store.discoverLinked()
+        }
+        // A manual or demand-driven refresh can also discover an offline Node.
+        .task(id: scenePhase == .active && store.hasDeferredNodes) {
+            guard scenePhase == .active else { return }
+            while store.hasDeferredNodes && !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(Int.random(in: 240...300))) } catch { return }
                 await store.discoverLinked()
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
         .task(id: store.environmentId) {

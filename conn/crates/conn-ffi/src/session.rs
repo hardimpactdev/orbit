@@ -199,7 +199,8 @@ pub(crate) enum Effect<C> {
         saved: Option<FfiSavedSession>,
     },
     Disconnect(C),
-    Probe(C),
+    Pause(C),
+    Resume(C),
     Reconnect(C),
     Save(Option<FfiSavedSession>),
     /// Open the offline thread cache of the server identified by `identity`.
@@ -266,6 +267,7 @@ struct Attempt<C> {
     /// Which server this is (its Orbit server id). The offline
     /// cache opens only once it is known, and belongs to it.
     identity: Option<String>,
+    offline_requested: bool,
     offline_ready: bool,
 }
 
@@ -445,6 +447,7 @@ impl<C: SessionCore> Machine<C> {
             may_recover: may_recover == Recover::Allowed,
             peek_lifetime: None,
             identity: None,
+            offline_requested: false,
             offline_ready: false,
         });
         fx.push(Effect::Start {
@@ -577,45 +580,35 @@ impl<C: SessionCore> Machine<C> {
         fx
     }
 
-    /// The app came back to the foreground. A connection that is up or coming up, and has not
-    /// been through the background since, is left alone: nudging it would tear down a working
-    /// socket and every stream on it (a cold launch's first `.active` did exactly that).
-    ///
-    /// When returning from the background while `Connected` or `Connecting`, emit a bounded
-    /// liveness [`Effect::Probe`] (with QUIC UDP rebind) instead of unconditionally tearing down
-    /// the socket: healthy sockets stay up with zero stream churn, while dead/reclaimed sockets
-    /// trigger an immediate 0-backoff reconnect within ~1.5 s.
+    /// Releasing the driver's pause probes the path with a fresh handshake.
+    /// Queuing a second probe or retry here would dial an unreachable Node twice.
     pub(crate) fn foreground(&mut self) -> Effects<C> {
-        let live = self.attempt.as_ref().is_some_and(|a| {
-            matches!(
-                a.status,
-                FfiConnectionStatus::Connected | FfiConnectionStatus::Connecting
-            )
-        });
-        if live && !std::mem::take(&mut self.backgrounded) {
-            return Vec::new();
+        let was_backgrounded = std::mem::take(&mut self.backgrounded);
+        let Some(attempt) = self.attempt.as_mut() else {
+            return self.retry();
+        };
+        if !was_backgrounded {
+            return match attempt.status {
+                FfiConnectionStatus::Connected | FfiConnectionStatus::Connecting => Vec::new(),
+                _ => self.retry(),
+            };
         }
-        self.backgrounded = false;
-        if live {
-            let mut fx: Effects<C> = self
-                .attempt
-                .as_mut()
-                .map(|a| {
-                    a.failed_tries = 0;
-                    a.start_retries = 0;
-                    a.core.clone().map(Effect::Probe).into_iter().collect()
-                })
-                .unwrap_or_default();
-            self.begin_grace(&mut fx);
-            return fx;
-        }
-        self.retry()
+        attempt.failed_tries = 0;
+        attempt.start_retries = 0;
+        let mut fx = attempt
+            .core
+            .clone()
+            .map(Effect::Resume)
+            .into_iter()
+            .collect();
+        self.begin_grace(&mut fx);
+        fx
     }
 
-    /// The app went to the background: the next foreground may find the socket dead.
+    /// Stop the transport without losing the desired streams, session or outbox.
     pub(crate) fn background(&mut self) -> Effects<C> {
         self.backgrounded = true;
-        Vec::new()
+        self.core().map(Effect::Pause).into_iter().collect()
     }
 
     /// Where a link opens. Only a link for this session's already known identity stays here;
@@ -675,6 +668,7 @@ impl<C: SessionCore> Machine<C> {
     pub(crate) fn open_thread(&mut self, thread_id: String) -> Effects<C> {
         let mut fx = Vec::new();
         let previous = self.open_thread.replace(thread_id.clone());
+        fx.extend(self.prepare_if_needed());
         if let Some(core) = self.core() {
             if let Some(previous) = previous.filter(|p| *p != thread_id) {
                 fx.push(Effect::CloseThread {
@@ -727,6 +721,9 @@ impl<C: SessionCore> Machine<C> {
         self.server_url = Some(server_url);
         // Identify first: another server than before drops the open thread.
         let mut fx = self.identified(id, environment_id.or(saved_identity));
+        if self.backgrounded {
+            fx.push(Effect::Pause(core.clone()));
+        }
         fx.extend(
             self.open_thread
                 .clone()
@@ -764,6 +761,7 @@ impl<C: SessionCore> Machine<C> {
         attempt.status = FfiConnectionStatus::Connecting;
         attempt.early_failure = None;
         attempt.failed_tries = 0;
+        attempt.offline_requested = false;
         attempt.offline_ready = false;
         let mut fx: Effects<C> = attempt
             .core
@@ -877,7 +875,7 @@ impl<C: SessionCore> Machine<C> {
             self.grace = None;
         }
         attempt.status = status;
-        Vec::new()
+        self.prepare_if_needed().into_iter().collect()
     }
 
     /// The live connection ended for good.
@@ -956,7 +954,7 @@ impl<C: SessionCore> Machine<C> {
         fx
     }
 
-    /// The attempt's server is now known: open its cache.
+    /// The server is now known. Only a connected or visible scope needs a cache.
     fn identified(&mut self, id: u64, identity: Option<String>) -> Effects<C> {
         let Some(identity) = identity else {
             return Vec::new();
@@ -976,13 +974,30 @@ impl<C: SessionCore> Machine<C> {
             // Another server than this scope had: its threads and workspace don't carry over.
             self.has_connected = false;
             self.identity_epoch += 1;
-            if let (Some(thread_id), Some(core)) = (self.open_thread.take(), core.clone()) {
+            if let (Some(thread_id), Some(core)) = (self.open_thread.take(), core) {
                 fx.push(Effect::CloseThread { core, thread_id });
             }
         }
-        self.last_identity = Some(identity.clone());
-        fx.extend(core.map(|core| Effect::PrepareOffline { id, core, identity }));
+        self.last_identity = Some(identity);
+        fx.extend(self.prepare_if_needed());
         fx
+    }
+
+    /// The launch peek already supplies saved rows. A failed automatic dial
+    /// should not create a set of permanent SQLite workers.
+    fn prepare_if_needed(&mut self) -> Option<Effect<C>> {
+        let attempt = self.attempt.as_mut()?;
+        if attempt.offline_requested || (!attempt.connected_once && self.open_thread.is_none()) {
+            return None;
+        }
+        let core = attempt.core.clone()?;
+        let identity = attempt.identity.clone()?;
+        attempt.offline_requested = true;
+        Some(Effect::PrepareOffline {
+            id: attempt.id,
+            core,
+            identity,
+        })
     }
 
     pub(crate) fn offline_ready(&mut self, id: u64) -> Effects<C> {
@@ -1065,6 +1080,7 @@ pub struct ConnSession {
     offline: Mutex<Option<(u64, Arc<OfflineReader>)>>,
     /// The Hub Project identity this session's connections resolve threads with.
     hub: Mutex<crate::project_sync::HubProjection>,
+    drains: Mutex<Option<[tokio::sync::oneshot::Receiver<()>; 2]>>,
     this: Weak<ConnSession>,
 }
 
@@ -1087,6 +1103,7 @@ impl ConnSession {
             cache_dir,
             offline: Mutex::new(None),
             hub: Mutex::default(),
+            drains: Mutex::default(),
             this: this.clone(),
         })
     }
@@ -1151,7 +1168,10 @@ impl ConnSession {
     fn apply(&self, effect: Effect<Arc<ConnCore>>) {
         match effect {
             Effect::Disconnect(core) => core.disconnect(),
-            Effect::Probe(core) => core.probe(true),
+            Effect::Pause(core) => {
+                *self.drains.lock().unwrap_or_else(|e| e.into_inner()) = Some(core.pause());
+            }
+            Effect::Resume(core) => core.resume(),
             Effect::Reconnect(core) => core.reconnect(),
             Effect::Save(session) => self.listener.on_save(session),
             Effect::Start { id, target, saved } => {
@@ -1650,6 +1670,14 @@ impl ConnSession {
                         inventory_complete,
                     });
                 }
+                // Reachability only gates automatic iPhone fanout. Keep the registration
+                // selectable and never treat an offline host as a stopped Instance.
+                let offline: HashSet<_> = fleet
+                    .registry_nodes
+                    .iter()
+                    .filter(|n| n.confirmed_offline)
+                    .map(|n| n.name.as_str())
+                    .collect();
                 let targets: Vec<_> = fleet.nodes.into_iter().chain(fleet.instances).collect();
                 let saved = saved_sessions
                     .iter()
@@ -1670,8 +1698,17 @@ impl ConnSession {
                     now_ms: 0,
                 });
                 let wanted: HashSet<_> = plan.connect.into_iter().chain(plan.pair).collect();
+                let mut deferred = Vec::new();
                 let mut endpoints = std::collections::BTreeMap::<String, Vec<_>>::new();
                 for target in &targets {
+                    if target.is_node() && target.node_name().is_some_and(|n| offline.contains(n)) {
+                        if wanted.contains(&target.server_id) {
+                            let mut node = crate::orbit::map_orbit_environment(target, false);
+                            node.is_awake = false;
+                            deferred.push(node);
+                        }
+                        continue;
+                    }
                     let url = url::Url::parse(&target.url)
                         .map(|u| u.to_string())
                         .unwrap_or_else(|_| target.url.clone());
@@ -1696,6 +1733,7 @@ impl ConnSession {
                     })
                     .map(|t| crate::orbit::map_orbit_environment(t, false))
                     .collect();
+                linked.extend(deferred);
                 let mut unresolved_endpoints = Vec::new();
                 let mut unresolved_server_ids = Vec::new();
                 let mut gone_server_ids = Vec::new();
@@ -1920,11 +1958,18 @@ impl ConnSession {
         self.step(Machine::foreground);
     }
 
-    /// The app went to the background: save the thread list now, for the next launch.
+    /// Stop delivery and flush the thread cache before suspension.
     pub fn background(&self) {
         self.step(Machine::background);
-        if let Some(core) = self.core() {
-            core.save_shell();
+    }
+
+    /// Wait for this session's background transport and cache drains, off the UI thread.
+    pub async fn finish_background(&self) {
+        let receipts = self.drains.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(receipts) = receipts {
+            for receipt in receipts {
+                let _ = receipt.await;
+            }
         }
     }
 
@@ -2267,6 +2312,36 @@ mod tests {
     }
 
     #[test]
+    fn cache_waits_for_a_connection_or_an_open_thread_and_starts_once() {
+        for open_first in [true, false] {
+            let mut m = Machine::<FakeCore>::new();
+            m.launch(None);
+            let prepares = |fx: Effects<FakeCore>| {
+                fx.iter()
+                    .filter(|e| matches!(e, Effect::PrepareOffline { .. }))
+                    .count()
+            };
+            assert_eq!(
+                prepares(m.attached(
+                    1,
+                    FakeCore::default(),
+                    "http://agent/".into(),
+                    Some("agent".into())
+                )),
+                0
+            );
+            if open_first {
+                assert_eq!(prepares(m.open_thread("thread".into())), 1);
+            }
+            assert_eq!(
+                prepares(m.status(1, FfiConnectionStatus::Connected)),
+                usize::from(!open_first)
+            );
+            assert_eq!(prepares(m.status(1, FfiConnectionStatus::Connected)), 0);
+        }
+    }
+
+    #[test]
     fn a_rejection_before_the_connection_is_handed_over_still_ends_the_attempt() {
         let mut m = Machine::<FakeCore>::new();
         let _ = m.connect_primary_agent();
@@ -2534,46 +2609,27 @@ mod tests {
         assert!(m.state().shows_offline);
     }
 
-    /// A launch's first foreground leaves a working connection alone; one after the background
-    /// probes liveness without blindly tearing down a working socket, while a disconnected
-    /// connection retries immediately.
     #[test]
-    fn foreground_probes_live_connection_only_after_the_background() {
+    fn foreground_resumes_once_without_a_second_dial() {
         let mut m = Machine::<FakeCore>::new();
         let _ = m.launch(None);
         let _ = m.attached(1, FakeCore::default(), "http://agent/".into(), None);
         let _ = m.status(1, FfiConnectionStatus::Connected);
-        let probes =
-            |fx: &Effects<FakeCore>| fx.iter().filter(|e| matches!(e, Effect::Probe(_))).count();
-        let reconnects = |fx: &Effects<FakeCore>| {
-            fx.iter()
-                .filter(|e| matches!(e, Effect::Reconnect(_)))
-                .count()
-        };
-        let first = m.foreground();
-        assert_eq!(probes(&first), 0, "a cold launch keeps its connection");
-        assert_eq!(reconnects(&first), 0);
-
-        let _ = m.background();
-        let after_bg = m.foreground();
-        assert_eq!(
-            probes(&after_bg),
-            1,
-            "back from the background while live: bounded liveness probe"
+        assert!(m.foreground().is_empty(), "keep the launch connection");
+        for status in [FfiConnectionStatus::Connected, reconnecting(1)] {
+            let _ = m.status(1, status);
+            assert!(matches!(m.background().as_slice(), [Effect::Pause(_)]));
+            let fx = m.foreground();
+            assert!(matches!(fx.first(), Some(Effect::Resume(_))));
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Reconnect(_))));
+            assert!(grace_window(&fx).is_some());
+        }
+        assert!(
+            m.foreground()
+                .iter()
+                .any(|e| matches!(e, Effect::Reconnect(_))),
+            "a retry without a pause still interrupts backoff"
         );
-        assert_eq!(
-            reconnects(&after_bg),
-            0,
-            "live socket must not be blindly torn down on foreground"
-        );
-        let second = m.foreground();
-        assert_eq!(probes(&second), 0, "once");
-        assert_eq!(reconnects(&second), 0);
-
-        // If the connection was already Reconnecting, foreground still retries immediately.
-        let _ = m.status(1, reconnecting(1));
-        let while_reconnecting = m.foreground();
-        assert_eq!(reconnects(&while_reconnecting), 1);
     }
 
     #[test]
@@ -3058,7 +3114,7 @@ mod tests {
             None,
             Arc::new(Recorder::default()),
         );
-        // Zero saved credentials, zero demand: host Nodes (`nick`, `mini`) auto-connect; neither Instance connects.
+        // Offline hosts stay listed for explicit selection, without automatic dials.
         let idle = futures::executor::block_on(session.linked_nodes(
             "env-agent".into(),
             vec![],
@@ -3067,6 +3123,7 @@ mod tests {
             vec![],
         ))
         .unwrap();
+        assert!(idle.targets.iter().all(|target| !target.is_awake));
         let ids: std::collections::BTreeSet<_> = idle
             .targets
             .iter()

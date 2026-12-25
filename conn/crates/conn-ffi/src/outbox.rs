@@ -23,8 +23,8 @@ use crate::types::{FfiAttachment, FfiConnectionStatus, FfiThreadSnapshot, FfiTim
 
 /// How long one dispatch waits for the server before it counts as unanswered.
 pub(crate) const SEND_TIMEOUT: Duration = Duration::from_secs(60);
-/// The longest the delivery task sleeps without a nudge.
-const IDLE_WAKE: Duration = Duration::from_secs(30);
+/// Retry a failed database read even if no new message arrives.
+const READ_RETRY: Duration = Duration::from_secs(30);
 
 /// Where a reply on its way is, as its row says it.
 #[derive(
@@ -532,13 +532,10 @@ async fn list_and_sweep(
 /// A retry that is already due waits for a wake instead: offline, the connection's change wakes
 /// the task; online, this pass already started every due head that could go, and the rest wait
 /// on a delivery ending, a nudge or an echo.
-fn idle_wait(next_retry_at: Option<i64>, now: i64, connected: bool) -> Duration {
-    match next_retry_at {
-        Some(at) if connected && at > now => {
-            Duration::from_millis(u64::try_from(at - now).unwrap_or(0)).min(IDLE_WAKE)
-        }
-        _ => IDLE_WAKE,
-    }
+fn idle_wait(next_retry_at: Option<i64>, now: i64, connected: bool) -> Option<Duration> {
+    next_retry_at
+        .filter(|&at| connected && at > now)
+        .map(|at| Duration::from_millis(at.abs_diff(now)))
 }
 
 async fn upload_local_file(
@@ -811,6 +808,7 @@ pub(crate) async fn run(durable: Durable, mut live: Live) {
         }
         let connected = matches!(*live.status.borrow(), FfiConnectionStatus::Connected);
         let now = now_ms();
+        let mut read_failed = false;
         if connected {
             match outbox.ready(now, |_| true).await {
                 Ok(ready) => {
@@ -836,7 +834,10 @@ pub(crate) async fn run(durable: Durable, mut live: Live) {
                         });
                     }
                 }
-                Err(err) => eprintln!("conn-ffi: outbox read failed: {err}"),
+                Err(err) => {
+                    read_failed = true;
+                    eprintln!("conn-ffi: outbox read failed: {err}");
+                }
             }
         }
         // A failed read keeps the rows shown last time and deletes no files.
@@ -855,7 +856,10 @@ pub(crate) async fn run(durable: Durable, mut live: Live) {
         {
             return;
         }
-        let wait = idle_wait(outbox.next_retry_at().await.ok().flatten(), now, connected);
+        let wait = match outbox.next_retry_at().await {
+            Ok(at) if !read_failed => idle_wait(at, now, connected),
+            _ => Some(READ_RETRY),
+        };
         tokio::select! {
             () = nudge.notified() => {}
             changed = live.status.changed() => {
@@ -871,7 +875,12 @@ pub(crate) async fn run(durable: Durable, mut live: Live) {
                     eprintln!("conn-ffi: outbox reconcile failed: {err}");
                 }
             }
-            () = tokio::time::sleep(wait) => {}
+            () = async {
+                match wait {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
     }
 }
@@ -1160,25 +1169,28 @@ pub(crate) mod tests {
         let now = 1_000_000;
         assert_eq!(
             idle_wait(Some(0), now, false),
-            IDLE_WAKE,
+            None,
             "offline after a restart"
         );
         assert_eq!(
             idle_wait(Some(now + 5_000), now, false),
-            IDLE_WAKE,
+            None,
             "offline, later"
         );
         assert_eq!(
             idle_wait(Some(now - 1), now, true),
-            IDLE_WAKE,
+            None,
             "due and already started"
         );
         assert_eq!(
             idle_wait(Some(now + 2_000), now, true),
-            Duration::from_secs(2)
+            Some(Duration::from_secs(2))
         );
-        assert_eq!(idle_wait(Some(now + 120_000), now, true), IDLE_WAKE);
-        assert_eq!(idle_wait(None, now, true), IDLE_WAKE);
+        assert_eq!(
+            idle_wait(Some(now + 120_000), now, true),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(idle_wait(None, now, true), None);
     }
 
     async fn serve_http_upload(tcp: tokio::net::TcpStream) {

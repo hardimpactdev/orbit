@@ -1477,6 +1477,19 @@ impl Connection {
         let _ = self.cmd_tx.send(Command::Probe { rebind_quic });
     }
 
+    /// Stop the transport, keeping desired subscriptions and safe pending calls.
+    /// The receipt resolves after the driver has released the active session.
+    pub fn pause(&self) -> oneshot::Receiver<()> {
+        let (done, receipt) = oneshot::channel();
+        let _ = self.cmd_tx.send(Command::Pause(done));
+        receipt
+    }
+
+    /// Allow a backgrounded transport to reconnect immediately.
+    pub fn resume(&self) {
+        let _ = self.cmd_tx.send(Command::Resume);
+    }
+
     /// Drops any current WebSocket session or reconnect backoff sleep and reconnects immediately,
     /// preserving subscriptions and stream sequence cursors.
     pub fn reconnect(&self) {
