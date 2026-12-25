@@ -7,7 +7,7 @@ import { record } from "../lib/evidence";
 import { startPeer, type Sample } from "../lib/https";
 import { until } from "../lib/incus";
 import { apps } from "../lib/topology";
-import { create, domain, marker, name, project, publish, revisions, type Revision } from "./fixtures";
+import { create, domain, marker, name, project, publish, revisions, setup, type Revision } from "./fixtures";
 
 const [dev, node] = apps;
 const paths = { A: "initial-release", F: "not-ready", B: "cutover", C: "after-required", D: "after-warning" };
@@ -207,6 +207,15 @@ test(
       }
 
       await deploy("A");
+      // The Route keeps the target it has, and takes no other while this one is active.
+      const [own] = get(w, "/routes?instance=" + id);
+      const target = `/routes/${own.id}/target`;
+      const same = await setup(w, facts, target, { instance_id: id }, "PUT");
+      expect(same).toMatchObject({ kind: "route.target_set", node, input: { changed: false }, result: { route_id: own.id, changed: false } });
+      const taken = api(w, target, "PUT", { instance_id: source });
+      facts.push({ taken: { status: taken.status, code: taken.code } });
+      expect([taken.status, taken.code]).toEqual([409, "route.target_conflict"]);
+      expect(get(w, "/routes/" + own.id)).toMatchObject({ instance_id: id, status: "active" });
       const peer = startPeer(w, domain, [node], ["/"], 0, facts);
       let trace: Sample[] = [];
       await withCleanup(

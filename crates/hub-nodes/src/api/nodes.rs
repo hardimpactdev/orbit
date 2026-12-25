@@ -240,7 +240,10 @@ async fn check_requested_roles_singleton(node: &str, roles: &[String]) -> ApiRes
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "node.role_conflict",
-                format!("Role [{role}] is already assigned to node [{holder}]."),
+                format!(
+                    "Role [{}] is already assigned to node [{holder}].",
+                    ownership_name(role)
+                ),
             ));
         }
     }
@@ -553,11 +556,17 @@ async fn add(
     let mut requested = body.roles.clone();
     co_locate_dns(&mut requested);
     check_requested_roles_conflict(&requested)?;
+    let is_serving = state.is_serving_node(&body.name);
+    // The serving host adopts an Agent with the roles it has: a requested role is the one it records, whatever its name.
+    if is_serving && let Some(held) = db::get_node(&body.name).await? {
+        for role in &mut body.roles {
+            *role = recorded_role(&held, std::mem::take(role));
+        }
+    }
     body.roles.sort();
     body.roles.dedup();
     co_locate_dns(&mut body.roles);
 
-    let is_serving = state.is_serving_node(&body.name);
     let harden_ssh = body.harden_ssh.unwrap_or(!is_serving);
     let now = Utc::now();
     let deadline = now + state.node_add_timeout;
@@ -722,7 +731,8 @@ async fn check_enrollment(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "node.role_conflict",
                         format!(
-                            "Role [{role}] conflicts with assigned role [{}].",
+                            "Role [{}] conflicts with assigned role [{}].",
+                            ownership_name(role),
                             ownership_name(other)
                         ),
                     ));

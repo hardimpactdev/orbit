@@ -5,7 +5,7 @@ import { parseInventory } from "../lib/containers";
 import { diagnostic, protect, serialize, withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
 import { parseSamples, summarize } from "../lib/https";
-import { command, type World } from "../lib/incus";
+import { awake, boot, command, gate, opened, type World } from "../lib/incus";
 import { identityDigest } from "../lib/world";
 
 test("incomplete inventory is distinct from an empty project", () => {
@@ -15,6 +15,60 @@ test("incomplete inventory is distinct from an empty project", () => {
   for (const partial of [null, { config: null }, { expanded_devices: null }, { status: "Unknown" }])
     expect(parseInventory(JSON.stringify([row, partial && { ...row, ...partial }]))).toBeNull();
   expect(parseInventory("null")).toBeNull();
+});
+
+test("a guest command waits for the client's first line and never sees it", () => {
+  expect(command([...gate, "cat"], opened("one\ntwo"))).toBe("one\ntwo");
+  expect(command([...gate, "bash", "-s", "--", "a b"], opened('printf %s "$1"'))).toBe("a b");
+  expect(command([...gate, "echo", "ran"], opened(""))).toBe("ran");
+  // A client that never got its sockets sends nothing.
+  expect(() => command([...gate, "echo", "ran"], "")).toThrow("sh failed (1)");
+  expect(() => command([...gate, "sh", "-c", "exit 7"], opened(""))).toThrow("sh failed (7)");
+});
+
+test("a machine is awake only once its agent reports processes and its address", () => {
+  const network = { eth0: { addresses: [{ address: "fe80::1" }, { address: "10.241.10.7" }] } };
+  expect(awake({ processes: 31, network }, "10.241.10.7")).toBe(true);
+  // A machine's agent reports the machine's own interface names.
+  expect(awake({ processes: 31, network: { lo: { addresses: [{ address: "127.0.0.1" }] }, enp5s0: network.eth0 } }, "10.241.10.7")).toBe(true);
+  // Without the agent the address may still be known, from the DHCP lease.
+  expect(awake({ processes: -1, network }, "10.241.10.7")).toBe(false);
+  expect(awake({ processes: 31, network }, "10.241.10.8")).toBe(false);
+  expect(awake({ processes: 31, network: null }, "10.241.10.7")).toBe(false);
+  expect(awake({}, "10.241.10.7")).toBe(false);
+});
+
+test("a started guest is asked for its state until it is awake, and gets no command", async () => {
+  const world = { id: "op0123456789ab", ips: { machine: "10.241.10.7" } } as World;
+  const calls: string[] = [];
+  const network = { eth0: { addresses: [{ address: "10.241.10.7" }] } };
+  const replies = [
+    () => { throw Error("not yet"); },
+    () => ({ processes: -1, network }),
+    () => ({ processes: 31, network: { eth0: { addresses: [] } } }),
+    () => ({ processes: 31, network }),
+  ];
+  await boot(world, "machine", 5, async (...args) => {
+    calls.push(args.join(" "));
+    return args[0] === "query" ? JSON.stringify(replies.shift()!()) : "";
+  });
+  const state = `query /1.0/instances/${world.id}-machine/state?project=default`;
+  expect(calls).toEqual([`start ${world.id}-machine`, state, state, state, state]);
+  const asleep = boot(world, "machine", 0.2, async () => JSON.stringify({ processes: -1, network }));
+  await expect(asleep).rejects.toThrow("machine address timed out");
+});
+
+// Incus 7.0.2 can crash when a command fails to start, so no other code may start a guest
+// or reach one with the host's client.
+test("only boot starts a guest and only the gate runs commands in one", async () => {
+  const found: string[] = [];
+  for await (const file of new Bun.Glob("**/*.ts").scan("proofs")) {
+    if (file.startsWith("offline/")) continue;
+    const source = await Bun.file("proofs/" + file).text();
+    for (const [verb] of source.matchAll(/\b(?:incus|incusAsync|client|run)\(\s*"(?:start|restart|exec|console)"|--project",\s*\w+,\s*"(?:start|restart|exec)"/g))
+      found.push(file + " " + /"(\w+)"$/.exec(verb)![1]);
+  }
+  expect(found.toSorted()).toEqual(["lib/incus.ts exec", "lib/incus.ts start"]);
 });
 
 test("serial peer trace distinguishes long gaps and consecutive failed rounds", () => {

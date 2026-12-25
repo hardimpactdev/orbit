@@ -5,6 +5,22 @@ import XCTest
 
 @MainActor
 final class ThreadFeedScrollTests: XCTestCase {
+    func testThinkingShimmerStartsOnFirstNonzeroLayoutAndStopsOnRemoval() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        let view = ShimmerHighlightView()
+        window.addSubview(view)
+        let mask = view.label.layer.mask
+        XCTAssertNil(mask?.animation(forKey: "conn.shimmer"))
+
+        view.frame = CGRect(x: 0, y: 0, width: 100, height: 24)
+        view.layoutIfNeeded()
+        XCTAssertNotNil(mask?.animation(forKey: "conn.shimmer"))
+
+        view.removeFromSuperview()
+        XCTAssertNil(mask?.animation(forKey: "conn.shimmer"))
+    }
+
     private func makeController(width: CGFloat = 390, height: CGFloat = 844) -> (UIWindow, ThreadFeedController) {
         let chrome = FeedChrome()
         let controller = ThreadFeedController(chrome: chrome)

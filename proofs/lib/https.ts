@@ -1,6 +1,6 @@
 import { isIPv4 } from "node:net";
-import { exec, script, type World } from "./incus";
-import type { App } from "./topology";
+import { exec, script, type Guest, type World } from "./incus";
+import type { Node } from "./topology";
 
 export type Sample = {
   sequence: number;
@@ -89,22 +89,25 @@ export function summarize(trace: Sample[], width: number) {
 
 // The peer keeps making fresh TLS connections while Bun blocks in Incus.
 // Append complete rounds so a reader never mistakes a partial move for downtime.
+// `from` is the guest that asks, `address` where it finds a Node, and `pause` the seconds
+// between two rounds.
 export function startPeer(
   w: World,
   domain: string,
-  nodes: readonly App[],
+  nodes: readonly Node[],
   paths: string[],
   run: number,
   facts: unknown[],
+  { from = "allowed" as Guest, address = (node: Node) => w.ips[node], pause = 0.15 } = {},
 ) {
   const width = nodes.length * paths.length;
   const unit = "proof-https-" + run;
   const dir = "/run/" + unit;
   const ca = exec(w, nodes[0], ["cat", "/var/lib/orbit/caddy/orbit-ca/root.crt"]);
-  exec(w, "allowed", ["tee", dir + ".crt"], ca + "\n");
+  exec(w, from, ["tee", dir + ".crt"], ca + "\n");
   script(
     w,
-    "allowed",
+    from,
     `
 mkdir ${dir}
 cd ${dir}
@@ -132,17 +135,17 @@ while ! test -f stop; do
   done
   if test "$1" = 127.0.0.1; then mv round broken; exit; fi
   cat round >>trace
-  sleep 0.15
+  sleep ${pause}
 done
 SAMPLE
 bash sample 127.0.0.1
-systemd-run --unit=${unit} --property=RuntimeMaxSec=2500 --working-directory="$PWD" /bin/bash sample ${nodes.map((n) => w.ips[n]).join(" ")}
+systemd-run --unit=${unit} --property=RuntimeMaxSec=2500 --working-directory="$PWD" /bin/bash sample ${nodes.map(address).join(" ")}
 `,
   );
   const evidence = { domain, nodes, paths, trace: [] as Sample[] };
   facts.push(evidence);
   function read(file = "trace") {
-    const text = exec(w, "allowed", ["cat", dir + "/" + file]);
+    const text = exec(w, from, ["cat", dir + "/" + file]);
     try {
       return parseSamples(text, width);
     } catch (error) {
@@ -160,7 +163,7 @@ systemd-run --unit=${unit} --property=RuntimeMaxSec=2500 --working-directory="$P
       try {
         script(
           w,
-          "allowed",
+          from,
           `
 systemctl is-active --quiet ${unit}
 touch ${dir}/stop
@@ -171,7 +174,7 @@ timeout 15 bash -c 'while systemctl is-active --quiet ${unit}; do sleep 0.1; don
       } finally {
         evidence.trace = read();
         Object.assign(evidence, summarize(evidence.trace, width), {
-          stderr: exec(w, "allowed", ["tail", "-c", "2048", dir + "/errors"]),
+          stderr: exec(w, from, ["tail", "-c", "2048", dir + "/errors"]),
         });
       }
       return evidence.trace;

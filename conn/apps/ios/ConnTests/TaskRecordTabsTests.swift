@@ -631,6 +631,46 @@ extension TaskRecordTabsTests {
         let savedPlan = try render(SavedMessageRow(row: .init(id: "p1", kind: .plan, text: "1. Ship it", timestamp: nil)))
         XCTAssertNotEqual(livePlan.pngData(), savedPlan.pngData())
     }
+
+    private func assistantRow(_ markdown: String, streaming: Bool, status: FfiItemStatus) throws -> UIImage {
+        try render(TimelineEntryRow(
+            threadId: "t", entry: .assistant(id: "a1", markdown: markdown, streaming: streaming,
+                                             createdAt: "2026-11-10T08:45:00Z", runId: nil, status: status),
+            store: AgentFixture().store, detail: nil, interactive: true, onOpenThread: { _, _ in }, onTemplate: { _ in }))
+    }
+
+    /// The live row below the feed is the only working indicator: a streaming message is just its text.
+    func testStreamingAssistantRowDrawsOnlyItsMarkdown() throws {
+        let text = "Looks **good**, see `main.rs`."
+        let streaming = try assistantRow(text, streaming: true, status: .running)
+        let body = try render(MarkdownView(source: text, messageStyle: .assistant))
+        XCTAssertEqual(streaming.size, body.size)
+        XCTAssertEqual(streaming.pngData(), body.pngData())
+        XCTAssertNotEqual(streaming.pngData(), try assistantRow("Another reply", streaming: true, status: .running).pngData())
+    }
+
+    func testFinishedAssistantRowsKeepCopyTimeAndInterruptedLabel() throws {
+        let text = "Looks **good**, see `main.rs`."
+        let sent = "2026-11-10T08:45:00Z"
+        // The wrapper's long-press menu carries Copy and the sent time: the row must keep passing it
+        // the text, the time and whether the stream has ended.
+        for streaming in [true, false] {
+            let message = AssistantMessageText(markdown: text, timestamp: sent, streaming: streaming)
+            let reveal = Dictionary(uniqueKeysWithValues: Mirror(reflecting: message.body).children.compactMap { child in
+                child.label.map { ($0, child.value) }
+            })
+            XCTAssertEqual(reveal["text"] as? String, text)
+            XCTAssertEqual(reveal["timestamp"] as? String, sent)
+            XCTAssertEqual(reveal["enabled"] as? Bool, !streaming)
+        }
+
+        let completed = try assistantRow(text, streaming: false, status: .completed)
+        let interrupted = try assistantRow(text, streaming: false, status: .failed)
+        XCTAssertGreaterThan(interrupted.size.height, completed.size.height)
+        // The label waits for the stream to end.
+        let stillStreaming = try assistantRow(text, streaming: true, status: .failed)
+        XCTAssertEqual(stillStreaming.pngData(), completed.pngData())
+    }
 }
 
 /// Mirrors the bridge's two rows for task_agents_6296.json. The live answer has moved since the roster read.

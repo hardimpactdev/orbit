@@ -64,30 +64,11 @@ pub struct Authority {
     pub intermediate: Option<KeyPair>,
 }
 
-/// `stored` with every site's authorization under its current member name. An agent from before the rename stored the
-/// Hub's address as `gateway`, and an agent update does not make the Hub send the sites again. Orders carry `hub` only.
-fn renamed(mut stored: serde_json::Value) -> serde_json::Value {
-    let sites = stored
-        .get_mut("sites")
-        .and_then(serde_json::Value::as_object_mut);
-    for site in sites.into_iter().flat_map(|sites| sites.values_mut()) {
-        if let Some(authorization) = site
-            .get_mut("authorization")
-            .and_then(serde_json::Value::as_object_mut)
-            && let Some(address) = authorization.remove("gateway")
-        {
-            authorization.entry("hub").or_insert(address);
-        }
-    }
-    stored
-}
-
 impl State {
     /// The state in `path`; an empty one when the file does not exist yet.
     pub fn read(path: &Path) -> Result<Self, String> {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .and_then(|stored| serde_json::from_value(renamed(stored)))
                 .map_err(|e| format!("caddy.state_invalid: {}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("read {}: {e}", path.display())),

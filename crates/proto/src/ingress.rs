@@ -18,8 +18,12 @@ pub struct Switch {
 }
 
 /// A private Route's Hub authorization endpoint, called with the original client address.
+///
+/// Written as `hub` only. `gateway` is read too: an earlier Hub sends it, also after a Hub rollback that leaves the
+/// newer Agents in place, and an earlier Agent stored its sites with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authorization {
+    #[serde(alias = "gateway")]
     pub hub: std::net::SocketAddr,
     pub path: String,
 }

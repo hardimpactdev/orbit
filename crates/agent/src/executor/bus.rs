@@ -516,6 +516,10 @@ impl OrderHandler for LinuxOrderHandler {
         if fresh {
             self.bus.changed.notify_one();
         }
+        // The switched broker takes this connection away, so the Gateway needs the answer first.
+        if order.kind == orbit_proto::action::HUB_SWITCH_EXECUTE && result.ok {
+            super::hub_switch::follow(&self.ctx).await;
+        }
         // Work that must happen after the Gateway has the answer. Trigger on a journaled redelivery
         // too (`fresh == false`): if an earlier delivery journaled `node.remove` but failed to store
         // its receipt, the agent stayed running and must stop once the receipt finally lands.
@@ -881,16 +885,107 @@ mod tests {
         ActionResult::success(req.id, serde_json::json!({"kind": req.kind}))
     }
 
-    /// Through a real JetStream with a 1.5 s acknowledgement wait: an import that loads four times as long keeps its
-    /// order alive with progress acknowledgements and is never sent again, while a ping sent after it on the same node
-    /// runs and answers first.
-    #[tokio::test]
+    /// A broker relocation switches an agent through the broker it leaves. The Hub waits for that order's receipt there,
+    /// so the agent moves only once the receipt is stored and the order acknowledged.
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_long_import_keeps_its_order_alive_while_another_order_runs() {
-        let nats = Nats::start().await;
+    async fn live_nats_a_switched_agent_answers_on_the_old_broker_before_it_moves() {
+        let (old, new) = tokio::join!(Nats::start(), Nats::start());
         let (prefix, node) = ("orbit", "n1");
-        let client = async_nats::connect(&nats.url).await.unwrap();
-        let js = jetstream::new(client.clone());
+        let hub = async_nats::connect(&old.url).await.unwrap();
+        let js = jetstream::new(hub.clone());
+        let mut consumer = node_queue(&js, prefix, node, Duration::from_secs(30)).await;
+        let mut receipts = hub
+            .subscribe(subject::receipts(prefix, node))
+            .await
+            .unwrap();
+        let client = async_nats::connect(&old.url).await.unwrap();
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.nats_url.clone_from(&old.url);
+        ctx.nats = Some(crate::executor::Nats {
+            client: client.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let state = ctx.roles.state.clone();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let seal = Arc::new(SealKey::generate());
+        let bus = Bus {
+            client: client.clone(),
+            prefix: prefix.into(),
+            node: node.into(),
+            journal: Journal::open(journal_dir.path()).unwrap(),
+            changed: Arc::default(),
+            running: Running::default(),
+            seal: Arc::clone(&seal),
+        };
+        tokio::spawn(run(bus, Arc::new(ctx)));
+        let step =
+            serde_json::json!({"operation_id": Uuid::from_u128(7), "step_id": "nats-relocate"});
+        let mut prepare = step.clone();
+        prepare["destination"] = serde_json::json!({"nats_url": new.url});
+        prepare["deadline"] = serde_json::json!(Utc::now() + chrono::TimeDelta::minutes(5));
+        for (id, kind, params) in [
+            (
+                "op-1.hub-switch.prepare.0",
+                action::HUB_SWITCH_PREPARE,
+                prepare,
+            ),
+            (
+                "op-1.hub-switch.execute.0",
+                action::HUB_SWITCH_EXECUTE,
+                step,
+            ),
+        ] {
+            let expires = Utc::now() + chrono::TimeDelta::minutes(1);
+            let order = Order::sealed(
+                id.into(),
+                kind.into(),
+                node,
+                &params,
+                expires,
+                &seal.public(),
+            )
+            .unwrap();
+            js.publish(
+                subject::orders(prefix, node),
+                serde_json::to_vec(&order).unwrap().into(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+            let message = tokio::time::timeout(Duration::from_secs(10), receipts.next())
+                .await
+                .unwrap_or_else(|_| panic!("the old broker carries no receipt of {kind}"))
+                .unwrap();
+            let receipt: Receipt = serde_json::from_slice(&message.payload).unwrap();
+            assert_eq!(receipt.order, id);
+            assert!(receipt.result.ok, "{:?}", receipt.result);
+        }
+        let port = new.url.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while client.server_info().port != port {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the agent follows the switched broker");
+        let info = consumer.info().await.unwrap();
+        assert_eq!(
+            (info.num_pending, info.num_ack_pending),
+            (0, 0),
+            "the old broker still holds the order"
+        );
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    /// The streams of a fleet's bus and `node`'s order consumer, as the Hub makes them.
+    async fn node_queue(
+        js: &jetstream::Context,
+        prefix: &str,
+        node: &str,
+        ack_wait: Duration,
+    ) -> jetstream::consumer::PullConsumer {
         let queue = |name: String, subject: String| jetstream::stream::Config {
             name,
             subjects: vec![subject],
@@ -912,12 +1007,25 @@ mod tests {
                 durable_name: Some(stream::node_consumer(node)),
                 filter_subject: subject::orders(prefix, node),
                 ack_policy: jetstream::consumer::AckPolicy::Explicit,
-                ack_wait: Duration::from_millis(1500),
+                ack_wait,
                 max_ack_pending: stream::ORDER_ACK_PENDING,
                 ..Default::default()
             })
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Through a real JetStream with a 1.5 s acknowledgement wait: an import that loads four times as long keeps its
+    /// order alive with progress acknowledgements and is never sent again, while a ping sent after it on the same node
+    /// runs and answers first.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_long_import_keeps_its_order_alive_while_another_order_runs() {
+        let nats = Nats::start().await;
+        let (prefix, node) = ("orbit", "n1");
+        let client = async_nats::connect(&nats.url).await.unwrap();
+        let js = jetstream::new(client.clone());
+        node_queue(&js, prefix, node, Duration::from_millis(1500)).await;
         let mut receipts = client
             .subscribe(subject::receipts(prefix, node))
             .await

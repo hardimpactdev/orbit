@@ -391,7 +391,7 @@ pub fn check_owner(
 
 /// Check 2: the unit runs the pinned binary from its `ExecStart=` and reads the role's config file.
 pub fn check_service(inspection: &BrokerInspection) -> Check {
-    let pinned = nats::ServerBinary::pinned();
+    let pinned = nats::NATS_SERVER_LINUX_AMD64_EXECUTABLE_SHA256;
     let mut failures = Vec::new();
     let mut facts = BTreeMap::new();
     facts.insert("unit", json!(inspection.unit));
@@ -443,14 +443,12 @@ pub fn check_service(inspection: &BrokerInspection) -> Check {
             }
         }
     }
-    if inspection.main_pid.is_some()
-        && inspection.executable_sha256.as_deref() != Some(pinned.sha256.as_str())
-    {
+    if inspection.main_pid.is_some() && inspection.executable_sha256.as_deref() != Some(pinned) {
         failures.push(fail(
             "service.unpinned_binary",
             format!(
-                "the running broker is not nats-server {} ({})",
-                pinned.version, pinned.sha256
+                "the running broker is not nats-server {} ({pinned})",
+                nats::NATS_SERVER_VERSION
             ),
         ));
     }

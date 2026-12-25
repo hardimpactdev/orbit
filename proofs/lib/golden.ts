@@ -146,6 +146,18 @@ export function superseded(found: Inventory, base: string): Inventory {
   return { instances: old(found.instances), volumes: old(found.volumes) };
 }
 
+// After a rename, Incus refreshes the DNS of every bridge on the host. It reports a failure
+// when another world deletes its bridge meanwhile, although the guest has its new name by
+// then. The tag that is cleared next makes Incus write what it skipped.
+async function rename(run: Run, from: string, to: string) {
+  try {
+    await run("rename", from, to);
+  } catch (error) {
+    if (!/for dnsmasq update: Network not found/.test(String(error))) throw error;
+    await run("config", "show", to);
+  }
+}
+
 // Turn a freshly enrolled world into the template. Snapshots come before the
 // new names, so a clone inherits the enrolled configuration and not the tags.
 // The world's own tag goes last. A failure before that leaves every part either to
@@ -163,7 +175,7 @@ export async function publish(w: World, run: Run = incusAsync, found = inventory
       await run("config", "device", "remove", name, "eth0", ...devices);
       await run("snapshot", "create", name, snapshot);
       await run("config", "set", name, tag + "=" + w.golden);
-      await run("rename", name, base + "-" + g);
+      await rename(run, name, base + "-" + g);
       await run("config", "set", base + "-" + g, "user.proof=");
     }),
   );

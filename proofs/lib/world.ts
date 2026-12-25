@@ -1,6 +1,7 @@
 import { readFileSync, existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, createHash } from "node:crypto";
 import {
+  boot,
   client,
   command,
   commandAsync,
@@ -222,7 +223,7 @@ ENV
 set -a
 source /etc/orbit/hub.env
 set +a
-echo 'listen: 0.0.0.0:4222
+echo '${managed ? "server_name: proof-gateway\n" : ""}listen: 0.0.0.0:4222
 jetstream { store_dir: "/var/lib/nats" }
 ${managed ? "http: 127.0.0.1:8222" : ""}
 include "nats-auth.conf"' >/etc/nats/nats.conf
@@ -237,7 +238,7 @@ UNIT
 cat >/etc/systemd/system/orbit-hub.service <<UNIT
 [Unit]
 After=nats-server.service
-Requires=nats-server.service
+Wants=nats-server.service
 [Service]
 EnvironmentFile=/etc/orbit/hub.env
 ${managed ? "EnvironmentFile=-/opt/orbit-hub/current/proof.env" : ""}
@@ -287,7 +288,7 @@ export async function disks(
   const booted = running(w).map((g) => w.id + "-" + g);
   const disks = allVolumes(w).map((v) => v.volume);
   const pool = volumePool(w);
-  const all = (work: Promise<string>[]) => settle(work, [], restore ? "world reset failed" : "snapshot failed");
+  const all = <T>(work: Promise<T>[]) => settle(work, [], restore ? "world reset failed" : "snapshot failed");
   // Verify every owner before stopping anything, including after a saved
   // state file has outlived its original instances.
   const owners = await all([
@@ -301,7 +302,7 @@ export async function disks(
     ...names.map((n) => run("snapshot", verb, n, "enrolled")),
     ...disks.map((v) => run("storage", "volume", "snapshot", verb, pool, v, "enrolled")),
   ]);
-  await all(booted.map((n) => run("start", n)));
+  await all(running(w).map((g) => boot(w, g, 90, run)));
 }
 
 export function forwardDropped(run = command) {
@@ -396,11 +397,14 @@ async function timed<T>(w: World, phase: string, work: () => T | Promise<T>): Pr
 
 function createNetwork(w: World) {
   const address = w.cidr ?? "auto";
-  const taken = () =>
-    JSON.parse(incus("query", "/1.0/networks?recursion=1")).some(
-      (n: any) => n.name !== w.id && n.config?.["ipv4.address"] === w.cidr,
-    );
-  if (w.cidr && taken()) throw Error(`${w.cidr} is in use by another world, pass a free --slot`);
+  // The bridge is what claims a slot, and with it the slot's template and Btrfs pool.
+  const claimed = () => {
+    if (!w.cidr) return;
+    const networks: any[] = JSON.parse(incus("query", "/1.0/networks?recursion=1"));
+    if (networks.some((n) => n.name !== w.id && n.config?.["ipv4.address"] === w.cidr))
+      throw Error(`${w.cidr} is in use by another world, pass a free --slot`);
+  };
+  claimed();
   incus(
     "network",
     "create",
@@ -410,6 +414,8 @@ function createNetwork(w: World) {
     "ipv6.address=none",
     "user.proof=" + w.id,
   );
+  // Incus takes the same address twice. Two worlds that both saw it free both stop here.
+  claimed();
   const bridge = incus("network", "get", w.id, "ipv4.address");
   if (!/^10\.\d+\.\d+\.1\/24$/.test(bridge)) throw Error("unexpected bridge range");
   if (w.runner_forwarding) runnerForwarding(w.id, true);
@@ -463,15 +469,7 @@ async function createGuests(w: World) {
     );
     const app = nested(w) && appNodes(w).find((n) => n === g);
     if (app) await attachPool(w, app);
-    await guestStep(g, "start", client("start", name), 240);
-    await until(
-      g + " address",
-      machine ? 180 : 90,
-      () => {
-        return exec(w, g, ["ip", "-4", "addr", "show"]).includes("inet " + w.ips[g] + "/");
-      },
-      true,
-    );
+    await boot(w, g, machine ? 180 : 90);
     if (app) prepareApp(w, app);
     const packages = packagesOf(w, g);
     if (packages.length) {
@@ -506,6 +504,9 @@ export function packagesOf(w: World, g: Guest): string[] {
     "socat",
     ...(inside ? ["curl", "ca-certificates", "git"] : []),
     ...(managed ? ["wireguard-tools", "iproute2", "docker.io", "btrfs-progs", "zstd", "python3"] : []),
+    // The ingress role's cache, the key tool every signed apt repository needs, and the one
+    // static binary a proof's own container image holds.
+    ...(managed ? ["varnish", "varnish-modules", "gnupg", "busybox-static"] : []),
   ];
 }
 

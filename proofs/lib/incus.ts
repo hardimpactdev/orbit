@@ -114,8 +114,34 @@ export function command(args: string[], input = "", seconds = 30, step?: Step) {
   return p.stdout.toString().trim();
 }
 export const incus = (...args: string[]) => command(client(...args), "", 240);
+// Incus 7.0.2 panics, and takes every other project's sessions with it, when a command
+// ends before the client's control socket is connected. The daemon starts the command
+// without waiting for that socket, so a quick one on a busy host can win. The client sends
+// input only once all its sockets are up. So no command starts before a first line arrives.
+export const gate = ["sh", "-c", 'IFS= read -r _ && exec "$@"', "proof"];
 function guestCommand(w: World, guest: Guest, args: string[]) {
-  return client("exec", w.id + "-" + guest, "-T", "--", ...args);
+  return client("exec", w.id + "-" + guest, "-T", "--", ...gate, ...args);
+}
+export const opened = (input: string) => "\n" + input;
+// The gate cannot help when the daemon fails to start the command at all, which also ends
+// the operation at once. A machine does that until its agent runs. So ask the daemon, which
+// knows its processes only through the agent, and never try a command to find out.
+type State = { processes?: number; network?: Record<string, { addresses?: { address: string }[] }> | null };
+// The agent also names the machine's interface as the machine does, which is not eth0.
+export const awake = (state: State, address: string) =>
+  (state.processes ?? -1) > 0 &&
+  Object.values(state.network ?? {}).some((nic) => nic.addresses?.some((a) => a.address === address));
+// The only way a proof starts a guest: it returns once the guest can take a command.
+export async function boot(
+  w: World,
+  guest: Guest,
+  seconds = 90,
+  run = (...args: string[]) => commandAsync(client(...args), guest + " " + args[0]),
+) {
+  const name = w.id + "-" + guest;
+  await run("start", name);
+  const state = async () => JSON.parse(await run("query", scoped(`/1.0/instances/${name}/state`)));
+  await until(guest + " address", seconds, async () => awake(await state(), w.ips[guest]), true);
 }
 export function exec(w: World, guest: Guest, args: string[], input = "", seconds = 30) {
   const tool = args[0];
@@ -125,7 +151,7 @@ export function exec(w: World, guest: Guest, args: string[], input = "", seconds
       : tool === "curl" || tool === "incus" || tool === "systemctl" || tool === "nft"
         ? tool
         : "command";
-  return command(guestCommand(w, guest, args), input, seconds, { guest, phase });
+  return command(guestCommand(w, guest, args), opened(input), seconds, { guest, phase });
 }
 export async function installPackages(w: World, guest: Guest, packages: string[]) {
   const apt = [
@@ -142,22 +168,22 @@ export async function installPackages(w: World, guest: Guest, packages: string[]
   ];
   const update = [...apt, "-o", "APT::Update::Error-Mode=any", "update"];
   const install = [...apt, "install", "-y", "--no-install-recommends", ...packages];
-  await guestStep(guest, "apt update", guestCommand(w, guest, update), 180);
-  await guestStep(guest, "apt install", guestCommand(w, guest, install), 360);
+  await commandAsync(guestCommand(w, guest, update), guest + " apt update", 180, opened(""));
+  await commandAsync(guestCommand(w, guest, install), guest + " apt install", 360, opened(""));
 }
 export function execAsync(w: World, guest: Guest, args: string[], input = "", seconds = 30) {
-  return commandAsync(guestCommand(w, guest, args), guest + " command", seconds, input);
+  return commandAsync(guestCommand(w, guest, args), guest + " command", seconds, opened(input));
 }
 export function script(w: World, guest: Guest, source: string, seconds = 30) {
   return exec(w, guest, ["bash", "-eu", "-o", "pipefail", "-s"], source, seconds);
 }
 
-export async function until(label: string, seconds: number, check: () => boolean, retryErrors = false) {
+export async function until(label: string, seconds: number, check: () => boolean | Promise<boolean>, retryErrors = false) {
   let cause;
   const deadline = performance.now() + seconds * 1000;
   do {
     try {
-      if (check()) return;
+      if (await check()) return;
     } catch (error) {
       if (!retryErrors) throw error;
       cause = error;

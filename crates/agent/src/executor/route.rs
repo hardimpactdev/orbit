@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use super::Context;
 use orbit_caddy::{self as caddy, Applied, Site};
+use orbit_proto::ActionError;
 
 mod ingress;
 pub(super) use ingress::watch;
@@ -105,15 +106,15 @@ pub fn configure_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
 /// Verifies each listener using only the installed Fleet Root CA and the requested SNI, and each probe's HTTP
 /// direct-client [`Access`](orbit_proto::cluster::Access) decision. The answer carries the
 /// `direct_client_policy` capability, which older Technicians lack.
-pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
+pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, ActionError> {
     let orbit_proto::cluster::Probes { probes } = params(p)?;
     let settings = ctx.roles.effective();
     let pki = settings
         .pki
-        .ok_or("pki.no_caddy: no Fleet Root CA on the Router")?;
+        .ok_or_else(|| ActionError::coded("pki.no_caddy", "no Fleet Root CA on the Router"))?;
     let client = probe::connector(&pki.root)?;
     let report = caddy::block_on(probe::all(probes, &client, Duration::from_secs(8)))??;
-    serde_json::to_value(report).map_err(|e| e.to_string())
+    serde_json::to_value(report).map_err(|e| e.to_string().into())
 }
 
 mod probe {
@@ -121,6 +122,7 @@ mod probe {
     use std::time::Duration;
 
     use futures::StreamExt as _;
+    use orbit_proto::ActionError;
     use orbit_proto::cluster::{
         Access, DIRECT_ACCESS_DENIED, DIRECT_ACCESS_HEADER, Probe, ProbeReport,
     };
@@ -132,13 +134,14 @@ mod probe {
     const HEAD_LIMIT: usize = 16 * 1024;
 
     /// A TLS client that trusts only the Fleet Root CA `root`.
-    pub(super) fn connector(root: &str) -> Result<TlsConnector, String> {
+    pub(super) fn connector(root: &str) -> Result<TlsConnector, ActionError> {
+        let invalid = |what| ActionError::coded("pki.certificate_invalid", what);
         let root = CertificateDer::from_pem_slice(root.as_bytes())
-            .map_err(|_| "pki.certificate_invalid: invalid Fleet Root CA")?;
+            .map_err(|_| invalid("invalid Fleet Root CA"))?;
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(root)
-            .map_err(|_| "pki.certificate_invalid: invalid Fleet Root CA")?;
+            .map_err(|_| invalid("invalid Fleet Root CA"))?;
         #[expect(
             deprecated,
             reason = "Use the same ring provider as the agent's database clients"
@@ -146,7 +149,7 @@ mod probe {
         let provider = rustls::crypto::ring::default_provider();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
-            .map_err(|_| "pki.certificate_invalid: cannot configure TLS")?
+            .map_err(|_| invalid("cannot configure TLS"))?
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(TlsConnector::from(Arc::new(config)))
@@ -157,7 +160,7 @@ mod probe {
         probes: Vec<Probe>,
         client: &TlsConnector,
         limit: Duration,
-    ) -> Result<ProbeReport, String> {
+    ) -> Result<ProbeReport, ActionError> {
         let probed = probes.len();
         let checks = futures::stream::iter(probes)
             .map(|probe| one(probe, client, limit))
@@ -172,13 +175,13 @@ mod probe {
         })
     }
 
-    async fn one(probe: Probe, client: &TlsConnector, limit: Duration) -> Result<(), String> {
+    async fn one(probe: Probe, client: &TlsConnector, limit: Duration) -> Result<(), ActionError> {
         let name = ServerName::try_from(probe.domain.clone())
-            .map_err(|_| "route.input_invalid: invalid probe name")?;
+            .map_err(|_| ActionError::coded("route.input_invalid", "invalid probe name"))?;
         let fail = |why: String| {
-            format!(
-                "route.probe_failed: {} at {}: {why}",
-                probe.domain, probe.address
+            ActionError::coded(
+                "route.probe_failed",
+                format_args!("{} at {}: {why}", probe.domain, probe.address),
             )
         };
         let mut refused = None;
@@ -208,9 +211,9 @@ mod probe {
             Err(_) => {
                 return Err(match refused {
                     Some(error) => fail(error.to_string()),
-                    None => format!(
-                        "route.probe_failed: {} at {} timed out",
-                        probe.domain, probe.address
+                    None => ActionError::coded(
+                        "route.probe_failed",
+                        format_args!("{} at {} timed out", probe.domain, probe.address),
                     ),
                 });
             }
@@ -390,6 +393,30 @@ mod tests {
                 .keep,
             vec![4]
         );
+    }
+
+    /// A Hub rolled back to the release before the rename keeps the newer Agents, and sends the private Metrics Route
+    /// with the node's other sites on every route converge.
+    #[test]
+    fn a_metrics_order_of_the_previous_hub_is_read_whole_and_kept_under_the_current_name() {
+        let order = |member: &str| {
+            json!({"sites": [
+                {"id": 3, "domain": "metrics.orbit", "publication": "private",
+                    "upstream": "http://127.0.0.1:13000",
+                    "authorization": {member: "10.44.0.7:8080", "path": "/api/v1/metrics/grafana/authorize"}},
+                {"id": 4, "domain": "shop.orbit", "publication": "private", "upstream": "http://127.0.0.1:8001"},
+            ], "keep": [9]})
+        };
+        let read = params::<Converge>(&order("gateway")).unwrap();
+        assert_eq!(read.keep, [9]);
+        for site in &read.sites {
+            site.check().unwrap();
+        }
+        assert_eq!(read.sites, params::<Converge>(&order("hub")).unwrap().sites);
+        assert_eq!(json!(read.sites), order("hub")["sites"]);
+        let mut unnamed = order("hub");
+        unnamed["sites"][0]["authorization"] = json!({"path": "/api/v1/metrics/grafana/authorize"});
+        assert!(params::<Converge>(&unnamed).is_err());
     }
 
     #[tokio::test]

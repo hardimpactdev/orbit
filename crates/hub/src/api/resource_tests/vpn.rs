@@ -983,6 +983,98 @@ async fn serving_host_adoption_failure_before_check_in_keeps_wireguard_key_and_s
     assert!(db::access::has_grant("vpn", SERVING_NODE).await.unwrap());
 }
 
+/// Waits for the serving host's bootstrap to store `nats_key`, then reports its Agent's connection and first NodeState.
+async fn serving_agent_checks_in(s: &crate::api::tests::TestState, agent: &Agent) {
+    use orbit_hub_core::testing::SERVING_NODE;
+
+    for _ in 0..100 {
+        if db::get_node(SERVING_NODE)
+            .await
+            .unwrap()
+            .unwrap()
+            .nats_key
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let now = Utc::now();
+    let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
+        "node": SERVING_NODE,
+        "observed_at": now,
+        "roles": {},
+        "tools": {},
+        "settings": "s",
+        "agent": {
+            "version": "0.1.0",
+            "started_at": now,
+            "seal_key": agent.seal_key(SERVING_NODE),
+        },
+    }))
+    .unwrap();
+    crate::presence::test_node_state_put(s, observed, now, true).await;
+}
+
+/// The serving host keeps its roles when its Agent is removed, and may record the Hub's role under its former name. It
+/// adopts an Agent again with the roles the API shows: the one row stays, and another role still conflicts.
+#[laravel::test(app = serving_adopt_app)]
+async fn serving_host_readopts_with_the_public_name_of_a_role_it_recorded_as_gateway(
+    app: Application,
+) {
+    use orbit_hub_core::testing::{SERVING_IP, SERVING_NODE};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    db::set_role(SERVING_NODE, "gateway", "active", Utc::now())
+        .await
+        .unwrap();
+    db::activate_adopted_agent(SERVING_NODE).await.unwrap();
+    db::return_node_to_agentless(SERVING_NODE).await.unwrap();
+    let held = async || {
+        db::list_roles(SERVING_NODE)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.role, r.status))
+            .collect::<Vec<_>>()
+    };
+    let recorded = [("gateway".to_owned(), "active".to_owned())];
+    assert_eq!(held().await, recorded);
+    let uri = format!("/api/v1/nodes/{SERVING_NODE}/roles");
+    let (_, shown) = call(&s, Method::GET, &uri, None).await;
+    assert_eq!(shown["data"][0]["role"], "hub", "{shown}");
+
+    let adopt = async |role: &str| {
+        let body = json!({
+            "name": SERVING_NODE,
+            "host": "127.0.0.1",
+            "wireguard_ip": SERVING_IP.to_string(),
+            "ssh_host_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "roles": [role],
+        });
+        call(&s, Method::POST, "/api/v1/nodes", Some(body)).await
+    };
+    let (status, refused) = adopt("app-dev").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["error"]["code"], "node.role_conflict");
+    assert_eq!(
+        refused["error"]["message"],
+        "Role [app-dev] conflicts with assigned role [hub]."
+    );
+    assert_eq!(held().await, recorded);
+
+    let (status, reply) = adopt("hub").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["input"]["roles"], json!(["hub"]));
+    assert_eq!(held().await, recorded);
+    serving_agent_checks_in(&s, agent).await;
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    assert_eq!(held().await, recorded);
+    assert!(db::get_node(SERVING_NODE).await.unwrap().unwrap().agent);
+}
+
 #[laravel::test(app = serving_adopt_app)]
 async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_agentless(
     app: Application,
@@ -1050,34 +1142,7 @@ async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_ag
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
     let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
 
-    // Wait for bootstrap to store `nats_key`, then report Technician's connection and first NodeState.
-    for _ in 0..100 {
-        if db::get_node(SERVING_NODE)
-            .await
-            .unwrap()
-            .unwrap()
-            .nats_key
-            .is_some()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let now = Utc::now();
-    let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
-        "node": SERVING_NODE,
-        "observed_at": now,
-        "roles": {},
-        "tools": {},
-        "settings": "s",
-        "agent": {
-            "version": "0.1.0",
-            "started_at": now,
-            "seal_key": agent.seal_key(SERVING_NODE),
-        },
-    }))
-    .unwrap();
-    crate::presence::test_node_state_put(&s, observed, now, true).await;
+    serving_agent_checks_in(&s, agent).await;
 
     let outcome = finished(&s, &op_id).await;
     assert_eq!(outcome["status"], "succeeded", "{outcome}");

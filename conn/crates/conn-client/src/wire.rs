@@ -18,9 +18,6 @@ pub(crate) const MAX_JOINED_MESSAGE_BYTES: usize = 512 * 1024 * 1024;
 /// Initial reconnect backoff delay.
 pub(crate) const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 
-/// Maximum reconnect backoff delay.
-const MAX_BACKOFF: Duration = Duration::from_secs(300);
-
 /// Encodes one client wire frame to JSON text.
 pub(crate) fn encode_client_frame(frame: &FromClient) -> Result<String, serde_json::Error> {
     serde_json::to_string(frame)
@@ -214,7 +211,7 @@ pub(crate) fn decode_thread_stream_item(
     }
 }
 
-/// Exponential reconnect backoff starting at 250ms and capped at five minutes.
+/// Exponential reconnect backoff starting at 250ms.
 #[derive(Debug, Clone)]
 pub(crate) struct Backoff {
     attempt: u32,
@@ -230,18 +227,14 @@ impl Backoff {
     }
 
     /// Advances the attempt counter (starting at 1) and returns `(attempt, delay)`.
-    pub(crate) fn next_delay(&mut self) -> (u32, Duration) {
-        self.next_for_platform(cfg!(target_os = "ios"))
-    }
-
-    fn next_for_platform(&mut self, mobile: bool) -> (u32, Duration) {
+    pub(crate) fn next_delay(&mut self, ceiling: Duration, mobile: bool) -> (u32, Duration) {
         use std::hash::BuildHasher;
         let shift = self.attempt.min(16);
         let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-        let delay = INITIAL_BACKOFF.saturating_mul(multiplier).min(MAX_BACKOFF);
+        let delay = INITIAL_BACKOFF.saturating_mul(multiplier).min(ceiling);
         self.attempt = self.attempt.saturating_add(1);
         if !mobile {
-            return (self.attempt, delay.min(Duration::from_secs(10)));
+            return (self.attempt, delay);
         }
         // Spread a fleet outage across the last quarter of each retry window.
         let sample = std::collections::hash_map::RandomState::new().hash_one(self.attempt);
@@ -448,13 +441,13 @@ mod tests {
     fn backoff_spreads_attempts_and_resets_after_recovery() {
         let mut backoff = Backoff::new();
         for attempt in 1..=16 {
-            let (n, delay) = backoff.next_for_platform(true);
+            let (n, delay) = backoff.next_delay(Duration::from_secs(300), true);
             let ceiling = (INITIAL_BACKOFF * (1 << (attempt - 1))).min(Duration::from_secs(300));
             assert_eq!(n, attempt);
             assert!((ceiling * 3 / 4..=ceiling).contains(&delay));
         }
         backoff.reset();
-        let (n, delay) = backoff.next_for_platform(true);
+        let (n, delay) = backoff.next_delay(Duration::from_secs(300), true);
         assert_eq!(n, 1);
         assert!(delay <= INITIAL_BACKOFF);
     }

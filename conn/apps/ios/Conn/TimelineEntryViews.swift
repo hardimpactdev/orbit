@@ -295,6 +295,7 @@ final class ShimmerHighlightView: UIView {
         band.bounds = CGRect(x: 0, y: 0, width: Self.bandWidth, height: bounds.height)
         band.position = CGPoint(x: -Self.bandWidth / 2, y: bounds.midY)
         CATransaction.commit()
+        run()
     }
 
     override func didMoveToWindow() {
@@ -304,7 +305,7 @@ final class ShimmerHighlightView: UIView {
 
     /// Starts the sweeps when the label can be seen, and stops them when it cannot.
     private func run() {
-        guard window != nil, active else {
+        guard window != nil, active, bounds.width > 0 else {
             timer?.invalidate()
             timer = nil
             band.removeAnimation(forKey: Self.sweepKey)
@@ -329,7 +330,6 @@ final class ShimmerHighlightView: UIView {
     }
 
     private func sweep() {
-        guard bounds.width > 0 else { return }
         let sweep = CABasicAnimation(keyPath: "position.x")
         sweep.fromValue = -Self.bandWidth / 2
         sweep.toValue = bounds.width + Self.bandWidth / 2
@@ -551,7 +551,6 @@ struct AssistantMessageText: View {
         MessageReveal(text: markdown, timestamp: timestamp, enabled: !streaming) {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownView(source: markdown, messageStyle: .assistant, onTemplate: actions.template, cacheID: cacheID)
-                if streaming { KitStatusIcon(.working, size: 12, label: "Streaming") }
                 if !streaming, interrupted {
                     Label("Response interrupted", systemImage: "exclamationmark.circle").font(.caption)
                         .foregroundStyle(theme.mutedForeground)

@@ -1,14 +1,11 @@
 import { expect, test } from "bun:test";
-import { bin } from "../lib/candidates";
 import { record } from "../lib/evidence";
 import { exec, script, until } from "../lib/incus";
-import { enrollment, lifecycle } from "../lib/lifecycle";
-import { adoptApp, outside, requests } from "../lib/outside";
+import { lifecycle } from "../lib/lifecycle";
+import { requests } from "../lib/outside";
+import { domain, startVpn, tunnelAddress } from "../lib/vpn";
 
 const port = 19500;
-// Not the usual `.test`. The hub forwards what it does not know to the host's resolver,
-// and a host that belongs to a fleet of its own may answer that for itself.
-const domain = "fleet.example";
 
 test(
   "Nodes meet inside WireGuard, over the hub or straight across the LAN, until they leave",
@@ -20,9 +17,8 @@ test(
       type Name = keyof typeof guests;
       const names = Object.keys(guests) as Name[];
       const lan = (name: Name) => w.ips[guests[name]];
-      // Same last byte, another subnet: the two networks can never be confused.
       const [first, second] = w.ips.gateway.split(".");
-      const vpn = (name: Name) => `${first}.${second}.254.${lan(name).split(".")[3]}`;
+      const vpn = (name: Name) => tunnelAddress(w, guests[name]);
       const hub = "node-a";
 
       const last = new Map<Name, string>();
@@ -88,27 +84,9 @@ echo '# route'; ip -4 route show dev orbit`,
           return Number(tunnel(a).handshakes[key] ?? 0) > after;
         }, true);
 
-      const enroll = (name: Name, more: object = {}) =>
-        run(
-          "POST",
-          "/nodes",
-          enrollment(w, guests[name], {
-            name,
-            wireguard_ip: vpn(name),
-            ssh_user: name === "node-c" ? "root" : "orbit",
-            ...more,
-          }),
-          { kind: "node.add", node: name, seconds: 180 },
-        );
-      const converge = async () => {
-        const op = await run("POST", "/vpn/converge", undefined, { kind: "vpn.converge", seconds: 120 });
-        return op.result;
-      };
+      type Vpn = Awaited<ReturnType<typeof startVpn>>;
+      let converge: Vpn["converge"], settled: Vpn["settled"];
       const view = () => ok("GET", "/vpn").data;
-      // A change to the fleet sends the tunnel's new policy by itself. Let that finish
-      // before showing that a refusal starts nothing.
-      const settled = () => until("the VPN to settle", 40, () => ok("GET", "/operations?status=running").data.length === 0);
-
       function unconfigured() {
         expect(view()).toBeNull();
         const patch = (body: object) => [422, "validation.failed", "PATCH", "/vpn", body] as [number, string, string, string, object];
@@ -130,37 +108,24 @@ echo '# route'; ip -4 route show dev orbit`,
 
       // The hub comes first, then a Node that joins a running VPN with its first login.
       async function build() {
-        for (const name of ["node-a", "node-b"] as const)
-          await run("DELETE", "/nodes/" + name, { force: true }, { kind: "node.remove", node: name, seconds: 120 });
-        await outside(w, [w.build_sha], [{ name: `orbit-dns-${w.build_sha}-linux-x86_64`, from: bin + "/orbit-dns" }]);
-        adoptApp(w);
-        // The Gateway knows a caller by its WireGuard address, and grants the resolver's
-        // download to the hub alone. No tunnel exists yet, so the hub's operator gives the
-        // machine that address first.
-        const speakAs = `ip route replace ${w.ips.gateway}/32 dev eth0 src ${vpn(hub)}`;
-        script(w, hub, `ip addr add ${vpn(hub)}/32 dev lo; ${speakAs}`);
-        exec(w, "gateway", ["ip", "route", "replace", vpn(hub) + "/32", "via", lan(hub)]);
-        const op = await enroll(hub, { roles: ["vpn"], lan_ip: lan(hub) });
+        const vpnOf = await startVpn(w, observations);
+        ({ converge, settled } = vpnOf);
         expect(node(hub).roles.map((r: any) => [r.role, r.status]).sort()).toEqual([
           ["dns", "active"],
           ["vpn", "active"],
         ]);
-        facts.push({ hub: op.result.roles });
+        facts.push({ hub: vpnOf.joined.result.roles });
         // The hub fetched the pinned resolver through a download only it was granted.
         expect(requests(w).some((line) => line.startsWith("front GET /api/v1/hub/agent-assets/"))).toBe(true);
         expect(exec(w, hub, ["sha256sum", "/opt/orbit/dns/current/orbit-dns"]).split(" ")[0]).toBe(w.candidates["orbit-dns"]);
-        const saved = quiet(() => ok("PATCH", "/vpn", { address: vpn(hub) + "/16", listen_port: 51820, endpoint: `${lan(hub)}:51820`, domain }).data);
-        expect(saved).toMatchObject({ address: vpn(hub) + "/16", listen_port: 51820, endpoint: `${lan(hub)}:51820`, domain, hub, converged_at: null });
-        const result = await converge();
-        expect(result.hub).toBe(hub);
-        // From here on the address belongs to the tunnel.
-        script(w, hub, `ip addr del ${vpn(hub)}/32 dev lo; ${speakAs}`);
+        expect(vpnOf.saved).toMatchObject({ ...vpnOf.settings, hub, converged_at: null });
+        expect(vpnOf.result.hub).toBe(hub);
         const alone = tunnel(hub);
         expect(alone).toMatchObject({ port: 51820, address: [vpn(hub) + "/16"], endpoints: {} });
         expect(alone.route.join()).toContain(`${first}.${second}.0.0/16`);
 
-        await enroll("node-b", { lan_ip: null });
-        await enroll("node-c", { lan_ip: null });
+        await vpnOf.enroll("node-b", "node-b", { lan_ip: null });
+        await vpnOf.enroll("denied", "node-c", { lan_ip: null });
         await settled();
         refuse([
           [409, "node.vpn_removal_forbidden", "DELETE", "/nodes/" + hub, { force: true }],

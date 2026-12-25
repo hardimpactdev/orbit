@@ -64,7 +64,7 @@ fn inspection(keys: &Keys) -> BrokerInspection {
         exec_start_resolved: Some(binary.clone()),
         main_pid: Some(41),
         executable: Some(binary),
-        executable_sha256: Some(nats::NATS_SERVER_LINUX_AMD64_SHA256.into()),
+        executable_sha256: Some(nats::NATS_SERVER_LINUX_AMD64_EXECUTABLE_SHA256.into()),
         args: vec!["nats-server".into(), "-c".into(), CONFIG.into()],
         config_path: Some(CONFIG.into()),
         config_sha256: Some("c0ffee".into()),
@@ -237,6 +237,19 @@ fn read_fleet_reads_holders_and_leaves_the_database_untouched() {
     let missing = dir.path().join("absent.db");
     assert!(read_fleet(&missing).is_err());
     assert!(!missing.exists(), "the probe creates no database");
+}
+
+/// The probe hashes the executable of the running process, so the pin it compares must be the executable's and not
+/// the release archive's.
+#[test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+fn live_nats_server_is_the_pinned_executable() {
+    let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+        .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
+    let mut running = inspection(&keys());
+    running.executable_sha256 =
+        Some(orbit_broker_inspect::sha256_file(Path::new(&binary)).unwrap());
+    assert_eq!(check_service(&running).status, Status::Passed);
 }
 
 #[test]

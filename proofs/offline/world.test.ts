@@ -10,9 +10,9 @@ import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding }
 
 import { diagnostic, serialize } from "../lib/diagnostics";
 import { apps, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
-import { allVolumes, nestedSetting, volumeConfig } from "../lib/apps";
+import { allVolumes, createPool, nestedSetting, volumeConfig } from "../lib/apps";
 import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, stations, superseded, templateName, type Inventory } from "../lib/golden";
-import { everyProof, lanes, leaks, parse as parseRun, runLane, shard } from "../run";
+import { catalog, everyProof, leaks, parse as parseRun, runLane, shard, SLOTS, spread, type Lane, type Selection } from "../run";
 import { buildEnv } from "../build";
 const w = { id: "op0123456789ab", topology: "control" } as World;
 const guests = members(w);
@@ -71,11 +71,16 @@ test("incomplete state is cleanup-only and down is idempotent on a missing file"
 
 const nestedWorlds = (Object.keys(topologies) as Topology[]).filter((t) => spec({ topology: t }).pools);
 
+// What the daemon says about a guest that is up.
+const upState = (address: string) => JSON.stringify({ processes: 9, network: { eth0: { addresses: [{ address }] } } });
+const addressed = (world: World) => ({ ...world, ips: Object.fromEntries(members(world).map((g) => [g, "at-" + g])) }) as World;
+const answer = (path: string) => upState("at-" + path.split("/")[3].slice(w.id.length + 1));
+
 test("guests and their volumes stop, snapshot or restore, and start as one paired state", async () => {
   for (const topology of nestedWorlds)
     for (const kept of [{}, { pool: "shared", slot: 0, cidr: subnet(topology) }])
       for (const restore of [false, true]) {
-        const world = { ...w, topology, ...kept } as World;
+        const world = addressed({ ...w, topology, ...kept } as World);
         const names = members(world).map((g) => w.id + "-" + g);
         // The machine is off, so it is only snapshotted and restored.
         const booted = names.filter((n) => !n.endsWith("-machine"));
@@ -85,7 +90,14 @@ test("guests and their volumes stop, snapshot or restore, and start as one paire
         const phases: Record<string, string[]> = { get: [], stop: [], snapshot: [], start: [] };
         const order: string[] = [];
         let busy = "";
+        const asked: string[] = [];
         await disks(world, restore, async (...args) => {
+          if (args[0] === "query") {
+            const name = args[1].split("/")[3];
+            expect(phases.start).toContain("start " + name);
+            asked.push(name);
+            return answer(args[1]);
+          }
           const phase = Object.keys(phases).find((p) => args.includes(p))!;
           order.push(phase);
           phases[phase].push(args.join(" "));
@@ -104,12 +116,14 @@ test("guests and their volumes stop, snapshot or restore, and start as one paire
           ...disk.map((v) => `storage volume snapshot ${verb} ${volumePool(world)} ${v} enrolled`),
         ]);
         expect(phases.start).toEqual(booted.map((n) => "start " + n));
+        // Nothing talks to a guest before the daemon has seen it awake.
+        expect(asked.toSorted()).toEqual(booted.toSorted());
       }
 });
 
 test("a clone is snapshotted before its first start", async () => {
   const verbs: string[] = [];
-  await disks(w, false, async (...args) => (verbs.push(args[0]), w.id), false);
+  await disks(addressed(w), false, async (...args) => (verbs.push(args[0]), args[0] === "query" ? answer(args[1]) : w.id), false);
   expect(verbs).not.toContain("stop");
   expect(verbs.lastIndexOf("snapshot")).toBeLessThan(verbs.indexOf("start"));
 });
@@ -290,13 +304,21 @@ test("APT exit 100 fails up and leaves only sanitized setup evidence for upload"
     const result = up(
       dir,
       `
+if test "$1" = query; then
+  guest=$(expr "$2" : '/1.0/instances/op[0-9a-f]*-\\(.*\\)/state?project=default$') || exit 9
+  if test -e "$WORLD_BIN/asked-$guest"; then touch "$WORLD_BIN/awake-$guest"; processes=9; else processes=-1; fi
+  touch "$WORLD_BIN/asked-$guest"
+  addresses=$(for n in 11 12 13 14 15 16; do printf '{"address":"10.1.2.%s"},' $n; done)
+  echo "{\\"processes\\":$processes,\\"network\\":{\\"eth0\\":{\\"addresses\\":[\${addresses%,}]}}}"
+  exit 0
+fi
 test "$1 $2" = "--project default" || exit 9
 shift 2
+if test "$1" = exec && ! test -e "$WORLD_BIN/awake-\${2#op????????????-}"; then touch "$WORLD_BIN/early"; fi
 case "$*" in
   "network get "*) echo 10.1.2.1/24 ;;
   "config get "*'-machine volatile.base_image') echo "$WORLD_MACHINE_FINGERPRINT" ;;
   "config get "*' volatile.base_image') echo "$WORLD_IMAGE_FINGERPRINT" ;;
-  "exec "*' ip -4 addr show') echo 'inet 10.1.2.11/24 inet 10.1.2.12/24 inet 10.1.2.13/24 inet 10.1.2.14/24 inet 10.1.2.15/24 inet 10.1.2.16/24' ;;
   "exec "*' apt-get '*' APT::Update::Error-Mode=any update')
     echo 'Failed to fetch http://synthetic:secret@example.invalid' >&2
     exit 100 ;;
@@ -305,6 +327,9 @@ esac`,
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("gateway apt update failed (100)");
     expect(result.stderr.toString()).toContain("node-a apt update failed (100)");
+    // A command sent to a machine whose agent is not up yet can crash the Incus daemon.
+    expect(existsSync(dir + "/awake-machine")).toBe(true);
+    expect(existsSync(dir + "/early")).toBe(false);
     expect(result.stderr.toString()).not.toContain("synthetic:secret");
     const receipt = JSON.parse(readFileSync(dir + "/receipt", "utf8"));
     expect(receipt.build_sha).toBe(build_sha);
@@ -312,10 +337,9 @@ esac`,
     expect(receipt.error).toContain("Failed to fetch");
     expect(receipt.error).not.toContain("synthetic:secret");
     expect(statSync(dir + "/state").mode & 0o777).toBe(0o600);
-    const world = readWorld(dir + "/state");
-    expect(world.attestation_digest).toBeUndefined();
-    rmSync(nestedSetting(world), { force: true });
+    expect(readWorld(dir + "/state").attestation_digest).toBeUndefined();
   } finally {
+    if (existsSync(dir + "/state")) rmSync(nestedSetting(readWorld(dir + "/state")), { force: true });
     rmSync(dir, { recursive: true });
   }
 });
@@ -533,10 +557,12 @@ test("prune removes superseded, expired, abandoned and retired templates but nev
 });
 
 test("a lane always tears down, resets between proofs and fails closed", async () => {
+  const first: Lane = { name: "control-4", topology: "control", slot: 4, proofs: catalog.control.filter((p) => p.test.startsWith("node/")) };
   const run = async (fail?: string) => {
     const calls: string[] = [];
-    const lane = await runLane("control", lanes.control.slice(0, 2), async (phase) => {
+    const lane = await runLane(first, async (phase, args) => {
       calls.push(phase);
+      if (phase === "up") expect(args).toEqual(["proofs/world.ts", "up", "--topology", "control", "--slot", "4"]);
       if (phase === fail) throw Error("synthetic");
       return true;
     });
@@ -559,10 +585,10 @@ test("a lane always tears down, resets between proofs and fails closed", async (
 });
 
 test("the orchestrator covers every live proof and reports only its own leaks", () => {
-  const files = Object.values(lanes).flatMap((proofs) => proofs.map((p) => `proofs/${p.test}.test.ts`));
+  const files = Object.values(catalog).flatMap((proofs) => proofs.map((p) => `proofs/${p.test}.test.ts`));
   const live = [...new Bun.Glob("proofs/*/*.test.ts").scanSync()].filter((f) => !f.startsWith("proofs/offline/"));
   expect(files.toSorted()).toEqual(live.toSorted());
-  for (const [topology, proofs] of Object.entries(lanes))
+  for (const [topology, proofs] of Object.entries(catalog))
     for (const { test: file, chart, covers = [], seconds } of proofs) {
       expect(readFileSync(`proofs/${file}.test.ts`, "utf8")).toContain(`record("${topology}", "${chart}"`);
       for (const name of [chart, ...covers]) expect(existsSync(`docs/flows/${name}.mmd`)).toBe(true);
@@ -586,14 +612,14 @@ const picked = (...args: string[]) =>
 
 test("a run selects proofs by topology, world and name", () => {
   const all = everyProof().map(({ proof }) => proof.test);
-  const control = lanes.control.map((p) => p.test);
+  const control = catalog.control.map((p) => p.test);
   expect(picked()).toEqual(all);
   expect(picked("--world", "all")).toEqual(all);
-  expect(parseRun([]).names).toEqual(Object.keys(lanes) as Topology[]);
+  expect(Object.keys(parseRun([]).selected)).toEqual(Object.keys(catalog));
   expect(parseRun(["deploy", "--slot", "2", "--out", "/x"])).toEqual({
-    selected: { deploy: lanes.deploy },
-    names: ["deploy"],
-    slot: "2",
+    selected: { deploy: catalog.deploy },
+    base: 2,
+    slots: undefined,
     out: "/x",
   });
   for (const name of ["a", "control"]) expect(picked("--world", name)).toEqual(control);
@@ -611,6 +637,10 @@ test("a run selects proofs by topology, world and name", () => {
     ["deploy", "deploy"],
     ["--slot", "10"],
     ["--slot", "1", "--slot", "2"],
+    ["--world-slots", "0"],
+    ["--world-slots", "11"],
+    ["--world-slots", "two"],
+    ["--slot", "8", "--world-slots", "3"],
     ["--out"],
     ["--world"],
     ["--world", "d"],
@@ -637,14 +667,90 @@ test("shards split the proofs deterministically, completely and evenly", () => {
       parts.map((part) => names(part).toSorted()),
     );
   }
-  // Lanes run side by side, so a shard takes as long as its longest one.
-  const seconds = (part: typeof all) =>
-    Math.max(...Object.values(Object.groupBy(part, (p) => p.topology)).map((lane) => lane!.reduce((sum, p) => sum + p.proof.seconds, 0)));
-  const whole = seconds(all);
-  const halves = [1, 2].map((i) => seconds(shard(all, i, 2)));
-  expect(Math.max(...halves)).toBeLessThan(whole * 0.75);
-  expect(picked("--world", "a", "--shard", "1/2").length + picked("--world", "a", "--shard", "2/2").length).toBe(lanes.control.length);
+  // No half takes longer than the whole, and neither gets most of the work.
+  const work = (part: typeof all) => part.reduce((sum, p) => sum + p.proof.seconds, 0);
+  for (const half of [1, 2].map((i) => shard(all, i, 2))) {
+    expect(longest(spread(select(half)))).toBeLessThanOrEqual(longest(spread(select(all))));
+    expect(work(half)).toBeLessThan(work(all) * 0.7);
+  }
+  expect(picked("--world", "a", "--shard", "1/2").length + picked("--world", "a", "--shard", "2/2").length).toBe(catalog.control.length);
   expect(() => shard(all, 1, all.length + 1)).toThrow("shards");
+});
+
+const select = (picks: ReturnType<typeof everyProof>) => {
+  const selected: Selection = {};
+  for (const { topology, proof } of picks) (selected[topology] ??= []).push(proof);
+  return selected;
+};
+const longest = (plan: ReturnType<typeof spread>) =>
+  Math.max(...plan.map((lane) => lane.proofs.reduce((sum, p) => sum + p.seconds, 0)));
+
+test("a topology's proofs fan out over slots that share nothing", () => {
+  const selected = select(everyProof());
+  for (const base of [0, 1, 4, 8, 9])
+    for (const slots of [undefined, 1, 2, 3, 5, 10]) {
+      const plan = spread(selected, base, slots);
+      for (const topology of Object.keys(catalog) as Topology[]) {
+        const mine = plan.filter((lane) => lane.topology === topology);
+        const wanted = Math.min(slots ?? SLOTS[topology] ?? 1, catalog[topology].length, 10 - base);
+        expect(mine.map((lane) => lane.slot)).toEqual(Array.from({ length: wanted }, (_, i) => base + i));
+        // Every proof runs exactly once, the longest of a lane first.
+        const tests = mine.flatMap((lane) => lane.proofs.map((p) => p.test));
+        expect(tests.toSorted()).toEqual(catalog[topology].map((p) => p.test).toSorted());
+        for (const { proofs } of mine) {
+          expect(proofs.length).toBeGreaterThan(0);
+          expect(proofs.map((p) => p.seconds)).toEqual(proofs.map((p) => p.seconds).toSorted((a, b) => b - a));
+        }
+      }
+      // Names carry the state and log files. Subnets, templates and pools carry the worlds.
+      const worlds = plan.map((lane) => {
+        const cidr = subnet(lane.topology, lane.slot);
+        const world = { ...w, topology: lane.topology, slot: lane.slot, cidr, golden: "a".repeat(64) } as World;
+        return [lane.name, cidr, volumePool(world), templateName(world)];
+      });
+      for (const column of [0, 1, 2, 3]) expect(new Set(worlds.map((row) => row[column])).size).toBe(plan.length);
+    }
+});
+
+test("slots shorten a run, and one slot keeps a topology's plain name", () => {
+  const { selected } = parseRun(["--world", "a"]);
+  const total = (slots: number) => longest(spread(selected, 0, slots));
+  expect(total(2)).toBeLessThan(total(1) * 0.65);
+  expect(total(3)).toBeLessThan(total(2));
+  expect(total(3)).toBeGreaterThanOrEqual(Math.max(...catalog.control.map((p) => p.seconds)));
+  expect(spread(selected, 2, 1)).toMatchObject([{ name: "control", topology: "control", slot: 2 }]);
+  expect(spread(selected, 2, 2).map((lane) => lane.name)).toEqual(["control-2", "control-3"]);
+  expect(spread({ deploy: catalog.deploy }, 0, 3)).toEqual([
+    { name: "deploy", topology: "deploy", slot: 0, proofs: catalog.deploy },
+  ]);
+});
+
+test("a run takes its slots from the command line and keeps shards whole", () => {
+  expect(parseRun(["--world", "a", "--slot", "3", "--world-slots", "7"])).toMatchObject({ base: 3, slots: 7 });
+  expect(() => parseRun(["--slot", "9", "--world-slots", "2"])).toThrow("leaves 1 slots");
+  // One machine may run its shard on other slots than the next, but both agree on what is in it.
+  const parts = [1, 2].map((i) => parseRun(["--world", "a", "--shard", i + "/2", "--world-slots", String(i)]));
+  const tests = parts.map(({ selected, base, slots }) =>
+    spread(selected, base, slots).flatMap((lane) => lane.proofs.map((p) => p.test)),
+  );
+  expect(tests.flat().toSorted()).toEqual(catalog.control.map((p) => p.test).toSorted());
+  expect(tests.map((part) => part.toSorted())).toEqual([1, 2].map((i) => picked("--world", "a", "--shard", i + "/2").toSorted()));
+  for (const { selected, base, slots } of parts) expect(spread(selected, base, slots).length).toBeLessThanOrEqual(slots!);
+});
+
+test("a slot's Btrfs pool is made once, kept without write barriers and never taken from anyone else", () => {
+  const world = { ...goldenWorld, topology: "control", slot: 3, cidr: subnet("control", 3) } as World;
+  const made = (pools: object[], free = 100) => {
+    const calls: string[][] = [];
+    createPool(world, (...args) => (calls.push(args), args[0] === "query" ? JSON.stringify(pools) : ""), () => `Avail\n${free * 2 ** 30}`);
+    return calls.slice(1);
+  };
+  const options = "btrfs.mount_options=user_subvol_rm_allowed,nobarrier";
+  expect(made([])).toEqual([["storage", "create", "golden-control-3", "btrfs", "size=48GiB", options, "user.proof-golden=pool"]]);
+  const mine = { name: "golden-control-3", driver: "btrfs", config: { "user.proof-golden": "pool" } };
+  expect(made([mine])).toEqual([["storage", "set", "golden-control-3", options]]);
+  for (const other of [{ ...mine, driver: "zfs" }, { ...mine, config: {} }]) expect(() => made([other])).toThrow("not a proof pool");
+  expect(() => made([], 49)).toThrow("need 50 GiB");
 });
 
 test("golden worlds never land in the host's default project", () => {
@@ -739,6 +845,28 @@ test("a template is never out of reach of both teardown and pruning while it is 
       expect(tags["user.proof"]).toBe("");
     }
   }
+});
+
+test("a rename that only lost another world's bridge still publishes, and no other failure does", async () => {
+  const world = { ...goldenWorld, topology: "control", release: { commit: "a", sha256: "b" } } as World;
+  const lost = 'incus rename failed (1): Error: Failed to load network "default" in project "op00000000000a" for dnsmasq update: Network not found';
+  const attempt = async (message: string, renamed: boolean) => {
+    const cleared: string[] = [];
+    await publish(
+      world,
+      async (...args) => {
+        if (args[0] === "rename") throw Error(message);
+        if (args[1] === "show" && !renamed) throw Error("Instance not found");
+        if (args[0] === "config" && args.at(-1) === "user.proof=") cleared.push(args[2]);
+        return "";
+      },
+      { instances: [], volumes: [] },
+    );
+    return cleared;
+  };
+  expect((await attempt(lost, true)).toSorted()).toEqual(members(world).map((g) => templateName(world) + "-" + g).toSorted());
+  await expect(attempt(lost, false)).rejects.toThrow();
+  await expect(attempt("incus rename failed (1): Error: Network not found", true)).rejects.toThrow();
 });
 
 test("publishing removes what it replaces in its own slot, and only after it is complete", async () => {
