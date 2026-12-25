@@ -2,12 +2,15 @@
 monorepo/test_check.py, which runs where every toolchain is installed."""
 
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-import plan
-import surfaces
-from surfaces import Graphs, everything, select
+# Also when loaded by path from the repository root, which puts only the root on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plan  # noqa: E402
+import surfaces  # noqa: E402
+from surfaces import Graphs, everything, select  # noqa: E402
 
 API = "conn/apps/server/crates/conn-hub-api"
 # workspace -> {folder: (name, member, [(dependency folder, kind)])}
