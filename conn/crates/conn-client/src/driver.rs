@@ -64,14 +64,12 @@ const QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long to skip QUIC after a transport-level UDP failure on the same endpoint descriptor.
 /// Cleared immediately on explicit reconnect or wake/foreground/path-change probe.
 const UDP_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Bounded liveness probe window on wake, foreground, or network-path changes.
+/// Only never-connected background dials on iOS may wait longer than this.
+const ACTIVE_MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// Bounded liveness probe window on send, wake, foreground, or network-path changes.
 /// A healthy socket answers the ping well inside 1.5 s (zero teardown); a dead/blackholed
 /// socket triggers an immediate 0-backoff reconnect instead of stalling for 10-15 s.
-const PROBE_DEADLINE: Duration = if cfg!(target_os = "ios") {
-    Duration::from_millis(750)
-} else {
-    Duration::from_millis(1500)
-};
+const PROBE_DEADLINE: Duration = Duration::from_millis(1500);
 /// How many sessions a retry-safe call may be sent on before it fails with the session's error.
 const MAX_CALL_ATTEMPTS: u8 = 3;
 
@@ -128,16 +126,6 @@ pub(crate) enum Command {
     Resume,
     Reconnect,
     Close,
-}
-
-impl Command {
-    /// Local cursor and priority updates must not mask a dead connection.
-    fn sends_frame(&self) -> bool {
-        !matches!(
-            self,
-            Self::SetThreadCursor { .. } | Self::RankThread { .. } | Self::Resume
-        )
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +250,7 @@ struct DriverState {
     shared_bearer: Arc<RwLock<Option<String>>>,
     http: reqwest::Client,
     backoff: Backoff,
+    ever_connected: bool,
     next_request_id: i64,
     shell_subscribed: bool,
     include_idle_subagents: bool,
@@ -304,6 +293,7 @@ impl DriverState {
             shared_bearer,
             http,
             backoff: Backoff::new(),
+            ever_connected: false,
             next_request_id: 1,
             shell_subscribed: false,
             include_idle_subagents: false,
@@ -328,6 +318,25 @@ impl DriverState {
             paused: false,
             closed: false,
         }
+    }
+
+    fn connected(&mut self) {
+        self.ever_connected = true;
+        self.backoff.reset();
+    }
+
+    fn has_open_thread(&self) -> bool {
+        self.thread_subs.values().any(|sub| sub.priority == 0)
+    }
+
+    fn next_backoff(&mut self, mobile: bool) -> (u32, Duration) {
+        // Only a background dial that has never worked can wait minutes between retries.
+        let ceiling = if mobile && !self.ever_connected && !self.has_open_thread() {
+            Duration::from_secs(300)
+        } else {
+            ACTIVE_MAX_BACKOFF
+        };
+        self.backoff.next_delay(ceiling, mobile)
     }
 
     fn next_touch(&mut self) -> u64 {
@@ -1193,7 +1202,7 @@ pub(crate) async fn run(
         }
 
         if let Some(quic_transport) = quic_session {
-            state.backoff.reset();
+            state.connected();
             guards
                 .active_transport
                 .store(transport_to_u8(TransportKind::QuicV3), Ordering::Release);
@@ -1335,7 +1344,7 @@ pub(crate) async fn run(
 
         match ws_result {
             Ok(ws_stream) => {
-                state.backoff.reset();
+                state.connected();
                 guards
                     .active_transport
                     .store(transport_to_u8(active_kind), Ordering::Release);
@@ -1487,7 +1496,7 @@ async fn wait_backoff(
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
     events_tx: &mpsc::Sender<ClientEvent>,
 ) -> bool {
-    let (attempt, delay) = state.backoff.next_delay();
+    let (attempt, delay) = state.next_backoff(cfg!(target_os = "ios"));
     if events_tx
         .send(ClientEvent::Status(ConnectionStatus::Reconnecting {
             attempt,
@@ -1518,6 +1527,10 @@ async fn wait_backoff(
                     if state.closed {
                         return false;
                     }
+                    // Opening a thread during a long background wait should retry now.
+                    if delay > ACTIVE_MAX_BACKOFF && state.has_open_thread() {
+                        return true;
+                    }
                 }
                 None => {
                     state.closed = true;
@@ -1539,7 +1552,7 @@ type WsStream = yawc::TcpWebSocket;
 
 async fn run_session(
     state: &mut DriverState,
-    ws_stream: WsStream,
+    ws_stream: yawc::WebSocket<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
     events_tx: &mpsc::Sender<ClientEvent>,
 ) -> SessionOutcome {
@@ -1648,9 +1661,6 @@ async fn run_session(
                 return SessionOutcome::ReconnectNow;
             }
             maybe_cmd = cmd_rx.recv() => {
-                if maybe_cmd.as_ref().is_some_and(Command::sends_frame) {
-                    ping_interval.reset();
-                }
                 match maybe_cmd {
                     Some(Command::Pause(done)) => {
                         return pause_transport(state, &mut ws_write, done).await;
@@ -1815,9 +1825,6 @@ async fn run_session_quic(
                 return SessionOutcome::ReconnectNow;
             }
             maybe_cmd = cmd_rx.recv() => {
-                if maybe_cmd.as_ref().is_some_and(Command::sends_frame) {
-                    ping_interval.reset();
-                }
                 match maybe_cmd {
                     Some(Command::Pause(done)) => {
                         return pause_transport(state, &mut writer, done).await;
@@ -1946,9 +1953,6 @@ async fn run_session_v3(
                 return SessionOutcome::ReconnectNow;
             }
             maybe_cmd = cmd_rx.recv() => {
-                if maybe_cmd.as_ref().is_some_and(Command::sends_frame) {
-                    ping_interval.reset();
-                }
                 match maybe_cmd {
                     Some(Command::Pause(done)) => {
                         return pause_transport(state, &mut writer, done).await;
@@ -3055,6 +3059,76 @@ mod tests {
             Arc::new(RwLock::new(None)),
             reqwest::Client::new(),
         )
+    }
+
+    #[test]
+    fn only_never_connected_background_dials_get_long_ios_backoff() {
+        let mut state = state();
+        state.subscribe_from("t".into(), None, 1, 1);
+        for _ in 0..11 {
+            state.next_backoff(true);
+        }
+        let background = Duration::from_secs(225)..=Duration::from_secs(300);
+        assert!(background.contains(&state.next_backoff(true).1));
+        assert_eq!(state.next_backoff(false).1, Duration::from_secs(10));
+
+        state.rank("t", 0);
+        assert!(state.next_backoff(true).1 <= Duration::from_secs(10));
+        state.rank("t", 1);
+        assert!(background.contains(&state.next_backoff(true).1));
+
+        state.connected();
+        for _ in 0..16 {
+            assert!(state.next_backoff(true).1 <= Duration::from_secs(10));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_inbound_frames_defer_the_keepalive_ping() {
+        use futures::FutureExt;
+        use yawc::{Options, Role, WebSocket};
+
+        let (client, peer) = tokio::io::duplex(4096);
+        let client =
+            WebSocket::from_stream(client, Role::Client, Options::default()).expect("client");
+        let mut peer =
+            WebSocket::from_stream(peer, Role::Server, Options::default()).expect("peer");
+        let (commands, mut rx) = mpsc::unbounded_channel();
+        let (events, _events_rx) = mpsc::channel(1);
+        let mut state = state();
+        let mut session = std::pin::pin!(run_session(&mut state, client, &mut rx, &events));
+        assert!(futures::poll!(&mut session).is_pending());
+
+        tokio::time::advance(PING_INTERVAL / 2).await;
+        peer.send(Frame::text(r#"{"_tag":"Pong"}"#))
+            .await
+            .expect("pong");
+        assert!(futures::poll!(&mut session).is_pending());
+        tokio::time::advance(PING_INTERVAL / 2).await;
+        assert!(futures::poll!(&mut session).is_pending());
+        assert!(
+            peer.next().now_or_never().is_none(),
+            "pong deferred the ping"
+        );
+
+        commands
+            .send(Command::SubscribeServerConfig)
+            .expect("subscribe");
+        assert!(futures::poll!(&mut session).is_pending());
+        let request = peer
+            .next()
+            .now_or_never()
+            .flatten()
+            .expect("outbound request");
+        assert!(String::from_utf8_lossy(request.payload()).contains(TAG_SUBSCRIBE_SERVER_CONFIG));
+        tokio::time::advance(PING_INTERVAL / 2).await;
+        assert!(futures::poll!(&mut session).is_pending());
+        let ping = peer
+            .next()
+            .now_or_never()
+            .flatten()
+            .expect("request must not defer ping");
+        assert_eq!(ping.payload().as_ref(), br#"{"_tag":"Ping"}"#);
     }
 
     /// A store's cursor is the only one for its thread: a thread it forgot and keeps again
