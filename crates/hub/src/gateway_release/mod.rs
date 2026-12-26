@@ -6,6 +6,7 @@ pub(crate) mod app_delivery;
 pub(crate) mod automation;
 pub(crate) mod backup;
 pub(crate) mod broker_config;
+pub(crate) mod candidate;
 mod install;
 pub(crate) mod ios_delivery;
 pub(crate) mod macos_signing;
@@ -107,6 +108,12 @@ impl Settings {
             }
         }
         found.context("missing Gateway release")
+    }
+
+    /// Whether the retained release `commit` can serve from the database that serves now.
+    pub fn reads_current_database(&self, commit: &str) -> Result<bool> {
+        let layout = install::select(&*LAYOUTS, commit)?.context("missing Gateway release")?;
+        candidate::reads_database(&install::binary(layout, commit), None)
     }
 
     pub(crate) fn database_path(&self) -> &std::path::Path {
@@ -227,6 +234,18 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
             .await??;
         }
     }
+
+    let binary = install::binary(target, &rec.sha);
+    let restore_from = rec.restore_from.clone();
+    ensure!(
+        tokio::task::spawn_blocking(move || {
+            candidate::reads_database(&binary, restore_from.as_deref())
+        })
+        .await??,
+        "release {} is from before the Hub's records were renamed and cannot read the current database; roll back to it \
+         with restore_database",
+        release_id(&rec.sha)
+    );
 
     let snapshot = settings
         .layout

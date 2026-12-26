@@ -26,7 +26,7 @@ pub mod extensions;
 pub mod firewall;
 pub mod github;
 pub mod github_auth;
-pub(crate) mod hub_names;
+pub mod hub_names;
 pub mod hub_rename;
 pub mod idempotency;
 pub mod instances;

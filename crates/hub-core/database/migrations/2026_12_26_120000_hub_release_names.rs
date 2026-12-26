@@ -5,8 +5,9 @@ use laravel::db::Transaction;
 /// Operation kind and idempotency scope `hub.release`, the idempotency caller `hub` and the audit commands `hub:*`
 /// (`db::hub_names`).
 ///
-/// Forward only, and not additive: an earlier release does not find these records. A rollback to one needs
-/// `restore_database`, which gives it back a database it knows.
+/// Forward only, and not additive: an earlier release does not find these records. A Hub that a release starts runs this
+/// only once that release cannot switch back any more (`gateway_release::candidate`), and a later release refuses to go
+/// back to an earlier one without `restore_database`, which gives it a database it knows.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // A database from before the release records gets them here, as every start before this release made them.
     crate::app::schema_migration::ensure_gateway_release_records(tx).await?;

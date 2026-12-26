@@ -300,6 +300,24 @@ async fn admit(
         }
     }
 
+    if let Request::Rollback(id, body) = &request
+        && !body.restore_database
+    {
+        guard().await?;
+        let (settings, id) = (service.settings.clone(), id.clone());
+        let reads = tokio::task::spawn_blocking(move || {
+            settings.reads_current_database(&settings.version(&id)?.commit)
+        })
+        .await;
+        // A release that cannot be read is refused below, as any that is not kept.
+        if matches!(reads, Ok(Ok(false))) {
+            return Err(ApiError::conflict(
+                "hub.release_not_prepared",
+                "The previous release cannot read the current database. Roll back to it with restore_database.",
+            ));
+        }
+    }
+
     super::transaction(async || {
         let (current, serving) = guard().await?;
         let (target, trigger, restore_from) = match &request {

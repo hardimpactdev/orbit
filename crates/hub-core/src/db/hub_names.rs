@@ -7,6 +7,9 @@ use laravel::db::Transaction;
 
 use super::{Result, hub_rename};
 
+/// The migration's name. A Hub binary that does not hold it cannot find the records it renames.
+pub const MIGRATION: &str = "2026_12_26_120000_hub_release_names";
+
 /// The tables, index, columns and trigger under their present names.
 const SCHEMA: [&str; 11] = [
     "ALTER TABLE gateway_releases RENAME TO hub_releases",
@@ -22,39 +25,13 @@ const SCHEMA: [&str; 11] = [
     hub_rename::OPERATIONS_TRIGGER,
 ];
 
-/// The stored values under their present names. A key an earlier Hub used again is the newer of the two.
+/// The stored values under their present names.
 const VALUES: [&str; 4] = [
     "UPDATE operations SET kind = 'hub.release' WHERE kind = 'gateway.release'",
-    "UPDATE OR REPLACE operation_idempotency_keys SET scope = 'hub' || substr(scope, 8)
+    "UPDATE operation_idempotency_keys SET scope = 'hub' || substr(scope, 8)
      WHERE scope IN ('gateway.release', 'gateway.release-automation.fleet-retry')",
-    "UPDATE OR REPLACE operation_idempotency_keys SET caller = 'hub' WHERE caller = 'gateway'",
+    "UPDATE operation_idempotency_keys SET caller = 'hub' WHERE caller = 'gateway'",
     "UPDATE activities SET command = 'hub:' || substr(command, 9) WHERE command GLOB 'gateway:*'",
-];
-
-/// What an earlier Hub recorded in the tables it made for itself. It could not resume the release that was open when it
-/// took over and ended that Operation, so the release ends with it: an open one would refuse every later release. Its
-/// automation settings count only once it changed them.
-const TAKE_BACK: [&str; 5] = [
-    "UPDATE hub_releases SET outcome = 'failed', error_code = o.error_code, message = o.error,
-        updated_at = COALESCE(o.finished_at, hub_releases.updated_at)
-     FROM operations o
-     WHERE o.id = hub_releases.operation_id AND o.status NOT IN ('queued', 'running')
-       AND hub_releases.outcome IN ('queued', 'running')",
-    "INSERT INTO hub_releases (operation_id, sha, trigger, previous, restore_from, outcome, snapshot, error_code,
-        message, created_at, updated_at)
-     SELECT operation_id, sha, trigger, previous, restore_from, outcome, snapshot, error_code,
-        message, created_at, updated_at FROM gateway_releases ORDER BY id",
-    "DROP TABLE gateway_releases",
-    "INSERT OR REPLACE INTO hub_release_automation (id, enabled, revision, pause, last_tick, branch_head)
-     SELECT id, enabled, revision, pause, last_tick, branch_head FROM gateway_release_automation WHERE revision > 0",
-    "DROP TABLE gateway_release_automation",
-];
-
-/// The fleet rollout, which only a restored database holds under both names.
-const TAKE_BACK_ROLLOUT: [&str; 2] = [
-    "INSERT OR REPLACE INTO hub_fleet_rollout (id, last_rolled_out_hub_sha, last_rolled_out_agent_sha, latest)
-     SELECT id, last_rolled_out_gateway_sha, last_rolled_out_agent_sha, latest FROM gateway_fleet_rollout",
-    "DROP TABLE gateway_fleet_rollout",
 ];
 
 /// Whether the database `tx` writes holds `table`.
@@ -77,19 +54,5 @@ async fn run(tx: &mut Transaction<'_>, statements: &[&'static str]) -> Result<()
 /// The migration: gives everything its present name and keeps every row.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
     run(tx, &SCHEMA).await?;
-    run(tx, &VALUES).await
-}
-
-/// At start, on a database that has the present names. A release that switches back, or a rollback that keeps the
-/// database, starts an earlier Hub on it. That Hub makes its own empty release tables and records what it does there,
-/// so the next Hub that knows the present names takes those records over.
-pub(crate) async fn take_back(tx: &mut Transaction<'_>) -> Result<()> {
-    if !has_table(tx, "gateway_releases").await? {
-        return Ok(());
-    }
-    run(tx, &TAKE_BACK).await?;
-    if has_table(tx, "gateway_fleet_rollout").await? {
-        run(tx, &TAKE_BACK_ROLLOUT).await?;
-    }
     run(tx, &VALUES).await
 }

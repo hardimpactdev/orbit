@@ -196,7 +196,7 @@ pub(super) fn plan_path(root: &Path, operation: Uuid) -> PathBuf {
 
 /// Either service can resume the same Operation. Never prepare a second plan
 /// when the launching service has already created a journal.
-fn find_plan(layouts: &[Layout; 2], operation: Uuid) -> Result<Option<Plan>> {
+pub(super) fn find_plan(layouts: &[Layout; 2], operation: Uuid) -> Result<Option<Plan>> {
     let mut found = None;
     for layout in layouts {
         let dir = journal(&layout.root, operation);

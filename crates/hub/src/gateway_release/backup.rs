@@ -66,7 +66,7 @@ pub(crate) async fn vacuum(destination: &Path) -> Result<()> {
 }
 
 /// The one database a snapshot holds, under either name.
-fn saved_database(source: &Path) -> Result<PathBuf> {
+pub(super) fn saved_database(source: &Path) -> Result<PathBuf> {
     let mut found = DATABASE_NAMES
         .iter()
         .map(|name| source.join(name))
@@ -214,13 +214,11 @@ const FORMER: Names = Names {
 const KINDS: &str = "('hub.release', 'gateway.release')";
 
 impl Names {
-    /// The names the Hub that last served the database `schema` knows. An earlier Hub started on a renamed database makes
-    /// its own tables beside the present ones, and a Hub that knows the present names keeps none of the former.
     fn of(tx: &Transaction<'_>, schema: &str) -> rusqlite::Result<&'static Self> {
-        Ok(if has_table(tx, schema, FORMER.releases)? {
-            &FORMER
-        } else {
+        Ok(if has_table(tx, schema, PRESENT.releases)? {
             &PRESENT
+        } else {
+            &FORMER
         })
     }
 
@@ -346,10 +344,6 @@ fn replace_release_records(
     main: &Names,
     live: &Names,
 ) -> rusqlite::Result<()> {
-    // What an earlier Hub's own tables stand beside belongs to the release history that the live one replaces.
-    if main.former() && has_table(tx, "main", PRESENT.releases)? {
-        tx.execute_batch(&format!("DELETE FROM main.{}", PRESENT.releases))?;
-    }
     // The snapshot includes the old release job that took it. Only the live release history
     // and its idempotency keys should survive a restore. Do not replay old, in-flight jobs: each ends `failed` with
     // no `finished_at`, so the next startup puts the records it captured (a Route `removing`) back once
@@ -924,57 +918,6 @@ mod tests {
                 ["hub-sha agent-sha"]
             );
         }
-    }
-
-    /// An earlier Hub that ran on a renamed database after a switch back made its own release tables there. A snapshot it
-    /// took is restored for that same Hub, so the history goes where it looks.
-    #[tokio::test]
-    async fn a_snapshot_an_earlier_hub_took_of_a_renamed_database_restores_for_that_hub() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(DATABASE);
-        let source = dir.path().join("backup");
-        fs::create_dir(&source).unwrap();
-        let app = app::tool(path.to_str().unwrap(), None);
-        app.scope(async || {
-            app::migrate().await?;
-            records::admit(
-                "gateway",
-                Admission {
-                    commit: SECOND,
-                    trigger: Trigger::Deploy,
-                    previous: FIRST,
-                    restore_from: None,
-                },
-            )
-            .await?;
-            vacuum(&source.join(DATABASE)).await.unwrap();
-            laravel::db::default_connection()?.close().await;
-            Ok::<_, laravel::Error>(())
-        })
-        .await
-        .unwrap();
-        drop(app);
-        open_database(&source.join(DATABASE))
-            .unwrap()
-            .execute_batch("CREATE TABLE gateway_releases AS SELECT * FROM hub_releases WHERE 0")
-            .unwrap();
-
-        restore(&path, &source, Uuid::new_v4()).await.unwrap();
-        let count = |table: &str| -> i64 {
-            open_database(&path)
-                .unwrap()
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap()
-        };
-        assert_eq!((count("gateway_releases"), count("hub_releases")), (1, 0));
-        assert_eq!(count("gateway_fleet_rollout"), 1);
-
-        let app = app::tool(path.to_str().unwrap(), None);
-        app.scope(async || app::migrate().await).await.unwrap();
-        assert_eq!(count("hub_releases"), 1);
-        assert_eq!(count("sqlite_schema WHERE name GLOB 'gateway_*'"), 0);
     }
 
     #[tokio::test]

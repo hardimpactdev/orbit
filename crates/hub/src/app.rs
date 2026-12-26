@@ -202,6 +202,7 @@ pub fn serve(
     );
     let listen = config.listen.clone();
     let database = sqlite(&config.db_path);
+    let candidate_listen = config.listen.clone();
     let serving = config.serving.clone();
     let migrating_as = config.serving.clone();
     let network = config.wireguard_network;
@@ -258,6 +259,25 @@ pub fn serve(
         })
         .booted(async move |app| {
             check_key()?;
+            let release = app.resolve::<crate::gateway_release::Service>().await?;
+            crate::gateway_release::candidate::stand_by(
+                &candidate_listen,
+                release.settings.database_path(),
+                serving.as_ref(),
+                async || {
+                    let state = app
+                        .resolve::<AppState>()
+                        .await
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    async_nats::jetstream::new(state.nats.clone())
+                        .query_account()
+                        .await
+                        .map_err(|err| anyhow::anyhow!("NATS JetStream: {err}"))?;
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(|err| laravel::Error::msg(format!("release candidate: {err:#}")))?;
             migrate().await?;
             orbit_hub_core::release_pipelines::import_configured_file_on_startup().await;
             let rotated = crate::db::secrets::reencrypt().await?;
@@ -286,7 +306,6 @@ pub fn serve(
                     tracing::warn!(err = %err, "sweep annotation screenshot files");
                 }
             }
-            let release = app.resolve::<crate::gateway_release::Service>().await?;
             // Before the listener opens: the release helper may drop that database once `/health` answers.
             crate::gateway_release::backup::hold_original(release.settings.database_path())
                 .await
@@ -2184,74 +2203,6 @@ mod tests {
                 .unwrap_err();
             assert!(refused.to_string().contains("hub_rename.in_progress"), "{refused}");
             db::ping().await.unwrap();
-        }));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A release that switches back starts the earlier Hub on the renamed database. That Hub ends the open release's
-    /// Operation, which it cannot resume, and records its next release in tables of its own. The Hub that release starts
-    /// takes them over: it settles its own release, and the abandoned one does not refuse later ones.
-    #[test]
-    fn a_hub_takes_back_what_an_earlier_one_recorded_after_a_switch_back() {
-        let fresh = fresh_schema("take-back-fresh");
-        let (dir, app) = scratch("take-back");
-        laravel::testing::__run(app.scope(async || {
-            use crate::db;
-            use crate::gateway_release::{Outcome, records};
-            migrate().await.unwrap();
-            let abandoned = uuid::Uuid::new_v4();
-            let open = uuid::Uuid::new_v4();
-            let run = async |statement: String| {
-                let statement: &'static str = Box::leak(statement.into_boxed_str());
-                db::sql(statement).unwrap().statement().await.unwrap();
-            };
-            db::insert_node("n1", "10.0.0.1", &[], chrono::Utc::now()).await.unwrap();
-            let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
-            let now = "2026-12-26T10:00:00Z";
-            run("UPDATE hub_release_automation SET enabled = 1, revision = 3".to_owned()).await;
-            run(format!(
-                "INSERT INTO operations (id, node, kind, params, status, error, error_code, created_at, finished_at) VALUES
-                    ('{abandoned}', 'n1', 'hub.release', '{{}}', 'failed', 'interrupted', 'operation.interrupted', '{now}', '{now}'),
-                    ('{open}', 'n1', 'gateway.release', '{{}}', 'running', NULL, NULL, '{now}', NULL)"
-            ))
-            .await;
-            run(format!(
-                "INSERT INTO hub_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
-                 VALUES ('{abandoned}', '{b}', 'deploy', '{a}', 'running', '{now}', '{now}')"
-            ))
-            .await;
-            // What the earlier Hub made at its start, and the release it admitted.
-            db::transaction(async |tx| {
-                tx.query("CREATE TABLE gateway_releases AS SELECT * FROM hub_releases WHERE 0").statement().await?;
-                tx.query(schema_migration::GATEWAY_RELEASE_AUTOMATION).statement().await?;
-                tx.query("INSERT INTO gateway_release_automation (id) VALUES (1)").statement().await?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-            run(format!(
-                "INSERT INTO gateway_releases (id, operation_id, sha, trigger, previous, outcome, created_at, updated_at)
-                 VALUES (1, '{open}', '{c}', 'deploy', '{a}', 'running', '{now}', '{now}')"
-            ))
-            .await;
-
-            for _ in 0..2 {
-                migrate().await.unwrap();
-                assert_eq!(schema().await, fresh);
-                let old = records::by_operation(abandoned).await.unwrap().unwrap();
-                assert_eq!(old.outcome, Outcome::Failed);
-                assert_eq!(old.error_code.as_deref(), Some("operation.interrupted"));
-                let current = records::by_operation(open).await.unwrap().unwrap();
-                assert_eq!((current.outcome, current.sha), (Outcome::Running, c.clone()));
-                let operation = db::get_operation(open).await.unwrap().unwrap();
-                assert_eq!(operation.kind, crate::gateway_release::KIND);
-                let enabled = db::sql("SELECT enabled FROM hub_release_automation")
-                    .unwrap()
-                    .scalar::<i64>()
-                    .await
-                    .unwrap();
-                assert_eq!(enabled, Some(1), "the untouched settings of the earlier Hub count for nothing");
-            }
         }));
         std::fs::remove_dir_all(dir).unwrap();
     }

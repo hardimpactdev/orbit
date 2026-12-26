@@ -497,7 +497,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), or the rollback target or requested backup is unavailable (hub.release_not_prepared).",
+            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), or the rollback target or requested backup is unavailable, or that release cannot read the current database without restore_database (hub.release_not_prepared).",
             "content": {
               "application/json": {
                 "schema": {

@@ -1006,7 +1006,7 @@ async fn ensure_operation_error_code(tx: &mut Transaction<'_>) -> laravel::Resul
 /// then on nothing makes them under their former names again.
 async fn ensure_release_records(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     if crate::db::hub_names::has_table(tx, "hub_releases").await? {
-        crate::db::hub_names::take_back(tx).await
+        Ok(())
     } else {
         ensure_gateway_release_records(tx).await
     }
