@@ -233,6 +233,7 @@ fn run_child(role: &str) {
         "reader-outgoing" => run_reader(&dir, Role::Controller, None),
         "reader-observer" => run_reader(&dir, Role::Observer, Some(Duration::from_millis(40))),
         "connect" => run_connect(&dir),
+        "imposter" => run_imposter(&dir),
         "serve" => run_serve(&dir),
         other => format!("unknown role {other}"),
     };
@@ -253,6 +254,26 @@ fn run_connect(dir: &Path) -> String {
         Ok(()) => "accepted".to_owned(),
         Err(IpcError::Disconnected | IpcError::Io(_)) => "disconnected".to_owned(),
         Err(err) => format!("error {err}"),
+    }
+}
+
+/// A process the host must refuse, and that refuses the host. It stays on its first connection until the host has judged
+/// it, because nobody can read the signature of a process that already left. Then it checks the host itself.
+fn run_imposter(dir: &Path) -> String {
+    let mut conn = match ipc::connect(dir, &PeerRequirement::SameUser) {
+        Ok(conn) => conn,
+        Err(err) => return format!("not judged: {err}"),
+    };
+    // As in `run_connect`.
+    let _ = conn.set_read_timeout(Some(TIMEOUT));
+    match conn.handshake(&hello()) {
+        Ok(()) => return "accepted".to_owned(),
+        Err(IpcError::Disconnected | IpcError::Io(_)) => {}
+        Err(err) => return format!("error {err}"),
+    }
+    match ipc::connect(dir, &own_requirement()) {
+        Ok(_) => "trusted the host".to_owned(),
+        Err(err) => format!("connect-failed {err}"),
     }
 }
 
@@ -578,7 +599,7 @@ fn the_host_rejects_a_resigned_imposter_binary() {
     assert!(status.success(), "ad-hoc re-sign of the copy");
 
     let server = IpcServer::bind(&dir, own_requirement()).expect("bind");
-    let child = spawn_child_of(&imposter, "connect", &dir);
+    let child = spawn_child_of(&imposter, "imposter", &dir);
     let err = server
         .accept_timeout(TIMEOUT)
         .expect_err("imposter refused");
@@ -595,7 +616,7 @@ fn the_host_rejects_a_resigned_imposter_binary() {
     // The imposter in turn refuses the host: the host is not signed `dev.hardimpact.conn.imposter`.
     let result = child_result(child);
     assert!(
-        result.starts_with("connect-failed") || result == "disconnected",
+        result.starts_with("connect-failed"),
         "imposter result: {result}"
     );
 }
