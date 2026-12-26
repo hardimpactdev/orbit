@@ -94,11 +94,11 @@ The Gateway decides **what** should happen across the fleet; each node agent own
 
 ### NATS access and sealed orders
 
-The Gateway and every agent meet on one NATS server, which admits no anonymous client. The Gateway connects with its own key; every other connection must sign in with the nkey that [`node:add`](/api/node/add) or [`node:credentials`](/api/node/credentials) issued to a registered node. The Gateway then gives that connection one hour of access to the node's own subjects only:
+The Gateway and every agent meet on one NATS server, which admits no anonymous client. The Gateway connects with its own key; every other connection must sign in with the nkey that [`node:add`](/api/node/add) or [`node:credentials`](/api/node/credentials) issued to a registered node. The Gateway then gives that connection about an hour of access (55 to 65 minutes, picked at random so the nodes do not all reconnect at once) to the node's own subjects only:
 
 - Only the Gateway publishes orders. A node cannot publish an order, not even to itself.
 - A node pulls and acknowledges only its own orders, publishes only its own receipts, and puts only its own presence and node state keys. It cannot read another node's orders or speak for another node.
-- A removed node, or a node whose credentials were replaced, is refused when its session ends, within an hour.
+- A removed node, or a node whose credentials were replaced, is refused when its session ends, within 65 minutes.
 
 Files that move between nodes (Instance transfer exports, seed archives and database dumps) go through two buckets per node that the Gateway makes. A node writes its exports into its own out-bucket and can only add to it. It reads what the Gateway put in its own in-bucket only by asking the Gateway, which answers on that node's private reply subject. A node has no NATS read access to any stored file, not even its own: NATS sends a read's answer wherever the request asks, so a node that could read stored bytes could send them to another node's subjects. No node can make, change or empty a bucket, or reach another node's files.
 

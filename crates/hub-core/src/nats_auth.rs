@@ -1,7 +1,7 @@
 //! NATS authentication (Orbit's ADR 0271 auth callout, with per-node nkeys instead of the
 //! WireGuard address). `nats-server` admits only the Gateway's own nkey user directly and hands
 //! every other connection to the Gateway's auth callout. A node signs the server's nonce with
-//! its nkey and receives a user JWT scoped to that node's subjects for an hour.
+//! its nkey and receives a user JWT scoped to that node's subjects for about an hour.
 //!
 //! WebSocket clients present a peer-bound grant from `POST /api/v1/realtime/auth` and may only
 //! subscribe to fleet events and, for a profile grant, their profile's events. Replay grants also
@@ -32,9 +32,13 @@ pub const ACCOUNT: &str = orbit_proto::nats::ACCOUNT;
 const AUTH_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
 const SERVER_REQUEST: &str = orbit_proto::nats::SERVER_REQUEST;
 
-/// How long a node's user JWT lasts. The server then disconnects it and its reconnect asks the
-/// callout again, so a removed node or a rotated key loses the bus within this time.
+/// How long a node's user JWT lasts, give or take [`LIFETIME_JITTER_SECS`]. The server then disconnects it and its
+/// reconnect asks the callout again, so a removed node or a rotated key loses the bus within this time.
 pub const LIFETIME_SECS: i64 = 3600;
+
+/// The most a node's user JWT lasts longer or shorter than [`LIFETIME_SECS`]. A broker restart makes every node
+/// authenticate at once; without the spread they would all expire and reconnect together every hour after it.
+const LIFETIME_JITTER_SECS: i64 = 5 * 60;
 
 const REALTIME_GRANT_SECS: i64 = 15 * 60;
 
@@ -345,6 +349,13 @@ fn signed(nkey: &str, sig: &str, nonce: &str) -> bool {
     key.key_pair_type() == KeyPairType::User && key.verify(nonce.as_bytes(), &sig).is_ok()
 }
 
+/// How long the next node's user JWT lasts, in seconds: evenly random within [`LIFETIME_JITTER_SECS`] of
+/// [`LIFETIME_SECS`].
+fn node_lifetime() -> i64 {
+    let random = getrandom::u32().expect("the OS provides randomness");
+    LIFETIME_SECS - LIFETIME_JITTER_SECS + i64::from(random) % (2 * LIFETIME_JITTER_SECS + 1)
+}
+
 fn base64url_json(value: &Value) -> String {
     URL_SAFE_NO_PAD.encode(value.to_string())
 }
@@ -367,14 +378,22 @@ fn jwt(issuer: &KeyPair, mut claims: Value) -> String {
 }
 
 impl Keys {
-    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be.
-    fn user_jwt(&self, user_nkey: &str, prefix: &str, who: &Admitted, now: i64) -> String {
+    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be. A node's
+    /// lasts `node_lifetime` seconds; a realtime one ends with its grant.
+    fn user_jwt(
+        &self,
+        user_nkey: &str,
+        prefix: &str,
+        who: &Admitted,
+        now: i64,
+        node_lifetime: i64,
+    ) -> String {
         let (name, (publish, subscribe), responses, expires_at) = match who {
             Admitted::Node(node, websocket) => (
                 format!("node-{node}"),
                 node_permissions(prefix, node, *websocket),
                 Some(NODE_RESPONSES),
-                now + LIFETIME_SECS,
+                now + node_lifetime,
             ),
             Admitted::Realtime {
                 node,
@@ -447,6 +466,7 @@ impl Keys {
             prefix,
             &request(req.as_bytes()).expect("readable auth request"),
             chrono::Utc::now().timestamp(),
+            node_lifetime(),
             async |key: String| {
                 db::node_by_nats_key(&key)
                     .await
@@ -523,12 +543,14 @@ where
         .ok_or("nats.node_unknown")
 }
 
-/// The callout's signed answer to a parsed authorization request.
+/// The callout's signed answer to a parsed authorization request. An admitted node's user JWT lasts `node_lifetime`
+/// seconds from `now`.
 async fn authorize<F, Fut>(
     keys: &Keys,
     prefix: &str,
     req: &Request,
     now: i64,
+    node_lifetime: i64,
     node_for: F,
     realtime_allowed: impl AsyncFnOnce(&RealtimeGrant) -> bool,
 ) -> String
@@ -539,7 +561,7 @@ where
     let answer = match identify(req, keys, prefix, now, node_for, realtime_allowed).await {
         Ok(who) => {
             tracing::debug!(?who, "NATS connection admitted");
-            Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now))
+            Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now, node_lifetime))
         }
         Err(error) => {
             tracing::warn!(error, "NATS connection refused");
@@ -888,6 +910,7 @@ pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) -> any
             &state.subject_prefix,
             &req,
             now,
+            node_lifetime(),
             node_for,
             async |grant| {
                 realtime_allowed(&state, grant).await.unwrap_or_else(|err| {
@@ -1087,6 +1110,7 @@ pub mod tests {
                         "alt",
                         &req,
                         now,
+                        node_lifetime(),
                         async |_| found.map(|known| (known.node, known.websocket)),
                         async |_| true,
                     )
@@ -1934,6 +1958,7 @@ mod unit_tests {
             "alt",
             &request(payload).expect("a readable request"),
             1000,
+            node_lifetime(),
             async |key: String| (key == public).then(|| ("a".to_owned(), false)),
             async |_| true,
         )
@@ -2002,7 +2027,7 @@ mod unit_tests {
         let user = verified(&keys().issuer, response["nats"]["jwt"].as_str().unwrap());
         assert_eq!(user["aud"], ACCOUNT);
         assert_eq!(user["sub"], "UCONNECTION");
-        assert_eq!(user["exp"], 1000 + LIFETIME_SECS);
+        assert!((1000 + 3300..=1000 + 3900).contains(&user["exp"].as_i64().unwrap()));
         let publish = user["nats"]["pub"]["allow"].as_array().unwrap();
         let subscribe = user["nats"]["sub"]["allow"].as_array().unwrap();
         assert!(publish.contains(&json!("$JS.API.CONSUMER.MSG.NEXT.ALT_ORDERS.node-a")));
@@ -2050,6 +2075,38 @@ mod unit_tests {
                 .iter()
                 .any(|s| s.as_str().unwrap().starts_with("_INBOX"))
         );
+    }
+
+    /// Nodes that authenticate in the same second expire spread out, each within five minutes of an hour. A realtime
+    /// session still ends exactly with its grant.
+    #[tokio::test]
+    async fn node_sessions_expire_spread_within_five_minutes_of_an_hour() {
+        let node = KeyPair::new_user();
+        let payload = auth_request(signed_by(&node, "n0nce"), "n0nce");
+        let user = async |payload: &[u8]| {
+            let response = answer(payload, &node).await;
+            verified(&keys().issuer, response["nats"]["jwt"].as_str().unwrap())
+        };
+        let mut expiries = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let user = user(&payload).await;
+            assert_eq!(user["iat"], 1000);
+            expiries.insert(user["exp"].as_i64().unwrap());
+        }
+        let bounds = 1000 + LIFETIME_SECS - 300..=1000 + LIFETIME_SECS + 300;
+        assert!(expiries.iter().all(|exp| bounds.contains(exp)));
+        // 200 even draws from 601 seconds: about 170 differ, on both sides of the hour.
+        assert!(expiries.len() > 100, "{expiries:?}");
+        assert!(expiries.first() < Some(&(1000 + LIFETIME_SECS)));
+        assert!(expiries.last() > Some(&(1000 + LIFETIME_SECS)));
+
+        let peer = "10.0.0.2".parse().unwrap();
+        let (token, expires_at) =
+            keys().mint_realtime_grant("laptop", peer, "alt", 900, None, None);
+        let realtime = realtime_request(json!({"auth_token": token}), "10.0.0.2");
+        for _ in 0..20 {
+            assert_eq!(user(&realtime).await["exp"], expires_at);
+        }
     }
 
     #[test]
@@ -2278,14 +2335,14 @@ mod unit_tests {
                 let Some(req) = request(&msg.payload) else {
                     continue;
                 };
-                // A JWT lives LIFETIME_SECS from `now`: backdate it so this one expires `lifetime` from now.
-                let now = chrono::Utc::now().timestamp() - LIFETIME_SECS + lifetime;
-                exp.store(now + LIFETIME_SECS, Ordering::SeqCst);
+                let now = chrono::Utc::now().timestamp();
+                exp.store(now + lifetime, Ordering::SeqCst);
                 let answer = authorize(
                     &keys(),
                     "alt",
                     &req,
                     now,
+                    lifetime,
                     async |k| (k == known).then(|| (node.clone(), false)),
                     async |_| true,
                 )

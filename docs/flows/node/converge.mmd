@@ -130,7 +130,7 @@ sequenceDiagram
       %%> What it does:
       %%> - a node whose plan includes `nats` reloads or restarts the broker the other nodes' orders travel through, so it starts only after every other node finished, one broker host at a time, keeping the agent canary hold
       %%> - a running broker restarts only when the Hub's own NATS users it admits change, which it cannot reload; every other change reloads it
-      %%> - a broker host whose `nats` role is in sync gets no `nats` work, no broker config and no reload
+      %%> - a broker host whose `nats` role is in sync gets no `nats` work, no broker config and no reload. An agent that would write another `nats.conf` from the same broker config reports the role out of sync, so the next converge reloads the broker
     end
     opt the batch includes the serving host
       Note over GW: Converge the serving host alone last<br/>after every other node succeeds

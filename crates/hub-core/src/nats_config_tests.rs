@@ -158,7 +158,7 @@ SYS { exports: [
 { stream: "$SYS.ACCOUNT.*.CONNECT", accounts: [ORBIT] }
 { stream: "$SYS.ACCOUNT.*.DISCONNECT", accounts: [ORBIT] }
 ] }
-ORBIT { jetstream: enabled, users: [ { nkey: UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA, allowed_connection_types: [ STANDARD ] } ]
+ORBIT { jetstream: { max_mem: 512M, max_file: -1 }, users: [ { nkey: UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA, allowed_connection_types: [ STANDARD ] } ]
 imports: [
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.CONNZ" } }
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.KICK" } }
@@ -196,6 +196,137 @@ fn nats_config_output_is_byte_identical_to_the_golden_bytes() {
     let config = render(&keys, &root, &url, "10.44.0.7:4223", pem).unwrap();
     let expected = format!("{GOLDEN_AUTHORIZATION}{GOLDEN_WEBSOCKET}").replace("@PEM@", pem);
     assert_eq!(config.as_bytes(), expected.as_bytes());
+}
+
+/// A running broker takes the account's memory cap from its `nats-auth.conf` include alone, on SIGHUP, and `nats-server`
+/// accepts every form the renderer writes.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_the_memory_cap_validates_and_reloads_over_an_uncapped_account() {
+    use async_nats::jetstream::{self, stream};
+
+    const CAPPED: &str = "jetstream: { max_mem: 512M, max_file: -1 }";
+    // `nats-server` reads `M` as a million bytes.
+    const MAX_MEM: i64 = 512_000_000;
+    let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+        .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
+    let keys = nats_auth::tests::keys();
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let root = pki::new_root(Utc::now()).unwrap();
+    let url = parse_url("wss://nats.orbit:4223").unwrap().unwrap();
+    let pem = path("ws.pem");
+    let websocket = render(&keys, &root, &url, "127.0.0.1:4223", &pem).unwrap();
+
+    let (main, auth, log) = (path("nats.conf"), path("nats-auth.conf"), path("nats.log"));
+    let main_config = format!(
+        "listen: \"127.0.0.1:-1\"\nports_file_dir: {:?}\nlog_file: {log:?}\n\
+         jetstream {{ store_dir: {:?} }}\ninclude nats-auth.conf\n",
+        dir.path(),
+        path("js"),
+    );
+    std::fs::write(&main, &main_config).unwrap();
+    let accepts = |config: &str| {
+        let output = std::process::Command::new(&binary)
+            .args(["-t", "-c", config])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{config}: {stderr}");
+    };
+    for include in [&websocket, &keys.server_config()] {
+        std::fs::write(&auth, include).unwrap();
+        accepts(&main);
+    }
+    for with_websocket in [false, true] {
+        let broker = orbit_proto::nats::BrokerConfig {
+            listen: "127.0.0.1:4222".parse().unwrap(),
+            store_dir: path("js"),
+            authorization: keys.authorization(),
+            websocket: with_websocket.then(|| orbit_proto::nats::Websocket {
+                listen: "127.0.0.1:4223".parse().unwrap(),
+                certificate: String::new(),
+                key: orbit_proto::nats::Secret::new(""),
+            }),
+            server: orbit_proto::nats::ServerBinary::pinned(),
+        };
+        let whole = path("whole.conf");
+        std::fs::write(&whole, broker.render(&pem)).unwrap();
+        accepts(&whole);
+    }
+
+    // The broker starts on the account as Orbit rendered it before the cap.
+    let capped = keys.server_config();
+    let uncapped = capped.replace(CAPPED, "jetstream: enabled");
+    assert_ne!(uncapped, capped);
+    std::fs::write(&auth, uncapped).unwrap();
+    let server = tokio::process::Command::new(&binary)
+        .args(["-c", &main])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let ports = crate::bus::nats_test_ports(dir.path()).await;
+    let client = async_nats::ConnectOptions::with_nkey(keys.connect_seed())
+        .connect(ports["nats"][0].as_str().unwrap())
+        .await
+        .unwrap();
+    let js = jetstream::new(client);
+    let config = |name: &str, storage, max_bytes| stream::Config {
+        name: name.into(),
+        subjects: vec![name.into()],
+        storage,
+        max_bytes,
+        ..Default::default()
+    };
+    js.create_stream(config("kept", stream::StorageType::File, -1))
+        .await
+        .unwrap();
+    let publish = async || {
+        let ack = js.publish("kept", "file".into()).await.unwrap();
+        ack.await.unwrap().sequence
+    };
+    assert_eq!(publish().await, 1);
+    assert_eq!(js.query_account().await.unwrap().limits.max_memory, None);
+
+    std::fs::write(&auth, capped).unwrap();
+    let pid = server.id().unwrap().to_string();
+    let hangup = std::process::Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .unwrap();
+    assert!(hangup.success());
+    let reloaded = async {
+        while !std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("Reloaded server configuration")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), reloaded)
+        .await
+        .expect("nats-server reloads its configuration");
+
+    let limits = js.query_account().await.unwrap().limits;
+    assert_eq!(
+        (limits.max_memory, limits.max_storage),
+        (Some(MAX_MEM), None)
+    );
+    assert_eq!(publish().await, 2, "the file stream keeps its data");
+    js.create_stream(config("new", stream::StorageType::File, MAX_MEM + 1))
+        .await
+        .expect("the memory cap does not bound files");
+    for (name, storage, max_bytes) in [
+        ("memory", stream::StorageType::Memory, MAX_MEM + 1),
+        // No account cap, so the server's own disk limit refuses it.
+        ("disk", stream::StorageType::File, i64::MAX / 2),
+    ] {
+        let refused = js.create_stream(config(name, storage, max_bytes)).await;
+        assert!(refused.is_err(), "{name}");
+    }
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(!log.contains("[ERR]"), "{log}");
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), main_config);
 }
 
 /// The real `nats-server` accepts every config the renderer makes: each Hub user phase, with and without WebSockets.

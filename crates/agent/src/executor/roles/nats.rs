@@ -80,7 +80,8 @@ pub struct Broker {
 }
 
 /// The plan digest hashes this form ([`super::check::plan_digest`]): a rotated leaf changes the digest through the
-/// SHA-256 of its certificate and key, while neither PEM ever appears.
+/// SHA-256 of its certificate and key, while neither PEM ever appears. The rendered `nats.conf` counts too, so a broker
+/// whose agent renders the same fields differently is out of sync until a converge reloads it.
 impl fmt::Debug for Broker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = self.config.as_ref().map(|c| {
@@ -97,6 +98,7 @@ impl fmt::Debug for Broker {
                 &c.authorization,
                 websocket,
                 &c.server,
+                orbit_proto::pki::sha256_hex(c.render(&self.paths.pem).as_bytes()),
             )
         });
         f.debug_struct("Broker")
@@ -861,6 +863,8 @@ pub(crate) mod tests {
                 assert!(!debug.contains(secret), "{secret} in {debug}");
             }
             assert!(debug.contains(&orbit_proto::pki::sha256_hex(key().as_bytes())));
+            let rendered = config(true).render(PEM);
+            assert!(debug.contains(&orbit_proto::pki::sha256_hex(rendered.as_bytes())));
         }
         let what = super::super::runner::describe(&steps[0]);
         assert_eq!(what, "nats broker 10.44.0.9:4222");
