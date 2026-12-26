@@ -1,6 +1,6 @@
 # Naming handoff
 
-What the naming audit ([README](README.md#retired-names)) cannot finish by itself: the fallbacks that still read a former name, the internal names on its debt list, and the documents that live outside this repository.
+What the naming audit ([README](README.md#retired-names)) cannot finish by itself: the fallbacks that still read a former name, and the documents that live outside this repository.
 
 ## Remove the transition fallbacks
 
@@ -17,10 +17,6 @@ Each fallback stays until its precondition is shown to hold on the live fleet. N
 Stays for good: parsing saved `https://gateway.orbit/…/documents/…` links (`conn/crates/conn-orbit/src/documents.rs`), the reserved DNS label `gateway`, the notice in `conn/LICENSE` and the recorded sessions.
 
 Waits for the iPhone app's own cutover: the bundle ID `com.nckrtl.conn.ios`, the display name `Commander` and its permission texts. `conn/apps/ios/scripts/ios_release.py` refuses a build with another name, so the app, its tests and that script change together.
-
-## Work off the debt list
-
-`naming-audit-debt.json` holds internal identifiers, file names, comments and log texts. Rename one crate or folder per change, so a review can tell a rename from a change in behavior. Before renaming a string, check that it is not stored, sent or matched by an installed release.
 
 ## Update the documents outside this repository
 

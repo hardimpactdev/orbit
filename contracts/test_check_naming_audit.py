@@ -29,9 +29,14 @@ class Tree(unittest.TestCase):
             file.write_bytes(text if isinstance(text, bytes) else text.encode())
         subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
 
-    def audit(self, files, debt=None, allowed=(), required=()):
+    def audit(self, files, permitted=None, allowed=(), required=(), migrations=()):
+        """The audit of `files`; `permitted` is {path: {symbol: uses}}."""
         self.write(files)
-        return audit.Audit(self.root, allowed=allowed, required=required, debt=debt or {})
+        exceptions = {"kept": {"reason": "a test", "files": permitted}} if permitted else {}
+        return audit.Audit(self.root, allowed, required, exceptions, migrations)
+
+    def refused(self, *args, **kwargs):
+        return [v.split(" uses")[0] for v in self.audit(*args, **kwargs).new_names()]
 
     def rule(self, text):
         """The rule that refuses `text`, or None."""
@@ -78,7 +83,7 @@ class RetiredNames(Tree):
     def test_a_new_name_names_its_file_line_and_rule(self):
         result = self.audit({"src/a.rs": "fn ok() {}\nlet station_pin = 1;\nlet b = station_pin;\n"})
         self.assertEqual(len(result.violations()), 1)
-        self.assertIn("src/a.rs:2: `station_pin` uses a retired name (station)", result.violations()[0])
+        self.assertIn("src/a.rs:2,3: `station_pin` uses a retired name (station)", result.violations()[0])
 
     def test_file_names_workflows_and_skills_are_read(self):
         found = self.audit({"src/gateway.rs": "", ".github/workflows/ci.yml": "name: Station",
@@ -90,33 +95,43 @@ class RetiredNames(Tree):
         result = self.audit({"a.md": "İstanbul ünïcode → Commander\n", "b.bin": b"\0Commander"})
         self.assertEqual([v.split(" ")[0] for v in result.violations()], ["a.md:1:"])
 
+    def test_the_name_of_a_symbolic_link_is_read_and_its_target_is_not(self):
+        outside = self.root.parent / f"{self.root.name}-outside"
+        outside.write_text("Station")
+        self.addCleanup(outside.unlink)
+        (self.root / "commander-guide.md").symlink_to("guide.md")
+        (self.root / "notes.md").symlink_to(outside)
+        (self.root / "lost-gateway.md").symlink_to("nowhere.md")
+        self.assertEqual(self.refused({"guide.md": "fine"}), ["commander-guide.md: `commander-guide`", "lost-gateway.md: `lost-gateway`"])
+
     def test_untracked_files_are_not_read(self):
-        result = self.audit({"a.md": "fine"})
+        self.write({"a.md": "fine"})
         (self.root / "b.md").write_text("Commander")
-        self.assertEqual(audit.Audit(self.root, allowed=(), required=(), debt={}).violations(), result.violations())
+        self.assertEqual(audit.Audit(self.root, (), (), {}).violations(), [])
 
 
 class Exceptions(Tree):
-    def test_an_exception_holds_for_its_symbol_and_its_file_alone(self):
-        allowed = (audit.Allow("route", ("a.rs",), "gateway", audit.only("gateway")),
-                   audit.Allow("bridge", symbol="bridge_gateway", rules=audit.only("gateway")))
-        files = {"a.rs": "gateway", "b.rs": "bridge_gateway"}
-        self.assertEqual(self.audit(files, allowed=allowed).violations(), [])
-        files = {"a.rs": "gateway Station", "b.rs": "bridge_gateway gateway"}
-        self.assertEqual([v.split(" uses")[0] for v in self.audit(files, allowed=allowed).violations()],
-                         ["a.rs:1: `Station`", "b.rs:1: `gateway`"])
+    HTTP = (audit.Allow("HTTP", ("GATEWAY_TIMEOUT", "Bad Gateway", "icon=gateway", "bridge_gateway")),)
+
+    def test_a_symbol_exception_is_the_whole_identifier(self):
+        for text in ("StatusCode::GATEWAY_TIMEOUT", '"502 Bad Gateway"', "%% lane G icon=gateway pill=x", "s.bridge_gateway()"):
+            with self.subTest(text):
+                self.assertEqual(self.refused({"a.rs": text}, allowed=self.HTTP), [])
+        for text, symbol in (("ORBIT_GATEWAY_TIMEOUT_MS", "ORBIT_GATEWAY_TIMEOUT_MS"), ("GATEWAY_TIMEOUT_MS", "GATEWAY_TIMEOUT_MS"),
+                             ("my_bridge_gateway", "my_bridge_gateway"), ("bridge_gateway-url", "bridge_gateway-url"),
+                             ("Bad GatewayError", "GatewayError"), ("icon=gateway-2", "gateway-2")):
+            with self.subTest(text):
+                self.assertEqual(self.refused({"a.rs": text}, allowed=self.HTTP), [f"a.rs:1: `{symbol}`"])
+
+    def test_the_permanent_symbols_are_whole_identifiers_too(self):
+        for text in ("ORBIT_GATEWAY_TIMEOUT_MS", "HUB_BAD_GATEWAY", "OrbitAppCommits", "com.nckrtl.conn.iosx", "bridge_gateways"):
+            with self.subTest(text):
+                self.assertEqual(len(self.refused({"a.rs": text}, allowed=audit.ALLOWED)), 1)
 
     def test_an_exception_that_matches_nothing_is_refused(self):
-        found = self.audit({"a.rs": "hub"}, allowed=(audit.Allow("old", ("a.rs",)),)).violations()
+        found = self.audit({"a.rs": "hub"}, allowed=(audit.Allow("old", paths=("a.rs",)),)).violations()
         self.assertEqual(len(found), 1)
         self.assertIn('the exception "old" matches nothing', found[0])
-
-    def test_a_reference_to_a_migration_passes_only_while_that_migration_exists(self):
-        stem = "2026_12_09_960000_factory_settings"
-        reference = {"src/db.rs": f'run("{stem}")'}
-        self.assertEqual(self.audit({**reference, f"x/migrations/{stem}.rs": ""}).new_names(), [])
-        (self.root / f"x/migrations/{stem}.rs").unlink()
-        self.assertEqual(len(self.audit({"src/db.rs": 'run("2026_12_09_960000_factory.other")'}).new_names()), 1)
 
     def test_no_exception_covers_a_folder(self):
         recordings = {"conn/apps/server/fixtures/sessions/*.ndjson", *(
@@ -126,25 +141,53 @@ class Exceptions(Tree):
         for path in sorted(paths - recordings):
             self.assertTrue((audit.ROOT / path).is_file(), path)
 
+    def test_only_the_listed_migrations_may_carry_a_former_name(self):
+        folder = "crates/ext-tasks/database/migrations"
+        old, new = "2026_12_09_960000_factory_settings", "2026_12_27_960000_factory_jobs"
+        listed = (f"{folder}/{old}.rs",)
+        allowed = (audit.Allow("migrations", paths=listed),)
+        files = {f"{folder}/{old}.rs": "create table factory_settings", "src/db.rs": f'run("{old}")'}
+        self.assertEqual(self.refused(files, allowed=allowed, migrations=listed), [])
+        # A new one follows the names around it: its file and each reference to it fail, with a clean body.
+        files = {f"{folder}/{new}.rs": "create table jobs", "src/app.rs": f'run("{new}")'}
+        self.assertEqual(self.refused(files, allowed=allowed, migrations=listed), [
+            f"{folder}/{new}.rs: `{new}`", f"src/app.rs:1: `{new}`"])
+        self.assertNotIn(f"{folder}/{new}.rs", audit.MIGRATIONS)
 
-class Debt(Tree):
-    FILES = {"a.rs": "let gateway_url = 1; let gateway_url2 = 2;"}
 
-    def test_a_listed_symbol_passes_in_its_file_alone(self):
-        debt = {"a.rs": ["gateway_url", "gateway_url2"]}
-        self.assertEqual(self.audit(self.FILES, debt).violations(), [])
-        self.assertEqual([v.split(" uses")[0] for v in self.audit({"b.rs": "gateway_url"}, debt).violations()],
-                         ["b.rs:1: `gateway_url`"])
+class Counted(Tree):
+    FILES = {"ci.yml": "name: Conn GPUI checks\n"}
+    PERMITTED = {"ci.yml": {"Conn GPUI": 1}}
 
-    def test_the_list_shrinks_and_never_grows(self):
-        self.write({**self.FILES, audit.DEBT: json.dumps({"a.rs": ["gateway_url", "gone_gateway"], "gone.rs": ["Station"]})})
-        self.assertEqual(len(audit.Audit(self.root, allowed=(), required=()).stale()), 2)
+    def test_a_further_use_in_a_listed_file_fails(self):
+        self.assertEqual(self.audit(self.FILES, self.PERMITTED).violations(), [])
+        found = self.audit({"ci.yml": "name: Conn GPUI checks\n  - name: Conn GPUI build\n"}, self.PERMITTED).violations()
+        self.assertEqual(len(found), 1)
+        self.assertIn("ci.yml:1,2: `Conn GPUI` uses a retired name (conn-gpui) 2 times where 1 may stay", found[0])
+
+    def test_a_listed_symbol_holds_for_its_file_and_itself(self):
+        self.assertEqual(self.refused({**self.FILES, "b.yml": "Conn GPUI"}, self.PERMITTED), ["b.yml:1: `Conn GPUI`"])
+        (self.root / "b.yml").unlink()
+        self.assertEqual(self.refused({"ci.yml": "Conn GPUI Station"}, self.PERMITTED), ["ci.yml:1: `Station`"])
+
+    def test_a_count_shrinks_and_never_grows(self):
+        self.write({"a.rs": "gateway_url; gateway_url; Station; Station", audit.EXCEPTIONS: json.dumps({"kept": {
+            "reason": "a test", "files": {"a.rs": {"gateway_url": 3, "Station": 1, "gone_gateway": 1}, "gone.rs": {"T3": 1}}}})})
+        self.assertEqual(len(audit.Audit(self.root, (), ()).stale()), 3)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             code = audit.main(["--root", str(self.root), "--shrink"])
-        self.assertEqual(json.loads((self.root / audit.DEBT).read_text()), {"a.rs": ["gateway_url"]})
-        # The name that was never listed is still refused.
+        kept = json.loads((self.root / audit.EXCEPTIONS).read_text())
+        self.assertEqual(kept, {"kept": {"reason": "a test", "files": {"a.rs": {"Station": 1, "gateway_url": 2}}}})
+        # The use beyond its count is still refused.
         self.assertEqual(code, 1)
-        self.assertIn("a.rs:1: `gateway_url2` uses a retired name", err.getvalue())
+        self.assertIn("a.rs:1,1: `Station` uses a retired name (station) 2 times where 1 may stay", err.getvalue())
+
+    def test_every_listed_exception_has_a_reason_and_an_exact_file(self):
+        for key, group in audit.load_exceptions(audit.ROOT).items():
+            self.assertGreater(len(group["reason"]), 20, key)
+            for path, symbols in group["files"].items():
+                self.assertNotIn("*", path)
+                self.assertTrue(all(isinstance(n, int) and n > 0 for n in symbols.values()), path)
 
 
 class CurrentNames(Tree):
@@ -163,13 +206,23 @@ class CurrentNames(Tree):
     def test_every_required_identifier_is_noticed_when_it_goes(self):
         for name, path, text in audit.REQUIRED:
             with self.subTest(name):
-                self.assertIn(name.rstrip("/."), text)
+                self.assertIn("{prefix}.agent." if name == "orbit.agent." else name.rstrip("/."), text)
                 source = audit.read_text(audit.ROOT / path)
                 self.write({path: source.replace(text, "")})
                 self.assertEqual(len(audit.Audit(self.root, (), ((name, path, text),), {}).missing()), 1)
                 self.write({path: source})
                 self.assertEqual(audit.Audit(self.root, (), ((name, path, text),), {}).missing(), [])
                 (self.root / path).unlink()
+
+    def test_the_task_link_is_required_where_the_hub_writes_it(self):
+        """The Mac app's tests hold the link as well: they stay as they are when the Hub stops writing it."""
+        (link,) = [r for r in audit.REQUIRED if r[0] == "orbit://task/"]
+        self.assertEqual(link[1], "crates/ext-tasks/src/tasks.rs")
+        source = audit.read_text(audit.ROOT / link[1])
+        opened = {"conn/apps/gpui/crates/conn-app/src/ui_tests/panels_takeover.rs": 'handle_deep_link("orbit://task/42")'}
+        self.assertEqual(self.audit({**opened, link[1]: source}, required=(link,)).missing(), [])
+        cut = source.replace("(orbit://task/{id})", "(https://hub.orbit/tasks/{id})")
+        self.assertEqual(len(self.audit({**opened, link[1]: cut}, required=(link,)).missing()), 1)
 
     def test_orbit_agent_and_conn_are_required_and_not_retired(self):
         self.assertEqual({name for name, _, _ in audit.REQUIRED}, {
