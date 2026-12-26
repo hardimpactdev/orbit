@@ -297,6 +297,8 @@ pub async fn serve_with_instances(
     // The host's services (scheduled tasks, devices, `/mcp`) start below; a replayed effect
     // must find them, so the worker starts after them.
     config.hold_effects = true;
+    config.inherited_credentials =
+        crate::orbit_link::inherited_credentials(|name| std::env::var(name).ok());
     let text_generators = Arc::new(crate::text_generation::TextGenerators::for_settings(
         environment.settings.clone(),
     ));

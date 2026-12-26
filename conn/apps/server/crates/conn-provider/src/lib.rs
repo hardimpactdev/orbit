@@ -18,6 +18,7 @@
 //! To add a provider: make a crate that depends on this one and implements both traits.
 
 mod device_credential;
+mod event_redactor;
 pub mod goal;
 pub mod manifest;
 pub mod mcp_apps;
@@ -58,9 +59,8 @@ use conn_contract::{
 };
 
 pub use conn_contract::AppThread as ProviderAppThread;
-pub use device_credential::{
-    DEVICE_CREDENTIAL_ENV, EventRedactor, device_credential, session_device_credential,
-};
+pub use device_credential::{DEVICE_CREDENTIAL_ENV, device_credential, session_device_credential};
+pub use event_redactor::EventRedactor;
 pub use manifest::{LiveManifest, StatusNotifier};
 pub use mcp_results::McpToolResults;
 pub use retention::{NativeConversation, RetentionEvidence, RetentionState, ThreadRetention};

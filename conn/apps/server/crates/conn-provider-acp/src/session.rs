@@ -5012,7 +5012,7 @@ fn xai_prompt_complete(method: &str, params: &Value) -> Option<(String, PromptOu
 
 /// `acpMcpContext` + `sessionMcpServers` for each `/mcp` server (see
 /// `Inner::session_mcp_servers`).
-pub(crate) fn apply_thread_environment(
+pub fn apply_thread_environment(
     env: &mut Vec<(String, String)>,
     thread_id: &str,
     servers: &[McpServer],

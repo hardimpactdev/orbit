@@ -630,6 +630,20 @@ pub const SERVICES_URL_VAR: &str = "ORBIT_SERVICES_URL";
 /// The Instance credential the services door checks, sent as `Authorization: Bearer`.
 pub const MODEL_KEY_VAR: &str = "ORBIT_MODEL_KEY";
 
+/// The variables that carry the Instance credential to the agents, as its host writes them with
+/// model forwarding on (`crates/ai-forwarder/src/http.rs` at the repository root).
+const CREDENTIAL_VARS: [&str; 3] = [MODEL_KEY_VAR, "ANTHROPIC_AUTH_TOKEN", "ROUTER_TOKEN"];
+
+/// The credentials this server's agents inherit from it, for
+/// [`conn_engine::EngineConfig::inherited_credentials`].
+pub(crate) fn inherited_credentials(read: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let read = |name: &&str| Some(read(name)?.trim().to_owned());
+    let mut values: Vec<String> = CREDENTIAL_VARS.iter().filter_map(read).collect();
+    values.sort();
+    values.dedup();
+    values
+}
+
 /// How the device tools reach Macs: through this Instance's services door, with its own
 /// credential. `None` outside a Linux Instance, where agents get no device tools: a Mac's door
 /// serves no device route to its VMs.
@@ -1681,6 +1695,16 @@ mod tests {
             assert!(url.is_empty() || !error.contains(url.trim()), "{error}");
             assert!(seen.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn device_command_agents_inherit_the_instance_credential_under_three_names() {
+        for name in ["ORBIT_MODEL_KEY", "ANTHROPIC_AUTH_TOKEN", "ROUTER_TOKEN"] {
+            let only = |asked: &str| (asked == name).then(|| "synthetic-key".to_owned());
+            assert_eq!(inherited_credentials(only), ["synthetic-key"], "{name}");
+        }
+        let all = |_: &str| Some("synthetic-key".to_owned());
+        assert_eq!(inherited_credentials(all), ["synthetic-key"]);
     }
 
     #[test]

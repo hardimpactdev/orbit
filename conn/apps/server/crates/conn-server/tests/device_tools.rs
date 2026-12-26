@@ -319,6 +319,7 @@ impl Server {
         }];
         config.providers = vec![Arc::new(fake)];
         config.host = Some(host.clone());
+        config.inherited_credentials = vec![CREDENTIAL.into()];
         let tapped = streamed.clone();
         config.command_output_tap = Some(Arc::new(move |_, chunk| {
             tapped.lock().unwrap().push_str(chunk)
@@ -1116,17 +1117,27 @@ async fn device_command_ends_with_its_session() {
     server.engine.shutdown().await;
 }
 
-/// An agent or a build prints its environment. The credential is in it, and in nothing the server
-/// streams, stores or shows: not in output deltas, wherever a chunk ends, nor in the completed
-/// command, its cold copy, or another thread's view of it.
+/// An agent or a build prints its environment: the one an ACP agent's process gets, with the
+/// `/mcp` bearer and the device credential, and the Instance credential under each name its host
+/// gives it. None of them is in anything the server streams, stores or shows: not in output deltas,
+/// wherever a chunk ends, nor in the completed command, its cold copy, or another thread's view.
 #[tokio::test(flavor = "current_thread")]
-async fn device_command_credential_leaves_no_trace_when_it_is_printed() {
+async fn device_command_credentials_leave_no_trace_when_an_agent_prints_them() {
     let server = Server::start().await;
     let turns = conn_engine::TurnStore::open(&server.dir.join("turns-v3.sqlite")).unwrap();
     let hub = conn_engine::ThreadActorHub::new(Arc::new(turns));
     server.engine.attach_turn_hub(Arc::new(hub));
     let owner = server.agent("owner", "hang").await;
-    let credential = owner.credential.clone().unwrap();
+    let (bearer, device) = server.granted().unwrap();
+    let mut env = vec![("HOME".to_owned(), "/home/agent".to_owned())];
+    for name in ["ORBIT_MODEL_KEY", "ANTHROPIC_AUTH_TOKEN", "ROUTER_TOKEN"] {
+        env.push((name.into(), CREDENTIAL.into()));
+    }
+    let granted = server.servers.lock().unwrap().clone();
+    conn_provider_acp::apply_thread_environment(&mut env, "owner", &granted, "/bin/conn-server");
+    env.push(("LANG".into(), "C".into()));
+    let secrets = [bearer, device.unwrap(), CREDENTIAL.to_owned()];
+    assert_eq!(owner.credential.as_ref(), Some(&secrets[1]));
     let events = server
         .events
         .lock()
@@ -1154,18 +1165,23 @@ async fn device_command_credential_leaves_no_trace_when_it_is_printed() {
             turn_item: conn_contract::from_json(item).unwrap(),
         }
     };
-    let dump = format!("HOME=/home/agent\nCONN_DEVICE_CREDENTIAL={credential}\nLANG=C\n");
-    let clean = "HOME=/home/agent\nCONN_DEVICE_CREDENTIAL=[REDACTED]\nLANG=C\n";
+    let dump: String = env
+        .iter()
+        .map(|(name, value)| format!("{name}={value}\n"))
+        .collect();
+    let mut clean = dump.clone();
+    for secret in &secrets {
+        assert!(dump.contains(secret.as_str()));
+        clean = clean.replace(secret.as_str(), "[REDACTED]");
+    }
+    assert_eq!(clean.matches("[REDACTED]").count(), 5, "{clean}");
     send(item("dump", "running", Value::Null)).await;
-    // The first chunk ends inside the credential, the second inside its last digits.
-    let (first, rest) = dump.split_at(50);
-    let (second, third) = rest.split_at(60);
-    assert!(!first.contains(&credential) && !third.contains(&credential));
-    for chunk in [first, second, third] {
+    // Chunks this short split every credential, some of them more than once.
+    for chunk in dump.as_bytes().chunks(13) {
         send(conn_provider::ProviderEvent::CommandOutputDelta {
             thread_id: "owner".into(),
             item_id: "dump".into(),
-            chunk: chunk.into(),
+            chunk: String::from_utf8(chunk.to_vec()).unwrap(),
         })
         .await;
     }
@@ -1186,16 +1202,19 @@ async fn device_command_credential_leaves_no_trace_when_it_is_printed() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let seen = seen.to_string();
-    assert!(seen.contains("CONN_DEVICE_CREDENTIAL=[REDACTED]"), "{seen}");
+    assert!(seen.contains("ORBIT_MODEL_KEY=[REDACTED]"), "{seen}");
     server.engine.shutdown().await;
     let written = server.written();
-    assert!(written.contains("CONN_DEVICE_CREDENTIAL=[REDACTED]"));
+    assert!(written.contains("ORBIT_MODEL_KEY=[REDACTED]"));
     for text in [seen.as_str(), &written] {
-        assert!(!text.contains("conn-device-"), "a credential was kept");
-        assert!(
-            !text.contains(&credential[20..40]),
-            "a part of one was kept"
-        );
+        for secret in &secrets {
+            // Its last characters, which no name or prefix has.
+            let part = &secret[secret.len() - 16..];
+            assert!(
+                !text.contains(part),
+                "a credential, or a part of one, was kept"
+            );
+        }
     }
 }
 

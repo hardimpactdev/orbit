@@ -69,7 +69,7 @@ pub use antigravity_goal::{GOAL_HOOK_SUBCOMMAND, hook_main as goal_hook_main};
 pub use antigravity_provider::{AntigravityConfig, AntigravityProvider};
 pub use antigravity_sweep::{AntigravitySweep, remove_thread_slots, sweep_antigravity};
 pub use flavor::{Flavor, GROK, Launch};
-pub use session::AcpSession;
+pub use session::{AcpSession, apply_thread_environment};
 
 /// Locks a std mutex. A poisoned lock means a thread panicked while it held the lock: a bug.
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

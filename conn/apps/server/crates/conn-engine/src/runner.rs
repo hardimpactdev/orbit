@@ -2789,7 +2789,8 @@ impl Inner {
         let mut pending_drafts: Vec<Draft> = Vec::new();
         let mut output_progress = OutputProgress::default();
         // Each event passes it as it comes in, so nothing below streams or stores a credential.
-        let mut redactor = conn_provider::EventRedactor::default();
+        let servers = live.tools.as_ref().map_or(&[][..], |tools| &tools.servers);
+        let mut redactor = conn_provider::EventRedactor::new(servers, &self.inherited_credentials);
         loop {
             let drain = ahead.is_empty() || marks.iter().any(|(mark, _)| *mark <= taken);
             let output_next = matches!(

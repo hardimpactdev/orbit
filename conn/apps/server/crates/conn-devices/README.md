@@ -52,10 +52,12 @@ only once it knows the new ID, and closes it otherwise. A failed or replaced ope
 thread's sessions at once. While the Hub gives no answer for its close, it is tried again in the
 background, so its place on the host is freed.
 
-An agent, or a build it runs, may print its environment. The engine takes the credential out of
-every provider event as it comes in (`conn-provider/src/device_credential.rs`), also where it is
-split over output chunks, so no stream, stored row or cold copy has it. Processes of one user in one
-Instance can still read each other's environment: this keeps agents apart, not hostile programs.
+An agent, or a build it runs, may print its environment. The engine takes the session's `/mcp`
+bearer, its device credential and the Instance credential out of every provider event as it comes in
+(`conn-provider/src/event_redactor.rs`). It knows them by value, whatever variable holds them, also
+where one is split over output chunks, so no stream, stored row or cold copy has one. Processes of one
+user in one Instance can still read each other's environment: this keeps agents apart, not hostile
+programs.
 
 Without `ORBIT_SERVICES_URL` and `ORBIT_MODEL_KEY`, and on macOS, agents get no device tools.
 
