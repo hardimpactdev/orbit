@@ -1797,7 +1797,7 @@ mod tests {
     /// moves every unsettled receipt and no settled one, with one consumer on the work queue at any time, and back.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn receipts_move_to_the_renamed_consumer_without_loss_or_a_second_claim() {
+    async fn live_nats_receipts_move_to_the_renamed_consumer_without_loss_or_a_second_claim() {
         let nats = Nats::start().await;
         let js = jetstream::new(nats.connect().await);
         let receipts = js
@@ -1895,7 +1895,7 @@ mod tests {
     /// with the former consumer. When the broker carries the deletion out after all, the router takes the present one.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn a_handover_the_broker_does_not_answer_never_ends_the_receipt_router() {
+    async fn live_nats_a_handover_the_broker_does_not_answer_never_ends_the_receipt_router() {
         // A refused request is never answered, so it times out like one a busy broker drops.
         let nats = Nats::start_with(&format!(
             r#"authorization {{ users: [
