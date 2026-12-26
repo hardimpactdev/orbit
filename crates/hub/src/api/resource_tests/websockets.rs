@@ -381,3 +381,66 @@ async fn a_project_app_called_hub_survives_the_reserved_name(app: Application) {
     let hub = wdb::get("hub").await.unwrap().unwrap();
     assert!(hub.reserved && hub.app_id == "gateway");
 }
+
+/// An attachment waits for a Process change of its Instance without holding the app. When the Project app called `hub`
+/// goes in that time, the name means Orbit's own app, whose secret no Instance may get.
+#[laravel::test(app = serving)]
+async fn an_attachment_never_gets_the_reserved_app_the_name_came_to_mean(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    runtime(Some(&agent.seal_key("ws"))).await;
+    for name in ["gateway", "hub"] {
+        wdb::create(name, name, name, &format!("{name}-secret"), Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let v = wdb::version().await.unwrap();
+    wdb::record_node(&wdb::NodeRecord {
+        node: "ws".into(),
+        epoch: v.epoch,
+        revision: v.revision,
+        address: "10.0.0.7".into(),
+        bridge_address: Some("10.253.0.1".into()),
+        applied_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    let id =
+        crate::api::tests::instance_on("ws", "shop", "laravel-app", db::instances::status::ACTIVE)
+            .await;
+    let before = db::instances::get(id).await.unwrap().unwrap().environment;
+    let process = uuid::Uuid::new_v4();
+    s.locks.hold(
+        process,
+        crate::operations::kind::PROCESS_RESTART,
+        &[crate::operations::instances::instance_key(id)],
+    );
+
+    let uri = format!("/api/v1/instances/{id}/websocket-apps/hub");
+    let attach = call(&s, Method::PUT, &uri, None);
+    tokio::pin!(attach);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut attach)
+            .await
+            .is_err(),
+        "the attachment waits for the Process change"
+    );
+    let done = run(&s, Method::DELETE, "/api/v1/websocket-apps/hub", None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    s.locks.release(process);
+
+    let (status, body) = attach.await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "websocket.app_reserved");
+    assert!(wdb::target(id).await.unwrap().is_none());
+    let after = db::instances::get(id).await.unwrap().unwrap().environment;
+    assert_eq!(after, before);
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .all(|r| r.kind != action::INSTANCE_CONNECTION_ENVIRONMENT),
+        "the node gets no environment"
+    );
+}
