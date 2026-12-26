@@ -295,7 +295,8 @@ impl Local {
     }
 
     /// Publishes container `name` as a new image of `project` that `alias` names, in one Incus operation, and answers its
-    /// fingerprint.
+    /// fingerprint. The `zstd` that every Instance host has compresses it: Incus's default `gzip` makes the publish take twice
+    /// as long, and an uncompressed image is three times as large for no gain in time.
     ///
     /// # Errors
     ///
@@ -314,6 +315,7 @@ impl Local {
         let body = json!({
             "source": {"type": "instance", "name": name},
             "aliases": [{"name": alias, "description": ""}],
+            "compression_algorithm": "zstd",
         });
         let server = self.server.until(deadline);
         let metadata = match server.request("POST", &path, Some(&body))? {

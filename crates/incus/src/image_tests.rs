@@ -101,7 +101,8 @@ fn a_stopped_container_publishes_under_its_alias_and_answers_the_fingerprint() {
     assert_eq!(
         publish.body,
         json!({"source": {"type": "instance", "name": "b"},
-               "aliases": [{"name": "v-1", "description": ""}]})
+               "aliases": [{"name": "v-1", "description": ""}],
+               "compression_algorithm": "zstd"})
     );
     assert_eq!(
         local
