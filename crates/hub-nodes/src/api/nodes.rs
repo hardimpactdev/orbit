@@ -878,7 +878,7 @@ fn check_agent_rekey_eligible(node: &db::Node) -> ApiResult<()> {
 }
 
 /// Issues the node a new nkey; its previous key stops working at its next authorization (within
-/// an hour). Also forgets the node's seal key, so its next heartbeat records the key its agent
+/// 65 minutes). Also forgets the node's seal key, so its next heartbeat records the key its agent
 /// holds now: the way to rotate credentials or recover a lost key on an active managed Linux node.
 ///
 /// Ported from Orbit's `RustNodeAgentRekey::admit`: takes the per-node Operation lock (`409

@@ -32,6 +32,11 @@ pub const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.DISCONNECT";
 /// Wildcard matching [`CONNECT_ADVISORY`] and [`DISCONNECT_ADVISORY`] on one ordered subscription.
 pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.ORBIT.*";
 
+/// The JetStream limits of [`ACCOUNT`]. The memory cap keeps the account's streams from growing to the server's default,
+/// 75% of the host's RAM; a server whose own memory limit is lower refuses to start. Files keep no account cap
+/// (`-1`), so the server's own limit, 75% of the disk space free at start, still bounds them.
+const ACCOUNT_JETSTREAM: &str = "{ max_mem: 512M, max_file: -1 }";
+
 /// Where the managed broker keeps its JetStream store.
 pub const STORE_DIR: &str = "/var/lib/nats";
 
@@ -196,7 +201,7 @@ pub fn authorization(keys: &Authorization) -> String {
              {{ stream: \"{CONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
              {{ stream: \"{DISCONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
            ] }}\n\
-           {ACCOUNT} {{ jetstream: enabled, users: [ {users} ]\n\
+           {ACCOUNT} {{ jetstream: {ACCOUNT_JETSTREAM}, users: [ {users} ]\n\
              imports: [\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.CONNZ\" }} }}\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.KICK\" }} }}\n\
@@ -326,6 +331,23 @@ mod tests {
             "websocket {\n  listen: \"10.44.0.9:4223\"\n  tls { cert_file: \"/etc/nats/ws.pem\", key_file: \"/etc/nats/ws.pem\" }\n}\n"
         ));
         assert!(!wss.contains("BEGIN"));
+    }
+
+    /// The account's cap sits beside the one top-level `jetstream` block, which names only the store: a
+    /// `max_file_store` there would replace the server's own disk limit.
+    #[test]
+    fn caps_the_accounts_jetstream_memory_and_leaves_files_to_the_server() {
+        for websocket in [false, true] {
+            let text = config(websocket).render("/etc/nats/ws.pem");
+            assert!(text.contains("ORBIT { jetstream: { max_mem: 512M, max_file: -1 }, users: ["));
+            assert!(text.contains("ping_interval: 20s\nping_max: 2\n"));
+            assert_eq!(text.matches("jetstream").count(), 2, "{text}");
+            let top = |line: &&str| line.starts_with("jetstream");
+            assert_eq!(text.lines().filter(top).count(), 1, "{text}");
+            assert!(!text.contains("max_file_store"), "{text}");
+        }
+        let include = with_websocket(&keys(), "10.44.0.9:4223", "/etc/nats/ws.pem");
+        assert_eq!(include.matches("jetstream").count(), 1, "{include}");
     }
 
     #[test]
