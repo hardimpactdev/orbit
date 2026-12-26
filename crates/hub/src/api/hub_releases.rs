@@ -528,6 +528,214 @@ mod tests {
             .assert_json_path("data.pause.record", record.id);
     }
 
+    /// The Hub serving `SHA`, deployed over `PREVIOUS` with the backup `snapshot`.
+    async fn deployed(snapshot: std::path::PathBuf) {
+        let (mut op, _) = crate::db::transaction(async |_| {
+            records::admit(
+                SERVING_NODE,
+                records::Admission {
+                    commit: SHA,
+                    trigger: Trigger::Deploy,
+                    previous: PREVIOUS,
+                    restore_from: None,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let verified = release::ResultRecord {
+            outcome: Outcome::Verified,
+            error_code: None,
+            message: None,
+            snapshot: Some(snapshot),
+        };
+        release::finish_hub_release(&mut op, Ok(json!(verified)))
+            .await
+            .unwrap();
+    }
+
+    fn serving_version() -> anyhow::Result<release::Version> {
+        Ok(release::Version {
+            commit: SHA.into(),
+            sha256: "a".repeat(64),
+        })
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rollback_admits_the_previous_release_with_or_without_its_backup(
+        app: laravel::Application,
+    ) {
+        use orbit_hub_core::db::hub_names::MIGRATION;
+
+        record_serving().await;
+        let state = crate::api::tests::state(&app).await;
+        // The releases retained in one folder: `PREVIOUS` with `binary`.
+        let retained = async |dir: &std::path::Path, binary: &str| {
+            let mut service = (*release::service().await.unwrap()).clone();
+            service.settings = service.settings.with_releases_in(dir);
+            service.settings.retain_release(PREVIOUS, binary.as_bytes());
+            service
+        };
+        let rollback = async |service: &release::Service, id: &str, restore_database: bool| {
+            let request = Request::Rollback(id.into(), Rollback { restore_database });
+            admit(&state, service, request, serving_version).await
+        };
+        let refused = async |service: &release::Service, id: &str, restore_database: bool| {
+            let error = rollback(service, id, restore_database).await.err().unwrap();
+            assert_eq!(error.status(), StatusCode::CONFLICT);
+            error
+        };
+        let id = release_id(PREVIOUS);
+
+        let dir = tempfile::tempdir().unwrap();
+        let current = retained(dir.path(), &format!("hub {MIGRATION}")).await;
+        // No verified release says what this Hub replaced.
+        let error = refused(&current, id, false).await;
+        assert_eq!(error.code, "hub.release_not_prepared");
+
+        let snapshot = dir.path().join("snapshot");
+        deployed(snapshot.clone()).await;
+        let error = refused(&current, release_id(SHA), false).await;
+        assert_eq!(error.code, "hub.release_already_current");
+        for (id, restore_database) in [("0".repeat(12).as_str(), false), (id, true)] {
+            // Another release than the previous one, then a backup that is gone.
+            let error = refused(&current, id, restore_database).await;
+            assert_eq!(error.code, "hub.release_not_prepared");
+        }
+        // A release from before the rename reads only its own backup.
+        let former_dir = tempfile::tempdir().unwrap();
+        let former = retained(former_dir.path(), "hub before the rename").await;
+        let error = refused(&former, id, false).await;
+        assert_eq!(error.code, "hub.release_not_prepared");
+        assert!(
+            error.message.contains("restore_database"),
+            "{}",
+            error.message
+        );
+        assert_eq!(records::list().await.unwrap().len(), 1);
+
+        std::fs::create_dir(&snapshot).unwrap();
+        for (service, restore_from) in [(&current, None), (&former, Some(snapshot))] {
+            let (mut op, record) = rollback(service, id, restore_from.is_some()).await.unwrap();
+            assert_eq!(op.kind, release::KIND);
+            assert_eq!(op.node, SERVING_NODE);
+            assert_eq!(
+                op.input,
+                json!({"commit": PREVIOUS, "trigger": "rollback", "restore_database": restore_from.is_some()})
+            );
+            assert_eq!(record.operation_id, op.id);
+            assert_eq!(
+                (record.sha.as_str(), record.previous.as_str()),
+                (PREVIOUS, SHA)
+            );
+            assert_eq!(record.trigger, Trigger::Rollback);
+            assert_eq!(record.outcome, Outcome::Queued);
+            assert_eq!(record.restore_from, restore_from);
+            app.get("/api/v1/hub/release-automation")
+                .await
+                .assert_json_path("data.pause.reason", "rollback")
+                .assert_json_path("data.pause.record", record.id);
+
+            // An open release refuses the next one.
+            let error = refused(service, id, false).await;
+            assert_eq!(error.code, "hub.release_in_progress");
+            let failure =
+                release::ResultRecord::failed("hub.release_prepare_failed", "test".into());
+            release::finish_hub_release(&mut op, Ok(json!(failure)))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A retained release needs no download, so its deploy is admitted without asking GitHub.
+    #[laravel::test(app = crate::app::testing)]
+    async fn deploy_admits_a_retained_release_and_refuses_the_serving_one(
+        app: laravel::Application,
+    ) {
+        record_serving().await;
+        let state = crate::api::tests::state(&app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = (*release::service().await.unwrap()).clone();
+        service.settings = service.settings.with_releases_in(dir.path());
+        service.settings.retain_release(PREVIOUS, b"hub");
+        let deploy = |commit: &str| {
+            admit(
+                &state,
+                &service,
+                Request::Deploy(commit.into()),
+                serving_version,
+            )
+        };
+        let error = deploy(SHA).await.err().unwrap();
+        assert_eq!(error.code, "hub.release_already_current");
+        assert!(records::list().await.unwrap().is_empty());
+
+        let (op, record) = deploy(PREVIOUS).await.unwrap();
+        assert_eq!(
+            op.input,
+            json!({"commit": PREVIOUS, "trigger": "deploy", "restore_database": false})
+        );
+        assert_eq!(record.operation_id, op.id);
+        assert_eq!(
+            (record.sha.as_str(), record.previous.as_str()),
+            (PREVIOUS, SHA)
+        );
+        assert_eq!(record.trigger, Trigger::Deploy);
+        assert_eq!(record.outcome, Outcome::Queued);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn release_requests_are_refused_before_a_record(app: laravel::Application) {
+        record_serving().await;
+        let rollback = |id: &str| format!("{PATH}/{id}/rollback");
+        let id = release_id(PREVIOUS);
+        for (path, body, status, code) in [
+            (
+                PATH.to_owned(),
+                json!({"commit": SHA, "reconcile": true}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+            ),
+            (
+                rollback("previous"),
+                json!({}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "hub.release_id_invalid",
+            ),
+            (
+                rollback(id),
+                json!({"restore": true}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+            ),
+            // The test binary runs outside any managed release.
+            (
+                PATH.to_owned(),
+                json!({"commit": SHA, "reconcile": false}),
+                StatusCode::CONFLICT,
+                "hub.release_not_adopted",
+            ),
+            (
+                rollback(id),
+                json!({"restore_database": true}),
+                StatusCode::CONFLICT,
+                "hub.release_not_adopted",
+            ),
+        ] {
+            let response = app.post(&path).json(&body).await;
+            response
+                .assert_status(status)
+                .assert_json_path("error.code", code);
+            if body["reconcile"] == true {
+                let body: Value = serde_json::from_str(&response.text()).unwrap();
+                assert!(body["error"]["details"]["reconcile"].is_array(), "{body}");
+            }
+        }
+        assert!(records::list().await.unwrap().is_empty());
+        assert_eq!(crate::api::tests::operation_count().await, 0);
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn rollback_pause_survives_enable_and_disable_until_resume(app: laravel::Application) {
         const AUTOMATION: &str = "/api/v1/hub/release-automation";

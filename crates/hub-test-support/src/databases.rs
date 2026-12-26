@@ -92,18 +92,7 @@ pub fn set_reading_agent(s: &mut AppState, delay: std::time::Duration) {
 
 pub async fn active_agent_pg_server(agent: &orbit_hub_core::bus::fake::Agent) -> i64 {
     let now = Utc::now();
-    db::insert_node("db", "10.0.0.5", &["database".into()], now)
-        .await
-        .expect("valid Hub test fixture");
-    db::set_role("db", "database", "active", now)
-        .await
-        .expect("valid Hub test fixture");
-    db::record_seal_key("db", &agent.seal_key("db"))
-        .await
-        .expect("valid Hub test fixture");
-    orbit_hub_core::presence::test_seen("db", "0.1.0", now)
-        .await
-        .expect("valid Hub test fixture");
+    crate::online_node(agent, "db", &["database"]).await;
     let pg_server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, now)
         .await
         .expect("valid Hub test fixture")

@@ -14,7 +14,10 @@
 pub use orbit_hub_core::testing::*;
 
 pub mod databases;
+pub mod nodes;
 pub mod routes;
 
 pub mod github;
 pub mod instances;
+
+pub use nodes::online_node;

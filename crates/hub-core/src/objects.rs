@@ -96,6 +96,19 @@ pub async fn put_for_node(
     name: &str,
     data: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<(), String> {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(agent) = state.bus.agent() {
+        use tokio::io::AsyncReadExt as _;
+        let target = object::in_bucket(&state.subject_prefix, node);
+        let mut bytes = Vec::new();
+        data.read_to_end(&mut bytes)
+            .await
+            .map_err(|error| format!("read object {name}: {error}"))?;
+        let len = bytes.len();
+        agent.put_object(&target, name, bytes);
+        agent.object_moved(format!("{target}: {name} ({len} bytes)"));
+        return Ok(());
+    }
     put_in(&state.nats, &state.subject_prefix, node, name, data).await
 }
 

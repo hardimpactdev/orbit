@@ -64,6 +64,9 @@ pub(crate) fn health_url(listen: &str) -> Result<String> {
 
 #[derive(Clone)]
 pub(crate) struct Settings {
+    /// Where retained and staged releases are looked up.
+    layouts: &'static [Layout; 2],
+    /// The layout this Hub serves from.
     layout: &'static Layout,
     database: PathBuf,
     health_url: String,
@@ -73,6 +76,7 @@ pub(crate) struct Settings {
 impl Settings {
     pub fn from_config(db: &str, listen: &str, keep: usize) -> Result<Self> {
         Ok(Self {
+            layouts: &LAYOUTS,
             layout: install::running(&LAYOUTS, &std::env::current_exe()?),
             database: std::path::absolute(db)?,
             health_url: health_url(listen)?,
@@ -95,13 +99,13 @@ impl Settings {
     }
 
     pub fn needs_download(&self, commit: &str) -> bool {
-        matches!(install::select(&*LAYOUTS, commit), Ok(None))
+        matches!(install::select(self.layouts, commit), Ok(None))
     }
 
     pub fn version(&self, id: &str) -> Result<Version> {
         ensure!(is_hex(id, 12), "invalid release version");
         let mut found = None;
-        for layout in LAYOUTS.iter() {
+        for layout in self.layouts {
             if layout.root.join(id).try_exists()? {
                 ensure!(found.is_none(), "conflicting Hub release layouts");
                 found = Some(install::read_version(layout, id)?);
@@ -112,12 +116,31 @@ impl Settings {
 
     /// Whether the retained release `commit` can serve from the database that serves now.
     pub fn reads_current_database(&self, commit: &str) -> Result<bool> {
-        let layout = install::select(&*LAYOUTS, commit)?.context("missing Hub release")?;
+        let layout = install::select(self.layouts, commit)?.context("missing Hub release")?;
         candidate::reads_database(&install::binary(layout, commit), None)
     }
 
     pub(crate) fn database_path(&self) -> &std::path::Path {
         &self.database
+    }
+
+    /// These settings with every release looked up below `base`.
+    #[cfg(test)]
+    pub(crate) fn with_releases_in(mut self, base: &std::path::Path) -> Self {
+        self.layouts = Box::leak(Box::new(install::layouts(base, "orbit")));
+        self.layout = &self.layouts[0];
+        self
+    }
+
+    /// Retains `commit` with `binary`, as a finished release leaves it.
+    #[cfg(test)]
+    pub(crate) fn retain_release(&self, commit: &str, binary: &[u8]) {
+        use sha2::Digest as _;
+        fs::create_dir_all(&self.layout.root).expect("create the release root");
+        let source = self.layout.root.join("source");
+        fs::write(&source, binary).expect("write the release binary");
+        let sha256 = format!("{:x}", sha2::Sha256::digest(binary));
+        install::stage(self.layout, commit, &source, &sha256).expect("retain the release");
     }
 }
 
@@ -198,7 +221,7 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         "invalid recorded release commit"
     );
     let settings = &service.settings;
-    let target = install::select(&*LAYOUTS, &rec.sha)?.unwrap_or(settings.layout);
+    let target = install::select(settings.layouts, &rec.sha)?.unwrap_or(settings.layout);
     let sha = rec.sha.clone();
     match rec.trigger {
         records::Trigger::Deploy | records::Trigger::Auto => {
