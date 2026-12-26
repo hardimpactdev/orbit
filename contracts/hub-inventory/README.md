@@ -98,12 +98,14 @@ that requests it, for example `call(&s, Method::GET, "/api/v1/nodes/beast", None
 tests by hand: `route_tests.py` reads the test code (`*_tests.rs`, `tests.rs`, `tests/` folders and
 `#[cfg(test)]` modules) and recognizes
 
-- `call` and `call_raw`, `.request(method, path)`, `app.get(path)` and the other verbs, and
-  `Request::builder()`;
-- a helper function or closure in test code that makes one of those requests, one level deep;
+- `call` and `call_raw`, `.request(method, path)`, `.get(path)` and the other verbs on an `Application`, whatever its
+  variable is called, and `Request::builder()`;
+- a helper function, method or closure in test code that makes one of those requests, itself or through one more
+  helper. A request that uses the helper's parameters counts only with the arguments of a call;
 - a method or path from a literal, `format!`, a `const` or `let`, a helper that returns the path, or a `for` loop
   over an array.
 
+A helper is the one Rust would call: the scan follows modules, `use` and re-exports, and a method's receiver type.
 Production code, comments and `route_inventory_tests.rs`, which calls every route in a loop, do not count.
 
 If a route cannot have a test yet, list its operationId with a reason under `untested_routes` in
@@ -142,8 +144,8 @@ thread title upload (`thread_push.rs`), which posted the environment `threads` r
 - The registering line comes from a source scan of route calls whose name is a literal or a
   constant in the same file. A route registered another way fails as `source registers no route`.
 - A route test is a request in the source, not a result: the scan does not know which status the test
-  expects, or whether it is ignored. A request built another way (two helpers deep, or a path assembled at run
-  time) is not seen; write the method and path at the call.
+  expects, or whether it is ignored. A request built another way (three helpers deep, a path assembled at run
+  time, or a receiver whose type is not declared) is not seen; write the method and path at the call.
 - Callers are a static source scan (see `callers.md`, Limits). A call built entirely at
   runtime is not seen, and what a panel holding `api.send` or an operator's tool calls is
   unknown here.

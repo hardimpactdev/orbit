@@ -506,9 +506,104 @@ class RouteTests(unittest.TestCase):
                 self.assert_covered({self.TESTS: f"{helper}\nasync fn destroys() {{ {use} }}\n"})
         with self.subTest("a helper in a parent test module"):
             self.assert_covered({self.TESTS: f"mod nodes;\npub {helpers['path'][0]}\n",
-                                 "crates/hub/src/api/tests/nodes.rs": f"async fn t() {{ {helpers['path'][1]} }}\n"})
+                                 "crates/hub/src/api/tests/nodes.rs": f"use super::*;\nasync fn t() {{ {helpers['path'][1]} }}\n"})
         with self.subTest("a helper that nothing calls"):
             self.assert_missing({self.TESTS: helpers["path"][0] + "\n"})
+
+    def assert_tested(self, sources, expected, extra):
+        """Which of the node routes `extra` adds, and node-destroy, the tests in `sources` cover."""
+        tree = self.tree(sources)
+        for op_id, (method, path) in extra.items():
+            tree.document["paths"].setdefault(f"/api/v1{path}", {})[method] = {"operationId": op_id}
+            tree.sources["crates/hub-nodes/src/api/extra.rs"] = tree.sources.get("crates/hub-nodes/src/api/extra.rs", "") + (
+                f'route.{method}("{op_id.replace("-", ":")}", "{path}", handler);\n')
+        inventory, _ = tree.build(catalogue=False)
+        tested = {o["id"] for o in inventory["operations"] if o["evidence"]["route_test"]}
+        self.assertEqual(tested & {"node-destroy", *extra}, set(expected))
+
+    def test_a_method_is_not_the_free_helper_of_the_same_name(self):
+        helper = 'async fn request(s: &TestState, path: &str) { call(s, Method::DELETE, path, None).await }\n'
+        update = {"node-update": ("put", "/nodes/{node}")}
+        put = 'app.request(Method::PUT, "/api/v1/nodes/beast").await;'
+        test = "async fn t(app: Application) {{ {} }}\n"
+        self.assert_tested({self.TESTS: helper + test.format(f'request(&s, "/api/v1/nodes").await; {put}')},
+                           ["node-update"], update)
+        self.assert_tested({self.TESTS: helper + test.format(f'request(&s, "/api/v1/nodes/beast").await; {put}')},
+                           ["node-destroy", "node-update"], update)
+
+    def test_a_helper_is_the_one_its_module_or_import_names(self):
+        """Two modules hold a `send`: only `deletes`' sends DELETE."""
+        modules = ("mod deletes {{ pub async fn send(s: &S, uri: &str) {{ call(s, Method::DELETE, uri, None).await }} }}\n"
+                   "mod reads {{ pub async fn send(s: &S, uri: &str) {{ call(s, Method::GET, uri, None).await }} }}\n"
+                   "mod reexports {{ pub use super::deletes::*; }}\n"
+                   "{use}\nasync fn t() {{ {name}(&s, \"/api/v1/nodes/beast\").await; }}\n")
+        show = {"node-show": ("get", "/nodes/{node}")}
+        for use, name, expected in (
+                ("", "deletes::send", ["node-destroy"]), ("", "reads::send", ["node-show"]),
+                ("use deletes::send;", "send", ["node-destroy"]), ("use self::reads::{send};", "send", ["node-show"]),
+                ("use reads::send as read;", "read", ["node-show"]), ("use reexports::*;", "send", ["node-destroy"]),
+                ("", "send", []), ("use elsewhere::send;", "send", [])):
+            with self.subTest(use=use, name=name):
+                self.assert_tested({self.TESTS: modules.format(use=use, name=name)}, expected, show)
+
+    def test_a_method_helper_belongs_to_its_receivers_type(self):
+        source = ("struct Fixture { app: Application }\nstruct Store { rows: Vec<i64> }\n"
+                  "impl Fixture {\n    fn new() -> Self { todo!() }\n"
+                  "    async fn remove(&self, uri: &str) { self.app.delete(uri).await; }\n}\n"
+                  "impl Store {\n    async fn remove(&self, key: &str) { self.rows.clear(); }\n}\n"
+                  "async fn t(store: &Store) {{ {} }}\n")
+        source = source.replace("{{ {} }}", "{ BODY }")
+        for body, expected in (('let f = Fixture::new(); f.remove("/api/v1/nodes/beast").await;', ["node-destroy"]),
+                               ('store.remove("/api/v1/nodes/beast").await;', [])):
+            with self.subTest(body):
+                self.assert_tested({self.TESTS: source.replace("BODY", body)}, expected, {})
+
+    def test_a_helpers_parameter_counts_only_as_a_call_binds_it(self):
+        """A helper called only with `search` calls /nodes/search, and never /nodes/{node}."""
+        reads = {"node-show": ("get", "/nodes/{node}"), "node-search": ("get", "/nodes/search")}
+        bodies = {
+            "in the path": 'app.get(format!("/api/v1/nodes/{tail}")).await;',
+            "through a let": 'let path = format!("/api/v1/nodes/{}", tail); app.get(path).await;',
+            "through a path helper": 'app.get(node(tail)).await;',
+        }
+        for name, body in bodies.items():
+            helper = (f"async fn read(app: &Application, tail: &str) {{ {body} }}\n"
+                      'fn node(name: &str) -> String { format!("/api/v1/nodes/{name}") }\n'
+                      "async fn read_twice(app: &Application, last: &str) { read(app, last).await; }\n")
+            for use, expected in (('read(&app, "search")', ["node-search"]), ("read(&app, &node.name)", ["node-show"]),
+                                  ('read_twice(&app, "search")', ["node-search"]), ("other()", [])):
+                with self.subTest(name, use=use):
+                    self.assert_tested({self.TESTS: f"{helper}async fn t(app: Application) {{ {use}.await; }}\n"},
+                                       expected, reads)
+        with self.subTest("text made from the parameter"):
+            self.assert_tested({self.TESTS: "async fn read(app: &Application, tail: &str) {\n"
+                                            'app.get(format!("/api/v1/nodes/{}", tail.trim())).await;\n}\n'
+                                            'async fn t(app: Application) { read(&app, "search").await; }\n'}, [], reads)
+
+    def test_the_application_is_known_by_its_type(self):
+        delete = '.delete("/api/v1/nodes/beast").await;'
+        routes = {
+            "a renamed parameter": f"async fn t(hub: &Application) {{ hub{delete} }}",
+            "a renamed helper parameter": "async fn remove(hub: &laravel::Application, uri: &str) { hub.delete(uri).await; }\n"
+                                          'async fn t() { remove(&app, "/api/v1/nodes/beast").await; }',
+            "an alias": f"async fn t(app: Application) {{ let hub = &app; let again = hub.clone(); again{delete} }}",
+            "an imported alias": f"use laravel::Application as Hub;\nasync fn t(hub: Arc<Hub>) {{ hub{delete} }}",
+            "a field": f"struct World {{ hub: Application, name: String }}\nasync fn t(world: &World) {{ world.hub{delete} }}",
+            "a function's result": "async fn boot() -> (Application, i64) { todo!() }\n"
+                                   f"async fn t() {{ let (hub, id) = boot().await; hub{delete} }}",
+        }
+        for name, source in routes.items():
+            with self.subTest(name):
+                self.assert_tested({self.TESTS: source + "\n"}, ["node-destroy"], {})
+        others = {
+            "a map": f"fn t(hub: &HashMap<String, i64>) {{ hub{delete} }}",
+            "a map named app": f"fn t(app: &BTreeMap<String, i64>) {{ app{delete} }}",
+            "a map field": f"struct World {{ hub: Application, seen: Seen }}\nfn t(world: &World) {{ world.seen{delete} }}",
+            "an undeclared name": f"fn t() {{ documented{delete} }}",
+        }
+        for name, source in others.items():
+            with self.subTest(name):
+                self.assert_tested({self.TESTS: source + "\n"}, [], {})
 
     def test_every_kind_of_test_code_is_read(self):
         test = f"async fn t() {{\n{self.DESTROY}}}\n"

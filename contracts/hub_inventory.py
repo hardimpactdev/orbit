@@ -156,7 +156,6 @@ def registrations(root: Path, problems: list[str]) -> dict[str, dict]:
         inline_test = TEST_MODULE.search(text)
         body = text[:inline_test.start()] if inline_test else text
         consts = dict(CONST.findall(body))
-        aliases = {alias: name for name, alias in ALIAS.findall(body) + SELF_ALIAS.findall(body)}
         crate = path.relative_to(root / "crates").parts[0]
         hits = []
         for m in REGISTER.finditer(body):
@@ -164,7 +163,9 @@ def registrations(root: Path, problems: list[str]) -> dict[str, dict]:
             name = token.strip('"') if token.startswith('"') else consts.get(token)
             if name and NAME.match(name) and not name.startswith("/"):
                 hits.append((m.start(), name.replace(":", "-")))
-        for m in DEFINED.finditer(body):
+        uses = list(DEFINED.finditer(body))
+        aliases = {alias: name for name, alias in ALIAS.findall(body) + SELF_ALIAS.findall(body)} if uses else {}
+        for m in uses:
             module = aliases.get(m.group(1), m.group(1))
             if module in defined:
                 hits.append((m.start(), defined[module]))
