@@ -249,20 +249,6 @@ impl Door {
 
 // ---------------------------------------------------------------- the server
 
-struct Settings(Arc<Environment>);
-
-impl conn_devices::SettingsAccess for Settings {
-    fn read(&self) -> serde_json::Map<String, Value> {
-        self.0.settings.raw()
-    }
-    fn update(&self, _: Value) -> conn_devices::BoxFuture<'static, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.0.settings.subscribe()
-    }
-}
-
 #[derive(PartialEq)]
 enum Reach {
     Macs,
@@ -297,9 +283,17 @@ impl Server {
     }
 
     async fn build(reach: Reach, fake: FakeProvider) -> Self {
+        Self::build_on(reach, fake, None).await
+    }
+
+    /// A server on a home whose settings file is `settings`.
+    async fn build_on(reach: Reach, fake: FakeProvider, settings: Option<Value>) -> Self {
         let (door, url) = Door::start().await;
         let dir = std::env::temp_dir().join(format!("conn-devices-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        if let Some(settings) = settings {
+            std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        }
         let environment =
             Arc::new(Environment::load(&dir, None, dir.clone(), Default::default()).unwrap());
         let host = Arc::new(Host::new(
@@ -325,20 +319,15 @@ impl Server {
             tapped.lock().unwrap().push_str(chunk)
         }));
         let engine = Arc::new(SqliteEngine::open(config).unwrap());
-        let devices = Devices::start(conn_devices::Config {
-            state_dir: dir.clone(),
-            base_dir: dir.clone(),
-            cwd: dir.clone(),
-            environment_id: environment.environment_id().to_owned(),
-            settings: Arc::new(Settings(environment.clone())),
-            macs: (reach == Reach::Macs).then(|| MacAccess {
+        let devices = (reach == Reach::Macs).then(|| {
+            Devices::new(MacAccess {
                 door: url,
                 credential: CREDENTIAL.into(),
                 program: env!("CARGO_BIN_EXE_conn-server").into(),
-            }),
+            })
         });
         let features = ServerFeatures {
-            devices: Some(devices),
+            devices,
             ..ServerFeatures::default()
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1294,15 +1283,6 @@ fn arguments(tool: &str) -> Value {
 #[tokio::test(flavor = "current_thread")]
 async fn device_callers_need_the_macs_permission_and_no_old_setting() {
     let server = Server::start().await;
-    let old_settings = |on: bool| {
-        let project = json!({ (server.project.clone()): {"enableAgentDeviceAccess": on} });
-        let settings = json!({
-            "enableDeviceSupport": on, "enableAgentDeviceAccess": on,
-            "projectSettingsOverrides": project
-        });
-        server.environment.settings.update(settings, None).unwrap();
-    };
-    old_settings(false);
     let agent = server.agent("t1", "hang").await;
     let mut tools = agent.tools().await;
     tools.sort();
@@ -1320,9 +1300,15 @@ async fn device_callers_need_the_macs_permission_and_no_old_setting() {
         assert_eq!(result["isError"], false, "{tool}: {result}");
     }
 
-    // The old settings grant nothing on a Mac that refuses.
+    // What an older client still sends grants nothing on a Mac that refuses, and is not kept.
     agent.device("mini", "SAME").await;
-    old_settings(true);
+    let project = json!({ (server.project.clone()): {"enableAgentDeviceAccess": true} });
+    let old = json!({
+        "enableDeviceSupport": true, "enableAgentDeviceAccess": true,
+        "projectSettingsOverrides": project
+    });
+    let kept = server.environment.settings.update(old, None).unwrap();
+    assert!(!kept.to_string().contains("evice"), "{kept}");
     server
         .door
         .refuse("mini", 403, "devices.agents_not_allowed");
@@ -1405,14 +1391,70 @@ async fn device_callers_without_a_thread_capability_or_live_run_are_refused() {
     server.engine.shutdown().await;
 }
 
-/// A server that reaches no Mac offers no device tool, whatever its old settings say.
+/// A server that reaches no Mac offers no device tool.
 #[tokio::test(flavor = "current_thread")]
 async fn device_callers_get_no_tools_from_a_server_without_a_door() {
     let server = Server::build(Reach::Nothing, FakeProvider::new("claudeAgent")).await;
-    let settings = json!({"enableDeviceSupport": true, "enableAgentDeviceAccess": true});
-    server.environment.settings.update(settings, None).unwrap();
     let agent = server.agent("t1", "hang").await;
     assert!(matches!(&agent.caller, Caller::Thread(caller) if !caller.device));
     assert_eq!(agent.tools().await, Vec::<String>::new());
+    server.engine.shutdown().await;
+}
+
+/// A home from the time Conn Server had its own device hosts: a thread uses the Macs through the
+/// door alone, and nothing answers where the panel's streams were.
+#[tokio::test(flavor = "current_thread")]
+async fn device_cleanup_leaves_an_old_home_with_the_door_alone() {
+    let old = json!({
+        "enableDeviceSupport": false, "enableAgentDeviceAccess": false,
+        "deviceHosts": [{"id": "mini", "label": "mini", "target": "192.0.2.10"}],
+        "easDeviceHosts": [{"kind": "eas", "id": "h", "label": "H",
+            "accessToken": "synthetic-cloud-token"}],
+        "guestSharingEnabled": true
+    });
+    let fake = FakeProvider::new("claudeAgent");
+    let server = Server::build_on(Reach::Macs, fake, Some(old)).await;
+    assert_eq!(
+        json!(server.environment.settings.raw()),
+        json!({"guestSharingEnabled": true})
+    );
+
+    let agent = server.agent("t1", "hang").await;
+    let command = agent.device("mini", "SAME").await;
+    server.door.asked();
+    let (worked, printed) = shell(&command, "tap 1 2", &agent).await;
+    assert!(worked, "{printed}");
+    agent.ok("device_close", arguments("device_close")).await;
+    let operations: Vec<Value> = server
+        .door
+        .asked()
+        .into_iter()
+        .map(|(mac, body)| json!([mac, body["op"]]))
+        .collect();
+    assert_eq!(
+        json!(operations),
+        json!([["mini", "action"], ["mini", "close"]])
+    );
+
+    for (method, path) in [
+        ("GET", "/api/device-hub/api/devices"),
+        (
+            "GET",
+            "/api/device-hub/vendor/serve-sim/helper/SAME/stream.mjpeg?hostId=mini",
+        ),
+        (
+            "POST",
+            "/api/device-hub/vendor/serve-sim/api/screenshot?device=SAME",
+        ),
+    ] {
+        let url = format!("{}{path}", server.origin);
+        let wait = Duration::from_secs(20);
+        let answer = conn_devices::http::fetch(method, &url, &[], None, wait, 1024).await;
+        assert_eq!(answer.unwrap().status, 404, "{method} {path}");
+    }
+    let written = server.written();
+    for gone in ["192.0.2.10", "synthetic-cloud-token"] {
+        assert!(!written.contains(gone), "{gone} is still in the home");
+    }
     server.engine.shutdown().await;
 }

@@ -58,7 +58,7 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 | 21 | **MCP Inspector Panel** | **`Keep`** | Local stdio/HTTP/SSE inspector + `mcp_connect` / `mcp_call` agent tools. | None (local desktop + `panels.requests`). |
 | 22 | **Tasks (Orbit Board)** | **`Keep` (`Orbit`)** | Tight native Orbit integration: KPI insights, lanes, task detail, direct thread launch from tasks. | None (Orbit Hub directly). |
 | 23 | **Pull Request & Linked Items** | **`Subset`** | **GitHub only:** keep PR viewer, reviews, reactions, diff, linked stacks, watch/unwatch. **Drop:** GitLab support & AI PR Review Guides (`write_pull_request_guides` / `read_pull_request_guide`). | Keep GitHub path in `conn-source-control`; cut GitLab provider & PR review guide runner. |
-| 24 | **Devices Panel (Mac screens, iOS / Android)** | **`Keep`** | The Hub's physical Macs with their Screen, Simulators and agent switches, and live screens, simulators and emulators straight from each Mac's device relay (H.264 with MJPEG, input, screenshots, event log). **Drop:** the setup wizard and every host editor (SSH, EAS Cloud, Simlock). | `device.*` serves agents only; the panel does not use it. |
+| 24 | **Devices Panel (Mac screens, iOS / Android)** | **`Keep`** | The Hub's physical Macs with their Screen, Simulators and agent switches, and live screens, simulators and emulators straight from each Mac's device relay (H.264 with MJPEG, input, screenshots, event log). **Drop:** the setup wizard and every host editor (SSH, EAS Cloud, Simlock). | Conn Server serves devices to agents only, over `/mcp`; the panel does not use it. |
 | 25 | **Agent-Opened Panels (`panel_open`, `database_query`, `mcp_*`)** | **`Keep`** | Core Conn superpower (`panels.requests` / `panels.respond`) so agents drive live desktop surfaces in front of you. | Keep `panels.*` broker. |
 
 ### D. Upstream Features Explicitly Dropped
@@ -98,7 +98,7 @@ Not in this exception: Clerk / upstream Connect accounts, manual link UI and per
 
 > Check the iPhone app and its shared client core before removing a Conn Server RPC.
 
-- **Keep:** `conn-ws`, `conn-contract` (pruned), `conn-engine`, `conn-provider` + `conn-provider-{claude,codex,acp}` (simplified for `ai-router`/CLI), `conn-files`, `conn-vcs`, `conn-terminal`, `conn-mcp`, `conn-source-control` (GitHub only), `panels.*`, `preview.*` (automation broker + desktop relay), `credentials.*` / `secrets.*`, `annotations.*`, `scheduledTasks.*`, `device.*` (local + SSH), and the new **Operator voice bridge**.
+- **Keep:** `conn-ws`, `conn-contract` (pruned), `conn-engine`, `conn-provider` + `conn-provider-{claude,codex,acp}` (simplified for `ai-router`/CLI), `conn-files`, `conn-vcs`, `conn-terminal`, `conn-mcp`, `conn-source-control` (GitHub only), `panels.*`, `preview.*` (automation broker + desktop relay), `credentials.*` / `secrets.*`, `annotations.*`, `scheduledTasks.*`, the `device_*` MCP tools, and the new **Operator voice bridge**.
 - **Cut / Prune:** `limits/` & usage-limit scrapers, Clerk / upstream Connect / cloud relay, manual `peerLinks.*` UI plumbing, `guestShare.*`, `t3-resource-monitor` & telemetry export, `keybindings.rs` migration machinery, upstream Whisper/voice engines, `model_manifest` account/pricing bloat, GitLab source-control provider, AI PR review guide runner (`write_pull_request_guides`), and EAS Cloud & Simlock host plumbing.
 
 ---

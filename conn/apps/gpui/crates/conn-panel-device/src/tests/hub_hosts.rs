@@ -245,8 +245,7 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
             .await
             .unwrap();
             drop(ws);
-            // Skip the backoff (3 s in all): the limit below is for the connections alone. The
-            // waits have their own tests in `vm_stream`.
+            // Skips the back-off of 1 s and then 2 s, so the limit covers only the exchanges.
             handle.reconnect_now();
         }
         let mut last = None;
