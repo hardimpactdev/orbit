@@ -65,7 +65,10 @@ enum Boot {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Upgrade {
-    Started,
+    /// The activities whose command the upgrade renames, as ranges of IDs, so that undoing it names only those back.
+    Started {
+        former_commands: Vec<(i64, i64)>,
+    },
     Confirmed,
 }
 
@@ -277,7 +280,7 @@ pub(super) async fn dispatch(plan: &Plan) -> Result<ResultRecord> {
     let result = run_swap(plan).await?;
     if let Some(result) = settle_boot(plan, result, &mut System::new(plan)?).await? {
         // The Operation settles only once an upgraded target has started, or the previous Hub settles it instead.
-        while plan.upgrade()? == Some(Upgrade::Started) {
+        while matches!(plan.upgrade()?, Some(Upgrade::Started { .. })) {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         return Ok(result);

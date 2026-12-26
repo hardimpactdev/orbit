@@ -188,8 +188,6 @@ struct Names {
     rolled_out_sha: &'static str,
     /// The Operation kind of a release, and the scope of its idempotency keys.
     kind: &'static str,
-    /// What an audit command starts with.
-    commands: &'static str,
 }
 
 const PRESENT: Names = Names {
@@ -198,7 +196,6 @@ const PRESENT: Names = Names {
     rollout: "hub_fleet_rollout",
     rolled_out_sha: "last_rolled_out_hub_sha",
     kind: "hub.release",
-    commands: "hub:",
 };
 
 const FORMER: Names = Names {
@@ -207,7 +204,6 @@ const FORMER: Names = Names {
     rollout: "gateway_fleet_rollout",
     rolled_out_sha: "last_rolled_out_gateway_sha",
     kind: "gateway.release",
-    commands: "gateway:",
 };
 
 /// Either [`Names::kind`], as SQL.
@@ -246,11 +242,12 @@ fn copy_automation(tx: &Transaction<'_>, main: &Names, live: &Names) -> rusqlite
         "DELETE FROM main.{to};
          INSERT INTO main.{to} (id, enabled, revision, pause, last_tick, branch_head)
          SELECT id, enabled, revision, pause, last_tick, branch_head FROM live.{from};
+         -- As it was written. The snapshot may hold the same row under the name it had before the rename.
          INSERT INTO main.activities (
              request_id, command, method, path, status, http_status, error_code, message, caller_node,
              caller_ip, target_node, target_type, target_id, operation_id, duration_ms, exit_code, properties, created_at
          )
-         SELECT a.request_id, '{commands}' || a.name, a.method, a.path, a.status, a.http_status, a.error_code, a.message,
+         SELECT a.request_id, a.command, a.method, a.path, a.status, a.http_status, a.error_code, a.message,
              a.caller_node, a.caller_ip, a.target_node, a.target_type, a.target_id, a.operation_id, a.duration_ms,
              a.exit_code, a.properties, a.created_at
          FROM (SELECT *, substr(command, instr(command, ':') + 1) AS name FROM live.activities
@@ -262,7 +259,6 @@ fn copy_automation(tx: &Transaction<'_>, main: &Names, live: &Names) -> rusqlite
          ORDER BY a.id;",
         to = main.automation,
         from = live.automation,
-        commands = main.commands,
     ))
 }
 
@@ -892,8 +888,11 @@ mod tests {
                 ),
                 ["hub-sha agent-sha"]
             );
-            // The one both databases hold comes once.
-            assert_eq!(read(commands), ["gateway:auto-release:pause"; 2]);
+            // The one both databases hold comes once, as the snapshot has it; this Hub's own keeps its name.
+            assert_eq!(
+                read(commands),
+                ["gateway:auto-release:pause", "hub:auto-release:pause"]
+            );
 
             // A later release starts this Hub on it again.
             let app = app::tool(path.to_str().unwrap(), None);

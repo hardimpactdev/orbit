@@ -154,7 +154,7 @@ sequenceDiagram
       %%> - a target that renames records its predecessor reads (`hub_*`, `task_*`) leaves the live database alone while the updater decides. It stands by: it does the whole upgrade on a copy beside the database and undoes it there, reaches NATS JetStream, answers `/health` and refuses every other request with `503 hub.starting`. It ends without having answered when the rehearsal or the broker fails
       %%> - the installed binary tells such a target that the open release is its own. One whose build stamp is not the release's commit, or any other binary, ends before it changes the database
       %%> - for such a target the updater's verdict is provisional. It then upgrades the database and starts in full, and the release settles as verified only once it serves `/health` for 3 s. When the start fails or takes longer than 90 s, `/health` does not follow within 30 s, or it stops before that, it undoes the upgrade, withdraws the verdict and recovers the previous Hub, also when it only finds this out on its next start
-      %%> - every switch back therefore leaves the previous Hub a database it knows, with its own release records, IDs, pause and last check, and with every write since. It settles the release as switched back and pauses
+      %%> - every switch back therefore leaves the previous Hub a database it knows, with its own release records, IDs, pause, last check and audit commands, and with every write since. It settles the release as switched back and pauses
       %%> - rendering the broker config makes a missing Fleet Root CA without upgrading the database
       alt Healthy
         %% outcome: manual-deploy | U | succeeded | verified | The requested commit serves after restart.

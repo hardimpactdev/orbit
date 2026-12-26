@@ -35,8 +35,8 @@ const VALUES: [&str; 4] = [
 ];
 
 /// Puts back what the migration renamed and keeps every row, also those written since: an earlier Hub reads the result.
-/// It finds the audit commands under their former names whichever ones it knows.
-pub const UNDO: [&str; 15] = [
+/// The audit commands need [`former_commands`] too: the Hub began to write `hub:*` before this migration.
+pub const UNDO: [&str; 14] = [
     "DROP TRIGGER operations_insert_hub_rename",
     hub_rename::SCHEMA[4],
     "ALTER TABLE ci_scaleset_macos_assignments RENAME COLUMN agent_cleanup_verified TO technician_cleanup_verified",
@@ -53,8 +53,34 @@ pub const UNDO: [&str; 15] = [
     "UPDATE operation_idempotency_keys SET scope = 'gateway' || substr(scope, 4)
      WHERE scope IN ('hub.release', 'hub.release-automation.fleet-retry')",
     "UPDATE operation_idempotency_keys SET caller = 'gateway' WHERE caller = 'hub'",
-    "UPDATE activities SET command = 'gateway:' || substr(command, 5) WHERE command GLOB 'hub:*'",
 ];
+
+/// Puts back the audit commands of one of the [`former_commands`].
+pub const UNDO_COMMANDS: &str = "UPDATE activities SET command = 'gateway:' || substr(command, 5)
+     WHERE id BETWEEN ?1 AND ?2 AND command GLOB 'hub:*'";
+
+/// The activities whose command the migration is about to rename, as ranges of IDs with no `hub:*` command among them.
+/// Afterwards nothing tells them from the rows that had that name before.
+pub async fn former_commands() -> Result<Vec<(i64, i64)>> {
+    let mut ranges: Vec<(i64, i64)> = Vec::new();
+    let mut open = false;
+    for row in super::sql(
+        "SELECT id, command GLOB 'gateway:*' FROM activities
+         WHERE command GLOB 'gateway:*' OR command GLOB 'hub:*' ORDER BY id",
+    )?
+    .select()
+    .await?
+    {
+        let (id, former) = (row.try_get::<i64>(0)?, row.try_get::<bool>(1)?);
+        match ranges.last_mut() {
+            Some(range) if former && open => range.1 = id,
+            _ if former => ranges.push((id, id)),
+            _ => {}
+        }
+        open = former;
+    }
+    Ok(ranges)
+}
 
 /// Whether the database `tx` writes holds `table`.
 pub(crate) async fn has_table(tx: &mut Transaction<'_>, table: &str) -> Result<bool> {

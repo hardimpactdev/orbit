@@ -47,7 +47,7 @@ pub(crate) async fn stand_by(
     let Some(plan) = open_release(&LAYOUTS).await? else {
         return Ok(None);
     };
-    let started = plan.upgrade()? == Some(Upgrade::Started);
+    let started = matches!(plan.upgrade()?, Some(Upgrade::Started { .. }));
     let candidate = Provisional {
         plan,
         database: database.to_owned(),
@@ -71,7 +71,7 @@ pub(crate) async fn stand_by(
         swap::dispatch,
     )
     .await?;
-    plan.record_upgrade(&Upgrade::Started)?;
+    candidate.begin().await?;
     Ok(Some(candidate))
 }
 
@@ -151,6 +151,13 @@ impl Provisional {
         Ok(true)
     }
 
+    /// Records that the upgrade begins, and what undoing it needs. The previous Hub has stopped, so nothing is added.
+    async fn begin(&self) -> Result<()> {
+        let former_commands = hub_names::former_commands().await.map_err(laravel_error)?;
+        self.plan
+            .record_upgrade(&Upgrade::Started { former_commands })
+    }
+
     async fn finish(
         self,
         start: impl Future<Output = laravel::Result<()>>,
@@ -188,7 +195,10 @@ impl Provisional {
         tracing::error!(operation = %self.plan.operation, "{reason}; switching back");
         let given = async {
             let database = self.database.clone();
-            tokio::task::spawn_blocking(move || undo_upgrade(&database))
+            let Some(Upgrade::Started { former_commands }) = self.plan.upgrade()? else {
+                bail!("the journal does not hold the upgrade to undo");
+            };
+            tokio::task::spawn_blocking(move || undo_upgrade(&database, &former_commands))
                 .await?
                 .context("undo the database upgrade")?;
             self.plan.withdraw(reason.clone())?;
@@ -205,7 +215,7 @@ impl Provisional {
 
 /// Undoes every recorded migration after which an earlier release no longer finds its records. The next upgrade runs
 /// them again.
-fn undo_upgrade(database: &Path) -> Result<()> {
+fn undo_upgrade(database: &Path, former_commands: &[(i64, i64)]) -> Result<()> {
     let core: (&str, &[&str]) = (hub_names::MIGRATION, &hub_names::UNDO);
     let mut migrations = vec![core];
     for extension in crate::extensions::registry().iter() {
@@ -219,6 +229,11 @@ fn undo_upgrade(database: &Path) -> Result<()> {
             for statement in statements {
                 tx.execute_batch(statement)
                     .with_context(|| format!("undo {name}"))?;
+            }
+            if name == hub_names::MIGRATION {
+                for range in former_commands {
+                    tx.execute(hub_names::UNDO_COMMANDS, *range)?;
+                }
             }
         }
     }
@@ -309,20 +324,20 @@ async fn rehearse(database: &Path, serving: Option<&orbit_hub_core::Serving>) ->
     );
     let upgraded = laravel::db::using_connection(REHEARSAL, async {
         let upgraded = async {
+            let former_commands = hub_names::former_commands().await?;
             app::migrate().await?;
             db::secrets::reencrypt().await?;
-            match serving {
-                Some(serving) => crate::access::record_serving(serving).await,
-                None => Ok(()),
+            if let Some(serving) = serving {
+                crate::access::record_serving(serving).await?;
             }
+            Ok(former_commands)
         }
         .await;
         laravel::db::default_connection()?.close().await;
         upgraded
     })
     .await;
-    upgraded.map_err(laravel_error)?;
-    undo_upgrade(&copy)
+    undo_upgrade(&copy, &upgraded.map_err(laravel_error)?)
 }
 
 /// Whether the Hub `binary` can start on the database it would get: the backup `restore_from`, or the one that serves
@@ -477,6 +492,14 @@ mod tests {
                  INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at)
                     VALUES ('10.44.0.5 t', 'gateway.release', 'k1', 'f', '{operation}', 't'),
                            ('gateway', 'gateway.release-automation.fleet-retry', 'k2', 'f', '{operation}', 't');
+                 INSERT INTO activities
+                    (id, request_id, command, method, path, status, operation_id, properties, created_at) VALUES
+                    (1, 'r1', 'gateway:status', 'GET', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
+                    (2, 'r2', 'node:list', 'GET', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
+                    (3, 'r3', 'gateway:auto-release:pause', 'SYSTEM', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
+                    (4, 'r4', 'hub:status', 'GET', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
+                    (5, 'r5', 'gateway:auto-release:pause', 'SYSTEM', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
+                    (6, 'r6', 'hub:auto-release:deploy', 'SYSTEM', '/p', 'succeeded', '{operation}', '{{}}', '2026-12-26T10:00:00Z');
                  UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = '{PREVIOUS}';
                  UPDATE gateway_release_automation SET enabled = 1, revision = 3;"
             ),
@@ -498,6 +521,7 @@ mod tests {
             "SELECT runner FROM factory_ci_places ORDER BY place",
             "SELECT deploy_release_id FROM tasks ORDER BY id",
             "SELECT caller || ' ' || scope || ' ' || key FROM operation_idempotency_keys ORDER BY key",
+            "SELECT id || ' ' || command || ' ' || ifnull(operation_id, '-') FROM activities ORDER BY id",
         ]
         .map(|query| rows(database, query))
         .into()
@@ -610,7 +634,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                candidate.plan.record_upgrade(&Upgrade::Started).unwrap();
+                candidate.begin().await.unwrap();
                 let journal = swap::journal(&candidate.plan.root, operation);
 
                 let failed = candidate
@@ -621,7 +645,9 @@ mod tests {
                             write(
                                 database,
                                 "UPDATE task_project_settings SET maintenance = 'on' WHERE project_id = 1;
-                                 INSERT INTO nodes (name, host, created_at) VALUES ('n2', '10.0.0.2', 't');",
+                                 INSERT INTO nodes (name, host, created_at) VALUES ('n2', '10.0.0.2', 't');
+                                 INSERT INTO activities (id, request_id, command, method, path, status, properties, created_at)
+                                    VALUES (7, 'r7', 'hub:release:show', 'GET', '/p', 'succeeded', '{}', 't');",
                             );
                             crate::presence::start(&state)
                                 .await
@@ -641,13 +667,26 @@ mod tests {
 
                 let mut kept = reads;
                 kept[4][0] = "1 on on".into();
+                kept[9].push("7 hub:release:show -".into());
                 assert_eq!(previous_reads(database), kept);
+                // The previous Hub finds the deployment it admitted by its command, as its command filter does.
+                let deploys = db::activities::list(
+                    &db::activities::Filter {
+                        command: Some("hub:auto-release:deploy"),
+                        ..Default::default()
+                    },
+                    10,
+                )
+                .await?;
+                let found: Vec<_> = deploys.iter().map(|row| (row.id, row.operation_id.clone())).collect();
+                assert_eq!(found, [(6, Some(operation.to_string()))]);
                 assert_eq!(rows(database, "SELECT name FROM nodes ORDER BY name"), ["n1", "n2"]);
                 let foreign = rows(database, "SELECT \"table\" FROM pragma_foreign_key_check");
                 assert!(foreign.is_empty(), "{foreign:?}");
 
                 // The next release's Hub upgrades it again, with nothing lost on the way.
                 app::migrate().await?;
+                assert!(rows(database, "SELECT command FROM activities WHERE command GLOB 'gateway:*'").is_empty());
                 assert_eq!(rows(database, "SELECT id || ' ' || operation_id FROM hub_releases"), [format!("5 {operation}")]);
                 assert_eq!(
                     rows(database, "SELECT project_id || ' ' || ifnull(implementer_agent, '-') || ' ' || auto_merge
@@ -677,7 +716,7 @@ mod tests {
                     let (former, reads) = (schema(database), previous_reads(database));
                     let candidate = waiting(layouts, database, TARGET).await.unwrap().unwrap();
                     verified(&candidate.plan);
-                    candidate.plan.record_upgrade(&Upgrade::Started).unwrap();
+                    candidate.begin().await.unwrap();
                     let candidate = candidate
                         .finish(app::migrate(), async |_| panic!("the start ended"))
                         .await
@@ -689,7 +728,10 @@ mod tests {
                             drop(candidate);
                             for _ in 0..2 {
                                 let plan = open_release(layouts).await.unwrap().unwrap();
-                                assert_eq!(plan.upgrade().unwrap(), Some(Upgrade::Started));
+                                assert!(matches!(
+                                    plan.upgrade().unwrap(),
+                                    Some(Upgrade::Started { .. })
+                                ));
                                 let next = Provisional {
                                     plan,
                                     database: database.clone(),
