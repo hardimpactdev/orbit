@@ -3784,6 +3784,7 @@ dependencies = [
  "chrono",
  "orbit-github-api",
  "orbit-proto",
+ "orbit-redact",
  "reqwest",
  "serde",
  "serde_json",

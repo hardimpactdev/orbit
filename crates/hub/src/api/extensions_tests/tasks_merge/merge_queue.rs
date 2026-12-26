@@ -213,12 +213,21 @@ async fn a_409_or_server_error_records_no_refusal_and_leaves_no_hold() {
     app.scope(async || {
         let s = state(&app).await;
         let task = published(&s, &github).await;
+        let mut results = Vec::new();
         for status in [StatusCode::CONFLICT, StatusCode::BAD_GATEWAY] {
             github.lock().unwrap().merge_status = status;
             let op = tick_operation(&app, task).await;
             assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.github"));
+            results.push(op.result);
             assert_eq!(admission_refusal(&s, task).await, Value::Null);
         }
+        assert_eq!(
+            results,
+            [
+                Some(json!({"mutation":"direct_merge","reason":"head_changed","status":409})),
+                Some(json!({"mutation":"direct_merge","reason":"server_error","status":502})),
+            ]
+        );
         github.lock().unwrap().merge_status = StatusCode::OK;
         assert_eq!(
             tick_operation(&app, task).await.status,
@@ -232,6 +241,66 @@ async fn a_409_or_server_error_records_no_refusal_and_leaves_no_hold() {
                 (61, HEAD.to_owned())
             ]
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn merge_transport_failure_leaves_the_head_eligible() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        github.lock().unwrap().break_merge_response = true;
+        let op = tick_operation(&app, task).await;
+        assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.github"));
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        assert_eq!(
+            op.result,
+            Some(json!({"mutation":"direct_merge","reason":"transport"}))
+        );
+        github.lock().unwrap().break_merge_response = false;
+        assert_eq!(
+            tick_operation(&app, task).await.status,
+            db::Status::Succeeded
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn enqueue_refusal_records_only_bounded_redacted_diagnostics() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        {
+            let mut github = github.lock().unwrap();
+            github.no_merge_queue = false;
+            github.enqueue_error = Some(json!({
+                "type":"UNPROCESSABLE",
+                "message":format!("Checks pending. {TOKEN} Authorization: Bearer private-key https://user:pass@example.com/ ghp_0123456789abcdef {}", "é".repeat(300)),
+                "path":["private-path"]
+            }));
+        }
+        let op = tick_operation(&app, task).await;
+        assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.github"));
+        assert_eq!(op.error.as_deref(), Some("GitHub refused the merge queue mutation"));
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        let result = op.result.unwrap();
+        assert_eq!(result["mutation"], "enqueue");
+        assert_eq!(result["reason"], "enqueue_refused");
+        assert_eq!(result["graphql_type"], "UNPROCESSABLE");
+        let message = result["graphql_message"].as_str().unwrap();
+        assert!(message.starts_with("Checks pending."));
+        assert_eq!(message.chars().count(), 256);
+        assert_operations_hold_none_of(&[TOKEN, "private-key", "user:pass", "ghp_", "private-path"]).await;
+        github.lock().unwrap().enqueue_error = None;
+        assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
+        assert_eq!(enqueues(&github), [61, 61]);
+        assert!(merges(&github).is_empty());
     })
     .await;
 }

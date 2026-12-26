@@ -245,7 +245,9 @@ async fn extension_job(
         let failure =
             crate::operations::JobError::from_parts(error.message, Some(error.code.into()), None);
         match (error.code, error.details) {
-            ("tasks.check_failed", Some(summary)) => failure.with_details(summary),
+            ("tasks.check_failed" | "tasks.pr_merge.github", Some(summary)) => {
+                failure.with_details(summary)
+            }
             _ => failure,
         }
     })

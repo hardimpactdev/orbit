@@ -493,9 +493,24 @@ impl RepositoryClient {
         pull_request_id: &str,
         expected_head_sha: &str,
     ) -> Result<MergeQueueEntry> {
+        self.enqueue_detailed(pull_request_id, expected_head_sha)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Like [`Self::enqueue`], retaining redacted diagnostics for the Operation record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::enqueue`] with the first GraphQL error when supplied.
+    pub async fn enqueue_detailed(
+        &self,
+        pull_request_id: &str,
+        expected_head_sha: &str,
+    ) -> std::result::Result<MergeQueueEntry, EnqueueError> {
         ensure_sha(expected_head_sha)?;
         if pull_request_id.trim().is_empty() {
-            return Err(Error::Invalid("pull request node ID"));
+            return Err(Error::Invalid("pull request node ID").into());
         }
         let body = EnqueueRequest {
             query: "mutation Enqueue($input: EnqueuePullRequestInput!) {
@@ -512,16 +527,40 @@ impl RepositoryClient {
             .request(Method::POST, &self.graphql)
             .json_body(&body)
             .map_err(|_| Error::Invalid("GraphQL request"))?;
-        let (_, reply): (_, GraphQlReply<EnqueueData>) = self.read(request).await?;
-        if !reply.errors.is_empty() {
-            return Err(Error::GraphQl);
+        let (_, reply): (_, GraphQlReply<EnqueueData, serde_json::Value>) =
+            self.read(request).await?;
+        if let Some(error) = reply.errors.first() {
+            let token = self.authorization();
+            let diagnostic = |field: &str, limit| {
+                let text = error[field].as_str()?;
+                // Redact before taking a prefix so a cut cannot hide a credential from the matcher.
+                let safe =
+                    orbit_redact::redact_credentials(text).replace(&token, orbit_redact::REDACTED);
+                let line = safe
+                    .split_whitespace()
+                    .map(|word| {
+                        if word.contains("://") {
+                            orbit_redact::REDACTED
+                        } else {
+                            word
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(line.chars().take(limit).collect())
+            };
+            return Err(EnqueueError {
+                error: Error::GraphQl,
+                kind: diagnostic("type", 64),
+                message: diagnostic("message", 256),
+            });
         }
         reply
             .data
             .and_then(|data| data.enqueue_pull_request)
             .and_then(|enqueue| enqueue.merge_queue_entry)
             .filter(|entry| !entry.id.is_empty())
-            .ok_or(Error::Response)
+            .ok_or_else(|| Error::Response.into())
     }
 
     /// Reads the merge queue state of the pull request with node ID `id` at `head`. Requires Pull requests read.
@@ -1002,6 +1041,27 @@ pub enum QueueState {
     Unavailable,
 }
 
+/// An enqueue failure with bounded, redacted diagnostics from GitHub.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnqueueError {
+    /// The same error returned by [`RepositoryClient::enqueue`].
+    pub error: Error,
+    /// The first GraphQL error's type.
+    pub kind: Option<String>,
+    /// The first GraphQL error's message.
+    pub message: Option<String>,
+}
+
+impl From<Error> for EnqueueError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            kind: None,
+            message: None,
+        }
+    }
+}
+
 /// The GitHub merge queue entry created by an enqueue mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
@@ -1042,10 +1102,10 @@ struct EnqueueInput<'a> {
 }
 
 #[derive(Deserialize)]
-struct GraphQlReply<T> {
+struct GraphQlReply<T, E = IgnoredAny> {
     data: Option<T>,
     #[serde(default)]
-    errors: Vec<IgnoredAny>,
+    errors: Vec<E>,
 }
 
 #[derive(Deserialize)]

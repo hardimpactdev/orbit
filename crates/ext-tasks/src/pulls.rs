@@ -892,7 +892,7 @@ async fn direct_merge(
             .await?;
             Err(state::direct_merge_refused(head))
         }
-        Err(error) => Err(github_error(error)),
+        Err(error) => Err(mutation_error("direct_merge", error)),
     }
 }
 
@@ -909,12 +909,12 @@ async fn enqueue(
     // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
     match repository
         .github
-        .enqueue(&pull.node_id, head.as_str())
+        .enqueue_detailed(&pull.node_id, head.as_str())
         .await
     {
         // A new queue cycle: what GitHub said when it last dequeued the head no longer applies.
         Ok(_) => state::release_dequeue(repository.project, pull.number).await,
-        Err(Error::GraphQl) => {
+        Err(failure) if failure.error == Error::GraphQl => {
             // Mergeability can be unknown on the first read or change as the base advances.
             let current = repository.pull(pull.number).await?;
             if current.state == "open"
@@ -932,10 +932,34 @@ async fn enqueue(
             ) {
                 return Err(merge_queue_unavailable());
             }
-            Err(github_error(Error::GraphQl))
+            Err(github_error(failure.error).with_details(serde_json::json!({
+                "mutation": "enqueue", "reason": "enqueue_refused",
+                "graphql_type": failure.kind, "graphql_message": failure.message,
+            })))
         }
-        Err(error) => Err(github_error(error)),
+        Err(failure) => Err(mutation_error("enqueue", failure.error)),
     }
+}
+
+fn mutation_error(mutation: &str, error: Error) -> Refusal {
+    use serde_json::json;
+
+    let mut details = match error {
+        Error::Http(status) => {
+            let reason = if mutation == "direct_merge" && status == StatusCode::CONFLICT {
+                "head_changed"
+            } else if status.is_server_error() {
+                "server_error"
+            } else {
+                "http_error"
+            };
+            json!({"reason": reason, "status": status.as_u16()})
+        }
+        Error::Transport => json!({"reason": "transport"}),
+        _ => json!({"reason": "other"}),
+    };
+    details["mutation"] = mutation.into();
+    github_error(error).with_details(details)
 }
 
 /// The merge queue never admits a conflicted pull request. Tasks resolves the conflict in its own round, which a signed
