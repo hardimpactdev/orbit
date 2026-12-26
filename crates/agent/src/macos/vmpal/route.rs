@@ -687,6 +687,8 @@ impl Drop for Routes {
 /// # Errors
 /// `conn.unready` when it does not answer, or `conn.environment_mismatch` when another server answers.
 pub(crate) fn same_environment(at: SocketAddrV4, expected: &str) -> Result<(), String> {
+    #[cfg(test)]
+    let at = fake::placed(at);
     let found = orbit_agent::conn_guest::environment(at)?;
     if found.id == expected {
         Ok(())
@@ -731,6 +733,8 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     }
     let socket = TcpSocket::new_v4().map_err(refuse)?;
     socket.set_reuseaddr(true).map_err(refuse)?;
+    #[cfg(test)]
+    let at = fake::placed(at);
     socket.bind(at.into()).map_err(refuse)?;
     // Linux permits a second SO_REUSEADDR socket to listen while this one is only bound.
     #[cfg(all(test, target_os = "linux"))]
@@ -915,6 +919,69 @@ pub(crate) mod fake {
 
     use super::*;
 
+    /// Whether this host delivers connections to this test binary on none of its private addresses. macOS's Application
+    /// Firewall withholds them from an unsigned binary, whatever the route does.
+    fn withheld() -> bool {
+        static WITHHELD: OnceLock<bool> = OnceLock::new();
+        *WITHHELD.get_or_init(|| {
+            std::env::var_os("ORBIT_TEST_ROUTES_ON_LOOPBACK").is_some()
+                || !private_addresses()
+                    .iter()
+                    .any(|(_, addr)| refuses_a_closed_port(*addr) && accepts(*addr))
+        })
+    }
+
+    /// Where the endpoint `at` is on this host: the one place that says so, for the route under test, its holders and its
+    /// clients alike. That is `at` itself, unless the host withholds connections on private addresses. Then every private
+    /// endpoint has a loopback port of its own, which a firewall leaves alone, and the tests prove the same.
+    pub(crate) fn placed(at: SocketAddrV4) -> SocketAddrV4 {
+        static PLACES: Mutex<Option<HashMap<SocketAddrV4, u16>>> = Mutex::new(None);
+        if at.port() == 0 || !at.ip().is_private() || !withheld() {
+            return at;
+        }
+        let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+        let port = *places.get_or_insert_default().entry(at).or_insert_with(|| {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .and_then(|free| free.local_addr())
+                .expect("a free loopback port")
+                .port()
+        });
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    }
+
+    /// `at` with a port the host picks now, when it is placed elsewhere and names none.
+    fn numbered(at: SocketAddrV4) -> std::io::Result<SocketAddrV4> {
+        if at.port() != 0 || !at.ip().is_private() || !withheld() {
+            return Ok(at);
+        }
+        let port = TcpListener::bind(at)?.local_addr()?.port();
+        Ok(SocketAddrV4::new(*at.ip(), port))
+    }
+
+    /// Another process's listener on a private endpoint of `listen`.
+    pub(crate) fn holder(listen: Ipv4Addr) -> std::io::Result<(TcpListener, SocketAddrV4)> {
+        let at = numbered(SocketAddrV4::new(listen, 0))?;
+        let listener = TcpListener::bind(placed(at))?;
+        let port = if at.port() == 0 {
+            listener.local_addr()?.port()
+        } else {
+            at.port()
+        };
+        Ok((listener, SocketAddrV4::new(listen, port)))
+    }
+
+    /// A connection to the endpoint `at`.
+    pub(crate) fn connect(at: SocketAddrV4) -> std::io::Result<TcpStream> {
+        TcpStream::connect(placed(at))
+    }
+
+    /// What the server at the endpoint `at` answers for its environment.
+    pub(crate) fn environment(
+        at: SocketAddrV4,
+    ) -> Result<orbit_agent::conn_guest::Environment, String> {
+        orbit_agent::conn_guest::environment(placed(at))
+    }
+
     /// Sockets tests bound on private endpoints, each waiting for the route that binds its address.
     static CLAIMS: Mutex<Vec<(SocketAddrV4, TcpSocket)>> = Mutex::new(Vec::new());
 
@@ -952,15 +1019,21 @@ pub(crate) mod fake {
     /// # Errors
     /// Another socket holds `at` (`AddrInUse`), or the socket cannot be made.
     pub(crate) fn claim(at: SocketAddrV4) -> std::io::Result<Claim> {
+        let at = numbered(at)?;
         let socket = TcpSocket::new_v4()?;
         socket.set_reuseaddr(true)?;
-        socket.bind(at.into())?;
+        socket.bind(placed(at).into())?;
         // As `bind` does: Linux lets a second `SO_REUSEADDR` socket bind beside one that does not listen yet.
         #[cfg(target_os = "linux")]
         socket.set_reuseaddr(false)?;
-        let std::net::SocketAddr::V4(at) = socket.local_addr()? else {
-            unreachable!("an IPv4 socket")
-        };
+        let at = SocketAddrV4::new(
+            *at.ip(),
+            if at.port() == 0 {
+                socket.local_addr()?.port()
+            } else {
+                at.port()
+            },
+        );
         CLAIMS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1019,8 +1092,12 @@ pub(crate) mod fake {
     /// closed there, so [`refused`]'s wait for a released descriptor does not apply, and anything else (an answer, or a
     /// connection macOS drops for a bound socket) is another holder. It takes at most [`FREE_WAIT`].
     pub(crate) fn refuses_now(at: SocketAddrV4) -> bool {
+        refuses(placed(at).into())
+    }
+
+    fn refuses(at: std::net::SocketAddr) -> bool {
         matches!(
-            TcpStream::connect_timeout(&at.into(), FREE_WAIT),
+            TcpStream::connect_timeout(&at, FREE_WAIT),
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
         )
     }
@@ -1105,37 +1182,28 @@ pub(crate) mod fake {
     /// A private, non-loopback IPv4 address of this host that stands in for the Orbit tunnel address, with its
     /// interface. Loopback cannot stand in: VMPal's forward holds `127.0.0.1` on the same port.
     ///
-    /// The tests carry connections over the address and prove a closed endpoint by its refusal, so the first private
-    /// address that does both is taken, whatever order the host lists its interfaces in. A host's own WireGuard tunnel
-    /// address may drop a connection to a closed port, and a firewall may withhold connections to an open one. When no
-    /// address does both, one that refuses is taken, else the first, and the tests that need more fail: the message says
-    /// why.
+    /// The first private address that delivers connections and refuses a closed port is taken, whatever order the host
+    /// lists its interfaces in. A host's own WireGuard tunnel address may drop a connection to a closed port. When no
+    /// address does both, any will do: [`placed`] keeps the tests' sockets off it.
     pub(crate) fn stand_in() -> Option<(String, Ipv4Addr)> {
-        let private: Vec<_> = interfaces()
-            .into_iter()
-            .filter(|(_, addr)| addr.is_private())
-            .collect();
-        let refusing = || {
-            private
-                .iter()
-                .filter(|(_, addr)| refuses_a_closed_port(*addr))
-        };
-        if let Some(usable) = refusing().find(|(_, addr)| accepts(*addr)) {
-            return Some(usable.clone());
-        }
-        let found = refusing().next().or(private.first()).cloned();
+        let private = private_addresses();
+        let usable = private
+            .iter()
+            .find(|(_, addr)| refuses_a_closed_port(*addr) && accepts(*addr));
+        let found = usable.or(private.first()).cloned();
         if found.is_none() {
             eprintln!(
                 "no private IPv4 address on this host: the route proof needs one and is skipped"
             );
-        } else {
-            eprintln!(
-                "none of this host's private addresses {private:?} both accepts a connection to this test binary and \
-                 refuses a closed port: check the host's firewall (macOS's Application Firewall withholds connections \
-                 to an unsigned binary)"
-            );
         }
         found
+    }
+
+    fn private_addresses() -> Vec<(String, Ipv4Addr)> {
+        interfaces()
+            .into_iter()
+            .filter(|(_, addr)| addr.is_private())
+            .collect()
     }
 
     /// Whether a listener of this process on `addr` gets a connection made to it. A firewall can complete the handshake
@@ -1164,10 +1232,7 @@ pub(crate) mod fake {
     fn refuses_a_closed_port(addr: Ipv4Addr) -> bool {
         TcpListener::bind((addr, 0))
             .and_then(|probe| probe.local_addr())
-            .is_ok_and(|at| match at {
-                std::net::SocketAddr::V4(at) => refuses_now(at),
-                std::net::SocketAddr::V6(_) => false,
-            })
+            .is_ok_and(refuses)
     }
 
     /// Routes that admit only `listen`.
@@ -1378,14 +1443,14 @@ pub(crate) mod fake {
 
     /// One HTTP/1.0 request through `at` with `bearer`; answers the status.
     pub(crate) fn status(at: SocketAddrV4, path: &str, bearer: Option<&str>) -> u16 {
-        orbit_agent::conn_guest::http(at, "GET", path, bearer, None)
+        orbit_agent::conn_guest::http(placed(at), "GET", path, bearer, None)
             .expect("the request is answered")
             .0
     }
 
     /// Opens an echo stream through `at` with `bearer`; answers the socket after the response head.
     pub(crate) fn open_stream(at: SocketAddrV4, bearer: &str) -> TcpStream {
-        stream_on(TcpStream::connect(at).expect("connect"), at, bearer)
+        stream_on(connect(at).expect("connect"), at, bearer)
     }
 
     /// A connection to `at` from source address `from`, so the route sees `from` as its peer.
@@ -1405,7 +1470,7 @@ pub(crate) mod fake {
             socket
                 .bind(SocketAddrV4::new(from, 0).into())
                 .map_err(|e| failed("bind", e))?;
-            let stream = socket.connect(at.into()).await;
+            let stream = socket.connect(placed(at).into()).await;
             stream.map_err(|e| failed("connect", e))?.into_std()
         })?;
         stream.set_nonblocking(false)?;
@@ -1513,7 +1578,7 @@ pub(crate) mod fake {
     /// Binds `at` after the route or fake guest that held it has been closed, polling briefly on
     /// `AddrInUse` while any concurrent `fork()` child finishes `execve()` or `_exit()`.
     pub(crate) fn bind_released(at: SocketAddrV4) -> std::io::Result<TcpListener> {
-        released(|| TcpListener::bind(at))
+        released(|| TcpListener::bind(placed(at)))
     }
 
     fn released<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
@@ -1535,7 +1600,7 @@ pub(crate) mod fake {
     /// Whether no connection to `at` is established: refused, or, as macOS does for a bound socket that does not listen,
     /// dropped until the timeout.
     pub(crate) fn unreachable(at: SocketAddrV4) -> bool {
-        TcpStream::connect_timeout(&at.into(), Duration::from_secs(1)).is_err()
+        TcpStream::connect_timeout(&placed(at).into(), Duration::from_secs(1)).is_err()
     }
 
     /// Whether nothing listens on `at`, polling briefly while any concurrent `fork()` child in
@@ -1547,7 +1612,7 @@ pub(crate) mod fake {
             let timeout = deadline
                 .saturating_duration_since(now)
                 .clamp(Duration::from_millis(1), Duration::from_millis(200));
-            match TcpStream::connect_timeout(&at.into(), timeout) {
+            match TcpStream::connect_timeout(&placed(at).into(), timeout) {
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
                 _ if std::time::Instant::now() < deadline => {
                     std::thread::sleep(SOCKET_RELEASE_POLL);
@@ -2305,10 +2370,7 @@ mod tests {
         let routes = routes_for(listen);
         routes.open(7, at).unwrap();
         assert_eq!(routes.at(7), Some(at));
-        assert_eq!(
-            orbit_agent::conn_guest::environment(at).unwrap().id,
-            "env-7"
-        );
+        assert_eq!(environment(at).unwrap().id, "env-7");
         let mut stream = open_stream(at, TOKEN);
         assert_eq!(echo(&mut stream, b"first turn"), b"first turn");
         let large = vec![b'x'; 256 * 1024];
@@ -2336,7 +2398,10 @@ mod tests {
         routes.hold(7, at).unwrap();
         assert!(!routes.active(7));
         assert!(unreachable(at), "a held endpoint forwards nothing");
-        assert!(StdListener::bind(at).is_err(), "no other socket takes it");
+        assert!(
+            StdListener::bind(placed(at)).is_err(),
+            "no other socket takes it"
+        );
         let error = routes.hold(8, at).unwrap_err();
         assert!(error.starts_with("conn.listen_conflict"), "{error}");
         routes.activate(7).unwrap();
@@ -2393,15 +2458,12 @@ mod tests {
         assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
 
         // A socket of another process on the private address keeps it, even with `SO_REUSEADDR` on its side.
-        let holder = StdListener::bind((listen, 0)).unwrap();
-        let std::net::SocketAddr::V4(taken) = holder.local_addr().unwrap() else {
-            unreachable!()
-        };
+        let (holder, taken) = holder(listen).unwrap();
         let error = routes.open(9, taken).unwrap_err();
         assert!(error.starts_with("conn.listen_conflict"), "{error}");
         assert_eq!(routes.at(9), None);
         holder.set_nonblocking(true).unwrap();
-        let _client = std::net::TcpStream::connect(taken).unwrap();
+        let _client = connect(taken).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(holder.accept().is_ok(), "the holder still accepts");
 
@@ -2431,14 +2493,8 @@ mod tests {
         let routes = routes_for(listen);
         let (mut first, at7) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
         let (_second, at8) = open_claimed_guest(&routes, listen, 8, "env-8", &[TOKEN]);
-        assert_eq!(
-            orbit_agent::conn_guest::environment(at7).unwrap().id,
-            "env-7"
-        );
-        assert_eq!(
-            orbit_agent::conn_guest::environment(at8).unwrap().id,
-            "env-8"
-        );
+        assert_eq!(environment(at7).unwrap().id, "env-7");
+        assert_eq!(environment(at8).unwrap().id, "env-8");
         let mut stream7 = open_stream(at7, TOKEN);
         let mut stream8 = open_stream(at8, TOKEN);
         assert_eq!(echo(&mut stream7, b"seven"), b"seven");
@@ -2454,13 +2510,10 @@ mod tests {
 
         // The endpoint is free at once: the Instance's route opens on it again.
         routes.open(7, at7).unwrap();
-        assert_eq!(
-            orbit_agent::conn_guest::environment(at7).unwrap().id,
-            "env-7"
-        );
+        assert_eq!(environment(at7).unwrap().id, "env-7");
         // A guest that is gone leaves the route refusing nothing at the listener but ending every connection.
         first.stop();
-        assert!(orbit_agent::conn_guest::environment(at7).is_err());
+        assert!(environment(at7).is_err());
         routes.close(7);
         routes.close(8);
         assert!(refused(at8));

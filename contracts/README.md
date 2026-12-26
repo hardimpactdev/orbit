@@ -37,7 +37,7 @@ It also defines the optional `udp_v1` hello extension, one-time bind, video data
 
 ## Device relay
 
-[device_relay](hub-shared-operations/src/device_relay.rs) defines the relay a Mac with Simulators on serves on its WireGuard address: port 3790, one path, the `read`, `operate` and `agent` scopes, and the five typed requests (inventory, session, action, screenshot, close). It is no Hub route and forwards nothing else. Orbit reads it as `orbit_proto::device_relay` and Conn as `conn_hub_api::contract::device_relay`. The Hub signs its tokens (`devices:node-token`); `orbit_proto::remote_control::verify_device` checks them. An agent in a Linux Instance sends the same frames over HTTP to its host's services door, which holds the connection and the token: [Devices for agents](../docs/concepts/instance-devices.mdx).
+[device_relay](hub-shared-operations/src/device_relay.rs) defines the relay a Mac with Simulators on serves on its WireGuard address: port 3790, the `read`, `operate` and `agent` scopes, the path of the five typed requests (inventory, session, action, screenshot, close) and the path below which people reach the engine's listed streams. It is no Hub route and forwards nothing else. Orbit reads it as `orbit_proto::device_relay` and Conn as `conn_hub_api::contract::device_relay`. The Hub signs its tokens (`devices:node-token`); `orbit_proto::remote_control::verify_device` checks them. An agent in a Linux Instance sends the same frames over HTTP to its host's services door, which holds the connection and the token: [Devices for agents](../docs/concepts/instance-devices.mdx).
 
 ## Conn Server sidecar (`/api/orbit/*`)
 

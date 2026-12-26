@@ -333,6 +333,13 @@ impl Supervisor {
         self.sync_refusals(Some(peer))
     }
 
+    /// The peers this Mac refuses, each until its deadline: for the device relay, which one drop covers too. An error means
+    /// that earlier refusals cannot be read, so nobody may be admitted.
+    pub(super) fn refusals(&self) -> io::Result<watch::Receiver<HashMap<Ipv4Addr, Instant>>> {
+        self.sync_refusals(None)?;
+        Ok(self.refusals.subscribe())
+    }
+
     /// The first activation and any earlier orders share one restore. Serialize
     /// writes separately from setup so revocation never waits for launchctl.
     fn sync_refusals(&self, peer: Option<Ipv4Addr>) -> io::Result<()> {
