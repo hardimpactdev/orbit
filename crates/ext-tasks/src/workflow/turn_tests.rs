@@ -108,6 +108,42 @@ async fn deliver(task: i64, fake: &Arc<Fake>, summary: &str) {
     .await;
 }
 
+/// An agent may store one observation twice. The repeat of a run's end and of a settle changes nothing: the first settle
+/// sends one nudge, and the nudge's settle makes one handoff and starts one check.
+#[laravel::test(app = app)]
+async fn hub_turn_observation_delivered_twice_advances_the_task_once(_app: Application) {
+    let (task, fake) = start_delivery(None).await;
+    let host = fake.host();
+    let twice = async |id: &str, event: Event| {
+        let mut observation = tests::observation(&thread_of(task).await, id, event);
+        observation.instance_id = u64::try_from(INSTANCE).unwrap();
+        for _ in 0..2 {
+            Box::pin(observe(Arc::clone(&host), &observation))
+                .await
+                .unwrap();
+        }
+    };
+    twice("finished-1", tests::finished("run-1")).await;
+    twice("settled-1", tests::settled("run-1", &[]).0).await;
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "one nudge");
+
+    fake.receipts.lock().unwrap().insert(
+        handoff_in(&prompts[1]),
+        ReceiptFile::Present(
+            json!({
+                "candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary": "Done."
+            })
+            .to_string(),
+        ),
+    );
+    twice("finished-2", tests::finished("run-2")).await;
+    twice("settled-2", tests::settled("run-2", &[]).0).await;
+    assert_eq!(fake.prompts.lock().unwrap().len(), 2);
+    assert_eq!(fake.check_operations().len(), 1, "one check");
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+}
+
 #[laravel::test(app = app)]
 async fn hub_turn_starting_commit_delivery_starts_no_check(_app: Application) {
     let (task, fake) = start_delivery(Some(HEAD)).await;
