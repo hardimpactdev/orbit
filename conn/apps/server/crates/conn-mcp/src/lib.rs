@@ -627,7 +627,7 @@ impl McpService {
     /// The device service, when `caller` may use the device tools at all.
     pub(crate) fn devices_for(&self, caller: &ThreadCaller) -> Option<&conn_devices::Devices> {
         let devices = self.config.features.devices.as_ref();
-        devices.filter(|devices| caller.device && devices.serves_agents())
+        devices.filter(|_| caller.device)
     }
 
     /// Whether discovery shows `tool`: the device tools only to a caller that can use them.

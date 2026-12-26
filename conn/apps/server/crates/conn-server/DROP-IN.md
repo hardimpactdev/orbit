@@ -155,10 +155,8 @@ and sign one by hand on an arm64 Mac, run `release-tarball.mjs` and `macos-app.s
 
 **Why.** For a bare executable TCC keys a grant by its path (`client_type` 1 in `TCC.db`), so
 each new install path asked again and listed one more nameless entry without an icon. Screen
-capture comes from the server's children, not from the server: agents run `screencapture`, and
-the Device panel's serve-sim stream loads LiveKit's WebRTC framework, which links ScreenCaptureKit
-and `CGDisplayStream`. The prompts named "conn-server", which suggests, but does not prove, that
-macOS charged those children to the launchd process.
+capture comes from the server's children, not from the server: agents run `screencapture`. The
+prompts named "conn-server", which suggests, but does not prove, that macOS charged those children to the launchd process.
 
 **Not yet proven.** Two things are open until a test with real prompts passes:
 

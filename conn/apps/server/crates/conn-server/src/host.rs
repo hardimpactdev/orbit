@@ -301,8 +301,7 @@ impl Host {
                 && !session.subagent
                 && self
                     .features()
-                    .and_then(|features| features.devices.as_ref())
-                    .is_some_and(conn_devices::Devices::serves_agents),
+                    .is_some_and(|features| features.devices.is_some()),
             thread_id: session.thread_id,
             provider_instance_id: session.provider_instance_id,
             subagent: session.subagent,
@@ -835,8 +834,7 @@ async fn released(
 
 impl Host {
     /// Closes the settled thread's sessions on Macs, which hold places other threads need. A
-    /// failure is the effect's, so it is tried again. A thread that is active again keeps them,
-    /// and the Device panel's own sessions stay.
+    /// failure is the effect's, so it is tried again. A thread that is active again keeps them.
     fn release_settled_devices(
         &self,
         thread_id: &str,
@@ -853,7 +851,7 @@ impl Host {
                     return Ok(());
                 }
             }
-            released(devices.close_macs(&thread_id)).await
+            released(devices.cleanup_thread(&thread_id)).await
         })
     }
 
@@ -2044,10 +2042,7 @@ mod tests {
         let host = cleanup_host(&dir);
         host.environment
             .settings
-            .update(
-                json!({"enableDeviceSupport":false,"enableAgentDeviceAccess":false,"enableAgentBrowserAccess":true}),
-                None,
-            )
+            .update(json!({"enableAgentBrowserAccess":true}), None)
             .unwrap();
         let engine = Arc::new(
             conn_engine::SqliteEngine::open(conn_engine::EngineConfig::new(
@@ -2072,10 +2067,7 @@ mod tests {
         host.attach(EngineHooks {
             mcp: Some(service.clone()),
             features: crate::feature_ports::ServerFeatures {
-                devices: Some(crate::methods::devices::start_with(
-                    host.environment.clone(),
-                    Some(macs),
-                )),
+                devices: Some(conn_devices::Devices::new(macs)),
                 ..Default::default()
             },
             ..EngineHooks::default()

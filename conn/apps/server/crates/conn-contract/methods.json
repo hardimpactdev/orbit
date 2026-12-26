@@ -92,56 +92,6 @@
       "origin": "fork"
     },
     {
-      "tag": "device.action",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.close",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.configure",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.detail",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.easAccount",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.list",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.open",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.shutdown",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.simlockIdentity",
-      "stream": false,
-      "origin": "official"
-    },
-    {
-      "tag": "device.testHost",
-      "stream": false,
-      "origin": "official"
-    },
-    {
       "tag": "filesystem.browse",
       "stream": false,
       "origin": "official"
@@ -1118,11 +1068,6 @@
     },
     {
       "tag": "subscribeAuthAccess",
-      "stream": true,
-      "origin": "official"
-    },
-    {
-      "tag": "subscribeDeviceState",
       "stream": true,
       "origin": "official"
     },

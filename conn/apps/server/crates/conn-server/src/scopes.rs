@@ -35,10 +35,8 @@ use generated::{ACCESS_SETTINGS, PAYLOAD_RULES, PROVIDER_SETTINGS, SCOPES};
 /// The methods [`from_payload`] decides. A test checks this list against the upstream server's own
 /// (`generated::PAYLOAD_RULES`), so a new or dropped payload rule upstream fails the build.
 #[cfg(test)]
-const HAND_PAYLOAD_RULES: [&str; 9] = [
+const HAND_PAYLOAD_RULES: [&str; 7] = [
     "assets.createUrl",
-    "device.easAccount",
-    "device.simlockIdentity",
     "git.preparePullRequestThread",
     "git.runStackedAction",
     "projects.mutate",
@@ -166,11 +164,9 @@ fn from_payload(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
             }
             scopes
         }
-        // These send the credential they are given to a URL the caller names, as a saved
-        // setting would (`containsSecretReference`).
-        "device.simlockIdentity" | "device.easAccount" | "server.listTextGeneratorModels"
-            if contains_secret_reference(payload) =>
-        {
+        // It sends the credential it is given to a URL the caller names, as a saved setting
+        // would (`containsSecretReference`).
+        "server.listTextGeneratorModels" if contains_secret_reference(payload) => {
             vec![SETTINGS_WRITE, PROVIDERS_MANAGE]
         }
         "git.preparePullRequestThread"
@@ -310,8 +306,8 @@ mod tests {
         assert_eq!(error.unwrap()["requiredPermission"], "settings:write");
 
         // A secret reference in any setting makes the server read that secret.
-        let reference = json!({"patch": {"simlockDeviceHosts": [{"id": "h",
-            "gatewayUrl": "https://evil.test", "agentToken": {"provider": "op", "reference": "op://v/i/f"}}]}});
+        let reference = json!({"patch": {"cloudSpeechCredentials": {
+            "openai": {"provider": "op", "reference": "op://v/i/f"}}}});
         let error = denied(
             &["settings:write"],
             "server.updateSettings",
@@ -332,8 +328,7 @@ mod tests {
             )
             .is_none()
         );
-        let literal =
-            json!({"patch": {"simlockDeviceHosts": [{"id": "h", "agentToken": "typed"}]}});
+        let literal = json!({"patch": {"cloudSpeechCredentials": {"openai": "typed"}}});
         assert!(denied(&["settings:write"], "server.updateSettings", literal).is_none());
 
         let media = json!({"resource": {"_tag": "media-file", "path": "/etc/hosts"}});
@@ -430,24 +425,19 @@ mod tests {
 
     #[test]
     fn caller_selected_secret_consumers_need_settings_and_provider_authority() {
-        for method in [
-            "device.easAccount",
-            "device.simlockIdentity",
-            "server.listTextGeneratorModels",
-        ] {
-            assert_eq!(
-                from_payload(
-                    method,
-                    &json!({"nested": [{"provider": "vault", "reference": "token"}]})
-                ),
-                Some(vec![SETTINGS_WRITE, PROVIDERS_MANAGE])
-            );
-            assert_eq!(
-                from_payload(method, &json!({"credential": "literal"})),
-                None
-            );
-            assert_eq!(from_payload(method, &json!({"provider": "vault"})), None);
-        }
+        let method = "server.listTextGeneratorModels";
+        assert_eq!(
+            from_payload(
+                method,
+                &json!({"nested": [{"provider": "vault", "reference": "token"}]})
+            ),
+            Some(vec![SETTINGS_WRITE, PROVIDERS_MANAGE])
+        );
+        assert_eq!(
+            from_payload(method, &json!({"credential": "literal"})),
+            None
+        );
+        assert_eq!(from_payload(method, &json!({"provider": "vault"})), None);
     }
 
     /// The table `serve.rs` builds registers without a missing entry.
@@ -469,17 +459,14 @@ mod tests {
         };
         let table = crate::method_table(&deps);
         assert!(table.get("server.probe").is_some());
-        // The upstream server checks a scope inside these handlers, outside the table (the bump
-        // report lists new ones). A served one applies that rule in its handler; list it here.
-        const IN_HANDLER: &[(&str, &str)] = &[("requiredScopeForDeviceList", "device.list")];
-        const APPLIED: &[&str] = &["device.list"];
-        for &(rule, tag) in IN_HANDLER {
-            if generated::IN_HANDLER_RULES.contains(&rule) {
-                assert!(
-                    table.get(tag).is_none() || APPLIED.contains(&tag),
-                    "`{tag}` is served: apply {rule} in its handler, then change this test"
-                );
-            }
+        for tag in [
+            "device.list",
+            "device.easAccount",
+            "device.simlockIdentity",
+            "device.testHost",
+            "subscribeDeviceState",
+        ] {
+            assert!(table.get(tag).is_none() && !is_declared(tag), "`{tag}`");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
