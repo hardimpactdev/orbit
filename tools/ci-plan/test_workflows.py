@@ -3,7 +3,7 @@ checks needs every upstream job, the Conn workflows are callable with the inputs
 reads a secret or runs on a self-hosted runner except the reviewed macOS CI/release opt-ins
 (ci.yml macos-agent and release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos,
 conn-ios-checks.yml apple, apple-signing-inputs.yml build-conn-server/build-conn, and
-conn-server-release.yml macos/verify-signed on orbit-nick), and the moved Conn workflows read
+conn-server-release.yml macos/verify-signed on orbit-nick) and the live proofs on orbit-proof, and the moved Conn workflows read
 their files from conn/."""
 
 from functools import cache
@@ -632,13 +632,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(step["run"].split("\n")[:2], [
             f"python3 -m unittest discover -s tools/provider-proofs/{name}" for name in ("ai-router-release", "managed-cli")])
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["provider_proofs"], "${{ steps.plan.outputs.provider_proofs }}")
-        # The live proofs' offline tests, on the same Bun as the manual proof workflow.
+        # The live proofs' offline tests, on the same Bun as the live proofs.
         selected_only = "needs.plan.outputs.proofs_offline == 'true'"
         bun, offline = steps["Setup Bun for the offline proof tests"], steps["Offline proof tests"]
         self.assertEqual((bun["if"], offline["if"], offline["run"]), (
             selected_only, selected_only, "bun test ./proofs/offline/\npython3 -m unittest discover -s proofs/offline\n"))
-        manual = next(s for s in load("proofs-spike.yml")["jobs"]["build"]["steps"] if "setup-bun" in str(s.get("uses")))
-        self.assertEqual((bun["uses"], bun["with"]), (manual["uses"], manual["with"]))
+        live = next(s for s in load("proofs-spike.yml")["jobs"]["build"]["steps"] if "setup-bun" in str(s.get("uses")))
+        self.assertEqual((bun["uses"], bun["with"]), (live["uses"], live["with"]))
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["proofs_offline"], "${{ steps.plan.outputs.proofs_offline }}")
         # Core YAML nightly: clippy in rust-clippy, tests in rust; package steps need packages.
         rust_clippy = {s.get("name"): s for s in self.jobs["rust-clippy"]["steps"]}
@@ -778,6 +778,115 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn("uses", job)
                     else:
                         self.assertIsNone(runner_policy_problem(path.name, name, runner))
+
+    def test_the_live_nats_tests_run_on_the_pinned_server_only(self):
+        pin = re.search(r'NATS_SERVER_VERSION: &str = "([\d.]+)"', (ROOT / "crates/proto/src/nats.rs").read_text())[1]
+        self.assertIn(f"NATS={pin} ", (ROOT / "proofs/host/setup-vm.sh").read_text())
+        step = next(s for s in self.jobs["nats"]["steps"] if s.get("name") == "Install nats-server")
+        self.assertEqual(set(re.findall(r"v(\d+\.\d+\.\d+)", step["run"])), {pin})
+        for found, downloads in ((pin, False), ("2.15.1", True), (None, True)):
+            with self.subTest(found=found), tempfile.TemporaryDirectory() as folder:
+                stubs = {"curl": "echo asked >>curl.log; exit 7"}
+                if found:
+                    stubs["nats-server"] = f"echo 'nats-server: v{found}'"
+                for name, source in stubs.items():
+                    (Path(folder) / name).write_text(f"#!/bin/sh\n{source}\n")
+                    (Path(folder) / name).chmod(0o755)
+                env = {"PATH": f"{folder}:/usr/bin:/bin", "GITHUB_ENV": f"{folder}/env"}
+                result = subprocess.run([linux_bash(), "-e", "-c", step["run"]], cwd=folder, env=env, capture_output=True, check=False)
+                self.assertEqual(result.returncode != 0, downloads, result.stderr)
+                self.assertEqual((Path(folder) / "curl.log").exists(), downloads)
+                self.assertEqual((Path(folder) / "env").exists(), not downloads)
+
+    def test_the_proof_machines_are_reached_only_by_two_authors(self):
+        workflow = load("proofs-spike.yml")
+        self.assertEqual(set(workflow["on"]), {"pull_request", "workflow_dispatch"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
+        text = (WORKFLOWS / "proofs-spike.yml").read_text()
+        self.assertNotIn("secrets.", text)
+        jobs = workflow["jobs"]
+        self.assertEqual({name: job["runs-on"] for name, job in jobs.items()},
+                         {"build": "ubuntu-24.04", "proof": ["self-hosted", "orbit-proof"]})
+        self.assertEqual(jobs["proof"]["strategy"], {"fail-fast": False, "matrix": {"shard": [1, 2]}})
+        self.assertNotIn("permissions", jobs["build"] | jobs["proof"])
+        self.assertEqual(jobs["build"]["if"], jobs["proof"]["if"])
+        # The machine's user has no such right.
+        self.assertFalse([step for step in jobs["proof"]["steps"] if "sudo" in step.get("run", "")])
+        # No other workflow names the machines.
+        for path in WORKFLOWS.glob("*.yml"):
+            if path.name != "proofs-spike.yml":
+                self.assertNotIn("orbit-proof", path.read_text(), path.name)
+
+        nckrtl = {"type": "User", "login": "nckrtl", "id": 18613261}
+        tasks = {"type": "Bot", "login": "orbit-nckrtl[bot]", "id": 331678173}
+        member = {"type": "User", "login": "member", "id": 4242}
+        dependabot = {"type": "Bot", "login": "dependabot[bot]", "id": 49699333}
+
+        def run(event="pull_request", author=nckrtl, actor=nckrtl, again=None, head="hardimpactdev/orbit", **change):
+            pull = {"head.repo.full_name": head, "author_association": "OWNER", **{f"user.{k}": v for k, v in author.items()}}
+            return {
+                "vars.ORBIT_PROOF_CI_ENABLED": "true",
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": event,
+                "github.actor": actor["login"],
+                "github.actor_id": str(actor["id"]),
+                "github.triggering_actor": (again or actor)["login"],
+                **{f"github.event.sender.{k}": v for k, v in actor.items()},
+                **({f"github.event.pull_request.{k}": v for k, v in pull.items()} if event.startswith("pull") else {}),
+            } | {k.replace("__", "."): v for k, v in change.items()}
+
+        allowed = {
+            "nckrtl's pull request": run(),
+            "a task's pull request": run(author=tasks, actor=tasks),
+            "nckrtl pushes to a task's pull request": run(author=tasks),
+            "a task pushes to nckrtl's pull request": run(actor=tasks),
+            "nckrtl runs a task's job again": run(author=tasks, actor=tasks, again=nckrtl),
+            "nckrtl starts it by hand": run("workflow_dispatch"),
+        }
+        refused = {
+            "the variable is off": run(vars__ORBIT_PROOF_CI_ENABLED="false"),
+            "the variable is missing": run(vars__ORBIT_PROOF_CI_ENABLED=None),
+            "the variable is off for a manual run": run("workflow_dispatch", vars__ORBIT_PROOF_CI_ENABLED="false"),
+            "the variable is off for a task": run(author=tasks, actor=tasks, vars__ORBIT_PROOF_CI_ENABLED=""),
+            "nckrtl's fork": run(head="nckrtl/orbit"),
+            "an outsider's fork": run(author=member, actor=member, head="member/orbit"),
+            "a deleted fork": run(head=None),
+            "the workflow in a fork": run(github__repository="nckrtl/orbit"),
+            "a manual run in a fork": run("workflow_dispatch", github__repository="nckrtl/orbit"),
+            "another bot": run(author=dependabot, actor=dependabot),
+            "a member pushes to nckrtl's pull request": run(actor=member),
+            "a member pushes to a task's pull request": run(author=tasks, actor=member),
+            "a member runs nckrtl's job again": run(again=member),
+            "a member runs a task's job again": run(author=tasks, actor=tasks, again=member),
+            "a task runs nckrtl's job again": run(again=tasks),
+            "a member starts it by hand": run("workflow_dispatch", actor=member),
+            "a task starts it by hand": run("workflow_dispatch", actor=tasks),
+            "a member starts nckrtl's manual run again": run("workflow_dispatch", again=member),
+            "nothing is known": {},
+        }
+        for association in ("MEMBER", "COLLABORATOR", "OWNER", "CONTRIBUTOR", "NONE"):
+            for actor in (member, nckrtl):
+                refused[f"{association} pull request sent by {actor['login']}"] = run(
+                    author=member, actor=actor, github__event__pull_request__author_association=association)
+        for event in ("push", "pull_request_target", "schedule", "merge_group", "workflow_run", "issue_comment", ""):
+            refused[f"event {event!r}"] = run(event)
+        # One borrowed name or number is never enough.
+        for account in (nckrtl, tasks):
+            base = run(author=account, actor=account)
+            for role in ("github.event.pull_request.user", "github.event.sender"):
+                refused[f"{role} id"] = base | {f"{role}.id": 4242}
+                refused[f"{role} type of {account['login']}"] = base | {f"{role}.type": "Organization"}
+            refused[f"actor id of {account['login']}"] = base | {"github.actor_id": "4242"}
+        refused["a bot with nckrtl's id"] = run(github__event__pull_request__user__login="other[bot]")
+        refused["another login with the task bot's id"] = run(author=tasks | {"login": "other[bot]"}, actor=tasks)
+        for name, job in jobs.items():
+            for case, context in allowed.items():
+                with self.subTest(job=name, allowed=case):
+                    self.assertTrue(eval_github_expression(job["if"], context))
+            for case, context in refused.items():
+                with self.subTest(job=name, refused=case):
+                    self.assertFalse(eval_github_expression(job["if"], context))
 
     def test_signed_builds_run_only_on_labels_the_hub_accepts(self):
         import apple_signing_plan as asp
@@ -2688,7 +2797,7 @@ class WorkflowTests(unittest.TestCase):
                                  "macos-cache-warmup.yml gpui-cache", "macos-cache-warmup.yml ios-cache",
                                  "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio", "orbit-mini-vm"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio", "orbit-mini-vm", "orbit-proof"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),

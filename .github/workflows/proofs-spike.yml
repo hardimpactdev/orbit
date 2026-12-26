@@ -1,26 +1,62 @@
-name: Control plane and Instance proof spikes
+# The live proofs, on the machines that proofs/host/setup-vm.sh makes. They run code from the branch beside Incus, so only
+# two authors reach them, in this repository. The runner checks the same again by itself, whatever this file says.
+name: Live proofs
 on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "proofs/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/proofs-spike.yml"
   workflow_dispatch:
 
+# A cancelled run still has worlds to remove, so a newer push waits for it. GitHub keeps only the newest one waiting.
 concurrency:
-  group: proofs-spike-${{ github.event_name }}-${{ github.run_id }}
+  group: live-proofs-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
 
 env:
   ORBIT_HUB_BUILD_COMMIT: ${{ github.sha }}
-  WORLD_BIN: /tmp/proof-bin
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: >-
+      ${{ vars.ORBIT_PROOF_CI_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && ((github.event_name == 'workflow_dispatch'
+      && github.event.sender.type == 'User'
+      && github.event.sender.id == 18613261
+      && !endsWith(github.actor, '[bot]')
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor)
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && ((github.event.pull_request.user.type == 'User'
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
+      && github.event.pull_request.user.id == 18613261)
+      || (github.event.pull_request.user.type == 'Bot'
+      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
+      && github.event.pull_request.user.id == 331678173))
+      && ((github.event.sender.type == 'User'
+      && github.event.sender.id == 18613261
+      && !endsWith(github.actor, '[bot]')
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor)
+      || (github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173
+      && github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl'))))) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
-      conn_server_commit: ${{ steps.conn_server.outputs.commit }}
-      conn_server_sha256: ${{ steps.conn_server.outputs.sha256 }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -37,46 +73,6 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun test ./proofs/offline/
-      - name: Resolve latest Linux Conn Server from builds-main
-        id: conn_server
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --depth=200 origin main
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import os, re, subprocess, sys
-          sys.path.insert(0, "tools/ci-plan")
-          import github
-
-          chain = subprocess.check_output(
-              ["git", "rev-list", "--first-parent", "--max-count=200", "origin/main"], text=True
-          ).splitlines()
-          release = github.api("releases/tags/builds-main")
-          assets = github.assets(release["id"])
-          by_name = {a["name"]: a for a in assets if a.get("state") == "uploaded"}
-          for sha in chain:
-              name = f"conn-server-{sha}-linux-x86_64.tar.gz"
-              archive = by_name.get(name)
-              sidecar = by_name.get(name + ".sha256")
-              if not archive or not sidecar:
-                  continue
-              if not (0 < archive.get("size", 0) <= 256 * 1024 * 1024):
-                  continue
-              if not (0 < sidecar.get("size", 0) <= 512):
-                  continue
-              body = subprocess.check_output(
-                  ["curl", "-fsSL", "--proto", "=https", "--max-time", "30", sidecar["browser_download_url"]],
-                  text=True,
-              ).strip()
-              m = re.fullmatch(r"([0-9a-f]{64})  (\S+)", body)
-              if not m or m.group(2) != name:
-                  raise SystemExit(f"Malformed sidecar for {name}: {body!r}")
-              print(f"commit={sha}")
-              print(f"sha256={m.group(1)}")
-              sys.exit(0)
-          raise SystemExit("No complete conn-server pair found on builds-main for origin/main first-parent chain")
-          PY
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: proofs-spike
@@ -87,114 +83,91 @@ jobs:
       # The proofs that run an agent need this checkout's own. It has another toolchain.
       - name: Build the Conn Server
         timeout-minutes: 40
-        # Built into target, where the next step packs it. WORLD_BIN names a build somebody else made.
-        env:
-          WORLD_BIN: ""
         run: |
           sudo apt-get update -q -o Acquire::Retries=3
           sudo apt-get install -y -q -o Acquire::Retries=3 musl-tools
           (cd conn/apps/server && rustup target add x86_64-unknown-linux-musl)
           time bun proofs/lib/conn-server.ts
+      - name: Build the Rust live tests
+        timeout-minutes: 40
+        run: time bun proofs/lib/live.ts
       - name: Pack locked candidates
         id: pack
         shell: bash
         run: |
-          tar -cf "$RUNNER_TEMP/candidates.tar" -C "${CARGO_TARGET_DIR:-target}/debug" \
-            orbit-hub orbit-hub-b orbit-agent orbit-dns proof-build.json -C .. proof-conn-server
-          digest=$(sha256sum "$RUNNER_TEMP/candidates.tar" | cut -d' ' -f1)
+          tar --zstd -cf "$RUNNER_TEMP/candidates.tar.zst" -C "${CARGO_TARGET_DIR:-target}/debug" \
+            orbit-hub orbit-hub-b orbit-agent orbit-dns proof-build.json -C .. proof-conn-server live
+          digest=$(sha256sum "$RUNNER_TEMP/candidates.tar.zst" | cut -d' ' -f1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidates-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/candidates.tar
-          if-no-files-found: error
-          retention-days: 1
-
-  image:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    outputs:
-      fingerprint: ${{ steps.export.outputs.fingerprint }}
-    steps:
-      - *checkout
-      - name: Install Incus
-        # At 70 kB/s the Ubuntu indexes and Incus packages alone take about 11 minutes.
-        timeout-minutes: &incus-install-minutes 15
-        run: |
-          sudo apt-get -o Acquire::Languages=none update
-          sudo apt-get install -y incus incus-client
-          sudo usermod -aG incus-admin "$USER"
-          sudo systemctl enable --now incus
-          sg incus-admin -c 'incus admin init --minimal'
-      - name: Export Ubuntu 26.04 once
-        id: export
-        timeout-minutes: 6
-        working-directory: ${{ runner.temp }}
-        shell: bash
-        run: |
-          sg incus-admin -c 'incus image export images:ubuntu/26.04 proof-base'
-          sha256sum proof-base proof-base.root > SHA256SUMS
-          # Incus fingerprints a split image over metadata followed by rootfs.
-          fingerprint=$(cat proof-base proof-base.root | sha256sum | cut -d' ' -f1)
-          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/proof-base
-            ${{ runner.temp }}/proof-base.root
-            ${{ runner.temp }}/SHA256SUMS
+          path: ${{ runner.temp }}/candidates.tar.zst
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
   proof:
-    needs: [build, image]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    name: Live proofs ${{ matrix.shard }}/2
+    # The same condition again: the policy in conn/apps/server/tools/release/release-lib.mjs compares this very text.
+    if: >-
+      ${{ vars.ORBIT_PROOF_CI_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && ((github.event_name == 'workflow_dispatch'
+      && github.event.sender.type == 'User'
+      && github.event.sender.id == 18613261
+      && !endsWith(github.actor, '[bot]')
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor)
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && ((github.event.pull_request.user.type == 'User'
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
+      && github.event.pull_request.user.id == 18613261)
+      || (github.event.pull_request.user.type == 'Bot'
+      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
+      && github.event.pull_request.user.id == 331678173))
+      && ((github.event.sender.type == 'User'
+      && github.event.sender.id == 18613261
+      && !endsWith(github.actor, '[bot]')
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor)
+      || (github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173
+      && github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl'))))) }}
+    needs: build
+    runs-on: [self-hosted, orbit-proof]
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        topology: [control, app, transfer-dev, transfer-prod]
+        # One for each machine. Every one plans the same shards.
+        shard: [1, 2]
     env:
-      WORLD_IMAGE_FINGERPRINT: ${{ needs.image.outputs.fingerprint }}
-      WORLD_CONN_SERVER_COMMIT: ${{ needs.build.outputs.conn_server_commit }}
-      WORLD_CONN_SERVER_SHA256: ${{ needs.build.outputs.conn_server_sha256 }}
+      # Outside the runner's own folders, which it empties before a job.
+      PROOF_OUT: /var/lib/orbit-proof/live-proofs
     steps:
+      # Only a machine of its own may run this. The settings come from its runner.
+      - name: Check the proof machine
+        run: |
+          systemd-detect-virt --vm
+          [[ "$ORBIT_PROOF_GOLDEN" == 1 && "$ORBIT_PROOF_PROJECT" == orbit-proofs && "$ORBIT_PROOF_POOL" == orbit-proofs ]]
       - *checkout
       - *bun
-      - name: Install NATS
-        working-directory: ${{ runner.temp }}
-        run: |
-          archive=nats-server-v2.15.2-linux-amd64
-          curl --fail --silent --show-error --location --retry 3 --max-time 90 -o "$archive.tar.gz" \
-            "https://github.com/nats-io/nats-server/releases/download/v2.15.2/$archive.tar.gz"
-          echo "67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff  $archive.tar.gz" | sha256sum --check
-          tar -xzf "$archive.tar.gz" "$archive/nats-server"
-          echo "ORBIT_TEST_NATS_SERVER=$PWD/$archive/nats-server" >> "$GITHUB_ENV"
-      - name: Reclaim unused hosted SDKs for the sparse nested pools
-        timeout-minutes: 4
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
-      - name: Install Incus with nested container support
-        timeout-minutes: *incus-install-minutes
-        run: |
-          # Reclaim the unused Android SDK on this disposable hosted runner.
-          sudo rm -rf /usr/local/lib/android/sdk
-          sudo apt-get -o Acquire::Languages=none update
-          # The control world also starts one virtual machine.
-          sudo apt-get install -y incus incus-client btrfs-progs uidmap qemu-system-x86 ovmf
-          sudo chmod 0666 /dev/kvm
-          sudo modprobe btrfs
-          sudo usermod -aG incus-admin "$USER"
-          for kind in uid gid; do
-            if ! grep -q '^root:' "/etc/sub$kind"; then
-              echo root:1000000:1000000000 | sudo tee -a "/etc/sub$kind" >/dev/null
-            fi
+      # Every world has a state file until it is gone. A cancelled run may have no time to remove its worlds, so this runs
+      # after it, and before the next one in case the machine went down.
+      - name: Remove the worlds an earlier run left
+        timeout-minutes: 10
+        run: &teardown |
+          failed=0
+          for state in "$PROOF_OUT"/*-world.json; do
+            # The cut-off run may still be removing the same world. Its state goes last, so without one the world is gone.
+            [[ ! -e $state ]] || bun proofs/world.ts down --state "$state" || [[ ! -e $state ]] || failed=1
           done
-          sudo systemctl restart incus
-          sg incus-admin -c 'incus admin init --minimal'
+          exit "$failed"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: candidates-${{ github.run_id }}-${{ github.run_attempt }}
@@ -203,38 +176,31 @@ jobs:
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
         run: |
-          echo "$DIGEST  $RUNNER_TEMP/candidates.tar" | sha256sum --check
-          mkdir "$WORLD_BIN"
-          tar -xpf "$RUNNER_TEMP/candidates.tar" -C "$WORLD_BIN"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/image
-      - name: Verify and import the shared image
-        timeout-minutes: 5
-        working-directory: ${{ runner.temp }}/image
-        shell: bash
-        run: |
-          sha256sum proof-base proof-base.root | diff -q SHA256SUMS -
-          sg incus-admin -c 'incus image import proof-base proof-base.root --alias proof-base'
-          actual=$(sg incus-admin -c 'incus query /1.0/images/aliases/proof-base' |
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["target"])')
-          if [[ "$actual" != "$WORLD_IMAGE_FINGERPRINT" ]]; then
-            echo "Imported Ubuntu image fingerprint mismatch" >&2
-            exit 1
-          fi
+          echo "$DIGEST  $RUNNER_TEMP/candidates.tar.zst" | sha256sum --check
+          mkdir "$RUNNER_TEMP/proof-bin"
+          tar --zstd -xpf "$RUNNER_TEMP/candidates.tar.zst" -C "$RUNNER_TEMP/proof-bin"
+          echo "WORLD_BIN=$RUNNER_TEMP/proof-bin" >> "$GITHUB_ENV"
       # Provisions, proves, binds each receipt to the running build and always tears down.
-      - name: Run the live proof
-        timeout-minutes: 120
+      - name: Run the live proofs
+        id: proof
+        timeout-minutes: 90
         env:
-          TOPOLOGY: ${{ matrix.topology }}
-        run: sg incus-admin -c "bun proofs/run.ts $TOPOLOGY --out $RUNNER_TEMP/proof"
+          SHARD: ${{ matrix.shard }}
+          RUST_LIVE: ${{ matrix.shard == 1 && '--rust-live' || '' }}
+        run: |
+          rm -rf "$PROOF_OUT"
+          bun proofs/run.ts --world all --shard "$SHARD/2" --world-slots 3 ${RUST_LIVE:+"$RUST_LIVE"} --out "$PROOF_OUT"
+      # GitHub also runs an `always()` step in a job that the machine's hook refused, so these ask for the proofs' own start.
+      - name: Remove the worlds an interrupted run left
+        if: &proved always() && steps.proof.outcome != '' && steps.proof.outcome != 'skipped'
+        timeout-minutes: 10
+        run: *teardown
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: *proved
         with:
-          name: ${{ matrix.topology }}-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          name: proof-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/proof/*-receipt.json
-            ${{ runner.temp }}/proof/*.log
-            ${{ runner.temp }}/proof/summary.json
+            ${{ env.PROOF_OUT }}/*-receipt.json
+            ${{ env.PROOF_OUT }}/*.log
+            ${{ env.PROOF_OUT }}/summary.json
           if-no-files-found: error

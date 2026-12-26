@@ -9,6 +9,7 @@ bun proofs/run.ts --world a                    # one world: a, b, c or a topolog
 bun proofs/run.ts --only vpn,node/converge     # proofs whose name contains one of these
 bun proofs/run.ts --shard 1/2                  # this machine's half, 2/2 on the other
 bun proofs/run.ts --world a --world-slots 2    # at most two worlds per topology at once
+bun proofs/run.ts --rust-live                  # only the Rust tests that need a real nats-server
 bun test ./proofs/offline/                     # the engine itself, no Incus (pull request CI runs this)
 python3 -m unittest discover -s proofs/offline # the Python fixtures' own checks (also in CI)
 ```
@@ -23,6 +24,10 @@ Filters combine: `--world a --only firewall --shard 1/1`. Shards are the same on
 
 `run.ts` builds the candidates for `HEAD` if needed, and this checkout's Conn Server only when a chosen proof runs an agent (`conn` in [run.ts](run.ts)). That build is kept until a file in `conn/` or `contracts/` changes. It then brings up its worlds side by side, runs the proofs of each with a reset between them, binds each receipt to the running build, and always tears down. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
 
+`--rust-live` runs the ignored `live_nats_` tests of the Hub's crates, four at a time. Alone it runs only them. With any filter it adds them beside the chosen worlds. `bun proofs/lib/live.ts` builds them once, with the number of tests each binary holds, and a binary passes only when that many ran and passed.
+
+With `WORLD_BIN` nothing is built. It names a folder with the candidates, `proof-build.json`, `proof-conn-server/` and `live/`, all of `HEAD`.
+
 Every receipt lists its `operations` in the order they were asked for: how long the Hub took to admit each (`admission_ms`) and to finish it (`terminal_ms`), both from the start of the request, and how many steps it reported about itself (`steps`, `null` when its kind reports none). One that the Hub started by itself, such as a rollout, was not asked for and stands under `automatic`, without an admission. The shared helper records them, so a proof does nothing for it.
 
 ## Slots
@@ -31,7 +36,7 @@ A topology with many proofs runs on several worlds at once. `control` and `app` 
 
 Slots number from `--slot`, 0 unless given, up to 9. Each slot has its own subnet, template, Btrfs pool and guests, so nothing is shared between worlds but the host. The bridge claims the slot: a second run that wants the same one stops before it touches anything. So a run beside another needs a base above the other's last slot, for example `--slot 5`.
 
-A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. On 16 cores a warm run of `app` takes about nine minutes on its four slots: 40 seconds to bring them up, then 1,670 seconds of proofs, of which `ai-router/provider-rollout` alone takes 350. That one follows the Hub's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
+A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. On 16 cores a warm run of `app` takes about ten minutes on its four slots: 40 seconds to bring them up, then 1,990 seconds of proofs, of which `ai-router/provider-rollout` alone takes 350. That one follows the Hub's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
 
 The world takes its `nats-server` from `ORBIT_TEST_NATS_SERVER`, else from `/opt/orbit-runtime/bin`, else from `PATH`, and refuses any other release than the one Orbit pins.
 
@@ -55,6 +60,42 @@ incus project create orbit-proofs -c features.images=true -c features.profiles=t
 ```
 
 Nothing in this pool outlives a host crash usefully, so `sync=disabled` is safe there and removes most of the package installer's waiting. Never set it on a pool that holds anything else. The Btrfs pools below are mounted without write barriers for the same reason. After a host crash, delete the golden templates and pools of this project instead of trusting them.
+
+## The proof machine
+
+A proof run controls Incus, and whoever does is root on that host. A run also starts and stops hundreds of guests, and one Incus crash or storage stall reaches every project beside it. So a host that does other work runs its proofs in a virtual machine with its own Incus:
+
+```sh
+proofs/host/setup-vm.sh vm       # make it, about ten minutes
+proofs/host/setup-vm.sh runner   # move the host's registered GitHub runner into it
+```
+
+The host has project, pool and network ACL `orbit-proof-vm`, and bridge `orbitproof0`. The ACL lets the machine reach the internet but no private address. Its disk is a file on the host's ext4 or xfs, never a volume of a ZFS pool that others use. Neither it nor the pool inside waits for a flush, because nothing in it needs to outlive a crash: after one, make it again.
+
+Inside, user `orbit-proof` may use Incus and has no sudo. The proofs have project and pool `orbit-proofs`. `/etc/orbit-proof/runner.env` holds the settings, for the runner and for a run by hand.
+
+The default size is Beast's, a host with 16 threads and 128 GB. Set `CPUS`, `MEMORY`, `DISK`, `POOL` or `SUBNET` for another host.
+
+| | Beast |
+| --- | --- |
+| Machine | 12 CPUs, 24 GiB, 24 GiB swap, 384 GiB disk |
+| One shard, warm, `--world-slots 3` | 14 to 16 minutes |
+| Least memory free during it | 15.8 GiB |
+
+Keep `--world-slots 3` at this size. With four, eight worlds start at once and some proofs run into their time limits. The swap is needed too: a world freezes a sleeping Instance and swaps it out. The disk is that large because the templates take 120 GiB, and a run that bakes new ones keeps the old until then. With 256 GiB it filled up.
+
+### Pull requests
+
+[proofs-spike.yml](../.github/workflows/proofs-spike.yml) builds everything once on a GitHub machine, then runs one shard on each proof machine, the Rust tests beside the first. It stays off until the repository variable `ORBIT_PROOF_CI_ENABLED` is `true`.
+
+Only `nckrtl` and `orbit-nckrtl[bot]` can start it, from a branch of this repository. Two checks say so, both by account number:
+
+1. The workflow's own condition, on every job.
+2. The runner's hook, [job-started-hook.py](host/job-started-hook.py). A pull request can change the workflow but not this file, so it is the one that protects the machine.
+
+The runner takes only a `.sh` file as its hook, hence [job-started-hook.sh](host/job-started-hook.sh). GitHub still runs the `always()` steps of a job whose hook failed, so for a refused job that file also kills the runner's worker. For an accepted one it runs the runner's earlier hook, if there was one.
+
+`setup-vm.sh runner` stops the host's service for good, keeps a copy in `/var/lib/orbit-proof/actions-runner.host-backup` that only root can read, and starts the same registration in the machine, after Incus. Never start both. A run by hand beside a job needs its own `--slot`, 3 or higher.
 
 ## Commands in guests
 
@@ -89,9 +130,9 @@ Its Nodes enroll by their bridge address, so none has a WireGuard interface. The
 
 | Proof | What it proves | Warm |
 | --- | --- | --- |
-| [instance/deploy](instance/deploy.test.ts) | production releases that serve only once verified, through failures of readiness and activation | 263 s |
-| [instance/development](instance/development.test.ts) | development Instances: built from Git, copied, set up, renamed and removed without touching each other | 75 s |
-| [instance/runtime](instance/runtime.test.ts) | real frameworks in an Instance, its environment, its mail, and sleep until a visit | 97 s |
+| [instance/deploy](instance/deploy.test.ts) | production releases that serve only once verified, through failures of capacity, readiness, activation, switch and public check | 450 s |
+| [instance/development](instance/development.test.ts) | development Instances: built from Git, copied, set up, renamed, moved as a seed and removed without touching each other | 185 s |
+| [instance/runtime](instance/runtime.test.ts) | real frameworks in an Instance, a repaired PHP bridge, its environment, its mail, and sleep until a visit | 125 s |
 | [database/lifecycle](database/lifecycle.test.ts) | database servers, databases, logins and test pools on real engines | 78 s |
 | [database/transfer](database/transfer.test.ts) | a populated server that moves with its Instance, or stays where it was | 85 s |
 | [process/attachments](process/attachments.test.ts) | a Project's Processes, the Node services an Instance names, and the only destinations it may reach | 145 s |

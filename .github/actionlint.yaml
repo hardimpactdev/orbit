@@ -3,6 +3,7 @@
 # orbit-nick, orbit-studio, and orbit-mini-vm (the routed macOS CI/build/release jobs) are
 # dedicated repo-level self-hosted runner labels, allowed only via each job's exact reviewed
 # routing expression (never treated as GitHub-hosted).
+# orbit-proof is the live proofs' runner, one machine of its own on each host (proofs/host/).
 # The runner policy rules live in tools/ci-plan/test_workflows.py and
 # conn/apps/server/tools/release/{release-lib.mjs,workflows.test.mjs}.
 self-hosted-runner:
@@ -12,3 +13,4 @@ self-hosted-runner:
     - orbit-nick
     - orbit-studio
     - orbit-mini-vm
+    - orbit-proof
