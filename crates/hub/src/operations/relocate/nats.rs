@@ -843,7 +843,7 @@ impl Host for System {
             let mut command = tokio::process::Command::new("systemctl");
             command.args(["--no-ask-password", "restart", "--no-block", unit]);
             match command.output().await {
-                Ok(out) if out.status.success() => {
+                Ok(out) if restart_ordered(out.status) => {
                     tracing::info!("the broker moved; the Hub restarts to dial it");
                     // systemd stops this process; nothing here runs on.
                     futures::future::pending::<()>().await;
@@ -858,6 +858,13 @@ impl Host for System {
             }
         })
     }
+}
+
+/// `systemctl` runs in the unit it restarts, so systemd may stop it, like this Hub, before it reports the order as taken.
+fn restart_ordered(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+    let stopped = tokio::signal::unix::SignalKind::terminate().as_raw_value();
+    status.success() || status.signal() == Some(stopped)
 }
 
 #[cfg(not(test))]

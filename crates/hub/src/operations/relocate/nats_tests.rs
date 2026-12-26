@@ -778,3 +778,15 @@ async fn the_hub_role_is_found_under_either_name_once_per_node(app: laravel::App
         [("newer".to_owned(), "hub"), ("older".to_owned(), "gateway")]
     );
 }
+
+/// systemd stops the `systemctl` that ordered this Hub's restart together with the Hub. Only that is no failure.
+#[test]
+fn a_restart_order_that_systemd_cuts_off_was_taken() {
+    use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
+    let ordered = |raw| super::restart_ordered(ExitStatus::from_raw(raw));
+    assert!(ordered(0));
+    assert!(ordered(15));
+    // It exited with 1, or was killed for another reason.
+    assert!(!ordered(1 << 8));
+    assert!(!ordered(9));
+}
