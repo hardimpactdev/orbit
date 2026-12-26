@@ -605,8 +605,13 @@ fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
     let (_dir, file) = state();
     let before = published("127.0.0.1");
     file.apply(before.clone()).unwrap();
+    // The restart below serves on the same sockets: a concurrent fork can retain a copy until exec, so closing and
+    // rebinding would race.
+    let (udp, tcp) = stand_in::bind(SocketAddr::new(before.listen, 0)).unwrap();
+    let restart = (udp.try_clone().unwrap(), tcp.try_clone().unwrap());
     // A service that serves the zone it started with and never reloads its zone file.
     let mut service = Loopback {
+        reserved: Some((udp, tcp)),
         stale: Some(before.zone.clone()),
         ..Loopback::new(&file)
     };
@@ -629,6 +634,7 @@ fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
 
     // The same zone verifies once the service serves what was saved.
     service.stale = None;
+    service.reserved = Some(restart);
     service.start().unwrap();
     let out = publish(&mut service, &file, next.clone()).unwrap();
     assert_eq!(out["served_by"], "orbit-dns");

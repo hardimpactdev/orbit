@@ -67,6 +67,8 @@ struct State {
     generation: u64,
     /// Separate from node-state notifications so a relay never consumes the observer's wakeup.
     ready: HashMap<u64, watch::Sender<Option<Ipv4Addr>>>,
+    /// The running guest's address, whatever Remote Control's readiness.
+    running: HashMap<u64, watch::Sender<Option<Ipv4Addr>>>,
     listeners: HashMap<u64, AbortHandle>,
 }
 
@@ -123,6 +125,17 @@ impl Links {
         self.shared
             .lock()
             .ready
+            .entry(instance)
+            .or_default()
+            .subscribe()
+    }
+
+    /// The current link's address, which a change of Remote Control's readiness leaves alone. As with
+    /// [`Links::ready_address`], every replaced link marks it changed.
+    pub(super) fn running_address(&self, instance: u64) -> watch::Receiver<Option<Ipv4Addr>> {
+        self.shared
+            .lock()
+            .running
             .entry(instance)
             .or_default()
             .subscribe()
@@ -192,6 +205,9 @@ impl Links {
             }
             if let Some(ready) = state.ready.remove(&instance) {
                 ready.send_replace(None);
+            }
+            if let Some(running) = state.running.remove(&instance) {
+                running.send_replace(None);
             }
             state.observations.remove(&instance).is_some()
         };
@@ -283,6 +299,12 @@ impl Shared {
             .entry(instance)
             .or_default()
             .send_replace(observed.ip.filter(|_| ready));
+        let address = observed.ip.filter(|_| observed.running);
+        state
+            .running
+            .entry(instance)
+            .or_default()
+            .send_if_modified(|current| std::mem::replace(current, address) != address);
         state.observations.insert(instance, observed);
         true
     }
@@ -573,6 +595,28 @@ mod tests {
         links.shared.status(7, second, Some(GUEST_IP), false);
         assert_eq!(*address.borrow_and_update(), None);
         links.shared.status(7, second, Some(GUEST_IP), true);
+        links.shared.closed(7, second);
+        assert_eq!(*address.borrow_and_update(), None);
+    }
+
+    #[test]
+    fn udp_relay_running_address_ignores_remote_control_readiness() {
+        let links = Links::unused();
+        let mut address = links.running_address(7);
+        let (first, _) = links.shared.open(7);
+        links.shared.status(7, first, Some(GUEST_IP), false);
+        assert_eq!(*address.borrow_and_update(), Some(GUEST_IP));
+        for ready in [true, false] {
+            links.shared.status(7, first, Some(GUEST_IP), ready);
+            assert!(!address.has_changed().unwrap(), "ready: {ready}");
+        }
+        let (second, _) = links.shared.open(7);
+        links.shared.status(7, second, Some(GUEST_IP), false);
+        assert!(
+            address.has_changed().unwrap(),
+            "replacement invalidates the first binding"
+        );
+        assert_eq!(*address.borrow_and_update(), Some(GUEST_IP));
         links.shared.closed(7, second);
         assert_eq!(*address.borrow_and_update(), None);
     }

@@ -9,7 +9,8 @@
 //!    Hub's public key (`~/.orbit/remote-control/hub.pub`) and the Instance's id (`~/.orbit/remote-control/instance.json`).
 //! 3. `model`: `~/.config/orbit/model.env`, `~/.codex/config.toml` and, when the order names the Instance's
 //!    Project, the Instance facts `~/.config/orbit/instance` land in the guest; `model.env` then names that file's
-//!    absolute path in `ORBIT_INSTANCE_FILE`.
+//!    absolute path in `ORBIT_INSTANCE_FILE`. `model.env` also opens Conn Server's QUIC listener to the host bridge
+//!    (`CONN_QUIC_HOST`, `CONN_QUIC_ALLOW_PEER`).
 //! 4. `conn_bundle`: match the clone's user bundle to the host's released Conn Server, copying only on a hash
 //!    mismatch. Then restart Conn Server on an empty state folder with the model environment and its own id.
 //! 5. `checkout`: join the host bundle preparation started after `network`, then check out the base branch in
@@ -750,6 +751,16 @@ fn proxy_environment() -> String {
     )
 }
 
+/// The guest's Conn Server takes QUIC on its shared-network address, and from the host bridge alone: the private
+/// route's UDP relay ([`super::route`]) sends from there.
+fn conn_quic_environment() -> String {
+    format!(
+        "CONN_QUIC_HOST={}\nCONN_QUIC_ALLOW_PEER={}\n",
+        std::net::Ipv4Addr::UNSPECIFIED,
+        super::BRIDGE
+    )
+}
+
 /// Only host-validated paths, modes and byte counts enter argv. Read the concatenated bytes from
 /// the unlinked file, replacing each destination without writing through a symlink or hard link.
 /// Exit 70 identifies a home file failure, 71 a model file failure.
@@ -844,6 +855,7 @@ fn install_guest_files(
         ""
     };
     let proxy = proxy_environment();
+    let model_env = Zeroizing::new(format!("{}{}", *model.env, conn_quic_environment()));
     let mut command = Vec::from(
         [
             "/bin/sh",
@@ -867,7 +879,7 @@ fn install_guest_files(
     let mut payload = Zeroizing::new(Vec::with_capacity(
         bytes
             + proxy.len()
-            + model.env.len()
+            + model_env.len()
             + model.codex_config.len()
             + instance_file.as_ref().map_or(0, String::len),
     ));
@@ -889,7 +901,7 @@ fn install_guest_files(
             append(GUEST_INSTANCE_FILE, "0644", content);
         }
         append(".zshenv", "0600", &proxy);
-        append(GUEST_MODEL_ENV, "0600", &model.env);
+        append(GUEST_MODEL_ENV, "0600", &model_env);
         append(".codex/config.toml", "0644", &model.codex_config);
     } else if !has_home {
         return Ok(());
@@ -2348,7 +2360,10 @@ mod tests {
             (".orbit/notes", content, 0o600),
             (
                 ".config/orbit/model.env",
-                &format!("ROUTER_TOKEN=placeholder-7\n{}", proxy_environment()),
+                &format!(
+                    "ROUTER_TOKEN=placeholder-7\n{QUIC_LINES}{}",
+                    proxy_environment()
+                ),
                 0o600,
             ),
             (".codex/config.toml", "model_provider = \"orbit\"\n", 0o644),
@@ -2458,6 +2473,9 @@ mod tests {
 
     const SERVICES_LINE: &str = "ORBIT_SERVICES_URL=http://192.168.64.1:8319\n";
 
+    /// Conn Server's QUIC listener, open to the host bridge alone.
+    const QUIC_LINES: &str = "CONN_QUIC_HOST=0.0.0.0\nCONN_QUIC_ALLOW_PEER=192.168.64.1\n";
+
     /// The production model environment's tail: the placeholder and the Orbit-services door.
     fn model_with_services(id: u64, _: Option<&str>) -> Result<ModelFiles, String> {
         Ok(ModelFiles {
@@ -2545,6 +2563,26 @@ mod tests {
     }
 
     #[test]
+    fn guest_model_env_opens_conn_quic_to_the_bridge_and_keeps_the_other_entries() {
+        let (home, _, out) = run_in_home(&facts_order(json!({})));
+        out.unwrap();
+        let env = read(&home, GUEST_MODEL_ENV);
+        let count = |entry: &str| env.lines().filter(|line| *line == entry).count();
+        for entry in [
+            "CONN_QUIC_HOST=0.0.0.0",
+            "CONN_QUIC_ALLOW_PEER=192.168.64.1",
+            "ROUTER_TOKEN=placeholder-7",
+            SERVICES_LINE.trim_end(),
+            "HTTP_PROXY=http://192.168.64.1:3128",
+        ] {
+            assert_eq!(count(entry), 1, "{entry}");
+        }
+        assert!(env.contains("\nORBIT_INSTANCE_FILE=/"));
+        // Conn Server alone reads them.
+        assert!(!read(&home, ".zshenv").contains("CONN_QUIC"));
+    }
+
+    #[test]
     fn mac_internet_door_no_proxy_lists_bridge_and_private_tlds() {
         let env = proxy_environment();
         let bypass = "localhost,127.0.0.1,::1,192.168.64.1,.orbit,.test,.prod";
@@ -2588,7 +2626,7 @@ mod tests {
         assert_eq!(
             read(&home, ".config/orbit/model.env"),
             format!(
-                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
+                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{QUIC_LINES}{}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
                 proxy_environment(),
                 canonical.display()
             )
@@ -2651,7 +2689,7 @@ mod tests {
             assert_eq!(
                 env,
                 format!(
-                    "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{}",
+                    "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{QUIC_LINES}{}",
                     proxy_environment()
                 ),
                 "{conn}"
