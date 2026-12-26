@@ -800,3 +800,7 @@ async fn refresh(
 #[cfg(test)]
 #[path = "pull_requests_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "pull_requests_route_tests.rs"]
+mod route_tests;

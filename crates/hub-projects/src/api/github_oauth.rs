@@ -591,3 +591,7 @@ mod tests {
         assert_eq!(operation_count().await, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "github_oauth_tests.rs"]
+mod route_tests;
