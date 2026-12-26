@@ -7,8 +7,11 @@
 //! Rolling back the Hub does not revert this file: newer broker configs are a superset that the
 //! older Hub accepts. `orbit-hub hub-rename` applies it too, as the Hub's NATS user rotates.
 //!
-//! `nats-server` refuses to reload a config whose auth callout lets in other users, and then takes nothing of it. Such
-//! a change restarts the broker instead; every other one reloads it.
+//! The broker's main config is the host's own, except for one setting: without a `max_file_store` the broker has no room
+//! to reserve every node's object buckets ([`orbit_proto::nats::MAX_FILE`]), so it is added when missing.
+//!
+//! `nats-server` refuses to reload a config whose auth callout lets in other users or that sets `max_file_store`, and
+//! then takes nothing of it. Such a change restarts the broker instead; every other one reloads it.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -227,7 +230,10 @@ pub(super) async fn apply(
         }
     };
     let auth_changed = live.as_deref() != Some(rendered.auth.as_slice());
-    if !auth_changed && !rendered.pem_changed {
+    let main = fs::read_to_string(main_config)
+        .with_context(|| format!("read {}", main_config.display()))?;
+    let limited = with_store_limit(&main).with_context(|| main_config.display().to_string())?;
+    if !auth_changed && !rendered.pem_changed && limited.is_none() {
         return Ok(Outcome::Unchanged);
     }
 
@@ -236,20 +242,36 @@ pub(super) async fn apply(
         .prefix("orbit-nats-check-")
         .tempdir()
         .context("create temporary NATS validation directory")?;
-    let staged_main =
-        stage_validation_config(main_config, auth_include, &rendered.auth, check_dir.path())?;
+    let staged_main = stage_validation_config(
+        main_config,
+        limited.as_deref().unwrap_or(&main),
+        auth_include,
+        &rendered.auth,
+        check_dir.path(),
+    )?;
     host.validate(&staged_main)
         .await
         .context("validate candidate NATS broker config")?;
     drop(check_dir);
 
     if auth_changed {
-        write_auth_config(auth_config, &rendered.auth)?;
+        write_config(auth_config, &rendered.auth)?;
     }
-    if let Some(live) = live.filter(|live| callout_users(live) != callout_users(&rendered.auth)) {
+    if let Some(limited) = &limited {
+        write_config(main_config, limited.as_bytes())?;
+    }
+    let other_users = live
+        .as_ref()
+        .is_some_and(|live| callout_users(live) != callout_users(&rendered.auth));
+    if other_users || limited.is_some() {
         if let Err(err) = host.restart().await {
             // The whole fleet needs a broker: the one that ran comes back.
-            write_auth_config(auth_config, &live)?;
+            if let Some(live) = &live {
+                write_config(auth_config, live)?;
+            }
+            if limited.is_some() {
+                write_config(main_config, main.as_bytes())?;
+            }
             host.restart()
                 .await
                 .context("restart the Hub's NATS broker on its previous config")?;
@@ -269,8 +291,42 @@ fn callout_users(auth: &[u8]) -> std::collections::BTreeSet<String> {
     orbit_broker_inspect::callout_users(&String::from_utf8_lossy(auth))
 }
 
-fn write_auth_config(auth_config: &Path, candidate: &[u8]) -> Result<()> {
-    let existing = fs::metadata(auth_config).ok();
+/// The broker's main config `text` with `max_file_store` in its `jetstream` block, or `None` when it already has it.
+/// Another value is the host's own choice, which this never overwrites, but the broker would not start on a lower one.
+fn with_store_limit(text: &str) -> Result<Option<String>> {
+    use orbit_proto::nats::MAX_FILE;
+
+    if let Some(set) = orbit_broker_inspect::value_of(text, "max_file_store") {
+        ensure!(
+            set == MAX_FILE,
+            "max_file_store is {set}; set it to {MAX_FILE} or remove it, and deploy again"
+        );
+        return Ok(None);
+    }
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let opens = strip_comment(line)
+            .strip_prefix("jetstream")
+            .is_some_and(|rest| {
+                rest.trim_start()
+                    .trim_start_matches([':', '='])
+                    .trim_start()
+                    .starts_with('{')
+            });
+        if opens && let Some(brace) = line.find('{') {
+            let (head, rest) = text.split_at(at + brace + 1);
+            let rest = rest.strip_prefix('\n').unwrap_or(rest);
+            return Ok(Some(format!(
+                "{head}\n  max_file_store: {MAX_FILE}\n{rest}"
+            )));
+        }
+        at += line.len();
+    }
+    anyhow::bail!("no `jetstream {{` block to set max_file_store: {MAX_FILE} in")
+}
+
+fn write_config(path: &Path, candidate: &[u8]) -> Result<()> {
+    let existing = fs::metadata(path).ok();
     let mode = existing
         .as_ref()
         .map_or(DEFAULT_AUTH_MODE, |meta| meta.mode() & 0o7777);
@@ -279,8 +335,8 @@ fn write_auth_config(auth_config: &Path, candidate: &[u8]) -> Result<()> {
         publish = publish.owner(meta.uid(), meta.gid());
     }
     publish
-        .write(auth_config, candidate)
-        .with_context(|| format!("write {}", auth_config.display()))?;
+        .write(path, candidate)
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -289,12 +345,11 @@ fn write_auth_config(auth_config: &Path, candidate: &[u8]) -> Result<()> {
 /// config file's directory, so the candidate lives beside the temp `nats.conf`.
 fn stage_validation_config(
     main_config: &Path,
+    main_text: &str,
     auth_include: &str,
     candidate: &[u8],
     temp_dir: &Path,
 ) -> Result<PathBuf> {
-    let main_text = fs::read_to_string(main_config)
-        .with_context(|| format!("read {}", main_config.display()))?;
     let main_dir = main_config
         .parent()
         .context("NATS config path has no parent directory")?;
@@ -692,7 +747,7 @@ mod tests {
         let auth_path = dir.join("nats-auth.conf");
         fs::write(
             &main,
-            "server_name: hub\nlisten: 10.0.0.1:4222\njetstream { store_dir: \"/var/lib/nats\" }\ninclude nats-auth.conf\n",
+            "server_name: hub\nlisten: 10.0.0.1:4222\njetstream { store_dir: \"/var/lib/nats\", max_file_store: 4T }\ninclude nats-auth.conf\n",
         )
         .unwrap();
         fs::write(&auth_path, auth).unwrap();
@@ -846,6 +901,58 @@ mod tests {
             let owner = BrokerOwner::Hub;
             let keys = keys.authorization_in(Phase::Admitted);
             assert!(HubIdentity { owner, keys }.admitted_by(&next));
+        }
+    }
+
+    /// A broker's own config without a storage limit gets it and restarts, once; a failed restart restores both files.
+    #[tokio::test]
+    async fn a_main_config_without_a_store_limit_gets_it_and_restarts_the_broker_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = ("ping_max: 3\n", "ping_max: 2\n");
+        let (main, auth) = setup_files(dir.path(), old);
+        let unlimited = "listen: 10.0.0.1:4222\n# jetstream {\njetstream {\n  store_dir: \"/var/lib/nats\"\n}\ninclude nats-auth.conf\n";
+        fs::write(&main, unlimited).unwrap();
+        fs::set_permissions(&main, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let mut host = FakeBroker::new(new);
+        host.restart_error = Some("the unit failed".into());
+        apply(&main, &auth, "nats-auth.conf", &mut host)
+            .await
+            .unwrap_err();
+        assert_eq!(host.events, ["render", "validate", "restart", "restart"]);
+        assert_eq!(fs::read_to_string(&main).unwrap(), unlimited);
+        assert_eq!(fs::read_to_string(&auth).unwrap(), old);
+
+        let mut host = FakeBroker::new(new);
+        apply(&main, &auth, "nats-auth.conf", &mut host)
+            .await
+            .unwrap();
+        assert_eq!(host.events, ["render", "validate", "restart"]);
+        let limited = "listen: 10.0.0.1:4222\n# jetstream {\njetstream {\n  max_file_store: 4T\n  store_dir: \"/var/lib/nats\"\n}\ninclude nats-auth.conf\n";
+        assert_eq!(fs::read_to_string(&main).unwrap(), limited);
+        assert_eq!(fs::metadata(&main).unwrap().mode() & 0o777, 0o640);
+        assert!(host.validated_main.unwrap().contains("max_file_store: 4T"));
+
+        let mut host = FakeBroker::new(new);
+        let outcome = apply(&main, &auth, "nats-auth.conf", &mut host).await;
+        assert_eq!(outcome.unwrap(), Outcome::Unchanged);
+        assert_eq!(host.events, ["render"]);
+    }
+
+    #[test]
+    fn the_store_limit_goes_into_any_jetstream_block_but_never_over_another_value() {
+        assert_eq!(
+            with_store_limit("jetstream: { store_dir: \"/js\" }\n")
+                .unwrap()
+                .unwrap(),
+            "jetstream: {\n  max_file_store: 4T\n store_dir: \"/js\" }\n"
+        );
+        for (text, why) in [
+            ("jetstream { max_file_store: 200G }\n", "is 200G"),
+            ("jetstream: enabled\n", "no `jetstream {` block"),
+        ] {
+            let error = with_store_limit(text).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
         }
     }
 

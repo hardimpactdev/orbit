@@ -35,12 +35,18 @@ pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.ORBIT.*";
 /// Where the managed broker keeps its JetStream store.
 pub const STORE_DIR: &str = "/var/lib/nats";
 
-/// The most the [`ACCOUNT`]'s streams may store on disk together (40 GB), so a runaway upload stops there.
+/// The most the [`ACCOUNT`]'s streams may reserve or store on disk together (4 TB).
+///
+/// JetStream reserves a stream's `max_bytes` when the stream is made, and refuses a stream whose reservation no longer
+/// fits. Every node has two object buckets of 20 GiB, so this is what 92 nodes and the seed archives need, more than a
+/// broker's disk: each bucket's own `max_bytes` is what stops a runaway upload.
 ///
 /// It sits on the account, not in the top-level `jetstream` block: the authorization is also included by brokers whose
 /// own config names the store, and `nats-server` lets a second top-level block silently replace the first, store
-/// directory included. JetStream reserves a stream's `max_bytes` from this cap when the stream is made.
-pub const MAX_FILE: &str = "40G";
+/// directory included. The server reserves too, by default from three quarters of the free disk, so that top-level block
+/// sets `max_file_store` to the same value. A running broker takes that one only on a restart, and none starts when it
+/// is below the account's.
+pub const MAX_FILE: &str = "4T";
 
 /// The most the [`ACCOUNT`]'s memory-backed streams may hold together (512 MB).
 pub const MAX_MEM: &str = "512M";
@@ -168,7 +174,9 @@ impl BrokerConfig {
     pub fn render(&self, pem_path: &str) -> String {
         let listen = quote(&self.listen.to_string());
         let store_dir = quote(&self.store_dir);
-        let head = format!("listen: {listen}\njetstream {{\n  store_dir: {store_dir}\n}}\n");
+        let head = format!(
+            "listen: {listen}\njetstream {{\n  store_dir: {store_dir}\n  max_file_store: {MAX_FILE}\n}}\n"
+        );
         let body = match &self.websocket {
             Some(ws) => with_websocket(&self.authorization, &ws.listen.to_string(), pem_path),
             None => authorization(&self.authorization),
@@ -328,7 +336,7 @@ mod tests {
     fn renders_a_whole_broker_config_without_key_material() {
         let plain = config(false).render("/etc/nats/ws.pem");
         assert!(plain.starts_with(
-            "listen: \"10.44.0.9:4222\"\njetstream {\n  store_dir: \"/var/lib/nats\"\n}\n# Orbit NATS"
+            "listen: \"10.44.0.9:4222\"\njetstream {\n  store_dir: \"/var/lib/nats\"\n  max_file_store: 4T\n}\n# Orbit NATS"
         ));
         assert!(!plain.contains("websocket"));
         let wss = config(true).render("/etc/nats/ws.pem");
@@ -345,7 +353,7 @@ mod tests {
                 .filter(|line| line.starts_with("jetstream"))
                 .count()
         };
-        let cap = "ORBIT { jetstream: { max_file: 40G, max_mem: 512M }, users: [";
+        let cap = "ORBIT { jetstream: { max_file: 4T, max_mem: 512M }, users: [";
         // What a broker includes beside its own `jetstream { store_dir }`.
         for included in [
             authorization(&keys()),
@@ -359,6 +367,19 @@ mod tests {
             let whole = config(websocket).render("/etc/nats/ws.pem");
             assert_eq!(whole.matches(cap).count(), 1, "{whole}");
             assert_eq!(top_level(&whole), 1, "{whole}");
+        }
+    }
+
+    /// The inner fleets' brokers run on a config their scripts write, beside the authorization the Hub renders.
+    #[test]
+    fn inner_fleet_brokers_set_the_same_store_limit() {
+        let limit = format!("max_file_store: {MAX_FILE}");
+        for script in [
+            include_str!("../../../dev/fanout/inner-setup.sh"),
+            include_str!("../../../dev/fanout/fanout-common.sh"),
+            include_str!("../../../dev/fanout/orbit-runtime-refresh"),
+        ] {
+            assert!(script.contains(&limit));
         }
     }
 

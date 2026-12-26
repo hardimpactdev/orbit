@@ -131,7 +131,13 @@ incus exec gateway -- sh -eu -c '
       auth_changed=1
     fi
 
-    if [ "$auth_changed" = 1 ] || [ "$pem_changed" = 1 ]; then
+    # The object buckets reserve more than the default storage limit, a share of the small inner disk.
+    limit_re="s/^(jetstream[[:space:]]*\{)[[:space:]]*\$/\1\n  max_file_store: 4T/"
+    limit_missing=0
+    grep -q max_file_store "$nats_conf" || limit_missing=1
+    [ "$limit_missing" = 1 ] || limit_re=
+
+    if [ "$auth_changed" = 1 ] || [ "$pem_changed" = 1 ] || [ "$limit_missing" = 1 ]; then
       nats_dir=$(dirname "$nats_conf")
       conf_base=$(basename "$nats_conf")
       auth_base=$(basename "$nats_auth")
@@ -140,7 +146,7 @@ incus exec gateway -- sh -eu -c '
         base=$(basename "$sibling")
         [ "$base" = "$conf_base" ] || [ "$base" = "$auth_base" ] || ln -s "$sibling" "$work/$base"
       done
-      sed -E "s|^([[:space:]]*include[[:space:]]+)[\"$sq]?(.*/)?nats-auth\\.conf[\"$sq]?([[:space:]]*;?[[:space:]]*)\$|\\1\"nats-auth.conf\"\\3|" \
+      sed -E -e "$limit_re" -e "s|^([[:space:]]*include[[:space:]]+)[\"$sq]?(.*/)?nats-auth\\.conf[\"$sq]?([[:space:]]*;?[[:space:]]*)\$|\\1\"nats-auth.conf\"\\3|" \
         "$nats_conf" > "$work/nats.conf"
       if ! err=$("$nats_bin" -t -c "$work/nats.conf" 2>&1); then
         printf "%s\n" "$err" >&2
@@ -163,6 +169,7 @@ incus exec gateway -- sh -eu -c '
         mv -f "$staged" "$nats_auth"
         staged=
       fi
+      [ "$limit_missing" = 0 ] || sed -i -E "$limit_re" "$nats_conf"
       nats_changed=1
     fi
   fi

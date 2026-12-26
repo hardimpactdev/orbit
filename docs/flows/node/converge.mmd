@@ -129,7 +129,7 @@ sequenceDiagram
       Note over GW: Converge each broker host alone<br/>after every other node
       %%> What it does:
       %%> - a node whose plan includes `nats` reloads or restarts the broker the other nodes' orders travel through, so it starts only after every other node finished, one broker host at a time, keeping the agent canary hold
-      %%> - a running broker restarts only when the Hub's own NATS users it admits change, which it cannot reload; every other change reloads it
+      %%> - a running broker restarts only when the Hub's own NATS users it admits or its JetStream storage limit change, which it cannot reload; every other change reloads it
       %%> - a broker host whose `nats` role is in sync gets no `nats` work, no broker config and no reload
     end
     opt the batch includes the serving host

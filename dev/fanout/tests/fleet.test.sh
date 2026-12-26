@@ -1086,6 +1086,7 @@ cat >"$tmp/etc/nats/nats.conf" <<'CONF'
 listen: 0.0.0.0:4222
 jetstream {
   store_dir: "/var/lib/nats"
+  max_file_store: 4T
 }
 include nats-auth.conf
 CONF
@@ -1103,6 +1104,7 @@ if [ "${1:-}" = "-t" ] && [ "${2:-}" = "-c" ]; then
   [ -f "$dir/nats-auth.conf" ] || { echo "missing candidate auth" >&2; exit 1; }
   echo "validate" >>"$RT_TEST/events"
   cp "$dir/nats-auth.conf" "$RT_TEST/validated-auth"
+  cp "$cfg" "$RT_TEST/validated-main"
   cp "$RT_TEST/../etc/nats/nats-auth.conf" "$RT_TEST/live-during-validate"
   if grep -q "INVALID_CONFIG" "$dir/nats-auth.conf"; then
     echo "syntax error in candidate" >&2
@@ -1172,6 +1174,15 @@ TEST_COMMIT="$RANDOM" RENEW_PEM=1 bash "$tmp/refresh"
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$pem_ino" ]
 diff -u <(printf 'nats-server\n') "$RT_TEST/restarts"
 diff -u <(printf 'validate\nrestart nats-server\n') "$RT_TEST/events"
+
+# 3b. A nats.conf without the storage limit gets it, validated first, and nats-server restarts once.
+cp "$tmp/etc/nats/nats.conf" "$tmp/limited.conf"
+sed -i '/max_file_store/d' "$tmp/etc/nats/nats.conf"
+refresh $'nats-server\n'
+grep -qx '  max_file_store: 4T' "$RT_TEST/validated-main"
+[ "$(grep -cx '  max_file_store: 4T' "$tmp/etc/nats/nats.conf")" = 1 ]
+diff -u <(sort "$tmp/limited.conf") <(sort "$tmp/etc/nats/nats.conf")
+refresh ''
 
 # 4. Validation failure: fails clearly, leaves live file untouched, restarts neither unit.
 good_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")

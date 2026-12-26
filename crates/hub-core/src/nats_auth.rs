@@ -1075,10 +1075,11 @@ pub mod tests {
             std::fs::write(
                 &conf,
                 format!(
-                    "listen: \"127.0.0.1:-1\"\nwebsocket {{ listen: \"{ws_addr}\", no_tls: true }}\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {} }}\n{}",
+                    "listen: \"127.0.0.1:-1\"\nwebsocket {{ listen: \"{ws_addr}\", no_tls: true }}\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {}, max_file_store: {} }}\n{}",
                     quoted(&ports),
                     quoted(&log),
                     quoted(&dir.path().join("js")),
+                    orbit_proto::nats::MAX_FILE,
                     authorization
                 ),
             )
@@ -1136,10 +1137,11 @@ pub mod tests {
             std::fs::write(
                 &self.conf,
                 format!(
-                    "listen: \"{listen}\"\nwebsocket {{ listen: \"{ws_listen}\", no_tls: true }}\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {} }}\n{}",
+                    "listen: \"{listen}\"\nwebsocket {{ listen: \"{ws_listen}\", no_tls: true }}\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {}, max_file_store: {} }}\n{}",
                     quoted(&self.ports),
                     quoted(&self.log),
                     quoted(&self._dir.path().join("js")),
+                    orbit_proto::nats::MAX_FILE,
                     authorization
                 ),
             )

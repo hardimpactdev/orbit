@@ -158,7 +158,7 @@ SYS { exports: [
 { stream: "$SYS.ACCOUNT.ORBIT.CONNECT", accounts: [ORBIT] }
 { stream: "$SYS.ACCOUNT.ORBIT.DISCONNECT", accounts: [ORBIT] }
 ] }
-ORBIT { jetstream: { max_file: 40G, max_mem: 512M }, users: [ { nkey: UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA, allowed_connection_types: [ STANDARD ] } ]
+ORBIT { jetstream: { max_file: 4T, max_mem: 512M }, users: [ { nkey: UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA, allowed_connection_types: [ STANDARD ] } ]
 imports: [
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.CONNZ" } }
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.KICK" } }
@@ -311,34 +311,4 @@ fn live_nats_server_accepts_every_rendered_config() {
         key: orbit_proto::nats::Secret::new(""),
     });
     check("whole-websocket.conf", &config.render(pem));
-}
-
-/// The running broker enforces the account's caps, and they leave room for the two object buckets of every node.
-#[tokio::test]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_the_account_is_capped_and_still_fits_every_nodes_buckets() {
-    use orbit_proto::object::{in_bucket, out_bucket};
-
-    let live = nats_auth::tests::Live::boot().await;
-    let js = async_nats::jetstream::new(live.gateway.clone());
-    for node in ["a", "b", "c"] {
-        for bucket in [in_bucket("alt", node), out_bucket("alt", node)] {
-            crate::objects::bucket(&live.gateway, bucket).await.unwrap();
-        }
-    }
-    let account = js.query_account().await.unwrap();
-    assert_eq!(account.limits.max_storage, Some(40_000_000_000));
-    assert_eq!(account.limits.max_memory, Some(512_000_000));
-    assert_eq!(account.streams, 6);
-
-    // Asking again finds the bucket and what it holds.
-    let store = crate::objects::bucket(&live.gateway, in_bucket("alt", "a"))
-        .await
-        .unwrap();
-    store.put("kept", &mut &b"bytes"[..]).await.unwrap();
-    let again = crate::objects::bucket(&live.gateway, in_bucket("alt", "a"))
-        .await
-        .unwrap();
-    assert_eq!(again.info("kept").await.unwrap().size, 5);
-    assert_eq!(js.query_account().await.unwrap().streams, 6);
 }

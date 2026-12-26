@@ -146,6 +146,7 @@ sequenceDiagram
       %%> Requirements:
       %%> - the updater runs the launching release's binary, or the target's when a target of the other layout asks for the recovery, in the unit `<prefix>-hub-release-<operation>` or `<prefix>-gateway-release-<operation>`, after its layout, with `-recover` appended for its one recovery attempt
       %%> - a deploy first renders, validates and reloads the Hub's own local NATS broker config: only when the Hub's broker is not external and the live config already admits this Hub's keys. Another fleet's broker on the host is never written or reloaded
+      %%> - that broker's own config also gets `max_file_store` in its `jetstream` block when it sets none, and the broker then restarts once instead of reloading, because `nats-server` cannot reload that limit. The deploy fails before the switch when the config sets another value or has no such block
       %%> - either service resumes an interrupted switch from the launching layout's journal
       %%> - when the switch changes layout, the unit of the layout that ends up serving also replaces the other as the one that starts at boot: the target's once it is healthy, the previous one's after a switch back. A target that cannot take that place is switched back
       %%> - a retained launching release may verify the target without handing that place over. The target then takes it before the release settles as verified; when it cannot, it withdraws the result and recovers the previous Hub

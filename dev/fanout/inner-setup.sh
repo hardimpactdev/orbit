@@ -164,6 +164,7 @@ if [ ! -f /etc/nats/nats.conf ]; then
 listen: 0.0.0.0:4222
 jetstream {
   store_dir: "/var/lib/nats"
+  max_file_store: 4T
 }
 CONF
   chown root:nats /etc/nats/nats.conf

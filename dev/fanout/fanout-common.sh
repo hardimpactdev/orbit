@@ -598,7 +598,8 @@ gateway_github_check() {
 # gateway guest when the runtime has `orbit-hub nats-config`.
 # Store ORBIT_NATS_SEED (base64: and 32 random bytes, never printed) in hub.env and render the authorization
 # (public keys only) in /etc/nats/nats-auth.conf, included by nats.conf. Idempotent: the seed is made once, the
-# authorization (and WSS leaf cert) re-rendered on every call, the pre-auth JetStream store moved only once.
+# authorization (and WSS leaf cert) re-rendered on every call, the pre-auth JetStream store moved only once. A nats.conf
+# without max_file_store gets it: the object buckets reserve more than the default, a share of the small inner disk.
 # shellcheck disable=SC2016 # expanded in the inner guest
 NATS_AUTH_SH='set -e; env=/etc/orbit/hub.env; bin=/opt/orbit-runtime/current/bin/orbit-hub; conf=/etc/nats/nats.conf
 grep -q nats-config "$bin" || exit 0
@@ -630,6 +631,7 @@ if ! grep -q "^include nats-auth.conf" "$conf"; then
   fi
   install -d -m 0700 -o nats -g nats /var/lib/nats
 fi
+grep -q max_file_store "$conf" || sed -i -E "s/^(jetstream[[:space:]]*\{)[[:space:]]*\$/\1\n  max_file_store: 4T/" "$conf"
 systemctl restart nats-server; systemctl reset-failed orbit-hub 2>/dev/null || true; systemctl restart orbit-hub'
 nats_auth_ensure() { ig "$1" "$INNER_GATEWAY" bash -c "$NATS_AUTH_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 

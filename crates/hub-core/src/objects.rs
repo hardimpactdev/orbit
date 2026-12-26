@@ -28,6 +28,10 @@ use crate::AppState;
 /// An object nobody took leaves its bucket after a day (an abandoned transfer, a Gateway that stopped mid-import).
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The most one bucket holds (20 GiB), above the largest object a transfer moves (16 GiB). A bucket at its limit refuses
+/// more, so a runaway upload leaves the orders' and receipts' streams their room.
+pub const MAX_BYTES: i64 = 20 * 1024 * 1024 * 1024;
+
 /// The chunk size of the objects the Gateway writes: one message to the node each, under NATS's default 1 MiB payload limit.
 const CHUNK: usize = 512 * 1024;
 
@@ -45,9 +49,7 @@ pub fn seed_archive_bucket(prefix: &str) -> String {
 
 /// The bucket `name`, made when it does not exist yet. Only the Gateway makes buckets.
 ///
-/// It has no `max_bytes`: JetStream reserves that much of the account's storage when the bucket is made, and every node
-/// has two buckets, so a cap above the largest transfer would leave no room for the next node's. The account's
-/// [`orbit_proto::nats::MAX_FILE`] bounds them all together.
+/// JetStream reserves [`MAX_BYTES`] for it from [`orbit_proto::nats::MAX_FILE`]. A bucket that exists keeps its settings.
 pub async fn bucket(client: &async_nats::Client, name: String) -> Result<ObjectStore, String> {
     let js = jetstream::new(client.clone());
     if let Ok(store) = js.get_object_store(&name).await {
@@ -57,6 +59,7 @@ pub async fn bucket(client: &async_nats::Client, name: String) -> Result<ObjectS
         bucket: name.clone(),
         description: Some("Orbit objects on their way to or from a node".into()),
         max_age: MAX_AGE,
+        max_bytes: MAX_BYTES,
         ..Default::default()
     })
     .await
@@ -925,6 +928,55 @@ mod tests {
         assert_eq!(caps(1, Some(0)), (1, 1));
         assert_eq!(caps(17, Some(4_194_305)), (16, 4_194_304));
         assert_eq!(caps(u32::MAX, Some(u64::MAX)), (16, 4_194_304));
+    }
+
+    /// Every node's buckets fit beside each other under the broker's limits, each with its own cap. A bucket that
+    /// already exists, capped or not, is found again as it is, with what it holds.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_every_nodes_buckets_are_capped_and_an_existing_one_is_kept() {
+        let live = crate::nats_auth::tests::Live::boot().await;
+        let js = jetstream::new(live.gateway.clone());
+        let config = async |bucket: &str| {
+            let stream = js.get_stream(format!("OBJ_{bucket}")).await.unwrap();
+            stream.cached_info().config.clone()
+        };
+
+        // A bucket from before the cap.
+        let old = object::out_bucket("alt", "old");
+        js.create_object_store(Config {
+            bucket: old.clone(),
+            max_age: MAX_AGE,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let mut capped = vec![seed_archive_bucket("alt")];
+        for node in ["a", "b", "c", "d"] {
+            capped.push(object::in_bucket("alt", node));
+            capped.push(object::out_bucket("alt", node));
+        }
+        for name in &capped {
+            bucket(&live.gateway, name.clone()).await.unwrap();
+            let config = config(name).await;
+            assert_eq!(config.max_bytes, 21_474_836_480, "{name}");
+            assert_eq!(config.max_age, Duration::from_secs(86_400), "{name}");
+            // At the cap a write is refused; nothing stored makes way for it.
+            assert_eq!(config.discard, jetstream::stream::DiscardPolicy::New);
+        }
+
+        for (name, max_bytes) in [(&capped[1], MAX_BYTES), (&old, -1)] {
+            let store = bucket(&live.gateway, name.clone()).await.unwrap();
+            put(&store, "kept", &mut &b"bytes"[..]).await.unwrap();
+            let again = bucket(&live.gateway, name.clone()).await.unwrap();
+            assert_eq!(again.info("kept").await.unwrap().size, 5);
+            assert_eq!(config(name).await.max_bytes, max_bytes, "{name}");
+        }
+        let account = js.query_account().await.unwrap();
+        assert_eq!(account.streams, capped.len() + 1);
+        assert_eq!(account.limits.max_storage, Some(4_000_000_000_000));
+        assert_eq!(account.limits.max_memory, Some(512_000_000));
     }
 
     /// A broker with the auth callout and the relay, a node `a` and what the relay asks of `nats-server` for it.

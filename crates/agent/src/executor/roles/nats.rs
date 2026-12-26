@@ -5,9 +5,9 @@
 //! keeps nats-server's own names (the `nats` user, `/etc/nats`, the JetStream store [`STORE_DIR`]), which the Hub's
 //! broker already uses. A broker that already runs under them is adopted in place.
 //!
-//! The agent reaches its own orders through this broker, so the role restarts a running one for a single change: which
-//! of the Hub's users it admits, as the Hub rotates its user, because `nats-server` refuses to reload a config whose
-//! auth callout lets in others. The Hub, this agent and every other one reconnect on their own. One
+//! The agent reaches its own orders through this broker, so the role restarts a running one only for what `nats-server`
+//! refuses to reload: which of the Hub's users it admits, as the Hub rotates its user, and the JetStream storage limit
+//! ([`MAX_FILE`]). The Hub, this agent and every other one reconnect on their own. One
 //! [`Step::NatsBroker`] carries the whole role, in this order:
 //!
 //! 1. Refuse with `role.prerequisite_conflict`, before anything changes, when the Hub pins another `nats-server`
@@ -24,7 +24,7 @@
 //! 5. Stage the candidate config (and the WebSocket leaf's PEM) beside the live files and check it with
 //!    `nats-server -t -c <candidate>`. A failed check leaves the live files alone. Otherwise the live files are kept
 //!    as `.previous`, the candidate replaces them, and a running broker gets SIGHUP, or restarts when the Hub's users
-//!    changed; a stopped one starts. When the signal or the start fails, the previous files come back, and a broker that
+//!    or the storage limit changed; a stopped one starts. When the signal or the start fails, the previous files come back, and a broker that
 //!    did not restart on the new ones starts on them. Unchanged files send no signal. A pending restart leaves a mark
 //!    (`nats.conf.restart`) until the broker ran it, so a role that was cut off in between restarts the broker on the
 //!    next converge, although the files match by then.
@@ -41,7 +41,9 @@ use std::path::Path;
 
 use orbit_broker_inspect::{callout_users, has_token, store_dir, value_of};
 use orbit_proto::ActionError;
-use orbit_proto::nats::{BrokerConfig, NATS_SERVER_VERSION, STORE_DIR, Secret, ServerBinary};
+use orbit_proto::nats::{
+    BrokerConfig, MAX_FILE, MAX_MEM, NATS_SERVER_VERSION, STORE_DIR, Secret, ServerBinary,
+};
 use orbit_proto::rpc::{BrokerInspect, BrokerInspection};
 
 use super::{Owned, Settings, Step, prerequisites::conflict, render};
@@ -80,7 +82,8 @@ pub struct Broker {
 }
 
 /// The plan digest hashes this form ([`super::check::plan_digest`]): a rotated leaf changes the digest through the
-/// SHA-256 of its certificate and key, while neither PEM ever appears.
+/// SHA-256 of its certificate and key, while neither PEM ever appears. The JetStream limits are part of it, so a broker
+/// in sync with other ones converges again.
 impl fmt::Debug for Broker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = self.config.as_ref().map(|c| {
@@ -101,6 +104,7 @@ impl fmt::Debug for Broker {
         });
         f.debug_struct("Broker")
             .field("config", &config)
+            .field("limits", &(MAX_FILE, MAX_MEM))
             .field("binary", &self.binary)
             .field("archive", &self.archive)
             .field("source", &self.source)
@@ -157,7 +161,8 @@ pub(crate) struct Plan {
     pub running: Option<u32>,
     /// The broker's existing `server_name`, kept so its identity and JetStream placement stay.
     pub server_name: Option<String>,
-    /// The running broker's auth callout lets in other users than the Hub's config, which it takes only on a restart.
+    /// The running broker's auth callout lets in other users than the Hub's config, or its JetStream storage limit is
+    /// another one. It takes either only on a restart.
     pub restart: bool,
 }
 
@@ -272,7 +277,8 @@ pub(crate) fn decide(
             "the running broker's authorization does not admit the fleet's issuer and a user of the Hub",
         ));
     }
-    let restart = callout_users(text) != users.into_iter().map(str::to_owned).collect();
+    let restart = callout_users(text) != users.into_iter().map(str::to_owned).collect()
+        || value_of(text, "max_file_store").as_deref() != Some(MAX_FILE);
     let want = listeners(config);
     if o.listeners != want {
         let show = |set: &BTreeSet<SocketAddr>| {
@@ -1284,6 +1290,28 @@ pub(crate) mod tests {
         o.config = Some(before);
         let error = decide(&hub, &paths, &o).unwrap_err();
         assert!(error.message().contains("a user of the Hub"), "{error}");
+    }
+
+    /// `nats-server` refuses a whole reload that sets its storage limit, so a broker without it restarts, once.
+    #[test]
+    fn a_broker_without_the_storage_limit_restarts_once_to_take_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = config(true);
+        let (b, mut host) = adopted(dir.path(), &c);
+        assert!(format!("{b:?}").contains(MAX_FILE), "part of the digest");
+        let limited = fs::read_to_string(&b.paths.config).unwrap();
+        let before = limited.replace(&format!("  max_file_store: {MAX_FILE}\n"), "");
+        assert_ne!(before, limited);
+        fs::write(&b.paths.config, &before).unwrap();
+        host.observed.config = Some(before);
+
+        assert!(apply(&b, &host).unwrap());
+        assert_eq!((host.called("restart"), host.called("sighup")), (1, 0));
+        assert_eq!(fs::read_to_string(&b.paths.config).unwrap(), limited);
+
+        host.observed.config = Some(limited);
+        assert!(!apply(&b, &host).unwrap());
+        assert_eq!((host.called("restart"), host.called("sighup")), (1, 0));
     }
 
     #[test]

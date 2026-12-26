@@ -146,12 +146,14 @@ cases:
               contains:
                 - '$SYS.ACCOUNT.ORBIT.CONNECT'
                 - 'ping_interval: 20s'
+                - 'max_file: 4T'
               lacks:
                 - 'stale-broker-config-marker'
           - node_sh:
               on: gateway
               cmd: >-
                 test "$(stat -c %a:%U:%G /etc/nats/nats-auth.conf)" = "640:root:nats" &&
+                test "$(grep -c "max_file_store: 4T" /etc/nats/nats.conf)" = 1 &&
                 test "$(sha256sum /etc/nats/ws.pem | cut -d" " -f1)" = "${ws_pem_sha}" &&
                 test "$(systemctl show --property=MainPID --value nats-server.service)" = "${nats_pid}" &&
                 after="$(journalctl -u nats-server.service --no-pager -o cat | grep -c "Reloaded server configuration" || true)" &&
