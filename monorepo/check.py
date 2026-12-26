@@ -439,9 +439,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
         ]
     if prose_only(paths) and not steps:
-        # Only exempt prose changed (no CI job reads it), perhaps with the agent instructions that
-        # select nothing either: their links, offline. Anything else that selected no step still
-        # fails strict runs.
+        # Only exempt prose or AGENTS.md files changed (no CI job reads them): their links, offline.
+        # Anything else that selected no step still fails strict runs.
         steps.append(Step("prose", "links in the changed prose", ".",
                           [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "prose", *sorted(set(paths))]))
     info = {
@@ -1282,24 +1281,23 @@ def relative_links(file: str, text: str) -> list[tuple[str, str]]:
     return out
 
 
-# Agent instructions that no check reads. Alone they still select no step; beside exempt prose
-# they are checked with it.
-PROSE_COMPANIONS = ("AGENTS.md", "conn/AGENTS.md")
+def link_checked(path: str) -> bool:
+    """Exempt prose or a repository AGENTS.md: no CI job reads it, so cmd_prose is its check."""
+    return surfaces.is_prose(path) or path in surfaces.AGENT_INSTRUCTIONS
 
 
 def prose_only(paths: list[str]) -> bool:
-    """At least one exempt prose file, and otherwise only PROSE_COMPANIONS."""
-    return any(surfaces.is_prose(p) for p in paths) and all(
-        surfaces.is_prose(p) or p in PROSE_COMPANIONS for p in paths)
+    """At least one path, and only ones cmd_prose checks."""
+    return bool(paths) and all(link_checked(p) for p in paths)
 
 
 def cmd_prose(paths: list[str]) -> int:
-    """The exempt prose's own check: a present file's relative links resolve and it has no conflict
-    markers; a deleted file is linked from no tracked Markdown. Refuses any other path, and
-    companions without exempt prose."""
+    """The check of the exempt prose and the AGENTS.md files: a present file's relative links resolve
+    and it has no conflict markers; a deleted file is linked from no tracked Markdown. Refuses any
+    other path."""
     if not prose_only(paths):
-        other = [p for p in paths if not surfaces.is_prose(p) and p not in PROSE_COMPANIONS]
-        print(f"FAIL  not exempt prose: {', '.join(other or paths) or '(no path)'}")
+        other = [p for p in paths if not link_checked(p)]
+        print(f"FAIL  not exempt prose: {', '.join(other) or '(no path)'}")
         return 2
     problems = []
     markdown = None
@@ -1365,7 +1363,7 @@ def main() -> int:
     ad = sub.add_parser("api-drift")
     ad.add_argument("--catalogue", type=Path,
                     help="the route catalogue the Hub's export test wrote ($ORBIT_ROUTE_EXPORT), to join the real router")
-    pr = sub.add_parser("prose", help="links in exempt standalone prose (a prose-only change's check)")
+    pr = sub.add_parser("prose", help="links in exempt standalone prose and AGENTS.md files (a prose-only change's check)")
     pr.add_argument("paths", nargs="*")
     bv = sub.add_parser("bun-version")
     bv.add_argument("pin", nargs="+", help="every pin must be the same version, and bun --version that one")
