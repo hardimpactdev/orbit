@@ -36,7 +36,7 @@ final class PCMFileWriter: @unchecked Sendable {
     init() throws {
         url = FileManager.default.temporaryDirectory.appending(path: "conn-dictation-\(UUID().uuidString).wav")
         guard FileManager.default.createFile(atPath: url.path, contents: WavFile.header(sampleCount: 0)) else {
-            throw VoiceError("Commander could not start recording.")
+            throw VoiceError("Conn could not start recording.")
         }
         let handle = try FileHandle(forWritingTo: url)
         try handle.seekToEnd()

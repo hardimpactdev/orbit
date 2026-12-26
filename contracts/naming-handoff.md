@@ -14,9 +14,7 @@ Each fallback stays until its precondition is shown to hold on the live fleet. N
 | `gateway.<suffix>` in `HubHosts` | `crates/hub-core/src/access.rs` | The row above is done, and no proxy, GitHub App callback or bookmark uses the name. |
 | The Hub's role recorded as `gateway` | `crates/proto/src/lib.rs` (`LEGACY_HUB_ROLE`) | No node of any fleet records the role under that name. |
 
-Stays for good: parsing saved `https://gateway.orbit/…/documents/…` links (`conn/crates/conn-orbit/src/documents.rs`), the reserved DNS label `gateway`, the notice in `conn/LICENSE` and the recorded sessions.
-
-Waits for the iPhone app's own cutover: the bundle ID `com.nckrtl.conn.ios`, the display name `Commander` and its permission texts. `conn/apps/ios/scripts/ios_release.py` refuses a build with another name, so the app, its tests and that script change together.
+Stays for good: parsing saved `https://gateway.orbit/…/documents/…` links (`conn/crates/conn-orbit/src/documents.rs`), the reserved DNS label `gateway`, the iPhone app's bundle ID `com.nckrtl.conn.ios` (a new one would install a second app and leave the first one's state behind), the notice in `conn/LICENSE` and the recorded sessions.
 
 ## Update the documents outside this repository
 

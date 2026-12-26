@@ -4,7 +4,7 @@
     "files": {
       "AGENTS.md": {"Commander": 2, "Factory": 1, "Factory Portal": 1, "Gateway": 1, "Station": 2, "Technician": 1},
       "contracts/README.md": {"Commander": 1, "Factory": 1, "Gateway": 2, "Station": 1, "T3": 1, "Technician": 1, "conn-gateway-api": 1, "gateway": 1, "gateway-openapi": 1, "gateway-operations": 1},
-      "contracts/naming-handoff.md": {"Commander": 2, "Factory": 1, "Station": 1, "T3": 1, "Technician": 1, "gateway": 9, "station": 2, "station_observation": 1}
+      "contracts/naming-handoff.md": {"Commander": 1, "Factory": 1, "Station": 1, "T3": 1, "Technician": 1, "gateway": 9, "station": 2, "station_observation": 1}
     }
   },
   "links": {
@@ -264,16 +264,9 @@
     }
   },
   "iphone": {
-    "reason": "The iPhone app's display name and permission texts, until its own cutover.",
+    "reason": "The iPhone app's former display name, which its release script must refuse.",
     "files": {
-      "conn/apps/ios/Conn/Dictation.swift": {"Commander": 7},
-      "conn/apps/ios/Conn/DictationCapture.swift": {"Commander": 1},
-      "conn/apps/ios/Conn/Info.plist": {"Commander": 4, "Factory": 1},
-      "conn/apps/ios/ConnTests/AppMetadataTests.swift": {"Commander": 4, "Factory": 1},
-      "conn/apps/ios/docs/polar-release.md": {"apple-signing-verified-commander-ios-arm64": 1},
-      "conn/apps/ios/project.yml": {"Commander": 4, "Factory": 1},
-      "conn/apps/ios/scripts/ios_release.py": {"Commander": 1},
-      "conn/apps/ios/scripts/test_ios_release.py": {"Commander": 3}
+      "conn/apps/ios/scripts/test_ios_release.py": {"Commander": 1}
     }
   },
   "releases": {
@@ -282,6 +275,7 @@
       ".github/workflows/apple-signing-inputs.yml": {"apple-signing-stage-commander-ios-arm64": 3, "apple-signing-verified-commander-ios-arm64": 3, "commander-ios-arm64": 4},
       ".github/workflows/ci.yml": {"orbit-gateway": 1},
       ".github/workflows/conn-server-linux.yml": {"download-orbit-station": 1, "orbit-station": 4},
+      "conn/apps/ios/docs/polar-release.md": {"apple-signing-verified-commander-ios-arm64": 1},
       "conn/apps/server/tools/release/macos-app.test.mjs": {"Station": 1},
       "conn/apps/server/tools/release/release-lib.mjs": {"orbit-station": 1},
       "conn/apps/server/tools/release/release.test.mjs": {"orbit-station": 2},
