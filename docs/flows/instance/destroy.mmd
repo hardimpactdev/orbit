@@ -100,7 +100,7 @@ sequenceDiagram
     N->>A: Deliver order<br/>journal check first
     A->>A: Lock Instance
     alt development Instance
-      A->>A: Check presence including snapshot inventory
+      A->>A: Check container metadata without listing snapshots
       opt Container present with teardown steps
         A->>A: Ensure awake · wait for systemd · verify checkout marker · run ordered steps
       end

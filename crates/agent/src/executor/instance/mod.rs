@@ -1641,7 +1641,11 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     };
     let id = p.instance_id;
     let name = container_name(id);
-    let existed = destroy_phase(id, "presence", || incus::exists(&project, &name))?;
+    let existed = destroy_phase(id, "presence", || {
+        orbit_incus::InstanceQuery::new(&project, &name, 30)
+            .and_then(|query| query.exists())
+            .map_err(incus::incus_error)
+    })?;
     let torn_down = if existed {
         teardown(ctx, &project, &name, &p)?
     } else {
