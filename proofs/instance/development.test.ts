@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { request } from "../lib/api";
 import { protect } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
@@ -318,6 +319,117 @@ test(
         outcomes.push({ id: "destroyed", lane: "N", status: "succeeded", code: "absent" });
       }
 
+      let source: any, feature: any;
+      // Composer source is indexed before the seed, so a copy needs no index build.
+      async function indexed() {
+        project("proof-seed-source");
+        ok("POST", "/projects/proof-seed-source/setup-steps", {
+          name: "prepare-seed",
+          command: `mkdir -p src
+cat >composer.json <<'JSON'
+{"name":"proof/seed","autoload":{"psr-4":{"Proof\\\\":"src/"}}}
+JSON
+cat >src/Seed.php <<'PHP'
+<?php
+namespace Proof;
+final class Seed { public function marker(): string { return 'indexed'; } }
+PHP
+printf 'exported-from-source\\n' >.proof-archive-marker
+printf 'PROOF_ARCHIVE=kept\\n' >>.env`,
+        });
+        source = await awake((await create("proof-seed-source")).id);
+        feature = await create("proof-seed-source", "fresh-copy");
+        expect(feature.source_instance_id).toBe(source.id);
+        expect(feature.starting_commit).toBe(source.seed.commit);
+        const fingerprint = (instance: any) => at(instance, `set -- /home/agent/.cache/phpactor/index/*/.orbit-fingerprint
+test "$#" -eq 1
+test -s "$1"
+cat "$1"`, "agent");
+        const original = fingerprint(source);
+        expect(original).toMatch(/^[a-f0-9]{64}$/);
+        expect(fingerprint(feature)).toBe(original);
+        facts.push({ phpactor: { default: source.id, feature: feature.id, fingerprint: original } });
+      }
+
+      // The running Conn Server's PATH and both runtime paths must select the same release.
+      function claude() {
+        const { packages } = Bun.YAML.parse(readFileSync("crates/core-yaml/core.yaml", "utf8")) as { packages: Record<string, { version: string }> };
+        const version = packages["claude-code"].version;
+        const release = `/opt/orbit-runtime/claude/${version}/claude`;
+        const found = at(feature, `pid=$(systemctl show --property=MainPID --value conn-server.service)
+test "$pid" -gt 0
+host=$(ip route show default | awk 'NR==1 {print $3}')
+test -n "$host"
+for key in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+  grep -zFxq "$key=http://$host:3128" /proc/$pid/environ
+done
+for key in NO_PROXY no_proxy; do
+  grep -zFxq "$key=localhost,127.0.0.1,::1,$host,.orbit,.test,.prod" /proc/$pid/environ
+done
+cd /home/agent
+INNER='
+set -eu
+test "$(id -un)" = agent
+check() {
+  p=$(command -v claude)
+  case "$p" in /usr/local/*) exit 1;; esac
+  echo "$1-resolved=$(readlink -f "$p")"
+  echo "$1-version=$(claude --version)"
+}
+check conn
+(PATH=/opt/orbit-runtime/bin:/usr/bin:/bin; check bin)
+(PATH=/opt/orbit-runtime/current/bin:/usr/bin:/bin; check current)
+test ! -e /usr/local/bin/claude
+test ! -L /usr/local/bin/claude
+'
+xargs -0 -a /proc/$pid/environ sh -c 'exec env -i "$@" setpriv --reuid=agent --regid=agent --init-groups sh -c "$0"' "$INNER"`).split("\n");
+        expect(found).toEqual(["conn", "bin", "current"].flatMap((path) => [`${path}-resolved=${release}`, `${path}-version=${version} (Claude Code)`]));
+        expect(exec(w, node, ["stat", "-c", "%U %a %n", release])).toBe(`root 755 ${release}`);
+        expect(exec(w, node, ["readlink", "/opt/orbit-runtime/claude/current", "/opt/orbit-runtime/bin/claude"]).split("\n")).toEqual([version, "../claude/current/claude"]);
+        facts.push({ claude: { feature: feature.id, release, found } });
+      }
+
+      // Import real seed bytes after their source is gone. Destination setup sees its saved data.
+      async function adopted() {
+        await destroy(feature.id);
+        const archive = "/var/tmp/proof-seed.tar.zst";
+        const stage = "proof-archive-" + source.container;
+        script(w, node, `trap 'incus --project orbit-instances delete ${stage} >/dev/null' EXIT
+incus --project orbit-instances copy ${source.container}/${source.seed.snapshot} ${stage} >&2
+devices=$(incus --project orbit-instances config device list ${stage})
+if ! printf '%s\\n' "$devices" | grep -qx root; then
+  incus --project orbit-instances config device override ${stage} root >&2
+fi
+for device in $devices; do
+  if [ "$device" != root ]; then incus --project orbit-instances config device remove ${stage} "$device" >&2; fi
+done
+incus --project orbit-instances export ${stage} ${archive} --instance-only --compression zstd >&2`, 600);
+        const bytes = Number(exec(w, node, ["stat", "-c", "%s", archive]));
+        const sha256 = exec(w, node, ["sha256sum", archive]).split(" ")[0];
+        expect(bytes).toBeGreaterThan(262);
+        ok("PUT", "/nodes/gateway/access/dev");
+        const uploaded = ok("POST", "/seed-archives", undefined, { as: node, file: archive, headers: ["Content-Type: application/octet-stream"], status: 201, seconds: 300 }).data;
+        expect(uploaded).toMatchObject({ bytes, sha256 });
+        expect(uploaded.name).toMatch(/^seed-[0-9a-f]{32}$/);
+        exec(w, node, ["rm", archive]);
+        await destroy(source.id);
+        ok("DELETE", "/projects/proof-seed-source");
+        refuse([[404, "not_found", "GET", "/instances/" + source.id], [404, "not_found", "GET", "/projects/proof-seed-source"]]);
+        expect(exec(w, node, ["incus", "list", "--project", "orbit-instances", "--format=csv", "--columns=n"])).toBe("");
+        project("proof-seed-destination");
+        ok("POST", "/projects/proof-seed-destination/setup-steps", {
+          name: "check-adoption",
+          command: "test \"$(cat .proof-archive-marker)\" = exported-from-source && grep -qx PROOF_ARCHIVE=kept .env && printf 'destination-setup\\n' >.proof-adoption-setup",
+        });
+        const imported = await awake((await create("proof-seed-destination", "default", { seed_archive: uploaded })).id);
+        expect(imported).toMatchObject({ status: "active", default: true, seed: { snapshot: "seed-" + commits.A, commit: commits.A } });
+        expect(at(imported, "cat .proof-archive-marker; grep -x PROOF_ARCHIVE=kept .env; cat .proof-adoption-setup", "agent").split("\n")).toEqual(["exported-from-source", "PROOF_ARCHIVE=kept", "destination-setup"]);
+        expect(exec(w, node, ["incus", "snapshot", "list", "--project", "orbit-instances", imported.container, "--format=csv", "--columns=n"]).split("\n")).toContain(imported.seed.snapshot);
+        facts.push({ seed_archive: uploaded, source: source.id, imported: imported.id, seed: imported.seed });
+        await destroy(imported.id);
+        ok("DELETE", "/projects/proof-seed-destination");
+      }
+
       for (const [name, part] of [
         ["projects", projects],
         ["sources", sources],
@@ -332,6 +444,9 @@ test(
         ["renames", renames],
         ["logs", logs],
         ["teardowns", teardowns],
+        ["indexed seed", indexed],
+        ["pinned Claude", claude],
+        ["adopted seed", adopted],
       ] as const)
         await section(observations, name, part);
     }),

@@ -171,6 +171,8 @@ fn an_activated_replacement_deletes_its_backup() {
     let path = sandbox.node.units.join(UNIT);
     fs::write(&path, unit("old")).unwrap();
     stage(&mut sandbox.node, 7, UNIT, &unit("new")).unwrap();
+    let clear = format!("systemctl reset-failed {UNIT}");
+    sandbox.node.programs.failing.push(clear.clone());
     let activated = activate(&mut sandbox.node, UNIT, Change::Replace, Desired::Running).unwrap();
     assert_eq!(activated, Activated { backup_left: false });
     assert_eq!(fs::read_to_string(&path).unwrap(), unit("new"));
@@ -180,10 +182,12 @@ fn an_activated_replacement_deletes_its_backup() {
         position(node, "systemctl daemon-reload")
             < position(node, &format!("systemctl enable {UNIT}"))
     );
-    assert!(
-        position(node, &format!("systemctl enable {UNIT}"))
-            < position(node, &format!("systemctl restart {UNIT}"))
-    );
+    // The replaced unit may have used up systemd's starts.
+    assert!(node.programs.calls.ends_with(&[
+        format!("systemctl enable {UNIT}"),
+        clear,
+        format!("systemctl restart {UNIT}"),
+    ]));
 }
 
 #[test]
@@ -325,14 +329,19 @@ fn control_needs_the_process_unit() {
         })
     );
     fs::write(sandbox.node.units.join(UNIT), unit("web")).unwrap();
+    // systemd refuses this for a unit it has not loaded, which stops nothing.
+    let clear = format!("systemctl reset-failed {UNIT}");
+    sandbox.node.programs.failing.push(clear.clone());
     control(&mut sandbox.node, Control::Start, 7, UNIT).unwrap();
     control(&mut sandbox.node, Control::Restart, 7, UNIT).unwrap();
     control(&mut sandbox.node, Control::Stop, 7, UNIT).unwrap();
     assert_eq!(
         sandbox.node.programs.calls,
         [
+            clear.clone(),
             format!("systemctl enable --now {UNIT}"),
             format!("systemctl enable {UNIT}"),
+            clear,
             format!("systemctl restart {UNIT}"),
             format!("systemctl disable --now {UNIT}"),
         ]

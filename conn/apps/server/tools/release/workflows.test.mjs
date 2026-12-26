@@ -7,7 +7,8 @@
 // Reads every workflow of the repository that holds this folder (Orbit's .github and the Conn
 // tree's own .github, or Conn's alone in nckrtl/conn). The signer's prerequisites (README.md)
 // depend on it: attest/draft/intake/publish and all Linux jobs stay GitHub-hosted, no workflow
-// names conn-mac-release, and no other pull request job may use a self-hosted runner.
+// names conn-mac-release, and no other pull request job may use a self-hosted runner than the live
+// proofs' (REVIEWED_PROOF_JOB), on a machine that holds nothing else.
 import * as NodeAssert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -329,8 +330,9 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  *   `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
  *   - `.github/workflows/conn-server-release.yml` `macos`,
  *   - `.github/workflows/conn-server-release.yml` `verify-signed`.
+ * - The live proofs, `.github/workflows/proofs-spike.yml` `proof` (`REVIEWED_PROOF_JOB`).
  * None runs on the signing Mac, none uses secrets, and no workflow names `conn-mac-release`.
- * Attest/draft/intake/publish jobs and all Linux jobs stay GitHub-hosted for every event.
+ * Attest/draft/intake/publish jobs and all other Linux jobs stay GitHub-hosted for every event.
  */
 const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/core-yaml-nightly.yml upgrade",
@@ -346,7 +348,31 @@ const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/apple-signing-inputs.yml build-ios",
   ".github/workflows/conn-server-release.yml macos",
   ".github/workflows/conn-server-release.yml verify-signed",
+  ".github/workflows/proofs-spike.yml proof",
 ]);
+
+test("workflows: the live proofs' exception holds for that job with its whole gate only", () => {
+  const { workflow, job, runsOn, condition } = R.REVIEWED_PROOF_JOB;
+  const problems = (change = {}, on = "pull_request") => {
+    const it = { workflow, job, runsOn, condition, ...change };
+    const gate = it.condition === undefined ? "" : `    if: ${it.condition}\n`;
+    return R.pullRequestRunnerProblems(it.workflow, `on:\n  ${on}:\njobs:\n  ${it.job}:\n${gate}    runs-on: ${it.runsOn}\n`).length;
+  };
+  NodeAssert.equal(problems(), 0);
+  NodeAssert.equal(R.hostedRunsOn(runsOn), false);
+  NodeAssert.equal(problems({ workflow: ".github/workflows/ci.yml" }), 1);
+  NodeAssert.equal(problems({ job: "other" }), 1);
+  for (const other of ["orbit-proof", "[self-hosted]", "[self-hosted, orbit-nick]", "${{ vars.RUNNER }}"]) NodeAssert.equal(problems({ runsOn: other }), 1, other);
+  for (const on of ["pull_request_target", "workflow_call"]) NodeAssert.equal(problems({}, on), 1, on);
+  NodeAssert.equal(problems({ condition: undefined }), 1);
+  // Not one part of the gate may go or change.
+  const clauses = condition.split(/ (?=&& |\|\| )/);
+  NodeAssert.ok(clauses.length > 20);
+  for (const clause of clauses) NodeAssert.equal(problems({ condition: condition.replace(clause, "") }), 1, clause);
+  for (const [from, to] of [["18613261", "4242"], ["331678173", "4242"], ["== 'true'", "!= 'false'"], ["hardimpactdev/orbit", "other/orbit"]]) {
+    NodeAssert.equal(problems({ condition: condition.replaceAll(from, to) }), 1, from);
+  }
+});
 
 test("workflows: no self-hosted job outside the reviewed list; attest/draft/intake/publish/release-Linux stay hosted", () => {
   const found = [];

@@ -1068,6 +1068,16 @@ mod tests {
             .flatten()
     }
 
+    /// A message that must come, however busy the host is.
+    async fn awaited(messages: &mut async_nats::Subscriber) -> async_nats::Message {
+        use futures::StreamExt as _;
+        tokio::time::timeout(Duration::from_secs(10), messages.next())
+            .await
+            .ok()
+            .flatten()
+            .expect("an answer within 10 seconds")
+    }
+
     fn read(name: &str, batch: Option<u32>, max_bytes: Option<u64>) -> object::ReadRequest {
         object::ReadRequest {
             name: name.into(),
@@ -1134,12 +1144,12 @@ mod tests {
             .ask(&read("dump-0001", Some(2), None), "_INBOX.a.raw")
             .await;
         for _ in 0..2 {
-            let chunk = soon(&mut inbox).await.unwrap();
+            let chunk = awaited(&mut inbox).await;
             assert!(header(&chunk, "Nats-Sequence").is_some());
             assert_eq!(header(&chunk, object::SEQ_HEADER), None);
             assert_eq!(chunk.payload.len(), CHUNK);
         }
-        let end = soon(&mut inbox).await.unwrap();
+        let end = awaited(&mut inbox).await;
         assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
         assert_eq!(header(&end, "Nats-Num-Pending").as_deref(), Some("18"));
 
@@ -1217,7 +1227,7 @@ mod tests {
             (past, object::END),
         ] {
             relay.ask(&request, "_INBOX.a.raw").await;
-            let answer = soon(&mut inbox).await.unwrap();
+            let answer = awaited(&mut inbox).await;
             assert_eq!(
                 header(&answer, object::STATUS_HEADER).as_deref(),
                 Some(status),
@@ -1235,9 +1245,9 @@ mod tests {
             relay
                 .ask(&read("dump-0001", Some(batch), max_bytes), "_INBOX.a.raw")
                 .await;
-            let chunk = soon(&mut inbox).await.unwrap();
+            let chunk = awaited(&mut inbox).await;
             assert_eq!(&chunk.payload[..], b"SELECT 1;");
-            let end = soon(&mut inbox).await.unwrap();
+            let end = awaited(&mut inbox).await;
             assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
             let windows = relay.windows().await;
             assert_eq!(windows.len(), 1);
@@ -1274,7 +1284,7 @@ mod tests {
                 relay.ask(&request, "_INBOX.a.reply").await;
                 windows += 1;
                 let end = loop {
-                    let message = soon(inbox).await.unwrap();
+                    let message = awaited(inbox).await;
                     let Some(seq) = header(&message, "Nats-Sequence") else {
                         break message;
                     };
@@ -1312,7 +1322,7 @@ mod tests {
                 .publish_with_reply("alt.agent.a.object", "_INBOX.a.reply", payload)
                 .await
                 .unwrap();
-            let answer = soon(&mut replies).await.unwrap();
+            let answer = awaited(&mut replies).await;
             assert_eq!(
                 header(&answer, object::STATUS_HEADER).as_deref(),
                 Some(status)
@@ -1346,7 +1356,7 @@ mod tests {
             relay
                 .ask(&sent_to("dump-0001", target), "_INBOX.a.reply")
                 .await;
-            let answer = soon(&mut own).await.unwrap();
+            let answer = awaited(&mut own).await;
             assert_eq!(answer.subject.as_str(), "_INBOX.a.reply", "{target:?}");
             assert_eq!(
                 header(&answer, object::STATUS_HEADER).as_deref(),
@@ -1364,7 +1374,7 @@ mod tests {
         // A reply subject the node's own request had room for, but a direct get has not.
         let long = inbox_of(longest_target() + 1);
         relay.ask(&read("dump-0001", Some(8), None), &long).await;
-        let answer = soon(&mut own).await.unwrap();
+        let answer = awaited(&mut own).await;
         assert_eq!(answer.subject.as_str(), long);
         assert_eq!(
             header(&answer, object::STATUS_HEADER).as_deref(),
@@ -1380,10 +1390,10 @@ mod tests {
             relay
                 .ask(&sent_to("dump-0001", target), "_INBOX.a.reply")
                 .await;
-            let chunk = soon(&mut own).await.unwrap();
+            let chunk = awaited(&mut own).await;
             assert_eq!(chunk.subject.as_str(), target);
             assert_eq!(&chunk.payload[..], b"SELECT 1;");
-            let end = soon(&mut own).await.unwrap();
+            let end = awaited(&mut own).await;
             assert_eq!(end.subject.as_str(), target);
             assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
         }

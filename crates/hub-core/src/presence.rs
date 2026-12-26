@@ -2112,6 +2112,8 @@ mod tests {
         // Different boot_id always wins even with seq 1.
         let mut sb1 = minimal_state("n1", Some(boot_b), 1, Some(agent_v1.clone()));
         sb1.settings = "sb1".into();
+        // Read after the doctor report, which holds back anything older.
+        sb1.observed_at = now + chrono::TimeDelta::seconds(2);
         assert!(test_node_state_put(&state, sb1, now, false).await);
         assert_eq!(state.node_states.latest("n1").unwrap().settings, "sb1");
         assert_eq!(
@@ -2127,6 +2129,7 @@ mod tests {
         // Legacy agent put (no boot_id) still applies and does not break subsequent boot_b ordering.
         let mut legacy = minimal_state("n1", None, 0, None);
         legacy.settings = "legacy".into();
+        legacy.observed_at = now + chrono::TimeDelta::seconds(3);
         assert!(test_node_state_put(&state, legacy, now, false).await);
         assert_eq!(state.node_states.latest("n1").unwrap().settings, "legacy");
         assert!(

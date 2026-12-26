@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { request } from "../lib/api";
 import { protect } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
@@ -16,7 +17,7 @@ test(
     record("app", "instance/wake", async (w, observations) => {
       const { facts, outcomes } = observations;
       const { ok, run, refuse, project, create, awake, power, show } = instances(w, observations);
-      const at = (instance: any, source: string) => inside(w, node, instance.container, source);
+      const at = (instance: any, source: string, user?: string) => inside(w, node, instance.container, source, { user });
       const apps = ["laravel", "symfony"] as const;
       const domain = (app: string) => `proof-${app}.test`;
       const instance = {} as Record<(typeof apps)[number], any>;
@@ -42,6 +43,39 @@ test(
             instance[app] = await awake(made.id);
           }),
         );
+      }
+
+      // A same-commit deploy repairs the web bridge, while PHP CLI stays outside it.
+      async function repaired() {
+        const current = instance.laravel;
+        // Check the deploy's repair before any wake can repair it too.
+        ok("PATCH", "/instances/" + current.id, { never_sleep: true });
+        const { packages } = Bun.YAML.parse(readFileSync("crates/core-yaml/core.yaml", "utf8")) as { packages: Record<string, { version: string }> };
+        const version = packages["php-data-bridge"].version;
+        const probe = "/srv/workspace/public/bridge-test.php";
+        const write = `printf '%s' '<?php echo PHP_SAPI, " ", defined("PHP_DATA_BRIDGE_VERSION") ? PHP_DATA_BRIDGE_VERSION : "off";' >${probe}
+chown agent:www-data ${probe}`;
+        at(current, write);
+        const web = "curl -fsS --noproxy '*' http://127.0.0.1:8080/bridge-test.php";
+        expect(at(current, "php " + probe)).toBe("cli off");
+        expect(at(current, web)).toBe("frankenphp " + version);
+        const commit = at(current, "cd /srv/workspace; git rev-parse HEAD", "agent");
+        expect(commit).toBe(w.commits!.A);
+        at(current, "rm /etc/orbit/php-data-bridge/*.tar.gz");
+        expect(at(current, web)).toBe("frankenphp off");
+        expect(at(current, "find /etc/orbit/php-data-bridge -name '*.tar.gz' -type f | wc -l")).toBe("0");
+        at(current, "rm " + probe);
+        const deployed = await run("POST", `/instances/${current.id}/deploy`, { commit }, { kind: "instance.deploy", node, seconds: 180 });
+        expect(deployed.result).toMatchObject({ deployed: false, commit });
+        expect(show(current.id).power).toBe("awake");
+        expect(at(current, "cd /srv/workspace; git rev-parse HEAD", "agent")).toBe(commit);
+        expect(at(current, "find /etc/orbit/php-data-bridge -name '*.tar.gz' -type f | wc -l")).toBe("1");
+        at(current, write);
+        expect(at(current, web)).toBe("frankenphp " + version);
+        expect(at(current, "php " + probe)).toBe("cli off");
+        at(current, "rm " + probe);
+        ok("PATCH", "/instances/" + current.id, { never_sleep: null });
+        facts.push({ bridge_repair: { instance: current.id, commit, version, deployed: deployed.result.deployed } });
       }
 
       // Both frameworks answer through the managed PHP Data Bridge and, from a sibling that has
@@ -235,7 +269,7 @@ for i in $(seq 1 24); do echo "$(cat visit-$i.code) $(cat visit-$i)"; done`,
         refuse(["sleep", "wake"].map((action) => [403, "node_access.required", "POST", `/instances/${id}/${action}`, undefined, { as }]), () => show(id).power);
       }
 
-      for (const part of [refusals, served, seeds, bridges, environments, mail, visits, strangers]) await section(observations, part.name, part);
+      for (const part of [refusals, served, repaired, seeds, bridges, environments, mail, visits, strangers]) await section(observations, part.name, part);
     }),
   900000,
 );

@@ -76,7 +76,7 @@ def main(ask):
         if 'tool' in ask:
             return call(issued['token'], ask['tool'], ask.get('arguments') or {})
         path = '/api/orchestration/threads/' + ask['thread']
-        return summary(json.loads(http(issued['token'], 'GET', path, headers={'X-T3-Orchestration-Protocol': '2'})[1]).get('projection') or {})
+        return summary(json.loads(http(issued['token'], 'GET', path, headers={'X-Conn-Orchestration-Protocol': '2'})[1]).get('projection') or {})
     finally:
         cli(ask['base_dir'], 'auth', 'session', 'revoke', issued['sessionId'])
 
