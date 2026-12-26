@@ -9,6 +9,7 @@ import { members, readWorld, command, volumePool, type World } from "../lib/incu
 import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding } from "../lib/world";
 
 import { diagnostic, serialize } from "../lib/diagnostics";
+import { natsServer, pinnedNats, runtimeNats } from "../lib/nats";
 import { apps, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
 import { allVolumes, createPool, nestedSetting, volumeConfig } from "../lib/apps";
 import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, stations, superseded, templateName, type Inventory } from "../lib/golden";
@@ -257,6 +258,7 @@ function stageCandidates(dir: string) {
 
 function up(dir: string, incus: string, settings: Record<string, string> = {}, topology = "control") {
   writeFileSync(dir + "/incus", "#!/bin/sh\n" + incus, { mode: 0o755 });
+  writeFileSync(dir + "/nats-server", `#!/bin/sh\necho "nats-server: v${pinnedNats()}"\n`, { mode: 0o755 });
   return Bun.spawnSync(
     [process.execPath, "proofs/world.ts", "up", "--topology", topology, "--state", dir + "/state"],
     {
@@ -267,6 +269,7 @@ function up(dir: string, incus: string, settings: Record<string, string> = {}, t
         WORLD_MACHINE_FINGERPRINT: "f".repeat(64),
         WORLD_RUNNER_FORWARDING: "0",
         WORLD_RECEIPT: dir + "/receipt",
+        ORBIT_TEST_NATS_SERVER: dir + "/nats-server",
         ...settings,
       },
       timeout: 4000,
@@ -295,6 +298,38 @@ test("up rejects an Agent replaced before provisioning even when Gateway reports
   }
 });
 
+test("a world takes the pinned nats-server only: the named one, the runtime's, then PATH's", () => {
+  const pinned = pinnedNats();
+  expect(pinned).toMatch(/^\d+\.\d+\.\d+$/);
+  expect(() => pinnedNats("pub const OTHER: u8 = 1;")).toThrow("pins no nats-server");
+  const asked: string[][] = [];
+  const pick = (named: string | undefined, runtime: boolean, path: string | null, version = "nats-server: v" + pinned) =>
+    natsServer({ ORBIT_TEST_NATS_SERVER: named }, (file) => runtime && file === runtimeNats, () => path, (args) => (asked.push(args), version));
+  expect(pick("/named", true, "/path")).toBe("/named");
+  expect(pick(undefined, true, "/path")).toBe(runtimeNats);
+  expect(pick("", false, "/path")).toBe("/path");
+  expect(asked).toEqual([["/named", "-v"], [runtimeNats, "-v"], ["/path", "-v"]]);
+  expect(() => pick(undefined, false, null)).toThrow("no nats-server found");
+  // An older one is refused by name and version, wherever it was found, and never replaced by the next.
+  for (const [named, runtime] of [["/named", true], [undefined, true], [undefined, false]] as const)
+    for (const version of ["nats-server: v2.14.10", `nats-server: v${pinned}-beta.1`, ""])
+      expect(() => pick(named, runtime, "/path", version)).toThrow(`Orbit pins nats-server ${pinned}`);
+});
+
+test("up refuses another nats-server before it makes anything", () => {
+  const dir = mkdtempSync(tmpdir() + "/proof-");
+  try {
+    stageCandidates(dir);
+    writeFileSync(dir + "/old-nats", "#!/bin/sh\necho 'nats-server: v2.14.10'\n", { mode: 0o755 });
+    const result = up(dir, 'touch "$WORLD_BIN/contacted"\nexit 1\n', { ORBIT_TEST_NATS_SERVER: dir + "/old-nats" });
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain('old-nats is "nats-server: v2.14.10"');
+    expect([existsSync(dir + "/state"), existsSync(dir + "/contacted")]).toEqual([false, false]);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test("APT exit 100 fails up and leaves only sanitized setup evidence for upload", () => {
   const dir = mkdtempSync(tmpdir() + "/proof-");
   try {
@@ -316,6 +351,7 @@ test "$1 $2" = "--project default" || exit 9
 shift 2
 if test "$1" = exec && ! test -e "$WORLD_BIN/awake-\${2#op????????????-}"; then touch "$WORLD_BIN/early"; fi
 case "$*" in
+  "init "*) echo "$*" >>"$WORLD_BIN/inits" ;;
   "network get "*) echo 10.1.2.1/24 ;;
   "config get "*'-machine volatile.base_image') echo "$WORLD_MACHINE_FINGERPRINT" ;;
   "config get "*' volatile.base_image') echo "$WORLD_IMAGE_FINGERPRINT" ;;
@@ -327,6 +363,12 @@ esac`,
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("gateway apt update failed (100)");
     expect(result.stderr.toString()).toContain("node-a apt update failed (100)");
+    // Only the machine is virtual, and Incus takes each option of its disk as a flag of its own.
+    const inits = readFileSync(dir + "/inits", "utf8").trim().split("\n");
+    expect(inits).toHaveLength(guests.length);
+    for (const init of inits)
+      expect(init.includes(" --vm -d root,size=8GiB -d root,io.cache=unsafe ")).toBe(init.includes("proof-machine"));
+    expect(inits.filter((init) => /--vm|io\.cache/.test(init))).toHaveLength(1);
     // A command sent to a machine whose agent is not up yet can crash the Incus daemon.
     expect(existsSync(dir + "/awake-machine")).toBe(true);
     expect(existsSync(dir + "/early")).toBe(false);
@@ -588,10 +630,13 @@ test("the orchestrator covers every live proof and reports only its own leaks", 
   const files = Object.values(catalog).flatMap((proofs) => proofs.map((p) => `proofs/${p.test}.test.ts`));
   const live = [...new Bun.Glob("proofs/*/*.test.ts").scanSync()].filter((f) => !f.startsWith("proofs/offline/"));
   expect(files.toSorted()).toEqual(live.toSorted());
+  // A few families have no chart yet. The list of those is the one the charts' own check keeps.
+  const uncharted = readFileSync("docs/flows/uncharted.txt", "utf8").split("\n");
   for (const [topology, proofs] of Object.entries(catalog))
     for (const { test: file, chart, covers = [], seconds } of proofs) {
       expect(readFileSync(`proofs/${file}.test.ts`, "utf8")).toContain(`record("${topology}", "${chart}"`);
-      for (const name of [chart, ...covers]) expect(existsSync(`docs/flows/${name}.mmd`)).toBe(true);
+      for (const name of [chart, ...covers])
+        expect([name, existsSync(`docs/flows/${name}.mmd`) || uncharted.includes(name + ".cases.yaml")]).toEqual([name, true]);
       expect(seconds).toBeGreaterThan(0);
     }
   const inventory = () => JSON.stringify([{ name: w.id + "-gateway" }, { name: "opffffffffffff" }]);

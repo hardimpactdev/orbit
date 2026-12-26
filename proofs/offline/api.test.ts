@@ -3,7 +3,7 @@ import { test, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { admitted, Events, observe, operationFact, operationTimings, relayUrl, resetTimings, ruleFact, stepCount } from "../lib/api";
+import { admitted, Events, observe, operationFact, automaticTimings, operationTimings, relayUrl, resetTimings, ruleFact, stepCount } from "../lib/api";
 
 test("discovery accepts the Gateway's serialized WSS URL and only its address", () => {
   for (const suffix of ["", "/"])
@@ -100,11 +100,11 @@ test("every Operation of a proof carries its times and the steps it reports, who
     { id: quiet, kind: "instance.wake", node: "dev", status: "succeeded", admission_ms: 30, terminal_ms: 700, steps: null },
     // Nobody followed this one to its end, and the receipt says so.
     { id: lost, kind: "instance.sleep", node: "dev", status: "running", admission_ms: 10, terminal_ms: null, steps: null },
-    // The Gateway started this one, so it has no request to count from.
-    { id: automatic, kind: "node.converge", node: "dev", status: "succeeded", admission_ms: null, terminal_ms: 100, steps: 2 },
   ]);
+  // The Gateway started this one by itself. Nobody waited for its admission, and no number says so.
+  expect(automaticTimings()).toEqual([{ id: automatic, kind: "node.converge", node: "dev", status: "succeeded", terminal_ms: 100, steps: 2 }]);
   resetTimings();
-  expect(operationTimings()).toEqual([]);
+  expect([operationTimings(), automaticTimings()]).toEqual([[], []]);
 });
 
 test("an Operation's own report decides its step count", () => {

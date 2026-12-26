@@ -22,8 +22,9 @@ export const topologies = {
     roles: { dev: ["app-dev", "database", "websocket"], "app-a": ["app-prod", "database"], "app-b": "app-prod" },
     pools: { dev: ["instance-pool"], "app-a": ["release-pool"], "app-b": ["release-pool"] },
     composer: true,
+    metrics: ["dev"],
     packages: {
-      gateway: ["jq", "sqlite3"],
+      gateway: ["jq", "sqlite3", "python3"],
       dev: ["docker.io", "python3", "busybox-static", "wireguard-tools"],
       "app-a": ["docker.io", "wireguard-tools"],
       denied: ["curl", "ca-certificates"],
@@ -65,6 +66,8 @@ export type Spec = {
   swap?: Partial<Record<Guest, number>>;
   // Development Nodes keep the packages of the PHP applications in proofs/fixtures.
   composer?: boolean;
+  // Nodes that keep the images of the Metrics extension.
+  metrics?: readonly Node[];
   // What a guest of this topology needs beyond what every world installs.
   packages?: Partial<Record<Guest, readonly string[]>>;
 };

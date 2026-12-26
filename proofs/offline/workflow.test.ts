@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { parseStationSidecar, resolveStation, selectLatestStation, validateStationPin } from "../lib/apps";
 import { hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
+import { sources, verifiedConnServer } from "../lib/conn-server";
 import { topologies } from "../lib/topology";
 
 const workflow = Bun.YAML.parse(readFileSync(".github/workflows/proofs-spike.yml", "utf8")) as any;
@@ -108,13 +109,19 @@ test("candidate transport preserves only the locked executable set and original 
     const locked = JSON.stringify({ build_sha, candidates, release });
     writeFileSync(source + "/" + manifest, locked);
     writeFileSync(source + "/unrelated", "do not upload");
+    mkdirSync(env.CARGO_TARGET_DIR + "/proof-conn-server");
+    const archive = env.CARGO_TARGET_DIR + "/proof-conn-server/conn-server.tar.gz";
+    writeFileSync(archive, "conn");
+    const conn = { sources: sources(), archive: "conn-server.tar.gz", sha256: hash(archive), binary: "b" };
+    writeFileSync(env.CARGO_TARGET_DIR + "/proof-conn-server/build.json", JSON.stringify(conn));
     expect(step("build", "Pack locked candidates", dir, env)).toBe(0);
-    rmSync(source, { recursive: true });
+    rmSync(env.CARGO_TARGET_DIR, { recursive: true });
     const digest = readFileSync(dir + "/output", "utf8").trim().split("=")[1];
     const restore = () => step("proof", "Restore locked candidates", dir, { ...env, DIGEST: digest });
     expect(restore()).toBe(0);
     const dest = env.WORLD_BIN;
-    expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest]);
+    expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest, "proof-conn-server"]);
+    expect(verifiedConnServer(dest + "/proof-conn-server/build.json")).toEqual({ ...conn, archive: dest + "/proof-conn-server/conn-server.tar.gz" });
     for (const name of [...Object.keys(candidates), "orbit-hub-b"])
       expect(statSync(dest + "/" + name).mode & 0o777).toBe(0o755);
     expect(readFileSync(dest + "/" + manifest, "utf8")).toBe(locked);

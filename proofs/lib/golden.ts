@@ -47,6 +47,8 @@ export const inputs = [
   "crates/hub-core/src/nats_config.rs",
   "crates/core-yaml/core.yaml",
   "crates/agent-database/src/server.rs",
+  "crates/ext-metrics/src/{workload,exporters}.rs",
+  "proofs/fixtures/vault.py",
   "crates/*/database/migrations/**",
 ];
 

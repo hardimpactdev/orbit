@@ -50,9 +50,13 @@ export function instances(w: World, observations: Observations) {
   const show = (id: number) => ok("GET", "/instances/" + id).data;
 
   function project(slug: string, more: object = {}) {
-    const body = { slug, type: "laravel-app", repository_url: repository(w, slug), default_branch: "main", root: "public", ...more };
+    // Only a generic Project has no code.
+    const source = "type" in more && more.type === "generic" ? {} : { type: "laravel-app", repository_url: repository(w, slug), default_branch: "main", root: "public" };
+    const body = { slug, ...source, ...more };
     return ok("POST", "/projects", body, { status: 201 }).data;
   }
+  // An extension is off until somebody asks for it.
+  const extend = (...names: string[]) => names.forEach((name) => ok("POST", `/extensions/${name}/enable`));
   async function create(project: string, name = "default", more: object = {}) {
     const node = "dev";
     const op = await run("POST", "/instances", { project, node, name, ...more }, { kind: "instance.create", node, seconds: 600 });
@@ -72,5 +76,5 @@ export function instances(w: World, observations: Observations) {
   const destroy = (id: number) =>
     run("DELETE", "/instances/" + id, undefined, { kind: "instance.destroy", node: "dev", seconds: 300 });
 
-  return { ...steps, show, project, create, power, awake, destroy };
+  return { ...steps, show, project, extend, create, power, awake, destroy };
 }

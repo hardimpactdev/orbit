@@ -11,6 +11,8 @@ export type Request = {
   key?: string;
   headers?: string[];
   seconds?: number;
+  // A file on the guest that sends the request, whose bytes are the body. For anything but text.
+  file?: string;
 };
 
 // An object goes out as JSON. A string goes out as it is, with a content type of the caller's.
@@ -18,7 +20,7 @@ export type Body = object | string;
 
 // The reply as it came: status, headers by lowercase name, and the body's text.
 export function request(w: World, path: string, method = "GET", body?: Body, options: Request = {}) {
-  const { as = "gateway", source, key, headers = [], seconds = 8 } = options;
+  const { as = "gateway", source, key, headers = [], seconds = 8, file } = options;
   const start = Date.now();
   const raw = exec(
     w,
@@ -38,7 +40,7 @@ export function request(w: World, path: string, method = "GET", body?: Body, opt
       ...(key ? ["-H", "Idempotency-Key: " + key] : []),
       ...headers.flatMap((header) => ["-H", header]),
       ...(typeof body === "object" ? ["-H", "Content-Type: application/json"] : []),
-      ...(body === undefined ? [] : ["--data-binary", "@-"]),
+      ...(file ? ["--data-binary", "@" + file] : body === undefined ? [] : ["--data-binary", "@-"]),
       path.startsWith("http") ? path : w.WORLD_API_URL + path,
     ],
     typeof body === "string" ? body : JSON.stringify(body),
@@ -86,10 +88,22 @@ export function get(w: World, path: string) {
   return reply.data;
 }
 
+// The same operation as an agent reaches it, as an MCP tool. `failed` is the tool's own word for it.
+export function tool(w: World, name: string, args: object = {}, options: Request = {}) {
+  const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } };
+  const url = `http://${w.ips.gateway}:8080/mcp`;
+  const reply = request(w, url, "POST", body, { ...options, headers: ["Accept: application/json, text/event-stream"] });
+  const { result, error } = JSON.parse(reply.text);
+  if (reply.status !== 200 || !result) return { status: reply.status, failed: true, code: error?.code, data: undefined };
+  const content = result.structuredContent ?? JSON.parse(result.content[0].text);
+  return { status: reply.status, failed: result.isError ?? false, code: content.error?.code, data: content.data };
+}
+
 const terminal = (status: string) => ["succeeded", "failed", "cancelled"].includes(status);
 
 // What every Operation of a proof cost, in the order they were asked for. Both times count from
 // the start of the request, and the end is the Gateway's own. World and Gateway share one clock.
+// One that the Gateway started by itself has no request, so its end counts from its own record.
 export type Timing = {
   id: string;
   kind: string;
@@ -101,7 +115,10 @@ export type Timing = {
 };
 const timings = new Map<string, Timing & { start: number }>();
 export const resetTimings = () => timings.clear();
-export const operationTimings = (): Timing[] => [...timings.values()].map(({ start: _, ...timing }) => timing);
+const listed = (asked: boolean) =>
+  [...timings.values()].filter((t) => (t.admission_ms !== null) === asked).map(({ start: _, ...timing }) => timing);
+export const operationTimings = (): Timing[] => listed(true);
+export const automaticTimings = () => listed(false).map(({ admission_ms: _, ...timing }) => timing);
 
 const accepted = (text: string) => {
   try {
@@ -126,7 +143,6 @@ export const stepCount = ({ progress, result }: any): number | null =>
 function finished(op: any) {
   if (!terminal(op.status) || !op.finished_at) return;
   const { id, kind, node, status } = op;
-  // One that the Gateway started by itself counts from its record.
   const known = timings.get(id) ?? { admission_ms: null, start: Date.parse(op.created_at) };
   const terminal_ms = Math.max(0, Date.parse(op.finished_at) - known.start);
   timings.set(id, { ...known, id, kind, node, status, terminal_ms, steps: stepCount(op) });

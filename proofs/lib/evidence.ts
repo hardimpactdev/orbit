@@ -1,6 +1,7 @@
+import { expect } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { readWorld, type World } from "./incus";
-import { operationTimings, resetTimings } from "./api";
+import { automaticTimings, operationTimings, resetTimings } from "./api";
 import { attest } from "./world";
 import type { Topology } from "./topology";
 import { diagnostic, serialize } from "./diagnostics";
@@ -20,6 +21,10 @@ export function isChart(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(value);
 }
 
+// Bun writes the matchers it is given into the object it compares, nested ones too. What a proof
+// reads again afterwards is compared as a copy, or it would later compare a matcher with itself.
+export const matches = (value: unknown, shape: object) => expect(structuredClone(value)).toMatchObject(shape);
+
 // Run one part of a proof and keep how long it took. The log says so at once, which tells how
 // far a failed proof got.
 export async function section<T>({ facts }: Observations, name: string, work: () => T | Promise<T>) {
@@ -31,12 +36,14 @@ export async function section<T>({ facts }: Observations, name: string, work: ()
   return result;
 }
 
-// Keep observations as they arrive. A release may legitimately replace a PID
-// between the enrollment snapshot and the final sample used by diff.
+// Keep observations as they arrive. A release may legitimately replace a PID between the
+// enrollment snapshot and the final sample used by diff. So may a proof whose product flow
+// restarts a service, which says so with `restarts`. Every binary is hashed again either way.
 export async function record(
   topology: Topology,
   chart: string,
   run: (w: World, observations: Observations, initial: Awaited<ReturnType<typeof attest>>) => Promise<void>,
+  { restarts = false } = {},
 ) {
   if (!isChart(chart)) throw Error("invalid proof chart, expected family/command");
   const start = Date.now();
@@ -54,7 +61,7 @@ export async function record(
     await run(w, observations, initial);
     const identity = await attest(w);
     Object.assign(receipt, { identity });
-    if (!w.release && initial.digest !== identity.digest) throw Error("processes changed during proof");
+    if (!w.release && !restarts && initial.digest !== identity.digest) throw Error("processes changed during proof");
     receipt.passed = true;
   } catch (error) {
     const message = diagnostic(error);
@@ -62,7 +69,7 @@ export async function record(
     throw Error(message);
   } finally {
     try {
-      writeFileSync(receiptPath, serialize({ ...receipt, operations: operationTimings(), start, duration_ms: Date.now() - start }), {
+      writeFileSync(receiptPath, serialize({ ...receipt, operations: operationTimings(), automatic: automaticTimings(), start, duration_ms: Date.now() - start }), {
         mode: 0o600,
       });
     } catch (error) {
