@@ -590,10 +590,16 @@ async fn serve(
             Arc::new(devices::Supervisor::new(
                 Path::new(&state_dir),
                 &node,
-                primary_user.clone(),
                 Arc::clone(&sync),
                 Arc::clone(&network_changed),
-                Arc::clone(&changed),
+                // The full state lists the Tools an install changed.
+                devices::LiveHost::new(
+                    primary_user.clone(),
+                    Arc::clone(&sync),
+                    Arc::clone(&changed),
+                    Arc::clone(&nats_connected),
+                    Arc::clone(&nats_handle),
+                ),
             ))
         })
         .clone();

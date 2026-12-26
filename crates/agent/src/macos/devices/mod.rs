@@ -31,7 +31,8 @@ use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
 use super::{nats::ToolOrderParams, sync::MacSync};
-use host::{Host, LiveHost, Sdks, User};
+pub(super) use host::LiveHost;
+use host::{Host, Sdks, User};
 pub(crate) use job::user_main;
 use job::{Desired, Job, Missing, Tools};
 
@@ -44,6 +45,8 @@ const RETRY_MIN: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(600);
 /// How long an SDK check holds. Running `simctl` costs a process.
 const SDK_CHECK: Duration = Duration::from_secs(30);
+/// The wait before a postponed update asks the Hub for its policy again.
+const POLICY_RETRY: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the next Agent run continues from.
@@ -102,6 +105,8 @@ struct Progress {
     retry: Option<(Instant, Duration)>,
     unhealthy_since: Option<Instant>,
     sdks: Option<(Instant, Sdks)>,
+    /// When a postponed update may ask the Hub again.
+    ask_policy_at: Option<Instant>,
 }
 
 impl Progress {
@@ -137,16 +142,14 @@ pub(crate) struct Supervisor {
 }
 
 impl Supervisor {
-    /// `changed` publishes a platform change at once, `installed` the full state with the installed Tools.
+    /// `changed` publishes a platform change at once.
     pub(super) fn new(
         dir: &Path,
         node: &str,
-        user: Option<String>,
         sync: Arc<MacSync>,
         changed: Arc<Notify>,
-        installed: Arc<Notify>,
+        host: LiveHost,
     ) -> Self {
-        let host = LiveHost::new(user, Arc::clone(&sync), installed);
         Self::with_host(dir, node, sync, changed, Box::new(host))
     }
 
@@ -175,14 +178,14 @@ impl Supervisor {
     pub(super) fn unused() -> Arc<Self> {
         let dir = Path::new("/nonexistent/orbit-devices");
         let sync = Arc::new(MacSync::new(dir.display().to_string()));
-        Arc::new(Self::new(
-            dir,
-            "mac",
+        let host = LiveHost::new(
             None,
-            sync,
+            Arc::clone(&sync),
             Arc::default(),
             Arc::default(),
-        ))
+            Arc::default(),
+        );
+        Arc::new(Self::new(dir, "mac", sync, Arc::default(), host))
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {
@@ -281,30 +284,40 @@ impl Supervisor {
         }
     }
 
-    /// Runs a postponed update of Node, before the services start on it. A failed one is left to the next maintenance, so
-    /// it never keeps the devices down.
+    /// Runs a postponed update of Node once the Hub confirms that it still manages an unpinned one: a pin may have come
+    /// while this Mac was off or disconnected. Until the Hub answers, the services run on the installed Node. A failed
+    /// update is left to the next maintenance, so it never keeps the devices down either.
     fn update_node(&self) -> io::Result<()> {
         let due = |saved: &Saved| saved.node_update && self.session(&saved.order).is_some();
-        if !self.load()?.as_ref().is_some_and(due) {
+        let now = self.host.now();
+        if !self.load()?.as_ref().is_some_and(due)
+            || self.progress().ask_policy_at.is_some_and(|at| now < at)
+        {
             return Ok(());
         }
         let writes = self.sync.mutation_lock();
         let _writing = writes.blocking_lock();
+        let Some(policy) = self.host.policy() else {
+            self.progress().ask_policy_at = Some(now + POLICY_RETRY);
+            return Ok(());
+        };
+        let node = Missing::node();
+        let allowed = policy.tools.iter().any(|t| {
+            !t.pinned && (t.manager.as_str(), t.package.as_str()) == (node.manager, node.package)
+        });
         {
-            let _progress = self.progress();
+            let mut progress = self.progress();
+            progress.ask_policy_at = None;
             let Some(mut saved) = self.load()?.filter(due) else {
                 return Ok(());
             };
-            self.stop(&mut saved)?;
+            if allowed {
+                self.stop(&mut saved)?;
+            }
             saved.node_update = false;
             self.save(&saved)?;
         }
-        let node = Missing::node();
-        // Its owner may have pinned it meanwhile.
-        let managed = self.sync.managed_inventory().tools;
-        if managed.iter().any(|t| {
-            t.pinned && (t.manager.as_str(), t.package.as_str()) == (node.manager, node.package)
-        }) {
+        if !allowed {
             return Ok(());
         }
         self.starting(format!("updating {}", node.package));

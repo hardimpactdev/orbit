@@ -300,20 +300,11 @@ pub async fn list_orbit_ios_apps_for_packages(packages: &[&str]) -> Result<Vec<T
     if unique.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sql(
-        "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
-                t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
-                t.version_constraint, t.confirmed_intent, t.pinned, t.display_name,
-                t.available_version, t.needs_quit, t.updates_checked_at,
-                t.previous_version, t.installed_at, t.delivery_attempts, 0
-         FROM tools t
-         INNER JOIN nodes n ON n.name = t.node
-         LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id
-         WHERE t.manager = ?1
-           AND t.package != ?2
-           AND n.platform IN ('ios', 'ipados')
-         ORDER BY t.node ASC, t.id ASC",
-    )?
+    let rows = sql(tool_select!(
+        "WHERE t.manager = ?1 AND t.package != ?2
+           AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = t.node AND n.platform IN ('ios', 'ipados'))
+         ORDER BY t.node ASC, t.id ASC"
+    ))?
     .bind(ORBIT_MANAGER)
     .bind(AGENT_PACKAGE)
     .select()

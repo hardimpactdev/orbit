@@ -76,6 +76,8 @@ struct State {
     /// Gets an off order while the next install runs.
     switch_off: Option<Arc<Supervisor>>,
     fail_bootstrap: bool,
+    /// What the Hub answers now. `None` while it is out of reach.
+    policy: Option<orbit_proto::managed::Inventory>,
     /// `launchctl` does not answer when asked to stop the engine.
     stuck_engine: bool,
     xcode: bool,
@@ -106,6 +108,7 @@ impl Mac {
                 switch_off: None,
                 fail_bootstrap: false,
                 stuck_engine: false,
+                policy: Some(node_policy(false)),
                 xcode: true,
                 installs: Vec::new(),
                 starts: Vec::new(),
@@ -309,6 +312,10 @@ impl Host for Arc<Mac> {
         Ok(json!({"status": "installed", "id": tool.id, "installed_version": version}))
     }
 
+    fn policy(&self) -> Option<orbit_proto::managed::Inventory> {
+        self.state().policy.clone()
+    }
+
     fn execute(&self, uid: u32, job: &Job) -> io::Result<()> {
         assert_eq!(uid, self.uid);
         // The job crosses a process boundary as JSON, so nothing secret may be in it.
@@ -337,6 +344,19 @@ impl Host for Arc<Mac> {
             xcode: host::xcode(xcode.then_some(developer.as_path()), || true),
             android: host::android(&user.home),
         }
+    }
+}
+
+/// The Hub's inventory with a Homebrew Node.
+fn node_policy(pinned: bool) -> orbit_proto::managed::Inventory {
+    orbit_proto::managed::Inventory {
+        tools: vec![orbit_proto::managed::Tool {
+            manager: "brew".into(),
+            package: "node".into(),
+            pinned,
+            ..Default::default()
+        }],
+        processes: Vec::new(),
     }
 }
 
@@ -792,28 +812,57 @@ fn devices_lifecycle_maintenance_updates_a_device_node_after_the_login() {
     assert_eq!((writes(), statuses(&supervisor)), (7, ready));
     mac.state().fail_install = false;
 
-    // A Node pinned meanwhile keeps its version, and Simulators that went off drop the update.
-    postpone();
-    let pinned = |pinned| orbit_proto::managed::Inventory {
-        tools: vec![orbit_proto::managed::Tool {
-            manager: "brew".into(),
-            package: "node".into(),
-            pinned,
-            ..Default::default()
-        }],
-        processes: Vec::new(),
-    };
-    supervisor.sync.set_managed(pinned(true));
-    mac.state().console = mac.uid;
-    supervisor.supervise();
-    assert_eq!((writes(), statuses(&supervisor)), (7, ready));
-    supervisor.sync.set_managed(pinned(false));
+    // Simulators that went off drop the update.
     postpone();
     supervisor.converge(order(false)).unwrap();
     supervisor.converge(order(true)).unwrap();
     mac.state().console = mac.uid;
     supervisor.supervise();
     assert_eq!((writes(), statuses(&supervisor)), (7, ready));
+}
+
+#[test]
+fn devices_lifecycle_postponed_update_needs_the_hubs_current_policy() {
+    let ready = Some((Status::Ready, Status::Ready));
+    // Pinned while this Mac was off, no longer managed, and still unpinned.
+    for (answer, updates) in [
+        (node_policy(true), 0),
+        (Default::default(), 0),
+        (node_policy(false), 1),
+    ] {
+        let mac = Mac::new();
+        let supervisor = mac.ready();
+        // The cache on disk still says that Node is managed and not pinned.
+        supervisor.sync.set_managed(node_policy(false));
+        mac.state().console = LOGIN_WINDOW;
+        let order = json!({"id": 7, "manager": "brew", "package": "node", "devices": true});
+        let waiting = nats::dispatch_order(&agent(&supervisor), action::TOOL_UPDATE, &order);
+        assert_eq!(waiting.output["status"], "waiting");
+        supervisor.supervise();
+
+        // It starts again before the Hub answers, and its user logs in: the devices run, and nothing is written.
+        mac.state().policy = None;
+        mac.state().console = mac.uid;
+        let restarted = mac.supervisor();
+        assert_eq!(restarted.sync.managed_inventory(), node_policy(false));
+        let before = mac.counts();
+        for _ in 0..8 {
+            mac.pass(&restarted, 5);
+            assert_eq!(statuses(&restarted), ready);
+        }
+        assert_eq!(mac.counts(), (before.0, before.1 + 2));
+
+        // The Hub's answer decides, once. Without an update the running services stay as they are.
+        mac.state().policy = Some(answer);
+        for _ in 0..8 {
+            mac.pass(&restarted, 5);
+            assert_eq!(statuses(&restarted), ready);
+        }
+        assert_eq!(
+            mac.counts(),
+            (before.0 + updates, before.1 + 2 + 2 * updates)
+        );
+    }
 }
 
 #[test]

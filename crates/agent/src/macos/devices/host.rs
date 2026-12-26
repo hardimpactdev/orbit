@@ -2,16 +2,19 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
 use orbit_agent_tools::agent_install::launchd::{Service, parse_print};
-use orbit_proto::ActionError;
+use orbit_proto::{ActionError, managed};
 use serde_json::Value;
 use tokio::sync::Notify;
 
-use super::super::{host, host_remote_control, nats, sync::MacSync};
+use super::super::{host, host_remote_control, ipc::NatsHandle, nats, sync::MacSync};
 use super::job::{self, Desired, Job, LABELS, Missing, NO_DOMAIN, NO_SERVICE, Tools};
 use nats::ToolOrderParams;
 
@@ -45,23 +48,36 @@ pub(super) trait Host: Send + Sync {
     /// The engine's and the driver's services, `None` for one launchd does not hold.
     fn services(&self, uid: u32) -> io::Result<[Option<Service>; 2]>;
     fn sdks(&self, user: &User) -> Sdks;
+    /// What the Hub manages on this Mac now, asked for at this moment. `None` while the Hub does not answer: the cached
+    /// inventory may predate a pin.
+    fn policy(&self) -> Option<managed::Inventory>;
 }
 
-pub(super) struct LiveHost {
+pub(in crate::macos) struct LiveHost {
     user: Option<String>,
     sync: Arc<MacSync>,
     /// Wakes the full node state, which lists the installed Tools.
     installed: Arc<Notify>,
+    connected: Arc<AtomicBool>,
+    hub: Arc<RwLock<Option<NatsHandle>>>,
     /// npm's global package folder. Asking npm takes a Node start, so it is asked again only after an install.
     npm_root: Mutex<Option<PathBuf>>,
 }
 
 impl LiveHost {
-    pub(super) fn new(user: Option<String>, sync: Arc<MacSync>, installed: Arc<Notify>) -> Self {
+    pub(in crate::macos) fn new(
+        user: Option<String>,
+        sync: Arc<MacSync>,
+        installed: Arc<Notify>,
+        connected: Arc<AtomicBool>,
+        hub: Arc<RwLock<Option<NatsHandle>>>,
+    ) -> Self {
         Self {
             user,
             sync,
             installed,
+            connected,
+            hub,
             npm_root: Mutex::default(),
         }
     }
@@ -154,6 +170,17 @@ impl Host for LiveHost {
         };
         let [engine, driver] = LABELS;
         Ok([service(engine)?, service(driver)?])
+    }
+
+    fn policy(&self) -> Option<managed::Inventory> {
+        if !self.connected.load(Ordering::Relaxed) {
+            return None;
+        }
+        let hub = self.hub.read().ok()?.clone()?;
+        tokio::runtime::Handle::current()
+            .block_on(self.sync.sync_policy_from_hub(&hub))
+            .inspect_err(|err| tracing::debug!(%err, "no policy for the postponed Node update"))
+            .ok()
     }
 
     fn sdks(&self, user: &User) -> Sdks {
