@@ -55,7 +55,7 @@ pub(crate) enum ToolError {
     #[error("{code}: {message}")]
     Failure { code: &'static str, message: String },
     /// A `Failure` from a launch's or first queued send's typed model or effort refusal. Its
-    /// serialized error adds `task_refusal` (fixed Station text) beside `code` and `message`.
+    /// serialized error adds `task_refusal` (fixed Conn Server text) beside `code` and `message`.
     #[error("{code}: {message}")]
     Refused {
         code: &'static str,

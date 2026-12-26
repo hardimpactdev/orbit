@@ -1,16 +1,16 @@
-//! Which host a checkout uses: T3's `SourceControlProviderRegistry` (`resolveHandle`,
+//! Which host a checkout uses: upstream's `SourceControlProviderRegistry` (`resolveHandle`,
 //! `detectProviderContext`, `selectProviderContext`, `refineContext`) and
 //! `refineUnknownRemoteProvider` (`source-control-core/src/server/discovery.ts`).
 //!
 //! - The checkout's remotes come from `git remote -v`; the registry recognises each one, and
 //!   `origin` wins, then the first known host, then the first remote.
 //! - A remote on an unknown host is refined only by GitHub credentials for that host.
-//! - Caches, as T3's: a checkout's answer 5 s (2,048 checkouts; failures not kept), an unknown
+//! - Caches, as upstream's: a checkout's answer 5 s (2,048 checkouts; failures not kept), an unknown
 //!   server's verdict 5 minutes when every integration answered (512 servers), cleared when
 //!   the settings change.
 //!
-//! Not ported: T3's VCS detection cache (5 minutes, stat-checked) and jj checkouts. Each
-//! detection here runs `git rev-parse` before `git remote -v`; a warm T3 server runs only the
+//! Not ported: upstream's VCS detection cache (5 minutes, stat-checked) and jj checkouts. Each
+//! detection here runs `git rev-parse` before `git remote -v`; a warm upstream server runs only the
 //! second.
 
 use std::{
@@ -50,7 +50,7 @@ pub struct Remote {
     pub push_url: Option<String>,
 }
 
-/// `detectProvider` failed: T3's `SourceControlProviderError` with this detail.
+/// `detectProvider` failed: upstream's `SourceControlProviderError` with this detail.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("Failed to detect source control provider.")]
 pub struct DetectError;
@@ -278,7 +278,7 @@ impl Detector {
         }
     }
 
-    /// The settings changed: unknown servers are asked again (T3's `subscribeChanges`).
+    /// The settings changed: unknown servers are asked again (upstream's `subscribeChanges`).
     pub fn settings_changed(&self) {
         self.unknown.invalidate_all();
     }

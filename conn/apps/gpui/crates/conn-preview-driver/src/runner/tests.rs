@@ -1,4 +1,4 @@
-//! The runner against a scripted page: the shape of T3's answers, its errors, and its queue.
+//! The runner against a scripted page: the shape of upstream's answers, its errors, and its queue.
 
 use conn_contract::{
     PreviewNavStatus, PreviewNavStatusIdle, PreviewOpenInputRuntime, PreviewSessionSnapshot,
@@ -269,7 +269,7 @@ async fn status_uses_the_cached_title_if_a_redirect_replaces_the_document() {
 }
 
 #[tokio::test]
-async fn status_describes_the_hosted_tab_like_t3() {
+async fn status_describes_the_hosted_tab_like_upstream() {
     let page = FakePage::new(page_script(|_, _| Ok(json!({}))));
     let response = runner(&page)
         .respond(request(PreviewAutomationOperation::Status, json!({})))
@@ -563,7 +563,7 @@ async fn unsupported_operations_answer_with_t3s_error_and_never_hang() {
     );
 }
 
-/// Conn Server before 0.5.4 relays `preview_open` on a named desktop tab as T3's `open`. The
+/// Conn Server before 0.5.4 relays `preview_open` on a named desktop tab as upstream's `open`. The
 /// host serves one tab, so `open` shows it: it answers with the tab's status, and loads the
 /// address first when the agent gave one.
 #[tokio::test]
@@ -1122,7 +1122,7 @@ fn strip_query_params_cuts_only_the_named_params() {
 }
 
 #[test]
-fn normalizes_preview_urls_like_t3() {
+fn normalizes_preview_urls_like_upstream() {
     assert_eq!(
         normalize_preview_url("localhost:5173").unwrap(),
         "http://localhost:5173/"

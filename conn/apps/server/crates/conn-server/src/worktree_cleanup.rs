@@ -1,4 +1,4 @@
-//! Worktree cleanup, as T3's storage cleanup removes managed worktrees
+//! Worktree cleanup, as upstream's storage cleanup removes managed worktrees
 //! (`apps/server/src/storageCleanup.ts`, `cleanWorktrees`).
 //!
 //! The rules come from `storageCleanup` and the per-project `worktreeCleanup` override: after N
@@ -390,7 +390,7 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub outcome: Outcome,
-    /// T3's report text, starting with a capital.
+    /// Upstream's report text, starting with a capital.
     pub reason: String,
     pub path: PathBuf,
     pub thread_id: String,
@@ -748,7 +748,7 @@ impl Sweep<'_> {
             .await
             .unwrap_or_default();
         let (live_keys, deleted_keys) = keys.split_at(pass.threads.len().min(keys.len()));
-        // Groups keep the order threads were read in, as T3's `Map.groupBy`.
+        // Groups keep the order threads were read in, as upstream's `Map.groupBy`.
         let mut groups: Vec<(PathBuf, Vec<&Value>)> = Vec::new();
         let mut group_of: HashMap<&PathBuf, usize> = HashMap::new();
         for (thread, key) in pass.threads.iter().zip(live_keys) {
@@ -1251,7 +1251,7 @@ impl Sweep<'_> {
         Ok(GitRule::NotDue)
     }
 
-    /// Not in T3: a stored folder binding at or below the worktree, read from the thread
+    /// Not in upstream: a stored folder binding at or below the worktree, read from the thread
     /// records themselves (deleted threads too), keeps it. A read that fails stops the removal.
     async fn holds_bound_folder(&self, c: &Candidate<'_>) -> Result<Option<Keep>, String> {
         let bindings = self.inner.engine.folder_bindings().await?;
@@ -1283,7 +1283,7 @@ impl Sweep<'_> {
         if let Some(keep) = self.holds_bound_folder(c).await? {
             return Ok(Some(keep));
         }
-        // T3 reads every binding, then only this worktree's shells.
+        // Upstream reads every binding, then only this worktree's shells.
         let (bindings, projects) = self.inner.engine.worktree_bindings().await?;
         if contains_project_root(c, &projects, project_root).await {
             return Ok(Some(Keep::because("contains a project checkout")));

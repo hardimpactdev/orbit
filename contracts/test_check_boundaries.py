@@ -115,7 +115,7 @@ class Boundaries(unittest.TestCase):
             self.assertIn("resolves orbit-hub-operations, which is Orbit's only", found[0])
 
     def test_shipped_binaries_forbid_non_dev_dependencies(self):
-        gateway_normal = package(
+        hub_normal = package(
             "orbit-hub",
             "crates/hub/Cargo.toml",
             [path_dep("orbit-agent", "crates/agent")],
@@ -130,19 +130,19 @@ class Boundaries(unittest.TestCase):
             "crates/agent/Cargo.toml",
             [path_dep("orbit-dns", "crates/dns")],
         )
-        found = self.check(gateway_normal, helper_build, agent_normal)
+        found = self.check(hub_normal, helper_build, agent_normal)
         self.assertEqual(len(found), 3, found)
         self.assertIn("shipped binary crate `orbit-agent` is forbidden", found[0])
         self.assertIn("shipped binary crate `orbit-hub` is forbidden", found[1])
         self.assertIn("shipped binary crate `orbit-dns` is forbidden", found[2])
 
     def test_shipped_binaries_allow_dev_dependencies(self):
-        gateway_dev = package(
+        hub_dev = package(
             "orbit-hub",
             "crates/hub/Cargo.toml",
             [path_dep("orbit-agent", "crates/agent", kind="dev")],
         )
-        self.assertEqual(self.check(gateway_dev), [])
+        self.assertEqual(self.check(hub_dev), [])
 
 
 if __name__ == "__main__":

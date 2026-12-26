@@ -640,7 +640,7 @@ pub enum Delivery {
     Steer,
 }
 
-/// A user message (`SDKUserMessage`), as T3's `claudeUserMessage` builds it. `content` is a
+/// A user message (`SDKUserMessage`), as upstream's `claudeUserMessage` builds it. `content` is a
 /// string, or blocks when the message carries images.
 pub fn user_message_value(content: Value, uuid: &str, delivery: Delivery) -> Value {
     let mut message = json!({

@@ -45,7 +45,7 @@ pub struct Web {
     pub serve: Serve,
 }
 
-/// What serves a web root (the Gateway's `presets::web_serve`).
+/// What serves a web root (the Hub's `presets::web_serve`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Serve {

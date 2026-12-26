@@ -344,7 +344,7 @@ fn conn_guest(ctx: &MacContext) -> vmpal::SystemGuest {
     })
 }
 
-/// The Mac's WireGuard address, which its host Station registration reaches Hub from.
+/// The Mac's WireGuard address, which its host Conn Server registration reaches Hub from.
 pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<std::net::Ipv4Addr> {
     wg.interface()?;
     wg.list()
@@ -356,7 +356,7 @@ pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<std::net::Ipv4Addr> 
 }
 
 /// A prompt session of the Mac's own Conn Server serving `environment`, reached at the address it listens on.
-/// `locate` refuses a Station of another environment. No session is issued for an address that `holds_address` does not
+/// `locate` refuses a Conn Server of another environment. No session is issued for an address that `holds_address` does not
 /// find on this Mac. It needs no Instance facts.
 fn host_annotation_session(
     system: &dyn HostSystem,
@@ -364,15 +364,15 @@ fn host_annotation_session(
     holds_address: impl Fn(std::net::Ipv4Addr) -> Result<bool, String>,
     environment: &str,
 ) -> Result<Session, String> {
-    let station = orbit_agent::conn_guest::host::locate(system, environment)?;
+    let conn_server = orbit_agent::conn_guest::host::locate(system, environment)?;
     let foreign =
         "conn.unavailable: the host Conn Server is not set to listen on an address of this Mac";
-    let at = station.address().ok_or(foreign)?;
+    let at = conn_server.address().ok_or(foreign)?;
     if !holds_address(*at.ip()).map_err(|e| format!("conn.unavailable: {e}"))? {
         return Err(foreign.into());
     }
     orbit_agent::conn_guest::relay_session(
-        &|args| run(&station, args),
+        &|args| run(&conn_server, args),
         format!("http://{at}"),
         Access::Prompt,
     )
@@ -398,7 +398,7 @@ impl MacRpcHandler {
         move |environment| {
             host_annotation_session(
                 &system,
-                &|station, args| station.cli(args),
+                &|conn_server, args| conn_server.cli(args),
                 host::holds_address,
                 environment,
             )
@@ -602,7 +602,7 @@ struct ToolOrderParams {
     /// An exact version to install, for a manager that pins ([`tool_pins::macos_pins_exact_version`]).
     #[serde(default)]
     desired_version: Option<String>,
-    /// Whether Orbit installed or adopted the package. An older Gateway leaves it out for the Tools it owns.
+    /// Whether Orbit installed or adopted the package. An older Hub leaves it out for the Tools it owns.
     #[serde(default = "owned_when_unset")]
     package_owned: bool,
     /// For the `agent` manager: the pinned tarball `{url, sha256, source}` ([`orbit_agent_tools::tarball`]).
@@ -1981,7 +1981,7 @@ enum MacSwapOutcome {
 /// Drains unrelated active orders up to `order_grace`, atomically seals admission for restart, then
 /// flushes and starts `pending`'s swap. If active orders remain past `order_grace` or the NATS
 /// flush times out or errors, persists `tool.agent_update_busy` before dropping the [`FenceGuard`]
-/// to reopen order admission so the Gateway retries cleanly without cutting off a running Mac
+/// to reopen order admission so the Hub retries cleanly without cutting off a running Mac
 /// check or signing job.
 async fn swap_when_drained<E: std::fmt::Display>(
     in_flight: &InFlight,
@@ -2512,7 +2512,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn package_ownership_defaults_to_owned_for_older_gateways() {
+    fn package_ownership_defaults_to_owned_for_older_hubs() {
         let p = params(json!({"manager": "brew", "package": "jq"}));
         assert!(p.package_owned);
         assert_eq!(p.desired_version, None);

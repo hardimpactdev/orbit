@@ -1,8 +1,8 @@
 //! Environment themes (`environmentTheme.ts`): the theme files published in
 //! `<state-dir>/themes`, their background images, and publishing one.
 //!
-//! The rules come from T3: `themes/upstream.json` and `themes/cases.json` were recorded once
-//! from T3's code and are hand-owned. T3 watches the folder; this server reads it again when a
+//! The rules come from upstream: `themes/upstream.json` and `themes/cases.json` were recorded once
+//! from upstream's code and are hand-owned. Upstream watches the folder; this server reads it again when a
 //! caller asks (`refresh`), and a config subscription asks once a second. A folder whose
 //! entries did not change is not read again.
 
@@ -34,7 +34,7 @@ const INVALID_ID: &str =
 const NOT_PUBLISHED: &str =
     "could not be published. The themes directory may be full or not writable.";
 
-/// What T3's shared theme modules hold (`themes/upstream.json`).
+/// What upstream's shared theme modules hold (`themes/upstream.json`).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Upstream {
@@ -145,7 +145,7 @@ fn colors(value: &Value) -> Option<Value> {
 }
 
 /// `EnvironmentThemeFile` decoded from JSON: unknown keys dropped, texts trimmed. `None`
-/// where T3's decode fails.
+/// where upstream's decode fails.
 pub fn decode_theme_file(value: &Value) -> Option<Map<String, Value>> {
     let input = value.as_object()?;
     let mut out = Map::new();
@@ -737,9 +737,9 @@ mod tests {
         assert!(is_unpublishable(&upstream.default_id));
     }
 
-    /// T3's own decode, encode and checks (`themes/cases.json`).
+    /// Upstream's own decode, encode and checks (`themes/cases.json`).
     #[test]
-    fn matches_the_recorded_t3_cases() {
+    fn matches_the_recorded_upstream_cases() {
         let cases: Vec<Case> = serde_json::from_str(include_str!("themes/cases.json")).unwrap();
         let mut checked = 0;
         for case in cases {
@@ -750,7 +750,7 @@ mod tests {
                     encoded,
                     has_colors: colors,
                 } => {
-                    // T3 parses after TextDecoder; a BOM there fails JSON.parse.
+                    // Upstream parses after TextDecoder; a BOM there fails JSON.parse.
                     let ours = if raw.starts_with('\u{feff}') {
                         None
                     } else {
@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_t3_refuses() {
+    fn refuses_what_upstream_refuses() {
         let dir = temp_dir("refuse");
         let themes = Themes::open(dir.clone());
         let message = |r: Result<Revert, Refused>| r.err().unwrap().message();

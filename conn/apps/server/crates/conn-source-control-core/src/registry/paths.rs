@@ -1,5 +1,5 @@
 //! The URL path routes of the host definitions, without a regex engine. Each function names the
-//! T3 pattern it follows. JavaScript's `\d` under the `u` flag is ASCII digits only, and
+//! Upstream pattern it follows. JavaScript's `\d` under the `u` flag is ASCII digits only, and
 //! `[^/]+` is one non-empty path segment.
 
 /// A route match: the repository path (as written in the URL's path) and the number's digits.

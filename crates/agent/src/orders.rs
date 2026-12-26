@@ -22,7 +22,7 @@ use orbit_proto::{
 
 use crate::journal::{Answered, Journal, Recall, answer};
 
-/// How long the agent waits before looking for its durable consumer again; the Gateway creates it.
+/// How long the agent waits before looking for its durable consumer again; the Hub creates it.
 const CONSUMER_WAIT: Duration = Duration::from_secs(2);
 /// Orders running concurrently per node.
 pub const ORDER_SLOTS: usize = stream::ORDER_SLOTS;
@@ -47,7 +47,7 @@ pub(crate) fn finalize(
             orbit_redact::redact_command_output(kind, &mut output);
             ActionResult::success(id, output)
         }
-        // One place for every action: a failed step's output can carry a secret, and the error reaches the Gateway.
+        // One place for every action: a failed step's output can carry a secret, and the error reaches the Hub.
         Err(error) => ActionResult::failure(
             id,
             error.map_message(|text| orbit_redact::redact_credentials(&text)),
@@ -346,7 +346,7 @@ impl<H: OrderHandler> OrderConsumer<H, JetStreamReceipts> {
                         tracing::info!(
                             %err,
                             consumer = %consumer_name,
-                            "waiting for the Gateway to make this node's consumer"
+                            "waiting for the Hub to make this node's consumer"
                         );
                         waited = true;
                     }

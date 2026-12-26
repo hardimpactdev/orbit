@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { cargoArgs } from "../build";
-import { builtGateway, hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
+import { builtHub, hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
 import { layout, root } from "../lib/world";
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const build_sha = sha();
@@ -53,7 +53,7 @@ test("managed staging keeps A selected and B raw with a bare digest and distinct
     const build = { build_sha, candidates: locked, release };
     writeFileSync(dir + "/" + manifest, JSON.stringify(build));
     expect(verifiedBuild(dir, true)).toEqual(build);
-    expect(() => builtGateway(dir, "{}")).toThrow("missing build output");
+    expect(() => builtHub(dir, "{}")).toThrow("missing build output");
     expect(b.commit.slice(0, 12)).not.toBe(build_sha.slice(0, 12));
     const { upload, initial, current, texts } = layout(build);
     const short = build_sha.slice(0, 12);
@@ -66,10 +66,10 @@ test("managed staging keeps A selected and B raw with a bare digest and distinct
     });
     expect(texts[upload + "/sha256"]).toBe(release.sha256);
     writeFileSync(gateway + "-b", binary(build_sha));
-    expect(() => verifiedBuild(dir, true)).toThrow("invalid Gateway release pair");
+    expect(() => verifiedBuild(dir, true)).toThrow("invalid Hub release pair");
     release.sha256 = hash(gateway);
     writeFileSync(dir + "/" + manifest, JSON.stringify(build));
-    expect(() => verifiedBuild(dir, true)).toThrow("invalid Gateway release pair");
+    expect(() => verifiedBuild(dir, true)).toThrow("invalid Hub release pair");
   } finally {
     rmSync(dir, { recursive: true });
   }

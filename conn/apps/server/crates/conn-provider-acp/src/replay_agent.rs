@@ -26,7 +26,7 @@ pub(crate) struct Script {
     /// Every frame we wrote, as parsed JSON, for the stub comparison and for debugging.
     pub written: Vec<Value>,
     pub processes: usize,
-    /// Labels held until released (T3's replay gate).
+    /// Labels held until released (upstream's replay gate).
     pub gates: HashSet<String>,
     /// Wakes the agent when a gate opens.
     pub gate_opened: Arc<Notify>,
@@ -143,7 +143,7 @@ impl Agent {
                             break;
                         }
                     }
-                    // Not in T3's script: a line that is not JSON-RPC (`agy`'s sign-in URL).
+                    // Not in upstream's script: a line that is not JSON-RPC (`agy`'s sign-in URL).
                     Some("emit_raw") => {
                         out.push(Value::String(
                             entry["line"].as_str().unwrap_or_default().to_owned(),
@@ -342,7 +342,7 @@ fn materialize(value: &Value, workspace: &str) -> Value {
     }
 }
 
-/// T3's `matchesExpected`.
+/// Upstream's `matchesExpected`.
 pub(crate) fn matches_expected(expected: &Value, actual: &Value, workspace: &str) -> bool {
     if expected == "<any>" {
         return true;
@@ -393,7 +393,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_like_the_t3_replay_agent() {
+    fn matches_like_the_upstream_replay_agent() {
         let ws = "/w";
         assert!(
             matches_expected(&json!("<any>"), &json!({"x": 1}), ws),

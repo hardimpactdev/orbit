@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Exports the Gateway operations a panel may call through Conn's `api.send` Desktop
+// Exports the Hub operations a panel may call through Conn's `api.send` Desktop
 // bridge from the published docs/openapi.json as one TypeScript module. The module is a slice of
 // the document, not a translation: the operations' path items and the components they reference,
 // byte-for-byte as JSON values. TypeScript derives the types from it (src/schema.ts). Nothing pins

@@ -32,14 +32,14 @@ export function environment(w: World, node: Node, container: string) {
 }
 
 // Another repository on the world's own Git origin, with everything the first one has. The
-// Gateway gives each repository to one Project only.
+// Hub gives each repository to one Project only.
 export const repositoryUrl = (w: World, name: string) => `https://${w.ips.gateway}/${name}.git`;
 export function repository(w: World, name: string) {
   script(w, "gateway", `cp -a /srv/origin.git /srv/${name}.git`);
   return repositoryUrl(w, name);
 }
 
-// The gateway's own records, read beside the running Gateway.
+// The gateway's own records, read beside the running Hub.
 export const records = (w: World, sql: string) =>
   JSON.parse(exec(w, "gateway", ["sqlite3", "-readonly", "-json", "/var/lib/orbit/hub.db", sql]) || "[]") as any[];
 

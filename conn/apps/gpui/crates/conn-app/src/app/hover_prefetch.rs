@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::sidebar::hover_card_state::OPEN_DELAY;
 
 /// How long the entry lives without a new hover.
@@ -93,7 +93,7 @@ impl SpeculativeThreads {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Closes the entry if it timed out, and keeps it while its row is hovered.
     fn expire_speculative(&mut self, now: Instant, cx: &mut Context<'_, Self>) {
         let hovered = self.thread_hover.open_for().map(str::to_owned);

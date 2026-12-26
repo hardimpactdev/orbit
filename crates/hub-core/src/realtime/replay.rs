@@ -1,4 +1,4 @@
-//! An ordered JetStream pull consumer per replay grant. The Gateway checks each pull's
+//! An ordered JetStream pull consumer per replay grant. The Hub checks each pull's
 //! reply address before JetStream delivers to it.
 
 use std::time::Duration;

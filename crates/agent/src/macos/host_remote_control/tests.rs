@@ -113,7 +113,7 @@ fn check_host_install_and_cleanup(lose_setup: bool) {
         assert_eq!(restart.status(), Some(Status::NotRunning));
     }
     let off = Desired::parse("mini", &json!({"settings":{"remote_control":false}})).unwrap();
-    // With intact state the Technician can clean up even after logout.
+    // With intact state the Orbit Agent can clean up even after logout.
     let console = lose_setup.then_some(501);
     restart
         .apply(Some(off.clone()), console, |_| panic!("off"), execute)

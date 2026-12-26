@@ -1,4 +1,4 @@
-//! Orbit Gateway profile, workspace, appearance, and desktop settings sync.
+//! Orbit Hub profile, workspace, appearance, and desktop settings sync.
 //!
 //! Port of Conn's `packages/client-runtime/src/orbitGateway/{client,profileDocument,sectionMerge,
 //! workspaceMerge,profileSync}.ts` against `https://hub.orbit/api/v1/conn`:
@@ -20,9 +20,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use super::client::OrbitErrorReason;
-use super::gateway::{
-    GatewayRequest, GatewayResponse, GatewayTransport, OrbitGateway, contract_request,
-};
+use super::hub::{HubRequest, HubResponse, HubTransport, OrbitHub, contract_request};
 mod panels;
 pub use panels::{
     HostedPanelRoute, PanelDriver, PanelItem, PanelRouteClaim, PanelRouteClaimRequest,
@@ -38,23 +36,23 @@ pub const APPEARANCE_SECTION: &str = "appearance";
 pub const DESKTOP_DEVICE_SECTION: &str = "devices.desktop";
 /// Section name for synced Orbit-hosted web panel descriptors shared across desktop and mobile.
 pub const PANELS_SECTION: &str = "panels";
-/// Gateway conflict code returned on stale version writes.
+/// Hub conflict code returned on stale version writes.
 pub const SETTINGS_VERSION_CONFLICT: &str = "conn.settings_version_conflict";
 /// Maximum retries on version conflict before returning an error.
 const MAX_CONFLICT_ATTEMPTS: usize = 3;
-/// Maximum custom themes synced in one profile (Gateway limit).
+/// Maximum custom themes synced in one profile (Hub limit).
 pub const MAX_CUSTOM_THEMES: usize = 50;
-/// Maximum keys allowed in a `devices.*` section (Gateway limit).
+/// Maximum keys allowed in a `devices.*` section (Hub limit).
 pub const MAX_DEVICE_KEYS: usize = 128;
-/// Maximum synced panels allowed in a profile `panels` section (Gateway limit).
+/// Maximum synced panels allowed in a profile `panels` section (Hub limit).
 pub const MAX_PROFILE_PANELS: usize = 64;
 
 /// Error from Orbit profile reads or writes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProfileError {
-    #[error("The Orbit Gateway did not answer: {0}")]
+    #[error("The Orbit Hub did not answer: {0}")]
     Unreachable(String),
-    #[error("The Orbit Gateway sent an unexpected {path} response.")]
+    #[error("The Orbit Hub sent an unexpected {path} response.")]
     InvalidResponse { path: String },
     #[error("Orbit profile settings conflicted with a newer version.")]
     VersionConflict,
@@ -62,10 +60,10 @@ pub enum ProfileError {
         "Set a usable url or dev.url before switching this panel away from its only preview URL."
     )]
     PreviewOnlyRoute,
-    #[error("This Orbit Gateway does not support this operation.")]
+    #[error("This Orbit Hub does not support this operation.")]
     Unsupported,
     #[error("{message}")]
-    Gateway {
+    Hub {
         code: String,
         message: String,
         status: u16,
@@ -83,12 +81,12 @@ impl ProfileError {
             Self::InvalidResponse { .. } => OrbitErrorReason::InvalidResponse,
             Self::VersionConflict => OrbitErrorReason::VersionConflict,
             Self::Unsupported | Self::PreviewOnlyRoute => OrbitErrorReason::Unsupported,
-            Self::Gateway { code, status, .. } => match (*status, code.as_str()) {
+            Self::Hub { code, status, .. } => match (*status, code.as_str()) {
                 (403, "peer.identity_unknown") => OrbitErrorReason::NotANode,
                 (403, "node_access.required") => OrbitErrorReason::AccessRequired,
                 (409, "extension.disabled") => OrbitErrorReason::ExtensionDisabled,
                 (404, _) => OrbitErrorReason::NotFound,
-                _ => OrbitErrorReason::Gateway,
+                _ => OrbitErrorReason::Hub,
             },
         }
     }
@@ -151,7 +149,7 @@ pub struct OrbitProfileSettings {
     pub document: Map<String, Value>,
     /// Original panels JSON for lossless field edits, including opaque numbers and escapes.
     pub panels_json: Option<String>,
-    /// Per-section version metadata, or `None` when talking to an older Gateway without PATCH.
+    /// Per-section version metadata, or `None` when talking to an older Hub without PATCH.
     pub sections: Option<BTreeMap<String, SectionMeta>>,
 }
 
@@ -321,9 +319,9 @@ impl Default for OrbitSyncPrefs {
 // Normalization & 3-way merges (matching Conn's workspaceMerge.ts & sectionMerge.ts)
 // ---------------------------------------------------------------------------
 
-/// Trims a string as the Orbit Gateway stores it, turning empty strings into `None`.
+/// Trims a string as the Orbit Hub stores it, turning empty strings into `None`.
 #[must_use]
-pub fn gateway_text(value: Option<&str>) -> Option<String> {
+pub fn hub_text(value: Option<&str>) -> Option<String> {
     let trimmed = value?.trim();
     if trimmed.is_empty() {
         None
@@ -332,10 +330,10 @@ pub fn gateway_text(value: Option<&str>) -> Option<String> {
     }
 }
 
-fn gateway_texts(values: &[String]) -> Vec<String> {
+fn hub_texts(values: &[String]) -> Vec<String> {
     values
         .iter()
-        .filter_map(|v| gateway_text(Some(v.as_str())))
+        .filter_map(|v| hub_text(Some(v.as_str())))
         .collect()
 }
 
@@ -344,10 +342,10 @@ fn workspace_to_wire(ws: &OrbitWorkspace) -> Value {
         "id": ws.id.trim(),
         "name": ws.name.trim(),
         "color": ws.color.trim(),
-        "icon": gateway_text(ws.icon.as_deref()),
-        "image": gateway_text(ws.image.as_deref()),
-        "projectRefs": gateway_texts(&ws.project_refs),
-        "projectKeys": gateway_texts(&ws.project_keys),
+        "icon": hub_text(ws.icon.as_deref()),
+        "image": hub_text(ws.image.as_deref()),
+        "projectRefs": hub_texts(&ws.project_refs),
+        "projectKeys": hub_texts(&ws.project_keys),
     })
 }
 
@@ -355,13 +353,13 @@ fn same_workspace(left: Option<&OrbitWorkspace>, right: Option<&OrbitWorkspace>)
     match (left, right) {
         (None, None) => true,
         (Some(l), Some(r)) => {
-            gateway_text(Some(&l.id)) == gateway_text(Some(&r.id))
-                && gateway_text(Some(&l.name)) == gateway_text(Some(&r.name))
-                && gateway_text(Some(&l.color)) == gateway_text(Some(&r.color))
-                && gateway_text(l.icon.as_deref()) == gateway_text(r.icon.as_deref())
-                && gateway_text(l.image.as_deref()) == gateway_text(r.image.as_deref())
-                && gateway_texts(&l.project_refs) == gateway_texts(&r.project_refs)
-                && gateway_texts(&l.project_keys) == gateway_texts(&r.project_keys)
+            hub_text(Some(&l.id)) == hub_text(Some(&r.id))
+                && hub_text(Some(&l.name)) == hub_text(Some(&r.name))
+                && hub_text(Some(&l.color)) == hub_text(Some(&r.color))
+                && hub_text(l.icon.as_deref()) == hub_text(r.icon.as_deref())
+                && hub_text(l.image.as_deref()) == hub_text(r.image.as_deref())
+                && hub_texts(&l.project_refs) == hub_texts(&r.project_refs)
+                && hub_texts(&l.project_keys) == hub_texts(&r.project_keys)
         }
         _ => false,
     }
@@ -479,12 +477,12 @@ pub fn merge_workspaces(
     ordered
 }
 
-/// Converts a section JSON object into the exact form the Orbit Gateway stores:
+/// Converts a section JSON object into the exact form the Orbit Hub stores:
 /// trims strings, converts empty strings to `null`, and omits empty JSON objects `{}` (which PHP's
 /// JSON decoder cannot distinguish from `[]` and rejects with HTTP 422).
 #[must_use]
-pub fn to_gateway_form(section: &Map<String, Value>) -> Map<String, Value> {
-    match gateway_value(&Value::Object(section.clone())) {
+pub fn to_hub_form(section: &Map<String, Value>) -> Map<String, Value> {
+    match hub_value(&Value::Object(section.clone())) {
         Value::Object(map) => map,
         _ => Map::new(),
     }
@@ -494,7 +492,7 @@ fn is_empty_map(value: &Value) -> bool {
     matches!(value, Value::Object(map) if map.is_empty())
 }
 
-fn gateway_value(value: &Value) -> Value {
+fn hub_value(value: &Value) -> Value {
     match value {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -507,14 +505,14 @@ fn gateway_value(value: &Value) -> Value {
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(gateway_value)
+                .map(hub_value)
                 .filter(|v| !is_empty_map(v))
                 .collect(),
         ),
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                let normalized = gateway_value(v);
+                let normalized = hub_value(v);
                 if !is_empty_map(&normalized) {
                     out.insert(k.clone(), normalized);
                 }
@@ -874,13 +872,13 @@ pub fn workspace_matches_project(
 }
 
 // ---------------------------------------------------------------------------
-// Async Gateway client
+// Async Hub client
 // ---------------------------------------------------------------------------
 
-/// Orbit Gateway client for `/me`, `/profiles`, and `/profiles/{id}/settings`.
+/// Orbit Hub client for `/me`, `/profiles`, and `/profiles/{id}/settings`.
 #[derive(Clone)]
 pub struct OrbitProfileClient {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
 }
 
 impl std::fmt::Debug for OrbitProfileClient {
@@ -890,29 +888,29 @@ impl std::fmt::Debug for OrbitProfileClient {
 }
 
 impl OrbitProfileClient {
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         Self { transport }
     }
 
     /// The Hub this client's last verified connection reached, read right after a call it
-    /// answered ([`GatewayTransport::hub_identity`]).
+    /// answered ([`HubTransport::hub_identity`]).
     #[must_use]
     pub fn hub_identity(&self) -> Option<String> {
         self.transport.hub_identity()
     }
 
     /// Live client targeting `https://hub.orbit` with macOS system keychain roots.
-    pub fn live() -> Result<Self, super::gateway::GatewayError> {
-        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
+    pub fn live() -> Result<Self, super::hub::HubError> {
+        Ok(Self::new(Arc::new(OrbitHub::new()?)))
     }
 
-    async fn call<T: DeserializeOwned>(&self, request: GatewayRequest) -> ProfileResult<T> {
+    async fn call<T: DeserializeOwned>(&self, request: HubRequest) -> ProfileResult<T> {
         let path = request.path.clone();
         let response = self.send(request).await?;
         read_envelope(&path, response)
     }
 
-    async fn send(&self, request: GatewayRequest) -> ProfileResult<GatewayResponse> {
+    async fn send(&self, request: HubRequest) -> ProfileResult<HubResponse> {
         self.transport
             .send(request)
             .await
@@ -931,13 +929,13 @@ impl OrbitProfileClient {
                 let legacy = read_envelope::<Value>(&path, response).unwrap_or(Value::Null);
                 Ok(node_from_conn_me(me, &legacy))
             }
-            Ok(Reply::Refusal(code, body)) => Err(ProfileError::Gateway {
+            Ok(Reply::Refusal(code, body)) => Err(ProfileError::Hub {
                 code: code.code.to_owned(),
                 message: body.error.message,
                 status: response.status,
             }),
-            // An answer the definition does not document: an older Gateway's node without
-            // `profile`, another 2xx, a code it does not list, a body that is not the Gateway's.
+            // An answer the definition does not document: an older Hub's node without
+            // `profile`, another 2xx, a code it does not list, a body that is not the Hub's.
             // Read exactly as before; nothing is sent again.
             Err(_) => decode_node(&read_envelope(&path, response)?, &path),
         }
@@ -945,7 +943,7 @@ impl OrbitProfileClient {
 
     /// `GET /profiles`
     pub async fn profiles(&self) -> ProfileResult<Vec<OrbitProfile>> {
-        let data: Value = self.call(GatewayRequest::get("/profiles")).await?;
+        let data: Value = self.call(HubRequest::get("/profiles")).await?;
         let arr = data.as_array().ok_or(ProfileError::InvalidResponse {
             path: "/profiles".to_owned(),
         })?;
@@ -956,7 +954,7 @@ impl OrbitProfileClient {
     pub async fn create_profile(&self, name: &str) -> ProfileResult<OrbitProfile> {
         let body = json!({ "name": name }).to_string();
         let data = self
-            .call(GatewayRequest::post("/profiles").with_body(body))
+            .call(HubRequest::post("/profiles").with_body(body))
             .await?;
         decode_profile(&data, "/profiles")
     }
@@ -965,7 +963,7 @@ impl OrbitProfileClient {
     pub async fn bind_profile(&self, profile_id: i64) -> ProfileResult<OrbitNode> {
         let body = json!({ "profile_id": profile_id }).to_string();
         let data = self
-            .call(GatewayRequest::put("/me/profile").with_body(body))
+            .call(HubRequest::put("/me/profile").with_body(body))
             .await?;
         decode_node(&data, "/me/profile")
     }
@@ -973,7 +971,7 @@ impl OrbitProfileClient {
     /// `GET /profiles/{id}/settings`
     pub async fn settings(&self, profile_id: i64) -> ProfileResult<OrbitProfileSettings> {
         let path = format!("/profiles/{profile_id}/settings");
-        let data: Box<RawValue> = self.call(GatewayRequest::get(path)).await?;
+        let data: Box<RawValue> = self.call(HubRequest::get(path)).await?;
         decode_settings(&data, "/profiles/settings")
     }
 
@@ -1010,7 +1008,7 @@ impl OrbitProfileClient {
                 if name == PANELS_SECTION {
                     value.clone()
                 } else {
-                    to_gateway_form(value)
+                    to_hub_form(value)
                 }
             });
             normalized.insert(
@@ -1036,9 +1034,7 @@ impl OrbitProfileClient {
         }
         let body = serde_json::to_string(&Body { sections }).map_err(|_| invalid("sections"))?;
         let path = format!("/profiles/{profile_id}/settings");
-        let data: Box<RawValue> = self
-            .call(GatewayRequest::patch(path).with_body(body))
-            .await?;
+        let data: Box<RawValue> = self.call(HubRequest::patch(path).with_body(body)).await?;
         decode_settings(&data, "/profiles/settings")
     }
 
@@ -1091,7 +1087,7 @@ impl OrbitProfileClient {
         ) -> Map<String, Value>,
     {
         let mut version = initial_version;
-        let mut candidate = to_gateway_form(local);
+        let mut candidate = to_hub_form(local);
         for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
             let mut patches = BTreeMap::new();
             patches.insert(
@@ -1112,9 +1108,9 @@ impl OrbitProfileClient {
                         .map_or(0, |meta| meta.version);
                     candidate = match extract_section(&latest, section_name) {
                         Some(remote_obj) => {
-                            to_gateway_form(&merge_fn(base, &to_gateway_form(local), &remote_obj))
+                            to_hub_form(&merge_fn(base, &to_hub_form(local), &remote_obj))
                         }
-                        None => to_gateway_form(local),
+                        None => to_hub_form(local),
                     };
                     version = remote_version;
                 }
@@ -1159,8 +1155,8 @@ fn decode_profile(value: &Value, path: &str) -> ProfileResult<OrbitProfile> {
     })
 }
 
-/// The `data` of a success answer as `T`, or the Gateway's refusal as a [`ProfileError`].
-fn read_envelope<T: DeserializeOwned>(path: &str, response: GatewayResponse) -> ProfileResult<T> {
+/// The `data` of a success answer as `T`, or the Hub's refusal as a [`ProfileError`].
+fn read_envelope<T: DeserializeOwned>(path: &str, response: HubResponse) -> ProfileResult<T> {
     if !(200..300).contains(&response.status) {
         let json = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
         let err_obj = json.get("error").and_then(Value::as_object);
@@ -1176,10 +1172,10 @@ fn read_envelope<T: DeserializeOwned>(path: &str, response: GatewayResponse) -> 
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .map_or_else(
-                || format!("The Orbit Gateway answered {}.", response.status),
+                || format!("The Orbit Hub answered {}.", response.status),
                 ToOwned::to_owned,
             );
-        return Err(ProfileError::Gateway {
+        return Err(ProfileError::Hub {
             code,
             message,
             status: response.status,
@@ -1208,7 +1204,7 @@ fn decode_node(value: &Value, path: &str) -> ProfileResult<OrbitNode> {
     Ok(with_legacy_identity(name, profile, value))
 }
 
-/// The node `GET /conn/me`'s definition decoded, with the identity fields an older Gateway sent
+/// The node `GET /conn/me`'s definition decoded, with the identity fields an older Hub sent
 /// beside it (`legacy` is the answer's `data`).
 fn node_from_conn_me(me: conn_hub_api::contract::ConnMe, legacy: &Value) -> OrbitNode {
     let profile = me.profile.map(|p| OrbitProfile {
@@ -1220,7 +1216,7 @@ fn node_from_conn_me(me: conn_hub_api::contract::ConnMe, legacy: &Value) -> Orbi
     with_legacy_identity(me.name, profile, legacy)
 }
 
-/// A node with the `id`, `wireguard_ip` and `profile_channel` an older Gateway sent in `data`.
+/// A node with the `id`, `wireguard_ip` and `profile_channel` an older Hub sent in `data`.
 /// Orbit's current `/conn/me` sends none of them: `0`, `""` and `None`.
 fn with_legacy_identity(name: String, profile: Option<OrbitProfile>, data: &Value) -> OrbitNode {
     let profile_channel = data
@@ -1372,7 +1368,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayError, GatewayMethod, GatewayResponse};
+    use crate::hub::{BoxFuture, HubError, HubMethod, HubResponse};
 
     fn ws(id: &str, name: &str, color: &str) -> OrbitWorkspace {
         OrbitWorkspace {
@@ -1419,14 +1415,14 @@ mod tests {
     }
 
     #[test]
-    fn to_gateway_form_trims_strings_and_strips_empty_maps() {
+    fn to_hub_form_trims_strings_and_strips_empty_maps() {
         let mut input = Map::new();
         input.insert("name".into(), json!("  Nick  "));
         input.insert("empty".into(), json!("   "));
         input.insert("emptyObj".into(), json!({}));
         input.insert("nested".into(), json!({ "a": {}, "b": " ok " }));
 
-        let out = to_gateway_form(&input);
+        let out = to_hub_form(&input);
         assert_eq!(out.get("name"), Some(&json!("Nick")));
         assert_eq!(out.get("empty"), Some(&Value::Null));
         assert!(!out.contains_key("emptyObj"));
@@ -1551,14 +1547,11 @@ mod tests {
     }
 
     struct MockTransport {
-        responses: Mutex<Vec<(GatewayMethod, String, GatewayResponse)>>,
+        responses: Mutex<Vec<(HubMethod, String, HubResponse)>>,
     }
 
-    impl GatewayTransport for MockTransport {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for MockTransport {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let mut guard = self.responses.lock().unwrap();
             let next = guard.remove(0);
             assert_eq!(request.method, next.0);
@@ -1569,16 +1562,13 @@ mod tests {
 
     #[tokio::test]
     async fn omega_workspaces_patch_uses_the_section_version_on_every_retry() {
-        struct WorkspaceGateway(Mutex<usize>);
+        struct WorkspaceHub(Mutex<usize>);
 
-        impl GatewayTransport for WorkspaceGateway {
-            fn send(
-                &self,
-                request: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for WorkspaceHub {
+            fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 let mut count = self.0.lock().unwrap();
                 let remote_version = if *count < 2 { 4 } else { 5 };
-                let (status, body) = if request.method == GatewayMethod::Get {
+                let (status, body) = if request.method == HubMethod::Get {
                     (
                         200,
                         json!({"data":{
@@ -1588,7 +1578,7 @@ mod tests {
                         }}),
                     )
                 } else {
-                    assert_eq!(request.method, GatewayMethod::Patch);
+                    assert_eq!(request.method, HubMethod::Patch);
                     assert_eq!(request.path, "/profiles/7/settings");
                     let sent: Value =
                         serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
@@ -1612,7 +1602,7 @@ mod tests {
                 };
                 *count += 1;
                 Box::pin(async move {
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status,
                         body: body.to_string(),
                     })
@@ -1620,7 +1610,7 @@ mod tests {
             }
         }
 
-        let transport = WorkspaceGateway(Mutex::new(0));
+        let transport = WorkspaceHub(Mutex::new(0));
         let profile = OrbitProfileClient::new(Arc::new(transport));
         let base = [ws("one", "Before", "blue")];
         let local = [ws("one", "After", "blue")];
@@ -1683,25 +1673,25 @@ mod tests {
         let transport = Arc::new(MockTransport {
             responses: Mutex::new(vec![
                 (
-                    GatewayMethod::Patch,
+                    HubMethod::Patch,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 409,
                         body: json!({ "error": { "code": SETTINGS_VERSION_CONFLICT, "message": "conflict" } }).to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: remote_doc.to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Patch,
+                    HubMethod::Patch,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: saved_doc.to_string(),
                     },
@@ -1827,7 +1817,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_and_remove_profile_panel_retries_on_conflict() {
-        use super::super::gateway::GatewayMethod;
+        use super::super::hub::HubMethod;
         use crate::panels::{OrbitPanelDescriptor, OrbitPanelPlatform};
 
         let initial_doc = json!({
@@ -1878,33 +1868,33 @@ mod tests {
         let transport = Arc::new(MockTransport {
             responses: Mutex::new(vec![
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: initial_doc.to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Patch,
+                    HubMethod::Patch,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 409,
                         body: json!({ "error": { "code": SETTINGS_VERSION_CONFLICT, "message": "conflict" } }).to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: remote_doc.to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Patch,
+                    HubMethod::Patch,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: saved_doc.to_string(),
                     },
@@ -1946,7 +1936,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_panel_preview_url_updates_and_resets_without_clobbering_default_url() {
-        use super::super::gateway::GatewayMethod;
+        use super::super::hub::HubMethod;
 
         let initial_doc = json!({
             "data": {
@@ -2022,41 +2012,41 @@ mod tests {
         let transport = Arc::new(MockTransport {
             responses: Mutex::new(vec![
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: initial_doc.to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Patch,
+                    HubMethod::Patch,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: preview_saved_doc.to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: preview_saved_doc.to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Patch,
+                    HubMethod::Patch,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: reset_saved_doc.to_string(),
                     },
                 ),
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     "/profiles/7/settings".to_owned(),
-                    GatewayResponse {
+                    HubResponse {
                         status: 200,
                         body: reset_saved_doc.to_string(),
                     },
@@ -2112,24 +2102,18 @@ mod tests {
     /// Orbit's HTTP tests assert against its own handler.
     const CONN_ME_CONTRACT: &str = include_str!("../../../../contracts/conn-me.json");
 
-    /// Records each request with the Gateway URL it would go to, and answers from a queue.
-    struct ContractGateway {
-        sent: Mutex<Vec<(GatewayMethod, String, Option<String>)>>,
-        answers: Mutex<Vec<GatewayResponse>>,
+    /// Records each request with the Hub URL it would go to, and answers from a queue.
+    struct ContractHub {
+        sent: Mutex<Vec<(HubMethod, String, Option<String>)>>,
+        answers: Mutex<Vec<HubResponse>>,
     }
 
-    impl GatewayTransport for ContractGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for ContractHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let base = url::Url::parse("https://hub.orbit").unwrap();
-            assert!(
-                crate::gateway::is_allowed_conn_method(&request),
-                "{request:?}"
-            );
-            let url = crate::gateway::resolve_conn_url_with_base(&base, &request.path)
-                .expect("a Conn path");
+            assert!(crate::hub::is_allowed_conn_method(&request), "{request:?}");
+            let url =
+                crate::hub::resolve_conn_url_with_base(&base, &request.path).expect("a Conn path");
             self.sent
                 .lock()
                 .unwrap()
@@ -2139,19 +2123,19 @@ mod tests {
         }
     }
 
-    fn contract_gateway(answers: &[&serde_json::Value]) -> Arc<ContractGateway> {
+    fn contract_hub(answers: &[&serde_json::Value]) -> Arc<ContractHub> {
         let answers: Vec<(u16, &serde_json::Value)> =
             answers.iter().map(|body| (200, *body)).collect();
-        contract_gateway_with(&answers)
+        contract_hub_with(&answers)
     }
 
-    fn contract_gateway_with(answers: &[(u16, &serde_json::Value)]) -> Arc<ContractGateway> {
-        Arc::new(ContractGateway {
+    fn contract_hub_with(answers: &[(u16, &serde_json::Value)]) -> Arc<ContractHub> {
+        Arc::new(ContractHub {
             sent: Mutex::new(Vec::new()),
             answers: Mutex::new(
                 answers
                     .iter()
-                    .map(|(status, body)| GatewayResponse {
+                    .map(|(status, body)| HubResponse {
                         status: *status,
                         body: body.to_string(),
                     })
@@ -2163,9 +2147,8 @@ mod tests {
     #[tokio::test]
     async fn me_and_bind_decode_the_shared_conn_me_contract() {
         let contract: serde_json::Value = serde_json::from_str(CONN_ME_CONTRACT).unwrap();
-        let gateway =
-            contract_gateway(&[&contract["unbound"], &contract["bound"], &contract["bound"]]);
-        let client = OrbitProfileClient::new(Arc::clone(&gateway) as Arc<dyn GatewayTransport>);
+        let hub = contract_hub(&[&contract["unbound"], &contract["bound"], &contract["bound"]]);
+        let client = OrbitProfileClient::new(Arc::clone(&hub) as Arc<dyn HubTransport>);
 
         let unbound = client.me().await.expect("unbound /conn/me decodes");
         assert_eq!(unbound.name, "phone");
@@ -2191,22 +2174,22 @@ mod tests {
             "PUT /conn/me/profile and GET /conn/me answer one node"
         );
 
-        let sent = gateway.sent.lock().unwrap().clone();
+        let sent = hub.sent.lock().unwrap().clone();
         assert_eq!(
             sent,
             [
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     "https://hub.orbit/api/v1/conn/me".to_owned(),
                     None
                 ),
                 (
-                    GatewayMethod::Put,
+                    HubMethod::Put,
                     "https://hub.orbit/api/v1/conn/me/profile".to_owned(),
                     Some(r#"{"profile_id":1}"#.to_owned()),
                 ),
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     "https://hub.orbit/api/v1/conn/me".to_owned(),
                     None
                 ),
@@ -2224,7 +2207,7 @@ mod tests {
         let mut wrong_profile: serde_json::Value = serde_json::from_str(CONN_ME_CONTRACT).unwrap();
         wrong_profile["bound"]["data"]["profile"]["settings_version"] = json!("1");
         for answer in [&contract["bound"], &wrong_profile["bound"]] {
-            let client = OrbitProfileClient::new(contract_gateway(&[answer]));
+            let client = OrbitProfileClient::new(contract_hub(&[answer]));
             assert!(
                 matches!(client.me().await, Err(ProfileError::InvalidResponse { ref path }) if path == "/me"),
                 "{answer}"
@@ -2232,10 +2215,10 @@ mod tests {
         }
     }
 
-    /// `GET /conn/me` answers from older and newer Gateways: extra fields, a missing `profile`,
-    /// and the legacy node `id`, `wireguard_ip` and `profile_channel` a Gateway once sent.
+    /// `GET /conn/me` answers from older and newer Hubs: extra fields, a missing `profile`,
+    /// and the legacy node `id`, `wireguard_ip` and `profile_channel` a Hub once sent.
     #[tokio::test]
-    async fn me_reads_older_and_newer_gateway_answers() {
+    async fn me_reads_older_and_newer_hub_answers() {
         let home = OrbitProfile {
             id: 1,
             name: "home".to_owned(),
@@ -2250,7 +2233,7 @@ mod tests {
             profile_channel: channel.map(str::to_owned),
         };
         let cases = [
-            // No `profile` at all: an older Gateway, read as unbound.
+            // No `profile` at all: an older Hub, read as unbound.
             (json!({"data": {"name": "phone"}}), node(0, "", None, None)),
             // Extra fields at every level, including inside the profile.
             (
@@ -2274,7 +2257,7 @@ mod tests {
             ),
         ];
         for (body, expected) in cases {
-            let client = OrbitProfileClient::new(contract_gateway(&[&body]));
+            let client = OrbitProfileClient::new(contract_hub(&[&body]));
             assert_eq!(client.me().await.expect("decodes"), expected, "{body}");
         }
     }
@@ -2285,7 +2268,7 @@ mod tests {
     async fn me_refusals_and_unknown_answers_keep_their_errors() {
         let refusal =
             |code: &str| json!({"error": {"code": code, "message": format!("{code} message")}});
-        let gateway = |status, code: &str| ProfileError::Gateway {
+        let hub = |status, code: &str| ProfileError::Hub {
             code: code.to_owned(),
             message: format!("{code} message"),
             status,
@@ -2297,30 +2280,30 @@ mod tests {
             (
                 403,
                 refusal("peer.identity_unknown"),
-                gateway(403, "peer.identity_unknown"),
+                hub(403, "peer.identity_unknown"),
             ),
             (
                 403,
                 refusal("node_access.required"),
-                gateway(403, "node_access.required"),
+                hub(403, "node_access.required"),
             ),
             (
                 409,
                 refusal("extension.disabled"),
-                gateway(409, "extension.disabled"),
+                hub(409, "extension.disabled"),
             ),
             (
                 409,
                 refusal("conn.future_code"),
-                gateway(409, "conn.future_code"),
+                hub(409, "conn.future_code"),
             ),
-            (404, refusal("not_found"), gateway(404, "not_found")),
+            (404, refusal("not_found"), hub(404, "not_found")),
             (
                 500,
                 json!("upstream"),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: "gateway.request_failed".to_owned(),
-                    message: "The Orbit Gateway answered 500.".to_owned(),
+                    message: "The Orbit Hub answered 500.".to_owned(),
                     status: 500,
                 },
             ),
@@ -2338,17 +2321,17 @@ mod tests {
             ),
         ];
         for (status, body, expected) in cases {
-            let gateway = contract_gateway_with(&[(status, &body)]);
-            let client = OrbitProfileClient::new(Arc::clone(&gateway) as Arc<dyn GatewayTransport>);
+            let hub = contract_hub_with(&[(status, &body)]);
+            let client = OrbitProfileClient::new(Arc::clone(&hub) as Arc<dyn HubTransport>);
             assert_eq!(client.me().await.unwrap_err(), expected, "{status} {body}");
             assert_eq!(
-                gateway.sent.lock().unwrap().len(),
+                hub.sent.lock().unwrap().len(),
                 1,
                 "never sent again: {status} {body}"
             );
         }
         assert_eq!(
-            gateway(403, "peer.identity_unknown").reason(),
+            hub(403, "peer.identity_unknown").reason(),
             OrbitErrorReason::NotANode
         );
     }
@@ -2366,14 +2349,14 @@ mod tests {
                 &contract[case]["answer"],
             )
         };
-        let gateway = contract_gateway_with(&[
+        let hub = contract_hub_with(&[
             answer("create"),
             answer("list"),
             answer("settings_show"),
             answer("settings_patch"),
             answer("settings_conflict"),
         ]);
-        let client = OrbitProfileClient::new(Arc::clone(&gateway) as Arc<dyn GatewayTransport>);
+        let client = OrbitProfileClient::new(Arc::clone(&hub) as Arc<dyn HubTransport>);
         let home = OrbitProfile {
             id: 1,
             name: "home".to_owned(),
@@ -2416,7 +2399,7 @@ mod tests {
             Err(ProfileError::VersionConflict)
         ));
 
-        let sent = gateway.sent.lock().unwrap().clone();
+        let sent = hub.sent.lock().unwrap().clone();
         let body = |index: usize| -> Option<serde_json::Value> {
             sent[index]
                 .2
@@ -2424,25 +2407,25 @@ mod tests {
                 .map(|body| serde_json::from_str(body).unwrap())
         };
         let base = "https://hub.orbit/api/v1/conn";
-        let calls: Vec<(GatewayMethod, &str)> = sent
+        let calls: Vec<(HubMethod, &str)> = sent
             .iter()
             .map(|(method, url, _)| (*method, url.as_str()))
             .collect();
         assert_eq!(
             calls,
             [
-                (GatewayMethod::Post, format!("{base}/profiles").as_str()),
-                (GatewayMethod::Get, format!("{base}/profiles").as_str()),
+                (HubMethod::Post, format!("{base}/profiles").as_str()),
+                (HubMethod::Get, format!("{base}/profiles").as_str()),
                 (
-                    GatewayMethod::Get,
+                    HubMethod::Get,
                     format!("{base}/profiles/1/settings").as_str()
                 ),
                 (
-                    GatewayMethod::Patch,
+                    HubMethod::Patch,
                     format!("{base}/profiles/1/settings").as_str()
                 ),
                 (
-                    GatewayMethod::Patch,
+                    HubMethod::Patch,
                     format!("{base}/profiles/1/settings").as_str()
                 ),
             ]

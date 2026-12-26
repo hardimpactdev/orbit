@@ -1,5 +1,5 @@
 //! Files, assets, VCS and the checkout guard for threads bound to their own folders with no
-//! Station project row (7D-8b). Every test name starts with `rowless_files_vcs_guard_`, so
+//! Conn Server project row (7D-8b). Every test name starts with `rowless_files_vcs_guard_`, so
 //! `cargo test -p conn-server rowless_files_vcs_guard_` runs the suite.
 //!
 //! A folder binding authorizes its own folder and what is under it, and nothing else: never

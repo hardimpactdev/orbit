@@ -172,26 +172,26 @@ cases:
       - api:
           method: GET
           path: nodes/gateway
-          save: {data.wireguard_ip: gateway_ip}
+          save: {data.wireguard_ip: hub_ip}
           expect: {status: 200}
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
-          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "9100", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
       - api:
           method: POST
           path: nodes/app-prod/firewall-rules
-          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "9100", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
       - api:
           method: POST
           path: nodes/app-prod/firewall-rules
-          body: {action: allow, protocol: tcp, port: "19103", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "19103", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
@@ -477,12 +477,12 @@ cases:
       - api:
           method: GET
           path: nodes/gateway
-          save: {data.wireguard_ip: gateway_ip}
+          save: {data.wireguard_ip: hub_ip}
           expect: {status: 200}
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
-          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "9100", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
@@ -679,12 +679,12 @@ cases:
       - api:
           method: GET
           path: nodes/gateway
-          save: {data.wireguard_ip: gateway_ip}
+          save: {data.wireguard_ip: hub_ip}
           expect: {status: 200}
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
-          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "9100", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]

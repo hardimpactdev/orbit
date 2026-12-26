@@ -1,4 +1,4 @@
-//! Typed calls to extensions registered by the Gateway binary.
+//! Typed calls to extensions registered by the Hub binary.
 
 use orbit_extension::{DatabaseCredentialTarget, Registry};
 use std::future::Future;
@@ -112,7 +112,7 @@ pub async fn node_converged(node: &str) {
     }
 }
 
-/// The admission signals one Gateway application spawned that its enabled extensions have not handled yet. Each
+/// The admission signals one Hub application spawned that its enabled extensions have not handled yet. Each
 /// application's [`crate::AppState`] holds its own, so waiting for one application's signals never waits for another's,
 /// such as a parallel test's.
 #[derive(Clone)]
@@ -172,7 +172,7 @@ fn counted<F: Future<Output = ()>>(
 async fn spawn_admission_signal(signal: impl Future<Output = ()> + Send + 'static) {
     match laravel::container::resolve::<crate::AppState>().await {
         Ok(state) => state.admission_signals.spawn(signal),
-        Err(_) => tracing::warn!("could not resolve the Gateway state to send an admission signal"),
+        Err(_) => tracing::warn!("could not resolve the Hub state to send an admission signal"),
     }
 }
 

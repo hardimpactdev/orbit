@@ -4,7 +4,7 @@ Remote Control serves a Mac or macOS VM’s screen, keyboard, mouse and clipboar
 
 ```text
 Host   viewer ──► Mac WireGuard address:3780 ──► Orbit helper
-VM     viewer ──► Technician’s private route ──► guest:3780 ──► VM helper
+VM     viewer ──► Orbit Agent’s private route ──► guest:3780 ──► VM helper
 ```
 
 ## The bundle

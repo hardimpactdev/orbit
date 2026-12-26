@@ -1,4 +1,4 @@
-//! The exchange the legacy Gateway (orbit-php at 47c0ccc0) publishes and grants, replayed against
+//! The exchange the legacy Hub (orbit-php at 47c0ccc0) publishes and grants, replayed against
 //! this crate. Every value comes from that revision's own tests (`tests/fixtures`).
 #![allow(clippy::unwrap_used, reason = "test fixtures")]
 
@@ -24,8 +24,8 @@ fn env(case: &Value) -> (EnvironmentId, u64) {
     )
 }
 
-/// The Gateway's scope check (`EngineBus.php`): `orbit.conn.target.<64 hex>.<positive>.revoked`.
-fn gateway_accepts_scope(scope: &str) -> bool {
+/// The Hub's scope check (`EngineBus.php`): `orbit.conn.target.<64 hex>.<positive>.revoked`.
+fn hub_accepts_scope(scope: &str) -> bool {
     let Some(rest) = scope.strip_prefix("orbit.conn.target.") else {
         return false;
     };
@@ -51,7 +51,7 @@ fn published_notices_decode_and_encode_byte_for_byte() {
         let subject = target_revoked(&environment, generation);
         assert_eq!(subject, text(&case["subject"]));
         assert!(subject.starts_with(TARGET_NOTICES_FILTER.trim_end_matches('>')));
-        assert!(gateway_accepts_scope(&subject));
+        assert!(hub_accepts_scope(&subject));
         let payload = text(&case["payload"]);
         let notice = decode_notice(payload.as_bytes(), &environment, generation).unwrap();
         assert_eq!(serde_json::to_string(&notice).unwrap(), payload);

@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Typed Orbit Gateway calls through Conn's api.send Desktop bridge, derived from docs/openapi.json.",
+  "description": "Typed Orbit Hub calls through Conn's api.send Desktop bridge, derived from docs/openapi.json.",
   "exports": {
     ".": "./src/index.ts"
   },

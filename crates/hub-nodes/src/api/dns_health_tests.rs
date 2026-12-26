@@ -242,7 +242,7 @@ async fn dns_health_expired_evidence_reports_unknown(app: Application) {
     state.node_states.forget(NODE);
     assert_unknown(&read(&state).await, "no_report");
 
-    // A report without probes, from an older Technician, is not reported.
+    // A report without probes, from an older Orbit Agent, is not reported.
     let mut legacy = report("connected", Value::Null, now);
     legacy.dns_resolution = None;
     state.node_states.record(legacy, now);

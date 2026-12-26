@@ -587,7 +587,7 @@ cases:
           schedule: prod-tick
           process: prod-worker
 
-  - id: production-rollback-resumes-after-gateway-restart
+  - id: production-rollback-resumes-after-hub-restart
     batch: prod-fleet
     pending: >-
       the fan-out clone has one app-prod node; resuming a rollback needs a second active app-prod node app-prod-2
@@ -629,7 +629,7 @@ cases:
             status: 202
             operation: [{path: status, equals: succeeded}]
       - prod_shared_marker: {on: app-prod, instance_id: "${prod_id}", marker: before-transfer}
-      - transfer_fault: {on: app-prod-2, at: readiness, restart_gateway: rollback}
+      - transfer_fault: {on: app-prod-2, at: readiness, restart_hub: rollback}
     act:
       - api:
           method: POST

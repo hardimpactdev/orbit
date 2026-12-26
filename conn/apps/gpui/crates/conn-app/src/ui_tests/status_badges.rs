@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::sidebar::{agent_sidebar_shell, goal_sidebar_shell};
 use super::{kitchen_sink_shell, kitchen_sink_thread, labelled, linked_mini_shell, mount_app};
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 fn render(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
     cx.run_until_parked();
@@ -54,7 +54,7 @@ fn goal_states_beat_work_and_waits_but_not_the_users_requests(cx: &mut TestAppCo
 fn mount_with_mini(
     cx: &mut TestAppContext,
     mini_is_node: bool,
-) -> (gpui_kit::AnyWindowHandle, Entity<ConnApp>) {
+) -> (gpui_kit::AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -77,7 +77,7 @@ fn mount_with_mini(
     (window, app)
 }
 
-fn report(cx: &mut TestAppContext, app: &Entity<ConnApp>, status: ConnectionStatus) {
+fn report(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, status: ConnectionStatus) {
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_linked_status_for_test("mini", status, cx)

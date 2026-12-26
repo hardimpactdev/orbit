@@ -14,7 +14,7 @@
 #
 # Default mode signs the assembled bundle locally (`--timestamp=none`, no hardened runtime), inside
 # out: the nested `Contents/Helpers/Conn CEF Host.app` (a development `conn-cef-host`, which is
-# its own CEF helper) before Commander's binaries and the outer bundle. It makes
+# its own CEF helper) before Conn's binaries and the outer bundle. It makes
 # `Conn.app` for `release` and `Conn Dev.app` for `debug`, so release and dev bundles
 # never share a path. Release bundles declare the `orbit` and `conn` URL schemes, debug bundles
 # `orbit-dev` and `conn-dev`; `conn` stays declared so older links keep opening. With
@@ -37,12 +37,12 @@
 #     `OrbitCefArchiveSha256` (string), and `OrbitCefArchiveBytes` (integer) in `Info.plist`
 #     (never a user-supplied URL; partial pin arguments are refused; omitting all three produces
 #     a bootstrap readiness-only bundle that is never signable for production distribution);
-#   - builds and requires Commander's two helpers (`conn-browser-panel`, `conn-database-helper`)
+#   - builds and requires Conn's two helpers (`conn-browser-panel`, `conn-database-helper`)
 #     and the persistent CEF host, assembled as the nested
 #     `Contents/Helpers/Conn CEF Host.app` (`dev.hardimpact.conn.cef-host`, `LSUIElement`, the same
 #     `OrbitSourceCommit` and `OrbitCef*` pins, no URL schemes) holding `conn-cef-host` and the
 #     CEF helpers `conn-cef-helper` and `conn-cef-renderer`, staged byte-identically from
-#     `-p conn-web --features cef --bin conn-cef-helper`; Commander's own `Contents/MacOS` holds
+#     `-p conn-web --features cef --bin conn-cef-helper`; Conn's own `Contents/MacOS` holds
 #     exactly `conn`, `conn-browser-panel`, `conn-database-helper` and the persistent
 #     web-panel service `conn-panel-service` (built with `CONN_WEB_OFFICIAL_RELEASE=1`, signed
 #     later as `dev.hardimpact.conn.panel-service` with no entitlements), and links no CEF;
@@ -345,7 +345,7 @@ PLIST
 HOST_APP_NAME="Conn CEF Host.app"
 
 # Writes the nested CEF host's Info.plist into <host_app>: an agent app (no Dock icon, no URL
-# schemes) running `conn-cef-host`, carrying Commander's own version, `OrbitSourceCommit` and
+# schemes) running `conn-cef-host`, carrying Conn's own version, `OrbitSourceCommit` and
 # `OrbitCef*` pins in unsigned release mode.
 write_host_info_plist() {
   local host_dir="$1"
@@ -407,7 +407,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
     exit 1
   }
 
-  # The persistent CEF host and its helper, both official builds. Commander links no CEF.
+  # The persistent CEF host and its helper, both official builds. Conn links no CEF.
   CEF_HOST_BUILD=(
     cargo build --locked --release
     -p conn-cef-host --bin conn-cef-host
@@ -468,7 +468,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
   cmp -s "$STAGE_HOST/Contents/MacOS/conn-cef-helper" "$STAGE_HOST/Contents/MacOS/conn-cef-renderer" \
     || die "conn-cef-helper and conn-cef-renderer bytes must be identical pre-sign"
   cp "$ROOT/icons/Conn.icns" "$STAGE_APP/Contents/Resources/Conn.icns"
-  # The host's plist first: Commander's is the last one written.
+  # The host's plist first: Conn's is the last one written.
   write_host_info_plist "$STAGE_HOST" "dev.hardimpact.conn.cef-host"
   write_info_plist "$STAGE_APP"
 
@@ -577,7 +577,7 @@ if [[ -z "$BROWSER_PANEL_BIN" ]]; then
   printf '  %s\n' "${BROWSER_PANEL_CANDIDATES[@]}" >&2
   exit 1
 fi
-# The persistent CEF host (a development build: it is its own CEF helper). Commander links no CEF.
+# The persistent CEF host (a development build: it is its own CEF helper). Conn links no CEF.
 CEF_HOST_BUILD=(cargo build -p conn-cef-host --bin conn-cef-host)
 if [[ "$PROFILE" == "release" ]]; then
   CEF_HOST_BUILD+=(--release)
@@ -590,7 +590,7 @@ CEF_HOST_BIN="$(find_helper_bin conn-cef-host "$ROOT")" || {
   echo "missing conn-cef-host ($PROFILE) after building it" >&2
   exit 1
 }
-# The persistent web-panel service (a development build). Commander starts it on demand.
+# The persistent web-panel service (a development build). Conn starts it on demand.
 PANEL_SERVICE_BUILD=(cargo build -p conn-panel-service --bin conn-panel-service)
 if [[ "$PROFILE" == "release" ]]; then
   PANEL_SERVICE_BUILD+=(--release)
@@ -657,7 +657,7 @@ pick_signing_identity() {
 IDENTITY="$(pick_signing_identity)"
 # Sign without hardened runtime so the host's on-demand CEF framework dlopen works cleanly, while
 # still satisfying Vault's team + bundle-identifier code requirement. Inside out: the nested CEF
-# host first, then Commander's binaries, then the outer bundle.
+# host first, then Conn's binaries, then the outer bundle.
 codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.cef-host" --timestamp=none "$HOST_APP/Contents/MacOS/conn-cef-host"
 codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.cef-host" --timestamp=none "$HOST_APP"
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP/Contents/MacOS/conn"

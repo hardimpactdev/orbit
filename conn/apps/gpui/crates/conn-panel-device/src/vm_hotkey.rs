@@ -1,9 +1,9 @@
 //! The Mac screen view's hand-off with the Annotator on this Mac.
 //!
 //! The Annotator's capture hotkey is a system-wide hotkey, so macOS hands it to the host's
-//! Annotator before Commander sees it. While the VM viewport has keyboard focus, Commander
+//! Annotator before Conn sees it. While the VM viewport has keyboard focus, Conn
 //! announces that with the distributed notification [`FOCUS_NOTIFICATION`]; the Annotator then
-//! posts [`FORWARD_NOTIFICATION`] with the chord instead of capturing, and Commander taps it on
+//! posts [`FORWARD_NOTIFICATION`] with the chord instead of capturing, and Conn taps it on
 //! the VM. GPUI-free and pure, so every rule is unit-tested.
 
 use conn_client::screen::mods;
@@ -123,7 +123,7 @@ pub(super) const fn key_name(key_code: i64) -> Option<&'static str> {
     })
 }
 
-/// A chord the Annotator asked Commander to pass to the VM.
+/// A chord the Annotator asked Conn to pass to the VM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ForwardedChord {
     pub(super) key: &'static str,

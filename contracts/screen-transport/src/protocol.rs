@@ -426,7 +426,7 @@ pub enum ScreenClientMessage {
     ClaimControl,
     /// Asks for a `pong`.
     Ping {
-        /// Echoed in the `pong`; Commander sends Unix milliseconds.
+        /// Echoed in the `pong`; Conn sends Unix milliseconds.
         ts: Option<u64>,
     },
     /// Stops capture and encoding but keeps the socket and the display (a virtual one too)

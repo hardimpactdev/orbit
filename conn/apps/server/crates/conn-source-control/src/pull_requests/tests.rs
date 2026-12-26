@@ -42,7 +42,7 @@ fn checks_keep_running_reruns_and_separate_workflows() {
 }
 
 #[tokio::test]
-async fn unsigned_cli_returns_t3_unavailable_without_api_or_token_output() {
+async fn unsigned_cli_returns_upstream_unavailable_without_api_or_token_output() {
     let stubs = StubDir::new("pr-auth");
     stubs.executable(
         "gh",
@@ -99,8 +99,9 @@ pub(super) fn sample_pr() -> Value {
 }
 
 #[test]
-fn t3_characterizations_match_the_current_upstream_functions() {
-    let cases: Vec<Value> = serde_json::from_str(include_str!("cases.json")).expect("T3 cases");
+fn upstream_characterizations_match_the_current_upstream_functions() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("cases.json")).expect("Upstream cases");
     for case in cases {
         let input = &case["input"];
         let actual = match case["kind"].as_str().expect("kind") {
@@ -178,7 +179,7 @@ async fn connect(stubs: &StubDir, base: &str) -> Client {
 }
 
 #[tokio::test]
-async fn actions_send_t3_documents_and_rest_bodies_and_keep_one_credential() {
+async fn actions_send_upstream_documents_and_rest_bodies_and_keep_one_credential() {
     use crate::http::fake;
     let server = fake::serve(|request| {
         if request.path != "/graphql" {return (204,String::new());}
@@ -349,7 +350,7 @@ async fn actions_send_t3_documents_and_rest_bodies_and_keep_one_credential() {
                 Value::Null
             ),
         ],
-        "T3 REST paths, order and payloads"
+        "Upstream REST paths, order and payloads"
     );
     for request in requests.iter() {
         assert!(
@@ -365,7 +366,7 @@ async fn actions_send_t3_documents_and_rest_bodies_and_keep_one_credential() {
 #[tokio::test]
 async fn actions_match_t3s_recorded_http_requests() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("action-cases.json")).expect("T3 recordings");
+        serde_json::from_str(include_str!("action-cases.json")).expect("Upstream recordings");
     for case in cases {
         let refusal = case.get("refusal").cloned();
         let server=crate::http::fake::serve(move |request| {
@@ -391,11 +392,11 @@ async fn actions_match_t3s_recorded_http_requests() {
             )
             .await;
         if let Some(expected) = case.get("error") {
-            let error = result.expect_err("T3 refuses this action");
+            let error = result.expect_err("Upstream refuses this action");
             assert_eq!(
                 error.to_contract(text(&case, "method"))["detail"],
                 expected["detail"],
-                "T3 error for {}",
+                "Upstream error for {}",
                 case["method"]
             );
             assert_eq!(
@@ -415,7 +416,7 @@ async fn actions_match_t3s_recorded_http_requests() {
         assert_eq!(
             json!(actual),
             case["requests"],
-            "T3 API trace for {} {:?}",
+            "Upstream API trace for {} {:?}",
             case["method"],
             case["input"]
         );
@@ -635,7 +636,7 @@ async fn generated_read_documents_and_identity_use_the_official_cli_credential()
         .as_array()
         .expect("documents")
         .to_vec(),
-        "T3 documents, not copied queries"
+        "Upstream documents, not copied queries"
     );
     assert!(
         stubs.log("gh").contains("auth token --hostname github.com"),
@@ -1379,7 +1380,8 @@ async fn listings_filter_before_the_limit_and_keep_duplicate_only_cursors() {
 #[tokio::test]
 async fn forbidden_reads_preserve_the_provider_classification_without_an_invalid_outer_reason() {
     use crate::http::fake;
-    let cases: Vec<Value> = serde_json::from_str(include_str!("cases.json")).expect("T3 cases");
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("cases.json")).expect("Upstream cases");
     for case in cases.iter().filter(|c| c["kind"] == "provider-failure") {
         let status = case["input"]["status"].as_u64().expect("status") as u16;
         let errors: Vec<_> = case["input"]["githubErrorTypes"]
@@ -1400,7 +1402,7 @@ async fn forbidden_reads_preserve_the_provider_classification_without_an_invalid
         assert_eq!(value["cause"]["reason"], case["expected"]);
         assert!(
             value.get("reason").is_none(),
-            "T3 only exposes not-found as an outer reason"
+            "Upstream only exposes not-found as an outer reason"
         );
     }
 }
@@ -1556,13 +1558,13 @@ async fn head_lookups_keep_each_documents_answers_when_a_later_one_fails() {
     assert_eq!(answers[25], None, "the failed document's head");
 }
 
-/// T3's `runPullRequestAction`, `readCheckLogs` and `rerunChecks` traces
-/// (recorded once from T3's code), replayed on the same answers. Check reads and re-runs run
-/// concurrently in T3, so their requests compare as a set.
+/// Upstream's `runPullRequestAction`, `readCheckLogs` and `rerunChecks` traces
+/// (recorded once from upstream's code), replayed on the same answers. Check reads and re-runs run
+/// concurrently in upstream, so their requests compare as a set.
 #[tokio::test]
 async fn run_actions_and_ci_match_t3s_recorded_http_requests() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("run-action-cases.json")).expect("T3 recordings");
+        serde_json::from_str(include_str!("run-action-cases.json")).expect("Upstream recordings");
     for case in cases {
         let responses = case["responses"].clone();
         let server = crate::http::fake::serve(move |request| {
@@ -1625,17 +1627,17 @@ async fn run_actions_and_ci_match_t3s_recorded_http_requests() {
         };
         match case.get("error") {
             Some(expected) => {
-                let error = result.expect_err("T3 failed this case");
+                let error = result.expect_err("Upstream failed this case");
                 assert_eq!(
                     json!(error.to_string()),
                     expected["detail"],
-                    "T3 error for {method} {input}"
+                    "Upstream error for {method} {input}"
                 );
             }
             None => assert_eq!(
-                result.expect("T3 succeeded"),
+                result.expect("Upstream succeeded"),
                 case["result"],
-                "T3 result for {method} {input}"
+                "Upstream result for {method} {input}"
             ),
         }
         let mut actual: Vec<Value> = server
@@ -1657,16 +1659,16 @@ async fn run_actions_and_ci_match_t3s_recorded_http_requests() {
             actual.sort_by_key(order);
             expected.sort_by_key(order);
         }
-        assert_eq!(actual, expected, "T3 API trace for {method} {input}");
+        assert_eq!(actual, expected, "Upstream API trace for {method} {input}");
     }
 }
 
-/// T3's `GitHubIssueTracker` traces (recorded once), replayed on the same
+/// Upstream's `GitHubIssueTracker` traces (recorded once), replayed on the same
 /// answers: results, failures and every request in order.
 #[tokio::test]
 async fn issue_tracker_matches_t3s_recorded_http_requests() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("issue-cases.json")).expect("T3 recordings");
+        serde_json::from_str(include_str!("issue-cases.json")).expect("Upstream recordings");
     for case in cases {
         let responses = case["responses"].clone();
         let server = crate::http::fake::serve(move |request| {
@@ -1732,17 +1734,17 @@ async fn issue_tracker_matches_t3s_recorded_http_requests() {
         };
         match case.get("error") {
             Some(expected) => {
-                let error = result.expect_err("T3 failed this case");
+                let error = result.expect_err("Upstream failed this case");
                 assert_eq!(
                     json!({"reason": error.reason, "detail": error.detail}),
                     *expected,
-                    "T3 error for {method} {input}"
+                    "Upstream error for {method} {input}"
                 );
             }
             None => assert_eq!(
-                result.expect("T3 succeeded"),
+                result.expect("Upstream succeeded"),
                 case["result"],
-                "T3 result for {method} {input}"
+                "Upstream result for {method} {input}"
             ),
         }
         let actual: Vec<Value> = server
@@ -1761,12 +1763,12 @@ async fn issue_tracker_matches_t3s_recorded_http_requests() {
         assert_eq!(
             json!(actual),
             case["requests"],
-            "T3 API trace for {method} {input}"
+            "Upstream API trace for {method} {input}"
         );
     }
 }
 
-/// `PullRequestService` for the draft step, recording each call as T3's recorder does.
+/// `PullRequestService` for the draft step, recording each call as upstream's recorder does.
 struct RecordedDrafts {
     is_draft: bool,
     fails: Option<String>,
@@ -1793,7 +1795,7 @@ impl create::Drafts for RecordedDrafts {
 #[tokio::test]
 async fn create_pull_request_matches_t3s_recorded_runs() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("create-cases.json")).expect("T3 recordings");
+        serde_json::from_str(include_str!("create-cases.json")).expect("Upstream recordings");
     assert!(cases.len() >= 19, "every recorded case is replayed");
     for case in cases {
         let name = text(&case, "name").to_owned();

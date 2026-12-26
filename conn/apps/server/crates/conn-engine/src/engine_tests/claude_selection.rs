@@ -129,7 +129,7 @@ impl crate::EngineHost for SelectionHost {
     }
 }
 
-struct Station {
+struct ConnServer {
     _db: TempDb,
     engine: SqliteEngine,
     host: Arc<SelectionHost>,
@@ -138,7 +138,7 @@ struct Station {
     codex: Arc<FakeProvider>,
 }
 
-impl Station {
+impl ConnServer {
     fn new(name: &str) -> Self {
         let db = TempDb::new(&format!("claude-selection-{name}"));
         let host = Arc::new(SelectionHost::default());
@@ -293,7 +293,7 @@ fn assert_effort(refusal: &str, instance: &str, rejected: &str, allowed: &str) {
 /// a refused effort or model leaves no thread row, worktree, session or provider turn.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_thread_create() {
-    let s = Station::new("create");
+    let s = ConnServer::new("create");
     let mut c = create("t-create", "create-1");
     c["initialMessage"] = json!({"messageId": "m-1", "text": PROMPT, "attachments": []});
     // An unsupported explicit effort, in the array and the object form.
@@ -356,7 +356,7 @@ async fn claude_selection_thread_create() {
 /// its session.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_provider_switch() {
-    let s = Station::new("switch");
+    let s = ConnServer::new("switch");
     s.with_session("t1").await;
     let before = s.thread("t1").await.unwrap();
     let closed = s.claude.closed.load(Ordering::SeqCst);
@@ -387,7 +387,7 @@ async fn claude_selection_provider_switch() {
 /// applied to the session and does not change the thread.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_set_with_session() {
-    let s = Station::new("set-session");
+    let s = ConnServer::new("set-session");
     s.with_session("t1").await;
     assert_eq!(s.claude.sessions.load(Ordering::SeqCst), 1);
     let saved = s.thread("t1").await.unwrap()["modelSelection"].clone();
@@ -435,7 +435,7 @@ async fn claude_selection_set_with_session() {
 /// public dispatch too.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_set_without_session() {
-    let s = Station::new("set-idle");
+    let s = ConnServer::new("set-idle");
     s.create_idle("t1", selection(WORK, MODEL, None)).await;
     assert_effort(
         &s.refused(model_set(
@@ -495,7 +495,7 @@ async fn claude_selection_set_without_session() {
 /// ran is not checked again.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_first_idle_run() {
-    let s = Station::new("first-run");
+    let s = ConnServer::new("first-run");
     s.create_idle("t1", selection(WORK, MODEL, effort("medium")))
         .await;
     // A lower cap on WORK after the selection was accepted.
@@ -529,7 +529,7 @@ async fn claude_selection_first_idle_run() {
 /// A message's own selection is checked, on a busy thread's queue and on an idle one.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_message_with_selection() {
-    let s = Station::new("message");
+    let s = ConnServer::new("message");
     s.with_session("t1").await;
     let work = s.provider_work();
     for (n, target) in [
@@ -572,7 +572,7 @@ async fn claude_selection_message_with_selection() {
 /// listing now.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_replay_after_capability_change() {
-    let s = Station::new("replay");
+    let s = ConnServer::new("replay");
     let mut c = create("t1", "create-1");
     c["modelSelection"] = selection(CLAUDE, MODEL, effort("xhigh"));
     s.send(c.clone()).await.unwrap();
@@ -629,7 +629,7 @@ async fn claude_selection_replay_after_capability_change() {
 /// effort ID. An older server's `updateRequiredModels` refuses nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_controls_are_left_alone() {
-    let s = Station::new("controls");
+    let s = ConnServer::new("controls");
     let mut claude = claude_entry(CLAUDE, &["low", "medium", "xhigh", "ultrathink"]);
     claude["models"]
         .as_array_mut()
@@ -694,7 +694,7 @@ async fn claude_selection_controls_are_left_alone() {
 /// names its model.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_refuses_what_is_on_no_list() {
-    let s = Station::new("unlisted");
+    let s = ConnServer::new("unlisted");
     s.create_idle("t1", selection(CLAUDE, MODEL, None)).await;
     for (n, (instance, model, options, named)) in [
         (CLAUDE, "on-no-list", None, "on-no-list"),
@@ -762,7 +762,7 @@ async fn claude_selection_refuses_what_is_on_no_list() {
 /// own Ultracode again keeps it.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_needs_xhigh_for_ultracode_without_an_effort_list() {
-    let s = Station::new("no-list");
+    let s = ConnServer::new("no-list");
     let toggle = || Some(json!([{"id": "ultracode", "value": true}]));
     let entry = |cap: Option<&str>| {
         let mut entry = claude_entry(CLAUDE, &["low"]);
@@ -814,7 +814,7 @@ async fn claude_selection_needs_xhigh_for_ultracode_without_an_effort_list() {
 /// a mode keeps it, also once its model is on no list, and offered modes pass.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_needs_offered_modes() {
-    let s = Station::new("modes");
+    let s = ConnServer::new("modes");
     let fast = || Some(json!([{"id": "fastMode", "value": true}]));
     let offering = |model: Value| {
         let mut entry = claude_entry(CLAUDE, &["low"]);
@@ -914,7 +914,7 @@ async fn claude_selection_needs_offered_modes() {
 /// after its model left the list.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_checks_a_delegated_task() {
-    let s = Station::new("delegate");
+    let s = ConnServer::new("delegate");
     s.create_idle("t1", selection(CLAUDE, MODEL, None)).await;
     s.send(message("t1", "first", "hang")).await.unwrap();
     let mut parent = s
@@ -962,7 +962,7 @@ async fn claude_selection_checks_a_delegated_task() {
 /// The public `dispatch` error of a Claude refusal has the same fields as a Codex one.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_matches_mcp_refusals() {
-    let s = Station::new("parity");
+    let s = ConnServer::new("parity");
     s.create_idle("t1", selection(CLAUDE, MODEL, None)).await;
     let effort_refusal = s
         .refused(model_set(

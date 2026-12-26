@@ -27,7 +27,7 @@ pub async fn node_at(address: &str) -> Result<Option<Peer>> {
     .transpose()
 }
 
-/// Records a node that runs no agent: an operator node such as a Mac or an iPhone, or the machine the Gateway serves
+/// Records a node that runs no agent: an operator node such as a Mac or an iPhone, or the machine the Hub serves
 /// from. Its WireGuard address is also its `host`. It gets no roles and no agent Tool. Returns false when the name is
 /// taken.
 pub async fn insert_operator_node(

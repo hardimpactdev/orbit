@@ -1,4 +1,4 @@
-//! The webhook delivery log and the replay keys, in `<state-dir>/app.sqlite`, with the T3
+//! The webhook delivery log and the replay keys, in `<state-dir>/app.sqlite`, with the upstream
 //! server's tables and rules (`scheduled_task_webhook_deliveries`,
 //! `scheduled_task_webhook_replay_keys`), plus one-shot import from legacy
 //! `<state-dir>/scheduled-task-webhooks.sqlite`.
@@ -1082,7 +1082,7 @@ mod tests {
         std::fs::remove_dir_all(dir).expect("clean up");
     }
 
-    /// A replay key is kept 7 days by the wall clock, as T3's `claimReplayKey`
+    /// A replay key is kept 7 days by the wall clock, as upstream's `claimReplayKey`
     /// (`webhookDedupe.ts`): it still holds after a container woke 10 minutes, 2 hours or
     /// 3 days later, and is gone after 7 days.
     #[tokio::test]

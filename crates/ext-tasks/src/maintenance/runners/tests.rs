@@ -20,7 +20,7 @@ fn place() -> Place {
 #[test]
 fn teardown_proceeds_without_github_access_but_keeps_other_failures() {
     let place = place();
-    let gone = Refusal::conflict(GITHUB_ACCESS_GONE, "Install the Gateway's GitHub App.");
+    let gone = Refusal::conflict(GITHUB_ACCESS_GONE, "Install the Hub's GitHub App.");
     assert!(teardown_registration(&place, Err(gone)).unwrap().is_none());
 
     let registered = GitHubRunner { id: 45, busy: true };

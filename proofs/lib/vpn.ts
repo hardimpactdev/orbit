@@ -39,7 +39,7 @@ export async function startVpn(w: World, observations: Observations) {
     await run("DELETE", "/nodes/" + name, { force: true }, { kind: "node.remove", node: name, seconds: 120 });
   await outside(w, [w.build_sha], [{ name: `orbit-dns-${w.build_sha}-linux-x86_64`, from: bin + "/orbit-dns" }]);
   adoptApp(w);
-  // The Gateway knows a caller by its WireGuard address, and grants the resolver's
+  // The Hub knows a caller by its WireGuard address, and grants the resolver's
   // download to the hub alone. No tunnel exists yet, so the hub's operator gives the
   // machine that address first.
   const speakAs = `ip route replace ${w.ips.gateway}/32 dev eth0 src ${vpn}`;

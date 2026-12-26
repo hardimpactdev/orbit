@@ -342,14 +342,14 @@ test(
         await start(slug, { port: 15434 });
         expect(superuser(w, slug, "SELECT id FROM proof_keep;")).toBe("9342");
         expect(admin()).toMatchObject({ exit: 2, out: expect.stringContaining("password authentication failed") });
-        // The Gateway's own new login works: it makes a database with it.
+        // The Hub's own new login works: it makes a database with it.
         await add("proof-new-login", slug);
         await drop("proof-new-login");
         await run("DELETE", `${servers}/${slug}`, undefined, { kind: "database_server.destroy", node, seconds: 120 });
       }
 
       async function gone() {
-        // Whatever the Gateway keeps of a password, it does not keep it in the open.
+        // Whatever the Hub keeps of a password, it does not keep it in the open.
         const stored = records(w, "SELECT password FROM database_connections");
         expect(stored.length).toBeGreaterThan(0);
         for (const { password } of stored) expect(password).toMatch(/^eyJ/);

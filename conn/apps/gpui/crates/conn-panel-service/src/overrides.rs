@@ -151,14 +151,10 @@ mod tests {
             "the build channel follows CONN_WEB_OFFICIAL_RELEASE"
         );
         let store = mcp_store_path_for_build(&config(Some("/tmp/cps-mcp/mcp.json")));
-        let gateway = NodesOverrides::for_build("http://127.0.0.1:9/api/v1/nodes");
+        let hub = NodesOverrides::for_build("http://127.0.0.1:9/api/v1/nodes");
         if release {
             assert_eq!(store, Err(OverrideRefused("the MCP store path")), "store");
-            assert_eq!(
-                gateway,
-                Err(OverrideRefused("the Nodes gateway")),
-                "gateway"
-            );
+            assert_eq!(hub, Err(OverrideRefused("the Nodes gateway")), "gateway");
         } else {
             assert_eq!(
                 store,
@@ -166,7 +162,7 @@ mod tests {
                 "store"
             );
             assert_eq!(
-                gateway.map(|o| o.nodes_url),
+                hub.map(|o| o.nodes_url),
                 Ok("http://127.0.0.1:9/api/v1/nodes".to_owned()),
                 "gateway"
             );

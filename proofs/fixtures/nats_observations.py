@@ -4,10 +4,10 @@ It runs on a world's `gateway` guest and prints one JSON document:
 
 - `observations INSTANCE`: what the stream `<PREFIX>_CONN_OBSERVATIONS` holds of one Instance: the first and last
   sequence and, oldest first, `{seq, event_id, type, thread_id, request_id, run_id}`. Each observation is stored once
-  per event ID: the Technician publishes it with the `Nats-Msg-Id` `<subject>:<instance>:<event ID>`.
+  per event ID: the Orbit Agent publishes it with the `Nats-Msg-Id` `<subject>:<instance>:<event ID>`.
 - `store`: every stream, key-value buckets included, with its settings and a digest of each message.
 - `fill COUNT`: makes the stream `PROOF_HANDOFF` and the bucket `proof_handoff` and writes COUNT messages to each.
-- `keys BUCKET`: the keys the Gateway's bucket `<prefix>_BUCKET` holds, without the ones whose last entry deletes them.
+- `keys BUCKET`: the keys the Hub's bucket `<prefix>_BUCKET` holds, without the ones whose last entry deletes them.
 - `drift BUCKET LOST ORPHAN`: takes the key LOST out of that bucket and writes a key ORPHAN that names nothing, as a
   broker that lost a write and kept an old one would leave it.
 
@@ -15,8 +15,8 @@ It runs on a world's `gateway` guest and prints one JSON document:
 as they are.
 
 Isolated NATS only: it refuses unless `/etc/orbit/hub.env` names a broker of the proof world itself, on loopback or on
-a proof bridge (10.241.0.0/16), for the Gateway and for the Agents. `--server nats://10.241.S.N:4222` reads the broker
-on another guest, under the same rule. It connects as the Gateway's own NATS user, whose ed25519 key is derived from
+a proof bridge (10.241.0.0/16), for the Hub and for the Agents. `--server nats://10.241.S.N:4222` reads the broker
+on another guest, under the same rule. It connects as the Hub's own NATS user, whose ed25519 key is derived from
 `ORBIT_NATS_SEED` as `crates/hub-core/src/nats_auth.rs` derives it (HMAC-SHA256 with the label
 `orbit-nats-user:gateway`): the user of every Hub that has not run `orbit-hub hub-rename`, as in a proof world. The seed and the key stay in this process: they are never printed, written or passed on.
 
@@ -114,8 +114,8 @@ def user_nkey(public):
     return base64.b32encode(raw + crc16(raw).to_bytes(2, 'little')).decode().rstrip('=')
 
 
-def gateway_key(seed):
-    """The Gateway user's ed25519 seed from `ORBIT_NATS_SEED` (`base64:` and 32 bytes)."""
+def hub_key(seed):
+    """The Hub user's ed25519 seed from `ORBIT_NATS_SEED` (`base64:` and 32 bytes)."""
     if not seed.startswith('base64:'):
         raise SystemExit('ORBIT_NATS_SEED is not base64: and 32 bytes')
     raw = base64.b64decode(seed[len('base64:'):], validate=True)
@@ -232,16 +232,16 @@ class Nats:
 
 
 def connect(env_text, server=None):
-    """The world's broker and the Gateway's subject prefix, or a refusal before anything is dialed."""
+    """The world's broker and the Hub's subject prefix, or a refusal before anything is dialed."""
     env = environment(env_text)
     # An Agent never reaches its broker over loopback, so that URL has to name a proof bridge.
     if not isolated(env.get('ORBIT_NATS_URL')) or not isolated(env.get('ORBIT_AGENT_NATS_URL'), loopback=False):
-        raise SystemExit("refused: the Gateway's NATS is not a proof world's own server")
+        raise SystemExit("refused: the Hub's NATS is not a proof world's own server")
     address = isolated(server or env['ORBIT_NATS_URL'])
     if not address:
         raise SystemExit("refused: the named NATS server is not a proof world's own")
     seed = env.get('ORBIT_NATS_SEED')
-    return Nats(*address, gateway_key(seed) if seed else None), env.get('ORBIT_SUBJECT_PREFIX') or 'orbit'
+    return Nats(*address, hub_key(seed) if seed else None), env.get('ORBIT_SUBJECT_PREFIX') or 'orbit'
 
 
 def messages(nats, stream, state):

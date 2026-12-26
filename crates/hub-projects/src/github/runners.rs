@@ -1,4 +1,4 @@
-//! Repository runner administration through the Gateway's GitHub App.
+//! Repository runner administration through the Hub's GitHub App.
 
 use chrono::{DateTime, Utc};
 use laravel::http::client::reqwest::Method;
@@ -53,7 +53,7 @@ struct Runner {
 pub async fn find(api: &str, repository: &Repository, name: &str) -> Result<Option<GitHubRunner>> {
     let access =
         token::cached_repository_token(api, repository, Access::RunnerAdministration).await?;
-    // The name comes from Factory's generated Process identity.
+    // The name comes from Tasks' generated Process identity.
     if !orbit_proto::docker::name_ok(name) {
         return Err(GitHubError::Invalid("runner name"));
     }

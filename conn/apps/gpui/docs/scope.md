@@ -11,13 +11,13 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 | Layer | Owns | Must NOT own |
 | --- | --- | --- |
 | **Orbit** *(infrastructure & control plane)* | Nodes & `agent`-role entry point discovery, pairing/relay, **Projects**, workspaces, instances, user profiles, themes & appearance sync, desktop settings sync, Tasks/insights board, `ai-router` / model routing | Local PTYs, local git/file reads, agent turn loop, agent-scheduled thread prompts, macOS AppKit/CEF UI |
-| **`conn-server`** *(headless per-node work engine)* | Agent execution (`conn-engine`), provider drivers (`claude`, `codex`, `acp` via `ai-router`/CLI), thread persistence & streaming, **agent scheduled tasks & webhook triggers**, workspace files/git/diff, **GitHub PRs**, attachments, Vaultwarden credentials/test logins, **annotations**, MCP/browser/device/panel brokers, **Operator voice bridge** — serving **`conn-gpui` and mobile** | Cloud accounts/Clerk, OAuth multi-account pools, load balancing, usage-limit scrapers, guest sharing, telemetry export, T3 Whisper voice, standalone theme publishing, GitLab, AI PR Review Guides |
-| **`conn-gpui`** *(thin native macOS client)* | Native Rust + GPUI frosted shell, chat/composer, right-panel views (Files, Diff, Terminal, CEF Browser, Annotations, API, DB, MCP, Tasks, GitHub PR, Linked Items, Device), local macOS bridges (Vault Connected Apps XPC, Operator dictation, `conn://` links), Orbit Gateway client | Direct raw WS framing (stays in `conn-client`), duplicate server logic, upstream T3 bloat |
+| **`conn-server`** *(headless per-node work engine)* | Agent execution (`conn-engine`), provider drivers (`claude`, `codex`, `acp` via `ai-router`/CLI), thread persistence & streaming, **agent scheduled tasks & webhook triggers**, workspace files/git/diff, **GitHub PRs**, attachments, Vaultwarden credentials/test logins, **annotations**, MCP/browser/device/panel brokers, **Operator voice bridge** — serving **`conn-gpui` and mobile** | Cloud accounts/Clerk, OAuth multi-account pools, load balancing, usage-limit scrapers, guest sharing, telemetry export, upstream Whisper voice, standalone theme publishing, GitLab, AI PR Review Guides |
+| **`conn-gpui`** *(thin native macOS client)* | Native Rust + GPUI frosted shell, chat/composer, right-panel views (Files, Diff, Terminal, CEF Browser, Annotations, API, DB, MCP, Tasks, GitHub PR, Linked Items, Device), local macOS bridges (Vault Connected Apps XPC, Operator dictation, `conn://` links), Orbit Hub client | Direct raw WS framing (stays in `conn-client`), duplicate server logic, upstream bloat |
 | **iOS** | SwiftUI iPhone app sharing `conn-client`, `conn-state` and `conn-theme` via UniFFI. It owns mobile chat, voice, approvals and project views. | Embedded CEF browser and the desktop IDE dock |
 
 ---
 
-## 2. Locked T3 / Conn Feature Cutlist
+## 2. Locked upstream / Conn Feature Cutlist
 
 **Dispositions:** `Keep` · `Subset` · `Orbit` · `Operator` · `Drop`
 
@@ -25,12 +25,12 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 
 | # | Feature / Subsystem | Decision | Rationale / Driver | `conn-server` impact |
 | --- | --- | --- | --- | --- |
-| 1 | **Environments, Linking & Relay** | **`Orbit`** *(with one exception: linked environments in the thread list, see §2.1)* | All node/server discovery, auto-pairing, and environment switching come from Orbit Gateway. | Drop Clerk/T3 Connect, manual peer-link UI, standalone relay & authorized-clients UI; keep bearer/scope auth Orbit & mobile need. |
+| 1 | **Environments, Linking & Relay** | **`Orbit`** *(with one exception: linked environments in the thread list, see §2.1)* | All node/server discovery, auto-pairing, and environment switching come from Orbit Hub. | Drop Clerk/T3 Connect, manual peer-link UI, standalone relay & authorized-clients UI; keep bearer/scope auth Orbit & mobile need. |
 | 2 | **Themes, Appearance & Profile Sync** | **`Orbit`** | Presets + custom palettes + workspaces + per-device settings sync through Orbit profiles (`PATCH /profiles/{id}/settings`). | Drop server theme publishing (`conn_theme_set` / theme store). |
 | 3 | **Provider Accounts, OAuth & Load Balancing** | **`Drop`** | Models run through **`ai-router` / proxy API / CLI**. Zero Codex multi-account, ChatGPT account picker, OAuth wizards, usage-limit sources, or load balancing. | Delete `limits/`, multi-account auth, ChatGPT OAuth, load-balancing config. |
 | 4 | **Provider Drivers** | **`Subset`** | Keep `claude`, `codex`, and `acp` drivers configured against `ai-router` / local CLI — no per-provider account setup wizards. | Keep `conn-provider-{claude,codex,acp}`, strip account/OAuth branches. |
 | 5 | **Vaultwarden & Vault Mac Bridge** | **`Keep`** | Full Vaultwarden support + Vault Connected Apps XPC (Database connections + personal browser autofill with CDP redaction/lock) + agent test logins (`save_test_login`). | Keep `credentials.*`, `secrets.*`, and browser credential redaction/lock. |
-| 6 | **Voice / Dictation** | **`Operator`** | Replace all T3/Whisper transcription with **Operator** (`/dictate/start\|stop\|wait\|cancel`), including a `conn-server` Operator voice bridge so mobile uses Operator too. | Strip upstream T3 voice/Whisper engines; expose Operator transcription bridge. |
+| 6 | **Voice / Dictation** | **`Operator`** | Replace all upstream/Whisper transcription with **Operator** (`/dictate/start\|stop\|wait\|cancel`), including a `conn-server` Operator voice bridge so mobile uses Operator too. | Strip upstream voice/Whisper engines; expose Operator transcription bridge. |
 | 7 | **Scheduled Tasks (Agent Timers & Webhooks)** | **`Keep`** | Agent-triggered recurring/one-shot thread prompts and webhook triggers (`schedule_task`, `list_scheduled_tasks`, `/api/hooks/<id>/<token>`). Stays in Conn (`conn-server` + `conn-gpui`), separate from Orbit infra crons. | Keep `conn-features/scheduled` + `scheduledTasks.*` RPCs & MCP tools. |
 
 ### B. Core Shell, Sidebar, Chat & Settings
@@ -56,14 +56,14 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 | 19 | **API Panel** | **`Keep`** | Local HTTP runner (`conn-desktop`) + Laravel Toolbar header inspection. | None (local desktop). |
 | 20 | **Database Panel** | **`Keep`** | Read-only SQLite/Postgres/MySQL + SSH tunnel + Vault Connected Apps XPC + `database_query` agent tool. | None (local desktop + `panels.requests`). |
 | 21 | **MCP Inspector Panel** | **`Keep`** | Local stdio/HTTP/SSE inspector + `mcp_connect` / `mcp_call` agent tools. | None (local desktop + `panels.requests`). |
-| 22 | **Tasks (Orbit Board)** | **`Keep` (`Orbit`)** | Tight native Orbit integration: KPI insights, lanes, task detail, direct thread launch from tasks. | None (Orbit Gateway directly). |
+| 22 | **Tasks (Orbit Board)** | **`Keep` (`Orbit`)** | Tight native Orbit integration: KPI insights, lanes, task detail, direct thread launch from tasks. | None (Orbit Hub directly). |
 | 23 | **Pull Request & Linked Items** | **`Subset`** | **GitHub only:** keep PR viewer, reviews, reactions, diff, linked stacks, watch/unwatch. **Drop:** GitLab support & AI PR Review Guides (`write_pull_request_guides` / `read_pull_request_guide`). | Keep GitHub path in `conn-source-control`; cut GitLab provider & PR review guide runner. |
 | 24 | **Device Panel (iOS / Android)** | **`Subset`** | Keep local + SSH Device Hub streaming (MJPEG + VideoToolbox H.264, input, screenshots, `device_*` tools). **Drop:** EAS Cloud & Simlock remote host editors. | Keep core `device.*` (local + SSH); drop EAS Cloud & Simlock host config. |
 | 25 | **Agent-Opened Panels (`panel_open`, `database_query`, `mcp_*`)** | **`Keep`** | Core Conn superpower (`panels.requests` / `panels.respond`) so agents drive live desktop surfaces in front of you. | Keep `panels.*` broker. |
 
-### D. Upstream T3 Features Explicitly Dropped
+### D. Upstream Features Explicitly Dropped
 
-| # | Upstream T3 Feature | Decision | Why cut |
+| # | Upstream Feature | Decision | Why cut |
 | --- | --- | --- | --- |
 | 26 | **SnapShot (screen capture + shortcut recorder)** | **`Drop`** | macOS has native screenshots + Browser/Device panels capture directly. |
 | 27 | **Guest Share Links (`guestShare.*`)** | **`Drop`** | Solo workflow — zero need for public guest thread sharing. |
@@ -78,19 +78,19 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 
 ### 2.1 Linked environments in the thread list (Nick's ruling, 2026-11-23)
 
-> **Ruling:** *"I just want the same state in Conn GPUI as I have in the current Conn."* This **overrides §2 #1 only for linked environments in `conn-gpui`'s thread list.** Everything else in #1 stands: discovery, pairing and credentials still come from Orbit Gateway (Orbit-first discovery is unchanged), and Clerk / T3 Connect, manual peer-link UI, the standalone relay and the authorized-clients UI stay dropped.
+> **Ruling:** *"I just want the same state in Conn for Mac as I have in the current Conn."* This **overrides §2 #1 only for linked environments in `conn-gpui`'s thread list.** Everything else in #1 stands: discovery, pairing and credentials still come from Orbit Hub (Orbit-first discovery is unchanged), and Clerk / upstream Connect, manual peer-link UI, the standalone relay and the authorized-clients UI stay dropped.
 
-What `conn-gpui` does, as Conn does (`orbitGateway/environmentProvider.ts`, `Sidebar.tsx`):
+What `conn-gpui` does, as Conn does (`orbitHub/environmentProvider.ts`, `Sidebar.tsx`):
 
 - **One connection per registered Orbit server.** A Node's server is paired automatically (`POST /conn/environments/{id}/pairings`, one single-use code, exchanged once for a bearer token kept in `orbit-sessions.json`). An Instance's server is connected only after the user connected it once; an asleep Instance's server cannot mint a pairing link. A failed pairing waits 5 minutes before it is tried again. The planner is `conn_orbit::linked::plan_linked_environments`; connections are `conn_client::environments::EnvironmentSet`.
 - **One merged list.** Every environment's projects and threads are listed together (`conn_state::environments`): newest activity first, an id two environments hold belongs to the first (the primary, then the others in the order they appeared), projects group by repository across environments while a folder is one project only within its environment (`derivePhysicalProjectKey`).
 - **Environment marker.** A thread of another environment carries its machine icon on its row and the environment's name on its hover card and details card (`EnvironmentMachineIcon`, `environmentLabel`).
 - **Opening a thread of another environment** subscribes its timeline on that environment's connection, and the chat, commands and sends for it go there.
-- **Saved environments keep listing while asleep or offline.** Each linked environment's last shell is saved in `~/Library/Application Support/conn-gpui/linked-shells/` (Conn keeps the same in its connection cache), and listed from that file until its connection syncs. Conn marks nothing grey for these, and neither does GPUI. A server the Gateway leaves out for 2 minutes across lists is forgotten with its pairing, saved shell and choices.
+- **Saved environments keep listing while asleep or offline.** Each linked environment's last shell is saved in `~/Library/Application Support/conn-gpui/linked-shells/` (Conn keeps the same in its connection cache), and listed from that file until its connection syncs. Conn marks nothing grey for these, and neither does GPUI. A server the Hub leaves out for 2 minutes across lists is forgotten with its pairing, saved shell and choices.
 - **The per-environment switch** (Settings › Connections › Linked environments, as Conn's `setEnabled`): off holds the environment off and takes its threads out of every list while it stays saved. An Orbit Instance's server is linked with the switch on its row in Orbit Instances; once it runs it is paired and kept like a Node's. The choices live in `linked-environments.json`.
 - **Settled shelf, message search and the composer** work across environments as Conn's do: the shelf pages each environment on its own cut, a message search asks every connected environment, and the composer offers the catalog of the open thread's environment.
 
-Not in this exception: Clerk / T3 Connect accounts, manual link UI and per-link toggles (`peerLinks.*`, the agent-facing `/mcp` links), and the link-and-relay settings.
+Not in this exception: Clerk / upstream Connect accounts, manual link UI and per-link toggles (`peerLinks.*`, the agent-facing `/mcp` links), and the link-and-relay settings.
 
 ---
 
@@ -99,7 +99,7 @@ Not in this exception: Clerk / T3 Connect accounts, manual link UI and per-link 
 > Check the iPhone app and its shared client core before removing a Conn Server RPC.
 
 - **Keep:** `conn-ws`, `conn-contract` (pruned), `conn-engine`, `conn-provider` + `conn-provider-{claude,codex,acp}` (simplified for `ai-router`/CLI), `conn-files`, `conn-vcs`, `conn-terminal`, `conn-mcp`, `conn-source-control` (GitHub only), `panels.*`, `preview.*` (automation broker + desktop relay), `credentials.*` / `secrets.*`, `annotations.*`, `scheduledTasks.*`, `device.*` (local + SSH), and the new **Operator voice bridge**.
-- **Cut / Prune:** `limits/` & usage-limit scrapers, Clerk / T3 Connect / cloud relay, manual `peerLinks.*` UI plumbing, `guestShare.*`, `t3-resource-monitor` & telemetry export, `keybindings.rs` migration machinery, upstream T3 Whisper/voice engines, `model_manifest` account/pricing bloat, GitLab source-control provider, AI PR review guide runner (`write_pull_request_guides`), and EAS Cloud & Simlock host plumbing.
+- **Cut / Prune:** `limits/` & usage-limit scrapers, Clerk / upstream Connect / cloud relay, manual `peerLinks.*` UI plumbing, `guestShare.*`, `t3-resource-monitor` & telemetry export, `keybindings.rs` migration machinery, upstream Whisper/voice engines, `model_manifest` account/pricing bloat, GitLab source-control provider, AI PR review guide runner (`write_pull_request_guides`), and EAS Cloud & Simlock host plumbing.
 
 ---
 

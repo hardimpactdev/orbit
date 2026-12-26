@@ -1,4 +1,4 @@
-//! Decode-time rules generated from T3's schemas, including nested checks and trim transforms.
+//! Decode-time rules generated from upstream's schemas, including nested checks and trim transforms.
 
 use std::sync::OnceLock;
 

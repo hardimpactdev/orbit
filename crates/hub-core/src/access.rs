@@ -1,12 +1,12 @@
 //! Who calls, and what the caller may reach.
 //!
-//! A caller is the node whose WireGuard address the connection comes from. A dev Instance container reaches the Gateway
+//! A caller is the node whose WireGuard address the connection comes from. A dev Instance container reaches the Hub
 //! through its host's address, so it acts as its host node. A node reaches another node (the serving node) through an
 //! access grant (`node_access`).
 //!
-//! Control-plane authority: only the Gateway's serving host (`ORBIT_SERVING_NODE`, the machine the Gateway runs on) acts
-//! on every node without a grant, even when it holds no role and runs no agent. Node roles, `gateway` included, confer
-//! none. Gateway authority: control-plane authority, or a grant to the Gateway node (the serving host); it too reaches
+//! Control-plane authority: only the Hub's serving host (`ORBIT_SERVING_NODE`, the machine the Hub runs on) acts
+//! on every node without a grant, even when it holds no role and runs no agent. Node roles, `hub` included, confer
+//! none. Hub authority: control-plane authority, or a grant to the Hub node (the serving host); it too reaches
 //! every node. Otherwise a grant to the serving node itself is needed.
 
 use std::future::Future;
@@ -145,13 +145,13 @@ pub fn resolve_peer_ip(socket_ip: IpAddr, headers: &axum::http::HeaderMap) -> (I
 /// (or `ORBIT_GATEWAY_HOSTS`).
 ///
 /// A browser sends the name in its address bar as `Host`. A page on another name that DNS rebinding points at the
-/// Gateway's address is same-origin to the browser, so its requests carry that foreign name. An IP literal cannot be
-/// rebound: the page then came from the Gateway's own address.
+/// Hub's address is same-origin to the browser, so its requests carry that foreign name. An IP literal cannot be
+/// rebound: the page then came from the Hub's own address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubHosts(Vec<String>);
 
 impl Default for HubHosts {
-    /// The names of a Gateway with the default domain suffix.
+    /// The names of a Hub with the default domain suffix.
     fn default() -> Self {
         Self::for_suffix("orbit")
     }
@@ -193,7 +193,7 @@ impl HubHosts {
         Ok(self)
     }
 
-    /// Adds one DNS name the Gateway is served at.
+    /// Adds one DNS name the Hub is served at.
     #[must_use]
     pub fn with(mut self, name: &str) -> Self {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
@@ -207,7 +207,7 @@ impl HubHosts {
         laravel::config().section::<Self>().clone()
     }
 
-    /// Whether `authority`, a `Host` header or request authority (`host` or `host:port`), names the Gateway.
+    /// Whether `authority`, a `Host` header or request authority (`host` or `host:port`), names the Hub.
     pub fn allows(&self, authority: &str) -> bool {
         if authority.contains('@') {
             return false;
@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_host_names_are_dns_names() {
+    fn hub_host_names_are_dns_names() {
         for invalid in [
             "https://gateway.example.com",
             "gateway.example.com:8080",
@@ -511,24 +511,24 @@ mod tests {
 }
 
 /// Whether `node` acts on every node without a grant: only the serving host (`ORBIT_SERVING_NODE`). Node roles,
-/// including `gateway`, confer no Hub authority.
+/// including `hub`, confer no Hub authority.
 pub async fn has_control_plane_authority(state: &AppState, node: &str) -> db::Result<bool> {
     Ok(state.serving_node.as_deref() == Some(node))
 }
 
-/// The node a grant must name to reach the Gateway itself: the serving host (`ORBIT_SERVING_NODE`), even when it
-/// holds no role and runs no agent. `None` when the Gateway has no serving host configured.
-pub async fn gateway_node(state: &AppState) -> db::Result<Option<String>> {
+/// The node a grant must name to reach the Hub itself: the serving host (`ORBIT_SERVING_NODE`), even when it
+/// holds no role and runs no agent. `None` when the Hub has no serving host configured.
+pub async fn hub_node(state: &AppState) -> db::Result<Option<String>> {
     Ok(state.serving_node.as_deref().map(str::to_owned))
 }
 
-/// Whether `consumer` reaches the Gateway, and through it every node.
-pub async fn has_gateway_authority(state: &AppState, consumer: &str) -> db::Result<bool> {
+/// Whether `consumer` reaches the Hub, and through it every node.
+pub async fn has_hub_authority(state: &AppState, consumer: &str) -> db::Result<bool> {
     if has_control_plane_authority(state, consumer).await? {
         return Ok(true);
     }
-    match gateway_node(state).await? {
-        Some(gateway) => adb::has_grant(consumer, &gateway).await,
+    match hub_node(state).await? {
+        Some(hub) => adb::has_grant(consumer, &hub).await,
         None => Ok(false),
     }
 }
@@ -536,8 +536,8 @@ pub async fn has_gateway_authority(state: &AppState, consumer: &str) -> db::Resu
 /// What a request acts on, which decides the grant it needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope<'a> {
-    /// The Gateway itself: Gateway authority.
-    Gateway,
+    /// The Hub itself: Hub authority.
+    Hub,
     /// Fleet trust and API discovery: any authenticated peer.
     Peer,
     /// A collection read: any access.
@@ -574,7 +574,7 @@ const COLLECTIONS: &[&str] = &[
 
 /// Access needed for the matched API route. Changing grants, issuing NATS credentials, changing a node's settings
 /// through their own route, assigning or removing roles,
-/// removing a node and moving resources across nodes require Gateway authority: a grant to one node does not decide
+/// removing a node and moving resources across nodes require Hub authority: a grant to one node does not decide
 /// that node's place in the fleet. An action whose targets depend on validated inputs or records also admits a
 /// `Scope::Nodes` before using those targets.
 pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope<'static> {
@@ -598,21 +598,21 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         {
             Scope::Collection
         }
-        "nodes/converge" | "nodes/{node}/roles" if method == Method::POST => Scope::Gateway,
+        "nodes/converge" | "nodes/{node}/roles" if method == Method::POST => Scope::Hub,
         "nodes/{node}" | "nodes/{node}/agent" | "nodes/{node}/roles/{role}"
             if *method == Method::DELETE =>
         {
-            Scope::Gateway
+            Scope::Hub
         }
         "instances/{instance}/replicas"
         | "instances/{instance}/transfer"
         | "nodes/{node}/access/{consumer}"
         | "nodes/{node}/credentials"
         | "nodes/{node}/settings"
-        | "nodes/{node}/roles/{role}/relocate" => Scope::Gateway,
+        | "nodes/{node}/roles/{role}/relocate" => Scope::Hub,
         "operations/{id}" if matches!(*method, Method::GET | Method::HEAD) => param("id")
             .and_then(|id| id.parse().ok())
-            .map_or(Scope::Gateway, Scope::Operation),
+            .map_or(Scope::Hub, Scope::Operation),
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
         // resolved Instance's own scope.
         "instances/resolve" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
@@ -656,18 +656,18 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         | "conn/environments/{environment}/thread-filings"
         | "conn/environments/{environment}/thread-filings/{thread}" => param("environment")
             .cloned()
-            .map_or(Scope::Gateway, Scope::Conn),
+            .map_or(Scope::Hub, Scope::Conn),
         // Profiles sync one user's devices. Listing and creating them is fleet administration; a device reads its own
         // binding and its bound profile, which the `conn` extension checks against the caller.
-        "conn/profiles" => Scope::Gateway,
+        "conn/profiles" => Scope::Hub,
         "conn/me" | "conn/me/profile" | "conn/profiles/{profile}/settings" => Scope::Collection,
         path if path.starts_with("nodes/{node}") => {
-            param("node").cloned().map_or(Scope::Gateway, Scope::Node)
+            param("node").cloned().map_or(Scope::Hub, Scope::Node)
         }
         path if path.starts_with("instances/{instance}") => param("instance")
             .and_then(|id| id.parse().ok())
-            .map_or(Scope::Gateway, Scope::Instance),
-        _ => Scope::Gateway,
+            .map_or(Scope::Hub, Scope::Instance),
+        _ => Scope::Hub,
     }
 }
 
@@ -691,7 +691,7 @@ pub enum EnvironmentAccess {
 }
 
 /// The access a thread filing request has to its environment. The environment is resolved in both registries (an
-/// Instance's Conn Server and a host Node's), and the same direct access edge as a held session decides: Gateway
+/// Instance's Conn Server and a host Node's), and the same direct access edge as a held session decides: Hub
 /// authority alone does not reach another node's threads.
 pub async fn thread_filing_access(
     consumer: &str,
@@ -707,11 +707,11 @@ pub async fn thread_filing_access(
     })
 }
 
-/// Whether `consumer` reaches Project `project_id`, the destination of a filing: Gateway authority, the project's own
+/// Whether `consumer` reaches Project `project_id`, the destination of a filing: Hub authority, the project's own
 /// node, or a node hosting one of its Instances (being that node, or a direct grant to it). A Project with neither needs
-/// Gateway authority.
+/// Hub authority.
 pub async fn allows_project(state: &AppState, consumer: &str, project_id: i64) -> db::Result<bool> {
-    if has_gateway_authority(state, consumer).await? {
+    if has_hub_authority(state, consumer).await? {
         return Ok(true);
     }
     let allowed = db::sql(
@@ -738,7 +738,7 @@ pub struct Refused {
     pub serving: Option<String>,
 }
 
-/// Admits `consumer` to `scope`. An Instance or node that does not exist needs Gateway authority, so the handler's
+/// Admits `consumer` to `scope`. An Instance or node that does not exist needs Hub authority, so the handler's
 /// 404 reaches only callers who could see it.
 pub async fn admit(
     state: &AppState,
@@ -761,7 +761,7 @@ pub async fn admit(
             })
         });
     }
-    if has_gateway_authority(state, consumer).await? {
+    if has_hub_authority(state, consumer).await? {
         return Ok(Ok(()));
     }
     let serving = match scope {
@@ -805,7 +805,7 @@ pub async fn admit(
             }
             None
         }
-        Scope::Gateway | Scope::Conn(_) | Scope::Peer => None,
+        Scope::Hub | Scope::Conn(_) | Scope::Peer => None,
         Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),
         Scope::Instance(id) => {
             if let Some(i) = db::instances::get(*id).await? {
@@ -821,7 +821,7 @@ pub async fn admit(
     match serving {
         Some(serving) => require_grants(consumer, &[&serving]).await,
         None => Ok(Err(Refused {
-            serving: gateway_node(state).await?,
+            serving: hub_node(state).await?,
         })),
     }
 }
@@ -931,7 +931,7 @@ pub enum RevokeFailureCode {
     Rejected,
     /// The target did not answer in time.
     Timeout,
-    /// The Gateway failed on its own side, such as in its database.
+    /// The Hub failed on its own side, such as in its database.
     Internal,
 }
 
@@ -975,7 +975,7 @@ impl RevokeFailure {
             (K::RemoteControl, C::Timeout) => {
                 "The Mac host did not end the Remote Control connections in time."
             }
-            (_, C::Internal) => "The Gateway failed while revoking. See its log.",
+            (_, C::Internal) => "The Hub failed while revoking. See its log.",
         };
         Self {
             kind,

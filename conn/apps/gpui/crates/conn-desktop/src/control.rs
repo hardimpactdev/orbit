@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn the_retired_t3_schemes_are_not_conn_links() {
+    fn the_retired_upstream_schemes_are_not_conn_links() {
         for raw in [
             "t3-thread://v2/env-1/thr-9",
             "t3-thread://v1/thr-9",

@@ -505,7 +505,7 @@ async fn serve() -> anyhow::Result<()> {
         enable,
         registry_ready,
     ));
-    // Ended Schedule runs, as each Instance container reports them, for the Gateway's run records. The socket is made
+    // Ended Schedule runs, as each Instance container reports them, for the Hub's run records. The socket is made
     // anew at every start, which tells each container's reporter to send what it still holds.
     let runs_queued = std::sync::Arc::new(tokio::sync::Notify::new());
     let reports_socket = schedule_reports::bind(&config.roles.prefix)
@@ -532,7 +532,7 @@ async fn serve() -> anyhow::Result<()> {
     // The orders running now; the agent's own restart also waits for the background host changes
     // that hold it.
     let running = executor::bus::Running::default();
-    // Each running Instance's Station reconciliation outcome, which the observer reports.
+    // Each running Instance's Conn Server reconciliation outcome, which the observer reports.
     let deferred_conn_servers =
         std::sync::Arc::new(orbit_agent::conn_guest::DeferredConnServerSet::default());
     let lan_shutdown = tokio_util::sync::CancellationToken::new();
@@ -646,14 +646,14 @@ async fn serve() -> anyhow::Result<()> {
     };
     let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
     // The host's own Conn Server, when installed, is registered with Hub at start and renewed before its session ends.
-    let host_station_registration = {
+    let host_conn_server_registration = {
         use orbit_agent::conn_guest::register;
         let roles = ctx.roles.clone();
         tokio::spawn(register::run(register::Daemon {
             state_path: register::state_path(std::path::Path::new(&roles.state)),
             host: {
                 let roles = roles.clone();
-                move |ip| executor::providers::Host::live(&roles).registration_station(ip)
+                move |ip| executor::providers::Host::live(&roles).registration_conn_server(ip)
             },
             fleet_root_ca: Some(register::linux_fleet_root_ca(&roles.prefix)),
             wireguard_ip: Box::new(move || {
@@ -666,7 +666,7 @@ async fn serve() -> anyhow::Result<()> {
         }))
     };
     let (deferred_shutdown_tx, deferred_shutdown_rx) = tokio::sync::watch::channel(false);
-    let deferred_station_sweep =
+    let deferred_conn_server_sweep =
         tokio::spawn(executor::instance::conn::run_deferred_conn_server_sweep(
             std::sync::Arc::clone(&ctx),
             deferred_shutdown_rx,
@@ -711,12 +711,12 @@ async fn serve() -> anyhow::Result<()> {
         _ = &mut shutdown => Ok(()),
     };
     let _ = deferred_shutdown_tx.send(true);
-    deferred_station_sweep.abort();
-    let _ = deferred_station_sweep.await;
+    deferred_conn_server_sweep.abort();
+    let _ = deferred_conn_server_sweep.await;
     lan_shutdown.cancel();
     let _ = lan_peers.await;
-    host_station_registration.abort();
-    let _ = host_station_registration.await;
+    host_conn_server_registration.abort();
+    let _ = host_conn_server_registration.await;
     site_metrics.abort();
     let _ = site_metrics.await;
     site_metrics::withdraw(&shutdown_roles);
@@ -903,8 +903,8 @@ mod tests {
                 release_pool_size: None,
                 role_settings: None,
                 runtimes: None,
-                station: None,
-                station_url: executor::roles::EphemeralUrl::none(),
+                conn_server: None,
+                conn_server_url: executor::roles::EphemeralUrl::none(),
                 provider_clis: None,
                 broker: None,
                 pki: None,

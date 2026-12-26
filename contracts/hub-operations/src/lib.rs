@@ -1,7 +1,7 @@
-//! The Hub's own Orbit Gateway HTTP operations and Node observation wire types, each defined once.
+//! The Hub's own Orbit Hub HTTP operations and Node observation wire types, each defined once.
 //!
 //! Each [`Operation`] here is built from `orbit-hub-shared-operations`' primitives, as the operations
-//! Conn shares are: the Gateway registers and answers the route from it, and
+//! Conn shares are: the Hub registers and answers the route from it, and
 //! `orbit-hub-openapi` derives the route's OpenAPI 3.1 operation and the wire types' component
 //! schemas ([`schema`], with the `schema` feature) after the shared ones. No Conn crate depends on
 //! this crate, so a Hub-only contract change builds and tests no Conn client.
@@ -9,7 +9,7 @@
 //! The routes: [`instance_resolve`], [`project_destination_resolve`], [`remote_control_token`],
 //! [`node_remote_control_token`] and [`node_devices_token`].
 //! The task read's Hub facts are in [`task`]; the Node observations the agent reports and the
-//! Gateway publishes are re-exported at the root.
+//! Hub publishes are re-exported at the root.
 
 pub mod instance_resolve;
 mod kernel;

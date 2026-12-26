@@ -4,7 +4,7 @@
 //! through the same shared Rust the desktop uses. Side, range, context and rename handling all
 //! come from `conn-state`; this module only converts types. It adds one rule on top: both
 //! revision SHAs must be full 40- or 64-character lowercase hex commit ids, the same pair the
-//! Station pull request transport requires (`ConnCore::pull_request`).
+//! Conn Server pull request transport requires (`ConnCore::pull_request`).
 
 use conn_state::diff_parser::DiffLineKind;
 use conn_state::review_coordinates::{
@@ -138,7 +138,7 @@ impl From<OmittedFileStat> for FfiReviewOmittedFile {
     }
 }
 
-/// One Station diff page bound to the comparison it shows.
+/// One Conn Server diff page bound to the comparison it shows.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiReviewPatch {
     pub revision: FfiReviewRevision,

@@ -48,7 +48,7 @@ mod tests {
 
     /// `parseGoalCommand`'s cases.
     #[test]
-    fn goal_commands_parse_as_t3_does() {
+    fn goal_commands_parse_as_upstream_does() {
         let set = |s: &str| Some(GoalCommand::Set(s.to_owned()));
         for (text, attachments, expected) in [
             ("/goal", false, Some(GoalCommand::Show)),

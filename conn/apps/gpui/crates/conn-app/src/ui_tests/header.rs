@@ -268,7 +268,7 @@ fn thread_details_panel_persists_open_and_closed_state_across_thread_switches(
 /// What the header and the selected thread's sidebar row show, as faces.
 fn header_and_row_faces(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    app: &gpui_kit::Entity<crate::app::ConnMacApp>,
     id: &str,
 ) -> (
     conn_desktop::orbit::ProjectIconFace,
@@ -295,7 +295,7 @@ fn render(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
 
 fn orbit_hq(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    app: &gpui_kit::Entity<crate::app::ConnMacApp>,
     name: &str,
     icon: serde_json::Value,
 ) -> serde_json::Value {
@@ -428,7 +428,7 @@ fn header_cold_start_shows_the_cached_identity_until_withdrawn(cx: &mut TestAppC
     assert_eq!(header, row);
 
     // A transient failure keeps it; the live read replaces it.
-    hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+    hub.push(Err(conn_desktop::orbit::HubError::Network(
         "down".to_owned(),
     )));
     cx.update(|cx| app.update(cx, |app, cx| app.run_project_sync_for_test(cx)));

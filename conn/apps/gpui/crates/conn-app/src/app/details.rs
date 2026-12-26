@@ -5,9 +5,9 @@ use gpui_kit::{Context, Window};
 
 use crate::header::details_card::{DetailsCopyTarget, thread_cwd};
 
-use super::ConnApp;
+use super::ConnMacApp;
 
-impl ConnApp {
+impl ConnMacApp {
     /// Shows Orbit task `task_id` in Mission Control (the `orbit` add-on). Without the add-on,
     /// its tab says Mission Control is not installed.
     pub(crate) fn open_task_in_panel(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
@@ -217,7 +217,7 @@ impl ConnApp {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     pub(super) fn scheduled_task_projects(
         &self,
     ) -> Vec<crate::settings::ScheduledTaskProjectOption> {

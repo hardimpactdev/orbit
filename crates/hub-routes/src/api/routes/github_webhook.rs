@@ -22,9 +22,9 @@ pub async fn ensure(
     state: &AppState,
     domain: String,
     node: String,
-    gateway: std::net::IpAddr,
+    hub: std::net::IpAddr,
 ) -> ApiResult<GitHubWebhookRoute> {
-    let upstream = format!("https://{}", std::net::SocketAddr::new(gateway, 443));
+    let upstream = format!("https://{}", std::net::SocketAddr::new(hub, 443));
     let policy = orbit_proto::ingress::RestrictedProxy::new(
         vec![
             db::github::WEBHOOK_PATH.into(),

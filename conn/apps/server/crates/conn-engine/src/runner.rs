@@ -1,7 +1,7 @@
 //! Drives providers: opens a session per thread, starts turns, and turns `ProviderEvent`s into
 //! domain events.
 //!
-//! Streamed assistant text goes through T3's buffered delivery ([`crate::streaming`]): a
+//! Streamed assistant text goes through upstream's buffered delivery ([`crate::streaming`]): a
 //! running assistant node is never stored, and a streaming message or turn item is stored only
 //! at a Markdown boundary or after it was idle. What is stored stays in the log.
 
@@ -78,7 +78,7 @@ pub(crate) struct LiveThread {
     /// The agent tools this session got; revoked when its process ends
     /// ([`crate::EngineHost::session_closed`]), kept for the thread while a shared process runs.
     tools: Option<crate::AgentTools>,
-    /// What the session last loaded for this thread (`providerThreadLoadKey` in T3's
+    /// What the session last loaded for this thread (`providerThreadLoadKey` in upstream's
     /// `ProviderSessionManager`): a turn start resumes the native thread when it differs.
     loaded_key: Mutex<Option<String>>,
 }
@@ -110,7 +110,7 @@ struct LiveState {
     background_turns: std::collections::HashSet<String>,
     /// Per-server identity and expiry for an MCP browser sign-in on this native session.
     mcp_sign_ins: std::collections::HashMap<String, (Arc<()>, u64)>,
-    /// `responseStreamingMode` of the run's project, read at each turn start, as T3's
+    /// `responseStreamingMode` of the run's project, read at each turn start, as upstream's
     /// `RunExecutionService` reads it per run.
     streaming_mode: crate::ResponseStreamingMode,
 }
@@ -217,7 +217,7 @@ impl LiveThread {
     }
 
     /// Idle: no run and no provider event for `idle`, and no background work, which holds the
-    /// session at most `max_hold` past that (T3's idle pin).
+    /// session at most `max_hold` past that (upstream's idle pin).
     pub(crate) fn idle_for(
         &self,
         now: u64,
@@ -243,7 +243,7 @@ impl LiveThread {
             return true;
         }
         // Closing the process would kill work that ends with it, so only cap pins it would
-        // survive (T3 #49438).
+        // survive (upstream #49438).
         if self.background_tasks_end_with_process {
             held.get_or_insert(now);
             return false;
@@ -337,7 +337,7 @@ fn status_name(status: TurnStatus) -> &'static str {
     }
 }
 
-/// Rank external fork/merge history the way T3's `withRecoveryHandoff` does: old transfers
+/// Rank external fork/merge history the way upstream's `withRecoveryHandoff` does: old transfers
 /// first, replacement history next, current-run transfers last.
 fn insert_recovery_handoff(
     ready: &mut Vec<Value>,
@@ -474,7 +474,7 @@ impl Inner {
                 if let Some(live) = self.live_thread(&thread_id) {
                     live.take_active();
                     // A failed start can leave its native thread gone (Claude rejecting a
-                    // resume), so the next start asks the provider to resume it again (T3's
+                    // resume), so the next start asks the provider to resume it again (upstream's
                     // `forgetProviderThreadLoaded`).
                     *lock(&live.loaded_key) = None;
                 }
@@ -493,7 +493,7 @@ impl Inner {
     }
 
     /// `AbandonStart`: Stop ended the run before the provider accepted its turn. The live
-    /// session stops sending the run's events to it and gets `abandon_turn_start`, as T3's
+    /// session stops sending the run's events to it and gets `abandon_turn_start`, as upstream's
     /// worker interrupts the running start; the start's own effect cleans up after it.
     pub(crate) async fn abandon_start(&self, thread_id: &str, run_id: &str) {
         let Some(live) = self.live_thread(thread_id) else {
@@ -514,7 +514,7 @@ impl Inner {
     }
 
     /// The start of a run Stop ended returned. A turn the provider accepted anyway gets
-    /// `interrupt_turn`, as T3 interrupts a provider turn that starts after Stop
+    /// `interrupt_turn`, as upstream interrupts a provider turn that starts after Stop
     /// (`RunExecutionService`, `shouldStartProviderTurn`). The turn observer hears of the end
     /// when it heard of the start.
     async fn after_abandoned_start(
@@ -584,7 +584,7 @@ impl Inner {
     }
 
     /// Waits until the thread's event pump stored every event its session had sent when this
-    /// was called. T3's adapters run ahead of its store, and a capture there completes the run
+    /// was called. Upstream's adapters run ahead of its store, and a capture there completes the run
     /// after the events already sent (`claude_background_subagent_after_root`). It never
     /// waits for an event not sent yet.
     pub(crate) async fn events_stored(&self, thread_id: &str) {
@@ -703,7 +703,7 @@ impl Inner {
                 {
                     hold_queued(tx, &thread_id, Held::ExceptBufferedWakes)?;
                 }
-                // `checkpoint.capture` waits in the thread's lane, as T3's effect: a rollback
+                // `checkpoint.capture` waits in the thread's lane, as upstream's effect: a rollback
                 // admitted meanwhile runs after it and sees the run completed. The capture ends
                 // the run's end.
                 let effects = if captured {
@@ -1029,7 +1029,7 @@ impl Inner {
                 provider_instance_id: provider.instance_id().as_str().to_owned(),
                 subagent,
             };
-            // T3's `prepareMcpSession`: a credential the shared process still holds is reused
+            // Upstream's `prepareMcpSession`: a credential the shared process still holds is reused
             // when it still fits the session; otherwise it is revoked and a new one issued.
             let kept = lock(&self.kept_tools).remove(thread_id);
             if let Some(kept) = kept {
@@ -1051,7 +1051,7 @@ impl Inner {
             }
             _ => None,
         };
-        // A scope answers only for the session that launched it (T3's `agentScope.clear`).
+        // A scope answers only for the session that launched it (upstream's `agentScope.clear`).
         conn_provider_support::agent_scope::current()
             .clear(thread_id)
             .await;
@@ -1152,7 +1152,7 @@ impl Inner {
                 loaded_key: Mutex::new(None),
             });
             lock(&self.live).insert(thread_id.to_owned(), live.clone());
-            // The session's row, from `open_session` (T3: the runtime's
+            // The session's row, from `open_session` (upstream: the runtime's
             // `providerSession`), before any of its events.
             let tid = thread_id.to_owned();
             self.write(move |tx| {
@@ -1170,7 +1170,7 @@ impl Inner {
         }
     }
 
-    /// T3's `restoreMissingWorktree` then `ProviderWorkspaceMissingError`, under the lease the
+    /// Upstream's `restoreMissingWorktree` then `ProviderWorkspaceMissingError`, under the lease the
     /// turn holds: a worktree folder that is gone, or that cleanup left only `node_modules` in,
     /// gets its branch back; a folder that is still no directory fails the turn, naming it,
     /// before a session starts in it.
@@ -1403,7 +1403,7 @@ impl Inner {
         if context.run["status"] != "starting" {
             return Err(StartError::Abandoned);
         }
-        // T3 starts a turn under the checkout's lease, which worktree cleanup removes it under:
+        // Upstream starts a turn under the checkout's lease, which worktree cleanup removes it under:
         // a start waits out a removal, and cleanup's last read sees a started run.
         let lease = match (&self.checkpoints, &context.cwd) {
             (Some(locks), Some(cwd)) => Some(locks.workspace(cwd).await),
@@ -1483,7 +1483,7 @@ impl Inner {
                     "Stop the active background work before recovering the conversation.".into(),
                 ));
             }
-            // T3 #51292: if portable rollback already opened a fresh native session on the live
+            // Upstream #51292: if portable rollback already opened a fresh native session on the live
             // connection, keep that live session open so agent-started dev servers survive the
             // resumed turn while still injecting the kept-history handoff.
             let reuse_rolled_back_live = old_pt.as_ref().is_some_and(|pt| {
@@ -1565,7 +1565,7 @@ impl Inner {
             let role_changed = live.subagent != is_subagent(&context.thread);
             // A busy session left behind by a user's fresh run would wake on its background work
             // and take turns outside the new conversation, so it ends; its release reports that
-            // work (T3 #51118).
+            // work (upstream #51118).
             let ends_busy_session = context.fresh && context.message["scheduledTaskId"].is_null();
             if !ends_busy_session && (context.fresh || role_changed) && live.has_background_work() {
                 lock(&self.live).remove(thread_id);
@@ -1625,7 +1625,7 @@ impl Inner {
             (None, Some(stored)) => Some(from_json(stored).map_err(|e| e.to_string())?),
             (None, None) => None,
         };
-        // T3's `ProviderTurnStartService` resumes a thread with a native id at every turn
+        // Upstream's `ProviderTurnStartService` resumes a thread with a native id at every turn
         // start; its session manager skips the load when the session already loaded that
         // native thread with this selection and policy. A rollback's own resume does not
         // count, so a send after a rollback on a new process resumes again.
@@ -1903,13 +1903,13 @@ impl Inner {
         }
         if provider_thread_json.is_object() {
             provider_thread_json["providerInstanceId"] = json!(instance);
-            // `runningProviderThread` in T3's `ProviderTurnStartService`.
+            // `runningProviderThread` in upstream's `ProviderTurnStartService`.
             let ordinal = context.run["ordinal"].clone();
             if provider_thread_json["firstRunOrdinal"].is_null() {
                 provider_thread_json["firstRunOrdinal"] = ordinal.clone();
             }
             provider_thread_json["lastRunOrdinal"] = ordinal;
-            // T3 marks it `active` here; the run's end marks it `idle` again
+            // Upstream marks it `active` here; the run's end marks it `idle` again
             // (`RunExecutionService`, `finalProviderThreadStatus`). `updatedAt` is the
             // write's time.
             provider_thread_json["status"] = json!("active");
@@ -1920,7 +1920,7 @@ impl Inner {
         {
             provider_thread_json["appThreadId"] = json!(thread_id);
         }
-        // The provider gets the running row and echoes it, as T3's `startTurn` input.
+        // The provider gets the running row and echoes it, as upstream's `startTurn` input.
         let provider_thread: ProviderThread =
             from_json(provider_thread_json.clone()).unwrap_or(provider_thread);
         {
@@ -2605,7 +2605,7 @@ impl Inner {
         recovered_input.provider_turn_ordinal = u32::try_from(turn_ordinal).unwrap_or(u32::MAX);
         recovered_input.message.injected.before = text.len().saturating_sub(user_text.len());
         recovered_input.message.text = text;
-        // The replacement native thread has no accepted attempts (T3 `resumeFellBack`), so
+        // The replacement native thread has no accepted attempts (upstream `resumeFellBack`), so
         // the provider opens it fresh rather than resuming a session that was never written.
         recovered_input.native_thread_has_turns = Some(false);
         *active_running_json = stored_running;
@@ -2772,7 +2772,7 @@ impl Inner {
         mut events: mpsc::Receiver<ProviderEvent>,
     ) {
         let mut streaming = AssistantStreaming::new(lock(&live.state).streaming_mode);
-        // Held turn items whose position is taken (T3's `reservedHeldTurnItemIds`), with ordinal.
+        // Held turn items whose position is taken (upstream's `reservedHeldTurnItemIds`), with ordinal.
         let mut reserved: Vec<(String, String, Option<i64>)> = Vec::new();
         // Events read ahead of the one being stored, to find continuation requests among them.
         let mut ahead: std::collections::VecDeque<ProviderEvent> =
@@ -2808,7 +2808,7 @@ impl Inner {
             }
             // A held snapshot is stored once its message was idle long enough. The timer
             // only runs on a clock that moves by itself; on a `ManualClock` a snapshot comes
-            // due when the clock is moved, as a sleep on T3's `TestClock`.
+            // due when the clock is moved, as a sleep on upstream's `TestClock`.
             let wake = streaming
                 .next_idle_flush_at()
                 .filter(|_| self.clock.timers_fire())
@@ -2889,7 +2889,7 @@ impl Inner {
             }
             let event = self.capture_app_event(&live, event).await;
             taken += 1;
-            // T3's adapters offer a continuation to `ProviderContinuationRequests`, a queue apart
+            // Upstream's adapters offer a continuation to `ProviderContinuationRequests`, a queue apart
             // from their event stream, and `ProviderContinuationService` dispatches it at once:
             // ahead of the events the adapter sent before it that are not stored yet. Those
             // are the ones already in the channel.
@@ -2919,7 +2919,7 @@ impl Inner {
                 }
                 ahead = kept;
             }
-            // Once shutdown began, nothing a closing session reports is stored: T3 writes
+            // Once shutdown began, nothing a closing session reports is stored: upstream writes
             // nothing after its runtime is interrupted, and the next start recovers the live
             // run (`restart.rs`). Stored, the close's turn end would end the run here.
             if self.shutting_down() {
@@ -2930,7 +2930,7 @@ impl Inner {
             }
             let now = self.clock.now_millis();
             live.touch(now);
-            // Snapshots that came due before this event go first, as T3's idle tick would.
+            // Snapshots that came due before this event go first, as upstream's idle tick would.
             if streaming.next_idle_flush_at().is_some_and(|at| at <= now) {
                 pending_drafts.extend(streaming.take_idle_flushes(now));
             }
@@ -3021,7 +3021,7 @@ impl Inner {
                     crate::store::cap_inline_tool_output_without_cold(&mut draft.payload);
                 }
             }
-            // T3's `ProviderEventIngestor` names the session's instance on every event it
+            // Upstream's `ProviderEventIngestor` names the session's instance on every event it
             // stores.
             if let Translated::Event(draft)
             | Translated::ProviderTurn(_, draft)
@@ -3036,7 +3036,7 @@ impl Inner {
                 && draft.payload.is_object()
             {
                 draft.payload["providerInstanceId"] = json!(live.instance);
-                // A broken thread loads again at the next turn start (T3 forgets its load).
+                // A broken thread loads again at the next turn start (upstream forgets its load).
                 if draft.payload["status"] == "error" {
                     *lock(&live.loaded_key) = None;
                 }
@@ -3364,7 +3364,7 @@ impl Inner {
         }
     }
 
-    /// A session left `live` or `detached`: its folder no longer holds a worktree (T3's cleanup
+    /// A session left `live` or `detached`: its folder no longer holds a worktree (upstream's cleanup
     /// wakes on `provider-session.updated` stopped).
     fn session_released(&self) {
         if let Some(host) = &self.host {
@@ -3623,7 +3623,7 @@ impl Inner {
         }
     }
 
-    /// Takes the next position for a held turn item (T3's `TurnItemPositionStore.allocate`).
+    /// Takes the next position for a held turn item (upstream's `TurnItemPositionStore.allocate`).
     async fn reserve_position(&self, thread_id: &str, item_id: &str) -> Option<i64> {
         let (tid, iid) = (thread_id.to_owned(), item_id.to_owned());
         match self
@@ -4337,14 +4337,14 @@ impl Inner {
         {
             return Err(error(Some("superseded")));
         }
-        // SIGKILLs the thread's own agent scope first, as T3 does, which works even while the
+        // SIGKILLs the thread's own agent scope first, as upstream does, which works even while the
         // kernel throttles it. Also before the provider accepted the turn: a hung ACP open or a
         // throttled Claude boot already runs its CLI in the scope. Shared scopes (Codex) are
         // never killed here.
         conn_provider_support::agent_scope::current()
             .kill(&thread_id)
             .await;
-        // Before the provider accepted the turn, T3 dispatches `run.interrupt` with the Force
+        // Before the provider accepted the turn, upstream dispatches `run.interrupt` with the Force
         // stop reason, which ends the run "before provider start" and abandons the start; then
         // the session is released.
         if let Some(run_id) = &run_id
@@ -4563,7 +4563,7 @@ impl Inner {
     }
 
     /// Tools a session that did not open got: a reused credential goes back to the kept
-    /// ones (T3 revokes only a credential it issued for the failed open); a new one is revoked.
+    /// ones (upstream revokes only a credential it issued for the failed open); a new one is revoked.
     fn unused_tools(
         &self,
         thread_id: &str,
@@ -4645,7 +4645,7 @@ impl Inner {
     }
 
     /// Ends the thread's provider session; a workspace handoff closes it this way too. As in
-    /// T3 (`releaseEntry` in `ProviderSessionManager.ts`), the agent tools it got are revoked
+    /// Upstream (`releaseEntry` in `ProviderSessionManager.ts`), the agent tools it got are revoked
     /// once its process has ended, with those kept for other threads on that process. While a
     /// shared process (Codex's `app-server`) still runs, its MCP client may still use them,
     /// so they are kept for the thread's next session.
@@ -4706,7 +4706,7 @@ impl Inner {
         }
         // The pump stores what the session sent before the close returned, then detaches a
         // run it left open. A process that outlives the session (Codex's shared
-        // `app-server`) still reports the subagents it runs for it, as T3's adapter keeps
+        // `app-server`) still reports the subagents it runs for it, as upstream's adapter keeps
         // their turn contexts: the pump then reads on until the session drops its events.
         // `notify_one` keeps a permit, so a pump not yet waiting still sees it.
         *lock(&live.release) = Some(if self.shutting_down() {
@@ -4729,7 +4729,7 @@ impl Inner {
     /// A run its session left open fails: the session ended during the turn.
     async fn end_detached_run(self: &Arc<Self>, thread_id: &str, live: &LiveThread) {
         if let Some(active) = live.take_active() {
-            // T3's adapters end a turn whose CLI died with a failed `turn.terminal`, which the
+            // Upstream's adapters end a turn whose CLI died with a failed `turn.terminal`, which the
             // ingestor marks as out of memory when the scope was OOM-killed.
             let failure = oom_failure(thread_id, "failed", Some(session_ended())).await;
             self.end_run(
@@ -4744,7 +4744,7 @@ impl Inner {
         }
     }
 
-    /// `writeReleasedSessionEvents` and `writeReleasedRuntimeRequestEvents` in T3's
+    /// `writeReleasedSessionEvents` and `writeReleasedRuntimeRequestEvents` in upstream's
     /// `ProviderSessionManager.ts`: the session's row says `stopped`, and the requests it
     /// alone could answer (`responseCapability.type: live`) are `expired`.
     async fn record_release(&self, thread_id: &str, provider_session_id: &str) {
@@ -4855,7 +4855,7 @@ enum Next {
     Drained,
 }
 
-/// T3's `ProviderEventIngestor`: a failed turn whose agent scope the kernel killed for memory
+/// Upstream's `ProviderEventIngestor`: a failed turn whose agent scope the kernel killed for memory
 /// says so.
 async fn oom_failure(thread_id: &str, status: &str, failure: Option<Value>) -> Option<Value> {
     if status != "failed" {
@@ -5138,7 +5138,7 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
                 to_json(&provider_session),
             ))
         }
-        // T3's `ProviderEventIngestor`: a provider thread goes to its app thread (a subagent's
+        // Upstream's `ProviderEventIngestor`: a provider thread goes to its app thread (a subagent's
         // child thread has its own).
         ProviderEvent::ProviderThreadUpdated { provider_thread } => {
             let payload = to_json(&provider_thread);
@@ -5223,7 +5223,7 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
             Translated::Ignore
         }
         // An earlier run's terminal that comes late (an abandoned start's) ends that turn only:
-        // T3 routes a terminal to the run whose turn it ends, never to the next one.
+        // Upstream routes a terminal to the run whose turn it ends, never to the next one.
         ProviderEvent::TurnTerminal(terminal)
             if active.is_some_and(|a| a.ordinal != u64::from(terminal.run_ordinal)) =>
         {

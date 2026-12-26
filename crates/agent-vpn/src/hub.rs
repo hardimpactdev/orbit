@@ -1,7 +1,7 @@
 //! The WireGuard hub on the node with the `vpn` role. Port of the old agent's `wireguard.project-hub`
 //! (`apps/agent/src/commands/wireguard.rs`). The hub file follows `WireGuardServerConfigRenderer`.
 //!
-//! The Gateway sends the whole peer list. The agent keeps its own private key, writes the persisted configuration
+//! The Hub sends the whole peer list. The agent keeps its own private key, writes the persisted configuration
 //! (every peer, so a reboot brings them back through `orbit-vpn@<interface>`), keeps IPv4 forwarding on, and changes
 //! the kernel's interface in place over netlink: only what differs, so other peers keep their tunnel.
 

@@ -231,12 +231,12 @@ async fn stage(
                 .map(|(n, file)| (file.as_bytes(), n))
                 .collect();
             let mut reports: HashMap<usize, HashSet<usize>> = HashMap::new();
-            // The whole tree, not T3's pathspec per unmerged path: thousands of paths pass the
+            // The whole tree, not upstream's pathspec per unmerged path: thousands of paths pass the
             // argument limit. Reports for other files are ignored.
             let check = diff(["--check", "--no-color"]);
             match marker_reports(run(check), &files, &mut reports).await {
                 Ok(()) | Err(ProcessError::Exit { code: 2, .. }) => {}
-                // Another file can make Git die before it reports; check T3's paths instead.
+                // Another file can make Git die before it reports; check upstream's paths instead.
                 Err(ProcessError::Exit { .. }) => {
                     reports.clear();
                     for batch in path_batches(&unmerged) {
@@ -482,7 +482,7 @@ pub async fn create(
     if !body.trim().is_empty() {
         args.extend(["-m".into(), body.trim().into()]);
     }
-    // T3 uses --only only when unselected conflict stages have to survive.
+    // Upstream uses --only only when unselected conflict stages have to survive.
     let unmerged = command(
         cwd,
         diff(["--cached", "--name-only", "--diff-filter=U", "-z"]),

@@ -1,5 +1,5 @@
 //! `nats` relocation against the fake agent and a fake Hub host: a managed source and the local agentless Hub source,
-//! each across the Gateway's controlled restart; a remote agentless refusal; a failure before the cutover rolling back;
+//! each across the Hub's controlled restart; a remote agentless refusal; a failure before the cutover rolling back;
 //! a retirement failure continued by a new request; and a fenced source that nothing ever starts again.
 
 use std::path::{Path, PathBuf};
@@ -124,7 +124,7 @@ impl h::Service for FakeService {
 }
 
 /// The Hub's host: the local source on the real handoff primitives in a scratch folder, and a restart that, like the
-/// real one, never answers: the test stops this Gateway and starts the next on the same database.
+/// real one, never answers: the test stops this Hub and starts the next on the same database.
 struct FakeHost {
     local: Option<Local<FakeService>>,
     restarts: AtomicUsize,
@@ -195,7 +195,7 @@ impl Host for FakeHost {
         self.source().retire(step)
     }
 
-    /// The destination imported the store and accepts the Gateway's connection.
+    /// The destination imported the store and accepts the Hub's connection.
     fn destination_accepts(
         &self,
         url: String,
@@ -207,7 +207,7 @@ impl Host for FakeHost {
         Box::pin(async { Ok(()) })
     }
 
-    fn restart_gateway(&self) -> BoxFuture<'static, String> {
+    fn restart_hub(&self) -> BoxFuture<'static, String> {
         self.restarts.fetch_add(1, Ordering::SeqCst);
         Box::pin(futures::future::pending())
     }
@@ -268,13 +268,13 @@ fn count(agent: &Agent, kind: &str) -> usize {
     agent.runs().iter().filter(|r| r.kind == kind).count()
 }
 
-/// The Gateway restarted on the stored broker row: it dials the destination.
+/// The Hub restarted on the stored broker row: it dials the destination.
 fn on_destination(state: &mut crate::AppState) {
     let stored = bdb::BrokerSettings::new(bdb::BrokerOwner::External, URL, URL).unwrap();
     state.broker = Arc::new(orbit_hub_core::EffectiveBroker::from_stored(&stored));
 }
 
-/// One relocation across the controlled restart: the first Gateway admits it and runs until it asks for its restart,
+/// One relocation across the controlled restart: the first Hub admits it and runs until it asks for its restart,
 /// then stops; the second, dialing the stored broker, resumes it. Answers the Operation's id and its settled record.
 struct Restart {
     dir: PathBuf,
@@ -299,7 +299,7 @@ impl Restart {
         }
     }
 
-    /// The first Gateway: admits the relocation and runs it to its restart request.
+    /// The first Hub: admits the relocation and runs it to its restart request.
     fn first(&self, local: bool) -> String {
         let app = crate::app::testing_on(&self.path, &self.key, Arc::clone(&self.agent));
         laravel::testing::__run(app.scope(async || {
@@ -319,7 +319,7 @@ impl Restart {
             assert_eq!(
                 self.host.restarts.load(Ordering::SeqCst),
                 1,
-                "the Gateway never asked to restart"
+                "the Hub never asked to restart"
             );
             // Stored only after the fence and the destination's acceptance, before the restart: the next start dials
             // the destination, and no handoff is pending any more.
@@ -337,12 +337,12 @@ impl Restart {
         }))
     }
 
-    /// A Gateway started again on the same database after the restart, dialing the destination; `work` runs in it.
+    /// A Hub started again on the same database after the restart, dialing the destination; `work` runs in it.
     fn again<T>(&self, work: impl AsyncFnOnce(&TestState) -> T) -> T {
         self.again_with(on_destination, work)
     }
 
-    /// A Gateway started again on the same database, dialing the broker `broker` sets; `work` runs in it.
+    /// A Hub started again on the same database, dialing the broker `broker` sets; `work` runs in it.
     fn again_with<T>(
         &self,
         broker: fn(&mut crate::AppState),
@@ -398,11 +398,11 @@ async fn assert_key_never_recorded(agent: &Agent) {
     );
 }
 
-/// The Gateway is stopped between the cutover (the broker row and the role moved, the source fenced) and the fleet's
-/// confirmation; the Gateway that starts again dials the destination and finishes: every agent confirmed, the managed
+/// The Hub is stopped between the cutover (the broker row and the role moved, the source fenced) and the fleet's
+/// confirmation; the Hub that starts again dials the destination and finishes: every agent confirmed, the managed
 /// `gateway` node's firewall converged, the source retired. Nothing ran twice, and nothing rolled back.
 #[test]
-fn nats_relocate_resumes_cleanly_after_the_gateway_restart_from_a_managed_source() {
+fn nats_relocate_resumes_cleanly_after_the_hub_restart_from_a_managed_source() {
     let run = Restart::new(agent(OK), |_| FakeHost::managed());
     let id = run.first(false);
     // Before the restart: the destination installed passively, both sides staged, every agent prepared, every agent
@@ -501,7 +501,7 @@ fn nats_relocate_moves_the_broker_off_the_local_agentless_hub() {
             kinds(&run.agent, SERVING).is_empty(),
             "an order went to the agentless Hub"
         );
-        // Every Technician switched before the fence and confirmed after the restart; none fenced anything.
+        // Every Orbit Agent switched before the fence and confirmed after the restart; none fenced anything.
         for node in ["src", "dst", "hub"] {
             let ran = kinds(&run.agent, node);
             assert!(
@@ -537,7 +537,7 @@ fn with_agent<const MODE: u8>() -> Application {
     })
 }
 
-/// A remote agentless node is no source: no Technician there could carry out its side.
+/// A remote agentless node is no source: no Orbit Agent there could carry out its side.
 #[laravel::test(app = with_agent::<OK>)]
 async fn nats_relocate_refuses_a_remote_agentless_source(app: Application) {
     let s = state(&app).await;
@@ -675,10 +675,10 @@ fn nats_relocate_never_restarts_a_fenced_source() {
     assert_eq!(run.host.restarts.load(Ordering::SeqCst), 1);
 }
 
-/// The Gateway stops between the cutover commit and the fence: its fence order went out but no answer came, as when
+/// The Hub stops between the cutover commit and the fence: its fence order went out but no answer came, as when
 /// it dies with the order in flight. The stored broker still names the old one, which still accepts connections, so
 /// the next start dials it (not the stopped destination) and the resumed job fences it again under the same order id,
-/// waits for the destination, stores it, and restarts onto it. The third Gateway finishes on the destination.
+/// waits for the destination, stores it, and restarts onto it. The third Hub finishes on the destination.
 #[test]
 fn nats_relocate_resumes_on_the_old_broker_after_a_restart_between_the_cutover_and_the_fence() {
     let run = Restart::new(agent(OK), |_| FakeHost::managed());
@@ -728,7 +728,7 @@ fn nats_relocate_resumes_on_the_old_broker_after_a_restart_between_the_cutover_a
         orbit_hub_core::EffectiveBroker::resolve_with(&run.path, None, None, |_| false).unwrap();
     assert_eq!(fenced.hub_url(), URL);
 
-    // The old broker still answers: the second Gateway dials it and fences again.
+    // The old broker still answers: the second Hub dials it and fences again.
     run.again_with(
         |_| {},
         async |_| {

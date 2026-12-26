@@ -208,7 +208,7 @@ mod macos {
         };
         log.starting(channel::channel_name(channel));
         host_process::install_sigterm_flag().map_err(|err| format!("SIGTERM: {err}"))?;
-        let mut config = DaemonConfig::new(channel, PeerRequirement::for_role(PeerRole::Commander));
+        let mut config = DaemonConfig::new(channel, PeerRequirement::for_role(PeerRole::ConnMac));
         config.log = log.clone();
         config.disconnect_grace = disconnect_grace;
         config.idle_exit = idle_exit;

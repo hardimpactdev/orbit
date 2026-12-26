@@ -1,4 +1,4 @@
-//! Gateway nodes resource handlers and jobs.
+//! Hub nodes resource handlers and jobs.
 
 #![cfg_attr(
     not(test),

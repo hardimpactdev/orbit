@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::fleet::{OrbitFleetClient, OrbitPairingTicket};
-use super::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitGateway};
+use super::hub::{HubError, HubRequest, HubTransport, OrbitHub};
 use super::profile::{ProfileError, ProfileResult};
 use super::projects::list_rows;
 
@@ -148,7 +148,7 @@ pub struct OrbitReservation {
     pub pairing: Option<OrbitPairingTicket>,
 }
 
-/// Lifecycle status of a Gateway Operation.
+/// Lifecycle status of a Hub Operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrbitOperationStatus {
@@ -171,7 +171,7 @@ impl OrbitOperationStatus {
     }
 }
 
-/// Subset of an Orbit Gateway Operation followed during instance creation/finalization.
+/// Subset of an Orbit Hub Operation followed during instance creation/finalization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrbitOperation {
     pub id: String,
@@ -246,7 +246,7 @@ pub fn orbit_thread_instance_name(message: &str, suffix: &str, slug_length: usiz
 
 #[derive(Clone)]
 pub struct OrbitThreadStartClient {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
 }
 
 const _: () = {
@@ -262,17 +262,17 @@ impl std::fmt::Debug for OrbitThreadStartClient {
 }
 
 impl OrbitThreadStartClient {
-    /// Builds a client backed by the live [`OrbitGateway`].
+    /// Builds a client backed by the live [`OrbitHub`].
     ///
     /// # Errors
-    /// Returns [`GatewayError`] if the underlying HTTP client fails to initialize.
-    pub fn live() -> Result<Self, GatewayError> {
-        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
+    /// Returns [`HubError`] if the underlying HTTP client fails to initialize.
+    pub fn live() -> Result<Self, HubError> {
+        Ok(Self::new(Arc::new(OrbitHub::new()?)))
     }
 
-    /// Builds a client backed by an arbitrary [`GatewayTransport`] (live or mock).
+    /// Builds a client backed by an arbitrary [`HubTransport`] (live or mock).
     #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         Self { transport }
     }
 
@@ -291,7 +291,7 @@ impl OrbitThreadStartClient {
         &self,
     ) -> ProfileResult<Vec<OrbitConnProject>> {
         let (projects, instances) = tokio::try_join!(
-            list_rows(&*self.transport, GatewayRequest::get("/projects").at_root()),
+            list_rows(&*self.transport, HubRequest::get("/projects").at_root()),
             self.instances(None),
         )?;
         projects
@@ -304,7 +304,7 @@ impl OrbitThreadStartClient {
     }
 
     async fn instances(&self, project: Option<&str>) -> ProfileResult<Vec<Value>> {
-        let mut request = GatewayRequest::get("/instances").at_root();
+        let mut request = HubRequest::get("/instances").at_root();
         if let Some(project) = project {
             request = request.with_query("project", project);
         }
@@ -312,11 +312,11 @@ impl OrbitThreadStartClient {
     }
 
     async fn project(&self, id: i64) -> ProfileResult<Value> {
-        list_rows(&*self.transport, GatewayRequest::get("/projects").at_root())
+        list_rows(&*self.transport, HubRequest::get("/projects").at_root())
             .await?
             .into_iter()
             .find(|row| row["id"].as_i64() == Some(id))
-            .ok_or_else(|| ProfileError::Gateway {
+            .ok_or_else(|| ProfileError::Hub {
                 code: "not_found".to_owned(),
                 message: format!("Orbit Project {id} was not found."),
                 status: 404,
@@ -480,14 +480,13 @@ impl OrbitThreadStartClient {
             .as_str()
             .ok_or_else(|| invalid("/projects"))?;
         let instances = self.instances(Some(slug)).await?;
-        let default = default_instance(&instances, Some(project_id)).ok_or_else(|| {
-            ProfileError::Gateway {
+        let default =
+            default_instance(&instances, Some(project_id)).ok_or_else(|| ProfileError::Hub {
                 code: "instance.default_missing".to_owned(),
                 message: "Orbit lists no active development default Instance for this Project."
                     .to_owned(),
                 status: 409,
-            }
-        })?;
+            })?;
         let node = default["node"]
             .as_str()
             .ok_or_else(|| invalid("/instances"))?;
@@ -500,7 +499,7 @@ impl OrbitThreadStartClient {
                     .or_else(|| project["default_branch"].as_str())
                     != Some(from.as_str()) =>
             {
-                return Err(ProfileError::Gateway {
+                return Err(ProfileError::Hub {
                     code: "instance.branch_base_unsupported".to_owned(),
                     message: "Orbit can create a new branch from the default Instance's seed. Choose its branch as the base or select an existing branch.".to_owned(),
                     status: 422,
@@ -511,7 +510,7 @@ impl OrbitThreadStartClient {
         let path = "/instances";
         let data = call_data(
             &*self.transport,
-            GatewayRequest::post(path)
+            HubRequest::post(path)
                 .at_root()
                 .with_body(body.to_string())
                 .with_timeout(ADMISSION_TIMEOUT)
@@ -567,7 +566,7 @@ impl OrbitThreadStartClient {
                 op.result_environment_id.as_deref() == Some(&t.server_id)
                     || t.instance_id() == op.target_id
             })
-            .ok_or_else(|| ProfileError::Gateway {
+            .ok_or_else(|| ProfileError::Hub {
                 code: "conn.environment_missing".to_owned(),
                 message: "Orbit created the Instance but lists no Conn Server for it.".to_owned(),
                 status: 404,
@@ -593,7 +592,7 @@ fn default_instance(rows: &[Value], project: Option<i64>) -> Option<&Value> {
 }
 
 pub(crate) async fn poll_operation(
-    transport: &dyn GatewayTransport,
+    transport: &dyn HubTransport,
     mut op: OrbitOperation,
     limit: Duration,
 ) -> ProfileResult<OrbitOperation> {
@@ -602,7 +601,7 @@ pub(crate) async fn poll_operation(
             match op.status {
                 OrbitOperationStatus::Succeeded => return Ok(op),
                 status if status.is_terminal() => {
-                    return Err(ProfileError::Gateway {
+                    return Err(ProfileError::Hub {
                         code: op
                             .error_code
                             .unwrap_or_else(|| format!("operation.{status:?}").to_lowercase()),
@@ -622,25 +621,22 @@ pub(crate) async fn poll_operation(
         }
     })
     .await
-    .map_err(|_| ProfileError::Gateway {
+    .map_err(|_| ProfileError::Hub {
         code: "operation.timeout".to_owned(),
         message: "Timed out waiting for the Orbit operation.".to_owned(),
         status: 504,
     })?
 }
 
-async fn read_operation(
-    transport: &dyn GatewayTransport,
-    id: &str,
-) -> ProfileResult<OrbitOperation> {
+async fn read_operation(transport: &dyn HubTransport, id: &str) -> ProfileResult<OrbitOperation> {
     let path = format!("/operations/{id}");
-    let data = call_data(transport, GatewayRequest::get(&path).at_root()).await?;
+    let data = call_data(transport, HubRequest::get(&path).at_root()).await?;
     decode_operation(&data, &path)
 }
 
 pub(crate) async fn call_data(
-    transport: &dyn GatewayTransport,
-    request: GatewayRequest,
+    transport: &dyn HubTransport,
+    request: HubRequest,
 ) -> ProfileResult<Value> {
     let path = request.path.clone();
     let response = transport
@@ -650,11 +646,8 @@ pub(crate) async fn call_data(
     response_data(&path, response)
 }
 
-/// The `data` of a success answer, or the Gateway's refusal as a [`ProfileError`].
-pub(crate) fn response_data(
-    path: &str,
-    response: super::gateway::GatewayResponse,
-) -> ProfileResult<Value> {
+/// The `data` of a success answer, or the Hub's refusal as a [`ProfileError`].
+pub(crate) fn response_data(path: &str, response: super::hub::HubResponse) -> ProfileResult<Value> {
     parse_response_envelope(path, response)?
         .get("data")
         .cloned()
@@ -663,7 +656,7 @@ pub(crate) fn response_data(
 
 pub(crate) fn parse_response_envelope(
     path: &str,
-    response: super::gateway::GatewayResponse,
+    response: super::hub::HubResponse,
 ) -> ProfileResult<Value> {
     let parsed: Option<Value> = serde_json::from_str(&response.body).ok();
     if !(200..300).contains(&response.status) {
@@ -681,10 +674,10 @@ pub(crate) fn parse_response_envelope(
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .map_or_else(
-                || format!("The Orbit Gateway answered {}.", response.status),
+                || format!("The Orbit Hub answered {}.", response.status),
                 ToOwned::to_owned,
             );
-        return Err(ProfileError::Gateway {
+        return Err(ProfileError::Hub {
             code,
             message,
             status: response.status,

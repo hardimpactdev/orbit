@@ -1,7 +1,7 @@
 //! A triple-buffered seqlock frame ring in POSIX shared memory.
 //!
 //! The host paints each frame into one of three slots and publishes it; any number of readers
-//! (Commander's `outgoing` view and an `observer`) copy the newest frame into a buffer they
+//! (Conn's `outgoing` view and an `observer`) copy the newest frame into a buffer they
 //! reuse. Nothing blocks: the writer never waits for a reader, and a reader that a writer laps
 //! sees the slot's sequence number change and copies again, so it never returns a torn frame.
 //!

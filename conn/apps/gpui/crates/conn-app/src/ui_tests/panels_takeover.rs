@@ -7,7 +7,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::panels::addons::{
     LINKED_ITEMS_ADDON_ID, MCP_ADDON_ID, MISSION_CONTROL_ADDON_ID, PULL_REQUEST_ADDON_ID,
     RESERVED_PANEL_IDS,
@@ -47,7 +47,7 @@ fn row(id: &str, url: &str) -> Value {
 
 fn apply_profile(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     window: gpui_kit::AnyWindowHandle,
     version: i64,
     items: Value,
@@ -64,7 +64,7 @@ fn apply_profile(
 
 fn shown_host(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     id: &str,
 ) -> Option<Entity<WebPanelHost>> {
     cx.read(|cx| {
@@ -79,11 +79,11 @@ fn resting(cx: &mut TestAppContext, host: &Entity<WebPanelHost>) -> String {
     cx.read(|cx| host.read(cx).resting_url())
 }
 
-fn select(cx: &mut TestAppContext, app: &Entity<ConnApp>, tab: RightPanelTab) {
+fn select(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, tab: RightPanelTab) {
     cx.update(|cx| app.update(cx, |app, cx| app.select_right_panel_tab(tab, cx)));
 }
 
-fn mount(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<ConnApp>) {
+fn mount(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -98,7 +98,7 @@ fn mount(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<ConnApp>
 }
 
 /// What the Linked items tab's menu row and the `L` shortcut show for the profile's rows.
-fn linked_menu_and_shortcut(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> (bool, bool) {
+fn linked_menu_and_shortcut(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> (bool, bool) {
     cx.read(|cx| {
         let app = app.read(cx);
         let (offered, _) = app.offered_and_visible_tabs_for_test();
@@ -491,7 +491,7 @@ fn every_reserved_panel_without_a_registration_offers_retry_and_never_a_packaged
 /// no longer works.
 fn assert_replaced(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     service: &conn_panel_browser::panel_session::AutoService,
     owner: &conn_state::PanelOwner,
     old: &gpui_kit::WeakEntity<WebPanelHost>,
@@ -520,7 +520,7 @@ fn assert_replaced(
 /// with its bridge.
 fn hosts_with_live_bridges(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     service: &conn_panel_browser::panel_session::AutoService,
     window: gpui_kit::AnyWindowHandle,
     visible: bool,

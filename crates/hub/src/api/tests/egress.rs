@@ -1,7 +1,7 @@
-//! Exercise the real Gateway middleware, transaction and notification boundary.
+//! Exercise the real Hub middleware, transaction and notification boundary.
 
 use super::{
-    Application, GatewayRequests, Method, StatusCode, Utc, Value, call, db, json, project, state,
+    Application, HubRequests, Method, StatusCode, Utc, Value, call, db, json, project, state,
 };
 use db::egress::Scope;
 

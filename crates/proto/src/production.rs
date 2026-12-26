@@ -112,7 +112,7 @@ pub enum SplitCutoverPhase {
     RestoreQuiesced,
 }
 
-/// Measurements the Gateway needs before it reserves capacity for a deploy. All fields are bytes.
+/// Measurements the Hub needs before it reserves capacity for a deploy. All fields are bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capacity {
     /// The kernel's estimate of memory available for new work.

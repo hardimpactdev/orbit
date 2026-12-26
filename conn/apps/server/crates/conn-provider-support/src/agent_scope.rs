@@ -2,7 +2,7 @@
 //! under a slice with its own memory limit. A runaway build an agent starts then meets that
 //! limit, and the kernel's OOM killer stops the agent's scope, not the server's unit.
 //!
-//! T3's `AgentScope` (`apps/server/src/process/agentScope.ts` and
+//! Upstream's `AgentScope` (`apps/server/src/process/agentScope.ts` and
 //! `packages/shared/src/AgentScope.ts`), with the same unit and slice names, properties,
 //! limits, probes and fallbacks:
 //!
@@ -12,9 +12,9 @@
 //!   probe scope, the agent runs as `systemd-run --user --scope` in
 //!   `app-conn-agents-<hash>.slice` (under `app-conn-agents.slice`, which gets
 //!   `MemoryHigh`/`MemoryMax` from the host's RAM). Without one of them the agent starts
-//!   without a scope (the OOM score still rises), as in T3.
+//!   without a scope (the OOM score still rises), as in upstream.
 //! - One difference: on systemd 254 and later the scope gets `--expand-environment=no`, so an
-//!   argument with `${NAME}`, `$$` or `$NAME` reaches the agent as given. T3 leaves
+//!   argument with `${NAME}`, `$$` or `$NAME` reaches the agent as given. Upstream leaves
 //!   `systemd-run`'s expansion on and changes such arguments.
 //! - Elsewhere (macOS) [`AgentScope::default`] passes the command through unchanged.
 //!
@@ -265,7 +265,7 @@ impl SystemHost for RealHost {
             let mut command = tokio::process::Command::new(program);
             // An inherited `SYSTEMD_COLORS=1` colors systemd's output even on a pipe, and the
             // parsers read plain text. Agents never start through here: their environment
-            // stays as T3 gives it.
+            // stays as upstream gives it.
             command
                 .env("SYSTEMD_COLORS", "0")
                 .args(args)
@@ -452,7 +452,7 @@ fn without_ansi_escapes(text: &str) -> String {
     out
 }
 
-/// `/proc/meminfo` says the host has swap. Unreadable keeps the throttle, as T3 does.
+/// `/proc/meminfo` says the host has swap. Unreadable keeps the throttle, as upstream does.
 fn has_swap(meminfo: Option<&str>) -> bool {
     meminfo.is_none_or(|text| {
         !text.lines().any(|line| {
@@ -499,7 +499,7 @@ struct Live {
     applied: tokio::sync::Mutex<Option<(u64, bool)>>,
 }
 
-/// The agent scope service. The default passes every command through unchanged, as T3's
+/// The agent scope service. The default passes every command through unchanged, as upstream's
 /// does off Linux.
 #[derive(Clone, Default)]
 pub struct AgentScope {
@@ -946,7 +946,7 @@ impl Live {
             eprintln!("agent scope: Agent scopes are off: no systemd user manager");
             return None;
         }
-        // T3 leaves expansion on, so a `${X}`, `$$` or `$X` in a user's arguments changes on
+        // Upstream leaves expansion on, so a `${X}`, `$$` or `$X` in a user's arguments changes on
         // systemd 254 and later. Older systemd neither expands nor knows the option.
         let version = self
             .run(&systemd_run, &["--version"])
@@ -987,7 +987,7 @@ impl Live {
 
     /// Old agents keep their scopes when the server is killed, and the restarted server resumes
     /// their sessions. Stop them first, so two copies of one session never work in the same
-    /// worktree. (T3 skips this while another live server shares the home; the state folder's
+    /// worktree. (upstream skips this while another live server shares the home; the state folder's
     /// ownership lock rules that out here.)
     async fn stop_leftover_agents(&self, systemctl: &str) {
         let Some(shown) = self

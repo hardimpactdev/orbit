@@ -32,7 +32,7 @@ curl -X POST https://hub.example/api/v1/instances/12/sleep
 - Added automatic recovery inside the Operation: `instance.container_sleep_incomplete` triggers `instance.wake` so the container is not left unavailable.
 - The node points the Instance's Routes at its agent's wake socket before the freeze, instead of an asleep marker that sends visits to the Hub; no wake handler check or Route render precedes the sleep.
 - The node's agent reads Caddy's per-host request counters once per sleep interval.
-- Conn-triggered sleep, task liveness guard (and last read of T3 threads), container schedule timer quiescing are kept in the flow as not built yet.
+- Conn-triggered sleep, task liveness guard (and last read of upstream threads), container schedule timer quiescing are kept in the flow as not built yet.
 </Accordion>
 
 ## Error codes

@@ -172,7 +172,7 @@ pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
     let current = Version::parse(current).with_context(|| format!("invalid {name} release pin"))?;
     // PHP is built by the static-PHP pipeline. Incus is pinned to the charter's 7.0.2
     // packages. pnpm is part of the vp release; WireGuard and the agent are node-managed. The Linux
-    // Station is no Core YAML package: the Gateway's promoted release manifest pins it.
+    // Conn Server is no Core YAML package: the Hub's promoted release manifest pins it.
     let result = match name {
         "caddy" => github_release("caddyserver/caddy", "v", &current, |version| {
             format!("caddy_{version}_linux_amd64.deb")
@@ -361,10 +361,10 @@ mod tests {
         assert!(pick(vec![moved], "0.7.3").is_err());
     }
 
-    /// The Linux Station comes only from the Gateway's promoted release manifest: Core YAML pins no Conn Server, so
+    /// The Linux Conn Server comes only from the Hub's promoted release manifest: Core YAML pins no Conn Server, so
     /// the nightly check never proposes one.
     #[test]
-    fn core_yaml_pins_no_station() {
+    fn core_yaml_pins_no_conn_server() {
         let recipe = Recipe::parse(SOURCE).unwrap();
         assert!(!recipe.packages.contains_key("conn-server"));
         assert!(

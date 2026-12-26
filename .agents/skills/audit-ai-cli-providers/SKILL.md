@@ -150,4 +150,4 @@ The [streaming architecture](../../../conn/docs/concepts/streaming-and-vnext-arc
 Prove the binary that actually runs. Trace its PID to `/proc/<pid>/exe` and check its SHA-256.
 
 - **Standalone host:** `/opt/conn-server/current/conn-server`, a link into that host's own `/opt/conn-server/releases/<build>`. Tagged `conn-server-v*` releases serve hosts outside Orbit.
-- **Orbit Instances:** the revision-addressed shared runtime `/opt/orbit-runtime/conn-server/current/conn-server`, mounted read-only into each guest. The Hub delivers a `StationPin` (commit, SHA-256 and a presigned URL) for a `builds-main` build kept in UpCloud S3 release storage. The agent publishes it at `/opt/orbit-runtime/conn-server/<commit>` and moves `current`.
+- **Orbit Instances:** the revision-addressed shared runtime `/opt/orbit-runtime/conn-server/current/conn-server`, mounted read-only into each guest. The Hub delivers a `ConnServerPin` (commit, SHA-256 and a presigned URL) for a `builds-main` build kept in UpCloud S3 release storage. The agent publishes it at `/opt/orbit-runtime/conn-server/<commit>` and moves `current`.

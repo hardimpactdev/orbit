@@ -32,7 +32,7 @@ const PAGE: usize = 100;
 /// One of the two runtime binaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Binary {
-    Gateway,
+    Hub,
     Agent,
 }
 
@@ -50,11 +50,11 @@ pub(super) struct BinaryNames {
 }
 
 impl Binary {
-    pub const ALL: [Self; 2] = [Self::Gateway, Self::Agent];
+    pub const ALL: [Self; 2] = [Self::Hub, Self::Agent];
 
     pub(super) const fn names(self) -> BinaryNames {
         match self {
-            Self::Gateway => BinaryNames {
+            Self::Hub => BinaryNames {
                 role: self,
                 cargo_package: "orbit-hub",
                 release_token: "orbit-hub",
@@ -104,7 +104,7 @@ impl BinaryNames {
 
     fn asset_as(self, stem: &str, commit: &str) -> String {
         let suffix = match self.role {
-            Binary::Gateway => "",
+            Binary::Hub => "",
             Binary::Agent => ".tar.gz",
         };
         format!("{stem}-{commit}-linux-{ARCH}{suffix}")
@@ -496,7 +496,7 @@ fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, String> {
 
 #[cfg(test)]
 pub(super) const DIVERGENT: BinaryNames = BinaryNames {
-    role: Binary::Gateway,
+    role: Binary::Hub,
     cargo_package: "build-package",
     release_token: "planner-token",
     executable: "installed-bin",
@@ -524,10 +524,7 @@ mod tests {
     #[test]
     fn asset_names_follow_cis_publication() {
         let c = "a".repeat(40);
-        assert_eq!(
-            Binary::Gateway.asset(&c),
-            format!("orbit-hub-{c}-linux-x86_64")
-        );
+        assert_eq!(Binary::Hub.asset(&c), format!("orbit-hub-{c}-linux-x86_64"));
         assert_eq!(
             Binary::Agent.asset(&c),
             format!("orbit-agent-{c}-linux-x86_64.tar.gz")
@@ -556,41 +553,40 @@ mod tests {
     #[test]
     fn only_a_complete_pair_counts() {
         let c = "a".repeat(40);
-        let gateway = Binary::Gateway.asset(&c);
+        let former = Binary::Hub.asset(&c);
         let agent = Binary::Agent.asset(&c);
         let assets: HashMap<_, _> = [
-            asset(&gateway, 10),
-            asset(&format!("{gateway}.sha256"), 100),
+            asset(&former, 10),
+            asset(&format!("{former}.sha256"), 100),
             asset(&agent, 10),
         ]
         .into();
-        assert!(complete_pair(&assets, &gateway).is_some());
+        assert!(complete_pair(&assets, &former).is_some());
         assert!(complete_pair(&assets, &agent).is_none(), "no checksum");
         let oversized: HashMap<_, _> = [
-            asset(&gateway, MAX_ASSET + 1),
-            asset(&format!("{gateway}.sha256"), 100),
+            asset(&former, MAX_ASSET + 1),
+            asset(&format!("{former}.sha256"), 100),
         ]
         .into();
-        assert!(complete_pair(&oversized, &gateway).is_none());
+        assert!(complete_pair(&oversized, &former).is_none());
     }
 
     #[test]
-    fn a_gateway_pair_counts_under_either_name_but_never_across_names() {
+    fn a_hub_pair_counts_under_either_name_but_never_across_names() {
         let c = "a".repeat(40);
-        let [hub, gateway] =
-            ["orbit-hub", "orbit-gateway"].map(|n| format!("{n}-{c}-linux-x86_64"));
-        let [hub_sum, gateway_sum] = [&hub, &gateway].map(|n| format!("{n}.sha256"));
+        let [hub, former] = ["orbit-hub", "orbit-gateway"].map(|n| format!("{n}-{c}-linux-x86_64"));
+        let [hub_sum, former_sum] = [&hub, &former].map(|n| format!("{n}.sha256"));
         let found = |names: &[&String]| {
             let assets = names.iter().map(|name| asset(name, 10)).collect();
-            published_pair(&assets, Binary::Gateway, &c).map(|(file, sum)| (file.name, sum.name))
+            published_pair(&assets, Binary::Hub, &c).map(|(file, sum)| (file.name, sum.name))
         };
         let hub_pair = Some((hub.clone(), hub_sum.clone()));
-        let gateway_pair = Some((gateway.clone(), gateway_sum.clone()));
+        let former_pair = Some((former.clone(), former_sum.clone()));
         assert_eq!(found(&[&hub, &hub_sum]), hub_pair);
-        assert_eq!(found(&[&gateway, &gateway_sum]), gateway_pair);
-        assert_eq!(found(&[&gateway, &gateway_sum, &hub, &hub_sum]), hub_pair);
-        assert_eq!(found(&[&gateway, &gateway_sum, &hub]), gateway_pair);
-        assert_eq!(found(&[&hub, &gateway_sum]), None);
+        assert_eq!(found(&[&former, &former_sum]), former_pair);
+        assert_eq!(found(&[&former, &former_sum, &hub, &hub_sum]), hub_pair);
+        assert_eq!(found(&[&former, &former_sum, &hub]), former_pair);
+        assert_eq!(found(&[&hub, &former_sum]), None);
     }
 
     #[test]
@@ -677,13 +673,13 @@ mod tests {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             tokio::task::spawn_blocking(move || {
                 let mut results = github.fetch_many(&[
-                    (Binary::Gateway, "main"),
+                    (Binary::Hub, "main"),
                     (Binary::Agent, "main"),
-                    (Binary::Gateway, "main"),
+                    (Binary::Hub, "main"),
                 ]);
                 assert!(results.pop().unwrap().unwrap_err().contains("duplicate"));
                 for (binary, result) in Binary::ALL.into_iter().zip(results) {
-                    if corrupt && binary == Binary::Gateway {
+                    if corrupt && binary == Binary::Hub {
                         assert!(result.unwrap_err().contains("SHA-256"));
                     } else {
                         let fetched = result.unwrap();
@@ -726,7 +722,7 @@ mod tests {
                 started.elapsed().as_secs_f64()
             );
         }
-        assert!(!github.has(Binary::Gateway, &"0".repeat(40)).unwrap());
+        assert!(!github.has(Binary::Hub, &"0".repeat(40)).unwrap());
     }
 
     #[test]

@@ -11,7 +11,7 @@ shared core (conn/crates/, also used by apps/ios)
   ├── crates/conn-client  ──► WebSocket /ws (Effect RPC via apps/server/crates/{conn-ws,conn-contract})
   ├── crates/conn-state   ──► Pure Rust reducers, workspace/thread/panel state (zero GPUI deps)
   ├── crates/conn-theme   ──► Conn theme palettes + color-mix shell tokens
-  ├── crates/conn-orbit   ──► Orbit Gateway client
+  ├── crates/conn-orbit   ──► Orbit Hub client
   └── crates/conn-ffi     ──► UniFFI bridge for the iPhone app
 conn-gpui (Rust + GPUI desktop app, apps/gpui/crates/)
   ├── conn-desktop        ──► desktop-only panel backends (API, Database, MCP, Operator, Vault)

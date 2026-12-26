@@ -169,6 +169,6 @@ fn storage_error() -> Refusal {
     Refusal::new(
         500,
         "vault.storage_failed",
-        "The Gateway could not read or write Vault state.",
+        "The Hub could not read or write Vault state.",
     )
 }

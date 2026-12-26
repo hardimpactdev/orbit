@@ -1,4 +1,4 @@
-//! The outbox store, as T3's `FoundationPersistence.test.ts` proves `EffectOutbox`.
+//! The outbox store, as upstream's `FoundationPersistence.test.ts` proves `EffectOutbox`.
 
 use std::path::PathBuf;
 

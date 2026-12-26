@@ -187,7 +187,7 @@ try {
     if (reply.result?.isError !== false) fail(`${name}: ${JSON.stringify(reply)}`);
     return reply.result.structuredContent;
   };
-  // Technician launches a task thread on the workspace folder, with no project row (7D-8d).
+  // Orbit Agent launches a task thread on the workspace folder, with no project row (7D-8d).
   const folderPath = NodeFS.realpathSync(workspace);
   const before = await tool("conn_project_list", {});
   if (before.projects.some((p) => p.workspaceRoot === folderPath)) {

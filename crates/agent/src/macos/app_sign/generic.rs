@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::{
-    AppSignOrder, AppSignReceipt, BinarySignOrder, BinarySignReceipt, COMMANDER_CEF_PLIST_KEYS,
+    AppSignOrder, AppSignReceipt, BinarySignOrder, BinarySignReceipt, CONN_MAC_CEF_PLIST_KEYS,
     MAX_ARCHIVE_BYTES, MAX_BINARY_ARCHIVE_BYTES, OutputObjectRef, Sha256Hex, SignHelperTarget,
     SignedCefRuntimeBinding, designated_requirement_for, error_code,
     validate_launch_agent_template_xml as proto_validate_launch_agent_template_xml,
@@ -991,7 +991,7 @@ pub(super) fn validate_policy_bundle(
         (true, Some(cef)) => {
             cef.validate()
                 .map_err(|err| ActionError::coded(error_code::POLICY_VIOLATION, err))?;
-            let cef_keys = COMMANDER_CEF_PLIST_KEYS;
+            let cef_keys = CONN_MAC_CEF_PLIST_KEYS;
             for key in &plist.all_keys {
                 let lower = key.to_ascii_lowercase();
                 let approved = is_extra_allowed(key)

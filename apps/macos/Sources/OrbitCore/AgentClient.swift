@@ -6,7 +6,7 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
     case untrustedPeer(String)
     case ioFailed(String)
     case daemonError(String)
-    case gatewayUnreachable(String)
+    case hubUnreachable(String)
     case hubRequest(String)
     case endpointUnavailable(String)
     case unrecognizedIP(String?)
@@ -17,7 +17,7 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
         case .untrustedPeer(let msg): "Cannot verify Orbit Agent: \(msg)"
         case .ioFailed(let msg): "IPC I/O failed: \(msg)"
         case .daemonError(let msg): msg
-        case .gatewayUnreachable(let msg): "Can't reach the Hub at gateway.orbit: \(msg)"
+        case .hubUnreachable(let msg): "Can't reach the Hub at gateway.orbit: \(msg)"
         case .endpointUnavailable(let msg), .hubRequest(let msg): msg
         case .unrecognizedIP(let msg):
             msg ?? "This Mac is not registered on the Hub."
@@ -31,24 +31,24 @@ public struct AgentClient: Sendable {
     private let session: URLSession
     private let socketPath: String
     public var socketPaths: [String] { [socketPath] }
-    public let gatewayBaseURL: URL
+    public let hubBaseURL: URL
 
     public init(
         socketPath: String? = nil,
-        gatewayBaseURL: URL? = nil,
+        hubBaseURL: URL? = nil,
         session: URLSession = .shared
     ) {
         self.session = session
         let override = socketPath ?? ProcessInfo.processInfo.environment["ORBIT_IPC_SOCKET"]
         self.socketPath = override.flatMap { $0.isEmpty ? nil : $0 } ?? Self.daemonSocket
-        if let gatewayBaseURL {
-            self.gatewayBaseURL = gatewayBaseURL
+        if let hubBaseURL {
+            self.hubBaseURL = hubBaseURL
         } else if let env = ProcessInfo.processInfo.environment["ORBIT_GATEWAY_URL"],
                   let url = URL(string: env)
         {
-            self.gatewayBaseURL = url
+            self.hubBaseURL = url
         } else {
-            self.gatewayBaseURL = URL(string: "https://gateway.orbit")!
+            self.hubBaseURL = URL(string: "https://gateway.orbit")!
         }
     }
 
@@ -131,9 +131,9 @@ public struct AgentClient: Sendable {
         body: Data? = nil, timeout: TimeInterval = 30
     ) async throws -> T {
         try Task.checkCancellation()
-        let url = gatewayBaseURL.appendingPathComponent(path)
+        let url = hubBaseURL.appendingPathComponent(path)
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            throw AgentClientError.gatewayUnreachable("Invalid Hub address.")
+            throw AgentClientError.hubUnreachable("Invalid Hub address.")
         }
         if !query.isEmpty {
             parts.queryItems = query
@@ -141,7 +141,7 @@ public struct AgentClient: Sendable {
             parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
         guard let endpoint = parts.url else {
-            throw AgentClientError.gatewayUnreachable("Invalid Hub address.")
+            throw AgentClientError.hubUnreachable("Invalid Hub address.")
         }
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = method
@@ -153,10 +153,10 @@ public struct AgentClient: Sendable {
             (data, response) = try await session.data(for: request)
         } catch {
             try Task.checkCancellation()
-            throw AgentClientError.gatewayUnreachable("Check your connection and try again.")
+            throw AgentClientError.hubUnreachable("Check your connection and try again.")
         }
         guard let http = response as? HTTPURLResponse else {
-            throw AgentClientError.gatewayUnreachable("Invalid HTTP response.")
+            throw AgentClientError.hubUnreachable("Invalid HTTP response.")
         }
         if path.hasSuffix("/nodes/whoami") {
             if http.statusCode == 403 { throw AgentClientError.unrecognizedIP(nil) }
@@ -245,7 +245,7 @@ public struct AgentClient: Sendable {
     }
 
     public func selfEnroll() async throws -> SelfEnrollEnvelope {
-        let url = gatewayBaseURL.appendingPathComponent("api/v1/nodes/whoami/enroll")
+        let url = hubBaseURL.appendingPathComponent("api/v1/nodes/whoami/enroll")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 10
@@ -253,7 +253,7 @@ public struct AgentClient: Sendable {
         do {
             (data, resp) = try await URLSession.shared.data(for: req)
         } catch {
-            throw AgentClientError.gatewayUnreachable(error.localizedDescription)
+            throw AgentClientError.hubUnreachable(error.localizedDescription)
         }
         guard let http = resp as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])

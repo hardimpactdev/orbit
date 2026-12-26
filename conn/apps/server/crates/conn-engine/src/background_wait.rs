@@ -26,7 +26,7 @@ pub struct BackgroundWait {
     pub unmatched: Vec<String>,
 }
 
-/// `ThreadManagementBackgroundWaitError`, by its `reason`. `Display` is T3's message.
+/// `ThreadManagementBackgroundWaitError`, by its `reason`. `Display` is upstream's message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundWaitError {
     /// The live session's provider has no background roster (Grok and other ACP flavors
@@ -56,7 +56,7 @@ impl std::fmt::Display for BackgroundWaitError {
 impl std::error::Error for BackgroundWaitError {}
 
 impl BackgroundWaitError {
-    /// T3's `reason` literal.
+    /// Upstream's `reason` literal.
     pub fn reason(self) -> &'static str {
         match self {
             Self::Unsupported => "unsupported",
@@ -67,7 +67,7 @@ impl BackgroundWaitError {
     }
 }
 
-/// `unmatched`: every id the provider did not match, duplicates and order kept, as T3's
+/// `unmatched`: every id the provider did not match, duplicates and order kept, as upstream's
 /// `input.taskIds.filter((taskId) => !matchedIds.has(taskId))`.
 pub(crate) fn split(task_ids: Vec<String>, matched: Vec<String>) -> BackgroundWait {
     let unmatched = task_ids
@@ -247,7 +247,7 @@ mod tests {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    /// T3's `awaitBackgroundTasks` with Claude's roster: marking shows `awaited` on the
+    /// Upstream's `awaitBackgroundTasks` with Claude's roster: marking shows `awaited` on the
     /// thread's roster, clearing removes it, and a mark that matches nothing is refused.
     #[tokio::test(flavor = "current_thread")]
     async fn marks_and_clears_awaited_tasks_on_the_live_session() {
@@ -338,7 +338,7 @@ mod tests {
     }
 
     /// A provider without `awaitBackgroundTasks` (Grok and other ACP flavors whose tools do not
-    /// outlive a prompt) is `unsupported`, as T3. Claude, Codex and Antigravity have it.
+    /// outlive a prompt) is `unsupported`, as upstream. Claude, Codex and Antigravity have it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_provider_without_a_roster_is_unsupported() {
         let provider = FakeProvider::new("claudeAgent").without_background_wait();

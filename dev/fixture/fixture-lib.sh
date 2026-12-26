@@ -3,7 +3,7 @@
 #
 # Where the inner fleet is:
 #   FIXTURE_CLONE    fan-out clone that holds the fleet (default orbit-fixture). Empty: run inside a clone or base as root,
-#                    where `incus exec gateway` reaches the inner Gateway directly.
+#                    where `incus exec gateway` reaches the inner Hub directly.
 #   FIXTURE_PROJECT  Incus project of the clone on the host (default orbit-instances-nested).
 #
 # Calls run from the registered serving guest. Request bodies travel on stdin.
@@ -41,14 +41,14 @@ fx_inner() {
 	fi
 }
 
-# fx_api METHOD PATH [JSON]: calls the inner Gateway's /api/v1 PATH. Prints the body; `fx_status` then prints the HTTP
+# fx_api METHOD PATH [JSON]: calls the inner Hub's /api/v1 PATH. Prints the body; `fx_status` then prints the HTTP
 # code (kept in a file, so it survives `$(fx_api ...)`).
 FX_STATUS_FILE=$(mktemp)
 trap 'rm -f "$FX_STATUS_FILE"' EXIT
 fx_status() { cat "$FX_STATUS_FILE"; }
 fx_api() {
 	local method=$1 path=$2 body=${3:-} out
-	# shellcheck disable=SC2016 # expanded inside the Gateway's container
+	# shellcheck disable=SC2016 # expanded inside the Hub's container
 	out=$(printf '%s' "$body" | fx_inner gateway bash -c '
 		address=$(sed -n "s/^ORBIT_SERVING_ADDRESS=//p" /etc/orbit/hub.env)
 		listen=$(sed -n "s/^ORBIT_LISTEN=//p" /etc/orbit/hub.env)
@@ -56,7 +56,7 @@ fx_api() {
 		args=(-sS --noproxy "*" -X "$1" -w "\n%{http_code}")
 		if [ "$3" = 1 ]; then args+=(-H "Content-Type: application/json" --data-binary @-); fi
 		curl "${args[@]}" "http://$address:${listen##*:}/api/v1$2"' _ "$method" "$path" "${body:+1}") ||
-		fx_die "$method $path: the inner Gateway did not answer"
+		fx_die "$method $path: the inner Hub did not answer"
 	printf '%s' "${out##*$'\n'}" >"$FX_STATUS_FILE"
 	printf '%s' "${out%$'\n'*}"
 }

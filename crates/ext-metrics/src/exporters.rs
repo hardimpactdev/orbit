@@ -646,7 +646,7 @@ pub(super) fn probe_client(idle: Duration, total: Duration) -> HostResult<Client
             Refusal::new(
                 500,
                 "metrics.probe_failed",
-                "The Gateway could not prepare the exporter probe.",
+                "The Hub could not prepare the exporter probe.",
             )
         })
 }

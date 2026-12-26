@@ -10,7 +10,7 @@ All sync networking, optimistic merge rules, and realtime invalidation live in o
 ## Zero-token WireGuard authentication
 
 - Clients call `https://hub.orbit/api/v1/conn/...` over WireGuard with **no `Authorization` header**. Orbit Hub authenticates the calling Mac or iPhone strictly by its WireGuard peer IP (`GET /api/v1/conn/me` returns the `OrbitNode` record and its bound `profile_id`).
-- Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through **`rustls-platform-verifier`**, trusting the Orbit Root CA installed in macOS Keychain, iOS trust store, or Linux CA bundle.
+- Both HTTPS (`OrbitHub`) and Orbit NATS WebSockets verify TLS natively through **`rustls-platform-verifier`**, trusting the Orbit Root CA installed in macOS Keychain, iOS trust store, or Linux CA bundle.
 
 ## Synced profile sections (`PROFILE_SCHEMA_VERSION = 1`)
 

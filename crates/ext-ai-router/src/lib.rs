@@ -1,4 +1,4 @@
-//! AI Router setup and its Gateway-owned snapshot storage.
+//! AI Router setup and its Hub-owned snapshot storage.
 
 mod aliases;
 mod api;
@@ -40,7 +40,7 @@ impl Extension for AiRouter {
     }
 
     fn description(&self) -> &'static str {
-        "AI Router collects CLIProxyAPI provider and model data on the Gateway."
+        "AI Router collects CLIProxyAPI provider and model data on the Hub."
     }
 
     fn offline_command(&self) -> Option<orbit_extension::OfflineCommand> {
@@ -176,7 +176,7 @@ impl Extension for AiRouter {
     }
 }
 
-/// Adds AI Router to the Gateway's extension registry.
+/// Adds AI Router to the Hub's extension registry.
 pub fn register(registry: &mut Registry) {
     registry.register(AiRouter);
 }

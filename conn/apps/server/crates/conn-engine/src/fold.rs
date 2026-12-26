@@ -1,6 +1,6 @@
-//! Search text folding, as T3 folds it in two places:
+//! Search text folding, as upstream folds it in two places:
 //!
-//! - The message search index ([`fold`]): T3 indexes with SQLite's
+//! - The message search index ([`fold`]): upstream indexes with SQLite's
 //!   `trigram remove_diacritics 1` tokenizer (`069_ThreadMessageSearch.ts`). It folds case and
 //!   takes a single diacritic off Latin letters ("École" is "ecole"), but keeps the marks that
 //!   tell other scripts' letters apart ("が" is not "か"). The index stores folded text, so a
@@ -35,7 +35,7 @@ pub fn fold(text: &str) -> String {
 }
 
 /// Appends `c` folded as SQLite's `trigram remove_diacritics 1` tokenizer folds it, from the
-/// table that tokenizer gives ([`sqlite_fold`]). T3's index also stores apostrophes straight
+/// table that tokenizer gives ([`sqlite_fold`]). Upstream's index also stores apostrophes straight
 /// (`indexedMessageText`).
 pub(crate) fn push_indexed(c: char, out: &mut String) {
     if c.is_ascii() {
@@ -84,7 +84,7 @@ pub fn fold_search_query(query: &str) -> String {
         .join(" ")
 }
 
-/// Maps a curly apostrophe to a straight one, as T3 does to queries and to the text a phrase is
+/// Maps a curly apostrophe to a straight one, as upstream does to queries and to the text a phrase is
 /// looked for in (`CURLY_APOSTROPHES`).
 pub(crate) fn straight(c: char) -> char {
     match c {
@@ -309,7 +309,7 @@ impl Folded {
 
     /// Whether `token` occurs where a word starts (`matchToken`). A token that opens with
     /// punctuation (".ts") brings its own boundary, so it counts anywhere; one that opens with a
-    /// symbol does not. T3 reads that first character as a UTF-16 unit, so a token that opens
+    /// symbol does not. Upstream reads that first character as a UTF-16 unit, so a token that opens
     /// with an emoji above U+FFFF brings its own boundary too.
     pub(crate) fn has_at_word_start(&self, token: &str) -> bool {
         let own_boundary = token
@@ -594,7 +594,7 @@ mod tests {
         (0x80..=0x1_ffff).filter_map(char::from_u32)
     }
 
-    /// What the bundled SQLite's `trigram remove_diacritics 1` tokenizer, T3's index, makes of
+    /// What the bundled SQLite's `trigram remove_diacritics 1` tokenizer, upstream's index, makes of
     /// each code point that it changes: one line `<code point> <folded>`, or `-` when it drops it.
     fn sqlite_fold_table() -> String {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -666,7 +666,7 @@ mod tests {
         assert_eq!(sqlite_fold_table(), include_str!("sqlite-fold.txt"));
     }
 
-    /// The index folds every code point as SQLite's tokenizer does, but for T3's own step:
+    /// The index folds every code point as SQLite's tokenizer does, but for upstream's own step:
     /// `indexedMessageText` stores curly apostrophes straight.
     #[test]
     fn the_index_folds_every_code_point_as_sqlite() {
@@ -724,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn words_start_as_t3_starts_them() {
+    fn words_start_as_upstream_starts_them() {
         let starts = |text: &str| -> Vec<usize> {
             let field = Folded::new(text, push_field);
             (0..field.chars.len())

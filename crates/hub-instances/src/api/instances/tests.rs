@@ -1,7 +1,7 @@
 //! Instance and setup step handler tests against an in-memory database. NATS is not running, so the create and
 //! destroy Operations fail at the node; the local run covers the agent paths.
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use laravel::Application;
 
 use axum::http::{Method, StatusCode};
@@ -1316,7 +1316,7 @@ async fn setup_loads_the_current_encrypted_steps_after_wake_and_records_failure(
     assert_eq!(deleted_table, 0);
 }
 
-/// Gives the test Gateway an agent that answers each action with `answer`.
+/// Gives the test Hub an agent that answers each action with `answer`.
 fn with_agent(s: &mut crate::AppState, answer: crate::bus::fake::Answer) {
     let agent = crate::bus::fake::Agent::new(answer);
     s.bus = std::sync::Arc::new(
@@ -2636,7 +2636,7 @@ async fn only_a_default_deploy_blocked_by_copies_alone_queues(app: Application) 
     finish(&other).await;
 }
 
-/// After a Gateway restart a deploy queued behind copies stays queued while the resumed copies hold the seed again,
+/// After a Hub restart a deploy queued behind copies stays queued while the resumed copies hold the seed again,
 /// and the worker's startup pass claims it once they end.
 #[laravel::test(app = crate::app::testing)]
 async fn a_queued_deploy_survives_a_restart_behind_resumed_copies(app: Application) {

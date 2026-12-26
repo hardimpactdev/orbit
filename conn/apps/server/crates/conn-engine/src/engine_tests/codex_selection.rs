@@ -92,7 +92,7 @@ impl crate::EngineHost for SelectionHost {
 }
 
 /// Two Codex instances: `codex` offers low, medium and high; `codex-work` low and medium.
-struct Station {
+struct ConnServer {
     _db: TempDb,
     engine: SqliteEngine,
     host: Arc<SelectionHost>,
@@ -100,7 +100,7 @@ struct Station {
     work: Arc<FakeProvider>,
 }
 
-impl Station {
+impl ConnServer {
     fn new(name: &str) -> Self {
         let db = TempDb::new(&format!("codex-selection-{name}"));
         let host = Arc::new(SelectionHost::default());
@@ -254,7 +254,7 @@ fn assert_names(refusal: &str, instance: &str, rejected: &str, allowed: &str) {
 /// a refused effort leaves no thread row, worktree, session or provider turn.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_thread_create() {
-    let s = Station::new("create");
+    let s = ConnServer::new("create");
     // Direct create with a first message, explicit array effort.
     let mut c = create("t-create", "create-1");
     c["modelSelection"] = selection(CODEX, effort("xhigh"));
@@ -309,7 +309,7 @@ async fn codex_selection_thread_create() {
 /// leaves the thread on its instance with its session.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_provider_switch() {
-    let s = Station::new("switch");
+    let s = ConnServer::new("switch");
     s.with_session("t1").await;
     let before = s.thread("t1").await.unwrap();
     let closed = s.codex.closed.load(Ordering::SeqCst);
@@ -336,7 +336,7 @@ async fn codex_selection_provider_switch() {
 /// not applied to the session and does not change the thread.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_set_with_session() {
-    let s = Station::new("set-session");
+    let s = ConnServer::new("set-session");
     s.with_session("t1").await;
     assert_eq!(s.codex.sessions.load(Ordering::SeqCst), 1);
     let saved = s.thread("t1").await.unwrap()["modelSelection"].clone();
@@ -373,7 +373,7 @@ async fn codex_selection_set_with_session() {
 /// omitted efforts, through the engine's public dispatch too.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_set_without_session() {
-    let s = Station::new("set-idle");
+    let s = ConnServer::new("set-idle");
     s.create_idle("t1", selection(WORK, None)).await;
     let refusal = s
         .refused(model_set(
@@ -423,7 +423,7 @@ async fn codex_selection_set_without_session() {
 /// session. A later run of a thread that already ran is not checked again.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_first_idle_run() {
-    let s = Station::new("first-run");
+    let s = ConnServer::new("first-run");
     s.create_idle("t1", selection(CODEX, effort("high"))).await;
     // The capability changes after the selection was accepted.
     s.set_listing(vec![
@@ -455,7 +455,7 @@ async fn codex_selection_first_idle_run() {
 /// A message's own selection is checked, on a busy thread's queue and on an idle one.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_message_with_selection() {
-    let s = Station::new("message");
+    let s = ConnServer::new("message");
     s.with_session("t1").await;
     let (starts, sessions) = s.provider_work();
     for (n, target) in [
@@ -504,7 +504,7 @@ async fn codex_selection_message_with_selection() {
 /// choice; a new command under a new ID is checked against the listing now.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_replay_after_capability_change() {
-    let s = Station::new("replay");
+    let s = ConnServer::new("replay");
     let mut c = create("t1", "create-1");
     c["modelSelection"] = selection(CODEX, effort("high"));
     s.send(c.clone()).await.unwrap();
@@ -537,7 +537,7 @@ async fn codex_selection_replay_after_capability_change() {
 /// An instance the listing does not name or does not enable is left to the dispatch admission.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_refuses_an_unlisted_model() {
-    let s = Station::new("unlisted");
+    let s = ConnServer::new("unlisted");
     s.set_listing(vec![codex_entry(CODEX, &["low"])]);
     let mut other = selection(CODEX, None);
     other["model"] = json!("on-no-list");
@@ -574,7 +574,7 @@ async fn codex_selection_refuses_an_unlisted_model() {
 /// cannot pick another there.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_needs_an_offered_cyber_program() {
-    let s = Station::new("cyber");
+    let s = ConnServer::new("cyber");
     let program = |value: &str| {
         let options = json!([{"id": "cyberAccessProgram", "value": value}]);
         selection(CODEX, Some(options))
@@ -618,7 +618,7 @@ async fn codex_selection_needs_an_offered_cyber_program() {
 /// its replay returns the same thread, message and run with no extra work.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_removed_instance_recovery() {
-    let s = Station::new("removed");
+    let s = ConnServer::new("removed");
     let key = "task-first-prompt";
     let mut launch = without_message(launch_input(key, "t-a", PROMPT));
     launch["modelSelection"] = selection(WORK, effort("medium"));
@@ -670,7 +670,7 @@ async fn codex_selection_removed_instance_recovery() {
 /// nothing to check, so the first send runs on A.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_removed_from_listing_but_admitted() {
-    let s = Station::new("removed-admitted");
+    let s = ConnServer::new("removed-admitted");
     let key = "task-first-prompt";
     let mut launch = without_message(launch_input(key, "t-a", PROMPT));
     launch["modelSelection"] = selection(WORK, effort("medium"));
@@ -710,7 +710,7 @@ fn codex_selection_refusal_is_bounded() {
 /// has no such cause.
 #[tokio::test(flavor = "current_thread")]
 async fn codex_selection_refusal_names_its_cause() {
-    let s = Station::new("cause");
+    let s = ConnServer::new("cause");
     let mut c = create("t-cause", "cause-1");
     c["modelSelection"] = selection(CODEX, effort("xhigh"));
     let error = match s.engine.dispatch(from_json(c).unwrap()).await {
@@ -760,7 +760,7 @@ async fn codex_selection_refusal_names_its_cause() {
 
 #[tokio::test]
 async fn model_family_freezes_create_turn_and_replay_before_admission() {
-    let station = Station::new("family");
+    let conn_server = ConnServer::new("family");
     let listing = |slug: &str| {
         let mut entry = codex_entry(WORK, &["high"]);
         entry["models"][0]["slug"] = json!(slug);
@@ -768,11 +768,11 @@ async fn model_family_freezes_create_turn_and_replay_before_admission() {
         entry["modelFamilies"] = json!(["astra"]);
         vec![entry]
     };
-    station.set_listing(listing("gpt-6.3-astra"));
+    conn_server.set_listing(listing("gpt-6.3-astra"));
     let family = json!({"instanceId":WORK,"model":"astra","options":{"reasoningEffort":"high"}});
     let create = with_selection(create("family", "family-create"), family.clone());
-    assert!(!station.send(create.clone()).await.unwrap());
-    let saved = station.thread("family").await.unwrap()["modelSelection"].clone();
+    assert!(!conn_server.send(create.clone()).await.unwrap());
+    let saved = conn_server.thread("family").await.unwrap()["modelSelection"].clone();
     assert_eq!(saved["model"], "gpt-6.3-astra");
     assert_eq!(saved["options"], effort("high").unwrap());
 
@@ -781,27 +781,27 @@ async fn model_family_freezes_create_turn_and_replay_before_admission() {
         .as_array_mut()
         .unwrap()
         .push(json!({"slug": "gpt-6.3-astra", "name": "Astra 6.3", "isLegacy": true}));
-    station.set_listing(newer);
-    station
+    conn_server.set_listing(newer);
+    conn_server
         .send(message("family", "first", "first"))
         .await
         .unwrap();
-    let first = run_to_end(&station.engine, "family", "run:family:1").await;
+    let first = run_to_end(&conn_server.engine, "family", "run:family:1").await;
     assert_eq!(first["runs"][0]["modelSelection"], saved);
-    station
+    conn_server
         .send(with_selection(
             message("family", "next", "second"),
             family.clone(),
         ))
         .await
         .unwrap();
-    let next = run_to_end(&station.engine, "family", "run:family:2").await;
+    let next = run_to_end(&conn_server.engine, "family", "run:family:2").await;
     assert_eq!(next["runs"][1]["modelSelection"]["model"], "gpt-6.10-astra");
     assert_eq!(next["runs"][0]["modelSelection"], saved);
     let mut invalid = family.clone();
     invalid["options"]["reasoningEffort"] = json!("low");
     assert!(
-        station
+        conn_server
             .refused(model_set("family", "bad", invalid))
             .await
             .contains("gpt-6.10-astra")
@@ -809,15 +809,15 @@ async fn model_family_freezes_create_turn_and_replay_before_admission() {
     // The instance is gone; another one still names the catalog's families.
     let mut other = codex_entry(CODEX, &["high"]);
     other["modelFamilies"] = json!(["astra"]);
-    station.set_listing(vec![other]);
-    assert!(station.send(create).await.unwrap());
+    conn_server.set_listing(vec![other]);
+    assert!(conn_server.send(create).await.unwrap());
     assert!(
-        station
+        conn_server
             .refused(model_set("family", "missing", family))
             .await
             .contains("unavailable")
     );
-    assert_eq!(station.provider_work().0, 2);
+    assert_eq!(conn_server.provider_work().0, 2);
 }
 
 #[tokio::test]

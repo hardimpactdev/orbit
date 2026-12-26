@@ -7,7 +7,7 @@
 //! transaction ([`Playbook::exclusive`]).
 //!
 //! Admission refuses, before anything is recorded, unless: the source is the one `active` `dns` holder; the VPN is
-//! converged and the target has a WireGuard peer address in its subnet; both Technicians carry out `dns.converge`;
+//! converged and the target has a WireGuard peer address in its subnet; both Orbit Agents carry out `dns.converge`;
 //! the Hub holds a verified `orbit-dns` build for the target; every managed Linux peer is online, so each one can take
 //! its new resolver; no other `vpn` or `dns` relocation, `vpn.converge` or DNS publication runs; and no node pins the
 //! source's listener in `nodes.dns_server_override`, at its WireGuard address or at its `lan_ip`. Retiring a listener a
@@ -17,13 +17,13 @@
 //! 1. `role.add dns` on the target with its `orbit-dns` pin: the build is staged.
 //! 2. `dns.converge` on the target with its own WireGuard and LAN addresses and the whole canonical zone; the digest it
 //!    answers must be the zone's.
-//! 3. `role.add dns` again: the target's Technician starts `orbit-dns.service` on the saved zone, or finds it already
-//!    serving, and answers `serving`. A Technician from before `3B-3b-2` may still answer `handed_over`, which counts
-//!    too until every Technician is upgraded.
+//! 3. `role.add dns` again: the target's Orbit Agent starts `orbit-dns.service` on the saved zone, or finds it already
+//!    serving, and answers `serving`. An Orbit Agent from before `3B-3b-2` may still answer `handed_over`, which counts
+//!    too until every Orbit Agent is upgraded.
 //! 4. `dns.converge` again: the service, not the agent's fallback, must answer the zone over UDP and TCP on every
 //!    address, and the digest must still be the whole zone's, its requester-specific Cluster answers among it.
 //!
-//! A failure, or a Gateway that stopped, before the cutover keeps the source authoritative: a resumed job runs the
+//! A failure, or a Hub that stopped, before the cutover keeps the source authoritative: a resumed job runs the
 //! steps again with the same order ids, and a failed one removes the role from the target (`role.remove dns`, which
 //! stops the service and withdraws its zone) and drops its `pending` row.
 //!
@@ -247,7 +247,7 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
             return Err(refused(
                 "dns.agent_unsupported",
                 format!(
-                    "The Technician on {} does not carry out dns.converge yet; update it first.",
+                    "The Orbit Agent on {} does not carry out dns.converge yet; update it first.",
                     node.name
                 ),
             ));

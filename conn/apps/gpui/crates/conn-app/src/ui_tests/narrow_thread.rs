@@ -6,7 +6,7 @@ use conn_state::{ItemStatus, ThreadState, TimelineEntry};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestAppContext};
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::chat::ChatWidth;
 
 use super::{TEST_WINDOW_WIDTH, linked_mini_shell, mount_app, server_config_of};
@@ -67,7 +67,7 @@ fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
 }
 
 /// A window with the long thread open, a model with an effort word and the right panel open.
-fn mount_thread(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount_thread(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -98,7 +98,7 @@ fn mount_thread(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
 fn set_chat_width(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     chat_px: f32,
 ) {
     let panel = TEST_WINDOW_WIDTH - BESIDE_CHAT_PX - chat_px;
@@ -423,7 +423,7 @@ fn mount_sidebarless(
     shell: conn_state::ShellState,
     thread_id: &str,
     (width, chat_px): (f32, f32),
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     let thread_id = thread_id.to_owned();
     cx.update(|cx| {

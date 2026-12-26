@@ -2075,7 +2075,7 @@ fn render_table(
 }
 
 /// A clicked file link: where it points, and whether it was written relative to the thread's
-/// folder. Only a relative link may be looked for elsewhere (`ConnApp::open_chat_file`); an
+/// folder. Only a relative link may be looked for elsewhere (`ConnMacApp::open_chat_file`); an
 /// absolute one names one file, even after it is shown workspace-relative.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileLink {
@@ -3212,7 +3212,7 @@ struct StyledFlow {
 /// `/abs/workspace/src/lib.rs#L10-L20`) to a workspace-relative path when it looks like a file.
 /// An absolute path outside the workspace and an abbreviated path (`apps/.../lib.rs`) stay plain
 /// code. A relative path may name a file that is not there; the click checks that before the
-/// Files panel opens (`ConnApp::open_chat_file`), so nothing is checked while text lays out.
+/// Files panel opens (`ConnMacApp::open_chat_file`), so nothing is checked while text lays out.
 pub fn resolve_clickable_file_path(
     raw: &str,
     workspace_root: Option<&str>,
@@ -4316,17 +4316,17 @@ mod tests {
             linked(&spans),
             vec![("Plan [draft] v2", "conn://document/orbit/341")]
         );
-        // The app's own labels and Gateway URLs are left alone.
+        // The app's own labels and Hub URLs are left alone.
         assert!(
             linked(&paragraph_spans(
                 "conn://document-start and conn://annotations"
             ))
             .is_empty()
         );
-        let gateway = "https://gateway.orbit/api/v1/projects/orbit/documents";
+        let hub = "https://gateway.orbit/api/v1/projects/orbit/documents";
         assert_eq!(
-            click_targets(&format!("[raw]({gateway})")),
-            vec![ClickTarget::Url(gateway.to_owned())]
+            click_targets(&format!("[raw]({hub})")),
+            vec![ClickTarget::Url(hub.to_owned())]
         );
     }
 

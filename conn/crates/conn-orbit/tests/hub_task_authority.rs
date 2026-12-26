@@ -1,6 +1,6 @@
 //! Hub is authoritative for a task's actions and its review approval: the shared decoder carries
 //! `hub.available_actions` and `hub.review_approval_id` exactly as Hub sent them, through list and
-//! detail reads over a fake Gateway transport, without a local lifecycle filter.
+//! detail reads over a fake Hub transport, without a local lifecycle filter.
 //!
 //! The assertions compare the serialized `hub` value so this file compiles against older models.
 
@@ -13,9 +13,7 @@
 use std::sync::{Arc, Mutex};
 
 use conn_orbit::OrbitTasksClient;
-use conn_orbit::gateway::{
-    GatewayError, GatewayMethod, GatewayRequest, GatewayResponse, GatewayTransport,
-};
+use conn_orbit::hub::{HubError, HubMethod, HubRequest, HubResponse, HubTransport};
 use conn_orbit::tasks::{TaskDetail, TaskSummary, TasksListQuery};
 use futures::executor::block_on;
 use futures::future::BoxFuture;
@@ -25,15 +23,15 @@ const FIXTURE: &str = include_str!("../testdata/task_hub_review.json");
 const APPROVAL: &str = "a4c2e7f1-93b8-4d6a-b5e0-2f71c8d94a3e";
 const EARLIER_APPROVAL: &str = "0f9e8d7c-6b5a-4f3e-8d2c-1b0a9f8e7d6c";
 
-/// A Gateway that answers `/tasks`, `/tasks/{id}` and `/instances` from the current task objects,
+/// A Hub that answers `/tasks`, `/tasks/{id}` and `/instances` from the current task objects,
 /// and records every request.
 #[derive(Default)]
-struct FakeGateway {
+struct FakeHub {
     tasks: Mutex<Vec<Value>>,
-    requests: Mutex<Vec<GatewayRequest>>,
+    requests: Mutex<Vec<HubRequest>>,
 }
 
-impl FakeGateway {
+impl FakeHub {
     fn with(tasks: Vec<Value>) -> Arc<Self> {
         Arc::new(Self {
             tasks: Mutex::new(tasks),
@@ -45,7 +43,7 @@ impl FakeGateway {
         *self.tasks.lock().unwrap() = tasks;
     }
 
-    fn answer(&self, request: &GatewayRequest) -> Value {
+    fn answer(&self, request: &HubRequest) -> Value {
         let tasks = self.tasks.lock().unwrap().clone();
         match request.path.as_str() {
             "/tasks" => json!({ "data": tasks, "meta": { "next_cursor": null } }),
@@ -71,14 +69,11 @@ impl FakeGateway {
     }
 }
 
-impl GatewayTransport for FakeGateway {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for FakeHub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let body = self.answer(&request).to_string();
         self.requests.lock().unwrap().push(request);
-        Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+        Box::pin(async move { Ok(HubResponse { status: 200, body }) })
     }
 }
 
@@ -125,11 +120,11 @@ fn read(client: &OrbitTasksClient, id: i64) -> (TaskSummary, TaskDetail) {
     (row, detail)
 }
 
-fn assert_read_only(gateway: &FakeGateway) {
-    let requests = gateway.requests.lock().unwrap();
-    assert!(!requests.is_empty(), "the client read the Gateway");
+fn assert_read_only(hub: &FakeHub) {
+    let requests = hub.requests.lock().unwrap();
+    assert!(!requests.is_empty(), "the client read the Hub");
     for request in requests.iter() {
-        assert_eq!(request.method, GatewayMethod::Get, "{request:?}");
+        assert_eq!(request.method, HubMethod::Get, "{request:?}");
         assert!(request.body.is_none(), "{request:?}");
         assert!(
             request.path == "/tasks"
@@ -145,8 +140,8 @@ fn assert_read_only(gateway: &FakeGateway) {
 
 #[test]
 fn approved_review_keeps_every_hub_action_and_the_exact_approval() {
-    let gateway = FakeGateway::with(vec![review_task()]);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(vec![review_task()]);
+    let client = OrbitTasksClient::new(hub.clone());
     let (row, detail) = read(&client, 7312);
 
     let expected = expected_hub(&["complete", "cancel", "request_changes"], Some(APPROVAL));
@@ -171,7 +166,7 @@ fn approved_review_keeps_every_hub_action_and_the_exact_approval() {
         "Return 404, not 500, when the Project is missing."
     );
     assert_eq!(detail.deliverables.len(), 1);
-    assert_read_only(&gateway);
+    assert_read_only(&hub);
 }
 
 #[test]
@@ -196,8 +191,8 @@ fn approval_identity_is_exact_and_absent_stays_absent() {
         task["hub"]["review_approval_id"] = Value::Null;
         task
     };
-    let gateway = FakeGateway::with(vec![exact, missing, null]);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(vec![exact, missing, null]);
+    let client = OrbitTasksClient::new(hub.clone());
 
     let (row, _) = read(&client, 7312);
     assert_eq!(
@@ -210,7 +205,7 @@ fn approval_identity_is_exact_and_absent_stays_absent() {
         assert_eq!(hub_value(&row), expected, "task {id}");
         assert_eq!(hub_value(&detail.summary), expected, "task {id}");
     }
-    assert_read_only(&gateway);
+    assert_read_only(&hub);
 }
 
 #[test]
@@ -242,8 +237,8 @@ fn hub_actions_win_where_the_old_lifecycle_filter_disagreed() {
         task["hub"]["review_approval_id"] = Value::Null;
         task
     };
-    let gateway = FakeGateway::with(vec![offered, backlog, withheld]);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(vec![offered, backlog, withheld]);
+    let client = OrbitTasksClient::new(hub.clone());
 
     let (row, detail) = read(&client, 7312);
     assert_eq!(hub_value(&row), expected_hub(&["start", "cancel"], None));
@@ -261,7 +256,7 @@ fn hub_actions_win_where_the_old_lifecycle_filter_disagreed() {
     let (row, detail) = read(&client, 7321);
     assert_eq!(hub_value(&row), expected_hub(&["cancel"], None));
     assert_eq!(hub_value(&detail.summary), expected_hub(&["cancel"], None));
-    assert_read_only(&gateway);
+    assert_read_only(&hub);
 }
 
 #[test]
@@ -299,8 +294,8 @@ fn empty_unknown_and_duplicate_actions_grant_nothing_extra() {
         hub.remove("review_approval_id");
         task
     };
-    let gateway = FakeGateway::with(vec![empty, future, only_unknown, absent]);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(vec![empty, future, only_unknown, absent]);
+    let client = OrbitTasksClient::new(hub.clone());
 
     let (row, detail) = read(&client, 7312);
     assert_eq!(hub_value(&row), expected_hub(&[], None));
@@ -316,7 +311,7 @@ fn empty_unknown_and_duplicate_actions_grant_nothing_extra() {
         let (row, _) = read(&client, id);
         assert_eq!(hub_value(&row), expected_hub(&[], None), "task {id}");
     }
-    assert_read_only(&gateway);
+    assert_read_only(&hub);
 }
 
 #[test]
@@ -335,8 +330,8 @@ fn older_task_responses_decode_as_before() {
     let mut live: Value =
         serde_json::from_str(include_str!("../testdata/task_show_6296.json")).unwrap();
     live["data"].as_object_mut().unwrap().remove("hub");
-    let gateway = FakeGateway::with(vec![no_hub, no_approval, live["data"].clone()]);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(vec![no_hub, no_approval, live["data"].clone()]);
+    let client = OrbitTasksClient::new(hub.clone());
 
     let (row, detail) = read(&client, 7312);
     assert_eq!(hub_value(&row), Value::Null);
@@ -352,13 +347,13 @@ fn older_task_responses_decode_as_before() {
     let (row, detail) = read(&client, 6296);
     assert!(row.hub.is_none());
     assert_eq!(detail.summary.title, "Stabilise flaky browser tests");
-    assert_read_only(&gateway);
+    assert_read_only(&hub);
 }
 
 #[test]
 fn a_changed_hub_read_carries_no_stale_action_or_approval() {
-    let gateway = FakeGateway::with(vec![review_task()]);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(vec![review_task()]);
+    let client = OrbitTasksClient::new(hub.clone());
 
     let (before, _) = read(&client, 7312);
     assert_eq!(
@@ -367,7 +362,7 @@ fn a_changed_hub_read_carries_no_stale_action_or_approval() {
     );
 
     // The correction was requested: Hub no longer offers it and clears the approval.
-    gateway.replace(vec![with_hub(review_task(), |hub| {
+    hub.replace(vec![with_hub(review_task(), |hub| {
         hub.insert("available_actions".into(), json!(["cancel"]));
         hub.insert("review_approval_id".into(), Value::Null);
     })]);
@@ -377,7 +372,7 @@ fn a_changed_hub_read_carries_no_stale_action_or_approval() {
 
     // A new approval of the same commit has a new identity.
     let renewed = "e81d5b3a-0c47-4f29-9a6e-d2b4c7f8a105";
-    gateway.replace(vec![with_hub(review_task(), |hub| {
+    hub.replace(vec![with_hub(review_task(), |hub| {
         hub.insert("review_approval_id".into(), json!(renewed));
     })]);
     let (again, _) = read(&client, 7312);
@@ -385,5 +380,5 @@ fn a_changed_hub_read_carries_no_stale_action_or_approval() {
         hub_value(&again),
         expected_hub(&["complete", "cancel", "request_changes"], Some(renewed))
     );
-    assert_read_only(&gateway);
+    assert_read_only(&hub);
 }

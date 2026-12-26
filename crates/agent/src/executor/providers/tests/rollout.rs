@@ -1,5 +1,5 @@
 use super::*;
-use orbit_proto::station::{HostStationOutcome, StationIdentity, StationPin};
+use orbit_proto::conn_server::{ConnServerIdentity, ConnServerPin, HostConnServerOutcome};
 use std::os::unix::fs::symlink;
 
 const OLD: &str = "0.7.7-station-4ca9442a0171";
@@ -151,10 +151,10 @@ impl Unit {
     }
 
     /// The running process as a look during its start may find it.
-    fn starting(&self, service: &Station, state: &str) -> Result<Option<Process>, Unready> {
+    fn starting(&self, service: &ConnServer, state: &str) -> Result<Option<Process>, Unready> {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().join(self.pid.get().to_string());
-        let mut account = service.station.account.clone();
+        let mut account = service.conn_server.account.clone();
         if state != "gone" {
             fs::create_dir(&dir).unwrap();
             let exe = match state {
@@ -180,10 +180,10 @@ impl Unit {
             .unwrap(),
             _ => {}
         }
-        let seen = Station::scoped(
+        let seen = ConnServer::scoped(
             HostConnServer {
                 account,
-                ..service.station.clone()
+                ..service.conn_server.clone()
             },
             RunAs::Named(None),
         );
@@ -191,7 +191,7 @@ impl Unit {
         read_process(&seen, self.pid.get(), started, scratch.path(), false).map(Some)
     }
 
-    fn pin(&self, smoke: bool) -> StationPin {
+    fn pin(&self, smoke: bool) -> ConnServerPin {
         let dir = self.fixture.dir.path();
         let source = dir.join("build");
         for file in [
@@ -226,8 +226,8 @@ impl Unit {
         let sha256 = orbit_agent_tools::agent_install::runtime::sha256_file(&archive).unwrap();
         let bytes = fs::metadata(&archive).unwrap().len();
         fs::rename(archive, dir.join("cache").join(&sha256)).unwrap();
-        StationPin {
-            identity: StationIdentity {
+        ConnServerPin {
+            identity: ConnServerIdentity {
                 sha256,
                 bytes,
                 commit: "a".repeat(40),
@@ -236,9 +236,9 @@ impl Unit {
         }
     }
 
-    fn adopt(&self, pin: &StationPin, steps: &[&str]) -> Result<(), &'static str> {
+    fn adopt(&self, pin: &ConnServerPin, steps: &[&str]) -> Result<(), &'static str> {
         self.fixture
-            .serve(steps, || self.host().reconcile_station(pin))
+            .serve(steps, || self.host().reconcile_conn_server(pin))
     }
 
     /// Leaves the running process with the environment it had before Orbit managed its CLIs.
@@ -274,7 +274,7 @@ impl Unit {
         (result, fs::read_to_string(log).unwrap())
     }
 
-    fn converge(&self, pin: Option<&StationPin>, steps: &[&str]) -> Value {
+    fn converge(&self, pin: Option<&ConnServerPin>, steps: &[&str]) -> Value {
         let mut ctx = ctx();
         ctx.roles.state = self.fixture.dir.path().join("state").display().to_string();
         self.fixture.serve(steps, || {
@@ -320,8 +320,8 @@ impl Manager for Unit {
         )
     }
 
-    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
-        if service.station.environment_id == "second" {
+    fn process(&self, service: &ConnServer) -> Result<Option<Process>, Unready> {
+        if service.conn_server.environment_id == "second" {
             assert!(service.user);
         }
         if self.fixture.dir.path().join("replaced").exists() {
@@ -344,7 +344,7 @@ impl Manager for Unit {
         .map(Some)
     }
 
-    fn control(&self, _: &Station, args: &[&str]) -> Result<String, &'static str> {
+    fn control(&self, _: &ConnServer, args: &[&str]) -> Result<String, &'static str> {
         if args == ["daemon-reload"] {
             self.fixture.reloads.set(self.fixture.reloads.get() + 1);
             self.needs_reload.set(self.failure.get() == "reload");
@@ -382,7 +382,7 @@ impl Manager for Unit {
 }
 
 #[test]
-fn host_station_cutover_verified_idle_swap_and_quiet_repeat() {
+fn host_conn_server_cutover_verified_idle_swap_and_quiet_repeat() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     let stale = "e".repeat(64);
@@ -394,7 +394,7 @@ fn host_station_cutover_verified_idle_swap_and_quiet_repeat() {
     .unwrap();
     let before = unit
         .fixture
-        .serve(RUNS, || unit.host().observe_station().unwrap());
+        .serve(RUNS, || unit.host().observe_conn_server().unwrap());
     assert_eq!(before.active.as_deref(), Some(OLD));
     assert!(before.healthy);
     assert_eq!(unit.adopt(&pin, &[IDLE, READY].concat()), Ok(()));
@@ -422,13 +422,13 @@ fn host_station_cutover_verified_idle_swap_and_quiet_repeat() {
     assert_eq!(*unit.calls.borrow(), ["try-restart"]);
     let after = unit
         .fixture
-        .serve(RUNS, || unit.host().observe_station().unwrap());
+        .serve(RUNS, || unit.host().observe_conn_server().unwrap());
     assert_eq!(after.active, Some(pin.identity.sha256));
-    assert!(after.healthy && after.outcome == HostStationOutcome::Ready);
+    assert!(after.healthy && after.outcome == HostConnServerOutcome::Ready);
 }
 
 #[test]
-fn host_station_cutover_rejects_bad_smoke_without_exposing_the_download_url() {
+fn host_conn_server_cutover_rejects_bad_smoke_without_exposing_the_download_url() {
     let unit = Unit::new();
     let pin = unit.pin(false);
     assert_eq!(unit.adopt(&pin, &[]), Err("conn.host_station_stage_failed"));
@@ -437,7 +437,7 @@ fn host_station_cutover_rejects_bad_smoke_without_exposing_the_download_url() {
 }
 
 #[test]
-fn host_station_cutover_restores_exact_link_and_reverifies_even_a_failed_unit() {
+fn host_conn_server_cutover_restores_exact_link_and_reverifies_even_a_failed_unit() {
     for (failure, code) in [
         ("restart", "conn.host_station_restart_failed"),
         ("startup", "conn.host_station_restart_failed"),
@@ -468,9 +468,9 @@ fn host_station_cutover_restores_exact_link_and_reverifies_even_a_failed_unit() 
         if failure != "rollback" {
             let report = unit
                 .fixture
-                .serve(RUNS, || unit.host().observe_station().unwrap());
+                .serve(RUNS, || unit.host().observe_conn_server().unwrap());
             assert_eq!(report.active.as_deref(), Some(OLD));
-            assert!(report.healthy && report.outcome == HostStationOutcome::Failed);
+            assert!(report.healthy && report.outcome == HostConnServerOutcome::Failed);
         }
     }
 }
@@ -479,7 +479,7 @@ fn host_station_cutover_restores_exact_link_and_reverifies_even_a_failed_unit() 
 const STARTING: &[&str] = &["program", "owner", "gone"];
 
 #[test]
-fn host_station_start_waits_for_the_new_process_on_upgrade_and_rollback() {
+fn host_conn_server_start_waits_for_the_new_process_on_upgrade_and_rollback() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     unit.startup.set(Duration::from_secs(30));
@@ -507,7 +507,7 @@ fn host_station_start_waits_for_the_new_process_on_upgrade_and_rollback() {
 }
 
 #[test]
-fn host_station_start_rolls_back_a_wrong_program_only_after_the_timeout() {
+fn host_conn_server_start_rolls_back_a_wrong_program_only_after_the_timeout() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     let timeout = Duration::from_millis(400);
@@ -520,7 +520,7 @@ fn host_station_start_rolls_back_a_wrong_program_only_after_the_timeout() {
 }
 
 #[test]
-fn host_station_start_never_asks_another_owner_of_the_port() {
+fn host_conn_server_start_never_asks_another_owner_of_the_port() {
     // The listener would answer as the right, healthy server. Only the socket
     // is missing from the new process, so no request may follow the idle check.
     for implicit in [true, false] {
@@ -550,7 +550,7 @@ fn host_station_start_never_asks_another_owner_of_the_port() {
 }
 
 #[test]
-fn host_station_start_port_owner_reads_both_socket_tables() {
+fn host_conn_server_start_port_owner_reads_both_socket_tables() {
     let dir = tempfile::tempdir().unwrap();
     for folder in ["fd", "net"] {
         fs::create_dir(dir.path().join(folder)).unwrap();
@@ -591,7 +591,7 @@ fn host_station_start_port_owner_reads_both_socket_tables() {
 }
 
 #[test]
-fn host_station_start_rejected_provider_restart_logs_the_step_and_stays_pending() {
+fn host_conn_server_start_rejected_provider_restart_logs_the_step_and_stays_pending() {
     let unit = Unit::new();
     unit.unmanaged();
     unit.failure.set("restart");
@@ -605,7 +605,7 @@ fn host_station_start_rejected_provider_restart_logs_the_step_and_stays_pending(
 }
 
 #[test]
-fn host_station_start_provider_switch_waits_and_keeps_the_marker_on_failure() {
+fn host_conn_server_start_provider_switch_waits_and_keeps_the_marker_on_failure() {
     let unit = Unit::new();
     unit.unmanaged();
     unit.early.set(&["PATH"]);
@@ -622,7 +622,7 @@ fn host_station_start_provider_switch_waits_and_keeps_the_marker_on_failure() {
 }
 
 #[test]
-fn host_station_start_failure_logs_the_check_without_any_value() {
+fn host_conn_server_start_failure_logs_the_check_without_any_value() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     for (early, check) in [
@@ -644,7 +644,7 @@ fn host_station_start_failure_logs_the_check_without_any_value() {
 }
 
 #[test]
-fn host_station_safety_logs_why_an_idle_check_proved_nothing() {
+fn host_conn_server_safety_logs_why_an_idle_check_proved_nothing() {
     let unit = Unit::new();
     unit.unmanaged();
     for (steps, problem, reason) in [
@@ -678,7 +678,7 @@ fn host_station_safety_logs_why_an_idle_check_proved_nothing() {
 }
 
 #[test]
-fn host_station_safety_defers_archived_invalid_busy_and_stale_then_retries() {
+fn host_conn_server_safety_defers_archived_invalid_busy_and_stale_then_retries() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     for (activity, problem) in [
@@ -695,8 +695,8 @@ fn host_station_safety_defers_archived_invalid_busy_and_stale_then_retries() {
     }
     let report = unit
         .fixture
-        .serve(RUNS, || unit.host().observe_station().unwrap());
-    assert_eq!(report.outcome, HostStationOutcome::Deferred);
+        .serve(RUNS, || unit.host().observe_conn_server().unwrap());
+    assert_eq!(report.outcome, HostConnServerOutcome::Deferred);
     let pid = unit.pid.get();
     fs::write(unit.fixture.dir.path().join("replace"), "").unwrap();
     assert_eq!(unit.adopt(&pin, IDLE), Err(UNAVAILABLE));
@@ -707,7 +707,7 @@ fn host_station_safety_defers_archived_invalid_busy_and_stale_then_retries() {
 }
 
 #[test]
-fn host_station_address_wireguard_only_both_paths_and_real_unavailable() {
+fn host_conn_server_address_wireguard_only_both_paths_and_real_unavailable() {
     let unit = Unit::new();
     let host = unit.host();
     let service = discover(&unit.fixture).unwrap().unwrap();
@@ -731,7 +731,7 @@ fn host_station_address_wireguard_only_both_paths_and_real_unavailable() {
 }
 
 #[test]
-fn host_station_address_implicit_port_requires_a_unique_owned_socket() {
+fn host_conn_server_address_implicit_port_requires_a_unique_owned_socket() {
     let unit = Unit::new();
     unit.implicit.set(true);
     unit.start(false);
@@ -763,7 +763,7 @@ fn host_station_address_implicit_port_requires_a_unique_owned_socket() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_station_address_implicit_port_registers_then_replays_on_wireguard() {
+async fn host_conn_server_address_implicit_port_registers_then_replays_on_wireguard() {
     use axum::{
         Json, Router,
         http::HeaderMap,
@@ -802,7 +802,7 @@ async fn host_station_address_implicit_port_registers_then_replays_on_wireguard(
     let registered = posts.clone();
     let router = Router::new()
         .route(conn_guest::ENVIRONMENT_PATH, get(|| async {
-            Json(json!({"environmentId":"fixture","label":"Test Station","serverVersion":"replacement"}))
+            Json(json!({"environmentId":"fixture","label":"Test Conn Server","serverVersion":"replacement"}))
         }))
         .route(register::REGISTER_PATH, post(move |Json(body): Json<Value>| async move {
             assert!(body["admin_session"] == "synthetic-private");
@@ -824,7 +824,7 @@ async fn host_station_address_implicit_port_registers_then_replays_on_wireguard(
     assert!(!path.exists());
     let hub = register::Hub::new(&base, None, None, register::HUB_TIMEOUT).unwrap();
     let mut registrar = register::Registrar::new(path, wg, hub);
-    let source = |ip| unit.host().registration_station(ip);
+    let source = |ip| unit.host().registration_conn_server(ip);
     let fetch = |at| conn_guest::environment(unit.local_listener(at));
     let now = chrono::Utc::now();
     let (result, _) = registrar
@@ -866,19 +866,19 @@ async fn host_station_address_implicit_port_registers_then_replays_on_wireguard(
 }
 
 #[test]
-fn host_station_address_registration_rejects_other_binds_and_uncertain_ports() {
+fn host_conn_server_address_registration_rejects_other_binds_and_uncertain_ports() {
     let unit = Unit::new();
     let wg = "192.0.2.10".parse().unwrap();
-    let station = || unit.host().registration_station(wg);
+    let conn_server = || unit.host().registration_conn_server(wg);
     unit.implicit.set(true);
     unit.start(false);
     let fd = unit.proc_dir().join("fd/5");
     symlink("socket:[101]", &fd).unwrap();
-    assert!(station().is_err());
+    assert!(conn_server().is_err());
     fs::remove_file(fd).unwrap();
-    assert_eq!(station().unwrap().unwrap().port, 3774);
+    assert_eq!(conn_server().unwrap().unwrap().port, 3774);
     fs::remove_file(unit.proc_dir().join("fd/4")).unwrap();
-    assert!(station().is_err());
+    assert!(conn_server().is_err());
 
     for ip in ["127.0.0.1", "192.0.2.20", "0.0.0.0", "192.0.2.10"] {
         fs::write(
@@ -887,15 +887,15 @@ fn host_station_address_registration_rejects_other_binds_and_uncertain_ports() {
         )
         .unwrap();
         if matches!(ip, "0.0.0.0" | "192.0.2.10") {
-            assert_eq!(station().unwrap().unwrap().port, 4200);
+            assert_eq!(conn_server().unwrap().unwrap().port, 4200);
         } else {
-            assert!(station().is_err());
+            assert!(conn_server().is_err());
         }
     }
 }
 
 #[test]
-fn host_station_address_reads_conn_names_before_the_older_ones() {
+fn host_conn_server_address_reads_conn_names_before_the_older_ones() {
     let unit = Unit::new();
     let service = discover(&unit.fixture).unwrap().unwrap();
     let listener = |environment: &str| {
@@ -917,7 +917,7 @@ fn host_station_address_reads_conn_names_before_the_older_ones() {
 }
 
 #[test]
-fn host_station_address_effective_flags_environment_wildcards_and_unresolved_binds() {
+fn host_conn_server_address_effective_flags_environment_wildcards_and_unresolved_binds() {
     let wg = "192.0.2.10".parse::<Ipv4Addr>().unwrap();
     let endpoint = |args: &[&str], host, port| {
         let listener = Listener::parse(args, host, port)?;
@@ -959,7 +959,7 @@ fn host_station_address_effective_flags_environment_wildcards_and_unresolved_bin
 }
 
 #[test]
-fn host_station_safety_provider_archived_invalid_and_stale_then_idle() {
+fn host_conn_server_safety_provider_archived_invalid_and_stale_then_idle() {
     let f = Fixture::new(false);
     for (steps, problem) in [
         (&["env", "archived", "running", "logout"][..], BUSY),
@@ -984,7 +984,7 @@ fn host_station_safety_provider_archived_invalid_and_stale_then_idle() {
 }
 
 #[test]
-fn host_station_safety_account_environment_and_cli_errors_fail_closed() {
+fn host_conn_server_safety_account_environment_and_cli_errors_fail_closed() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     unit.failure.set("unreachable");
@@ -994,7 +994,7 @@ fn host_station_safety_account_environment_and_cli_errors_fail_closed() {
     fs::write(unit.fixture.dir.path().join("refuse"), "").unwrap();
     assert_eq!(unit.adopt(&pin, RUNS), Err(UNAVAILABLE));
     let mut service = discover(&unit.fixture).unwrap().unwrap();
-    service.station.account.uid += 1;
+    service.conn_server.account.uid += 1;
     assert!(matches!(
         unit.host().process(&service),
         Err(Unready {
@@ -1012,7 +1012,7 @@ fn host_station_safety_account_environment_and_cli_errors_fail_closed() {
 }
 
 #[test]
-fn host_station_safety_failed_reload_repairs_without_a_swap_then_checks_idle_again() {
+fn host_conn_server_safety_failed_reload_repairs_without_a_swap_then_checks_idle_again() {
     let unit = Unit::new();
     let host = unit.host();
     let pin = unit.pin(true);
@@ -1025,9 +1025,9 @@ fn host_station_safety_failed_reload_repairs_without_a_swap_then_checks_idle_aga
     let first = unit.converge(Some(&pin), &[]);
     assert_eq!(first["provider_cli_problem"], UNAVAILABLE);
     assert!(first["host_station_error"].is_null());
-    let unknown = host.observe_station().unwrap();
+    let unknown = host.observe_conn_server().unwrap();
     assert_eq!(unknown.active.as_deref(), Some(OLD));
-    assert_eq!(unknown.outcome, HostStationOutcome::Unknown);
+    assert_eq!(unknown.outcome, HostConnServerOutcome::Unknown);
     assert!(host.needs_work());
     unit.unchanged();
 
@@ -1036,8 +1036,10 @@ fn host_station_safety_failed_reload_repairs_without_a_swap_then_checks_idle_aga
     assert_eq!(repair["provider_cli_problem"], BUSY);
     assert_eq!(unit.fixture.reloads.get(), 2);
     unit.unchanged();
-    let ready = unit.fixture.serve(RUNS, || host.observe_station().unwrap());
-    assert!(ready.healthy && ready.outcome == HostStationOutcome::Ready);
+    let ready = unit
+        .fixture
+        .serve(RUNS, || host.observe_conn_server().unwrap());
+    assert!(ready.healthy && ready.outcome == HostConnServerOutcome::Ready);
     let done = unit.converge(
         Some(&pin),
         &[IDLE, READY, &["env", "ws", "logout"]].concat(),
@@ -1052,7 +1054,7 @@ fn host_station_safety_failed_reload_repairs_without_a_swap_then_checks_idle_aga
 }
 
 #[test]
-fn host_station_cutover_combined_order_repairs_provider_files_before_idle_retry() {
+fn host_conn_server_cutover_combined_order_repairs_provider_files_before_idle_retry() {
     for missing in [false, true] {
         let unit = Unit::new();
         let host = unit.host();
@@ -1103,7 +1105,7 @@ fn host_station_cutover_combined_order_repairs_provider_files_before_idle_retry(
 }
 
 #[test]
-fn host_station_cutover_adopts_pending_provider_login_on_upgrade_and_recovery() {
+fn host_conn_server_cutover_adopts_pending_provider_login_on_upgrade_and_recovery() {
     for fail_health in [false, true] {
         let unit = Unit::new();
         let host = unit.host();
@@ -1168,7 +1170,7 @@ fn host_station_cutover_adopts_pending_provider_login_on_upgrade_and_recovery() 
 }
 
 #[test]
-fn host_station_cutover_leaves_unowned_incomplete_destinations_untouched() {
+fn host_conn_server_cutover_leaves_unowned_incomplete_destinations_untouched() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     let target = unit.root().join(&pin.identity.sha256);
@@ -1182,7 +1184,7 @@ fn host_station_cutover_leaves_unowned_incomplete_destinations_untouched() {
 }
 
 #[test]
-fn host_station_cutover_never_repairs_an_unverified_running_release_in_place() {
+fn host_conn_server_cutover_never_repairs_an_unverified_running_release_in_place() {
     let unit = Unit::new();
     let pin = unit.pin(true);
     unit.adopt(&pin, &[IDLE, READY].concat()).unwrap();
@@ -1193,10 +1195,10 @@ fn host_station_cutover_never_repairs_an_unverified_running_release_in_place() {
         fs::remove_file(&path).unwrap();
         let observed = unit
             .fixture
-            .serve(RUNS, || unit.host().observe_station().unwrap());
+            .serve(RUNS, || unit.host().observe_conn_server().unwrap());
         assert_eq!(observed.active.as_ref(), Some(&pin.identity.sha256));
         assert!(observed.healthy);
-        assert_eq!(observed.outcome, HostStationOutcome::Unverified);
+        assert_eq!(observed.outcome, HostConnServerOutcome::Unverified);
         assert_eq!(unit.adopt(&pin, &[]), Err("conn.host_station_unverified"));
         assert!(!path.exists());
         assert_eq!(unit.pid.get(), pid);
@@ -1210,13 +1212,13 @@ fn host_station_cutover_never_repairs_an_unverified_running_release_in_place() {
 }
 
 #[test]
-fn host_station_rollout_distinguishes_unreadable_service_and_process_from_removal() {
+fn host_conn_server_rollout_distinguishes_unreadable_service_and_process_from_removal() {
     let unit = Unit::new();
     let host = unit.host();
     let unreadable = unit.fixture.dir.path().join("unreadable");
     fs::write(&unreadable, "").unwrap();
-    let report = host.observe_station().unwrap();
-    assert_eq!(report.outcome, HostStationOutcome::Unknown);
+    let report = host.observe_conn_server().unwrap();
+    assert_eq!(report.outcome, HostConnServerOutcome::Unknown);
     assert!(
         !serde_json::to_string(&report)
             .unwrap()
@@ -1224,16 +1226,16 @@ fn host_station_rollout_distinguishes_unreadable_service_and_process_from_remova
     );
     fs::remove_file(unreadable).unwrap();
     fs::remove_file(unit.proc_dir().join("environ")).unwrap();
-    let report = host.observe_station().unwrap();
-    assert_eq!(report.outcome, HostStationOutcome::Unknown);
+    let report = host.observe_conn_server().unwrap();
+    assert_eq!(report.outcome, HostConnServerOutcome::Unknown);
     assert!(!report.healthy);
     unit.fixture.units.borrow_mut().clear();
-    assert!(host.observe_station().is_none());
+    assert!(host.observe_conn_server().is_none());
     unit.unchanged();
 }
 
 #[test]
-fn host_station_replay_linux_prompt_selects_matching_user_or_system_environment() {
+fn host_conn_server_replay_linux_prompt_selects_matching_user_or_system_environment() {
     let unit = Unit::new();
     let host = unit.host();
     assert!(

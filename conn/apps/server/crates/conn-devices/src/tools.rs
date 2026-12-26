@@ -298,7 +298,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn install_messages_follow_t3() {
+    fn install_messages_follow_upstream() {
         assert_eq!(
             install_message("device hub", None),
             "Installing device hub…",

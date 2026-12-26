@@ -1,4 +1,4 @@
-//! GitHub's PR panel, using T3's credential resolver and generated GraphQL documents.
+//! GitHub's PR panel, using upstream's credential resolver and generated GraphQL documents.
 
 use crate::{
     Secret,
@@ -463,7 +463,7 @@ impl Client {
         }
         Ok(stats)
     }
-    /// `listPullRequestsByHead` for many heads, as T3's background head resolver batches them
+    /// `listPullRequestsByHead` for many heads, as upstream's background head resolver batches them
     /// (`GraphQLResolver.aliased`, 25 per document): for each `(owner, name, head)`, every
     /// state, newest 100. `None` for a head whose repository GitHub could not read, or whose
     /// document failed: each document stands on its own, so one that times out loses only

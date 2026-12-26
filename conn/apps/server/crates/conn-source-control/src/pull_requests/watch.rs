@@ -1,9 +1,9 @@
-//! A pull request watch's evaluation and its wake texts, as T3's
+//! A pull request watch's evaluation and its wake texts, as upstream's
 //! `apps/server/src/orchestration-v2/pullRequestWatch.ts` decides them:
 //! `evaluatePullRequestWatch`, `pullRequestWatchMessage` and `combinePullRequestWatchWakes`.
 //!
 //! Watches, details and remarks stay JSON: the watch's optional fields mean different things
-//! when absent and when `null`, as in T3.
+//! when absent and when `null`, as in upstream.
 
 use conn_source_control_core::wake::WATCHING_CLOSING;
 use conn_support::time::{iso_from_millis, millis_from_iso};

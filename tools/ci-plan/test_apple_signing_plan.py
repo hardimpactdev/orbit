@@ -297,7 +297,7 @@ class SelectionTests(unittest.TestCase):
             ),
             (
                 "iOS only sets apple_deliver_polar without macOS signing targets",
-                [rs.COMMANDER_IOS],
+                [rs.CONN_IOS],
                 [],
                 {
                     "apple_sign_conn_server": False,
@@ -383,9 +383,9 @@ class SelectionTests(unittest.TestCase):
             ["--event", "push", "--ref", "refs/heads/main", "--repository", "other/orbit", "a" * 40],
             ["--event", "push", "--ref", "refs/heads/main", "--repository", "hardimpactdev/orbit", "0" * 40],
             ["--event", "pull_request", "--paths", "conn/apps/server/crates/conn-server/src/main.rs"],
-            ["--event", "pull_request", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
-            ["--event", "push", "--ref", "refs/heads/feature", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
-            ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
+            ["--event", "pull_request", "--paths", "conn/apps/ios/Conn/ConnPhoneApp.swift"],
+            ["--event", "push", "--ref", "refs/heads/feature", "--paths", "conn/apps/ios/Conn/ConnPhoneApp.swift"],
+            ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/ios/Conn/ConnPhoneApp.swift"],
             ["--event", "pull_request", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
             ["--event", "push", "--ref", "refs/tags/cef-156.0.26-g8ea0c73", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
             ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
@@ -468,14 +468,14 @@ class SelectionTests(unittest.TestCase):
             "apple-signing-verified-orbit-darwin-arm64-12345-2",
         )
         self.assertEqual(
-            asp.verified_artifact_name(rs.COMMANDER_IOS, 12345, 2),
+            asp.verified_artifact_name(rs.CONN_IOS, 12345, 2),
             "apple-signing-verified-commander-ios-arm64-12345-2",
         )
         self.assertTrue(asp.TARGETS[rs.CONN_SERVER_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.AGENT_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.CONN_MACOS]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.ORBIT_MACOS]["signing_enabled"])
-        self.assertTrue(asp.TARGETS[rs.COMMANDER_IOS]["signing_enabled"])
+        self.assertTrue(asp.TARGETS[rs.CONN_IOS]["signing_enabled"])
         self.assertEqual(
             asp.CONN_AUTHORIZE_STEP_NAME,
             "Authorize pinned Conn signing input",
@@ -853,7 +853,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "apps/macos/Sources/OrbitApp/OrbitApp.swift",
+                "apps/macos/Sources/Orbit/OrbitMacApp.swift",
                 {
                     "apple_sign_conn_server": False,
                     "apple_sign_agent": False,
@@ -963,7 +963,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(sel.unknown, [])
                 self.assertTrue(out["agent_changed"])
                 self.assertTrue(out["macos_agent"])
-                self.assertFalse(out["gateway_changed"])
+                self.assertFalse(out["hub_changed"])
                 self.assertEqual(orbit.releases, ["orbit-agent"])
                 self.assertIn("orbit-agent", orbit.packages)
                 self.assertEqual(set(json.loads(out["selected"])), expected)

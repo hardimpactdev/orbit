@@ -123,7 +123,7 @@ struct Loaded {
     now: DateTime<Utc>,
     /// Whether an API read shows the page, which adds each task's `hub`. A broadcast or a write's answer does not.
     read: bool,
-    /// Present only for a caller with Gateway access. Missing evidence leaves the task records readable.
+    /// Present only for a caller with Hub access. Missing evidence leaves the task records readable.
     fleet: Option<Fleet>,
 }
 
@@ -140,7 +140,7 @@ impl Loaded {
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
         let mut records = summary::load(&ids, depth).await?;
         let authorized = match reader {
-            Some(reader) if matches!(reader.host.gateway_access(reader.caller).await, Ok(true)) => {
+            Some(reader) if matches!(reader.host.hub_access(reader.caller).await, Ok(true)) => {
                 Some(reader)
             }
             _ => None,
@@ -319,7 +319,7 @@ fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Resu
         readiness.as_ref(),
         page.fleet.as_ref(),
     );
-    // The private source link is shown only to a caller with Gateway access, never on a broadcast or an unread view.
+    // The private source link is shown only to a caller with Hub access, never on a broadcast or an unread view.
     let source = if page.fleet.is_some() {
         draft::SourceLink::Shown
     } else {
@@ -393,7 +393,7 @@ fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Resu
 }
 
 /// What the caller may do with the task and how its task instance stands. Never put caller actions on a broadcast
-/// event. Without Gateway access, for an ended or historical task or without its Project, it offers nothing.
+/// event. Without Hub access, for an ended or historical task or without its Project, it offers nothing.
 fn hub_state(
     task: &Row,
     status: Option<TaskStatus>,
@@ -865,7 +865,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
     .await
 }
 
-/// The created (or replayed) draft as `task:create` answers it. Only a caller with Gateway access records a source link,
+/// The created (or replayed) draft as `task:create` answers it. Only a caller with Hub access records a source link,
 /// and the same caller retries, so it reads the link back.
 async fn created(id: i64) -> Result<Value, Refusal> {
     let mut shown = show(id).await?;
@@ -915,7 +915,7 @@ pub(crate) async fn create_ready(
         runner: None,
         objectives: vec![crate::objective::review("review", draft.review)],
         blocked_by: Vec::new(),
-        // The Gateway authored this brief, so its own version is approved with it; a later edit invalidates that verdict.
+        // The Hub authored this brief, so its own version is approved with it; a later edit invalidates that verdict.
         approved_by: Some(brief_review::CREATE_READY),
     })
     .await
@@ -1284,7 +1284,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     if let Some(next) = c.status {
         let next: TaskStatus = next.parse().map_err(|m: String| crate::validation(m))?;
         if next != current {
-            // task:update moves a task only between backlog and todo; the Gateway moves it from there.
+            // task:update moves a task only between backlog and todo; the Hub moves it from there.
             let allowed = matches!(
                 (current, next),
                 (TaskStatus::Backlog, TaskStatus::Todo) | (TaskStatus::Todo, TaskStatus::Backlog)

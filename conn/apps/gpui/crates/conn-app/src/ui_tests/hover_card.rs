@@ -6,7 +6,7 @@ use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, MouseButton, TestAppContext};
 use serde_json::json;
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 use super::{
     TEST_WINDOW_HEIGHT, ThreadSeedSpec, center_by_label, fixture_server_config, has_label,
@@ -212,7 +212,7 @@ fn hover_card_names_the_model_like_the_composer() {
 /// Runs one scripted Hub `project-sync` read covering the primary environment.
 fn sync_hub_projects(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     projects: &[(i64, &str, &str, serde_json::Value)],
     filings: &[(&str, i64)],
 ) {
@@ -228,7 +228,7 @@ fn sync_hub_projects(
 }
 
 /// The row and the hover card show the same project: the Hub's Orbit Project filing first,
-/// then the Conn project, else `No project`. Station's legacy `orbitProject` never overrides an
+/// then the Conn project, else `No project`. Conn Server's legacy `orbitProject` never overrides an
 /// environment the Hub covers.
 #[gpui_kit::test]
 fn hover_card_shows_the_project_the_row_shows(cx: &mut TestAppContext) {
@@ -252,7 +252,7 @@ fn hover_card_shows_the_project_the_row_shows(cx: &mut TestAppContext) {
     let orbit_only = make_thread_shell(spec("thread-orbit-only", "proj-gone"));
     // Filed in Orbit and also in a Conn project: the filing wins, as on the row.
     let both = make_thread_shell(spec("thread-orbit-both", "proj-parity"));
-    // Station still says 99, the Hub has no filing: the Conn project shows.
+    // Conn Server still says 99, the Hub has no filing: the Conn project shows.
     let mut stale = make_thread_shell(spec("thread-stale", "proj-parity"));
     stale.orbit_project = Some(Some(conn_contract::OrbitProjectRef {
         id: 99,
@@ -329,7 +329,7 @@ fn hover_card_shows_the_orbit_project_and_the_model_name_the_composer_shows(
             app.set_server_config_for_test(fixture_server_config(), cx);
         })
     });
-    // Station's metadata says `orbit`; the Hub files it under 12 by its own name and icon.
+    // Conn Server's metadata says `orbit`; the Hub files it under 12 by its own name and icon.
     sync_hub_projects(
         cx,
         &app,

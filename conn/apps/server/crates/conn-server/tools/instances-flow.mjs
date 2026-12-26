@@ -96,7 +96,7 @@ const save = () => {
 };
 save();
 const answers = {
-  initialize: { userAgent: "codex_cli_rs/0.166.0 (flow) T3 Code", codexHome: process.env.CODEX_HOME || "", platformFamily: "unix", platformOs: "macos" },
+  initialize: { userAgent: "codex_cli_rs/0.166.0 (flow) upstream", codexHome: process.env.CODEX_HOME || "", platformFamily: "unix", platformOs: "macos" },
   "account/read": { account: null, requiresOpenaiAuth: false },
   "skills/list": { data: [] },
   "model/list": { data: [{ id: "gpt-6-luna", model: "gpt-6-luna", displayName: "gpt-6-luna", description: "", hidden: false, isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low", description: "" }] }], nextCursor: null },
@@ -138,7 +138,7 @@ const claudeLowNext = stub("claude-low-next");
 const codexWork = codexStub("codex-work");
 
 // Files Orbit writes before the first start. The default instances are off, so no real CLI
-// can run; the sensitive value moves to the secret store at start, as in T3.
+// can run; the sensitive value moves to the secret store at start, as in upstream.
 NodeFS.mkdirSync(NodePath.join(env.CONN_HOME, "userdata"), { recursive: true });
 NodeFS.writeFileSync(
   NodePath.join(env.CONN_HOME, "userdata", "settings.json"),
@@ -235,7 +235,7 @@ try {
     listed.find((p) => p.instanceId === "codex")?.status === "disabled",
     JSON.stringify(listed.map((p) => [p.instanceId, p.status])),
   );
-  // codexWork is probed as T3 probes it: its own app-server, environment and home.
+  // codexWork is probed as upstream probes it: its own app-server, environment and home.
   const work = listed.find((p) => p.instanceId === "codexWork");
   ok(
     "codexWork: a probed entry (ready, the version, the models, the router endpoint)",

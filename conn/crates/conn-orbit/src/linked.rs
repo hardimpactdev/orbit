@@ -21,7 +21,7 @@ pub const LINKED_PAIRING_RETRY_MS: i64 = 5 * 60 * 1000;
 /// What a client knows when it plans.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkedPlanInput<'a> {
-    /// The Gateway's registered servers.
+    /// The Hub's registered servers.
     pub targets: &'a [OrbitServerTarget],
     /// The environment the client already uses as its primary one; never linked.
     pub primary_id: Option<&'a str>,
@@ -58,7 +58,7 @@ pub struct LinkedPlan {
     pub disconnect: Vec<String>,
 }
 
-/// How long an Instance's server must stay out of the Gateway's lists before the device forgets
+/// How long an Instance's server must stay out of the Hub's lists before the device forgets
 /// it (`GONE_CONFIRM_MS`): a profile edit runs a second sync within seconds, so one list is no
 /// proof.
 pub const LINKED_GONE_CONFIRM_MS: i64 = 2 * 60 * 1000;
@@ -66,7 +66,7 @@ pub const LINKED_GONE_CONFIRM_MS: i64 = 2 * 60 * 1000;
 /// The result of [`confirm_gone_environments`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoneVerdict {
-    /// Known servers the Gateway left out for [`LINKED_GONE_CONFIRM_MS`]: forget them.
+    /// Known servers the Hub left out for [`LINKED_GONE_CONFIRM_MS`]: forget them.
     pub gone: Vec<String>,
     /// When each known server was first missing from a list, to pass to the next call.
     pub missing_since_ms: HashMap<String, i64>,
@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn a_server_the_gateway_leaves_out_is_forgotten_only_after_it_stays_out() {
+    fn a_server_the_hub_leaves_out_is_forgotten_only_after_it_stays_out() {
         let known = vec!["form".to_owned(), "mini".to_owned()];
         let listed = [node("mini", "mini")];
         let first = confirm_gone_environments(&known, &listed, &HashMap::new(), 1_000, false);

@@ -16,7 +16,7 @@ import check  # noqa: E402
 ARROWS = ['-->>', '->>', '--x', '-x', '--)', '-)']
 ICONS = {'gateway', 'server'}
 TONES = {'blue', 'amber'}
-HEAD = 'sequenceDiagram\n  participant G as Gateway\n  participant A as Agent\n'
+HEAD = 'sequenceDiagram\n  participant G as Hub\n  participant A as Agent\n'
 
 
 class ChartSyntax(unittest.TestCase):

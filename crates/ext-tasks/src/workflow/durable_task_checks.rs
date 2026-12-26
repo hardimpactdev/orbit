@@ -1,4 +1,4 @@
-//! Gateway check settlements outlive the workflow in `task_checks`: one row per check Operation, one per handoff, kind
+//! Hub check settlements outlive the workflow in `task_checks`: one row per check Operation, one per handoff, kind
 //! and commit without an Operation, so replaying a commandless or refused settlement never adds a row, while two
 //! Operations on the same commit keep two.
 
@@ -40,7 +40,7 @@ async fn settle(
     result: impl FnOnce(Option<&'static str>) -> HostResult<Checked>,
 ) -> (PendingCheck, task_checks::Run, HostResult<Option<Refusal>>) {
     if let Some(id) = operation {
-        // Only the recorded Operation matters here; `record_check` also publishes, which needs the Gateway's outbox.
+        // Only the recorded Operation matters here; `record_check` also publishes, which needs the Hub's outbox.
         let mut workflow = store::workflow(task).await.unwrap().unwrap();
         let Step::Checking {
             operation: recorded,
@@ -362,7 +362,7 @@ async fn durable_task_checks_the_reviewer_gets_the_check_before_its_row_is_kept(
     let prompt = reviewer_prompt(group.id).await;
     for expected in [
         format!(
-            "- Verified check observations (from the Gateway, for delivery handoff {} of {}):",
+            "- Verified check observations (from the Hub, for delivery handoff {} of {}):",
             pending.handoff_id,
             sha(1).as_str()
         ),

@@ -873,7 +873,7 @@ async fn source_default(
 }
 
 /// A nested Instance's node: its settings name `nested_fleet`, it is online, and its latest report
-/// shows them applied (the settings digest it reports is the Gateway's, and its app-dev role
+/// shows them applied (the settings digest it reports is the Hub's, and its app-dev role
 /// applied the steps those settings plan), so the node's nested project is there.
 fn nested_ready(state: &AppState, node: &db::Node) -> ApiResult<()> {
     let unavailable = |why: &str| {
@@ -1527,7 +1527,7 @@ async fn create_instance(
         if let Some(runner) = &c.runner {
             idb::set_vm_template(instance.id, &runner.vm_template.name).await?;
         }
-        // Its Conn Server's node port is reserved with it, as Orbit's admission reserves the T3 port.
+        // Its Conn Server's node port is reserved with it, as Orbit's admission reserves the upstream port.
         let address = super::private_address(&node)?;
         if cdb::reserve(
             instance.id,

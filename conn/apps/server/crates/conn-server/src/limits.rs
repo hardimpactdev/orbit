@@ -63,7 +63,7 @@ mod tests {
         after: Option<serde_json::Map<String, Value>>,
     }
 
-    /// The cases (`tools/limits-cases.json`), checked once against the T3 contract's own
+    /// The cases (`tools/limits-cases.json`), checked once against the upstream contract's own
     /// schemas.
     #[test]
     fn cases_agree_with_the_contract() {

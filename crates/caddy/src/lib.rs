@@ -5,7 +5,7 @@
 //! state, changes it, sends Caddy the change and, once Caddy applied it, saves the state. So no two admin writes ever
 //! interleave, and a write never works from a state another write is changing.
 //!
-//! - The Gateway's set of sites ([`Caddy::reconcile`]) replaces the agent's, except the sites it names as kept (another
+//! - The Hub's set of sites ([`Caddy::reconcile`]) replaces the agent's, except the sites it names as kept (another
 //!   Operation changes them). Every change keeps what only the agent knows (the merge rule in [`build`]): a sleeping
 //!   Instance's swapped upstream and each production Instance's live release.
 //! - Production release switches and switch-backs use `PATCH /id/route-<id>` for each affected route. Development
@@ -143,7 +143,7 @@ impl Caddy {
         held.apply(state, None, reread).await
     }
 
-    /// The Gateway's set of sites. The sites in `keep` (Routes another running Operation changes) stay as the node
+    /// The Hub's set of sites. The sites in `keep` (Routes another running Operation changes) stay as the node
     /// serves them; every other site the node serves and `sites` does not name goes. Keeps every sleeping swap and
     /// live release.
     pub async fn reconcile(&self, sites: Vec<Site>, keep: &[i64]) -> Result<Applied, String> {
@@ -274,7 +274,7 @@ impl Caddy {
     }
 
     /// Records the upstream of an Instance whose Routes this node does not publish yet, such as a production
-    /// Instance that a transfer brings here: the Routes the Gateway publishes later serve it. Routes already published
+    /// Instance that a transfer brings here: the Routes the Hub publishes later serve it. Routes already published
     /// switch as with [`Self::switch_release`].
     pub async fn record_release(&self, instance_id: u64, release: Dial) -> Result<Applied, String> {
         self.set_release(instance_id, Some(release), Unrouted::Record)

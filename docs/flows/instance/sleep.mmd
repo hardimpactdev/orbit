@@ -9,7 +9,7 @@ sequenceDiagram
   %% deviation: The node points the Instance's Routes at its agent's wake.sock before the freeze instead of an asleep marker; no wake-handler check or Route render precedes the sleep
   %% deviation: The agent reads Caddy's per-host request counters on its admin socket once per sleep interval
   %% not built yet: Conn-triggered sleep
-  %% not built yet: task liveness guard and last read of T3 threads before sleep
+  %% not built yet: task liveness guard and last read of upstream threads before sleep
   %% not built yet: quiesce container systemd schedule timers before sleep
   %% not built yet: signed orders
   autonumber
@@ -37,7 +37,7 @@ sequenceDiagram
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
   %%> - Instance is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
   %%> Not built yet:
-  %%> - task liveness guard and last read of T3 threads before sleep
+  %%> - task liveness guard and last read of upstream threads before sleep
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted

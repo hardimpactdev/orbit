@@ -36,7 +36,7 @@ export function health(w: World, host: string) {
   }
 }
 
-export function gatewaySample(w: World) {
+export function hubSample(w: World) {
   const process = processSample(w, "orbit-hub");
   const current = exec(w, "gateway", ["readlink", root + "/current"]);
   const staged = exec(w, "gateway", ["sha256sum", root + "/current/bin/orbit-hub"]).split(" ")[0];

@@ -20,7 +20,7 @@ pub struct Settings {
     pub domain: String,
     /// The vpn node.
     pub hub_node: Option<String>,
-    /// Split DNS domains the old Gateway gave its peers.
+    /// Split DNS domains the old Hub gave its peers.
     pub imported_domains: Vec<String>,
     /// SHA-256 of the zone the hub saved last.
     pub zone_digest: Option<String>,

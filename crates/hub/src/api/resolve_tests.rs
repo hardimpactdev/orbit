@@ -1,4 +1,4 @@
-//! `instance:resolve` through the Gateway's real router: the admission middleware, HTTP dispatch ahead of the numeric
+//! `instance:resolve` through the Hub's real router: the admission middleware, HTTP dispatch ahead of the numeric
 //! Instance routes, the read-only MCP tool, and Activity. Every fixture is synthetic and in memory; no node answers.
 
 use axum::http::{Method, StatusCode};
@@ -8,7 +8,7 @@ use orbit_hub_operations::{InstanceResolution, instance_resolve};
 use orbit_hub_shared_operations::Reply;
 use serde_json::{Value, json};
 
-use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count};
+use super::tests::{HubRequests, SERVING_NODE, instance_on, operation_count};
 use crate::db::{self, activities, instances as idb, routes as rdb};
 
 const ADMIN_IP: [u8; 4] = [10, 44, 0, 31];
@@ -437,7 +437,7 @@ async fn admin(app: &Application, method: Method, uri: &str, body: Value) -> Val
     json
 }
 
-/// Writes the `panels` section of the `home` Conn profile as a Gateway admin, at its current version.
+/// Writes the `panels` section of the `home` Conn profile as a Hub admin, at its current version.
 async fn set_panels(app: &Application, items: Value) {
     let shown = admin(
         app,

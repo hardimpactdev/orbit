@@ -77,7 +77,7 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: refuses-cleanup-without-gateway-grant
+  - id: refuses-cleanup-without-hub-grant
     batch: no-grant
     exclusive: true
     covers:

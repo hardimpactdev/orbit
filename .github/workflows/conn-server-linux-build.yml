@@ -103,16 +103,16 @@ jobs:
             --sha256-file "$RUNNER_TEMP/build-a/$n_linuxTarball.sha256"
           (cd "$RUNNER_TEMP/build-a" && sha256sum --check --strict "$n_linuxTarball.sha256")
           archive="conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"
-          mkdir "$RUNNER_TEMP/station"
-          cp "$RUNNER_TEMP/build-a/$n_linuxTarball" "$RUNNER_TEMP/station/$archive"
-          digest="$(sha256sum "$RUNNER_TEMP/station/$archive" | cut -d ' ' -f 1)"
-          printf '%s  %s\n' "$digest" "$archive" > "$RUNNER_TEMP/station/$archive.sha256"
-          tools/release/conn-server-verify.sh "$RUNNER_TEMP/station" "$GITHUB_SHA" "$VERSION" "$digest"
+          mkdir "$RUNNER_TEMP/conn-server"
+          cp "$RUNNER_TEMP/build-a/$n_linuxTarball" "$RUNNER_TEMP/conn-server/$archive"
+          digest="$(sha256sum "$RUNNER_TEMP/conn-server/$archive" | cut -d ' ' -f 1)"
+          printf '%s  %s\n' "$digest" "$archive" > "$RUNNER_TEMP/conn-server/$archive.sha256"
+          tools/release/conn-server-verify.sh "$RUNNER_TEMP/conn-server" "$GITHUB_SHA" "$VERSION" "$digest"
           {
             echo "sha256=$digest"
           } >> "$GITHUB_OUTPUT"
           {
-            printf '**%s**: %s bytes\n\n' "$archive" "$(stat -c %s "$RUNNER_TEMP/station/$archive")"
+            printf '**%s**: %s bytes\n\n' "$archive" "$(stat -c %s "$RUNNER_TEMP/conn-server/$archive")"
             printf 'conn-server %s, sha256 %s\n' "$VERSION" "$digest"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -121,7 +121,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conn-server-linux-x86_64-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/station
+          path: ${{ runner.temp }}/conn-server
           if-no-files-found: error
           retention-days: 1
 

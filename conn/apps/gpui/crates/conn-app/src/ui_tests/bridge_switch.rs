@@ -25,7 +25,7 @@ fn mount_two_thread_app_at(
     root: &Path,
 ) -> (
     gpui_kit::AnyWindowHandle,
-    gpui_kit::Entity<crate::app::ConnApp>,
+    gpui_kit::Entity<crate::app::ConnMacApp>,
 ) {
     let (window, app) = mount_app(cx);
     let mut shell = two_project_shell();

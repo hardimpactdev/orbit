@@ -11,7 +11,7 @@ use std::{
 
 use tokio::sync::Notify;
 
-/// What T3 charges an event on top of its variable fields, so tiny events still count.
+/// What upstream charges an event on top of its variable fields, so tiny events still count.
 pub(crate) const EVENT_OVERHEAD: usize = 128;
 
 pub(crate) struct Feed<T> {

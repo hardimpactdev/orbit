@@ -1,15 +1,15 @@
 //! Production Instance Operations. A production Instance runs in release containers on an app-prod node (Orbit's
-//! ADR 0263); the node carries out each whole action and the Gateway records what it reads back.
+//! ADR 0263); the node carries out each whole action and the Hub records what it reads back.
 //!
 //! - `instance.clone`: reads the candidate's branch, commit and workspace status. The node creates the shared volume
-//!   and release folder, then the Gateway publishes the Route. Caddy answers 503 until the first deploy sets the
+//!   and release folder, then the Hub publishes the Route. Caddy answers 503 until the first deploy sets the
 //!   upstream through its admin socket.
 //! - `instance.deploy`: the capacity check (the node reads its free memory, pool space and what its release containers
-//!   really hold; the Gateway works out and reserves what the release needs, so parallel deploys on one node cannot
+//!   really hold; the Hub works out and reserves what the release needs, so parallel deploys on one node cannot
 //!   overcommit it), then the whole release (`instance.deploy`, `"flavor": "production"`), then the readback.
 //! - `instance.rollback`: the retained `old` serves again (`instance.rollback`), then the readback.
 //!
-//! The readback (`instance.release_read`) runs after every deploy and rollback, also a failed one, so the Gateway
+//! The readback (`instance.release_read`) runs after every deploy and rollback, also a failed one, so the Hub
 //! records what really serves.
 //!
 //! Each release carries the Instance's Processes, Schedules and the access its attachments need, so all of them follow

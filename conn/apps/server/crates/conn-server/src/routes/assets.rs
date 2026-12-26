@@ -164,7 +164,7 @@ async fn serve_file(
 ) -> Option<Response> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
-    // A FIFO swapped in after the checks must not hold the request open (T3: `O_NONBLOCK`).
+    // A FIFO swapped in after the checks must not hold the request open (upstream: `O_NONBLOCK`).
     #[cfg(unix)]
     options.custom_flags(NONBLOCK);
     let mut file = options.open(path).await.ok()?;
@@ -179,7 +179,7 @@ async fn serve_file(
             return Some(text(StatusCode::NOT_FOUND, "Not Found"));
         }
         // A pinned file is served only from its canonical path, checked after the open: a
-        // parent folder swapped for a link is refused, as in T3's `openMediaFile`.
+        // parent folder swapped for a link is refused, as in upstream's `openMediaFile`.
         if tokio::fs::canonicalize(path).await.ok().as_deref() != Some(path) {
             return Some(text(StatusCode::NOT_FOUND, "Not Found"));
         }

@@ -6,8 +6,8 @@
 //!
 //! 1. Static policy validation of [`AppInstallOrder`] (closed app enum, bundle ID, trusted Team ID
 //!    loaded from root-owned `app-install.toml` or self-signature fallback, strict HTTPS URL
-//!    matching `allowed_download_hosts`, `restart_if_running == false` for Commander and Orbit;
-//!    `restart_if_running == true` permitted for Station).
+//!    matching `allowed_download_hosts`, `restart_if_running == false` for Conn and Orbit;
+//!    `restart_if_running == true` permitted for Conn Server).
 //! 2. Idempotent short-circuit: when `<state_dir>/app-installs/<app>.json` matches
 //!    `(source_commit, release_version, archive_sha256)` AND live `<dest>/<app>` passes `Info.plist`
 //!    + deep `codesign` verification, return `outcome = "unchanged"` with zero HTTP requests.
@@ -24,7 +24,7 @@
 //! 6. Atomic swap into `<dest>/<app>` with 1-version local rollback under
 //!    `<state_dir>/app-install-rollback/<app>/<prev_id>/`, post-swap `codesign --verify --deep --strict`
 //!    re-verification with automatic atomic rollback on failure, optional launchd service restart
-//!    with replacement executable verification (for Station when `restart_if_running` is set),
+//!    with replacement executable verification (for Conn Server when `restart_if_running` is set),
 //!    max-1 rollback retention pruning, and running-process detection (`running_relaunch_needed`).
 //! 7. Atomic `0600` receipt persistence at `<state_dir>/app-installs/<app>.json`, unconditional
 //!    RAII staging cleanup, and sanitized [`AppInstallReceipt`] return.
@@ -52,7 +52,7 @@ use orbit_proto::macos_app_install::{
     redact_download_url,
 };
 use orbit_proto::macos_signing::{
-    COMMANDER_CEF_PLIST_KEYS, CefDistributionPlistKeys, SignedCefRuntimeBinding,
+    CONN_MAC_CEF_PLIST_KEYS, CefDistributionPlistKeys, SignedCefRuntimeBinding,
     is_valid_bundle_identifier, is_valid_source_commit,
 };
 use serde::{Deserialize, Serialize};
@@ -630,7 +630,7 @@ fn resolve_install_spec(
             ));
         }
 
-        let reload_launch_agents = if builtin == ApprovedMacApp::Station {
+        let reload_launch_agents = if builtin == ApprovedMacApp::ConnServer {
             orbit_agent::conn_guest::host::LAUNCHD_LABELS
                 .into_iter()
                 .map(|label| (label.to_owned(), true))
@@ -1749,11 +1749,11 @@ async fn execute_install(
             verifier.as_ref(),
             &post_controls,
         )?;
-        // A Commander still running only ever looks at the path it was launched from. The install
-        // stands without this: it then offers no update until Commander is quit by hand.
+        // A Conn still running only ever looks at the path it was launched from. The install
+        // stands without this: it then offers no update until Conn is quit by hand.
         if let Some((path, bundle_id)) = &retired_app_path
-            && bundle_id == app_forwarder::COMMANDER_BUNDLE_ID
-            && verifier.is_app_running(&[app_forwarder::COMMANDER_EXECUTABLE.to_owned()])
+            && bundle_id == app_forwarder::CONN_MAC_BUNDLE_ID
+            && verifier.is_app_running(&[app_forwarder::CONN_MAC_EXECUTABLE.to_owned()])
             && let Err(err) = app_forwarder::write(
                 path,
                 &post_order.source_commit,
@@ -1761,7 +1761,7 @@ async fn execute_install(
                 |staged| user_owner.map_or(Ok(()), |(uid, gid)| lchown_tree(staged, uid, gid)),
             )
         {
-            tracing::warn!(error = %err, "could not leave a forwarder for the running Commander");
+            tracing::warn!(error = %err, "could not leave a forwarder for the running Conn");
         }
 
         // Step 7: Atomically persist local install record (0600) and return sanitized receipt.
@@ -1862,7 +1862,7 @@ fn retired_apps<'a>(
 }
 
 /// Rename: returns the bundle beside the primary destination that this install replaces, when it
-/// is a real directory this Technician installed (its install record names that exact path) and it
+/// is a real directory this Orbit Agent installed (its install record names that exact path) and it
 /// still verifies as the identity approved for that name, which may carry another bundle ID than
 /// the order (`Commander.app` is `com.nckrtl.conn`, `Conn.app` is `dev.hardimpact.conn`). Such a
 /// bundle is retired atomically by [`swap_with_rollback`]. Returns its path and bundle ID.
@@ -1909,14 +1909,14 @@ fn refuse_rollback_while_conn_runs(
     live_app_path: &Path,
     verifier: &dyn BundleVerifier,
 ) -> Result<(), ActionError> {
-    if order.expected_bundle_id != app_forwarder::COMMANDER_BUNDLE_ID {
+    if order.expected_bundle_id != app_forwarder::CONN_MAC_BUNDLE_ID {
         return Ok(());
     }
-    let commander_installed = is_real_directory(live_app_path)
+    let conn_mac_installed = is_real_directory(live_app_path)
         && !app_forwarder::is_forwarder(live_app_path)
         && read_installed_record(&env.receipt_path(order.app.clone()))
             .is_some_and(|record| Path::new(&record.install_path) == live_app_path);
-    if commander_installed || !verifier.is_app_running(&[CONN_EXECUTABLE.to_owned()]) {
+    if conn_mac_installed || !verifier.is_app_running(&[CONN_EXECUTABLE.to_owned()]) {
         return Ok(());
     }
     Err(ActionError::coded(
@@ -1925,7 +1925,7 @@ fn refuse_rollback_while_conn_runs(
     ))
 }
 
-/// Removes the forwarders earlier installs left ([`app_forwarder`]) once Commander no longer runs,
+/// Removes the forwarders earlier installs left ([`app_forwarder`]) once Conn no longer runs,
 /// and the one at `live_app_path` always: this install puts the app itself there.
 fn remove_spent_forwarders(
     dest_dir: &Path,
@@ -1943,7 +1943,7 @@ fn remove_spent_forwarders(
     if forwarders.is_empty() {
         return;
     }
-    let running = verifier.is_app_running(&[app_forwarder::COMMANDER_EXECUTABLE.to_owned()]);
+    let running = verifier.is_app_running(&[app_forwarder::CONN_MAC_EXECUTABLE.to_owned()]);
     for path in forwarders {
         if path == live_app_path || !running {
             let _ = fs::remove_dir_all(&path);
@@ -2119,7 +2119,7 @@ fn verify_bundle_against_order(
                 "expected_cef_runtime is not permitted for this app",
             ));
         }
-        verify_cef_plist_binding(&plist, COMMANDER_CEF_PLIST_KEYS, expected_cef)?;
+        verify_cef_plist_binding(&plist, CONN_MAC_CEF_PLIST_KEYS, expected_cef)?;
     }
 
     // Main executable and optional app icon must exist as real regular files.
@@ -4900,9 +4900,9 @@ mod tests {
     use axum::response::IntoResponse as _;
     use axum::routing::get;
     use orbit_proto::macos_signing::{
-        ApprovedHelper, BundleIdentity, CEF_PLATFORM, CEF_VERSION, COMMANDER_CEF_PLIST_KEYS,
-        COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
-        COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+        ApprovedHelper, BundleIdentity, CEF_PLATFORM, CEF_VERSION, CONN_MAC_CEF_PLIST_KEYS,
+        CONN_MAC_FLAT_CEF_HELPERS, CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+        CONN_MAC_NESTED_CEF_HOST_HELPERS, CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
         MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
     };
 
@@ -4938,11 +4938,11 @@ mod tests {
         let cef_block = match cef {
             Some(b) => format!(
                 "  <key>{}</key>\n  <string>{}</string>\n  <key>{}</key>\n  <string>{}</string>\n  <key>{}</key>\n  <integer>{}</integer>\n",
-                COMMANDER_CEF_PLIST_KEYS.version,
+                CONN_MAC_CEF_PLIST_KEYS.version,
                 b.cef_version,
-                COMMANDER_CEF_PLIST_KEYS.archive_sha256,
+                CONN_MAC_CEF_PLIST_KEYS.archive_sha256,
                 b.archive_sha256,
-                COMMANDER_CEF_PLIST_KEYS.archive_bytes,
+                CONN_MAC_CEF_PLIST_KEYS.archive_bytes,
                 b.archive_bytes,
             ),
             None => String::new(),
@@ -4982,25 +4982,25 @@ mod tests {
         )
     }
 
-    fn build_commander_zip(
+    fn build_conn_mac_zip(
         version: &str,
         commit: &str,
         cef: Option<&SignedCefRuntimeBinding>,
         include_framework_symlink: bool,
     ) -> (Vec<u8>, String) {
-        build_commander_zip_rooted(
-            ApprovedMacApp::Commander.app_name(),
+        build_conn_mac_zip_rooted(
+            ApprovedMacApp::ConnMac.app_name(),
             version,
             commit,
             cef,
             include_framework_symlink,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         )
     }
 
     /// The approved desktop identity whose archive root is `root`; `Conn.app`'s for any other.
     fn desktop_identity(root: &str) -> BundleIdentity {
-        let identities = ApprovedMacApp::Commander.bundle().identities();
+        let identities = ApprovedMacApp::ConnMac.bundle().identities();
         *identities
             .iter()
             .find(|identity| identity.names().contains(&root))
@@ -5009,7 +5009,7 @@ mod tests {
 
     /// Builds a desktop release ZIP under top-level `root`: `Conn.app`, or a name of the retained
     /// `Commander.app` identity.
-    fn build_commander_zip_rooted(
+    fn build_conn_mac_zip_rooted(
         root: &str,
         version: &str,
         commit: &str,
@@ -5017,7 +5017,7 @@ mod tests {
         include_framework_symlink: bool,
         helpers: &[ApprovedHelper],
     ) -> (Vec<u8>, String) {
-        build_commander_zip_with_extra(
+        build_conn_mac_zip_with_extra(
             root,
             version,
             commit,
@@ -5028,9 +5028,9 @@ mod tests {
         )
     }
 
-    /// [`build_commander_zip_rooted`] plus extra bundle-relative executable `(path, bytes)`
+    /// [`build_conn_mac_zip_rooted`] plus extra bundle-relative executable `(path, bytes)`
     /// members (for empty or misplaced helper fixtures).
-    fn build_commander_zip_with_extra(
+    fn build_conn_mac_zip_with_extra(
         root: &str,
         version: &str,
         commit: &str,
@@ -5143,7 +5143,7 @@ mod tests {
         path_suffix: &str,
     ) -> AppInstallOrder {
         AppInstallOrder {
-            app: ApprovedMacApp::Commander.into(),
+            app: ApprovedMacApp::ConnMac.into(),
             source_commit: commit.into(),
             release_version: version.into(),
             download_url: format!(
@@ -5344,7 +5344,7 @@ mod tests {
             let desktop_root = target
                 .ancestors()
                 .filter_map(|path| path.file_name()?.to_str())
-                .find(|root| ApprovedMacApp::Commander.bundle().accepts_bundle_name(root));
+                .find(|root| ApprovedMacApp::ConnMac.bundle().accepts_bundle_name(root));
             let id_owned: String = if let Some(id) = custom_id {
                 id
             } else if let Some(root) = desktop_root {
@@ -5363,12 +5363,12 @@ mod tests {
             } else {
                 match name {
                     "Conn Server.app" => override_id
-                        .unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned()),
+                        .unwrap_or_else(|| ApprovedMacApp::ConnServer.bundle_id().to_owned()),
                     "Orbit.app" => {
                         override_id.unwrap_or_else(|| ApprovedMacApp::Orbit.bundle_id().to_owned())
                     }
                     _ => override_id
-                        .unwrap_or_else(|| ApprovedMacApp::Commander.bundle_id().to_owned()),
+                        .unwrap_or_else(|| ApprovedMacApp::ConnMac.bundle_id().to_owned()),
                 }
             };
             let id_owned = if self
@@ -5486,7 +5486,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
         let cef = sample_cef_binding();
-        let (zip_bytes, sha) = build_commander_zip("0.5.0", COMMIT_V1, Some(&cef), true);
+        let (zip_bytes, sha) = build_conn_mac_zip("0.5.0", COMMIT_V1, Some(&cef), true);
         let zip_len = zip_bytes.len() as u64;
         let payload = Arc::new(zip_bytes);
 
@@ -5576,7 +5576,7 @@ mod tests {
         assert_eq!(fs::read_dir(env.staging_root()).unwrap().count(), 0);
 
         // Receipt file persisted with 0600 permissions.
-        let rec_path = env.receipt_path(ApprovedMacApp::Commander);
+        let rec_path = env.receipt_path(ApprovedMacApp::ConnMac);
         assert_eq!(
             fs::metadata(&rec_path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -5602,7 +5602,7 @@ mod tests {
     async fn download_rejects_redirect_byte_cap_overrun_sha_mismatch_and_redacts_url() {
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
-        let (zip_bytes, sha) = build_commander_zip("0.5.0", COMMIT_V1, None, false);
+        let (zip_bytes, sha) = build_conn_mac_zip("0.5.0", COMMIT_V1, None, false);
         let zip_len = zip_bytes.len() as u64;
         let payload = Arc::new(zip_bytes);
 
@@ -5794,8 +5794,8 @@ mod tests {
             let err = extract_hardened_app_zip(
                 &zip_path,
                 &tmp.path().join("out"),
-                ApprovedMacApp::Commander,
-                ApprovedMacApp::Commander.bundle_id(),
+                ApprovedMacApp::ConnMac,
+                ApprovedMacApp::ConnMac.bundle_id(),
             )
             .expect_err(&format!("case {label} must be rejected"));
             assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "case {label}");
@@ -5806,8 +5806,8 @@ mod tests {
     async fn signature_failure_leaves_destination_untouched_and_cleans_staging() {
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
-        let (zip_v1, sha_v1) = build_commander_zip("0.5.0", COMMIT_V1, None, false);
-        let (zip_v2, sha_v2) = build_commander_zip("0.6.0", COMMIT_V2, None, false);
+        let (zip_v1, sha_v1) = build_conn_mac_zip("0.5.0", COMMIT_V1, None, false);
+        let (zip_v2, sha_v2) = build_conn_mac_zip("0.6.0", COMMIT_V2, None, false);
         let p1 = Arc::new(zip_v1);
         let p2 = Arc::new(zip_v2);
 
@@ -5878,9 +5878,9 @@ mod tests {
     async fn post_swap_verify_failure_rolls_back_atomically_and_rollback_prunes_to_max_one() {
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
-        let (zip_v1, sha_v1) = build_commander_zip("0.5.0", COMMIT_V1, None, false);
-        let (zip_v2, sha_v2) = build_commander_zip("0.6.0", COMMIT_V2, None, false);
-        let (zip_v3, sha_v3) = build_commander_zip("0.7.0", COMMIT_V3, None, false);
+        let (zip_v1, sha_v1) = build_conn_mac_zip("0.5.0", COMMIT_V1, None, false);
+        let (zip_v2, sha_v2) = build_conn_mac_zip("0.6.0", COMMIT_V2, None, false);
+        let (zip_v3, sha_v3) = build_conn_mac_zip("0.7.0", COMMIT_V3, None, false);
         let p1 = Arc::new(zip_v1);
         let p2 = Arc::new(zip_v2);
         let p3 = Arc::new(zip_v3);
@@ -5959,7 +5959,7 @@ mod tests {
             "v1 must be atomically restored after post-swap verify failure"
         );
         // Persisted receipt must still reflect v1.
-        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).unwrap();
+        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::ConnMac)).unwrap();
         assert_eq!(rec.source_commit, COMMIT_V1);
 
         // 3. Re-enable verification: install v2, then install v3 -> rollback dir retains AT MOST 1 copy (v2)!
@@ -5998,7 +5998,7 @@ mod tests {
         .unwrap();
         assert_eq!(out_v3.previous_commit.as_deref(), Some(COMMIT_V2));
 
-        let rollback_root = env.rollback_app_root(ApprovedMacApp::Commander);
+        let rollback_root = env.rollback_app_root(ApprovedMacApp::ConnMac);
         let rollback_slots: Vec<PathBuf> = fs::read_dir(&rollback_root)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -6023,9 +6023,9 @@ mod tests {
      {
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
-        let root = ApprovedMacApp::Commander.app_name();
+        let root = ApprovedMacApp::ConnMac.app_name();
         let mixed: Vec<ApprovedHelper> = [
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
             &[
                 ApprovedHelper::ConnCefHostHelper,
                 ApprovedHelper::ConnCefHostRenderer,
@@ -6033,20 +6033,20 @@ mod tests {
             ],
         ]
         .concat();
-        let missing_host: Vec<ApprovedHelper> = COMMANDER_NESTED_CEF_HOST_HELPERS
+        let missing_host: Vec<ApprovedHelper> = CONN_MAC_NESTED_CEF_HOST_HELPERS
             .iter()
             .copied()
             .filter(|helper| *helper != ApprovedHelper::ConnCefHost)
             .collect();
         let variants: Vec<(&str, &str, &str, &[ApprovedHelper])> = vec![
-            ("legacy-v1", "0.5.0", COMMIT_V1, COMMANDER_FLAT_CEF_HELPERS),
+            ("legacy-v1", "0.5.0", COMMIT_V1, CONN_MAC_FLAT_CEF_HELPERS),
             (
                 "nested-v2",
                 "0.6.0",
                 COMMIT_V2,
-                COMMANDER_NESTED_CEF_HOST_HELPERS,
+                CONN_MAC_NESTED_CEF_HOST_HELPERS,
             ),
-            ("legacy-v3", "0.7.0", COMMIT_V3, COMMANDER_FLAT_CEF_HELPERS),
+            ("legacy-v3", "0.7.0", COMMIT_V3, CONN_MAC_FLAT_CEF_HELPERS),
             ("mixed", "0.7.0", COMMIT_V3, &mixed),
             ("missing-host", "0.7.0", COMMIT_V3, &missing_host),
         ];
@@ -6054,7 +6054,7 @@ mod tests {
         let mut zips: HashMap<&str, (u64, String)> = HashMap::new();
         for (name, version, commit, helpers) in &variants {
             let (bytes, sha) =
-                build_commander_zip_rooted(root, version, commit, None, false, helpers);
+                build_conn_mac_zip_rooted(root, version, commit, None, false, helpers);
             zips.insert(name, (bytes.len() as u64, sha));
             let payload = Arc::new(bytes);
             router = router.route(
@@ -6161,7 +6161,7 @@ mod tests {
                 "{name}: live nested install must stay untouched"
             );
         }
-        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).unwrap();
+        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::ConnMac)).unwrap();
         assert_eq!(rec.source_commit, COMMIT_V2);
 
         server.abort();
@@ -6177,9 +6177,9 @@ mod tests {
             "Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-panel-service";
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
-        let root = ApprovedMacApp::Commander.app_name();
+        let root = ApprovedMacApp::ConnMac.app_name();
         let mixed: Vec<ApprovedHelper> = [
-            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+            CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
             &[
                 ApprovedHelper::ConnCefHostHelper,
                 ApprovedHelper::ConnCefHostRenderer,
@@ -6194,8 +6194,8 @@ mod tests {
                 .filter(|helper| *helper != ApprovedHelper::ConnPanelService)
                 .collect()
         };
-        let flat_no_panel = without_panel(COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS);
-        let nested_no_panel = without_panel(COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS);
+        let flat_no_panel = without_panel(CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS);
+        let nested_no_panel = without_panel(CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS);
         let fake_panel: &[u8] = b"panel-service-binary";
         type Variant<'a> = (
             &'a str,
@@ -6209,28 +6209,28 @@ mod tests {
                 "flat-v1",
                 "0.5.0",
                 COMMIT_V1,
-                COMMANDER_FLAT_CEF_HELPERS,
+                CONN_MAC_FLAT_CEF_HELPERS,
                 vec![],
             ),
             (
                 "flat-panel-v2",
                 "0.6.0",
                 COMMIT_V2,
-                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
                 vec![],
             ),
             (
                 "nested-panel-v3",
                 "0.7.0",
                 COMMIT_V3,
-                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
                 vec![],
             ),
             (
                 "nested-v4",
                 "0.8.0",
                 COMMIT_V4,
-                COMMANDER_NESTED_CEF_HOST_HELPERS,
+                CONN_MAC_NESTED_CEF_HOST_HELPERS,
                 vec![],
             ),
             (
@@ -6258,7 +6258,7 @@ mod tests {
                 "nested-panel-and-misplaced",
                 "0.9.0",
                 COMMIT_V5,
-                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
                 vec![(MISPLACED, fake_panel)],
             ),
             ("mixed-panel", "0.9.0", COMMIT_V5, &mixed, vec![]),
@@ -6266,7 +6266,7 @@ mod tests {
                 "flat-panel-extra",
                 "0.9.0",
                 COMMIT_V5,
-                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
                 vec![("Contents/MacOS/conn-unexpected", fake_panel)],
             ),
         ];
@@ -6274,7 +6274,7 @@ mod tests {
         let mut zips: HashMap<&str, (u64, String)> = HashMap::new();
         for (name, version, commit, helpers, extra) in &variants {
             let (bytes, sha) =
-                build_commander_zip_with_extra(root, version, commit, None, false, helpers, extra);
+                build_conn_mac_zip_with_extra(root, version, commit, None, false, helpers, extra);
             zips.insert(name, (bytes.len() as u64, sha));
             let payload = Arc::new(bytes);
             router = router.route(
@@ -6410,7 +6410,7 @@ mod tests {
                 "{name}: live install must stay untouched"
             );
         }
-        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).unwrap();
+        let rec = read_installed_record(&env.receipt_path(ApprovedMacApp::ConnMac)).unwrap();
         assert_eq!(rec.source_commit, COMMIT_V4);
 
         server.abort();
@@ -6542,9 +6542,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
         let cef = sample_cef_binding();
-        let (zip_without_cef, sha_no_cef) = build_commander_zip("0.5.0", COMMIT_V1, None, false);
+        let (zip_without_cef, sha_no_cef) = build_conn_mac_zip("0.5.0", COMMIT_V1, None, false);
         let (zip_with_cef, sha_with_cef) =
-            build_commander_zip("0.5.0", COMMIT_V1, Some(&cef), false);
+            build_conn_mac_zip("0.5.0", COMMIT_V1, Some(&cef), false);
         let p_no_cef = Arc::new(zip_without_cef);
         let p_with_cef = Arc::new(zip_with_cef);
 
@@ -6642,7 +6642,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_missing_or_mismatched_commander_icon_before_swap() {
+    async fn rejects_missing_or_mismatched_conn_mac_icon_before_swap() {
         let build_variant = |icon_key: Option<&str>,
                              icon_bytes: Option<&[u8]>|
          -> (Vec<u8>, String) {
@@ -6687,7 +6687,7 @@ mod tests {
                 zip.start_file("Conn.app/Contents/MacOS/conn", exec_opts)
                     .unwrap();
                 zip.write_all(b"#!/bin/sh\necho v1\n").unwrap();
-                for helper in COMMANDER_FLAT_CEF_HELPERS {
+                for helper in CONN_MAC_FLAT_CEF_HELPERS {
                     zip.start_file(format!("Conn.app/{}", helper.relative_path()), exec_opts)
                         .unwrap();
                     zip.write_all(b"helper").unwrap();
@@ -6849,7 +6849,7 @@ mod tests {
         server.abort();
     }
 
-    fn build_station_info_plist(
+    fn build_conn_server_info_plist(
         bundle_id: &str,
         version: &str,
         commit: &str,
@@ -6880,7 +6880,7 @@ mod tests {
         )
     }
 
-    fn build_station_zip(
+    fn build_conn_server_zip(
         bundle_id: &str,
         version: &str,
         commit: &str,
@@ -6914,7 +6914,7 @@ mod tests {
             zip.start_file("Conn Server.app/Contents/Info.plist", file_opts)
                 .unwrap();
             zip.write_all(
-                build_station_info_plist(bundle_id, version, commit, icon_plist).as_bytes(),
+                build_conn_server_info_plist(bundle_id, version, commit, icon_plist).as_bytes(),
             )
             .unwrap();
 
@@ -6949,7 +6949,7 @@ mod tests {
         (bytes, sha)
     }
 
-    fn make_station_order(
+    fn make_conn_server_order(
         version: &str,
         commit: &str,
         archive_bytes: u64,
@@ -6957,7 +6957,7 @@ mod tests {
         path_suffix: &str,
     ) -> AppInstallOrder {
         AppInstallOrder {
-            app: ApprovedMacApp::Station.into(),
+            app: ApprovedMacApp::ConnServer.into(),
             source_commit: commit.into(),
             release_version: version.into(),
             download_url: format!(
@@ -6980,9 +6980,9 @@ mod tests {
         for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
             let tmp = tempfile::tempdir().unwrap();
             let (zip, sha) =
-                build_station_zip(id, "1.0.0", COMMIT_V1, Some("AppIcon"), Some(b"icns"), None);
+                build_conn_server_zip(id, "1.0.0", COMMIT_V1, Some("AppIcon"), Some(b"icns"), None);
             let mut order =
-                make_station_order("1.0.0", COMMIT_V1, zip.len() as u64, &sha, "server.zip");
+                make_conn_server_order("1.0.0", COMMIT_V1, zip.len() as u64, &sha, "server.zip");
             order.expected_bundle_id = id.into();
             let archive = tmp.path().join("server.zip");
             fs::write(&archive, zip).unwrap();
@@ -7002,13 +7002,13 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let (zip, sha) = build_commander_zip_rooted(
+        let (zip, sha) = build_conn_mac_zip_rooted(
             "Conn.app",
             "1.0.0",
             COMMIT_V1,
             None,
             false,
-            COMMANDER_NESTED_CEF_HOST_HELPERS,
+            CONN_MAC_NESTED_CEF_HOST_HELPERS,
         );
         let mut order = make_order("1.0.0", COMMIT_V1, zip.len() as u64, &sha, None, "conn.zip");
         order.expected_bundle_id = "dev.hardimpact.conn".into();
@@ -7043,7 +7043,7 @@ mod tests {
         )
     }
 
-    async fn spawn_station_archives(
+    async fn spawn_conn_server_archives(
         specs: &[(&str, &str, &str)],
     ) -> (
         LocalHttpTestFetcher,
@@ -7053,7 +7053,7 @@ mod tests {
         let mut router = Router::new();
         let mut orders = Vec::with_capacity(specs.len());
         for &(version, commit, path) in specs {
-            let (zip, sha) = build_station_zip(
+            let (zip, sha) = build_conn_server_zip(
                 "dev.hardimpact.conn.server",
                 version,
                 commit,
@@ -7073,7 +7073,7 @@ mod tests {
                     }
                 }),
             );
-            orders.push(make_station_order(version, commit, len, &sha, path));
+            orders.push(make_conn_server_order(version, commit, len, &sha, path));
         }
         let (base_url, server) = spawn_archive_server(router).await;
         let fetcher = LocalHttpTestFetcher {
@@ -7084,23 +7084,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn station_valid_bundle_installs_short_circuits_and_upgrades_with_rollback() {
+    async fn conn_server_valid_bundle_installs_short_circuits_and_upgrades_with_rollback() {
         // Upgrade from a signed release with the earlier bundle ID, on a Mac whose installed copy still has the retired
         // helper, to a Conn Server with the current ID.
-        let (v1_zip, v1_sha) = build_station_zip(
+        let (v1_zip, v1_sha) = build_conn_server_zip(
             "com.nckrtl.conn-server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
-            Some(b"icns-station-v1"),
+            Some(b"icns-conn-server-v1"),
             None,
         );
-        let (v2_zip, v2_sha) = build_station_zip(
+        let (v2_zip, v2_sha) = build_conn_server_zip(
             "dev.hardimpact.conn.server",
             "0.8.2",
             COMMIT_V2,
             Some("AppIcon.icns"),
-            Some(b"icns-station-v2"),
+            Some(b"icns-conn-server-v2"),
             None,
         );
         let p_v1 = Arc::new(v1_zip);
@@ -7108,7 +7108,7 @@ mod tests {
 
         let router = Router::new()
             .route(
-                "/station-v1.zip",
+                "/conn-server-v1.zip",
                 get({
                     let p = Arc::clone(&p_v1);
                     move || {
@@ -7118,7 +7118,7 @@ mod tests {
                 }),
             )
             .route(
-                "/station-v2.zip",
+                "/conn-server-v2.zip",
                 get({
                     let p = Arc::clone(&p_v2);
                     move || {
@@ -7178,12 +7178,12 @@ mod tests {
 
         // Initial install of Conn Server.app v1 with restart_if_running = true kickstarts the
         // loaded running LaunchAgent onto the new bundle and clears running_relaunch_needed.
-        let mut order_v1 = make_station_order(
+        let mut order_v1 = make_conn_server_order(
             "0.8.1",
             COMMIT_V1,
             p_v1.len() as u64,
             &v1_sha,
-            "station-v1.zip",
+            "conn-server-v1.zip",
         );
         order_v1.expected_bundle_id = "com.nckrtl.conn-server".into();
         *verifier.bundle_id_override.lock().unwrap() = Some(order_v1.expected_bundle_id.clone());
@@ -7201,7 +7201,7 @@ mod tests {
         .expect("station v1 install should succeed");
         assert_eq!(answer["app"], "station");
         let receipt_v1: AppInstallReceipt = serde_json::from_value(answer).unwrap();
-        assert_eq!(receipt_v1.app, ApprovedMacApp::Station);
+        assert_eq!(receipt_v1.app, ApprovedMacApp::ConnServer);
         assert_eq!(receipt_v1.outcome, AppInstallOutcome::Installed);
         assert_eq!(receipt_v1.install_path, live_app.display().to_string());
         assert!(receipt_v1.previous_commit.is_none());
@@ -7254,12 +7254,12 @@ mod tests {
             },
         );
         *verifier.bundle_id_override.lock().unwrap() = None;
-        let order_v2 = make_station_order(
+        let order_v2 = make_conn_server_order(
             "0.8.2",
             COMMIT_V2,
             p_v2.len() as u64,
             &v2_sha,
-            "station-v2.zip",
+            "conn-server-v2.zip",
         );
         let receipt_v2: AppInstallReceipt = serde_json::from_value(
             run_with_deps(
@@ -7282,7 +7282,7 @@ mod tests {
         assert!(live_exec.contains(COMMIT_V2));
         assert!(!live_app.join("Contents/Helpers").exists());
 
-        let rollback_root = env.rollback_app_root(ApprovedMacApp::Station);
+        let rollback_root = env.rollback_app_root(ApprovedMacApp::ConnServer);
         let rollback_slots: Vec<PathBuf> = fs::read_dir(&rollback_root)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -7305,14 +7305,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn station_restart_requested_and_done_kickstarts_running_job() {
+    async fn conn_server_restart_requested_and_done_kickstarts_running_job() {
         for label in [
             "dev.hardimpact.conn.server",
             "com.nckrtl.conn-server",
             "com.t3tools.t3code.service",
         ] {
             let (fetcher, server, orders) =
-                spawn_station_archives(&[("0.8.1", COMMIT_V1, "v1.zip")]).await;
+                spawn_conn_server_archives(&[("0.8.1", COMMIT_V1, "v1.zip")]).await;
             let tmp = tempfile::tempdir().unwrap();
             let env = test_env(&tmp);
             let uid = env.primary_user_uid().unwrap();
@@ -7356,8 +7356,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn station_restart_leaves_unloaded_stopped_or_foreign_jobs_alone() {
-        let (fetcher, server, orders) = spawn_station_archives(&[
+    async fn conn_server_restart_leaves_unloaded_stopped_or_foreign_jobs_alone() {
+        let (fetcher, server, orders) = spawn_conn_server_archives(&[
             ("0.8.1", COMMIT_V1, "v1.zip"),
             ("0.8.2", COMMIT_V2, "v2.zip"),
             ("0.8.3", COMMIT_V3, "v3.zip"),
@@ -7440,8 +7440,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn station_restart_fails_without_pruning_rollback_when_replacement_never_comes_up() {
-        let (fetcher, server, orders) = spawn_station_archives(&[
+    async fn conn_server_restart_fails_without_pruning_rollback_when_replacement_never_comes_up() {
+        let (fetcher, server, orders) = spawn_conn_server_archives(&[
             ("0.8.1", COMMIT_V1, "v1.zip"),
             ("0.8.2", COMMIT_V2, "v2.zip"),
             ("0.8.3", COMMIT_V3, "v3.zip"),
@@ -7467,7 +7467,7 @@ mod tests {
             .await
             .expect("seed install");
         }
-        let rollback_root = env.rollback_app_root(ApprovedMacApp::Station);
+        let rollback_root = env.rollback_app_root(ApprovedMacApp::ConnServer);
         assert_eq!(fs::read_dir(&rollback_root).unwrap().count(), 1);
 
         // Upgrade to v3 while running, but replacement never comes up (`not running`).
@@ -7506,7 +7506,7 @@ mod tests {
             2,
             "older rollback copy must not be pruned when restart handover fails"
         );
-        let persisted = read_installed_record(&env.receipt_path(ApprovedMacApp::Station))
+        let persisted = read_installed_record(&env.receipt_path(ApprovedMacApp::ConnServer))
             .expect("v2 receipt remains");
         assert_eq!(persisted.source_commit, COMMIT_V2);
 
@@ -7546,8 +7546,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn station_rejects_missing_icon_wrong_bundle_id_extra_helper_and_cef_runtime() {
-        let (missing_icns, sha_missing_icns) = build_station_zip(
+    async fn conn_server_rejects_missing_icon_wrong_bundle_id_extra_helper_and_cef_runtime() {
+        let (missing_icns, sha_missing_icns) = build_conn_server_zip(
             "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
@@ -7555,7 +7555,7 @@ mod tests {
             None,
             None,
         );
-        let (empty_icns, sha_empty_icns) = build_station_zip(
+        let (empty_icns, sha_empty_icns) = build_conn_server_zip(
             "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
@@ -7563,36 +7563,36 @@ mod tests {
             Some(b""),
             None,
         );
-        let (wrong_icon_key, sha_wrong_icon_key) = build_station_zip(
+        let (wrong_icon_key, sha_wrong_icon_key) = build_conn_server_zip(
             "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
             Some("Conn"),
-            Some(b"icns-station"),
+            Some(b"icns-conn-server"),
             None,
         );
-        let (wrong_bundle_plist, sha_wrong_bundle_plist) = build_station_zip(
+        let (wrong_bundle_plist, sha_wrong_bundle_plist) = build_conn_server_zip(
             "dev.hardimpact.conn",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
-            Some(b"icns-station"),
+            Some(b"icns-conn-server"),
             None,
         );
-        let (extra_helper_zip, sha_extra_helper) = build_station_zip(
+        let (extra_helper_zip, sha_extra_helper) = build_conn_server_zip(
             "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
-            Some(b"icns-station"),
+            Some(b"icns-conn-server"),
             Some("conn-cef-helper"),
         );
-        let (valid_zip, sha_valid) = build_station_zip(
+        let (valid_zip, sha_valid) = build_conn_server_zip(
             "dev.hardimpact.conn.server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
-            Some(b"icns-station"),
+            Some(b"icns-conn-server"),
             None,
         );
 
@@ -7677,7 +7677,7 @@ mod tests {
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
 
         // 1. Unexpected expected_cef_runtime rejected BEFORE any network or disk access.
-        let mut cef_order = make_station_order(
+        let mut cef_order = make_conn_server_order(
             "0.8.1",
             COMMIT_V1,
             p_valid.len() as u64,
@@ -7693,7 +7693,7 @@ mod tests {
             &RunControls::default(),
         )
         .await
-        .expect_err("Station order with expected_cef_runtime must fail validation");
+        .expect_err("Conn Server order with expected_cef_runtime must fail validation");
         assert_eq!(err.code(), error_code::VALIDATION_FAILED);
         assert_eq!(requests.load(Ordering::SeqCst), 0);
 
@@ -7735,7 +7735,7 @@ mod tests {
                 error_code::VERIFY_FAILED,
             ),
         ] {
-            let order = make_station_order("0.8.1", COMMIT_V1, len, &sha, file);
+            let order = make_conn_server_order("0.8.1", COMMIT_V1, len, &sha, file);
             let err = run_with_deps(
                 &env,
                 &fetcher,
@@ -7751,7 +7751,7 @@ mod tests {
 
         // 3. Wrong signed CodeDirectory Identifier rejected even when Info.plist matches.
         *verifier.bundle_id_override.lock().unwrap() = Some("dev.hardimpact.conn".to_owned());
-        let order = make_station_order(
+        let order = make_conn_server_order(
             "0.8.1",
             COMMIT_V1,
             p_valid.len() as u64,
@@ -8146,7 +8146,7 @@ mod tests {
         let legacy_app = env.system_applications_dir.join(name);
         seed_bundle_at(&legacy_app, name, commit);
         let record = InstalledAppRecord {
-            app: ApprovedMacApp::Commander.into(),
+            app: ApprovedMacApp::ConnMac.into(),
             remote_control_team: None,
             source_commit: commit.into(),
             release_version: "0.4.0".into(),
@@ -8156,7 +8156,7 @@ mod tests {
             installed_at: Utc::now(),
         };
         orbit_atomic_file::publish_file(
-            &env.receipt_path(ApprovedMacApp::Commander),
+            &env.receipt_path(ApprovedMacApp::ConnMac),
             &serde_json::to_vec_pretty(&record).unwrap(),
             0o600,
         )
@@ -8164,23 +8164,23 @@ mod tests {
         legacy_app
     }
 
-    /// Materializes a Commander bundle (from a `root`-rooted release ZIP) at `dest`.
+    /// Materializes a Conn bundle (from a `root`-rooted release ZIP) at `dest`.
     fn seed_bundle_at(dest: &Path, root: &str, commit: &str) {
         let scratch = tempfile::tempdir().unwrap();
-        let (zip, _) = build_commander_zip_rooted(
+        let (zip, _) = build_conn_mac_zip_rooted(
             root,
             "0.4.0",
             commit,
             None,
             false,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         );
         let archive = scratch.path().join("seed.zip");
         fs::write(&archive, zip).unwrap();
         let staged = extract_hardened_app_zip(
             &archive,
             &scratch.path().join("x"),
-            ApprovedMacApp::Commander,
+            ApprovedMacApp::ConnMac,
             desktop_identity(root).bundle_id(),
         )
         .unwrap();
@@ -8193,7 +8193,7 @@ mod tests {
     }
 
     fn rollback_slots(env: &InstallEnv) -> Vec<PathBuf> {
-        fs::read_dir(env.rollback_app_root(ApprovedMacApp::Commander))
+        fs::read_dir(env.rollback_app_root(ApprovedMacApp::ConnMac))
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect()
@@ -8209,30 +8209,30 @@ mod tests {
     }
 
     fn read_record(env: &InstallEnv) -> InstalledAppRecord {
-        read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).expect("record")
+        read_installed_record(&env.receipt_path(ApprovedMacApp::ConnMac)).expect("record")
     }
 
     /// An order for the retained identity (a Hub rolled back past the rename) installs (a) its
     /// `Commander.app` payload and (b) the older `Conn GPUI.app` alias at `Commander.app`; roots of
     /// another identity are refused.
     #[tokio::test]
-    async fn retained_commander_identity_installs_both_its_payload_names_at_commander_app() {
+    async fn retained_conn_mac_identity_installs_both_its_payload_names_at_conn_mac_app() {
         let cef = sample_cef_binding();
-        let (new_zip, new_sha) = build_commander_zip_rooted(
+        let (new_zip, new_sha) = build_conn_mac_zip_rooted(
             "Commander.app",
             "0.5.0",
             COMMIT_V1,
             Some(&cef),
             true,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         );
-        let (legacy_zip, legacy_sha) = build_commander_zip_rooted(
+        let (legacy_zip, legacy_sha) = build_conn_mac_zip_rooted(
             OLDEST_APP,
             "0.5.1",
             COMMIT_V2,
             Some(&cef),
             true,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         );
         let new_len = new_zip.len() as u64;
         let legacy_len = legacy_zip.len() as u64;
@@ -8302,33 +8302,33 @@ mod tests {
             "Conn Server.app",
         ] {
             let scratch = tempfile::tempdir().unwrap();
-            let (zip, _) = build_commander_zip_rooted(
+            let (zip, _) = build_conn_mac_zip_rooted(
                 bad_root,
                 "0.5.0",
                 COMMIT_V1,
                 None,
                 false,
-                COMMANDER_FLAT_CEF_HELPERS,
+                CONN_MAC_FLAT_CEF_HELPERS,
             );
             let archive = scratch.path().join("a.zip");
             fs::write(&archive, zip).unwrap();
             let err = extract_hardened_app_zip(
                 &archive,
                 &scratch.path().join("x"),
-                ApprovedMacApp::Commander,
+                ApprovedMacApp::ConnMac,
                 "com.nckrtl.conn",
             )
             .expect_err(bad_root);
             assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "{bad_root}");
         }
         let scratch = tempfile::tempdir().unwrap();
-        let (mut mixed, _) = build_commander_zip_rooted(
+        let (mut mixed, _) = build_conn_mac_zip_rooted(
             OLDEST_APP,
             "0.5.0",
             COMMIT_V1,
             None,
             false,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         );
         {
             let mut writer = ZipWriter::new_append(Cursor::new(&mut mixed)).unwrap();
@@ -8346,7 +8346,7 @@ mod tests {
         let err = extract_hardened_app_zip(
             &archive,
             &scratch.path().join("x"),
-            ApprovedMacApp::Commander,
+            ApprovedMacApp::ConnMac,
             "com.nckrtl.conn",
         )
         .expect_err("mixed roots");
@@ -8357,15 +8357,15 @@ mod tests {
     /// `/Applications/Conn.app` (`dev.hardimpact.conn`): one bundle remains, the record moves, the
     /// old bundle becomes the rollback copy, and a post-swap failure restores it untouched.
     #[tokio::test]
-    async fn upgrades_verified_managed_commander_app_to_conn_app_with_rollback() {
+    async fn upgrades_verified_managed_conn_mac_app_to_conn_app_with_rollback() {
         let cef = sample_cef_binding();
-        let (zip, sha) = build_commander_zip_rooted(
+        let (zip, sha) = build_conn_mac_zip_rooted(
             "Conn.app",
             "0.5.0",
             COMMIT_V2,
             Some(&cef),
             false,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         );
         let zip_len = zip.len() as u64;
         let (fetcher, _requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
@@ -8462,15 +8462,15 @@ mod tests {
     /// desktop apps never stay installed side by side. While Conn runs, before the order or from
     /// some moment during its download, nothing changes; once it quit the same order installs.
     #[tokio::test]
-    async fn rolling_back_to_commander_app_waits_for_conn_to_quit_then_retires_it() {
+    async fn rolling_back_to_conn_mac_app_waits_for_conn_to_quit_then_retires_it() {
         let cef = sample_cef_binding();
-        let (zip, sha) = build_commander_zip_rooted(
+        let (zip, sha) = build_conn_mac_zip_rooted(
             LEGACY_APP,
             "0.5.0",
             COMMIT_V1,
             Some(&cef),
             false,
-            COMMANDER_NESTED_CEF_HOST_HELPERS,
+            CONN_MAC_NESTED_CEF_HOST_HELPERS,
         );
         let zip_len = zip.len() as u64;
         let (fetcher, requests, server) = serve_release_zips(vec![("/v1.zip", zip)]).await;
@@ -8488,7 +8488,7 @@ mod tests {
             assert!(main_exec_text(&conn_app).contains(COMMIT_V2), "{case}");
             assert!(!live_app.exists(), "{case}: Commander.app cannot be opened");
             assert_eq!(read_record(&env).install_path, conn_app.to_str().unwrap());
-            let slots = env.rollback_app_root(ApprovedMacApp::Commander);
+            let slots = env.rollback_app_root(ApprovedMacApp::ConnMac);
             assert!(!slots.exists(), "{case}: nothing was retired");
             assert!(hidden_siblings(&env.system_applications_dir).is_empty());
         };
@@ -8520,7 +8520,7 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert!(main_exec_text(&slots[0].join("Conn.app")).contains(COMMIT_V2));
 
-        // Commander is the installed app again: a process named `conn` no longer matters to it.
+        // Conn is the installed app again: a process named `conn` no longer matters to it.
         verifier.running.store(true, Ordering::SeqCst);
         run_with_deps(&env, &fetcher, verifier, &params, &controls)
             .await
@@ -8528,18 +8528,18 @@ mod tests {
         server.abort();
     }
 
-    /// Without a secured rollback copy Commander is never retired, whichever way securing it fails;
+    /// Without a secured rollback copy Conn is never retired, whichever way securing it fails;
     /// and with the rollback directory on another volume it is copied there.
     #[tokio::test]
-    async fn commander_is_retired_only_once_its_rollback_copy_is_secured() {
+    async fn conn_mac_is_retired_only_once_its_rollback_copy_is_secured() {
         let cef = sample_cef_binding();
-        let (zip, sha) = build_commander_zip_rooted(
+        let (zip, sha) = build_conn_mac_zip_rooted(
             "Conn.app",
             "0.5.0",
             COMMIT_V2,
             Some(&cef),
             false,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         );
         let zip_len = zip.len() as u64;
         let (fetcher, _requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
@@ -8551,14 +8551,14 @@ mod tests {
         for case in ["no slot", "copy fails", "verify fails"] {
             let tmp = tempfile::tempdir().unwrap();
             let mut env = test_env(&tmp);
-            let commander = seed_managed_legacy_install(&env, COMMIT_V1);
+            let conn_mac = seed_managed_legacy_install(&env, COMMIT_V1);
             let conn = env.system_applications_dir.join("Conn.app");
             let verifier = Arc::new(FakeVerifier::new(conn.clone()));
-            let rollback_root = env.rollback_app_root(ApprovedMacApp::Commander);
+            let rollback_root = env.rollback_app_root(ApprovedMacApp::ConnMac);
             fs::create_dir_all(&rollback_root).unwrap();
             let locked = match case {
                 "no slot" => Some(rollback_root.clone()),
-                "copy fails" => Some(commander.join("Contents/Resources")),
+                "copy fails" => Some(conn_mac.join("Contents/Resources")),
                 _ => None,
             };
             env.rollback_on_other_mount = case != "no slot";
@@ -8581,12 +8581,12 @@ mod tests {
                 error_code::SWAP_FAILED
             };
             assert_eq!(err.code(), code, "{case}: {err:?}");
-            assert!(main_exec_text(&commander).contains(COMMIT_V1), "{case}");
-            assert!(commander.join("Contents/Resources/Conn.icns").is_file());
+            assert!(main_exec_text(&conn_mac).contains(COMMIT_V1), "{case}");
+            assert!(conn_mac.join("Contents/Resources/Conn.icns").is_file());
             assert!(!conn.exists(), "{case}: the new app is withdrawn");
             assert_eq!(
                 read_record(&env).install_path,
-                commander.to_str().unwrap(),
+                conn_mac.to_str().unwrap(),
                 "{case}"
             );
             assert!(rollback_slots(&env).is_empty(), "{case}");
@@ -8596,14 +8596,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut env = test_env(&tmp);
         env.rollback_on_other_mount = true;
-        let commander = seed_managed_legacy_install(&env, COMMIT_V1);
+        let conn_mac = seed_managed_legacy_install(&env, COMMIT_V1);
         let conn = env.system_applications_dir.join("Conn.app");
         let verifier = Arc::new(FakeVerifier::new(conn.clone()));
         run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
             .await
             .expect("installs across volumes");
         assert!(main_exec_text(&conn).contains(COMMIT_V2));
-        assert!(!commander.exists());
+        assert!(!conn_mac.exists());
         let slots = rollback_slots(&env);
         assert_eq!(slots.len(), 1);
         assert!(main_exec_text(&slots[0].join(LEGACY_APP)).contains(COMMIT_V1));
@@ -8614,18 +8614,18 @@ mod tests {
     /// The same upgrade with the state directory on a volume of its own, named by
     /// `ORBIT_TEST_ROLLBACK_VOLUME`: `rename(2)` really refuses to cross it.
     #[tokio::test]
-    async fn retires_commander_across_a_real_volume() {
+    async fn retires_conn_mac_across_a_real_volume() {
         let Some(volume) = std::env::var_os("ORBIT_TEST_ROLLBACK_VOLUME") else {
             return;
         };
         let cef = sample_cef_binding();
-        let (zip, sha) = build_commander_zip_rooted(
+        let (zip, sha) = build_conn_mac_zip_rooted(
             "Conn.app",
             "0.5.0",
             COMMIT_V2,
             Some(&cef),
             false,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         );
         let zip_len = zip.len() as u64;
         let (fetcher, _requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
@@ -8639,7 +8639,7 @@ mod tests {
             fs::metadata(&env.state_dir).unwrap().dev(),
             fs::metadata(&env.system_applications_dir).unwrap().dev()
         );
-        let commander = seed_managed_legacy_install(&env, COMMIT_V1);
+        let conn_mac = seed_managed_legacy_install(&env, COMMIT_V1);
         let conn = env.system_applications_dir.join("Conn.app");
         run_with_deps(
             &env,
@@ -8650,26 +8650,26 @@ mod tests {
         )
         .await
         .expect("installs across volumes");
-        assert!(!commander.exists() && main_exec_text(&conn).contains(COMMIT_V2));
+        assert!(!conn_mac.exists() && main_exec_text(&conn).contains(COMMIT_V2));
         let slots = rollback_slots(&env);
         assert_eq!(slots.len(), 1);
         assert!(main_exec_text(&slots[0].join(LEGACY_APP)).contains(COMMIT_V1));
         server.abort();
     }
 
-    /// A running Commander gets a forwarder at the path it watches. The next install drops it once
-    /// Commander is gone, and a rollback puts the real app back over it.
+    /// A running Conn gets a forwarder at the path it watches. The next install drops it once
+    /// Conn is gone, and a rollback puts the real app back over it.
     #[tokio::test]
-    async fn a_running_commander_gets_a_forwarder_until_it_is_gone() {
+    async fn a_running_conn_mac_gets_a_forwarder_until_it_is_gone() {
         let cef = sample_cef_binding();
         let zip = |root: &str, version: &str, commit: &str| {
-            build_commander_zip_rooted(
+            build_conn_mac_zip_rooted(
                 root,
                 version,
                 commit,
                 Some(&cef),
                 false,
-                COMMANDER_FLAT_CEF_HELPERS,
+                CONN_MAC_FLAT_CEF_HELPERS,
             )
         };
         let (v2, v2_sha) = zip("Conn.app", "0.5.0", COMMIT_V2);
@@ -8688,10 +8688,10 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
-        let commander = seed_managed_legacy_install(&env, COMMIT_V1);
+        let conn_mac = seed_managed_legacy_install(&env, COMMIT_V1);
         let conn = env.system_applications_dir.join("Conn.app");
         let verifier = Arc::new(FakeVerifier::new(conn.clone()));
-        *verifier.running_only.lock().unwrap() = Some(app_forwarder::COMMANDER_EXECUTABLE);
+        *verifier.running_only.lock().unwrap() = Some(app_forwarder::CONN_MAC_EXECUTABLE);
         let install = async |order: &AppInstallOrder, running: bool| {
             verifier.running.store(running, Ordering::SeqCst);
             run_with_deps(
@@ -8704,39 +8704,39 @@ mod tests {
             .await
             .unwrap_or_else(|err| panic!("{}: {err:?}", order.release_version));
         };
-        let forwarded = || app_forwarder::is_forwarder(&commander);
-        let commit = || fs::read_to_string(commander.join("Contents/Info.plist")).unwrap();
+        let forwarded = || app_forwarder::is_forwarder(&conn_mac);
+        let commit = || fs::read_to_string(conn_mac.join("Contents/Info.plist")).unwrap();
 
         install(&to_v2, true).await;
         assert!(forwarded() && commit().contains(COMMIT_V2));
         assert!(main_exec_text(&rollback_slots(&env)[0].join(LEGACY_APP)).contains(COMMIT_V1));
         install(&to_v3, true).await;
-        assert!(forwarded(), "Commander still runs");
+        assert!(forwarded(), "Conn still runs");
         install(&back, true).await;
-        assert!(!forwarded() && main_exec_text(&commander).contains(COMMIT_V1));
+        assert!(!forwarded() && main_exec_text(&conn_mac).contains(COMMIT_V1));
         assert!(!conn.exists());
 
         install(&to_v2, true).await;
         assert!(forwarded());
         install(&to_v3, false).await;
-        assert!(!commander.exists(), "nothing left to forward");
+        assert!(!conn_mac.exists(), "nothing left to forward");
         install(&back, false).await;
         install(&to_v2, false).await;
-        assert!(!commander.exists(), "no forwarder without a Commander");
+        assert!(!conn_mac.exists(), "no forwarder without a Conn");
         server.abort();
     }
 
     /// Unrelated apps are never overwritten or deleted at either path.
     #[tokio::test]
-    async fn refuses_to_replace_or_delete_unrelated_apps_at_conn_or_commander_path() {
+    async fn refuses_to_replace_or_delete_unrelated_apps_at_conn_or_conn_mac_path() {
         let cef = sample_cef_binding();
-        let (zip, sha) = build_commander_zip_rooted(
+        let (zip, sha) = build_conn_mac_zip_rooted(
             "Conn.app",
             "0.5.0",
             COMMIT_V2,
             Some(&cef),
             false,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         );
         let zip_len = zip.len() as u64;
         let (fetcher, requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;

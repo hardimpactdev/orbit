@@ -1,4 +1,4 @@
-//! Adapts the Gateway's typed services for extensions.
+//! Adapts the Hub's typed services for extensions.
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -26,12 +26,12 @@ use crate::{
     realtime,
 };
 
-pub struct GatewayHost<S> {
+pub struct HubHost<S> {
     state: Arc<AppState>,
     resources: S,
 }
 
-impl<S> GatewayHost<S> {
+impl<S> HubHost<S> {
     async fn instance_facts(
         &self,
         ids: &[i64],
@@ -359,7 +359,7 @@ pub fn outside_transaction() -> HostResult<()> {
     Ok(())
 }
 
-/// Typed resources supplied by the Gateway's composition layer.
+/// Typed resources supplied by the Hub's composition layer.
 pub trait Resources: Send + Sync + 'static {
     fn github_api(&self) -> Option<orbit_github_api::GitHubApi> {
         None
@@ -400,7 +400,7 @@ pub trait Resources: Send + Sync + 'static {
         descendant: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<bool>>>;
 
-    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
+    fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
 
     fn github_runner_registration<'a>(
         &'a self,
@@ -489,11 +489,11 @@ pub trait Resources: Send + Sync + 'static {
 }
 
 /// Extension transactions through [`db::transaction`], so the lock map and [`outside_transaction`] see them. The
-/// Gateway binds it as `dyn Transactions` for `orbit_extension::transaction`, offline commands included.
+/// Hub binds it as `dyn Transactions` for `orbit_extension::transaction`, offline commands included.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GatewayTransactions;
+pub struct HubTransactions;
 
-impl Transactions for GatewayTransactions {
+impl Transactions for HubTransactions {
     fn transaction<'a>(
         &'a self,
         work: BoxFuture<'a, laravel::Result<()>>,
@@ -502,16 +502,16 @@ impl Transactions for GatewayTransactions {
     }
 }
 
-impl<S: Resources> Transactions for GatewayHost<S> {
+impl<S: Resources> Transactions for HubHost<S> {
     fn transaction<'a>(
         &'a self,
         work: BoxFuture<'a, laravel::Result<()>>,
     ) -> BoxFuture<'a, laravel::Result<()>> {
-        GatewayTransactions.transaction(work)
+        HubTransactions.transaction(work)
     }
 }
 
-impl<S: Resources> Host for GatewayHost<S> {
+impl<S: Resources> Host for HubHost<S> {
     fn database(&self) -> HostResult<Connection> {
         laravel::db::default_connection().map_err(db_error)
     }
@@ -577,8 +577,8 @@ impl<S: Resources> Host for GatewayHost<S> {
             .commit_is_ancestor(project, ancestor, descendant)
     }
 
-    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
-        self.resources.gateway_release_projects()
+    fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        self.resources.hub_release_projects()
     }
 
     fn recent_settled_deployments(
@@ -630,13 +630,13 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
-    fn gateway_access<'a>(
+    fn hub_access<'a>(
         &'a self,
         caller: &'a orbit_extension::Caller,
     ) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async move {
             match caller.node() {
-                Some(node) => crate::access::has_gateway_authority(&self.state, node)
+                Some(node) => crate::access::has_hub_authority(&self.state, node)
                     .await
                     .map_err(db_error),
                 None => Ok(false),
@@ -1478,11 +1478,11 @@ impl<S: Resources> Host for GatewayHost<S> {
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
         Box::pin(async move {
             outside_transaction()?;
-            let node = crate::access::gateway_node(&self.state)
+            let node = crate::access::hub_node(&self.state)
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {
-                    Refusal::conflict("hub.not_adopted", "The Gateway has no serving node.")
+                    Refusal::conflict("hub.not_adopted", "The Hub has no serving node.")
                 })?;
             let op = crate::operations::record(&node, kind, input)
                 .await
@@ -1502,11 +1502,11 @@ impl<S: Resources> Host for GatewayHost<S> {
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
         Box::pin(async move {
             outside_transaction()?;
-            let node = crate::access::gateway_node(&self.state)
+            let node = crate::access::hub_node(&self.state)
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {
-                    Refusal::conflict("hub.not_adopted", "The Gateway has no serving node.")
+                    Refusal::conflict("hub.not_adopted", "The Hub has no serving node.")
                 })?;
             let op = crate::operations::record(&node, kind, input)
                 .await
@@ -1547,11 +1547,11 @@ impl<S: Resources> Host for GatewayHost<S> {
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             outside_transaction()?;
-            let node = crate::access::gateway_node(&self.state)
+            let node = crate::access::hub_node(&self.state)
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {
-                    Refusal::conflict("hub.not_adopted", "The Gateway has no serving node.")
+                    Refusal::conflict("hub.not_adopted", "The Hub has no serving node.")
                 })?;
             let op = crate::operations::record(&node, kind, input)
                 .await
@@ -1571,11 +1571,11 @@ impl<S: Resources> Host for GatewayHost<S> {
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             outside_transaction()?;
-            let node = crate::access::gateway_node(&self.state)
+            let node = crate::access::hub_node(&self.state)
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {
-                    Refusal::conflict("hub.not_adopted", "The Gateway has no serving node.")
+                    Refusal::conflict("hub.not_adopted", "The Hub has no serving node.")
                 })?;
             // One transaction records the Operation, a keyed request's Idempotency-Key receipt and the work `admit`
             // writes for it; the job is dispatched only after that commit. When `admit` refuses, all of it rolls back:
@@ -1617,15 +1617,9 @@ impl<S: Resources> Host for GatewayHost<S> {
             let started = chrono::Utc::now();
             api::transaction(async || {
                 if commit.await? {
-                    let node =
-                        crate::access::gateway_node(&self.state)
-                            .await?
-                            .ok_or_else(|| {
-                                Refusal::conflict(
-                                    "hub.not_adopted",
-                                    "The Gateway has no serving node.",
-                                )
-                            })?;
+                    let node = crate::access::hub_node(&self.state).await?.ok_or_else(|| {
+                        Refusal::conflict("hub.not_adopted", "The Hub has no serving node.")
+                    })?;
                     db::insert_operation(&db::Operation {
                         id: Uuid::new_v4(),
                         node,

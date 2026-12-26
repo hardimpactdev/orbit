@@ -1,9 +1,9 @@
-//! Remote and clone URL text, as the T3 server reads it: `packages/shared/src/cloneUrl.ts`,
+//! Remote and clone URL text, as the upstream server reads it: `packages/shared/src/cloneUrl.ts`,
 //! `parseGitRemoteRepository` and `normalizeGitRemoteUrl` (`packages/shared/src/git.ts`), the
 //! registry's `repositoryKeyFromRemote`, and the redaction helpers of
 //! `SourceControlRepositoryService.ts`.
 //!
-//! The T3 code uses regular expressions and the WHATWG URL parser. Each function here says
+//! The upstream code uses regular expressions and the WHATWG URL parser. Each function here says
 //! which pattern it follows; none needs a regex engine.
 
 use conn_support::url::encode_uri_component;

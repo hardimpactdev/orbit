@@ -51,7 +51,7 @@ pub(super) async fn enable(
     host: &dyn Host,
     db: &Connection,
     placement: Stack,
-    gateway: SocketAddr,
+    hub: SocketAddr,
 ) -> HostResult<()> {
     if store::stack(db).await?.is_none() {
         store::place(db, &placement).await?;
@@ -76,7 +76,7 @@ pub(super) async fn enable(
             }
             settled(host, host.process_destroy(process.id).await?).await?;
         }
-        let process = workload.spec(&placement, gateway, host.name_prefix());
+        let process = workload.spec(&placement, hub, host.name_prefix());
         settled(host, host.process_create(process).await?).await?;
         if matches!(workload, Workload::Grafana) && placement.readiness == Readiness::ReplaceGrafana
         {

@@ -20,7 +20,7 @@ use conn_contract::{
 use conn_state::thread_details::{ThreadFolder, thread_root};
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::chat::markdown::FileLink;
 
 /// The selected thread's folder binding, as a link click reads it.
@@ -92,7 +92,7 @@ enum FileCheck {
     Missing,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Opens a chat file link in the Files panel once the thread's server finds the file.
     pub(crate) fn open_chat_file(&mut self, link: FileLink, cx: &mut Context<'_, Self>) {
         let FileLink {

@@ -88,7 +88,7 @@ Each pair runs in its own fresh temporary `HOME`, `--state-dir`, git repository,
 - **Required-field MCP elicitation form support remains unclaimed.** Only field-less consent elicitation (`requestedSchema: { type: "object", properties: {} }`) is supported as an approval card and exercised here; Conn Server cancels forms with required arbitrary fields.
 - Covers `CONN_CLAUDE_STATUS_PROBE=on` only for the model list in `--model` mode. Does not cover blocking Stop hooks, late background notifications, model ledger restoration around CLI 2.1.280, `sdk-host` non-query helpers (`forkSession`, `getSessionMessages`, `getSubagentMessages`, `resolveSettings`) or SIGKILL teardown.
 
-## Native replay and optional T3 checks
+## Native replay and optional upstream checks
 
 From `conn/apps/server/` run the native replay first.
 

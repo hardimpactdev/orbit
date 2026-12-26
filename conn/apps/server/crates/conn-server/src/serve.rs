@@ -181,7 +181,7 @@ pub async fn serve_with_instances(
             crate::model_manifest::FILE_NAME
         );
     }
-    // Agent scopes (T3's `AgentScope`): on Linux with a systemd user manager, every provider
+    // Agent scopes (upstream's `AgentScope`): on Linux with a systemd user manager, every provider
     // CLI runs in its own scope under a memory-limited slice, so an agent's OOM kill stops
     // the agent, not this server. Before recovery: agents a killed server left in this state
     // folder's slice stop first. An inert copy starts no agents and stops none.
@@ -532,7 +532,7 @@ pub async fn serve_with_instances(
     );
     println!("methods: {}", state.table.coverage());
     println!("providers: {provider_names}");
-    // Probes spawn provider CLIs; T3 starts them once the server is ready, too.
+    // Probes spawn provider CLIs; upstream starts them once the server is ready, too.
     // An inert copy starts none of these: each can start a turn or act on another host.
     if !inert {
         crate::methods::provider::start_status_refresh(&state.deps);
@@ -540,10 +540,10 @@ pub async fn serve_with_instances(
         if let Some(mcp) = &state.deps.mcp {
             mcp.start_remote_tasks();
         }
-        // Pull request watches: a sweep every two minutes, as T3's `PullRequestWatchReactor`.
+        // Pull request watches: a sweep every two minutes, as upstream's `PullRequestWatchReactor`.
         crate::methods::pull_requests::start_watches(&state.deps);
     }
-    // Worktree cleanup: at start, hourly, and on rule changes and deletions, as T3's
+    // Worktree cleanup: at start, hourly, and on rule changes and deletions, as upstream's
     // `StorageCleanup`.
     let worktree_cleanup = worktree_cleanup.map(|cleanup| cleanup.start());
     // The server issues no pairing code at start and prints no pairing URL. Orbit (the Hub)
@@ -803,7 +803,7 @@ async fn stop_in_order(parts: StopParts<'_>) {
     if let Some(preview) = features.and_then(|f| f.preview.as_ref()) {
         preview.shutdown().await;
     }
-    // Device hubs and agent daemons stop, here and on SSH hosts, as T3's finalizers do;
+    // Device hubs and agent daemons stop, here and on SSH hosts, as upstream's finalizers do;
     // bounded, so an unreachable host cannot hold the stop.
     if let Some(devices) = features.and_then(|f| f.devices.as_ref()) {
         let _ = tokio::time::timeout(Duration::from_secs(10), devices.stop_all()).await;
@@ -949,7 +949,7 @@ mod stored_grok_settings_tests {
         )
         .expect("settings");
         let settings = stored_grok_settings(&dir);
-        // T3's legacy map turns Grok on too, before the settings store migrates the file.
+        // Upstream's legacy map turns Grok on too, before the settings store migrates the file.
         std::fs::write(
             dir.join("settings.json"),
             r#"{"providers":{"grok":{"enabled":true,"binaryPath":"/opt/legacy-grok"}}}"#,

@@ -122,7 +122,7 @@ pub(crate) async fn run_ssh(
     args.extend(remote.iter().cloned());
     let timeout = timeout_ms.unwrap_or(DEFAULT_SSH_TIMEOUT_MS);
     let mut run = Run::new("ssh", args).timeout(Duration::from_millis(timeout));
-    // T3 always opens stdin for ssh; empty when it sends nothing.
+    // Upstream always opens stdin for ssh; empty when it sends nothing.
     run.stdin = Some(stdin.unwrap_or_default());
     let out = run.output().await;
     if out.timed_out {
@@ -937,7 +937,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quotes_like_t3() {
+    fn quotes_like_upstream() {
         assert_eq!(quote("a'b"), "'a'\"'\"'b'", "quote");
     }
 

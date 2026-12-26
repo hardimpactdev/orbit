@@ -7,7 +7,7 @@
 //! - recognize both `Connection::auth_rejected()` / `AUTH_REJECTED_MESSAGE` and legacy
 //!   `401`/`auth`/`unauthorized` error strings;
 //! - evict the stale bearer from `orbit-sessions.json`;
-//! - automatically re-pair through Orbit Gateway (primary immediately via held session, linked via
+//! - automatically re-pair through Orbit Hub (primary immediately via held session, linked via
 //!   planner + `pair_linked`); and
 //! - avoid hot-looping when a freshly-paired bearer is also rejected (primary stops after one
 //!   automatic re-pair; linked records exponential `PairFailure` backoff).
@@ -20,9 +20,9 @@ use conn_client::{
     AUTH_REJECTED_MESSAGE, ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig,
     StartOptions,
 };
-use conn_desktop::orbit::gateway::{BoxFuture, GatewayMethod};
+use conn_desktop::orbit::hub::{BoxFuture, HubMethod};
 use conn_desktop::orbit::{
-    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleet, OrbitServerTarget,
+    HubError, HubRequest, HubResponse, HubTransport, OrbitFleet, OrbitServerTarget,
     OrbitTargetKind, OrbitTargetStatus,
 };
 use futures::StreamExt;
@@ -31,10 +31,10 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::connection::is_auth_failure;
 use crate::live::RT;
-use crate::orbit_sync::held_session_gateway;
+use crate::orbit_sync::held_session_hub;
 use crate::ui_tests::mount_app;
 
 const SETTLE: Duration = Duration::from_secs(10);
@@ -44,9 +44,9 @@ struct Installed {
 }
 
 impl Installed {
-    fn new(environment: &str, gateway: &Arc<ScriptedGateway>) -> Self {
-        let transport: Arc<dyn GatewayTransport> = Arc::clone(gateway) as Arc<dyn GatewayTransport>;
-        held_session_gateway::install(environment, transport);
+    fn new(environment: &str, hub: &Arc<ScriptedHub>) -> Self {
+        let transport: Arc<dyn HubTransport> = Arc::clone(hub) as Arc<dyn HubTransport>;
+        held_session_hub::install(environment, transport);
         Self {
             environment: environment.to_owned(),
         }
@@ -55,17 +55,17 @@ impl Installed {
 
 impl Drop for Installed {
     fn drop(&mut self) {
-        held_session_gateway::clear(&self.environment);
+        held_session_hub::clear(&self.environment);
     }
 }
 
-struct ScriptedGateway {
+struct ScriptedHub {
     environment: String,
     answers: Mutex<VecDeque<(u16, Value)>>,
     seen_paths: Mutex<Vec<String>>,
 }
 
-impl ScriptedGateway {
+impl ScriptedHub {
     fn new(environment: &str, answers: Vec<(u16, Value)>) -> Self {
         Self {
             environment: environment.to_owned(),
@@ -82,27 +82,22 @@ impl ScriptedGateway {
     }
 }
 
-impl GatewayTransport for ScriptedGateway {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for ScriptedHub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let session_path = format!("/environments/{}/session", self.environment);
         self.seen_paths
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.path.clone());
-        let answer = if request.method == GatewayMethod::Get
-            && !request.root
-            && request.path == session_path
-        {
-            self.answers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop_front()
-        } else {
-            None
-        };
+        let answer =
+            if request.method == HubMethod::Get && !request.root && request.path == session_path {
+                self.answers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+            } else {
+                None
+            };
         Box::pin(async move {
             let (status, body) = answer.unwrap_or_else(|| {
                 (
@@ -110,7 +105,7 @@ impl GatewayTransport for ScriptedGateway {
                     json!({"error": {"code": "not_found", "message": "unexpected request"}}),
                 )
             });
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status,
                 body: body.to_string(),
             })
@@ -206,7 +201,7 @@ fn spawn_auth_ws_server(accepted_token: Option<&'static str>, reject_status: u16
     url::Url::parse(&format!("http://{addr}")).expect("server url")
 }
 
-fn settle(cx: &mut TestAppContext, app: &Entity<ConnApp>, done: impl Fn(&ConnApp) -> bool) {
+fn settle(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, done: impl Fn(&ConnMacApp) -> bool) {
     let deadline = Instant::now() + SETTLE;
     loop {
         cx.run_until_parked();
@@ -274,11 +269,11 @@ fn primary_auth_rejection_evicts_stale_bearer_and_repairs_once(cx: &mut TestAppC
     cx.executor().allow_parking();
     let env = "env-auth-primary-repair";
     let url = spawn_auth_ws_server(Some("fresh-primary-bearer"), 401);
-    let gateway = Arc::new(ScriptedGateway::new(
+    let hub = Arc::new(ScriptedHub::new(
         env,
         vec![held_session_answer(env, &url, "fresh-primary-bearer")],
     ));
-    let _installed = Installed::new(env, &gateway);
+    let _installed = Installed::new(env, &hub);
 
     let (_window, app) = mount_app(cx);
     // Intentionally leave self.orbit.fleet empty to also cover a 401 before fleet sync. A saved
@@ -311,11 +306,7 @@ fn primary_auth_rejection_evicts_stale_bearer_and_repairs_once(cx: &mut TestAppC
             && app.orbit.sessions.bearer_for(env) == Some("fresh-primary-bearer")
     });
 
-    assert_eq!(
-        gateway.seen_count(),
-        1,
-        "re-paired once through Orbit Gateway"
-    );
+    assert_eq!(hub.seen_count(), 1, "re-paired once through Orbit Hub");
     assert!(
         cx.read(|cx| app.read(cx).orbit.primary_can_repair_auth),
         "re-armed after reaching Connected"
@@ -330,7 +321,7 @@ fn primary_auth_rejection_does_not_hot_loop_when_fresh_bearer_is_also_rejected(
     let env = "env-auth-primary-no-loop";
     // Reject every bearer with 403 Forbidden (both stale and freshly paired).
     let url = spawn_auth_ws_server(None, 403);
-    let gateway = Arc::new(ScriptedGateway::new(
+    let hub = Arc::new(ScriptedHub::new(
         env,
         vec![
             held_session_answer(env, &url, "still-rejected-1"),
@@ -338,7 +329,7 @@ fn primary_auth_rejection_does_not_hot_loop_when_fresh_bearer_is_also_rejected(
             held_session_answer(env, &url, "still-rejected-3"),
         ],
     ));
-    let _installed = Installed::new(env, &gateway);
+    let _installed = Installed::new(env, &hub);
 
     let (_window, app) = mount_app(cx);
     cx.update(|cx| {
@@ -357,7 +348,7 @@ fn primary_auth_rejection_does_not_hot_loop_when_fresh_bearer_is_also_rejected(
     // Waits until the one automatic re-pair ran, connected with the fresh bearer, got rejected,
     // and evicted that bearer too.
     settle(cx, &app, |app| {
-        gateway.seen_count() == 1
+        hub.seen_count() == 1
             && app.orbit.sessions.bearer_for(env).is_none()
             && app.orbit.target_read.is_none()
             && matches!(
@@ -368,7 +359,7 @@ fn primary_auth_rejection_does_not_hot_loop_when_fresh_bearer_is_also_rejected(
 
     run_for(cx, Duration::from_millis(300));
     assert_eq!(
-        gateway.seen_count(),
+        hub.seen_count(),
         1,
         "must not hot-loop when the freshly-paired bearer is also rejected"
     );
@@ -421,11 +412,11 @@ fn linked_auth_rejection_evicts_stale_bearer_and_repairs_immediately(cx: &mut Te
     cx.executor().allow_parking();
     let env = "env-auth-linked-repair";
     let url = spawn_auth_ws_server(Some("fresh-linked-bearer"), 401);
-    let gateway = Arc::new(ScriptedGateway::new(
+    let hub = Arc::new(ScriptedHub::new(
         env,
         vec![held_session_answer(env, &url, "fresh-linked-bearer")],
     ));
-    let _installed = Installed::new(env, &gateway);
+    let _installed = Installed::new(env, &hub);
 
     let (_window, app) = mount_app(cx);
     cx.update(|cx| {
@@ -449,13 +440,13 @@ fn linked_auth_rejection_evicts_stale_bearer_and_repairs_immediately(cx: &mut Te
     });
 
     // Without any fleet change event, the linked environment must evict the stale token, re-pair
-    // via Orbit Gateway, and connect with the fresh token.
+    // via Orbit Hub, and connect with the fresh token.
     settle(cx, &app, |app| {
         app.linked_connected_for_test(env)
             && app.orbit.sessions.bearer_for(env) == Some("fresh-linked-bearer")
     });
 
-    assert_eq!(gateway.seen_count(), 1);
+    assert_eq!(hub.seen_count(), 1);
     assert_eq!(
         cx.read(|cx| app.read(cx).pair_failures_for_test(env)),
         None,
@@ -470,7 +461,7 @@ fn linked_auth_rejection_backs_off_when_freshly_paired_bearer_is_also_rejected(
     cx.executor().allow_parking();
     let env = "env-auth-linked-backoff";
     let url = spawn_auth_ws_server(None, 401);
-    let gateway = Arc::new(ScriptedGateway::new(
+    let hub = Arc::new(ScriptedHub::new(
         env,
         vec![
             held_session_answer(env, &url, "still-rejected-linked-1"),
@@ -478,7 +469,7 @@ fn linked_auth_rejection_backs_off_when_freshly_paired_bearer_is_also_rejected(
             held_session_answer(env, &url, "still-rejected-linked-3"),
         ],
     ));
-    let _installed = Installed::new(env, &gateway);
+    let _installed = Installed::new(env, &hub);
 
     let (_window, app) = mount_app(cx);
     cx.update(|cx| {
@@ -504,7 +495,7 @@ fn linked_auth_rejection_backs_off_when_freshly_paired_bearer_is_also_rejected(
     // Stale bearer rejected -> immediately re-pairs once -> freshly-paired bearer rejected ->
     // disconnects, evicts bearer, and records PairFailure backoff without looping.
     settle(cx, &app, |app| {
-        gateway.seen_count() == 1
+        hub.seen_count() == 1
             && app.pair_failures_for_test(env) == Some(1)
             && !app.pairing_for_test(env)
             && app.linked_generation_for_test(env).is_none()
@@ -513,7 +504,7 @@ fn linked_auth_rejection_backs_off_when_freshly_paired_bearer_is_also_rejected(
 
     run_for(cx, Duration::from_millis(300));
     assert_eq!(
-        gateway.seen_count(),
+        hub.seen_count(),
         1,
         "must not hot-loop after the freshly-paired linked bearer is rejected"
     );

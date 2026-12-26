@@ -32,7 +32,7 @@ impl PolicyMode {
 /// The input of `firewall.allow` and `firewall.deny`.
 ///
 /// The firewall types refuse a member they do not know, unlike the other wire types. A member a
-/// newer Gateway adds to a rule narrows it (an interface, a destination); an agent that ignored it
+/// newer Hub adds to a rule narrows it (an interface, a destination); an agent that ignored it
 /// would open more than the operator asked for. Such a rule fails until the agent knows the member.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +88,7 @@ pub enum Transport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallRule {
-    /// The Gateway's id of the rule: its creation order, and its name in the table (`orbit:rule-<id>`).
+    /// The Hub's id of the rule: its creation order, and its name in the table (`orbit:rule-<id>`).
     pub id: u64,
     /// Allow or deny.
     pub action: Verdict,
@@ -130,7 +130,7 @@ impl FirewallRule {
     }
 }
 
-/// One live rule, read back from its expressions: the shape the Gateway's live view compares.
+/// One live rule, read back from its expressions: the shape the Hub's live view compares.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveRule {
     /// `allow` or `deny`.
@@ -157,7 +157,7 @@ pub struct LiveRule {
     pub comment: String,
 }
 
-/// A Gateway request to add, change, or remove one operator rule.
+/// A Hub request to add, change, or remove one operator rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mutation<T> {
     pub rule: T,
@@ -202,7 +202,7 @@ pub struct ClusterLanRules {
     pub allows: Vec<ClusterLanAllow>,
 }
 
-/// The Gateway's transport ports, sent with node configuration and persisted by the agent.
+/// The Hub's transport ports, sent with node configuration and persisted by the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportPorts {
     /// The client NATS listener.
@@ -240,7 +240,7 @@ pub struct FirewallState {
     pub mode: PolicyMode,
     /// The mode indicated by the external firewall probe, when the probe succeeded.
     pub detected_mode: Option<PolicyMode>,
-    /// Gateway transport ports persisted by the agent, when it has received configuration.
+    /// Hub transport ports persisted by the agent, when it has received configuration.
     pub transport_ports: Option<TransportPorts>,
     /// Whether the live kernel table matches the local configuration and rules, when readable.
     pub in_sync: Option<bool>,

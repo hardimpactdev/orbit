@@ -36,7 +36,7 @@ def agent_state(run, args):
 
 @registry.step('agent_observation', ('setup',), {'on', 'after'}, lock='read', names_node=True)
 def agent_observation(run, args):
-    """Wait for the read-only Gateway view to reflect a completed fixture change."""
+    """Wait for the read-only Hub view to reflect a completed fixture change."""
     node = args['on']
     after = datetime.fromisoformat(args['after'])
     deadline = time.monotonic() + 20
@@ -51,7 +51,7 @@ def agent_observation(run, args):
 
 @registry.step('pause_agent', ('setup',), {'on'}, lock='global', names_node=True)
 def pause_agent(run, args):
-    """Keep a clone agent's next receipt outstanding while the Gateway accepts cancellation."""
+    """Keep a clone agent's next receipt outstanding while the Hub accepts cancellation."""
     if not getattr(run.fleet, 'slice5_clone', False):
         raise steps.Infra('pause_agent requires the disposable slice5 runner')
     node = args['on']
@@ -180,12 +180,12 @@ exit 1
 '''
 
 
-@registry.step('managed_gateway', ('setup',), {'as'}, {'candidate'}, lock='global',
+@registry.step('managed_hub', ('setup',), {'as'}, {'candidate'}, lock='global',
                binds=lambda args: (args['as'],))
-def managed_gateway(run, args):
+def managed_hub(run, args):
     """Use a commit-stamped build of the proof runtime as the managed previous release."""
     if not getattr(run.fleet, 'slice5_clone', False):
-        raise steps.Infra('managed_gateway requires the disposable slice5 runner')
+        raise steps.Infra('managed_hub requires the disposable slice5 runner')
     source = Path('/home/agent/s5-gateway-build')
     version_file = Path('/srv/orbit-runtime/current/VERSION')
     commit = version_file.read_text().splitlines()[0].removeprefix('commit=')
@@ -194,7 +194,7 @@ def managed_gateway(run, args):
     staged = subprocess.run(run.fleet._incus_cmd('file', 'push', str(source), 'gateway/run/s5-gateway-build'),
                             capture_output=True, text=True, timeout=60)
     if staged.returncode:
-        return ['could not stage the commit-stamped binary inside the clone Gateway']
+        return ['could not stage the commit-stamped binary inside the clone Hub']
     candidate = args.get('candidate', '')
     if candidate:
         if not re.fullmatch(r'[a-f0-9]{40}', candidate):
@@ -243,17 +243,17 @@ subprocess.run(['systemctl', 'restart', 'orbit-hub.service'], check=True)
 '''
     done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script, commit, candidate, UNHEALTHY]), timeout=60)
     if done.returncode:
-        return [f'could not start managed Gateway fixture: {done.stderr.strip()[-240:]}']
-    ready = run.fleet.wait_gateway_ready()
+        return [f'could not start managed Hub fixture: {done.stderr.strip()[-240:]}']
+    ready = run.fleet.wait_hub_ready()
     if ready['version'] != commit:
-        return ['managed Gateway health did not report the proof runtime commit']
+        return ['managed Hub health did not report the proof runtime commit']
     run.names[args['as']] = commit[:12]
     return []
 
 
-@registry.step('gateway_release_result', ('expect',), {'operation', 'outcome'}, {'code'}, lock='global')
-def gateway_release_result(run, args):
-    operation, error = run.fleet.follow_operation(args['operation'], seconds=120, gateway_restart=True)
+@registry.step('hub_release_result', ('expect',), {'operation', 'outcome'}, {'code'}, lock='global')
+def hub_release_result(run, args):
+    operation, error = run.fleet.follow_operation(args['operation'], seconds=120, hub_restart=True)
     steps.record_evidence(run, 'gateway-release', {'operation': args['operation']}, operation)
     if error:
         return [error]
@@ -312,7 +312,7 @@ def clone_vpn_enroll(run, _args):
     if not getattr(run.fleet, 'slice5_clone', False):
         raise steps.Infra('VPN enrollment requires the disposable slice5 runner')
     # This lab uses the same subnet for the physical guests and the VPN.
-    # Keep the existing Gateway and NATS transport on the clone bridge.
+    # Keep the existing Hub and NATS transport on the clone bridge.
     address = run.fleet.nodes['gateway']['ip']
     for node in ('app-dev', 'app-prod'):
         pinned = run.fleet.sh(node, shlex.join(['ip', '-4', 'route', 'replace', f'{address}/32',
@@ -413,9 +413,9 @@ sys.exit(0 if found else 1)
     return []
 
 
-# Moves a deferred busy-swap retry's `next_retry_at` to now, so the restarted Gateway resumes it at
+# Moves a deferred busy-swap retry's `next_retry_at` to now, so the restarted Hub resumes it at
 # once instead of after the 30, 60 or 120 s wait. Only the wait changes: the stored attempt, its
-# retries and its history stay, and the Gateway's own restart path admits the retry.
+# retries and its history stay, and the Hub's own restart path admits the retry.
 RETRY_DUE = r'''
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1], timeout=10) as connection:
@@ -429,11 +429,11 @@ with sqlite3.connect(sys.argv[1], timeout=10) as connection:
 '''
 
 
-@registry.step('gateway_restart', ('act',), set(), {'retry_due'}, lock='global')
-def gateway_restart(run, args):
-    """Restart the clone Gateway; with `retry_due`, make the stored deferred retry due first."""
+@registry.step('hub_restart', ('act',), set(), {'retry_due'}, lock='global')
+def hub_restart(run, args):
+    """Restart the clone Hub; with `retry_due`, make the stored deferred retry due first."""
     if not getattr(run.fleet, 'slice5_clone', False):
-        raise steps.Infra('gateway_restart requires the disposable slice5 runner')
+        raise steps.Infra('hub_restart requires the disposable slice5 runner')
     command = 'systemctl stop orbit-hub.service'
     if args.get('retry_due'):
         command += ' && ' + shlex.join(['python3', '-c', RETRY_DUE, '/var/lib/orbit/hub.db'])
@@ -442,7 +442,7 @@ def gateway_restart(run, args):
     if done.returncode:
         run.fleet.sh('gateway', 'systemctl start orbit-hub.service', timeout=60)
         return [f'gateway: restart failed: {done.stderr.strip()[-240:]}']
-    run.fleet.wait_gateway_ready()
+    run.fleet.wait_hub_ready()
     return []
 
 
@@ -460,8 +460,8 @@ registry.register(
     'replica_relay_finish', None, ('act', 'expect'), {'relay'}, lock='global')
 registry.register(
     # Serves a synthetic GitHub API on the clone (ORBIT_GITHUB_API_URL with a synthetic App) that
-    # publishes a builds-main Gateway and Linux agent pair with passing checks for the running
-    # Gateway commit and a new agent commit built from the same source. `agent: bad` publishes a
+    # publishes a builds-main Hub and Linux agent pair with passing checks for the running
+    # Hub commit and a new agent commit built from the same source. `agent: bad` publishes a
     # binary that fails its health check. Binds `${as}.gateway_sha` and `${as}.agent_sha`.
     'release_source_fixture', None, ('setup',), {'as'}, {'agent'}, lock='global',
     binds=lambda args: (f"{args['as']}.gateway_sha", f"{args['as']}.agent_sha"))

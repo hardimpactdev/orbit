@@ -1,4 +1,4 @@
-"""The stand-in Bitwarden CLI and its server. The CLI has to notice whatever the Gateway could do wrong around it."""
+"""The stand-in Bitwarden CLI and its server. The CLI has to notice whatever the Hub could do wrong around it."""
 import contextlib
 import json
 import os

@@ -9,7 +9,7 @@
 //! same Route is refused (`409 operation.target_busy`), and a converge any other Operation sends
 //! names the held Routes in `keep`, so the node leaves them as it serves them. Operations on other
 //! Routes of the same node run side by side. One send to a node runs at a time
-//! ([`ResourceKind::RouteSend`]), so the node applies the sets in the order the Gateway computed
+//! ([`ResourceKind::RouteSend`]), so the node applies the sets in the order the Hub computed
 //! them. Private Routes take their certificates from the node's intermediate under the Fleet Root
 //! CA.
 
@@ -101,7 +101,7 @@ async fn find(id: &str) -> ApiResult<Route> {
 
 // ---- validation ----
 
-/// Platform hostnames reserved under the Gateway's private suffix (and `.orbit`), matching Orbit's
+/// Platform hostnames reserved under the Hub's private suffix (and `.orbit`), matching Orbit's
 /// `ReservedPrivateHostname`.
 /// An upstream in the one form Caddy's `reverse_proxy` takes: `http://` or `https://`, a lowercase host (name, IPv4 or
 /// bracketed IPv6) and an optional port, with no path. A single trailing `/` is dropped, as Orbit does before storing.
@@ -2557,7 +2557,7 @@ mod tests {
         assert_eq!(app["upstream"], "http://10.253.0.20:8080");
         assert_eq!(app["instance_id"], 1);
         assert!(!app.to_string().contains("vite"), "{app}");
-        // A sleeping Instance's visits wake it on its node: no Gateway endpoint goes along.
+        // A sleeping Instance's visits wake it on its node: no Hub endpoint goes along.
         assert!(app.get("wake").is_none(), "{app}");
         // A production Instance's site follows its live release, also before its first release has an address.
         let mut prod = t.clone();

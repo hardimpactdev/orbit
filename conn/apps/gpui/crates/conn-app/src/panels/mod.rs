@@ -602,7 +602,7 @@ pub(crate) enum PullRequestCodeRefusal {
     Invalid(&'static str),
     /// The request came from a panel of a thread that is not on screen.
     NotShown,
-    /// The request names a Station environment other than the sending panel's own.
+    /// The request names a Conn Server environment other than the sending panel's own.
     EnvironmentMismatch,
     /// The sending panel's environment has no live connection to read from.
     NotConnected,
@@ -741,7 +741,7 @@ pub struct RightPanel {
     #[cfg(feature = "panel-database")]
     database: Option<Entity<DatabasePanel>>,
     /// The task agent shown inline in place of the add-on page that opened it, which stays
-    /// mounted and hidden underneath. The panel writes only `Resolving` and `None`; `ConnApp`
+    /// mounted and hidden underneath. The panel writes only `Resolving` and `None`; `ConnMacApp`
     /// writes the rest through [`Self::set_task_agent_presentation`].
     task_agent: Option<TaskAgentPresentation>,
     /// Last task id requested via [`Self::open_task`], dispatched to Mission Control via WebMCP.
@@ -814,8 +814,8 @@ impl fmt::Debug for RightPanel {
     reason = "binary crate module; public API for orchestrator wiring"
 )]
 impl RightPanel {
-    /// `ConnApp`'s one write to the inline task agent: `phase` for the request
-    /// `(task_id, thread_id)`, or `None` to clear it (an editable Commander chat took the agent
+    /// `ConnMacApp`'s one write to the inline task agent: `phase` for the request
+    /// `(task_id, thread_id)`, or `None` to clear it (an editable Conn chat took the agent
     /// over, or the app let it go). A write for any other request, or after the panel closed the
     /// agent, is dropped, so a late reply never brings a closed agent back. Returns whether it
     /// applied.
@@ -3337,7 +3337,7 @@ impl RightPanel {
     /// from a bridged panel) and remembers the caller for [`Self::pull_request_code_back`].
     ///
     /// `sender` is the owner of the panel that sent it. The request must name that panel's own
-    /// Station environment and is read through that environment's connection; its project is
+    /// Conn Server environment and is read through that environment's connection; its project is
     /// the one the request names, never the shown thread's. Nothing is provisioned: no
     /// instance, checkout or worktree.
     ///
@@ -3408,7 +3408,7 @@ impl RightPanel {
     }
 
     /// The contents reader and review threads loader for the sending panel's environment, both
-    /// on its live, authorized Station connection.
+    /// on its live, authorized Conn Server connection.
     fn pull_request_loaders(
         &self,
     ) -> Option<(
@@ -3423,8 +3423,8 @@ impl RightPanel {
         }
         self.web_panel_connection.clone().map(|connection| {
             (
-                diff::PullRequestContentsLoader::station(connection.clone()),
-                Some(diff::PullRequestThreadsLoader::station(connection)),
+                diff::PullRequestContentsLoader::conn_server(connection.clone()),
+                Some(diff::PullRequestThreadsLoader::conn_server(connection)),
             )
         })
     }
@@ -3442,7 +3442,7 @@ impl RightPanel {
     /// project names a repository. Files opens only the shown thread's checkout and the pull
     /// request file closes when another thread shows, so no other thread is offered. The Diff
     /// panel uses it only when it is in the pull request's environment and bound to its
-    /// repository, and Station only answers for a checkout at the side's exact commit.
+    /// repository, and Conn Server only answers for a checkout at the side's exact commit.
     fn pull_request_definition_candidates(&self) -> Vec<diff::DefinitionCandidate> {
         self.owner
             .iter()
@@ -3456,7 +3456,7 @@ impl RightPanel {
     }
 
     /// Hands the shown pull request file its definition lookup, on the sending panel's live,
-    /// authorized Station connection, and its candidate threads. Without a connection it gets
+    /// authorized Conn Server connection, and its candidate threads. Without a connection it gets
     /// none.
     fn refresh_pull_request_definitions(&mut self, cx: &mut Context<'_, Self>) {
         let Some(diff) = self.diff.clone() else {
@@ -3469,13 +3469,13 @@ impl RightPanel {
         let lookup = self.pull_request_definitions_for_test.clone().or_else(|| {
             self.web_panel_connection
                 .clone()
-                .map(diff::PullRequestDefinitionLookup::station)
+                .map(diff::PullRequestDefinitionLookup::conn_server)
         });
         #[cfg(not(test))]
         let lookup = self
             .web_panel_connection
             .clone()
-            .map(diff::PullRequestDefinitionLookup::station);
+            .map(diff::PullRequestDefinitionLookup::conn_server);
         let definitions = lookup.map(|lookup| diff::PullRequestDefinitions {
             lookup,
             candidates: self.pull_request_definition_candidates(),
@@ -3571,7 +3571,7 @@ impl RightPanel {
     /// A review client on `transport` through the app's real Hub adapter, for tests.
     #[cfg(test)]
     pub(crate) fn hub_reviews_over_for_test(
-        transport: std::sync::Arc<dyn conn_desktop::orbit::GatewayTransport>,
+        transport: std::sync::Arc<dyn conn_desktop::orbit::HubTransport>,
     ) -> diff::PullRequestReviewClient {
         pull_request_review::HubReviews::over(transport)
     }
@@ -4626,8 +4626,8 @@ impl RightPanel {
                 // The agent covers the page the user opened it from (the shown add-on tab,
                 // Mission Control otherwise) and resolves while Hub is asked; the app writes what
                 // follows. When Hub reports an active agent (asking, awaiting approval, failed),
-                // the app clears it and opens the thread in the editable Commander chat instead
-                // (`ConnApp::open_task_agent`).
+                // the app clears it and opens the thread in the editable Conn chat instead
+                // (`ConnMacApp::open_task_agent`).
                 let addon_id = match &self.tab {
                     RightPanelTab::Addon(id) => id.clone(),
                     _ => addons::MISSION_CONTROL_ADDON_ID.to_owned(),

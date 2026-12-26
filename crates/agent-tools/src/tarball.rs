@@ -18,7 +18,7 @@ use crate::agent_install::runtime::sha256_file;
 /// The largest tarball a release download may be.
 const MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
 
-/// What the Gateway pins for one release Tool version.
+/// What the Hub pins for one release Tool version.
 #[derive(Clone, Deserialize)]
 pub struct ReleaseInput {
     /// The tarball (`.tar.gz`), `https` only.

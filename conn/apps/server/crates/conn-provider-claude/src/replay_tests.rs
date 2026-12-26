@@ -403,7 +403,7 @@ fn every_recording_replays_without_skips_or_panics() {
     for (name, _) in testdata::cli_transcripts() {
         let replay = replay(name, "full-access");
         // An unknown --resume id: the CLI answers with one `result` before any turn exists,
-        // which is never a wake (T3 #48683).
+        // which is never a wake (upstream #48683).
         let expected: &[&str] = if name == "e09_resume_missing" {
             &["result (conversation not found)"]
         } else {
@@ -473,7 +473,7 @@ fn plan_dialog_and_withdrawn_requests() {
         &turn_input(1, &provider_thread("n1"), "plan", "approval-required"),
         "default",
     );
-    // ExitPlanMode: the plan is captured and the tool denied, as T3 does.
+    // ExitPlanMode: the plan is captured and the tool denied, as upstream does.
     let outs = mapper.handle(Inbound::from_value(json!({
         "type": "control_request", "request_id": "cli-plan",
         "request": {"subtype": "can_use_tool", "tool_name": "ExitPlanMode",
@@ -547,7 +547,7 @@ fn plan_dialog_and_withdrawn_requests() {
         })
         .unwrap();
     assert!(matches!(&reply[..], [Out::Write(w)] if w.contains("\"action\":\"accept\"")));
-    // The resume dialog T3 supports becomes a question.
+    // The resume dialog upstream supports becomes a question.
     let outs = mapper.handle(Inbound::from_value(json!({
         "type": "control_request", "request_id": "cli-6",
         "request": {"subtype": "request_user_dialog", "dialog_kind": "resume_return",
@@ -707,7 +707,7 @@ fn mapper_state_stays_bounded_over_many_turns() {
 
 #[test]
 fn plan_mode_without_approvals_denies_tools() {
-    // `interactionMode: plan` with `approvalPolicy: never`: T3's callback denies the tool
+    // `interactionMode: plan` with `approvalPolicy: never`: upstream's callback denies the tool
     // without a prompt (ClaudeAdapterV2 canUseTool).
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
     mapper.begin_turn(
@@ -807,7 +807,7 @@ fn awaited_background_tasks_are_marked() {
     assert!(matched.is_empty() && outs.is_empty());
 }
 
-/// `trackClaudeScheduledWakeup`: a ScheduleWakeup result puts T3's stable entry on the
+/// `trackClaudeScheduledWakeup`: a ScheduleWakeup result puts upstream's stable entry on the
 /// roster; a later `stop` (scheduledFor 0) takes it off.
 #[test]
 fn a_scheduled_wakeup_is_listed_until_cancelled() {
@@ -960,7 +960,7 @@ fn a_retired_process_cannot_stop_or_settle_a_replacements_workflow() {
 /// `ClaudeAdapterV2.test.ts` "stops the run's live workflow after root result api_error,
 /// continuation=true, pending Stop=…": Claude reports the live workflow's `task_started`
 /// again for a wake; the continuation then owns it, so its failed root stops it. Both frame
-/// orders: the restart while the root is idle (T3's case), and inside the open continuation.
+/// orders: the restart while the root is idle (upstream's case), and inside the open continuation.
 #[test]
 fn a_failed_continuation_stops_the_workflow_it_took_over() {
     let started = json!({"type":"system", "subtype":"task_started", "task_id":"wf1",
@@ -1602,7 +1602,7 @@ fn custom_model_usage_waits_for_its_reported_capacity() {
     }
 }
 
-/// T3's "measures $model outside the catalog against the window Claude reports" (#46029).
+/// Upstream's "measures $model outside the catalog against the window Claude reports" (#46029).
 #[test]
 fn a_1m_model_outside_the_catalog_learns_the_window_reported_without_its_suffix() {
     let cases = [
@@ -1715,7 +1715,7 @@ fn an_empty_task_report_after_queue_ack_waits_for_the_echoed_reply() {
 }
 
 /// Vary the timing of the recorded empty report. The query can start while
-/// Station has opened the turn but has yet to offer its prompt.
+/// Conn Server has opened the turn but has yet to offer its prompt.
 #[test]
 fn an_empty_task_report_before_prompt_offer_cannot_finish_the_turn() {
     let mut m = first_resumed_turn();
@@ -1858,7 +1858,7 @@ fn a_resumed_clis_orphan_task_notification_leaves_the_run_for_the_reply() {
 }
 
 #[test]
-fn a_text_only_gateway_limit_preserves_its_reset() {
+fn a_text_only_hub_limit_preserves_its_reset() {
     let mut m = Mapper::new(FixedEnv::default(), SESSION);
     m.begin_turn(
         &turn_input(1, &provider_thread("cooldown"), "continue", "full-access"),
@@ -2452,7 +2452,7 @@ fn auto_fallback_is_once_per_matching_native_session_on_an_auto_user_turn() {
     }
 }
 
-// Background commands that finish while Claude is still replying. Station holds each result for
+// Background commands that finish while Claude is still replying. Conn Server holds each result for
 // the later wake; the held entry is the same command the roster showed.
 
 fn launch(m: &mut Mapper<FixedEnv>, task_id: &str, tool: Option<&str>, description: &str) {

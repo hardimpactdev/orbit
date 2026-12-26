@@ -1,4 +1,4 @@
-//! `annotations.*`: the store in `services::annotations`, as the T3 server mounts it
+//! `annotations.*`: the store in `services::annotations`, as the upstream server mounts it
 //! (`apps/server/src/wsFork.ts`). Owner: the Conn-only areas track.
 //!
 //! Scopes: `scopes.rs` (subscribe needs `orchestration:read`, the writes `preview:operate`,

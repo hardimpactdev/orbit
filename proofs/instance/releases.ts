@@ -104,7 +104,7 @@ export function releases(w: World, observations: Observations, slug: string, sou
     expect(names()).toEqual([]);
   }
 
-  // Where the next release comes from. The Gateway reads that from GitHub's own API, which knows
+  // Where the next release comes from. The Hub reads that from GitHub's own API, which knows
   // nothing of this origin, and says so instead of guessing.
   function sources() {
     const path = base + "/deployment-source";
@@ -270,7 +270,7 @@ export function releases(w: World, observations: Observations, slug: string, sou
       script(w, dev, `kill -STOP ${pid}`);
       try {
         // A Node is offline ten seconds after its connection closed. A stopped Agent keeps its
-        // own open, so the Gateway's end goes.
+        // own open, so the Hub's end goes.
         script(w, "gateway", `ss -K state established src ${w.ips.gateway}:4222 dst ${w.ips[dev]} >/dev/null`);
         await steps.online(dev, false, 40);
         const op = await steps.wait(steps.admit("DELETE", "/instances/" + instance.id, undefined, { kind: "instance.destroy" }).id, 60);

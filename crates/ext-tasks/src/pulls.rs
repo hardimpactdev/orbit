@@ -59,12 +59,12 @@ impl PullRequestReactions {
     ///
     /// # Errors
     ///
-    /// Returns a refusal when the Gateway services or the Project list cannot be read.
+    /// Returns a refusal when the Hub services or the Project list cannot be read.
     pub async fn reconcile_tick(self) -> HostResult<()> {
         reactive::reconcile_tick().await
     }
 
-    /// Ends the shared repairs whose task finished while the Gateway was down or Tasks was off.
+    /// Ends the shared repairs whose task finished while the Hub was down or Tasks was off.
     ///
     /// # Errors
     ///

@@ -3720,7 +3720,7 @@ pub struct OrchestrationV2CommandThreadPullRequestSyncExpected {
     pub worktree_path: Option<String>,
     pub linked_pull_request: Option<ThreadLinkedPullRequest>,
     pub branch_pull_request: Option<ThreadLinkedPullRequest>,
-    /// Not in T3: the folder binding (`folderPath`) of a bound thread the lookup read. Absent
+    /// Not in upstream: the folder binding (`folderPath`) of a bound thread the lookup read. Absent
     /// for a thread without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_path: Option<String>,
@@ -9580,7 +9580,8 @@ pub struct ProviderAdapterEventStreamError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raised_by_t3: Option<bool>,
+    #[serde(rename = "raisedByT3")]
+    pub raised_by_upstream: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -12618,7 +12619,8 @@ pub struct DeviceShutdownInput {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSimlockIdentityInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway_url: Option<String>,
+    #[serde(rename = "gatewayUrl")]
+    pub hub_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -12638,7 +12640,8 @@ pub enum DeviceSimlockIdentityTokenSource {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSimlockIdentity {
-    pub gateway_url: String,
+    #[serde(rename = "gatewayUrl")]
+    pub hub_url: String,
     pub signed_in_as: String,
     pub token_source: DeviceSimlockIdentityTokenSource,
 }
@@ -20369,7 +20372,8 @@ pub struct ServerSettingsSimlockDeviceHostsItem {
     pub kind: lit::Simlock,
     pub id: String,
     pub label: String,
-    pub gateway_url: String,
+    #[serde(rename = "gatewayUrl")]
+    pub hub_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_token: Option<SettingsSecretValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -20384,7 +20388,7 @@ impl ::std::fmt::Debug for ServerSettingsSimlockDeviceHostsItem {
             .field("kind", &self.kind)
             .field("id", &self.id)
             .field("label", &self.label)
-            .field("gateway_url", &self.gateway_url)
+            .field("gateway_url", &self.hub_url)
             .field("agent_token", &"<redacted>")
             .field("max_leases", &self.max_leases)
             .field("max_lease_minutes", &self.max_lease_minutes)
@@ -22489,7 +22493,8 @@ pub struct ResourceTelemetryGroups {
     pub backend: ResourceTelemetryAggregate,
     pub electron: ResourceTelemetryAggregate,
     pub monitor: ResourceTelemetryAggregate,
-    pub all_t3: ResourceTelemetryAggregate,
+    #[serde(rename = "allT3")]
+    pub all_upstream: ResourceTelemetryAggregate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23116,7 +23121,8 @@ pub struct SimlockDeviceHostConfig {
     pub kind: lit::Simlock,
     pub id: String,
     pub label: String,
-    pub gateway_url: String,
+    #[serde(rename = "gatewayUrl")]
+    pub hub_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_token: Option<SettingsSecretValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -23131,7 +23137,7 @@ impl ::std::fmt::Debug for SimlockDeviceHostConfig {
             .field("kind", &self.kind)
             .field("id", &self.id)
             .field("label", &self.label)
-            .field("gateway_url", &self.gateway_url)
+            .field("gateway_url", &self.hub_url)
             .field("agent_token", &"<redacted>")
             .field("max_leases", &self.max_leases)
             .field("max_lease_minutes", &self.max_lease_minutes)

@@ -737,9 +737,9 @@ async fn a_held_pull_request_keeps_waiting_through_a_pending_rerun_and_a_failed_
     .await;
 }
 
-/// A repair task that ended while the Gateway was down releases the held pull requests at start, without a tick.
+/// A repair task that ended while the Hub was down releases the held pull requests at start, without a tick.
 #[tokio::test]
-async fn a_repair_that_ended_while_the_gateway_was_down_releases_held_pull_requests_at_start() {
+async fn a_repair_that_ended_while_the_hub_was_down_releases_held_pull_requests_at_start() {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
@@ -1182,7 +1182,7 @@ const CI_INFRA_FAILURE: &str = "tasks.pr_merge.ci_infra_failure";
 fn cancelled_contract_check() -> Vec<ActionsRun> {
     vec![
         (
-            "Gateway API contract and decode-check",
+            "Hub API contract and decode-check",
             "completed",
             Some("cancelled"),
         ),
@@ -1220,7 +1220,7 @@ async fn a_cancelled_job_holds_admission_without_a_round_until_a_green_rerun_adm
 
         // The rerun runs: the refusal stays.
         github.lock().unwrap().actions = vec![
-            ("Gateway API contract and decode-check", "in_progress", None),
+            ("Hub API contract and decode-check", "in_progress", None),
             ("lint", "completed", Some("success")),
             ("Required checks", "queued", None),
         ];
@@ -1229,7 +1229,7 @@ async fn a_cancelled_job_holds_admission_without_a_round_until_a_green_rerun_adm
         // The rerun is green: the head joins the merge queue and the refusal clears.
         github.lock().unwrap().actions = vec![
             (
-                "Gateway API contract and decode-check",
+                "Hub API contract and decode-check",
                 "completed",
                 Some("success"),
             ),
@@ -1270,7 +1270,7 @@ async fn a_real_failure_on_the_rerun_after_ci_infrastructure_starts_the_round_an
 
         // A fail-fast matrix: one job failed for real, so the cancelled one beside it is no infrastructure.
         github.lock().unwrap().actions = vec![
-            failure("Gateway API contract and decode-check"),
+            failure("Hub API contract and decode-check"),
             ("lint", "completed", Some("cancelled")),
             failure("Required checks"),
         ];
@@ -1283,7 +1283,7 @@ async fn a_real_failure_on_the_rerun_after_ci_infrastructure_starts_the_round_an
             assert_eq!(work[0]["current"], true);
             let brief = work[0]["brief"].as_str().unwrap();
             assert!(
-                brief.contains("Gateway API contract and decode-check (failure)"),
+                brief.contains("Hub API contract and decode-check (failure)"),
                 "{brief}"
             );
             assert_ne!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
@@ -1316,7 +1316,7 @@ async fn a_real_failure_the_task_ignores_after_ci_infrastructure_ends_the_wait()
         }
 
         github.lock().unwrap().actions = vec![
-            failure("Gateway API contract and decode-check"),
+            failure("Hub API contract and decode-check"),
             failure("Required checks"),
         ];
         tick().await;

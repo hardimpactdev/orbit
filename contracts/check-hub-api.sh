@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves Orbit's Gateway and Conn's Gateway clients agree on the document and the shared fixtures.
+# Proves Orbit's Hub and Conn's Hub clients agree on the document and the shared fixtures.
 #
 #   contracts/check-hub-api.sh                     # every step below
 #   contracts/check-hub-api.sh --no-negative --keep-routes FILE
@@ -7,7 +7,7 @@
 #                                                  # CI's API job, which then runs
 #                                                  # contracts/check-hub-negative.sh --routes FILE (5j-5o)
 #
-# 0. Export, offline, before any Gateway build: orbit-hub-openapi (contracts/hub-openapi)
+# 0. Export, offline, before any Hub build: orbit-hub-openapi (contracts/hub-openapi)
 #    writes docs/openapi.json's derived slots from the Rust definitions in
 #    contracts/hub-shared-operations (conn-environment-session, operation-show, instance-wake,
 #    conn-me) and contracts/hub-operations (instance-resolve, project-destination-resolve,
@@ -17,7 +17,7 @@
 #    with every derived operation and derived schema replaced by a placeholder. Two separate runs
 #    from it must give the same bytes, those bytes must be docs/openapi.json, and running the
 #    exporter on them changes nothing.
-# 1. Serve: the Orbit Gateway test `served_openapi_is_the_checked_in_document` serves
+# 1. Serve: the Orbit Hub test `served_openapi_is_the_checked_in_document` serves
 #    GET /api/v1/openapi.json from the candidate build and writes the body and its
 #    X-Orbit-OpenAPI-SHA256 header to a temp file. In the same test run,
 #    `registered_routes_export_with_admission_and_idempotency` writes the real router's catalogue
@@ -30,7 +30,7 @@
 #    2b. Join: contracts/hub_inventory.py joins that catalogue, the document, the authored
 #    inventory (contracts/hub-inventory/) and Conn's real callers (callers.py, required): every
 #    documented operation registered and every registered one documented or marked, each with its
-#    owner, access, audit, idempotency and MCP or HTTP-only status, and every Gateway call in
+#    owner, access, audit, idempotency and MCP or HTTP-only status, and every Hub call in
 #    Conn's sources a documented operation or an evidence-backed gap. Counts come from the tree.
 # 3. Orbit's side of the fixtures in contracts/: its handlers answer conn-me.json,
 #    conn-profiles.json and conn-session.json (host and Instance Conn Servers), the routes it
@@ -55,7 +55,7 @@
 #    with a non-object input or result still ends the read.
 #    conn-orbit's hand-written clients (OrbitProfileClient, the realtime grant request, the wake),
 #    its contract requests and its held-session read over that machine decode the same fixtures.
-#    The iPhone app's Gateway mock (conn/apps/ios/scripts/thread-inventory-gateway.mjs) answers
+#    The iPhone app's Hub mock (conn/apps/ios/scripts/thread-inventory-hub.mjs) answers
 #    conn-session.json: its one comparison test runs on the node on PATH.
 # 5. Negative (in temp copies, never in the checkout):
 #    a. an unrelated edit to the document (a new path, another operation's summary) passes the
@@ -92,15 +92,15 @@
 #    and an optional field added on open shapes read by this tree's and the previous consumers.
 #    See that script for each case's exact expectation.
 #
-# Nothing is fetched from a Gateway. Step 0 fetches the contracts workspace's crates (unless
+# Nothing is fetched from a Hub. Step 0 fetches the contracts workspace's crates (unless
 # CARGO_NET_OFFLINE=true); other builds may download crates unless CARGO_NET_OFFLINE=true. Step 5g
 # (check-shape.sh) is also what hosted CI's contracts job runs, after its own `cargo fetch`.
 # Each crate builds from its own directory, so rustup picks its toolchain: Orbit's
-# rust-toolchain.toml for the Gateway, contracts/, conn/ and conn/apps/server/'s (1.99.1) for the
+# rust-toolchain.toml for the Hub, contracts/, conn/ and conn/apps/server/'s (1.99.1) for the
 # exporter and Conn. Every build is --locked against the crate's Cargo.lock.
 #
 # Cargo: with CI=true (hosted CI) plain `cargo`, jobs left to cargo. Otherwise (Beast, Shark)
-# dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_GATEWAY_API_CARGO=<command>
+# dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_HUB_API_CARGO=<command>
 # overrides either.
 set -euo pipefail
 # shellcheck source=contracts/check-hub-lib.sh
@@ -133,7 +133,7 @@ gen() { # gen <crate dir> <target> [generator args...]
 toolchain() { (cd "$1" && rustup show active-toolchain 2>/dev/null | cut -d' ' -f1) || echo "?"; }
 say "cargo: ${cargo_cmd[*]} ${jobs[*]:-}; toolchains: orbit $(toolchain "$repo"), conn $(toolchain "$repo/conn"), conn-hub-api $(toolchain "$crate")"
 
-say "0. export docs/openapi.json from the Rust definitions (offline, before the Gateway builds)"
+say "0. export docs/openapi.json from the Rust definitions (offline, before the Hub builds)"
 # The exporter's crates are fetched first, explicitly, and every exporter run is offline. With
 # CARGO_NET_OFFLINE=true already set, nothing is fetched and the locked crates must be there.
 if [ "${CARGO_NET_OFFLINE:-}" != "true" ]; then
@@ -206,10 +206,10 @@ export_doc "$fresh" --check >>"$work/export.log" 2>&1 || { cat "$work/export.log
 echo "   derived: $(grep -c x-orbit-http-only "$fresh") operations, schemas ${derived_schemas[*]}"
 echo "   two runs from the source base (derived slots scrubbed), same bytes, equal to docs/openapi.json: $(sha "$fresh")"
 
-say "1. export the served OpenAPI document from the candidate Gateway"
+say "1. export the served OpenAPI document from the candidate Hub"
 served="$work/served-openapi.json"
 orbit_tests=(
-  api::gateway::tests::served_openapi_is_the_checked_in_document
+  api::hub::tests::served_openapi_is_the_checked_in_document
   api::conn_profiles_tests::conn_me_answers_match_the_shared_contract_fixture
   api::conn_profiles_tests::conn_me_document_requires_the_contract_fields
   api::conn_profiles_tests::conn_profile_answers_match_the_shared_contract_fixture
@@ -240,14 +240,14 @@ expect_ran "$work/orbit.log" served_openapi_is_the_checked_in_document registere
 python3 -I - "$routes" <<'EOF2' || fail "$routes is not the router's catalogue"
 import json, sys
 doc = json.load(open(sys.argv[1]))
-assert doc["schema"] == "orbit-gateway-routes/1", doc.get("schema")
+assert doc["schema"] == "orbit-hub-routes/1", doc.get("schema")
 assert doc["routes"] and all(r["method"] and r["path"].startswith("/") for r in doc["routes"])
 print("   catalogue: %d registered routes" % len(doc["routes"]))
 EOF2
 [ -z "$keep_routes" ] || cp "$routes" "$keep_routes"
 
 say "2. compare bytes and digests"
-cmp "$served" "$fresh" || fail "the Gateway does not serve the exporter's output"
+cmp "$served" "$fresh" || fail "the Hub does not serve the exporter's output"
 cmp "$served" "$repo/docs/openapi.json"
 header=$(tr -d '\n' <"$served.sha256")
 digest=$(sha "$fresh")
@@ -260,11 +260,11 @@ done
 
 say "2b. join the router's catalogue, the document, the inventory and Conn's real callers"
 # Every documented operation is registered and every registered one is documented or marked, with
-# its access, audit and idempotency; every Gateway call in Conn's sources is a documented operation
+# its access, audit and idempotency; every Hub call in Conn's sources is a documented operation
 # or an evidence-backed gap (contracts/hub-inventory/). The counts come from the tree, not from
 # this script.
 python3 -I "$repo/contracts/hub_inventory.py" check --catalogue "$routes" --require-callers \
-  >"$work/inventory.log" 2>&1 || { cat "$work/inventory.log"; fail "the Gateway inventory does not join"; }
+  >"$work/inventory.log" 2>&1 || { cat "$work/inventory.log"; fail "the Hub inventory does not join"; }
 sed 's/^/   /' "$work/inventory.log"
 
 say "3. Orbit answers the shared fixtures"
@@ -295,7 +295,7 @@ core_tests=(
 run_in "$repo" test --locked "${jobs[@]}" -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
   >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's replay and Operation record tests failed"; }
 expect_ran "$work/core.log" "${core_tests[@]##*::}"
-# The shared definitions read every stored shape the Gateway answers, the wake's synthetic
+# The shared definitions read every stored shape the Hub answers, the wake's synthetic
 # answers and conn-me.json.
 operations_tests=(
   operation_show_reads_every_stored_shape
@@ -314,9 +314,9 @@ expect_ran "$work/operations.log" "${operations_tests[@]}"
 say "4. Conn decodes them: generated types from the served copy, and the hand-written clients"
 gen "$crate" "$target" --check --document "$served"
 echo "   conn-hub-api src/ is generated from the served document"
-crate_tests "$crate" "$target" >"$work/gateway-api.log" 2>&1 ||
-  { cat "$work/gateway-api.log"; fail "conn-hub-api's tests failed"; }
-expect_ran "$work/gateway-api.log" \
+crate_tests "$crate" "$target" >"$work/hub-api.log" 2>&1 ||
+  { cat "$work/hub-api.log"; fail "conn-hub-api's tests failed"; }
+expect_ran "$work/hub-api.log" \
   every_release_2214_operation_is_generated_or_unsupported \
   builds_requests \
   every_route_authenticates_the_wireguard_peer \
@@ -374,7 +374,7 @@ printf '%s\n' "$gaps"
 conn_orbit_tests=(
   profile::tests::me_and_bind_decode_the_shared_conn_me_contract
   profile::tests::me_refuses_a_contract_answer_without_the_node_name
-  profile::tests::me_reads_older_and_newer_gateway_answers
+  profile::tests::me_reads_older_and_newer_hub_answers
   profile::tests::me_refusals_and_unknown_answers_keep_their_errors
   profile::tests::profile_client_decodes_the_shared_profiles_contract
   fleet::tests::wake_posts_once_to_the_instance_and_returns_the_operation_id
@@ -382,7 +382,7 @@ conn_orbit_tests=(
   fleet::tests::wake_refusals_and_unknown_answers_are_not_retried
   fleet::tests::wake_and_wait_follows_the_operation_until_it_ends
   fleet::tests::wake_reads_the_shared_instance_wake_answers
-  gateway::tests::contract_requests_follow_their_rust_definitions
+  hub::tests::contract_requests_follow_their_rust_definitions
   realtime::tests::grant_requests_decode_the_shared_realtime_auth_contract
   held_session::tests::pending_accepted_completed_then_ready
   held_session::tests::repeated_session_pending_retries_every_2_s
@@ -394,17 +394,17 @@ CARGO_TARGET_DIR="$conn_target" run_in "$repo/conn" test --locked "${jobs[@]}" -
   { cat "$work/conn-orbit.log"; fail "conn-orbit's contract tests failed"; }
 expect_ran "$work/conn-orbit.log" "${conn_orbit_tests[@]##*::}"
 
-# The iPhone app's Gateway mock answers conn-session.json too. Only its comparison test runs here,
+# The iPhone app's Hub mock answers conn-session.json too. Only its comparison test runs here,
 # so a fixture-only change proves the mock without the iOS checks; those run the whole file.
-ios_test=apps/ios/scripts/thread-inventory-gateway.test.mjs
+ios_test=apps/ios/scripts/thread-inventory-hub.test.mjs
 ios_name='held-session answers match the shared contract fixture (contracts/conn-session.json)'
 command -v node >/dev/null || fail "node is required for $ios_test"
 (cd "$repo/conn" && node --test --test-reporter=tap \
   --test-name-pattern='^held-session answers match the shared contract fixture ' "$ios_test") \
-  >"$work/ios-gateway.log" 2>&1 || { cat "$work/ios-gateway.log"; fail "the iOS Gateway mock's contract test failed"; }
-grep -qxF "ok 1 - $ios_name" "$work/ios-gateway.log" && grep -qx '# pass 1' "$work/ios-gateway.log" &&
-  grep -qx '# fail 0' "$work/ios-gateway.log" ||
-  { cat "$work/ios-gateway.log"; fail "$ios_name did not run and pass alone"; }
+  >"$work/ios-hub.log" 2>&1 || { cat "$work/ios-hub.log"; fail "the iOS Hub mock's contract test failed"; }
+grep -qxF "ok 1 - $ios_name" "$work/ios-hub.log" && grep -qx '# pass 1' "$work/ios-hub.log" &&
+  grep -qx '# fail 0' "$work/ios-hub.log" ||
+  { cat "$work/ios-hub.log"; fail "$ios_name did not run and pass alone"; }
 echo "   ok  $ios_name"
 
 [ "$negative" = 1 ] || {
@@ -606,7 +606,7 @@ exactly_failed 5f "$work/5f.log" \
 
 say "5g. deliberate wire changes reach the export, or stop it (contracts/hub-openapi/check-shape.sh)"
 shape_env=()
-[ -z "${CHECK_GATEWAY_API_CARGO:-}" ] || shape_env+=("CHECK_SHAPE_CARGO=$CHECK_GATEWAY_API_CARGO")
+[ -z "${CHECK_HUB_API_CARGO:-}" ] || shape_env+=("CHECK_SHAPE_CARGO=$CHECK_HUB_API_CARGO")
 [ "${#jobs[@]}" = 0 ] || shape_env+=(CARGO_BUILD_JOBS=2)
 env "${shape_env[@]}" "$repo/contracts/hub-openapi/check-shape.sh" >"$work/5g.log" 2>&1 ||
   { cat "$work/5g.log"; fail "check-shape.sh failed"; }

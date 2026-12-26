@@ -231,7 +231,7 @@ describe("mobile markup", () => {
 
   test("the mobile detail keeps every section tab, including the web Code tab (6F-6)", () => {
     const html = renderToStaticMarkup(
-      createElement(DetailView, detailProps("description", { stationExtras: false, canSendPrompt: false })),
+      createElement(DetailView, detailProps("description", { connServerExtras: false, canSendPrompt: false })),
     );
     for (const tab of ["Description", "Checks", "Timeline", "Code"]) {
       expect(html).toContain(`>${tab}<`);

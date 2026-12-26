@@ -176,7 +176,7 @@ async fn store(receipt: &Receipt) -> JobResult {
     Ok(document)
 }
 
-/// Closes receipts whose Operations ended when the Gateway stopped.
+/// Closes receipts whose Operations ended when the Hub stopped.
 pub(crate) async fn recover_receipts() -> db::Result<()> {
     let now = Utc::now();
     db::sql(

@@ -1,4 +1,4 @@
-//! Automatic deployment of production and development default Instances (`instance:auto-deploy:{enable,disable,policy:update}`). The Gateway's
+//! Automatic deployment of production and development default Instances (`instance:auto-deploy:{enable,disable,policy:update}`). The Hub's
 //! tick ([`crate::operations::auto_deploy`]) deploys each new commit of the deployment branch that passed the
 //! `merge_check`; these routes turn it on (resuming after the newest history row, which clears a pause), off, and set
 //! the gate. The worker evaluates enabled Instances after the policy commits.

@@ -1,5 +1,5 @@
 # Swamp proof cases for the Slice 1 `hub` family: `hub:status`.
-# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/hub/src/api/gateway.rs.
+# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/hub/src/api/hub.rs.
 # Drops old Orbit PHP/Reverb/WireGuard hub checks; verifies /health and GET /api/v1/hub/status.
 command: hub:status
 commands:

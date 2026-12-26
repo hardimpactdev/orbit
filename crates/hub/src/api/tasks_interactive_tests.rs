@@ -1,6 +1,6 @@
 //! Interactive macOS tasks (`mode: interactive`, `task:turn`, `task:finish`):
 //! - opt-in mode with mandatory macOS runner (no silent Linux fallback), offline refusal and VM queue admission;
-//! - end-to-end isolated Gateway HTTP + MCP (`/mcp`) + real `orbit_agent::conn_relay::Relay` sidecar at `/srv/workspace`;
+//! - end-to-end isolated Hub HTTP + MCP (`/mcp`) + real `orbit_agent::conn_relay::Relay` sidecar at `/srv/workspace`;
 //! - incremental user-directed edits on the same guest and Conn thread with no early check, review, publish or cleanup;
 //! - busy/unanswered/failed/missing-candidate refusals, duplicate/restarted start and Finish recovery;
 //! - cancellation cleanup (VM destroy + slot release) and automated old-path regression.
@@ -40,7 +40,7 @@ use super::{
     READY, T, code, command, create, last_check, lifecycle_done, ready, reserved, settle_check,
     show, tool, update,
 };
-use crate::api::tests::{GatewayRequests as _, TestState, call};
+use crate::api::tests::{HubRequests as _, TestState, call};
 use crate::bus::{Bus, fake::Agent};
 use crate::db;
 
@@ -103,7 +103,7 @@ async fn conn_mcp_handler(
     let result = match params["name"].as_str().unwrap() {
         "conn_thread_launch" | "orbit_review_launch" => {
             // The relay launches on the task checkout itself, under Conn Server's id for its root and with no
-            // Station project row; an MCP client outside a Conn thread must name a project.
+            // Conn Server project row; an MCP client outside a Conn thread must name a project.
             assert_eq!(params["arguments"]["projectId"], "project:697001a97dde0d09");
             assert_eq!(
                 params["arguments"]["workspaceStrategy"],
@@ -130,7 +130,7 @@ async fn conn_mcp_handler(
                 id
             };
             json!({"threadId": thread_id, "runId": null,
-                "modelSelection": station_selection(&params["arguments"]["modelSelection"])})
+                "modelSelection": conn_server_selection(&params["arguments"]["modelSelection"])})
         }
         "orbit_review_ready" => json!({"readOnly":true,"threadId":params["arguments"]["threadId"]}),
         "conn_thread_send" | "orbit_review_send" => {
@@ -174,7 +174,7 @@ async fn conn_mcp_handler(
 }
 
 /// The selection a current Conn Server saves for a launch: the neutral `effort` becomes its driver's option.
-pub(super) fn station_selection(sent: &Value) -> Value {
+pub(super) fn conn_server_selection(sent: &Value) -> Value {
     let mut saved =
         json!({"instanceId": sent["instanceId"], "model": sent["model"], "options": []});
     if let Some(effort) = sent["effort"].as_str() {
@@ -453,7 +453,7 @@ async fn interactive_mac_task_requires_macos_runner_handles_offline_and_vm_queue
     assert!(destroyed, "cancelling the holder destroyed its VM");
 }
 
-/// Full isolated Gateway HTTP + MCP (`/mcp`) + real `orbit_agent::conn_relay::Relay` sidecar test:
+/// Full isolated Hub HTTP + MCP (`/mcp`) + real `orbit_agent::conn_relay::Relay` sidecar test:
 /// incremental edits on the same guest/thread, no early check/review/publish, active turn and question rejection,
 /// duplicate/restarted start & Finish, explicit Finish -> guarded check -> independent Reviewer -> waiting_for_review,
 /// and automated old-path regression.
@@ -978,7 +978,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
     server.abort();
 }
 
-/// Interactive task cancellation destroys the guest VM and releases its host VM slot; Gateway restart preserves idle
+/// Interactive task cancellation destroys the guest VM and releases its host VM slot; Hub restart preserves idle
 /// interactive state and allows retrying an interrupted Finish check.
 #[laravel::test(app = queue_app)]
 async fn interactive_mac_task_cancellation_cleanup_and_restart_recovery(app: Application) {
@@ -1027,7 +1027,7 @@ async fn interactive_mac_task_cancellation_cleanup_and_restart_recovery(app: App
         .await
         .unwrap();
 
-    // Gateway restart reconciliation preserves durable interactive idle state untouched.
+    // Hub restart reconciliation preserves durable interactive idle state untouched.
     orbit_hub_core::extensions::reconcile_enabled_runtimes().await;
     let after_restart = show(&s, &json!(task_id)).await;
     assert_eq!(after_restart["status"], "running");
@@ -1350,14 +1350,14 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
         )
         .await;
 
-        // 4. Simulate Gateway restart (`reconcile_runtime`): keeps R0 and buffered completion intact.
+        // 4. Simulate Hub restart (`reconcile_runtime`): keeps R0 and buffered completion intact.
         crate::extensions::reconcile_runtime("tasks").await;
         let still_pending = show(&s, &json!(task_id)).await;
         assert_eq!(still_pending["interactive"]["phase"], "dispatch_failed");
         assert_eq!(still_pending["interactive"]["pending_request_id"], pending_r0);
 
         // 5. Caller retries `task:start`: Conn deduplicates R0 -> returns `(thread-1, run_1)` with NO second launch,
-        //    and Gateway atomically replays the buffered `TurnFinished(run_1)` directly into `idle`!
+        //    and Hub atomically replays the buffered `TurnFinished(run_1)` directly into `idle`!
         let (status, retry_start) = start(&s, &created).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{retry_start}");
         let retry_op = lifecycle_done(&app, &retry_start["data"], "tasks.provision").await;
@@ -1557,17 +1557,17 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
         // 10. Turn 3 (omitted `request_id`) loses ack AND receives early `Event::TurnFailed` BEFORE retry.
         //     Replaying the exact same prompt without `request_id` reconciles it into true terminal `turn_failed`,
         //     which then allows a brand-new follow-up prompt on the same `thread-1`.
-        let t3_prompt = "PRIVATE_RETRY_WITHOUT_ID_7722";
+        let upstream_prompt = "PRIVATE_RETRY_WITHOUT_ID_7722";
         conn_state.drop_send_replies.store(1, Ordering::SeqCst);
-        let (t3_fail, is_err) = tool(
+        let (upstream_fail, is_err) = tool(
             &s,
             "task-turn",
-            json!({"task": task_id, "prompt": t3_prompt}),
+            json!({"task": task_id, "prompt": upstream_prompt}),
         )
         .await;
-        assert!(!is_err, "{t3_fail}");
-        let t3_fail_op = lifecycle_done(&app, &t3_fail["operation"], "tasks.turn").await;
-        assert_eq!(t3_fail_op.status, orbit_extension::OperationStatus::Failed);
+        assert!(!is_err, "{upstream_fail}");
+        let upstream_fail_op = lifecycle_done(&app, &upstream_fail["operation"], "tasks.turn").await;
+        assert_eq!(upstream_fail_op.status, orbit_extension::OperationStatus::Failed);
         let run_3 = {
             let sends = conn_state.sends.lock().unwrap();
             assert_eq!(sends.len(), 3);
@@ -1586,16 +1586,16 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
         .await;
 
         // Replay exact matching prompt without request_id -> reconciles R3 and replays TurnFailed!
-        let (t3_retry, is_err) = tool(
+        let (upstream_retry, is_err) = tool(
             &s,
             "task-turn",
-            json!({"task": task_id, "prompt": t3_prompt}),
+            json!({"task": task_id, "prompt": upstream_prompt}),
         )
         .await;
-        assert!(!is_err, "{t3_retry}");
-        let t3_retry_op = lifecycle_done(&app, &t3_retry["operation"], "tasks.turn").await;
+        assert!(!is_err, "{upstream_retry}");
+        let upstream_retry_op = lifecycle_done(&app, &upstream_retry["operation"], "tasks.turn").await;
         assert_eq!(
-            t3_retry_op.status,
+            upstream_retry_op.status,
             orbit_extension::OperationStatus::Succeeded
         );
         assert_eq!(conn_state.sends.lock().unwrap().len(), 3);
@@ -2134,7 +2134,7 @@ async fn start_with(s: &TestState, task: i64, body: Option<Value>) -> (StatusCod
     call(s, Method::POST, &format!("{T}/{task}/start"), body).await
 }
 
-/// Full isolated Gateway HTTP + MCP + real `orbit_agent::conn_relay::Relay` run of an interactive web task with no macOS
+/// Full isolated Hub HTTP + MCP + real `orbit_agent::conn_relay::Relay` run of an interactive web task with no macOS
 /// runner: a restricted Linux copy of the default with its private preview Route, edits on the same copy, thread and
 /// URL, no delivery before Finish, Finish holding the latest candidate without publication, and cancellation
 /// removing the copy, its Route and the preview.
@@ -2248,7 +2248,7 @@ async fn queued_task_edit_interactive_web_task_edits_a_private_linux_preview_unt
         assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
         finish_on(DEV, instance_id as u64, "web-t2", "thread-1", reply["run_id"].as_str().unwrap().into(), delivery_receipt(COMMIT_2)).await;
 
-        // A Gateway restart keeps the idle task, its copy and its preview; nothing was delivered before Finish.
+        // A Hub restart keeps the idle task, its copy and its preview; nothing was delivered before Finish.
         crate::extensions::reconcile_runtime("tasks").await;
         crate::extensions::settle_background().await;
         let idle = show(&s, &json!(task_id)).await;
@@ -2588,7 +2588,7 @@ async fn conn_server(state: &Arc<ConnMcpState>) -> (String, tokio::task::JoinHan
     (origin, server)
 }
 
-/// A Gateway whose node answers `task:turn` with the real relay against `origin`, and answers the
+/// A Hub whose node answers `task:turn` with the real relay against `origin`, and answers the
 /// relay's error unchanged as the agent's call server does.
 fn relay_app(origin: String) -> Application {
     let relay = Arc::new(Relay::new(LocalConn(origin), "/srv/workspace").unwrap());
@@ -2927,11 +2927,11 @@ async fn unmarked_or_malformed_conn_refusals_keep_the_generic_turn_failure() {
     server.abort();
 }
 
-/// The Gateway checks the coded refusal again: only the exact RPC code, `: ` and a safe text of at
+/// The Hub checks the coded refusal again: only the exact RPC code, `: ` and a safe text of at
 /// most 512 bytes names the cause. An old agent's generic refusal, a prefixed or unspaced code and
 /// a long, blank or multiline text keep the generic message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_gateway_checks_the_coded_refusal_again() {
+async fn the_hub_checks_the_coded_refusal_again() {
     let at_bound = format!("{}ü", "b".repeat(510));
     let answers: Arc<Mutex<VecDeque<Result<Value, String>>>> = Arc::new(Mutex::new(
         [
@@ -3132,7 +3132,7 @@ impl orbit_agent::task_check::Steps for LocalGitSteps {
     }
 }
 
-/// End-to-end Gateway HTTP + MCP + real `orbit_agent::task_check::check` proof for opt-in recovery
+/// End-to-end Hub HTTP + MCP + real `orbit_agent::task_check::check` proof for opt-in recovery
 /// of a verified clean commit on the task branch after initial interactive `dispatch_failed`:
 /// - reproduces `dispatch_failed` (`turns=0`, no thread/run/candidate), confirms startup reconcile
 ///   does not redispatch and normal Finish refuses `tasks.dispatch_unacknowledged`;

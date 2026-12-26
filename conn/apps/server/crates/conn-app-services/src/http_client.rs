@@ -315,7 +315,7 @@ pub async fn send(request: HttpRequest) -> Result<HttpResponse, HttpError> {
     send_with_client(client, request).await
 }
 
-/// Sends `request` through a specific [`Client`] (e.g. a custom-CA Gateway client).
+/// Sends `request` through a specific [`Client`] (e.g. a custom-CA Hub client).
 pub async fn send_with_client(
     client: &Client,
     request: HttpRequest,

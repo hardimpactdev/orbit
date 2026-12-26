@@ -1,5 +1,5 @@
 //! The prompt of a webhook task: `{{expression}}` placeholders filled in from the request.
-//! Follows `webhookTemplate.ts` in the T3 server.
+//! Follows `webhookTemplate.ts` in the upstream server.
 //!
 //! Untrusted values go between per-request tags (`<webhook-data-<frame id>>`), and their
 //! mentions (`$skill`, `@file`, `/command`, `conn-context:` links, the frame tag itself) are
@@ -542,7 +542,7 @@ fn is_currency_symbol(c: char) -> bool {
 
 const REDACTED: &str = "[redacted]";
 
-/// T3's `CREDENTIAL_NAME`:
+/// Upstream's `CREDENTIAL_NAME`:
 /// `/^(authorization|proxy-authorization|cookie|set-cookie|x-t3-relay-.*)$|token|secret|
 /// signature|key|password|auth|credential|hmac|jwt|assertion/i`. Without the `u` flag, `i`
 /// folds ASCII letters only.
@@ -620,7 +620,7 @@ fn search_params_object(text: &str) -> Json {
 
 // ---- Expressions -------------------------------------------------------------------------
 
-/// A segment `name[]` names an array: `Some("name")`. As T3's `/^(.*)\[\]$/`, the name has
+/// A segment `name[]` names an array: `Some("name")`. As upstream's `/^(.*)\[\]$/`, the name has
 /// no line terminator.
 fn wildcard_key(segment: &str) -> Option<&str> {
     segment
@@ -647,7 +647,7 @@ fn own_property<'a>(value: &'a Json, key: &str) -> Option<Property<'a>> {
     }
 }
 
-/// T3's `lookup`: walks `segments` from `root`. A segment ending in `[]` names an array, and
+/// Upstream's `lookup`: walks `segments` from `root`. A segment ending in `[]` names an array, and
 /// the rest of the path applies to each element; elements without the rest are dropped.
 fn lookup(root: &Json, segments: &[&str]) -> Option<Json> {
     let mut current = root;
@@ -691,7 +691,7 @@ fn lookup(root: &Json, segments: &[&str]) -> Option<Json> {
     Some(current.clone())
 }
 
-/// T3's `webhookExpressionResolver`: one per request, so the body parses once.
+/// Upstream's `webhookExpressionResolver`: one per request, so the body parses once.
 pub(crate) struct ExpressionResolver<'a> {
     request: &'a WebhookRequest,
     body: OnceCell<Option<Json>>,
@@ -713,7 +713,7 @@ impl<'a> ExpressionResolver<'a> {
         }
     }
 
-    /// The body as T3's `parseBody` reads it: a form when the content type says so,
+    /// The body as upstream's `parseBody` reads it: a form when the content type says so,
     /// otherwise any body that parses as JSON.
     fn parsed_body(&self) -> Option<&Json> {
         self.body
@@ -769,7 +769,7 @@ impl<'a> ExpressionResolver<'a> {
     }
 }
 
-/// T3's `webhookExpressionResolver(request)(expression)`; `None` is `undefined`.
+/// Upstream's `webhookExpressionResolver(request)(expression)`; `None` is `undefined`.
 pub fn resolve_expression(request: &WebhookRequest, expression: &str) -> Option<Json> {
     ExpressionResolver::new(request).resolve(expression)
 }
@@ -816,7 +816,7 @@ pub(crate) fn scalar_text(value: &Json) -> Option<Cow<'_, str>> {
 
 // ---- Rendering ---------------------------------------------------------------------------
 
-/// The next `{{...}}` with no brace inside, as T3's `/\{\{([^{}]*)\}\}/g` finds it:
+/// The next `{{...}}` with no brace inside, as upstream's `/\{\{([^{}]*)\}\}/g` finds it:
 /// (text before, inside, text after).
 fn next_placeholder(text: &str) -> Option<(&str, &str, &str)> {
     let mut from = 0;
@@ -852,7 +852,7 @@ fn word_at(chars: &[char], at: usize, word: &str) -> bool {
     count == word.chars().count()
 }
 
-/// The length in characters of T3's `MENTION` match at `at`, or 0:
+/// The length in characters of upstream's `MENTION` match at `at`, or 0:
 /// `/[\p{Sc}@]|(?<=^|\s)\/(?=[^\s/]+(?:\s|$))|conn-context(?=:)|webhook(?=-data)/giu`.
 fn mention_at(chars: &[char], at: usize) -> usize {
     let Some(&c) = chars.get(at) else {
@@ -904,7 +904,7 @@ fn break_mentions(text: &str) -> String {
     out
 }
 
-/// T3's `renderWebhookPrompt`. Each `{{expression}}` becomes the value it names, framed
+/// Upstream's `renderWebhookPrompt`. Each `{{expression}}` becomes the value it names, framed
 /// with `<webhook-data-<frame_id>>` tags and its mentions broken, or the bare value when
 /// `raw`. A value that resolves to nothing (or to `""` when `raw`) renders empty and is
 /// listed in `missing`, once.
@@ -1219,7 +1219,7 @@ mod tests {
         assert_eq!(rendered.prompt, "", "prompt");
     }
 
-    // Beyond T3's tests: the JavaScript rules the port reproduces.
+    // Beyond upstream's tests: the JavaScript rules the port reproduces.
 
     #[test]
     fn numbers_print_as_javascript_prints_them() {

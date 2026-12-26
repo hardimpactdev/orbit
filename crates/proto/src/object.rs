@@ -1,10 +1,10 @@
-//! Objects between the Gateway and a node: Instance exports, seed archives and database dumps. They live in JetStream
-//! object store buckets the Gateway makes, two per node:
+//! Objects between the Hub and a node: Instance exports, seed archives and database dumps. They live in JetStream
+//! object store buckets the Hub makes, two per node:
 //!
 //! - [`out_bucket`] `<prefix>-out-<node>`: the node writes its exports there. It may only publish into the bucket's
 //!   subjects ([`chunk_subject`], [`meta_subject`]); it has no read API on any bucket.
-//! - [`in_bucket`] `<prefix>-in-<node>`: only the Gateway writes there. The node reads an object through the Gateway's
-//!   object relay ([`crate::subject::object_read`]), one window of chunks per request: the Gateway checks the request and
+//! - [`in_bucket`] `<prefix>-in-<node>`: only the Hub writes there. The node reads an object through the Hub's
+//!   object relay ([`crate::subject::object_read`]), one window of chunks per request: the Hub checks the request and
 //!   has `nats-server` send the chunks straight to the node's own inbox (a batched JetStream direct get).
 //!
 //! A node never holds a JetStream read API: the server sends a read's answer to whatever reply subject the request
@@ -23,12 +23,12 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 #[path = "../tests/support/mod.rs"]
 mod test_nats;
 
-/// `<prefix>-in-<node>`: what the Gateway hands node `node`.
+/// `<prefix>-in-<node>`: what the Hub hands node `node`.
 pub fn in_bucket(prefix: &str, node: &str) -> String {
     format!("{prefix}-in-{node}")
 }
 
-/// `<prefix>-out-<node>`: what node `node` hands the Gateway.
+/// `<prefix>-out-<node>`: what node `node` hands the Hub.
 pub fn out_bucket(prefix: &str, node: &str) -> String {
     format!("{prefix}-out-{node}")
 }
@@ -42,7 +42,7 @@ pub fn is_out_name(name: &str) -> bool {
 }
 
 /// `$O.<bucket>.C.<name>`: the chunks of an object a node writes. The chunk subject is named after the object, so the
-/// Gateway reads exactly the chunks of the object it was told about.
+/// Hub reads exactly the chunks of the object it was told about.
 pub fn chunk_subject(bucket: &str, name: &str) -> String {
     format!("$O.{bucket}.C.{name}")
 }
@@ -57,7 +57,7 @@ pub fn meta_subject(bucket: &str, name: &str) -> String {
 /// `after` (0 for the first chunk).
 ///
 /// With `batch`, `nats-server` answers with up to `batch` chunks, stopping once `max_bytes` are sent, and then a
-/// `204 EOB` that says how many chunks are left. The Gateway caps both. Without `batch`, the Gateway answers with one
+/// `204 EOB` that says how many chunks are left. The Hub caps both. Without `batch`, the Hub answers with one
 /// chunk under [`SEQ_HEADER`]. In both cases it refuses or ends a read itself with [`STATUS_HEADER`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadRequest {
@@ -88,7 +88,7 @@ pub const STATUS_HEADER: &str = "Orbit-Object-Status";
 pub const END: &str = "end";
 /// The object is not in the node's in-bucket.
 pub const MISSING: &str = "missing";
-/// The Gateway could not read the object.
+/// The Hub could not read the object.
 pub const FAILED: &str = "failed";
 
 /// The chunk size of the objects a node writes.
@@ -275,7 +275,7 @@ enum Reply {
     Chunk(u64),
     /// The window is over; this many chunks follow it.
     WindowEnd(u64),
-    /// The only chunk of the answer, from a Gateway that sends one chunk per request.
+    /// The only chunk of the answer, from a Hub that sends one chunk per request.
     Single(u64),
     /// No chunk follows `after`.
     End,
@@ -324,7 +324,7 @@ struct Window {
     started: bool,
 }
 
-/// Reads object `name` from the node's own in-bucket through the Gateway's object relay, one window of chunks per
+/// Reads object `name` from the node's own in-bucket through the Hub's object relay, one window of chunks per
 /// request. Each request goes with a fresh reply subject in the node's inbox (the client's inbox prefix), where the
 /// chunks arrive. The next window is requested once the caller took every chunk of the last one.
 pub struct Reader {
@@ -720,10 +720,10 @@ mod tests {
         failed(cut.next().await);
     }
 
-    /// A Gateway that knows no windows ignores them and answers each request with one chunk or a status.
+    /// A Hub that knows no windows ignores them and answers each request with one chunk or a status.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_reader_takes_single_chunks_from_an_older_gateway() {
+    async fn live_nats_a_reader_takes_single_chunks_from_an_older_hub() {
         let nats = test_nats::DisposableNats::start().await;
         let hub = async_nats::connect(&nats.url).await.unwrap();
         relay(&hub, |client, request, inbox| async move {

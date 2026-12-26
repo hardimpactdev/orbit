@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""The inner fleet's nodes and roles, through the inner Gateway's API. Runs as root in a base or clone (the container that
+"""The inner fleet's nodes and roles, through the inner Hub's API. Runs as root in a base or clone (the container that
 holds the inner fleet), where `incus` reaches the inner guests. API requests run from the registered serving guest.
 
-  fanout-fleet.py join    brings every app node to the joined state: the Gateway's agent on the node first (an older agent
-                          publishes on subjects the Gateway's NATS permissions refuse), then the end of any Operation
-                          still running on it, node:add when the Gateway does not know it (or when it stays offline:
+  fanout-fleet.py join    brings every app node to the joined state: the Hub's agent on the node first (an older agent
+                          publishes on subjects the Hub's NATS permissions refuse), then the end of any Operation
+                          still running on it, node:add when the Hub does not know it (or when it stays offline:
                           offline+force node:remove, then node:add again), and each of its roles active (node:role:add
                           for every role that is not). Idempotent: a joined fleet changes nothing.
-  fanout-fleet.py agents  puts the Gateway's agent on every joined node (a new version in its agent folder, `current`
+  fanout-fleet.py agents  puts the Hub's agent on every joined node (a new version in its agent folder, `current`
                           flipped, the unit restarted) and waits until each is online. orbit-clone.sh runtime and refresh
                           run it after a new runtime.
   fanout-fleet.py converge
@@ -19,7 +19,7 @@ holds the inner fleet), where `incus` reaches the inner guests. API requests run
   fanout-fleet.py attest [--json] [node...]
                           running-binary attestation: the SHA-256 of /proc/<MainPID>/exe of orbit-hub.service in the
                           gateway guest against its staged /opt/orbit-runtime/current/bin/orbit-hub, and of
-                          orbit-agent.service on each participating node (every app node by default) against the Gateway's
+                          orbit-agent.service on each participating node (every app node by default) against the Hub's
                           /opt/orbit-agent/current/bin/orbit-agent. A matching VERSION or `current` symlink proves nothing
                           about the process that runs. Exits 0 when every process runs its expected binary, 10 when one runs
                           a stale binary, 12 when the evidence is unobservable (MainPID 0, no /proc/<pid>/exe, no staged
@@ -43,7 +43,7 @@ API = "http://10.232.2.11:8080/api/v1"
 GATEWAY = "gateway"
 AGENT = "/opt/orbit-agent"
 RUNTIME = "/opt/orbit-runtime"
-GATEWAY_UNIT = "orbit-hub.service"
+HUB_UNIT = "orbit-hub.service"
 AGENT_UNIT = "orbit-agent.service"
 EXIT_STALE = 10
 EXIT_UNOBSERVABLE = 12
@@ -160,7 +160,7 @@ def wait_online(name, bound, *, after=None):
 
 def settle(name):
     """Waits until no Operation runs on the node (its own, or a converge of several nodes): one a stopped join left
-    behind holds the node, and the Gateway refuses node:add and node:role:add while it runs (operation.target_busy). Its
+    behind holds the node, and the Hub refuses node:add and node:role:add while it runs (operation.target_busy). Its
     outcome does not matter; join checks the node's state afterwards."""
     waited = False
     for scope in (name, "*"):
@@ -269,7 +269,7 @@ esac
         live=$staged_hash
     fi
 } 3<"$staged" || :
-# Missing local stage still permits attestation against the Gateway.
+# Missing local stage still permits attestation against the Hub.
 if [ -n "$exe" ] && [ -z "$live" ]; then live=$(hash_file "$exe"); fi
 if [ "$agent" = "$staged" ]; then agent_hash=$staged_hash; else agent_hash=$(hash_file "$agent"); fi
 printf '%s\n' "$version" "$agent_hash" "$staged_hash" "$pid" "$live"
@@ -277,7 +277,7 @@ printf '%s\n' "$version" "$agent_hash" "$staged_hash" "$pid" "$live"
 
 
 def inspect_guest(name):
-    unit = GATEWAY_UNIT if name == GATEWAY else AGENT_UNIT
+    unit = HUB_UNIT if name == GATEWAY else AGENT_UNIT
     agent = f"{AGENT}/current/bin/orbit-agent"
     staged = f"{RUNTIME}/current/bin/orbit-hub" if name == GATEWAY else agent
     result = guest(name, "sh", "-c", INSPECT, "inspect", unit, staged, agent, f"{AGENT}/current", check=False)
@@ -306,11 +306,11 @@ def inspect_fleet(nodes):
 
 
 def attest(nodes=None, *, observations=None):
-    """Running-binary attestation of the Hub and each participating Technician. Returns (exit code, evidence)."""
+    """Running-binary attestation of the Hub and each participating Orbit Agent. Returns (exit code, evidence)."""
     observations = observations or inspect_fleet(nodes or NODES)
-    gateway_expected = observations[GATEWAY]["staged"]
+    hub_expected = observations[GATEWAY]["staged"]
     agent_expected = observations[GATEWAY]["agent"][1]
-    targets = [(GATEWAY, "hub", GATEWAY_UNIT, gateway_expected, f"{RUNTIME}/current/bin/orbit-hub")]
+    targets = [(GATEWAY, "hub", HUB_UNIT, hub_expected, f"{RUNTIME}/current/bin/orbit-hub")]
     targets += [(name, "technician", AGENT_UNIT, agent_expected, f"{AGENT}/current/bin/orbit-agent")
                 for name in (nodes or list(NODES))]
     processes = []
@@ -375,7 +375,7 @@ def finish_publish(publications, observations, healthy, *, defer=False):
 
 
 def agent_current(name, gateway, running):
-    """Puts the Gateway's agent on the node: a new version next to the old one, `current` flipped, the unit restarted
+    """Puts the Hub's agent on the node: a new version next to the old one, `current` flipped, the unit restarted
     when already installed (a fresh unjoined guest gets the unit during node:add)."""
     version, digest = gateway
     if not version or not digest:
@@ -389,7 +389,7 @@ def agent_current(name, gateway, running):
         say(f"{name}: {AGENT_UNIT} ran {running['digest'][:12]} beside current {version}; restarted")
         return True
     if not re.fullmatch("[0-9a-f]{12}", version):
-        sys.exit("invalid Gateway agent build name")
+        sys.exit("invalid Hub agent build name")
     binary = subprocess.run(["incus", "file", "pull", f"{GATEWAY}{AGENT}/current/bin/orbit-agent", "-"],
                             capture_output=True, check=True).stdout
     if sha256(binary) != digest:
@@ -409,14 +409,14 @@ def agent_current(name, gateway, running):
 
 
 def agents():
-    """The Gateway's agent on every node, and every node online with it."""
+    """The Hub's agent on every node, and every node online with it."""
     observations = None
     healthy = {}
     publications = {}
     for name in NODES:
         n = node(name)
         if n is None:
-            sys.exit(f"{name}: unknown to the inner Gateway; join the fleet first (fanout-fleet.py join)")
+            sys.exit(f"{name}: unknown to the inner Hub; join the fleet first (fanout-fleet.py join)")
         if observations is None:
             observations = inspect_fleet(NODES)
         switched = agent_current(name, observations[GATEWAY]["agent"], observations[name])
@@ -454,7 +454,7 @@ def join(*, defer=False):
     healthy = {}
     publications = {}
     for name, spec in NODES.items():
-        # The Gateway's agent first: node:add and the online wait need its heartbeat, and the Gateway's NATS permissions
+        # The Hub's agent first: node:add and the online wait need its heartbeat, and the Hub's NATS permissions
         # refuse the subjects an older agent publishes on, so an older agent never comes online.
         if observations is None:
             observations = inspect_fleet(NODES)
@@ -518,11 +518,11 @@ def check(observations=None, healthy=None):
         failed |= not ok
         agent = version or "none"
         if not gw_version or not version or not digest or digest != gw_digest:
-            agent += f" (the Gateway has {gw_version})"
+            agent += f" (the Hub has {gw_version})"
             ok = False
             failed = True
         roles = " ".join(f"{role}={state}" for role, state in wanted.items())
-        online = "online" if n and n.get("online") else ("offline" if n else "unknown to the Gateway")
+        online = "online" if n and n.get("online") else ("offline" if n else "unknown to the Hub")
         print(f"{'ok  ' if ok else 'FAIL'}  {name:<9} {online}, agent {agent}, roles {roles}")
     code, evidence = attest(observations=observations)
     for line in attest_lines(evidence):

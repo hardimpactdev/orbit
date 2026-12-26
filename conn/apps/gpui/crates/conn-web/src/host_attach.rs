@@ -1,16 +1,16 @@
-//! [`HostSession::connect_or_start`]: Commander attaches to the host that already serves its
+//! [`HostSession::connect_or_start`]: Conn attaches to the host that already serves its
 //! socket, replaces one of another build, or launches one.
 //!
 //! - **Probe.** Nothing on the socket (no `host.sock`, or nobody accepts) is *absent*. Anything
 //!   that answers is authenticated before a byte of protocol is read, and classified:
 //!   - **Release** requires the command's attach requirement
 //!     ([`HostCommand::attach_requirement`]): the Developer ID requirement for
-//!     `dev.hardimpact.conn.cef-host` of Commander's team under the hardened runtime, with no code
+//!     `dev.hardimpact.conn.cef-host` of Conn's team under the hardened runtime, with no code
 //!     directory hash pin. Every build stamps its commit into the host bundle's `Info.plist`, so
 //!     the hash differs between builds that are otherwise compatible; the frozen `HELLO`
 //!     (protocol version, CEF archive digest, channel) decides whether a running host is kept.
 //!     A peer that fails the requirement is an imposter, and the start fails closed. An imposter
-//!     is never sent `Replaced`. A host this Commander launches itself must still be exactly its
+//!     is never sent `Replaced`. A host this Conn launches itself must still be exactly its
 //!     verified build ([`HostCommand::requirement`], pinned; see [`HostSession::launch`]).
 //!   - **Dev** requires the command's own requirement (same user), then *all* of: the peer's
 //!     executable (`proc_pidpath`) is exactly, canonically, the staged host
@@ -30,12 +30,12 @@
 //!   `HostExiting` on the previous session can still answer one last `HELLO`. It counts as
 //!   contention until the socket is free or a different incarnation answers.
 //! - **Mismatch reboot.** A fresh authenticated connection first revalidates the target (the
-//!   same process, still Commander's host and not a match; a successor that matches is attached
+//!   same process, still Conn's host and not a match; a successor that matches is attached
 //!   to instead, an imposter refused), then sends `SHUTDOWN` (`replaced`) as its first frame and
 //!   reads until the host's `SHUTDOWN` (`host_exiting`) or the end of the stream under a
 //!   cancellable deadline. Then it waits until `host.lock` is free, the old process is gone and
 //!   the staging lock is free, probing the socket throughout so a matching successor another
-//!   Commander started is attached to at once.
+//!   Conn started is attached to at once.
 //! - **Outcome.** Each probe that decides what happens to a running host is reported to the
 //!   process's [`set_attach_observer`] observer as an [`AttachNote`]: kept (attached), skipped
 //!   (left alone by [`HostSession::connect_existing`]), replaced, launched or absent, with the
@@ -101,7 +101,7 @@ pub enum AttachOutcome {
         /// Why it was not attached.
         why: String,
     },
-    /// Commander's host of another build (another `HELLO`) is being replaced.
+    /// Conn's host of another build (another `HELLO`) is being replaced.
     Replace {
         /// The replaced host's process id.
         pid: i32,
@@ -157,7 +157,7 @@ pub type AttachObserver = fn(&AttachNote);
 
 static ATTACH_OBSERVER: std::sync::RwLock<Option<AttachObserver>> = std::sync::RwLock::new(None);
 
-/// Sets the function that receives every [`AttachNote`] of this process (Commander logs them to
+/// Sets the function that receives every [`AttachNote`] of this process (Conn logs them to
 /// its `handover.log`); `None` stops reporting.
 pub fn set_attach_observer(observer: Option<AttachObserver>) {
     *ATTACH_OBSERVER
@@ -179,7 +179,7 @@ enum Auth {
     /// A peer that proved the attach requirement (Release) or every development proof: go on to
     /// the `HELLO`.
     Match(Connection),
-    /// Commander's development host of another build.
+    /// Conn's development host of another build.
     Mismatch(Connection, String),
     /// No proven profile holder. Drop the connection without sending a frame.
     Busy(String),
@@ -191,7 +191,7 @@ enum Probe {
     Absent,
     /// A matching host, attached.
     Attached(HostSession),
-    /// Commander's host of another build, with its process id.
+    /// Conn's host of another build, with its process id.
     Mismatch { pid: i32, why: String },
     /// A host is starting, leaving or answered nothing usable: look again shortly.
     Busy(String),
@@ -260,7 +260,7 @@ type Connector<'a> = dyn Fn(&PeerRequirement) -> Result<Connection, IpcError> + 
 
 /// [`authenticate`] with the connection attempts injected.
 ///
-/// `leaving` is the process id of a host this Commander already authenticated and sent
+/// `leaving` is the process id of a host this Conn already authenticated and sent
 /// `Replaced`. While it leaves it lets go of its socket, profile and lock in turn, so a
 /// connection that reached it just before it stopped accepting can find it no longer holding
 /// the profile (or already gone): a development peer with that pid that fails a proof is that
@@ -272,12 +272,12 @@ fn authenticate_with(
     connect: &Connector<'_>,
 ) -> Result<Option<Auth>, LaunchError> {
     match command.channel {
-        // Any build of Commander's Developer ID host: its `HELLO` decides (see the module docs).
+        // Any build of Conn's Developer ID host: its `HELLO` decides (see the module docs).
         AppChannel::Release => match connect(&command.attach_requirement) {
             Ok(conn) => Ok(Some(Auth::Match(conn))),
             Err(err) if is_absent(&err) => Ok(None),
             Err(IpcError::PeerRejected(why)) => Err(integrity(format!(
-                "the process on the CEF host socket is not Commander's host: {why}"
+                "the process on the CEF host socket is not Conn's host: {why}"
             ))),
             Err(err) => Err(ipc_error(err)),
         },
@@ -287,7 +287,7 @@ fn authenticate_with(
                 Err(err) if is_absent(&err) => return Ok(None),
                 Err(IpcError::PeerRejected(why)) => {
                     return Err(integrity(format!(
-                        "the process on the CEF host socket is not Commander's host: {why}"
+                        "the process on the CEF host socket is not Conn's host: {why}"
                     )));
                 }
                 Err(err) => return Err(ipc_error(err)),
@@ -398,7 +398,7 @@ impl DevFacts {
         };
         if !self.allowed.contains(running) {
             return Err(format!(
-                "the CEF host peer {pid} runs {}, not this Commander's host",
+                "the CEF host peer {pid} runs {}, not this Conn's host",
                 running.display()
             ));
         }

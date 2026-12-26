@@ -66,8 +66,8 @@ pub(super) struct ViewContext<'a> {
     pub task_slots_used: usize,
     /// [`crate::vpn::default_resolver`], the resolver of a node without an override.
     pub default_resolver: Option<std::net::Ipv4Addr>,
-    /// [`crate::vpn::gateway_destination`], the private destination every node's `hub.orbit` should resolve to.
-    pub gateway_destination: Option<std::net::Ipv4Addr>,
+    /// [`crate::vpn::hub_destination`], the private destination every node's `hub.orbit` should resolve to.
+    pub hub_destination: Option<std::net::Ipv4Addr>,
 }
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
@@ -82,7 +82,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     let broker = converge::broker_health(&n, liveness, reported.as_ref(), state.broker.agent_url());
     let dns_resolution = converge::dns_resolution_health(&n, liveness, reported.as_ref());
     let private_route =
-        converge::private_route_health(&n, liveness, reported.as_ref(), ctx.gateway_destination);
+        converge::private_route_health(&n, liveness, reported.as_ref(), ctx.hub_destination);
     let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca, ctx.approval.of(&n.name));
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
@@ -167,7 +167,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
 }
 
 /// The answer that carries a node's new NATS credentials: the nkey seed, shown this once. The
-/// Gateway keeps only the public key; the operator installs the seed on the node as the file
+/// Hub keeps only the public key; the operator installs the seed on the node as the file
 /// `ORBIT_NATS_CREDENTIALS` names (root, mode 0600).
 fn with_credentials(status: StatusCode, data: Value, seed: &str) -> Response {
     (
@@ -361,7 +361,7 @@ struct AddBody {
     /// root on a fresh node, as in Orbit's node add.
     #[serde(default = "default_ssh_user")]
     ssh_user: String,
-    /// A key in the Gateway's key folder; never a key itself.
+    /// A key in the Hub's key folder; never a key itself.
     #[serde(default = "default_ssh_key")]
     ssh_key: String,
     ssh_host_fingerprint: Option<String>,
@@ -477,7 +477,7 @@ async fn add(
     if !bootstrap::valid_key_name(&body.ssh_key) {
         return Err(ApiError::validation(
             "ssh_key",
-            "ssh_key must name a key in the Gateway's key folder",
+            "ssh_key must name a key in the Hub's key folder",
         ));
     }
     if !ssh::valid_fingerprint(&ssh_host_fingerprint) {
@@ -592,7 +592,7 @@ async fn add(
     // node.add issues the node's NATS key and installs its seed over SSH. A node that never
     // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
     // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`), and the
-    // serving host's existing agentless record can adopt Technician in place.
+    // serving host's existing agentless record can adopt Orbit Agent in place.
     let (op, revoke_old_identity) = super::transaction(async || {
         ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
         let existing = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?;
@@ -746,7 +746,7 @@ async fn check_enrollment(
     if is_serving && existing_address != Some(wireguard_ip) {
         return Err(ApiError::conflict(
             "node.serving_host",
-            "The serving host's address is configured by the Gateway.",
+            "The serving host's address is configured by the Hub.",
         ));
     }
     check_address_available(name, wireguard_ip).await?;
@@ -840,7 +840,7 @@ async fn add_without_agent(
     .await?;
     crate::vpn::refresh(state).await;
     let default_resolver = crate::vpn::default_resolver().await?;
-    let gateway_destination = crate::vpn::gateway_destination(state).await?;
+    let hub_destination = crate::vpn::hub_destination(state).await?;
     Ok((
         StatusCode::CREATED,
         data(view(
@@ -855,7 +855,7 @@ async fn add_without_agent(
                 approval: &db::provider_approval::load().await?,
                 task_slots_used: 0,
                 default_resolver,
-                gateway_destination,
+                hub_destination,
             },
         )),
     )
@@ -927,7 +927,7 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
                 approval: &db::provider_approval::load().await?,
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
-                gateway_destination: crate::vpn::gateway_destination(&state).await?,
+                hub_destination: crate::vpn::hub_destination(&state).await?,
             },
         ),
         &nats_seed,
@@ -975,7 +975,7 @@ fn check_self_enroll_platform(node: &db::Node) -> ApiResult<()> {
 }
 
 /// Refuses a new key for a node whose agent has connected with the key it holds, unless the request asks for
-/// re-enrollment by name and its caller has Gateway authority.
+/// re-enrollment by name and its caller has Hub authority.
 ///
 /// Any request from the node's WireGuard address acts as the node. A new key ends the running agent's access and
 /// hands the node's NATS identity to whoever asked, so the first enrollment is open to the peer and a repeat is not.
@@ -994,16 +994,16 @@ async fn check_self_enrollment(
         return Err(ApiError::conflict(
             "node.already_enrolled",
             format!(
-                "Node {} is enrolled and its agent has connected. A new key needs reenroll: true from a caller with Gateway authority; the current key then stops working.",
+                "Node {} is enrolled and its agent has connected. A new key needs reenroll: true from a caller with Hub authority; the current key then stops working.",
                 node.name
             ),
         ));
     }
-    super::require_access(state, caller, &access::Scope::Gateway).await
+    super::require_access(state, caller, &access::Scope::Hub).await
 }
 
 /// Self-enrolls the calling Linux or macOS WireGuard peer as a managed Orbit node, issuing a fresh
-/// per-node NATS nkey seed (returned once) and enabling Technician on the existing record in place.
+/// per-node NATS nkey seed (returned once) and enabling Orbit Agent on the existing record in place.
 /// The optional body `{"reenroll": true}` asks for a new key on an enrolled node
 /// ([`check_self_enrollment`]). iPhone and iPad peers (`ios` or `ipados`) stay operator devices.
 async fn self_enroll(
@@ -1085,7 +1085,7 @@ async fn list(
         None
     };
     let mut views = Vec::with_capacity(nodes.len());
-    let access = if access::has_gateway_authority(&state, &caller.node).await? {
+    let access = if access::has_hub_authority(&state, &caller.node).await? {
         None
     } else {
         Some(db::access::grants_of(&caller.node).await?.0)
@@ -1099,7 +1099,7 @@ async fn list(
     let fleet_root_ca = db::pki::root_certificate().await?;
     let task_slots_used = db::instances::awake_task_copy_counts().await?;
     let default_resolver = crate::vpn::default_resolver().await?;
-    let gateway_destination = crate::vpn::gateway_destination(&state).await?;
+    let hub_destination = crate::vpn::hub_destination(&state).await?;
     let approval = db::provider_approval::load().await?;
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
@@ -1127,7 +1127,7 @@ async fn list(
                 approval: &approval,
                 task_slots_used: used,
                 default_resolver,
-                gateway_destination,
+                hub_destination,
             },
         ));
     }
@@ -1145,7 +1145,7 @@ async fn show(
     let (can_access, accessible_by) = db::access::grants_of(&n.name).await?;
     let conn = if let Some(env) = db::conn::node_env_summary(&n.name).await?
         && (access::allows(&caller.node, &n.name).await?
-            || access::has_gateway_authority(&state, &caller.node).await?)
+            || access::has_hub_authority(&state, &caller.node).await?)
     {
         Some(env)
     } else {
@@ -1165,7 +1165,7 @@ async fn show(
             approval: &db::provider_approval::load().await?,
             task_slots_used,
             default_resolver: crate::vpn::default_resolver().await?,
-            gateway_destination: crate::vpn::gateway_destination(&state).await?,
+            hub_destination: crate::vpn::hub_destination(&state).await?,
         },
     );
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
@@ -1290,7 +1290,7 @@ async fn remove(
     if state.serving_node.as_deref() == Some(&node) {
         return Err(ApiError::conflict(
             "node.serving_host",
-            "The Gateway's serving host cannot be removed.",
+            "The Hub's serving host cannot be removed.",
         ));
     }
     let Removal { offline, force } = removal(&body)?;
@@ -1330,14 +1330,14 @@ async fn remove(
     Ok(accepted(op))
 }
 
-/// Removes Technician from the Gateway's serving host while it is reachable and returns its record
+/// Removes Orbit Agent from the Hub's serving host while it is reachable and returns its record
 /// to agentless, keeping its WireGuard address, public key, roles, and access grants intact.
 async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
     let n = find_node(&node).await?;
     if !state.is_serving_node(&node) {
         return Err(ApiError::conflict(
             "node.not_serving_host",
-            "Only the Gateway's serving host can return to agentless; use node:remove for other Nodes.",
+            "Only the Hub's serving host can return to agentless; use node:remove for other Nodes.",
         ));
     }
     if !n.agent || n.platform != "linux" {
@@ -1646,7 +1646,7 @@ async fn role_remove(
 }
 
 /// The body of a pool expansion. The API refuses a field it does not know; the action's params
-/// ([`orbit_proto::storage::PoolExpandRequest`]) ignore one, so Gateway and agent versions can differ.
+/// ([`orbit_proto::storage::PoolExpandRequest`]) ignore one, so Hub and agent versions can differ.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PoolExpandBody {
@@ -1744,7 +1744,7 @@ struct ActionBody {
     params: Value,
 }
 
-/// The action kinds the debug route sends. Each has no endpoint of its own, so the Gateway's records stay right, and
+/// The action kinds the debug route sends. Each has no endpoint of its own, so the Hub's records stay right, and
 /// neither its params nor its answer hold a secret, which the Operation would store. Every other kind is refused.
 pub(super) const DEBUG_ACTIONS: &[&str] = &[
     action::PING,
@@ -1901,7 +1901,7 @@ mod tests {
 
     #[laravel::test(app = crate::app::testing)]
     async fn whoami_and_self_enroll_work_for_linux_and_macos_peers(app: Application) {
-        use orbit_hub_test_support::GatewayRequests as _;
+        use orbit_hub_test_support::HubRequests as _;
         use std::net::Ipv4Addr;
 
         let mac_ip = Ipv4Addr::new(10, 44, 0, 42);
@@ -1983,8 +1983,8 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn linux_agentless_self_enroll_adopts_technician_in_place(app: Application) {
-        use orbit_hub_test_support::{GatewayRequests as _, SERVING_NODE};
+    async fn linux_agentless_self_enroll_adopts_agent_in_place(app: Application) {
+        use orbit_hub_test_support::{HubRequests as _, SERVING_NODE};
         use std::net::Ipv4Addr;
 
         let now = chrono::Utc::now();
@@ -2160,7 +2160,7 @@ mod tests {
 
     #[laravel::test(app = stored_broker_app)]
     async fn whoami_and_self_enroll_return_the_effective_brokers_agent_url(app: Application) {
-        use orbit_hub_test_support::GatewayRequests as _;
+        use orbit_hub_test_support::HubRequests as _;
         use std::net::Ipv4Addr;
 
         let mac_ip = Ipv4Addr::new(10, 44, 0, 42);
@@ -2185,7 +2185,7 @@ mod tests {
 
     #[laravel::test(app = crate::app::testing)]
     async fn self_enroll_issues_no_new_key_to_an_enrolled_node_without_approval(app: Application) {
-        use orbit_hub_test_support::{GatewayRequests as _, SERVING_NODE};
+        use orbit_hub_test_support::{HubRequests as _, SERVING_NODE};
         use std::net::Ipv4Addr;
 
         let mac_ip = Ipv4Addr::new(10, 44, 0, 42);
@@ -2230,14 +2230,14 @@ mod tests {
             .await
             .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
 
-        // Asking for re-enrollment is not enough without Gateway authority.
+        // Asking for re-enrollment is not enough without Hub authority.
         let refused = enroll().json(json!({"reenroll": true})).await;
         refused.assert_status(StatusCode::FORBIDDEN);
         let refused: serde_json::Value = refused.json();
         assert_eq!(refused["error"]["code"], "node_access.required");
         assert_eq!(key().await, second, "every refusal keeps the node's key");
 
-        // A grant to the Gateway node approves it.
+        // A grant to the Hub node approves it.
         crate::db::access::add_grant("nicks-mac", SERVING_NODE, chrono::Utc::now())
             .await
             .unwrap();

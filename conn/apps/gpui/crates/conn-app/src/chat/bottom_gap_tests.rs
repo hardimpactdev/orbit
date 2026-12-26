@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use super::card_shots::{hover, settle};
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 
 const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 720.0;
@@ -112,7 +112,7 @@ fn open(
     ctx: &mut HeadlessAppContext,
     theme_id: &str,
     thread: ThreadState,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let theme = conn_theme::theme_by_id(theme_id)
         .unwrap_or_else(|| panic!("{theme_id} is not a built-in theme"));
     let tokens = Tokens::derive(&theme);
@@ -134,7 +134,7 @@ fn open(
             cx,
             {
                 let tokens = tokens.clone();
-                move |window, cx| cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                move |window, cx| cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
             },
         )
         .unwrap_or_else(|error| panic!("no window: {error}"))
@@ -151,7 +151,7 @@ fn open(
 
 fn set_thread_no_paint(
     ctx: &mut HeadlessAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     mut thread: ThreadState,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -167,7 +167,7 @@ fn set_thread_no_paint(
 fn set_thread(
     ctx: &mut HeadlessAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     thread: ThreadState,
 ) {
     set_thread_no_paint(ctx, app, thread);

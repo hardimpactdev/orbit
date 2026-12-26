@@ -253,7 +253,7 @@ export async function targets({ w, steps, project, instance, as }: Context) {
   expect(JSON.stringify(activity)).not.toContain("proof-annotate.test");
 }
 
-// The Conn Server's own way to the Gateway: it may ask for its environment, and for no neighbour's.
+// The Conn Server's own way to the Hub: it may ask for its environment, and for no neighbour's.
 export function servicesDoor(w: World, container: string, own: string, sibling: string) {
   const source = `pid=$(systemctl show --property=MainPID --value conn-server.service)
 value() { tr '\\0' '\\n' <"/proc/$pid/environ" | sed -n "s/^$1=//p"; }

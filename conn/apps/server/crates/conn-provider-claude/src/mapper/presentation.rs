@@ -32,7 +32,7 @@ fn mcp_text(value: Option<&Value>, max: usize) -> Option<String> {
 }
 
 /// `normalizeMcpHttpUrl`, reduced: an `http`/`https` URL of at most 4096 bytes, unchanged.
-/// T3 passes it through `new URL(...)`, which also normalizes it; the CLI sends absolute URLs.
+/// Upstream passes it through `new URL(...)`, which also normalizes it; the CLI sends absolute URLs.
 fn mcp_http_url(value: Option<&Value>) -> Option<String> {
     let text = value?.as_str()?;
     if text.len() > 4096 || text.chars().any(char::is_whitespace) {
@@ -185,7 +185,7 @@ fn search_label(input: &Value) -> Option<String> {
             .rfind(|p| !p.is_empty() && *p != ".")
             .map(str::to_string)
     });
-    // Same order as T3: query+target, glob+target, glob, query, target.
+    // Same order as upstream: query+target, glob+target, glob, query, target.
     match (query, glob, target) {
         (Some(q), _, Some(t)) => Some(format!("Searched {q} in {t}")),
         (None, Some(g), Some(t)) => Some(format!("Searched files {g} in {t}")),
@@ -225,7 +225,7 @@ fn dynamic_title(name: &str, input: &Value) -> Option<String> {
     None
 }
 
-/// The row's title, in T3's order: a read's path, a search's label, the dynamic tool title,
+/// The row's title, in upstream's order: a read's path, a search's label, the dynamic tool title,
 /// then the MCP presentation.
 pub(crate) fn title(name: &str, input: &Value, presentation: &Presentation) -> Option<String> {
     let normalized: String = name
@@ -320,7 +320,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_presentation_follows_t3() {
+    fn mcp_presentation_follows_upstream() {
         let meta = json!([{
             "id": "toolu_1",
             "display_name": "Firecrawl scrape",
@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn titles_follow_t3() {
+    fn titles_follow_upstream() {
         let none = Presentation::default();
         assert_eq!(
             title("Read", &json!({"file_path": " /a/b.rs "}), &none).as_deref(),
@@ -409,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn web_search_fields_follow_t3() {
+    fn web_search_fields_follow_upstream() {
         let mut item = Map::new();
         let output = json!({"query": "q", "durationSeconds": 1.5, "results": [
             "text", {"tool_use_id": "t", "content": [{"title": "FIFA", "url": "https://fifa.com"}]}

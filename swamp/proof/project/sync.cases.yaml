@@ -10,7 +10,7 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: gateway-authority-snapshot
+  - id: hub-authority-snapshot
     batch: fresh-fleet
     covers: [main, read-only]
     summary: >-

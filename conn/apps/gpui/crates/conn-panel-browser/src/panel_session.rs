@@ -7,7 +7,7 @@
 //! - **Sessions.** A host asks for a session ([`PanelSessions::open`]); the hub starts the
 //!   service only then, queues the request until it is connected, and hands the host its
 //!   session. A host whose owner key the [`SessionLedger`] names first waits for the coalesced
-//!   recovery pass and attaches to the session an earlier Commander left; when no service was
+//!   recovery pass and attaches to the session an earlier Conn left; when no service was
 //!   left it creates one. Replies are matched to requests by id; `ForwardRequest` and
 //!   `ApiResponseObserved` go to the session's host.
 //! - **Fencing.** A session id means something only to the service (and the connection) that
@@ -53,11 +53,11 @@ pub trait ServiceTransport: Send + Sync {
     fn send_on(&self, connection: ConnectionId, command: ShellToService) -> Result<(), String>;
     /// Connects, starting the service if none runs.
     fn request(&self);
-    /// Looks for a service an earlier Commander left, never starting one.
+    /// Looks for a service an earlier Conn left, never starting one.
     fn recover(&self);
     /// Whether a service is connected now.
     fn connected(&self) -> bool;
-    /// Whether this process detached from the service for the next Commander.
+    /// Whether this process detached from the service for the next Conn.
     fn detaching(&self) -> bool;
     /// The connected service process, when one is connected.
     fn service_identity(&self) -> Option<crate::panel_service::ServiceIdentity>;
@@ -281,7 +281,7 @@ impl PanelSessions {
         Self::with(cx, |hub| hub.recovered_observers.push(Box::new(observer)));
     }
 
-    /// Whether this process detached from the service for the next Commander.
+    /// Whether this process detached from the service for the next Conn.
     pub fn detaching(cx: &mut App) -> bool {
         Self::with(cx, |hub| hub.transport.detaching())
     }
@@ -1077,7 +1077,7 @@ impl AutoService {
         self.lock().recoveries
     }
 
-    /// Makes a recovery pass find a service holding `sessions` (an earlier Commander's).
+    /// Makes a recovery pass find a service holding `sessions` (an earlier Conn's).
     pub fn leave_running(&self, sessions: Vec<SessionSnapshot>) {
         let mut state = self.lock();
         state.left_running = true;

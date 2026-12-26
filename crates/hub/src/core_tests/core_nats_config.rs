@@ -176,7 +176,7 @@ async fn live_nats_realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app
     let mut conn_profile = conn_client.subscribe(profile.clone()).await.unwrap();
 
     // The denial confirms that the server processed this client's earlier subscriptions
-    // before the Gateway publishes from its separate connection.
+    // before the Hub publishes from its separate connection.
     for (client, mut errors, forbidden_subject) in [
         (&hud_client, hud_errors, profile),
         (&conn_client, conn_errors, other_profile),

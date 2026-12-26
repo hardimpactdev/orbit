@@ -1,6 +1,6 @@
 //! The Orbit tool of the bar (`apps/web/src/laravelToolbar/ui/orbit.tsx`, `dependencies.tsx`,
-//! `useOrbit.ts`): the Instance behind the page, seen through the Orbit Gateway. The calls and
-//! their rules (shared Gateway client and allowlist, authorized environment, own-Instance write
+//! `useOrbit.ts`): the Instance behind the page, seen through the Orbit Hub. The calls and
+//! their rules (shared Hub client and allowlist, authorized environment, own-Instance write
 //! guard) live in `conn_web_toolbar::orbit`.
 //!
 //! Nothing here reaches Hub on its own. Navigation and captured responses only note the page's
@@ -13,7 +13,7 @@
 //! for the same domain (`A -> B -> A`), is dropped.
 //!
 //! The application log is a tail read every few seconds: Orbit's log stream is a Pusher channel
-//! the Gateway leases per call, and `conn-orbit`'s realtime follower covers the Tasks channel
+//! the Hub leases per call, and `conn-orbit`'s realtime follower covers the Tasks channel
 //! only, so the live stream is not ported.
 
 use std::collections::HashSet;
@@ -113,10 +113,10 @@ struct AppLog {
 /// What the bar knows about the page's Orbit Instance.
 pub struct OrbitTool {
     client: Option<OrbitToolClient>,
-    /// Tests: any use of the Gateway client panics (see [`OrbitTool::panic_on_gateway_for_test`]).
+    /// Tests: any use of the Hub client panics (see [`OrbitTool::panic_on_hub_for_test`]).
     #[cfg(test)]
-    gateway_tripwire: bool,
-    /// Tests: each Gateway use the tool asked for, in order.
+    hub_tripwire: bool,
+    /// Tests: each Hub use the tool asked for, in order.
     #[cfg(test)]
     pub(crate) calls_for_test: Vec<&'static str>,
     /// The page's domain, when Orbit could serve it: the entry shows for it.
@@ -164,7 +164,7 @@ impl OrbitTool {
         Self {
             client: OrbitToolClient::new().ok(),
             #[cfg(test)]
-            gateway_tripwire: false,
+            hub_tripwire: false,
             #[cfg(test)]
             calls_for_test: Vec::new(),
             domain: None,
@@ -193,29 +193,29 @@ impl OrbitTool {
         }
     }
 
-    /// Tests never reach the Gateway: the scheduler of a test cannot wait on Tokio. Uses are
+    /// Tests never reach the Hub: the scheduler of a test cannot wait on Tokio. Uses are
     /// still recorded in `calls_for_test`.
     #[cfg(test)]
     pub(super) fn offline_for_test(&mut self) {
         self.client = None;
     }
 
-    /// Tests: a Gateway client that panics on any use, the fake behind "diagnostics make no
-    /// Gateway call". Every call the tool makes takes its client from [`Self::gateway`].
+    /// Tests: a Hub client that panics on any use, the fake behind "diagnostics make no
+    /// Hub call". Every call the tool makes takes its client from [`Self::hub`].
     #[cfg(test)]
-    pub(super) fn panic_on_gateway_for_test(&mut self) {
+    pub(super) fn panic_on_hub_for_test(&mut self) {
         self.client = OrbitToolClient::new().ok();
         assert!(self.client.is_some(), "the fake needs a client to guard");
-        self.gateway_tripwire = true;
+        self.hub_tripwire = true;
     }
 
-    /// The Gateway client, for the call `what` about to be made.
-    fn gateway(&mut self, what: &'static str) -> Option<OrbitToolClient> {
+    /// The Hub client, for the call `what` about to be made.
+    fn hub(&mut self, what: &'static str) -> Option<OrbitToolClient> {
         #[cfg(test)]
         {
             assert!(
-                !self.gateway_tripwire,
-                "the toolbar reached the Orbit Gateway (OrbitToolClient): {what}"
+                !self.hub_tripwire,
+                "the toolbar reached the Orbit Hub (OrbitToolClient): {what}"
             );
             self.calls_for_test.push(what);
         }
@@ -366,11 +366,11 @@ impl WebToolbar {
         };
         self.orbit.state = OrbitState::Loading;
         cx.notify();
-        let Some(client) = self.orbit.gateway("resolve") else {
+        let Some(client) = self.orbit.hub("resolve") else {
             // Offline tests answer through `apply_orbit_authorization` themselves.
             if !cfg!(test) {
                 self.orbit.state = OrbitState::Refused(OrbitRefusal::Unavailable(
-                    "the Orbit Gateway client could not start.".to_owned(),
+                    "the Orbit Hub client could not start.".to_owned(),
                 ));
             }
             return;
@@ -455,7 +455,7 @@ impl WebToolbar {
         };
         let generation = self.orbit.generation;
         self.orbit.deps = Load::Loading;
-        let Some(client) = self.orbit.gateway("dependencies") else {
+        let Some(client) = self.orbit.hub("dependencies") else {
             return;
         };
         let task = conn_ui::RT.spawn(async move { client.dependencies(instance_id).await });
@@ -571,7 +571,7 @@ impl WebToolbar {
         if self.orbit.processes.wants_read() {
             self.orbit.processes = Load::Loading;
         }
-        let Some(client) = self.orbit.gateway("processes") else {
+        let Some(client) = self.orbit.hub("processes") else {
             return;
         };
         self.orbit.reading_processes = true;
@@ -635,7 +635,7 @@ impl WebToolbar {
             self.orbit.process_log = (Some(process.id), ProcessLog::Reading);
             cx.notify();
         }
-        let Some(client) = self.orbit.gateway("process-log") else {
+        let Some(client) = self.orbit.hub("process-log") else {
             return;
         };
         self.orbit.reading_process_log = true;
@@ -695,7 +695,7 @@ impl WebToolbar {
         }
         let generation = self.orbit.generation;
         self.orbit.last_app_log = Some(Instant::now());
-        let Some(client) = self.orbit.gateway("app-log") else {
+        let Some(client) = self.orbit.hub("app-log") else {
             return;
         };
         self.orbit.reading_app_log = true;
@@ -762,7 +762,7 @@ impl WebToolbar {
             *error = None;
         }
         for process in targets {
-            let Some(client) = self.orbit.gateway("process-action") else {
+            let Some(client) = self.orbit.hub("process-action") else {
                 continue;
             };
             self.orbit.busy.insert(process.id);

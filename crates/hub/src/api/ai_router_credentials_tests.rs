@@ -1,5 +1,5 @@
 //! Hub-issued per-Instance AI Router credentials, asked for as a Linux node does: over the extension's private NATS
-//! credential responder, with the Gateway's own database and extension host behind it.
+//! credential responder, with the Hub's own database and extension host behind it.
 //! - each Instance (`default` and its siblings) gets its own random credential, never derived from a node seed, and a
 //!   repeated fetch returns the same one, also after the node's NATS key changes;
 //! - a revocation is durable: repeated fetches and checks see it; siblings and `default` keep working;
@@ -8,7 +8,7 @@
 //!   feature Instance without a guard is untagged and keeps every model;
 //! - production Instances and other nodes' Instances get no credential.
 //!
-//! The offline tests call the authenticated request handler with the Gateway host. The live tests need a
+//! The offline tests call the authenticated request handler with the Hub host. The live tests need a
 //! `nats-server`: run them with `ORBIT_TEST_NATS_SERVER` set and `--ignored`.
 
 use chrono::Utc;
@@ -27,11 +27,11 @@ const OTHER: &str = "credential-other";
 /// The subject prefix the test auth callout expects.
 const PREFIX: &str = "alt";
 
-/// A live NATS server with the Gateway's auth callout, and a Gateway that answers on it.
+/// A live NATS server with the Hub's auth callout, and a Hub that answers on it.
 async fn hub() -> (Live, Application, [KeyPair; 2]) {
     let keys = [KeyPair::new_user(), KeyPair::new_user()];
     let live = Live::start(&[(NODE, &keys[0]), (OTHER, &keys[1])]).await;
-    let nats = live.gateway.clone();
+    let nats = live.hub.clone();
     let app = crate::app::testing_builder(move |state| {
         state.nats = nats.clone();
         state.subject_prefix = PREFIX.into();
@@ -146,14 +146,14 @@ async fn live_nats_proxy_merge_disabled_models_keep_linux_credentials() {
     let (live, app, keys) = hub().await;
     app.scope(async || {
         let ([node, _], (id, _, _)) = fleet(&live, &keys).await;
-        // A fresh Gateway must serve Linux credentials before any model setup.
+        // A fresh Hub must serve Linux credentials before any model setup.
         crate::extensions::reconcile_runtime("ai-router").await;
         // The node requests on a separate connection. A socket flush can finish
-        // before NATS processes the Gateway's SUB, so wait for a reply on that connection.
-        live.gateway
+        // before NATS processes the Hub's SUB, so wait for a reply on that connection.
+        live.hub
             .request("$JS.API.INFO", Default::default())
             .await
-            .expect("NATS processed the Gateway's credential subscription");
+            .expect("NATS processed the Hub's credential subscription");
         let (key, _) = issued(&node, id).await;
         enable_models().await;
         assert_eq!(issued(&node, id).await.0, key);

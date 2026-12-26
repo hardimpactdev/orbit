@@ -1,14 +1,14 @@
 //! Where a thread's terminal runs, and which session belongs to which thread.
 //!
 //! A terminal belongs to the thread on screen. Its shell runs on the thread's server, through
-//! that connection's `terminal.*` RPCs (T3 Conn's terminal protocol), so it outlives this app.
+//! that connection's `terminal.*` RPCs (upstream's terminal protocol), so it outlives this app.
 //! That holds for a server on this Mac too, and before Orbit confirms one: the terminal waits for
 //! the connection. Only the offline demo fixture, which has no server, gets a local PTY.
 //! Sessions are keyed by environment and thread, so one thread's terminal never shows on another.
 
 use conn_contract::TerminalAttachInput;
 
-/// The id T3 Conn gives a thread's first terminal (`DEFAULT_THREAD_TERMINAL_ID`).
+/// The id upstream gives a thread's first terminal (`DEFAULT_THREAD_TERMINAL_ID`).
 pub const DEFAULT_TERMINAL_ID: &str = "term-1";
 
 /// The most characters one `terminal.write` may carry: the contract allows 65 536 UTF-16 units.

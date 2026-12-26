@@ -94,7 +94,7 @@ fn empty_hidden_threads() -> Value {
 }
 
 /// Checks one section value of a patch at `path`. A null value removes the section and passes for every section but
-/// `workspaces`, which always stays a list. Existence checks against the Gateway's tables go to the validator's lookups.
+/// `workspaces`, which always stays a list. Existence checks against the Hub's tables go to the validator's lookups.
 pub(crate) fn check(v: &mut Validator, section: &str, path: &str, value: &Value) {
     if value.is_null() && section != WORKSPACES {
         return;

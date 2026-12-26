@@ -1,6 +1,6 @@
-//! Keeps Conn CEF Host warm while Commander owns the browser profile. A handover guest
+//! Keeps Conn CEF Host warm while Conn owns the browser profile. A handover guest
 //! can only observe until takeover. The exclusive owner reuses a promoted session or starts
-//! one on a background thread through [`commander_launcher`]. The host installs CEF if needed.
+//! one on a background thread through [`conn_mac_launcher`]. The host installs CEF if needed.
 //!
 //! New hosts keep running with no pages. An inherited host may still exit on its old idle
 //! timer, so a clean exit with no views requests a bounded restart. A failed launch or lost
@@ -8,14 +8,14 @@
 //!
 //! How the process leaves its host when it quits is [`HostQuitMode`]: an explicit quit (Quit,
 //! `Cmd+Q`, the last window, a refused or cancelled handover) shuts it down ([`shutdown`]); an
-//! update restart or a completed handover detaches ([`detach`]) so the next Commander reattaches
+//! update restart or a completed handover detaches ([`detach`]) so the next Conn reattaches
 //! to it. Either cancels a start under way.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use conn_web::host_runtime::{HostRuntime, QuitMode, commander_launcher};
+use conn_web::host_runtime::{HostRuntime, QuitMode, conn_mac_launcher};
 use conn_web::{WebError, WebRuntimeState};
 use gpui_kit::{App, AsyncApp};
 
@@ -174,7 +174,7 @@ pub enum HostQuitMode {
     /// An explicit quit: the host is asked to exit and is reaped ([`shutdown`]).
     #[default]
     Shutdown,
-    /// An update restart or a completed handover: the host keeps running for the next Commander,
+    /// An update restart or a completed handover: the host keeps running for the next Conn,
     /// which reattaches to it ([`detach`]).
     Detach,
 }
@@ -209,7 +209,7 @@ pub fn shutdown() {
     HostRuntime::global().shutdown();
 }
 
-/// Lets go of the browser host at quit and leaves it running for the next Commander: a start
+/// Lets go of the browser host at quit and leaves it running for the next Conn: a start
 /// under way is cancelled, a running session's connection closes with nothing sent, and the
 /// host keeps its pages for its disconnect grace. Idempotent.
 pub fn detach() {
@@ -255,7 +255,7 @@ pub fn begin(cx: &mut App) {
         .spawn(move || {
             let started = Instant::now();
             let result = match std::env::current_exe() {
-                Ok(exe) => runtime.start(commander_launcher(exe)),
+                Ok(exe) => runtime.start(conn_mac_launcher(exe)),
                 Err(err) => Err(WebError::Io(err)),
             };
             log::debug!("CEF host start settled after {:?}", started.elapsed());

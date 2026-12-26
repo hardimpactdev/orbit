@@ -16,7 +16,7 @@ use serde_json::Value;
 /// The tool-output key a proposal travels under. Distinct from `orbitTask`, which only a created Hub task uses.
 pub const ORBIT_TASK_BRIEF_PROPOSAL_KEY: &str = "orbitTaskBriefProposal";
 
-/// The Conn Station tool that checks a proposal and returns it under [`ORBIT_TASK_BRIEF_PROPOSAL_KEY`]. It writes
+/// The Conn Server tool that checks a proposal and returns it under [`ORBIT_TASK_BRIEF_PROPOSAL_KEY`]. It writes
 /// nothing: no Hub request, no task id, no task link, no board change, and no proposed command runs.
 pub const BRIEF_PROPOSAL_TOOL: &str = "propose_orbit_task_brief";
 
@@ -41,7 +41,7 @@ const SLUG_MAX: usize = 100;
 const REPO_MAX: usize = 200;
 const REF_MAX: usize = 255;
 
-/// One criterion in an Orbit draft. Progress belongs to the Gateway.
+/// One criterion in an Orbit draft. Progress belongs to the Hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalObjective {
@@ -905,7 +905,7 @@ mod tests {
                     "deliverables": [command("contract-tests")]
                 },
                 {
-                    "title": "Station tool",
+                    "title": "Conn Server tool",
                     "slice": "Non-writing tool",
                     "problem": ["No tool emits a proposal."],
                     "deliverables": [
@@ -1106,7 +1106,7 @@ mod tests {
     fn brief_proposal_represents_incomplete_proposals_honestly() {
         let mut value = ready();
         value["subtasks"][1]["deliverables"] = json!([]);
-        value["proof"] = json!(["Check the Station tool"]);
+        value["proof"] = json!(["Check the Conn Server tool"]);
         let incomplete = OrbitTaskBriefProposal::parse(&value).expect("preview");
         assert_eq!(codes(&incomplete.readiness), ["validation_failed"]);
         assert!(incomplete.submission_objectives().is_empty());

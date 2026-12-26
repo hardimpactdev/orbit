@@ -1,6 +1,6 @@
 //! `activity:list` and `activity:show`: the Activity rows [`super::audit`] records, newest first. Ported from the old
-//! Rust Gateway's `activity_list.rs` and `activity_http.rs` (ActivitiesController, ListActivitiesAction,
-//! ActivityData), with the Gateway’s envelope, cursor pagination and node names.
+//! Rust Hub's `activity_list.rs` and `activity_http.rs` (ActivitiesController, ListActivitiesAction,
+//! ActivityData), with the Hub’s envelope, cursor pagination and node names.
 
 use axum::extract::{Path, Query, rejection::QueryRejection};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -50,7 +50,7 @@ struct ListQuery {
     include_reads: Option<String>,
 }
 
-/// A loose time: RFC 3339 with an offset or `Z`, or a date or date-time without one, read in the Gateway's
+/// A loose time: RFC 3339 with an offset or `Z`, or a date or date-time without one, read in the Hub's
 /// timezone (UTC).
 fn parse_since(text: &str) -> Option<DateTime<Utc>> {
     if let Ok(t) = DateTime::parse_from_rfc3339(text) {
@@ -204,7 +204,7 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::tests::GatewayRequests;
+    use crate::api::tests::HubRequests;
     use axum::http::{Method, StatusCode};
     use laravel::Application;
     use serde_json::{Value, json};

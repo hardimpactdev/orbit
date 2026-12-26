@@ -1,8 +1,8 @@
 //! What a thread's shell row asks of the user (approval, input, a failed or finished turn).
-//! The Station event stream (`conn-server`'s `orbit_events`) reads [`shell_need`]; outbox and
+//! The Conn Server event stream (`conn-server`'s `orbit_events`) reads [`shell_need`]; outbox and
 //! attempt ids use [`ulid`].
 //!
-//! Attention push (the `attention_outbox` writer and its drain to the Gateway) was removed in
+//! Attention push (the `attention_outbox` writer and its drain to the Hub) was removed in
 //! plan 227, phase 2D-3. [`SCHEMA`] stays as it was, so the migration of every store is
 //! unchanged and the rows an older release left in `attention_outbox` and `attention_sent`
 //! stay byte for byte. Nothing reads, sends, or deletes them.

@@ -31,7 +31,7 @@ pub struct ProjectConfig {
     pub workspace_root: String,
 }
 
-/// T3's `DEFAULT_IDLE_TIMEOUT_MS`.
+/// Upstream's `DEFAULT_IDLE_TIMEOUT_MS`.
 pub const DEFAULT_IDLE_SESSION: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,7 +71,7 @@ pub struct EngineConfig {
     /// `claude` child holds about 140 MiB). By default a native-resumable session closes after two minutes, others after thirty.
     pub idle_session: IdleTimeout,
     /// How long background work (a background subagent) may keep an idle session open past
-    /// `idle_session`. Default 4 hours, as T3.
+    /// `idle_session`. Default 4 hours, as upstream.
     pub idle_max_hold: Duration,
     /// How long shutdown lets an admitted launch commit or clean up after it cancels the
     /// launch's preparation. A launch still running then is left; the next start removes the
@@ -83,7 +83,7 @@ pub struct EngineConfig {
     pub title_generator: Option<Arc<dyn crate::TitleGenerator>>,
     /// Sees every turn start and end. None by default.
     pub turn_observer: Option<Arc<dyn crate::TurnObserver>>,
-    /// Captures a git checkpoint of the thread's workspace at each turn, as the T3 server
+    /// Captures a git checkpoint of the thread's workspace at each turn, as the upstream server
     /// does (`checkpoint.rs`). Off by default; the server turns it on.
     pub checkpoints: bool,
     /// Lets a new thread start bound to an existing folder (`existing_folder` launches and
@@ -101,14 +101,14 @@ pub struct EngineConfig {
     /// start. Default: the system's.
     pub zone: jiff::tz::TimeZone,
     /// Recover the runs and rollbacks a previous process left active (`restart.rs`), as the
-    /// T3 server does at start. Default on. Off for an inert rehearsal copy
+    /// Upstream server does at start. Default on. Off for an inert rehearsal copy
     /// (`CONN_SERVER_INERT`): its runs stay as imported, so nothing continues or touches a
     /// workspace the original still owns. The server holds the effects they replay until
     /// `/mcp` listens ([`Self::hold_effects`]).
     pub recover_runs: bool,
     /// Effects wait in the outbox until [`SqliteEngine::start_effects`]: a server whose host
     /// services start after the engine sets it, so an effect a restart replays finds them
-    /// ready (T3 starts its worker once its layers are built).
+    /// ready (upstream starts its worker once its layers are built).
     pub hold_effects: bool,
     /// `continueThreadsAfterServerUpdate`, resolved per project by the server.
     pub restart_policy: crate::RestartPolicy,
@@ -129,7 +129,7 @@ pub(crate) struct OpenPause {
 /// See [`EngineConfig::command_output_tap`].
 pub type CommandOutputTap = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
-/// `RuntimePolicyV2Override` in T3's `RuntimePolicy.ts`: fields that replace the policy the
+/// `RuntimePolicyV2Override` in upstream's `RuntimePolicy.ts`: fields that replace the policy the
 /// engine derives from the thread.
 #[derive(Clone, Debug, Default)]
 pub struct RuntimePolicyOverride {
@@ -202,7 +202,7 @@ pub struct SqliteEngine {
     _lock: Arc<std::fs::File>,
 }
 
-/// T3's `maxAttempts` for an effect, here for the host's cleanup of a closed thread.
+/// Upstream's `maxAttempts` for an effect, here for the host's cleanup of a closed thread.
 const CLOSE_ATTEMPTS: u32 = 5;
 /// How long an enable waits for an earlier settle to disable the thread's scheduled tasks: longer
 /// than all of the host's tries take.
@@ -326,7 +326,7 @@ pub(crate) struct Inner {
     /// reaper closes each once its work ends or its hold runs out.
     pub(crate) detached: Mutex<Vec<(String, Arc<LiveThread>)>>,
     /// Agent tools of closed sessions whose shared process still runs, by thread, for the
-    /// thread's next session on that instance (T3 reuses the credential). Bounded by
+    /// thread's next session on that instance (upstream reuses the credential). Bounded by
     /// [`crate::runner::MAX_KEPT_TOOLS`].
     pub(crate) kept_tools: Mutex<HashMap<String, crate::runner::KeptTools>>,
     pub(crate) home: PathBuf,
@@ -494,7 +494,7 @@ impl SqliteEngine {
             .take()
             .unwrap_or_else(|| std::mem::take(&mut config.providers).into());
         store.providers = providers.clone();
-        // T3's `reconcileAfterProcessLoss`: what the previous process left unsettled is
+        // Upstream's `reconcileAfterProcessLoss`: what the previous process left unsettled is
         // cancelled when it was process-bound and runs again when it is replay-safe. An inert
         // copy cancels everything.
         store.reconcile_after_process_loss(config.recover_runs)?;
@@ -558,7 +558,7 @@ impl SqliteEngine {
             crate::families::end_orphaned_native_subagents(&mut tx, thread_id, "cancelled", None)?;
         }
         let mut effects = vec![];
-        // T3 holds the prompts queued in a thread the previous process left unfinished, also
+        // Upstream holds the prompts queued in a thread the previous process left unfinished, also
         // one whose only unfinished run is queued: the user decides when they go. Before any
         // replayed effect runs, so a replayed capture cannot start one. A buffered provider
         // notification is cancelled instead: its output went with the old process.
@@ -901,7 +901,7 @@ impl SqliteEngine {
     /// worktree it works in is still in use (`ProviderSessionManager.isLive`).
     pub async fn open_session_cwds(&self) -> Result<Vec<String>, String> {
         let threads: Vec<String> = crate::lock(&self.inner.live).keys().cloned().collect();
-        // A session a fresh run moved aside still runs in its folder (T3 checks each provider
+        // A session a fresh run moved aside still runs in its folder (upstream checks each provider
         // session, `storageCleanup.ts`). Its folder comes from memory: archiving deletes the
         // thread's session rows and closes only the current session.
         let detached: Vec<String> = crate::lock(&self.inner.detached)
@@ -927,7 +927,7 @@ impl SqliteEngine {
             .await
     }
 
-    /// The per-checkout lease (T3's `withWorkspaceLease`): turn starts, checkpoint captures and
+    /// The per-checkout lease (upstream's `withWorkspaceLease`): turn starts, checkpoint captures and
     /// rollbacks take it, and so do terminal starts and worktree removal. `None` when
     /// checkpoints are off.
     pub fn workspace_locks(&self) -> Option<Arc<conn_vcs::locks::WorkspaceLocks>> {
@@ -981,8 +981,8 @@ impl SqliteEngine {
 
     /// Closes the provider sessions that are idle now, by the engine's clock. The server's
     /// reaper does this on its own every half `idle_session`; a replay on a
-    /// [`crate::ManualClock`] calls it after it moves the clock, as T3's `TestClock.adjust`
-    /// wakes T3's idle release.
+    /// [`crate::ManualClock`] calls it after it moves the clock, as upstream's `TestClock.adjust`
+    /// wakes upstream's idle release.
     pub async fn release_idle_sessions(&self) {
         self.inner.reap_idle(self.inner.idle_session).await;
     }
@@ -1040,7 +1040,7 @@ impl From<commands::SelectionRefusal> for LaunchFailure {
 
 pub(crate) enum DispatchError {
     Rejected(String),
-    /// [`CommandError::ThreadArchived`]: the public dispatch names T3's error as the cause.
+    /// [`CommandError::ThreadArchived`]: the public dispatch names upstream's error as the cause.
     ThreadArchived(String),
     /// [`CommandError::SelectionRefused`]: the public dispatch names its kind in the cause.
     SelectionRefused(commands::SelectionRefusal),
@@ -1288,7 +1288,7 @@ impl Inner {
 
     /// `delegate_task` with isolation `worktree` (`workspaceStrategy: {type: "worktree"}`): the
     /// child's checkout is made before the command commits, as a worktree launch makes its
-    /// thread's, and the child thread records its branch and path. T3 prepares the same
+    /// thread's, and the child thread records its branch and path. Upstream prepares the same
     /// checkout after the command. Either way the checkout runs no setup script: the child's
     /// run waits in `preparing` while `/mcp` runs it (`prepared-run.release`). A command
     /// already accepted makes nothing: its child keeps the first checkout.
@@ -1503,7 +1503,7 @@ impl Inner {
 
     /// `ProviderSwitchService.plan` for a model change on the thread's instance: the provider
     /// classifies it (`planSelectionTransition`) against its live session's capabilities.
-    /// Without a session row the change applies at the next turn, as in T3. The plan travels
+    /// Without a session row the change applies at the next turn, as in upstream. The plan travels
     /// with the command to its handler as `selectionTransition`.
     async fn plan_selection(&self, mut command: Value) -> Result<Value, DispatchError> {
         if command["type"] != "thread.model-selection.set" {
@@ -1565,7 +1565,7 @@ impl Inner {
         Ok(command)
     }
 
-    /// `checkpoint.rollback` asks the thread's provider instance for its capabilities, as T3's
+    /// `checkpoint.rollback` asks the thread's provider instance for its capabilities, as upstream's
     /// admission does (`providerAdapters.get(..).getCapabilities()`); the handler checks them
     /// (`providerCapabilities`: the instance and its capabilities, or why there are none).
     async fn rollback_capabilities(&self, mut command: Value) -> Result<Value, DispatchError> {
@@ -1607,7 +1607,7 @@ impl Inner {
     }
 
     /// A message's run may switch providers; the handler checks that the run's instance takes
-    /// the history (`ensureContextHandoff`), as T3 asks `getCapabilities` of the target adapter.
+    /// the history (`ensureContextHandoff`), as upstream asks `getCapabilities` of the target adapter.
     async fn target_capabilities(&self, mut command: Value) -> Result<Value, DispatchError> {
         if command["type"] != "message.dispatch" {
             return Ok(command);
@@ -1798,7 +1798,7 @@ impl Inner {
                         store.outcome(&command_id).map_err(CommandError::Store)?
                     {
                         let seq = replay(&key, receipt, guard.is_some())?;
-                        // T3's `replayCommandReceipt` checks the queue again for these two.
+                        // Upstream's `replayCommandReceipt` checks the queue again for these two.
                         let only = command["runId"].as_str();
                         match command_type.as_str() {
                             "queue.resume" | "queued-run.start" => {
@@ -1851,7 +1851,7 @@ impl Inner {
                     }
                     match handler(&mut tx, command) {
                         Ok(effects) => {
-                            // The effects commit with the command (T3's `EventSink`), so a caller
+                            // The effects commit with the command (upstream's `EventSink`), so a caller
                             // that goes away now cannot lose them.
                             #[cfg(test)]
                             inner.test_commit_pause(&command_id);
@@ -1894,9 +1894,9 @@ impl Inner {
                         }
                         Err(e) => {
                             tx.rollback();
-                            // T3 records the refusal, so a retry gets it again instead of a second
+                            // Upstream records the refusal, so a retry gets it again instead of a second
                             // try. Refusals made before the decision (access, a disabled provider)
-                            // stay open, as T3's mode-limit refusals do.
+                            // stay open, as upstream's mode-limit refusals do.
                             if let CommandError::Rejected(refusal) = &e {
                                 store
                                     .record_refusal(&key, refusal)
@@ -2052,7 +2052,7 @@ impl Inner {
                 }
             }
             Effect::ThreadClosed { thread_id, reason } => {
-                // T3 revokes an archived or deleted thread's credentials
+                // Upstream revokes an archived or deleted thread's credentials
                 // (`revokeMcpCredential`), also one a shared process still holds.
                 if matches!(
                     reason,
@@ -2104,7 +2104,7 @@ impl Inner {
             .unwrap_or_else(|_| Err("the thread's settlement is still being applied".into()))
     }
 
-    /// The host's cleanup of a closed or settled thread, tried again with T3's effect backoff (100 ms,
+    /// The host's cleanup of a closed or settled thread, tried again with upstream's effect backoff (100 ms,
     /// doubling) up to [`CLOSE_ATTEMPTS`] times (`maxAttempts`); the last error is the
     /// effect's.
     async fn on_host(
@@ -2296,7 +2296,7 @@ impl Inner {
         Ok(())
     }
 
-    /// T3's `replayCommandReceipt`, before the launch makes anything: a receipt proves
+    /// Upstream's `replayCommandReceipt`, before the launch makes anything: a receipt proves
     /// execution only for the thread it was recorded against.
     async fn refuse_receipt_for_other_thread(
         &self,
@@ -2436,7 +2436,7 @@ impl Inner {
             .as_str()
             .map_or_else(|| format!("thread:{command_id}"), str::to_owned);
         let message_command_id = format!("{command_id}:initial-message");
-        // T3 reads the `:initial-message` receipt only when the claim needs a separate first
+        // Upstream reads the `:initial-message` receipt only when the claim needs a separate first
         // message; its own dispatch replays it then.
         self.refuse_receipt_for_other_thread(&command_id, &thread_id)
             .await?;
@@ -2543,7 +2543,7 @@ impl Inner {
                 (Value::Null, Value::Null)
             }
             // The worktree is made before the thread exists, so the launch answers once it is
-            // ready; T3's `prepared-run.*` progress commands stay refused.
+            // ready; upstream's `prepared-run.*` progress commands stay refused.
             Some("worktree") if input["reuseExistingThread"] != true => {
                 let id = command_id.clone();
                 let retried = self
@@ -2649,7 +2649,7 @@ impl Inner {
                     "threadId": thread_id,
                     "expectedEmpty": true,
                     "reuseProjectId": input["projectId"],
-                    // The launch's checkout, as T3 records it on the reused thread.
+                    // The launch's checkout, as upstream records it on the reused thread.
                     "branch": if branch.is_string() { branch.clone() } else { Value::Null },
                     "worktreePath": worktree_path.clone(),
                 });
@@ -2690,7 +2690,7 @@ impl Inner {
             #[cfg(test)]
             self.test_pause("launch.prepared").await;
             let created = self.dispatch_value(create).await;
-            // T3 removes a worktree that no thread recorded.
+            // Upstream removes a worktree that no thread recorded.
             self.settle_delegated_worktree(provisioned, &created).await;
             let (seq, replayed) = created.map_err(to_err)?;
             if replayed {
@@ -2782,7 +2782,7 @@ impl Inner {
             if reuse {
                 command["reuseProjectId"] = input["projectId"].clone();
             }
-            // The checkout the claim recorded, from the claim's own event: T3 carries the
+            // The checkout the claim recorded, from the claim's own event: upstream carries the
             // workspace with the accepted message.
             // A message already accepted replays from its receipt and needs none.
             let ids = (
@@ -2809,7 +2809,7 @@ impl Inner {
                 }
                 None => {}
             }
-            // T3 limits an agent's message to the modes it launched with: a thread a replay
+            // Upstream limits an agent's message to the modes it launched with: a thread a replay
             // or another launch made with broader modes refuses it.
             if created_by == "agent" {
                 command["modeLimit"] = json!({
@@ -2947,14 +2947,14 @@ pub(crate) fn rejected<E>(built: Result<E, String>) -> EngineError<E> {
     }
 }
 
-/// T3's generic dispatch failure texts (`GENERIC_ERROR_PREFIXES` in `UserFacingErrors.ts`).
+/// Upstream's generic dispatch failure texts (`GENERIC_ERROR_PREFIXES` in `UserFacingErrors.ts`).
 const GENERIC_DISPATCH_PREFIXES: [&str; 3] = [
     "Failed to dispatch orchestration V2 command",
     "Failed to dispatch orchestration command ",
     "Provider adapter failed while dispatching orchestration command ",
 ];
 
-/// The thread a command's receipt is kept for: T3's `commandThreadId`.
+/// The thread a command's receipt is kept for: upstream's `commandThreadId`.
 fn receipt_thread_id(command: &Value) -> String {
     let field = match command["type"].as_str().unwrap_or_default() {
         "thread.fork" | "thread.merge_back" => "targetThreadId",
@@ -3014,7 +3014,7 @@ fn replay(key: &ReceiptKey<'_>, receipt: Receipt, guarded: bool) -> Result<u64, 
     Ok(receipt.sequence)
 }
 
-/// A refused dispatch as the contract's error. An archive refusal names T3's
+/// A refused dispatch as the contract's error. An archive refusal names upstream's
 /// `ThreadManagementThreadArchivedError` as its `cause`, so `/mcp` can tell it apart.
 fn dispatch_refusal(command: &Value, error: DispatchError) -> EngineError<DispatchCommandError> {
     let body = |message: &str| {
@@ -3051,7 +3051,7 @@ fn selection_refused_cause(kind: commands::SelectionRefusalKind) -> Value {
     json!({"_tag": crate::SELECTION_REFUSED_ERROR, "refusal": kind.tag()})
 }
 
-/// An `OrchestrationV2DispatchCommandError` as T3's `ws.ts` builds it: a user-facing reason
+/// An `OrchestrationV2DispatchCommandError` as upstream's `ws.ts` builds it: a user-facing reason
 /// is both the `message` and the `detail`; without one, the generic message and no `detail`.
 fn dispatch_error_body(command_id: &str, command_type: &str, reason: &str) -> Value {
     let reason = reason.trim();
@@ -3615,7 +3615,7 @@ impl Engine for SqliteEngine {
             }
             // The launch runs on its own task, as a worktree delegate's dispatch does: once it
             // made a worktree or began a claim, a caller that goes away cannot skip its commit
-            // or its cleanup (T3 runs those parts uninterruptibly).
+            // or its cleanup (upstream runs those parts uninterruptibly).
             let inner = self.inner.clone();
             let detached = input.clone();
             tokio::spawn(async move {
@@ -3685,8 +3685,8 @@ impl Engine for SqliteEngine {
             }
             // No launch starts after the flag. Admitted ones get their worktree setup
             // cancelled (conn-vcs removes what it made) and a grace to commit or clean up, as
-            // T3 closes its preparation scope. A worktree a crash leaves stays on disk, as
-            // with T3.
+            // Upstream closes its preparation scope. A worktree a crash leaves stays on disk, as
+            // with upstream.
             let preparing: Vec<String> =
                 crate::lock(&self.inner.preparing).iter().cloned().collect();
             if let Some(host) = &self.inner.host {
@@ -3947,7 +3947,7 @@ impl Engine for SqliteEngine {
     }
 }
 
-/// The project and provider instance a command would start work on (T3's
+/// The project and provider instance a command would start work on (upstream's
 /// `assertDispatchTargetEnabled`), or `None` when it starts none or names no known thread.
 fn dispatch_target(
     tx: &Tx<'_>,
@@ -4173,7 +4173,7 @@ mod dispatch_error_tests {
     use super::dispatch_error_body;
 
     #[test]
-    fn a_reason_is_message_and_detail_as_t3_sends_it() {
+    fn a_reason_is_message_and_detail_as_upstream_sends_it() {
         let body = dispatch_error_body(
             "c",
             "message.dispatch",
@@ -4315,7 +4315,7 @@ async fn claim_answer_attachments(
 }
 
 /// An answer with `text` after it: one more entry of a list, a new paragraph of a text, or
-/// `text` alone for any other answer, a wrapped one too, as T3 makes it.
+/// `text` alone for any other answer, a wrapped one too, as upstream makes it.
 fn with_references(answer: Option<Value>, text: &str) -> Value {
     match answer {
         Some(Value::Array(mut list)) => {

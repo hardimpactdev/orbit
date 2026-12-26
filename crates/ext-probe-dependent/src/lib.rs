@@ -1,5 +1,5 @@
 //! A test-only extension that depends on the `probe` extension, to prove the dependency rules of the switch. The
-//! Gateway registers it only in its tests.
+//! Hub registers it only in its tests.
 
 use laravel::db::Migrations;
 use orbit_extension::{EncryptedColumn, EncryptedTable, Extension, Registry};
@@ -42,7 +42,7 @@ impl Extension for ProbeDependent {
     }
 }
 
-/// Adds the extension to the Gateway's registry.
+/// Adds the extension to the Hub's registry.
 pub fn register(registry: &mut Registry) {
     registry.register(ProbeDependent);
 }

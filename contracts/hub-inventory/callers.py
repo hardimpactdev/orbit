@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Every HTTP call Conn and Orbit's own clients make to the Orbit Gateway, checked against source.
+"""Every HTTP call Conn and Orbit's own clients make to the Orbit Hub, checked against source.
 
 `callers.json` names each call site: the file, what the scanner sees there (method and path shape),
-the Gateway call or calls it makes, who owns it and its support status. This script scans the
-source for Gateway calls and fails when the two disagree:
+the Hub call or calls it makes, who owns it and its support status. This script scans the
+source for Hub calls and fails when the two disagree:
 
 - a call in source that no row covers (a new literal, a new relative join, a new allowlist arm, a
   call through a helper the inventory does not know);
 - a row whose call is no longer in its file, or whose file now has more such sites than it names
   (one, unless the row gives a `count`);
 - a row whose calls no longer match what the source derives (the toolbar's action words);
-- a `supported` row whose route the Gateway document does not serve, or a gap the document now
+- a `supported` row whose route the Hub document does not serve, or a gap the document now
   serves;
 - a gap without an owner and a concrete reason;
 - a boundary that guards dynamic calls (the conn-orbit allowlist, thread_filings' one call) that
   changed shape;
 - a classified non-call (the test-only panels helper) that became a call;
-- a Commander request Hub does not serve that the `commander` block does not decide: a live gap
-  call of a Commander client, or a release 2214 `unsupported` id that is no decision, no Station
+- a Conn request Hub does not serve that the `conn_client` block does not decide: a live gap
+  call of a Conn client, or a release 2214 `unsupported` id that is no decision, no Conn Server
   entry and no GAP with a retirement. A decision is a served replacement (checked against
   docs/openapi.json and the call site) or a removal that is not adopted and that Nick decides. A
   replacement that drops fields names them in `lost`, which is a removal too.
-  `callers.py commander` lists every such request.
+  `callers.py conn_client` lists every such request.
 
 `validate(root, document)` is the join the inventory (`contracts/hub_inventory.py`) calls. Run
 on its own, the script builds that document from `docs/openapi.json`, release 2214's ids
@@ -48,22 +48,22 @@ METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 # A `helpers` value: the helper's method is the literal argument written before the path.
 METHOD_ARGUMENT = "argument"
 STATUSES = {
-    # A call that runs in a shipped client and that the Gateway serves.
+    # A call that runs in a shipped client and that the Hub serves.
     "supported",
-    # A shipped call that the Gateway does not serve, kept until its owner retires it.
+    # A shipped call that the Hub does not serve, kept until its owner retires it.
     "retirement-candidate",
     # A shipped call kept on purpose for a later phase; not served.
     "deferred",
     # A shipped call that reaches the wrong route and must be repaired.
     "repair",
-    # Code that would reach the Gateway but never runs in a shipped client.
+    # Code that would reach the Hub but never runs in a shipped client.
     "test-only",
     "fixture",
     # A capability that forwards a caller-chosen request below /api/v1 (no fixed route).
     "proxy-capability",
     # The base or join of a client whose calls are rows of their own (allowlist arms, call sites).
     "transport",
-    # Text that names a Gateway URL without calling it.
+    # Text that names a Hub URL without calling it.
     "not-a-call",
 }
 GAP_STATUSES = {"retirement-candidate", "deferred", "repair", "test-only"}
@@ -79,9 +79,9 @@ SKIP_DIRS = {"node_modules", "target", "dist", ".git", "Generated", "build", ".b
 STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`|\'(?:[^\'\\\n]|\\.)*\'')
 METHOD_WORD = re.compile(
     r'"(GET|POST|PUT|PATCH|DELETE)"|Method::(GET|POST|PUT|PATCH|DELETE)\b'
-    r'|GatewayMethod::(Get|Post|Put|Patch|Delete)\b'
+    r'|HubMethod::(Get|Post|Put|Patch|Delete)\b'
 )
-GATEWAY_REQUEST = re.compile(r"GatewayRequest::(get|post|put|patch|delete)\(\s*")
+HUB_REQUEST = re.compile(r"HubRequest::(get|post|put|patch|delete)\(\s*")
 CONTRACT_REQUEST = re.compile(r"contract_request\(\s*&(\w+)::OPERATION|(HeldSessionFlow)::new\(")
 ARM_FUNCTIONS = {"is_allowed_conn_method": "/api/v1/conn", "is_root_call": "/api/v1"}
 RUST_KEYWORDS = {"match", "if", "while", "for", "return", "in", "move", "fn"}
@@ -311,7 +311,7 @@ def literal_after(text: str) -> str | None:
 def callee_before(code: str, at: int) -> tuple[str, str | None] | None:
     """The function whose argument starts at `at`, and the method literal written just before it:
     `("get", None)` for `get(bridge, `/x`)`, `("send", "POST")` for `send("POST", `/x`)` or
-    `orbitGatewaySend(bridge, "PATCH", `/x`)`. None when the text there is not a call argument."""
+    `orbitHubSend(bridge, "PATCH", `/x`)`. None when the text there is not a call argument."""
     found = re.search(r"([\w.]+)\(\s*(?:[\w.]+\s*,\s*)?(?:\"(\w+)\"\s*,\s*)?$", code[:at])
     return (found.group(1), found.group(2)) if found else None
 
@@ -348,7 +348,7 @@ def site_method(lines, index: int, rel: str, column: int, methods: list[dict]) -
 
 def scan_text(text: str, rel: str, extractors: list[dict], methods: list[dict] | None = None,
               test_file: bool | None = None) -> list[dict]:
-    """Every Gateway call this file's code makes or allows, as scanner sites."""
+    """Every Hub call this file's code makes or allows, as scanner sites."""
     lines = code_lines(text, rel, test_file)
     names = enclosing(lines)
     extractors = [e for e in extractors if re.fullmatch(e["file"], rel)]
@@ -378,10 +378,10 @@ def scan_text(text: str, rel: str, extractors: list[dict], methods: list[dict] |
                 at = 0
             add(index, "literal", site_method(lines, index, rel, literal.start(), methods),
                 body[at:] or "/api/v1")
-        for call in GATEWAY_REQUEST.finditer(code):
+        for call in HUB_REQUEST.finditer(code):
             path = literal_after(code[call.end():] + following(lines, index))
             prefix = "/api/v1" if ".at_root()" in statement(lines, index) else "/api/v1/conn"
-            add(index, "gateway-request", call.group(1).upper(),
+            add(index, "hub-request", call.group(1).upper(),
                 prefix + (path if path is not None else "/{dynamic}"))
         for _ in CAPABILITY.finditer(code):
             add(index, "capability", "*", "api.send")
@@ -390,7 +390,7 @@ def scan_text(text: str, rel: str, extractors: list[dict], methods: list[dict] |
         for extractor in extractors:
             for call in re.finditer(extractor["pattern"], code):
                 add(index, "relative", *relative(extractor, call, code, lines, index, rel))
-    if rel.endswith("conn-orbit/src/gateway.rs"):
+    if rel.endswith("conn-orbit/src/hub.rs"):
         sites += allowlist_arms(text, rel)
     return sites
 
@@ -493,8 +493,8 @@ def allowlist_problems(text: str, rel: str, helpers: dict) -> list[str]:
                                 f"{start + body[: call.start()].count(chr(10))}, which callers.json "
                                 f"does not list: write its calls as match arms or list the helper")
         for word in re.finditer(r"\b" + ARM_METHOD + r"\b", body):
-            if body[max(0, word.start() - 20) : word.start()].endswith("GatewayMethod::") or \
-                    "use GatewayMethod" in body[max(0, word.start() - 30) : word.start()]:
+            if body[max(0, word.start() - 20) : word.start()].endswith("HubMethod::") or \
+                    "use HubMethod" in body[max(0, word.start() - 30) : word.start()]:
                 continue
             if not any(a <= word.start() < b for a, b in arms):
                 problems.append(f"allowlist {function} admits {word.group(0)} outside a "
@@ -558,7 +558,7 @@ def scan(root: Path, data: dict) -> list[dict]:
                 text = path.read_text(encoding="utf-8")
             except (UnicodeDecodeError, OSError):
                 continue
-            if "api/v1" not in text and "GatewayRequest::" not in text and \
+            if "api/v1" not in text and "HubRequest::" not in text and \
                     not CAPABILITY.search(text) and \
                     not any(re.fullmatch(e["file"], rel) for e in data["extractors"]):
                 continue
@@ -599,7 +599,7 @@ def document_from(root: Path) -> dict:
             historical.append({"id": words[0], "method": words[1], "path": words[2],
                                "support": kind, "gap": kind == "unsupported"
                                and reason.startswith("GAP:"), "retirement": retire.get(words[0])})
-    return {"schema": "orbit-gateway-inventory/1", "operations": operations,
+    return {"schema": "orbit-hub-inventory/1", "operations": operations,
             "historical": historical}
 
 
@@ -801,13 +801,13 @@ def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[
     for i, s in enumerate(sites):
         if i not in claimed and not s["test"]:
             via = f" via {s['via']}" if s.get("via") and s["method"] == "?" else ""
-            loose.append(f"undocumented Gateway call: {s['method']} {s['shape']}{via} "
+            loose.append(f"undocumented Hub call: {s['method']} {s['shape']}{via} "
                          f"at {s['file']}:{s['line']}")
     loose += boundary_problems(root, data)
     for check in data["non_callers"]:
         record = non_caller(root, check)
         other.append(record)
-    loose += commander_view(root, data, calls_out, document)["problems"]
+    loose += conn_mac_view(root, data, calls_out, document)["problems"]
     return calls_out, other, loose
 
 
@@ -831,9 +831,9 @@ def baseline_entries(data: dict) -> tuple[dict[tuple, dict], list[str]]:
     return out, problems
 
 
-# ─── Commander decisions ────────────────────────────────────────────────────
+# ─── Conn decisions ────────────────────────────────────────────────────
 
-# The only calls the `commander` block may exclude, each (caller, method, path shape) mapped to
+# The only calls the `conn_client` block may exclude, each (caller, method, path shape) mapped to
 # the slice that owns its decision. None is excludable since 2D-4 removed the iPhone's push
 # registration, the last excluded pair.
 EXCLUDABLE: dict[tuple[str, str, str], str] = {}
@@ -845,34 +845,34 @@ def text_missing(entry: dict, *keys: str) -> list[str]:
             for k in keys if not isinstance(entry.get(k), str) or not entry[k].strip()]
 
 
-def commander_view(root: Path, data: dict, calls: list[dict], document: dict) -> dict:
-    """Every request Commander makes or made that Hub does not serve, with its decision.
+def conn_mac_view(root: Path, data: dict, calls: list[dict], document: dict) -> dict:
+    """Every request Conn makes or made that Hub does not serve, with its decision.
 
     A request is a release 2214 id that operations.txt marks `unsupported`, or a live gap call of a
-    Commander client (`commander.clients`). Each ends as `replaced`, `removal`, `excluded`, `station`
-    (Conn Server's: a GAP id owned by inventory.json, or a `station` entry) or UNRESOLVED.
+    Conn client (`conn_client.clients`). Each ends as `replaced`, `removal`, `excluded`, `conn_server`
+    (Conn Server's: a GAP id owned by inventory.json, or a `conn_server` entry) or UNRESOLVED.
     Returns {"requests": [...], "problems": [...], "counts": {...}}.
     """
-    block = data.get("commander")
+    block = data.get("conn_client")
     problems: list[str] = []
     if not isinstance(block, dict):
-        problems.append("callers.json has no `commander` block: every Commander request Hub does "
+        problems.append("callers.json has no `conn_client` block: every Conn request Hub does "
                         "not serve needs a decision")
         block = {}
-    clients, station_clients = block.get("clients", []), block.get("station_clients", [])
+    clients, conn_server_clients = block.get("clients", []), block.get("conn_server_clients", [])
     consumers = {r["consumer"] for r in data["rows"]}
-    for name in clients + station_clients:
+    for name in clients + conn_server_clients:
         if name not in consumers:
-            problems.append(f"commander names the client {name}, which no callers.json row has")
-    for name in sorted(set(clients) & set(station_clients)):
-        problems.append(f"commander lists {name} as both Commander and Station")
-    # A `local` call goes to a nested fleet's own Gateway, which may be an older build, never to the Hub.
+            problems.append(f"conn_client names the client {name}, which no callers.json row has")
+    for name in sorted(set(clients) & set(conn_server_clients)):
+        problems.append(f"conn_client lists {name} as both Conn and Conn Server")
+    # A `local` call goes to a nested fleet's own Hub, which may be an older build, never to the Hub.
     live = [r for r in calls if r["status"] in GAP_STATUSES and r["scope"] != "local"]
     for r in live:
-        if r["client"] not in clients and r["client"] not in station_clients:
+        if r["client"] not in clients and r["client"] not in conn_server_clients:
             problems.append(f"unclassified client for an unsupported call: {r['client']} "
-                            f"{r['method']} {r['path']} at {r['source']}; list it in commander.clients "
-                            f"or commander.station_clients")
+                            f"{r['method']} {r['path']} at {r['source']}; list it in conn_client.clients "
+                            f"or conn_client.conn_server_clients")
     live = [r for r in live if r["client"] in clients]
 
     unsupported = {h["id"]: h for h in document["historical"]
@@ -892,36 +892,36 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
 
     def served_problem(label: str, method: str, path: str) -> str | None:
         served, _ = lookup(document, method, path)
-        return f"commander decision {label}: {method} {path} is served ({served['id']}); it is not " \
+        return f"conn_client decision {label}: {method} {path} is served ({served['id']}); it is not " \
                f"a gap" if served else None
 
     def check_served(label: str, op: dict, what: str) -> None:
         missing = text_missing(op, "operationId", "method", "path")
         if missing or op["method"] not in METHODS:
-            problems.append(f"commander decision {label}: {what} needs operationId, method and "
+            problems.append(f"conn_client decision {label}: {what} needs operationId, method and "
                             f"path: {op}")
             return
         served, _ = lookup(document, op["method"], op["path"])
         if not served:
-            problems.append(f"commander decision {label}: {what} {op['operationId']} "
+            problems.append(f"conn_client decision {label}: {what} {op['operationId']} "
                             f"{op['method']} {op['path']} is not served by docs/openapi.json")
         elif served["id"] != op["operationId"]:
-            problems.append(f"commander decision {label}: {what} {op['method']} {op['path']} is "
+            problems.append(f"conn_client decision {label}: {what} {op['method']} {op['path']} is "
                             f"served as {served['id']}, not {op['operationId']}")
 
     def check_call_site(label: str, site: dict, withs: list[dict]) -> None:
         """Each replacement is a shipped supported call inside `fn`, or inside a helper of the same
         file that `fn` calls and that the site names in `via`."""
         if not isinstance(site, dict) or text_missing(site, "file", "fn"):
-            problems.append(f"commander decision {label}: call_site needs file and fn")
+            problems.append(f"conn_client decision {label}: call_site needs file and fn")
             return
         via = site.get("via", [])
         if not isinstance(via, list) or not all(isinstance(v, str) and v for v in via):
-            problems.append(f"commander decision {label}: call_site via must list function names")
+            problems.append(f"conn_client decision {label}: call_site via must list function names")
             return
         text = source_text(site["file"])
         if text is None:
-            problems.append(f"commander decision {label}: call_site file {site['file']} not found")
+            problems.append(f"conn_client decision {label}: call_site file {site['file']} not found")
             return
         # Only shipped code counts: test items and comments are blanked, line numbers kept.
         shipped = [""] * (text.count("\n") + 1)
@@ -934,14 +934,14 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
         for name in [site["fn"]] + via:
             found = function_body(text, name) if site["file"].endswith(".rs") else None
             if not found:
-                problems.append(f"commander decision {label}: fn {name} not found in shipped "
+                problems.append(f"conn_client decision {label}: fn {name} not found in shipped "
                                 f"code of {site['file']}")
                 continue
             body, first = found
             if name != site["fn"]:
                 own = function_body(text, site["fn"])
                 if own and not re.search(r"\b" + re.escape(name) + r"\s*\(", own[0]):
-                    problems.append(f"commander decision {label}: fn {site['fn']} does not call "
+                    problems.append(f"conn_client decision {label}: fn {site['fn']} does not call "
                                     f"its via helper {name}")
                     continue
             spans.append((first, first + body.count("\n")))
@@ -956,7 +956,7 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
                        and shape(r["path"]) == shape(str(op.get("path")))
                        for r in calls):
                 names = " or ".join(used)
-                problems.append(f"commander decision {label}: fn {names} in {site['file']} makes "
+                problems.append(f"conn_client decision {label}: fn {names} in {site['file']} makes "
                                 f"no shipped supported call {op.get('method')} {op.get('path')}")
 
     def live_key(r: dict) -> tuple:
@@ -972,38 +972,38 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
     for d in block.get("decisions", []):
         request, call = d.get("request"), d.get("call")
         if (request is None) == (call is None):
-            problems.append(f"commander decision needs exactly one of request and call: {d}")
+            problems.append(f"conn_client decision needs exactly one of request and call: {d}")
             continue
         method, path = d.get("method"), d.get("path")
         label = request or f"{call} {method} {path}"
         if method not in METHODS or not str(path).startswith("/api/v1/"):
-            problems.append(f"commander decision {label}: bad method or path: {method} {path}")
+            problems.append(f"conn_client decision {label}: bad method or path: {method} {path}")
             continue
         status = d.get("decision")
         if request:
             if request in seen_ids or request in entries:
-                problems.append(f"commander decision {request}: decided more than once")
+                problems.append(f"conn_client decision {request}: decided more than once")
             seen_ids.add(request)
             if request in owned:
-                problems.append(f"commander decision {request}: a GAP id is owned by its "
+                problems.append(f"conn_client decision {request}: a GAP id is owned by its "
                                 f"inventory.json retirement, not by a decision")
             old = unsupported.get(request)
             if old is None:
-                problems.append(f"commander decision {request}: not an unsupported release 2214 id")
+                problems.append(f"conn_client decision {request}: not an unsupported release 2214 id")
             elif (old["method"], shape(old["path"])) != (method, shape(path)):
-                problems.append(f"commander decision {request}: {method} {path} differs from "
+                problems.append(f"conn_client decision {request}: {method} {path} differs from "
                                 f"release 2214's {old['method']} {old['path']}")
         else:
             for field in text_missing(d, "file", "status"):
-                problems.append(f"commander decision {label}: a live call decision needs {field}")
+                problems.append(f"conn_client decision {label}: a live call decision needs {field}")
             key = (call, method, shape(path), d.get("file"), d.get("status"))
             if key in call_keys:
-                problems.append(f"commander decision {label}: decided more than once")
+                problems.append(f"conn_client decision {label}: decided more than once")
             call_keys[key] = label
             site_limits[key] = d.get("sites", 1)
             if not any(live_key(r) == key for r in live):
-                problems.append(f"stale commander decision: {label} is not an unsupported call "
-                                f"any Commander client makes")
+                problems.append(f"stale conn_client decision: {label} is not an unsupported call "
+                                f"any Conn client makes")
         entries[label] = {"request": request, "call": call, "method": method, "path": path,
                           "status": status, "detail": {}}
         served = served_problem(label, method, path)
@@ -1012,62 +1012,62 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
         if status == "replaced":
             withs = d.get("with")
             if not isinstance(withs, list) or not withs:
-                problems.append(f"commander decision {label}: a replacement needs `with`")
+                problems.append(f"conn_client decision {label}: a replacement needs `with`")
                 withs = []
             for op in withs:
                 check_served(label, op, "replacement")
             check_call_site(label, d.get("call_site"), withs)
             if len(str(d.get("equivalence", "")).strip()) < 20:
-                problems.append(f"commander decision {label}: a replacement needs a concrete "
+                problems.append(f"conn_client decision {label}: a replacement needs a concrete "
                                 f"`equivalence`")
             lost = d.get("lost")
             if lost is not None:
                 # What the served operations do not carry is a removal of its own: owned, with
                 # its impact, and not adopted until Nick decides.
                 if not isinstance(lost, dict):
-                    problems.append(f"commander decision {label}: `lost` must be an object")
+                    problems.append(f"conn_client decision {label}: `lost` must be an object")
                     lost = {}
                 for key in text_missing(lost, "what", "owner", "impact"):
-                    problems.append(f"commander decision {label}: `lost` needs {key}")
+                    problems.append(f"conn_client decision {label}: `lost` needs {key}")
                 if lost.get("adopted") is not False:
-                    problems.append(f"commander decision {label}: `lost` adopted must be false "
+                    problems.append(f"conn_client decision {label}: `lost` adopted must be false "
                                     f"until Nick decides")
                 if lost.get("decide") != "Nick":
-                    problems.append(f"commander decision {label}: `lost` decide must be Nick")
+                    problems.append(f"conn_client decision {label}: `lost` decide must be Nick")
             entries[label]["detail"] = {
                 "with": [f"{o.get('operationId')} {o.get('method')} {o.get('path')}" for o in withs],
                 "call_site": d.get("call_site"), "equivalence": d.get("equivalence"),
                 "lost": lost}
         elif status == "removal":
             for key in text_missing(d, "owner", "impact"):
-                problems.append(f"commander removal {label}: needs {key}")
+                problems.append(f"conn_client removal {label}: needs {key}")
             if d.get("adopted") is not False:
-                problems.append(f"commander removal {label}: adopted must be false until Nick "
+                problems.append(f"conn_client removal {label}: adopted must be false until Nick "
                                 f"decides")
             if d.get("decide") != "Nick":
-                problems.append(f"commander removal {label}: decide must be Nick")
+                problems.append(f"conn_client removal {label}: decide must be Nick")
             for op in d.get("partial", []):
                 check_served(label, op, "partial")
             entries[label]["detail"] = {k: d.get(k) for k in ("owner", "impact", "adopted",
                                                                 "decide", "partial")}
         else:
-            problems.append(f"commander decision {label}: decision must be replaced or removal, "
+            problems.append(f"conn_client decision {label}: decision must be replaced or removal, "
                             f"not {status!r}")
 
     rows: list[dict] = []
-    stations: dict[str, dict] = {}
-    for s in block.get("station", []):
+    conn_servers: dict[str, dict] = {}
+    for s in block.get("conn_server", []):
         request = s.get("request")
         for key in text_missing(s, "request", "owner", "reason"):
-            problems.append(f"commander station entry {request}: needs {key}")
-        if request in stations or request in seen_ids:
-            problems.append(f"commander station entry {request}: listed or decided more than once")
+            problems.append(f"conn_client conn_server entry {request}: needs {key}")
+        if request in conn_servers or request in seen_ids:
+            problems.append(f"conn_client conn_server entry {request}: listed or decided more than once")
         if request in owned:
-            problems.append(f"commander station entry {request}: a GAP id is owned by its "
+            problems.append(f"conn_client conn_server entry {request}: a GAP id is owned by its "
                             f"inventory.json retirement, not here")
         elif request not in unsupported:
-            problems.append(f"commander station entry {request}: not an unsupported release 2214 id")
-        stations[request] = s
+            problems.append(f"conn_client conn_server entry {request}: not an unsupported release 2214 id")
+        conn_servers[request] = s
 
     for h in document["historical"]:
         i = h["id"]
@@ -1077,16 +1077,16 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
                "status": "UNRESOLVED", "detail": {}}
         if i in owned:
             retirement = h.get("retirement") or {}
-            row.update(status="station", detail={"owner": retirement.get("owner"),
+            row.update(status="conn_server", detail={"owner": retirement.get("owner"),
                                                  "reason": "GAP: owned by inventory.json"})
         elif i in entries and entries[i]["request"] == i:
             row = entries[i]
-        elif i in stations:
-            row.update(status="station", detail={"owner": stations[i].get("owner"),
-                                                 "reason": stations[i].get("reason")})
+        elif i in conn_servers:
+            row.update(status="conn_server", detail={"owner": conn_servers[i].get("owner"),
+                                                 "reason": conn_servers[i].get("reason")})
         else:
             problems.append(f"release 2214 id {i} ({h['method']} {h['path']}) is unsupported and "
-                            f"has no Commander decision, station entry or GAP retirement")
+                            f"has no Conn decision, conn_server entry or GAP retirement")
         rows.append(row)
 
     excluded: dict[tuple, dict] = {}
@@ -1096,17 +1096,17 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
         label = f"{e.get('caller')} {e.get('method')} {e.get('path')}"
         for field in text_missing(e, "caller", "method", "path", "file", "status", "owner",
                                   "reason"):
-            problems.append(f"Commander exclusion {label}: needs {field}")
+            problems.append(f"Conn exclusion {label}: needs {field}")
         site_limits[key] = e.get("sites", 1)
         owner = EXCLUDABLE.get(key[:3])
         if owner is None or e.get("owner") != owner:
-            problems.append(f"Commander exclusion not allowed: {label}; only a call listed in "
+            problems.append(f"Conn exclusion not allowed: {label}; only a call listed in "
                             f"EXCLUDABLE may be excluded, under its owning slice")
         if key in excluded:
-            problems.append(f"Commander exclusion {label}: listed more than once")
+            problems.append(f"Conn exclusion {label}: listed more than once")
         excluded[key] = e
         if not any(live_key(r) == key for r in live):
-            problems.append(f"stale Commander exclusion: {label} is not called any more; remove "
+            problems.append(f"stale Conn exclusion: {label} is not called any more; remove "
                             f"the entry")
 
     groups: dict[tuple, list[dict]] = {}
@@ -1118,14 +1118,14 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
         # Count source sites, not records: one row can cover several sites (`count`).
         found = sum(x.get("sites", 1) for x in group)
         if (label or key in excluded) and found > site_limits.get(key, 1):
-            problems.append(f"Commander call {r['method']} {r['path']} ({r['client']}) has "
+            problems.append(f"Conn call {r['method']} {r['path']} ({r['client']}) has "
                             f"{found} sites in {key[3]}; its entry names "
                             f"{site_limits.get(key, 1)}: "
                             + ", ".join(x["source"] for x in group))
         row = {"request": None, "call": r["client"], "method": r["method"], "path": r["path"],
                "source": r["source"], "status": "UNRESOLVED", "detail": {}}
         if label and key in excluded:
-            problems.append(f"Commander call {r['method']} {r['path']} ({r['client']}) is both "
+            problems.append(f"Conn call {r['method']} {r['path']} ({r['client']}) is both "
                             f"decided and excluded")
         elif label:
             row = {**entries[label], "source": r["source"]}
@@ -1134,16 +1134,16 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
                                                   "reason": excluded[key].get("reason")})
         else:
             for x in group:
-                problems.append(f"unclassified Commander call: {x['method']} {x['path']} "
+                problems.append(f"unclassified Conn call: {x['method']} {x['path']} "
                                 f"({x['client']}) at {x['source']}")
         rows.append(row)
 
     count = {s: sum(r["status"] == s for r in rows)
-             for s in ("UNRESOLVED", "replaced", "removal", "excluded", "station")}
+             for s in ("UNRESOLVED", "replaced", "removal", "excluded", "conn_server")}
     counts = {"unresolved": count["UNRESOLVED"], "replaced": count["replaced"],
               "removal": count["removal"], "excluded": count["excluded"],
-              "station": count["station"],
-              "station_gap": sum(r["status"] == "station" and r["request"] in owned for r in rows),
+              "conn_server": count["conn_server"],
+              "conn_server_gap": sum(r["status"] == "conn_server" and r["request"] in owned for r in rows),
               "replaced_with_loss": sum(r["status"] == "replaced" and bool(r["detail"].get("lost"))
                                         for r in rows)}
     return {"requests": rows, "problems": problems, "counts": counts}
@@ -1263,14 +1263,14 @@ def inputs(root: Path) -> list[str]:
     data = load(root)
     named = {row["file"] for row in data["rows"]} | {c["file"] for c in data["non_callers"]} | \
         {b["file"] for b in data.get("boundaries", [])}
-    named |= {d["call_site"]["file"] for d in data.get("commander", {}).get("decisions", [])
+    named |= {d["call_site"]["file"] for d in data.get("conn_client", {}).get("decisions", [])
               if isinstance(d.get("call_site"), dict) and d["call_site"].get("file")}
     return sorted(named | {DATA.as_posix(), OPENAPI.as_posix(), OPERATIONS.as_posix(),
                            HISTORICAL.as_posix(), INVENTORY.as_posix()})
 
 
-def print_commander(view: dict, json_out: str | None) -> int:
-    """Each Commander request with its decision (or UNRESOLVED), the counts, then every problem.
+def print_conn_mac(view: dict, json_out: str | None) -> int:
+    """Each Conn request with its decision (or UNRESOLVED), the counts, then every problem.
     Exit 1 when any request is unresolved or a decision is invalid."""
     if json_out is not None:
         out = json.dumps({"counts": view["counts"], "requests": view["requests"],
@@ -1291,16 +1291,16 @@ def print_commander(view: dict, json_out: str | None) -> int:
                     text += f"; loses {detail['lost'].get('what')} (not adopted; Nick decides)"
             elif r["status"] == "removal":
                 text = f"owner {detail.get('owner')}; not adopted; Nick decides"
-            elif r["status"] in ("excluded", "station"):
+            elif r["status"] in ("excluded", "conn_server"):
                 text = f"owner {detail.get('owner')}"
             else:
                 text = "no decision"
             print(f"{r['status']:<10} {name}: {r['method']} {r['path']}  {text}".rstrip())
         c = view["counts"]
-        print(f"commander: unresolved {c['unresolved']}, replaced {c['replaced']} "
+        print(f"conn_client: unresolved {c['unresolved']}, replaced {c['replaced']} "
               f"({c['replaced_with_loss']} with loss), removal "
-              f"{c['removal']}, excluded {c['excluded']}, station {c['station']} "
-              f"({c['station_gap']} GAP)"
+              f"{c['removal']}, excluded {c['excluded']}, conn_server {c['conn_server']} "
+              f"({c['conn_server_gap']} GAP)"
               + (f"; coverage incomplete: {c['inventory_problems']} inventory problems"
                  if c.get("inventory_problems") else ""))
     # JSON on stdout carries the problems itself; the FAIL lines then go to stderr.
@@ -1312,9 +1312,9 @@ def print_commander(view: dict, json_out: str | None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("check", "report", "files", "commander"))
+    parser.add_argument("command", choices=("check", "report", "files", "conn_client"))
     parser.add_argument("--root", type=Path, default=HERE.parent.parent)
-    parser.add_argument("--json", help="report, commander: write the records here (- for stdout)")
+    parser.add_argument("--json", help="report, conn_client: write the records here (- for stdout)")
     args = parser.parse_args(argv)
     try:
         if args.command == "files":
@@ -1322,20 +1322,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         document = document_from(args.root)
         calls, other, loose = inventory(args.root, document)
-        view = commander_view(args.root, load(args.root), calls, document)
+        view = conn_mac_view(args.root, load(args.root), calls, document)
     except (OSError, ValueError, KeyError) as error:
         print(f"callers: cannot read inputs: {error}", file=sys.stderr)
         return 2
     problems = [p for r in calls + other for p in r["problems"]] + loose
-    if args.command == "commander":
-        # A call the scanner cannot classify is not a Commander gap yet, but coverage is not
+    if args.command == "conn_client":
+        # A call the scanner cannot classify is not a Conn gap yet, but coverage is not
         # complete either: the report carries every inventory problem and fails on it.
         others = [p for p in problems if p not in view["problems"]]
         view = {**view, "problems": others + view["problems"],
                 "counts": {**view["counts"], "inventory_problems": len(others)}}
-        return print_commander(view, args.json)
+        return print_conn_mac(view, args.json)
     summary = counts(calls, other)
-    summary["commander"] = view["counts"]
+    summary["conn_client"] = view["counts"]
     if args.command == "report":
         out = json.dumps({"counts": summary, "calls": calls, "classified": other,
                           "dev_scope": dev_scope(args.root, load(args.root))}, indent=2) + "\n"

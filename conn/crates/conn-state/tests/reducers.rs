@@ -3684,7 +3684,7 @@ fn shell_enrichment_snapshot_preserves_threads_and_sequence() {
 }
 
 /// The item a resumed stream replays after a deletion (recorded from conn-engine) goes
-/// through the reducer: the cached timeline is gone and the thread reads as deleted, as T3's
+/// through the reducer: the cached timeline is gone and the thread reads as deleted, as upstream's
 /// detail cache does (`threads.ts`).
 #[test]
 fn a_replayed_deletion_evicts_the_cached_thread() {

@@ -1,4 +1,4 @@
-//! A `tasks.check` a Gateway restart interrupted (`operation.interrupted`) starts again on [`reconcile`] instead of
+//! A `tasks.check` a Hub restart interrupted (`operation.interrupted`) starts again on [`reconcile`] instead of
 //! flagging `check_failed`, sending the first check's order again so the node never runs it twice; a check that failed,
 //! was cancelled or was cut off by a database restore is flagged as before, and a task with another hold keeps it
 //! untouched.
@@ -263,7 +263,7 @@ async fn another_hold_stays_untouched_by_an_interrupted_check(_app: Application)
 }
 
 /// Task `group` waits in the check of delivery 1 at `HEAD` for its setup recovery `count`, as a setup failure leaves
-/// it while the Gateway's recovery timer runs.
+/// it while the Hub's recovery timer runs.
 async fn awaiting_setup_recovery(group: &Row, count: u8) {
     let mut workflow = queue(group, Role::Implementer, None, "Fix it.")
         .await

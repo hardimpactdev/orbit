@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::{
     kitchen_sink_shell, kitchen_sink_thread, labelled, linked_mini_shell, mount_app_with_server,
 };
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::chat::image_store::ImageStore;
 
 const IMAGES: usize = 3;
@@ -286,7 +286,7 @@ async fn serve_ws(tcp: tokio::net::TcpStream, state: Served) {
     }
 }
 
-fn mount(cx: &mut TestAppContext, server: &FakeServer) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount(cx: &mut TestAppContext, server: &FakeServer) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     cx.executor().allow_parking();
     let (window, app) = mount_app_with_server(
         cx,
@@ -300,7 +300,7 @@ fn mount(cx: &mut TestAppContext, server: &FakeServer) -> (AnyWindowHandle, Enti
     (window, app)
 }
 
-fn use_store(cx: &mut TestAppContext, app: &Entity<ConnApp>, store: &ImageStore) {
+fn use_store(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, store: &ImageStore) {
     let store = store.clone();
     cx.update(|cx| {
         let chat = app.read(cx).chat_for_test();
@@ -308,7 +308,7 @@ fn use_store(cx: &mut TestAppContext, app: &Entity<ConnApp>, store: &ImageStore)
     });
 }
 
-fn open_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str, thread: ThreadState) {
+fn open_thread(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, id: &str, thread: ThreadState) {
     // Let the first device read finish before injecting rows into the thread it owns.
     if cx.read(|cx| app.read(cx).thread(id).is_none()) {
         cx.update(|cx| app.update(cx, |app, cx| app.select_thread(id, cx)));
@@ -330,7 +330,7 @@ fn open_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str, thread:
 }
 
 /// Renders one frame and returns how many gallery tiles painted a picture in it.
-fn frame(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) -> usize {
+fn frame(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) -> usize {
     cx.update_window(window, |_, window, cx| {
         window.refresh();
         window.render_frame(cx);
@@ -343,7 +343,7 @@ fn frame(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>
 fn until_painted(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     want: usize,
 ) -> Duration {
     let start = Instant::now();
@@ -358,7 +358,7 @@ fn until_painted(
 }
 
 /// Waits for the primary connection, so a thumbnail load has a server to ask.
-fn until_connected(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+fn until_connected(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) {
     for _ in 0..500 {
         cx.run_until_parked();
         if cx.read(|cx| app.read(cx).connected_for_test()) {
@@ -643,7 +643,7 @@ fn find_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 fn send_picture(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     server: &FakeServer,
     png: Vec<u8>,
 ) -> Sent {

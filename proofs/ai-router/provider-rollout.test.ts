@@ -180,7 +180,7 @@ with sqlite3.connect("/var/lib/orbit/hub.db") as db:
   ${change}
   db.execute("UPDATE provider_approval SET record = ? WHERE id = 1", (json.dumps(record),))
 subprocess.run(["systemctl", "start", "orbit-hub"], check=True)`], JSON.stringify(earlier.grok), 60);
-        return until("the Gateway", 60, () => request(w, "/hub/status").status === 200, true);
+        return until("the Hub", 60, () => request(w, "/hub/status").status === 200, true);
       };
 
       const tool = await section(observations, "an earlier fleet", async () => {

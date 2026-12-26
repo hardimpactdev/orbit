@@ -4,7 +4,7 @@
 //! `POST /api/v1/instances/{instance}/remote-control/token` (`remote-control:token`): a short-lived Remote Control
 //! connect token for a macOS `VMPal` Instance ([`orbit_hub_core::remote_control`]).
 //!
-//! Admission already required a grant to the Instance's node, or Gateway authority (`Scope::Instance`): such a grant
+//! Admission already required a grant to the Instance's node, or Hub authority (`Scope::Instance`): such a grant
 //! means full control, so every token carries `scope: "control"`. The handler checks only the Instance itself and
 //! signs, and answers where the viewer connects: the Instance's Remote Control private route on its node. A VM created
 //! before Remote Control had its own port has no such route and is refused with `409 remote_control.unavailable`. No

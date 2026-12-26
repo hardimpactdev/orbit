@@ -86,7 +86,7 @@ export function OnboardingWindow({
   } else if (step === "identify" && unrecognized) {
     body = (
       <Hero mark={WARNING} title="No node matches 10.20.0.42">
-        Add this Mac's IP address to a node on the Gateway, then try again.
+        Add this Mac's IP address to a node on the Hub, then try again.
       </Hero>
     );
     status = "Connected to gateway.orbit";

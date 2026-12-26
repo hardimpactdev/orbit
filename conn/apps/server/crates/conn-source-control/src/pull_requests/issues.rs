@@ -1,4 +1,4 @@
-//! GitHub issues: T3's `GitHubIssueTracker.ts` reads and writes and `gitHubIssueJson.ts` shapes,
+//! GitHub issues: upstream's `GitHubIssueTracker.ts` reads and writes and `gitHubIssueJson.ts` shapes,
 //! on the panel's pinned credential and generated GraphQL documents.
 //!
 //! Not built: issue forms written in YAML (`readIssueTemplates`); templates come from GitHub's
@@ -505,7 +505,7 @@ pub fn issue_templates(repository: &Value) -> TrackerResult<Value> {
 }
 
 /// `blank_issues_enabled` from `.github/ISSUE_TEMPLATE/config.y(a)ml`, read as one top-level
-/// `key: false` line. YAML issue forms themselves are not read (T3 parses them with `yaml`).
+/// `key: false` line. YAML issue forms themselves are not read (upstream parses them with `yaml`).
 fn blank_issues_enabled(repository: &Value) -> TrackerResult<bool> {
     let directory = repository.get("templateDirectory");
     if directory

@@ -1,12 +1,12 @@
-//! The Gateway's required NATS listeners.
+//! The Hub's required NATS listeners.
 //!
-//! Each listener subscribes during boot, before the Gateway opens the NATS auth callout: an agent admitted by the
-//! callout must never get `NoResponders` from a subject the Gateway is still about to serve. [`ReadySubscribers`]
+//! Each listener subscribes during boot, before the Hub opens the NATS auth callout: an agent admitted by the
+//! callout must never get `NoResponders` from a subject the Hub is still about to serve. [`ReadySubscribers`]
 //! collects listeners whose subscriptions are already made, flushes them to the server once, and starts each under
 //! [`supervise`].
 //!
 //! A required listener only ends when its subscription or consumer ends. A failed message is the listener's own to log
-//! and settle. When a subscription ends, the Gateway would keep answering HTTP while that feature stays broken, so the
+//! and settle. When a subscription ends, the Hub would keep answering HTTP while that feature stays broken, so the
 //! process exits and the service manager starts it again.
 
 use std::any::Any;
@@ -126,12 +126,12 @@ where
     supervise_with(name, serve, |name, reason| fail(name, reason)).await
 }
 
-/// Logs that the required listener `name` ended and exits, so the service manager starts the Gateway again.
+/// Logs that the required listener `name` ended and exits, so the service manager starts the Hub again.
 pub fn fail(name: &str, reason: &str) -> ! {
     tracing::error!(
         listener = name,
         reason,
-        "required NATS listener ended; exiting so the Gateway restarts"
+        "required NATS listener ended; exiting so the Hub restarts"
     );
     std::process::exit(1)
 }

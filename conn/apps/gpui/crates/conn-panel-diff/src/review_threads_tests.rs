@@ -101,9 +101,9 @@ struct Fake {
     page_inputs: RefCell<Vec<PullRequestThreadCommentsInput>>,
 }
 
-struct FakeStation(Rc<Fake>);
+struct FakeConnServer(Rc<Fake>);
 
-impl PullRequestThreadsStation for FakeStation {
+impl PullRequestThreadsConnServer for FakeConnServer {
     fn revision(&self, input: PullRequestRef) -> ReviewThreadFuture<CurrentRevision> {
         assert_eq!(input.allow_stale, Some(false));
         let fake = &self.0;
@@ -166,11 +166,11 @@ impl PullRequestThreadsStation for FakeStation {
     }
 }
 
-fn station() -> (Rc<Fake>, PullRequestThreadsLoader) {
+fn conn_server() -> (Rc<Fake>, PullRequestThreadsLoader) {
     let fake = Rc::new(Fake::default());
     (
         Rc::clone(&fake),
-        PullRequestThreadsLoader::new(FakeStation(Rc::clone(&fake))),
+        PullRequestThreadsLoader::new(FakeConnServer(Rc::clone(&fake))),
     )
 }
 
@@ -344,7 +344,7 @@ fn outdated_missing_line_range_and_renamed_threads_are_never_guessed() {
 
 #[test]
 fn a_load_is_fenced_by_the_pinned_revision_on_both_sides() {
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     fake.activities
         .borrow_mut()
         .push_back(activity(vec![thread_on(
@@ -358,7 +358,7 @@ fn a_load_is_fenced_by_the_pinned_revision_on_both_sides() {
     assert_eq!(*fake.calls.borrow(), ["detail", "activity", "detail"]);
 
     // The head moved while activity was read: nothing is placed.
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     fake.heads
         .borrow_mut()
         .extend([HEAD.to_owned(), MOVED.to_owned()]);
@@ -366,7 +366,7 @@ fn a_load_is_fenced_by_the_pinned_revision_on_both_sides() {
     assert!(matches!(error, ReviewThreadError::RevisionChanged(_)));
 
     // Already moved: activity is never read.
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     fake.heads.borrow_mut().push_back(MOVED.to_owned());
     let error = block_on(loader.load(&source(), &file_of(&source()))).expect_err("refused");
     assert!(matches!(error, ReviewThreadError::RevisionChanged(_)));
@@ -375,7 +375,7 @@ fn a_load_is_fenced_by_the_pinned_revision_on_both_sides() {
 
 #[test]
 fn comment_pages_follow_the_cursor_and_drop_stale_generations() {
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     let mut paged = thread_on("t1", "src/lib.rs", Some(5), PullRequestDiffSide::Right);
     paged.comment_count = Some(3);
     paged.next_comments_cursor = Some("cur-1".to_owned());
@@ -424,7 +424,7 @@ fn comment_pages_follow_the_cursor_and_drop_stale_generations() {
     assert!(!state.finish_comments_page(&request, page));
 
     // A thread with no cursor has nothing more.
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     fake.activities
         .borrow_mut()
         .push_back(activity(vec![thread_on(
@@ -442,7 +442,7 @@ fn comment_pages_follow_the_cursor_and_drop_stale_generations() {
 
 #[test]
 fn a_reply_is_sent_fresh_and_refreshes_the_threads() {
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     let first = thread_on("t1", "src/lib.rs", Some(5), PullRequestDiffSide::Right);
     let mut replied = first.clone();
     replied.comments.push(comment("t1-c2"));
@@ -475,7 +475,7 @@ fn a_reply_is_sent_fresh_and_refreshes_the_threads() {
 
 #[test]
 fn a_moved_head_refuses_the_write_and_keeps_the_draft() {
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     fake.activities
         .borrow_mut()
         .push_back(activity(vec![thread_on(
@@ -515,7 +515,7 @@ fn a_moved_head_refuses_the_write_and_keeps_the_draft() {
 
 #[test]
 fn a_stale_generation_drops_the_outcome_but_never_resends() {
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     let t1 = thread_on("t1", "src/lib.rs", Some(5), PullRequestDiffSide::Right);
     fake.activities
         .borrow_mut()
@@ -552,7 +552,7 @@ fn a_stale_generation_drops_the_outcome_but_never_resends() {
 
 #[test]
 fn permission_and_scope_refusals_surface_and_keep_the_draft() {
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     let mut locked = thread_on("t1", "src/lib.rs", Some(5), PullRequestDiffSide::Right);
     locked.can_resolve = Some(false);
     let open = thread_on("t2", "src/lib.rs", Some(3), PullRequestDiffSide::Right);
@@ -567,7 +567,7 @@ fn permission_and_scope_refusals_surface_and_keep_the_draft() {
     );
     assert_eq!(state.error("t1"), Some(&ReviewThreadError::NotPermitted));
 
-    // Station refuses a connection without `source-control:write`.
+    // Conn Server refuses a connection without `source-control:write`.
     let denied =
         ReviewThreadError::from_client(&conn_client::ClientError::Rpc(serde_json::json!([{
             "_tag": "Fail",
@@ -618,7 +618,7 @@ fn permission_and_scope_refusals_surface_and_keep_the_draft() {
 
 #[test]
 fn resolving_sends_fresh_and_refreshes() {
-    let (fake, loader) = station();
+    let (fake, loader) = conn_server();
     let open = thread_on("t1", "src/lib.rs", Some(5), PullRequestDiffSide::Right);
     let mut resolved = open.clone();
     resolved.is_resolved = true;

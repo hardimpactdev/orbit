@@ -512,7 +512,7 @@ const INTERRUPTED: &str = "Vault stopped answering. Try again.";
 /// have not ended yet, across the process.
 static INTERACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// How many Vault ceremonies (requests that may prompt the person) are in flight now. Commander's
+/// How many Vault ceremonies (requests that may prompt the person) are in flight now. Conn's
 /// idle-gated auto-reload never swaps the app under one.
 #[must_use]
 pub fn interactive_in_flight() -> usize {

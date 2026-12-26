@@ -35,7 +35,7 @@ cef = { workspace = true, optional = true }
 cef-dll-sys = { workspace = true, optional = true }
 
 [features]
-# Commander links no Chromium: it drives the persistent `conn-cef-host`, which enables `cef`.
+# Conn links no Chromium: it drives the persistent `conn-cef-host`, which enables `cef`.
 default = []
 # The embedded Chromium runtime: `WebRuntime`, `BrowserView`, the CEF download and unpacking,
 # the AppKit shims and the helper binary. Without it the crate keeps the host IPC (`ipc`), the

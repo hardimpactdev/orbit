@@ -31,7 +31,7 @@ use tokio::task::AbortHandle;
 
 use super::vm_stream_stats::{FrameStamp, VmStreamSample};
 
-/// The `log` target of Commander's screen session events (connect, close, refusal, UDP
+/// The `log` target of Conn's screen session events (connect, close, refusal, UDP
 /// fallback), which go to `handover.log` beside `vm_stream_stats`. Lines carry fixed labels and
 /// numbers only, never error text, keys, typed text or clipboard contents.
 pub(super) const DIAGNOSTICS: &str = "conn::vm_stream";
@@ -90,7 +90,7 @@ impl Drop for OpenSocket {
 const DECODE_QUEUE: usize = 8;
 /// Status and control events waiting for the panel.
 const EVENT_QUEUE: usize = 64;
-/// How often Commander re-sends `request_keyframe` while video waits for an IDR.
+/// How often Conn re-sends `request_keyframe` while video waits for an IDR.
 const SKIPPING_KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait between two reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -111,9 +111,9 @@ pub(super) const PARKED_CLOSE: &str = "The connection closed while the screen wa
 pub(super) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// Why a socket ended that presented no frame within [`FIRST_FRAME_TIMEOUT`] of `hello`.
 pub(super) const FIRST_FRAME_FAILED: &str = "no video within 5 s of hello";
-/// Target frame rate Commander requests from the screen helper.
+/// Target frame rate Conn requests from the screen helper.
 pub(super) const TARGET_FPS: u32 = 60;
-/// Video codecs Commander advertises in `configure`, in preference order.
+/// Video codecs Conn advertises in `configure`, in preference order.
 pub(super) const SUPPORTED_CODECS: &[ScreenCodec] = &[ScreenCodec::Hevc, ScreenCodec::H264];
 /// The display widths Dynamic asks for, in points: up to a 6K Pro Display XDR panel in
 /// landscape (3008×1692 pt). The helper clamps to the same range (`VirtualDisplayController`
@@ -520,7 +520,7 @@ impl VmStreamProbe {
         self.decoder_recovering.store(false, Ordering::Relaxed);
     }
 
-    /// A `pong` echoing the Unix milliseconds `ts` of Commander's `ping` arrived at `now_ms`.
+    /// A `pong` echoing the Unix milliseconds `ts` of Conn's `ping` arrived at `now_ms`.
     /// A `pong` without `ts`, or from a clock that went back, is no sample.
     pub(super) fn pong(&self, ts: Option<u64>, now_ms: u64) {
         if let Some(rtt) = ts.and_then(|ts| now_ms.checked_sub(ts)) {
@@ -842,7 +842,7 @@ impl From<ScreenClientError> for ConnectFailure {
 }
 
 /// A fixed label for how a socket closed: the service's close codes by name, other codes by
-/// number, and `local` when Commander ended it (a quiet socket, a decoder stop, a transport
+/// number, and `local` when Conn ended it (a quiet socket, a decoder stop, a transport
 /// error). The close reason text is never logged.
 pub(super) fn close_label(reason: &ScreenCloseReason) -> String {
     match reason.code {
@@ -1545,7 +1545,7 @@ fn is_named_key(key: &str) -> bool {
 /// Where a key press goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum KeyRoute {
-    /// Commander keeps it.
+    /// Conn keeps it.
     Host,
     /// Typed text, independent of the VM's keyboard layout.
     Text(String),
@@ -1742,28 +1742,23 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn screen_network_failure_backs_off_and_a_hub_denial_ends_retries() {
-        use conn_orbit::{
-            GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, gateway::BoxFuture,
-        };
+        use conn_orbit::{HubError, HubRequest, HubResponse, HubTransport, hub::BoxFuture};
         use std::sync::atomic::AtomicUsize;
 
         #[derive(Default)]
         struct Hub(AtomicUsize);
 
-        impl GatewayTransport for Hub {
-            fn send(
-                &self,
-                request: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for Hub {
+            fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 assert_eq!(
                     request,
-                    GatewayRequest::post("/instances/42/remote-control/token").at_root()
+                    HubRequest::post("/instances/42/remote-control/token").at_root()
                 );
                 let attempt = self.0.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     match attempt {
-                        0 => Err(GatewayError::Timeout),
-                        1 => Ok(GatewayResponse {
+                        0 => Err(HubError::Timeout),
+                        1 => Ok(HubResponse {
                             status: 403,
                             body: String::new(),
                         }),
@@ -2345,23 +2340,18 @@ mod tests {
     #[tokio::test]
     #[ignore = "wall clock: run with --ignored"]
     async fn flapping_handshakes_followed_by_eof_back_off() {
-        use conn_orbit::{
-            GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, gateway::BoxFuture,
-        };
+        use conn_orbit::{HubError, HubRequest, HubResponse, HubTransport, hub::BoxFuture};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         const INSTANCE: i64 = 978;
         struct Hub(String);
-        impl GatewayTransport for Hub {
-            fn send(
-                &self,
-                _request: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for Hub {
+            fn send(&self, _request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 let body = format!(
                     r#"{{"data":{{"token":"synthetic","expires_at":1766000060,"url":"{}"}}}}"#,
                     self.0
                 );
-                Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+                Box::pin(async move { Ok(HubResponse { status: 200, body }) })
             }
         }
 
@@ -2675,25 +2665,20 @@ mod tests {
 
     #[tokio::test]
     async fn disconnecting_an_idle_socket_records_one_close_after_release_all() {
-        use conn_orbit::{
-            GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, gateway::BoxFuture,
-        };
+        use conn_orbit::{HubError, HubRequest, HubResponse, HubTransport, hub::BoxFuture};
         use futures::StreamExt as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use tokio_tungstenite::tungstenite::Message;
 
         const INSTANCE: i64 = 977;
         struct Hub(String);
-        impl GatewayTransport for Hub {
-            fn send(
-                &self,
-                _request: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for Hub {
+            fn send(&self, _request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 let body = format!(
                     r#"{{"data":{{"token":"synthetic","expires_at":1766000060,"url":"{}"}}}}"#,
                     self.0
                 );
-                Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+                Box::pin(async move { Ok(HubResponse { status: 200, body }) })
             }
         }
 
@@ -2876,9 +2861,7 @@ mod tests {
     /// session: one `Disconnected`, no new grant and no second socket.
     #[tokio::test]
     async fn a_parked_socket_that_closes_never_reconnects() {
-        use conn_orbit::{
-            GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, gateway::BoxFuture,
-        };
+        use conn_orbit::{HubError, HubRequest, HubResponse, HubTransport, hub::BoxFuture};
         use futures::SinkExt as _;
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2886,17 +2869,14 @@ mod tests {
         use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
         struct Hub(String, Arc<AtomicUsize>);
-        impl GatewayTransport for Hub {
-            fn send(
-                &self,
-                _request: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for Hub {
+            fn send(&self, _request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 self.1.fetch_add(1, Ordering::AcqRel);
                 let body = format!(
                     r#"{{"data":{{"token":"synthetic","expires_at":1766000060,"url":"{}"}}}}"#,
                     self.0
                 );
-                Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+                Box::pin(async move { Ok(HubResponse { status: 200, body }) })
             }
         }
 

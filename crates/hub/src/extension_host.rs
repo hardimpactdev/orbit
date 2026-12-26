@@ -1,4 +1,4 @@
-//! Connects the extension host to Gateway resource crates.
+//! Connects the extension host to Hub resource crates.
 
 #[cfg(test)]
 use crate::db;
@@ -13,7 +13,7 @@ use orbit_extension::{
     OperationFacts, ProjectFacts, Refusal, RestrictedClone, RouteCreate, Secret, StartProcess,
 };
 use orbit_hub_core::extension_host::{
-    GatewayHost, Resources, db_error, operation_facts, outside_transaction,
+    HubHost, Resources, db_error, operation_facts, outside_transaction,
 };
 use orbit_proto::instance_check::Commit;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ pub(crate) mod clone_calls {
     }
 }
 
-pub struct GatewayResources {
+pub struct HubResources {
     state: Arc<AppState>,
     github_api: orbit_github_api::GitHubApi,
 }
@@ -58,8 +58,8 @@ pub struct GatewayResources {
 pub fn host(
     state: Arc<AppState>,
     github_api: orbit_github_api::GitHubApi,
-) -> GatewayHost<GatewayResources> {
-    GatewayHost::new(Arc::clone(&state), GatewayResources { state, github_api })
+) -> HubHost<HubResources> {
+    HubHost::new(Arc::clone(&state), HubResources { state, github_api })
 }
 
 fn github_runner_error(error: crate::github::GitHubError) -> Refusal {
@@ -71,7 +71,7 @@ fn github_runner_error(error: crate::github::GitHubError) -> Refusal {
         ),
         GitHubError::Missing | GitHubError::NotInstalled => Refusal::conflict(
             "github.runner_access_required",
-            "Install the Gateway's GitHub App on the repository with Administration write access.",
+            "Install the Hub's GitHub App on the repository with Administration write access.",
         ),
         _ => Refusal::new(
             502,
@@ -99,7 +99,7 @@ fn project_facts(project: projects::Project) -> ProjectFacts {
     }
 }
 
-impl Resources for GatewayResources {
+impl Resources for HubResources {
     fn github_api(&self) -> Option<orbit_github_api::GitHubApi> {
         Some(self.github_api.clone())
     }
@@ -302,9 +302,9 @@ impl Resources for GatewayResources {
         })
     }
 
-    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+    fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         Box::pin(async move {
-            let release = crate::gateway_release::service().await.map_err(db_error)?;
+            let release = crate::hub_release::service().await.map_err(db_error)?;
             let rows = orbit_hub_core::db::sql(
                 "SELECT id, repository_identity FROM projects
                  WHERE source_access = 'github_app' AND repository_identity LIKE 'github.com/%'
@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn extension_claims_share_the_gateway_lock_map_and_settled_operations_wake_waiters(
+    async fn extension_claims_share_the_hub_lock_map_and_settled_operations_wake_waiters(
         app: Application,
     ) {
         let host = app.resolve::<dyn Host>().await;

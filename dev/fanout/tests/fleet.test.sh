@@ -31,8 +31,8 @@ fleet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fleet)
 
 
-class MockGateway:
-    """A fake inner Gateway. Lists of running Operations come from `running` ({node: [operation, ...]}, empty by default);
+class MockHub:
+    """A fake inner Hub. Lists of running Operations come from `running` ({node: [operation, ...]}, empty by default);
     every other request goes to `handler`."""
 
     def __init__(self, handler, running=None):
@@ -140,7 +140,7 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": op_polls.pop(0)}
             raise AssertionError(f"unexpected request: {req}")
 
-        with MockGateway(handle) as gw:
+        with MockHub(handle) as gw:
             fleet.remove("app-dev")
 
         deletes = [r for r in gw.requests if r["method"] == "DELETE"]
@@ -161,7 +161,7 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": {"id": "op-rem-2", "kind": "node.remove", "status": "succeeded", "poll_after_seconds": None}}
             raise AssertionError(f"unexpected request: {req}")
 
-        with MockGateway(handle) as gw:
+        with MockHub(handle) as gw:
             fleet.remove("app-prod")
 
         deletes = [r for r in gw.requests if r["method"] == "DELETE"]
@@ -178,7 +178,7 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": {"id": "op-rem-3", "kind": "node.remove", "status": "succeeded", "poll_after_seconds": None}}
             raise AssertionError(f"unexpected request: {req}")
 
-        with MockGateway(handle) as gw:
+        with MockHub(handle) as gw:
             fleet.remove("app-prod")
 
         deletes = [r for r in gw.requests if r["method"] == "DELETE"]
@@ -193,7 +193,7 @@ class FleetRemoveTest(unittest.TestCase):
                     return s, (None if s == 204 else {"error": {"code": "not_found", "message": "gone"}})
                 raise AssertionError(f"unexpected request: {req}")
 
-            with MockGateway(handle) as gw:
+            with MockHub(handle) as gw:
                 fleet.remove("app-dev", offline=True)
             self.assertEqual(len(gw.requests), 1)
 
@@ -203,7 +203,7 @@ class FleetRemoveTest(unittest.TestCase):
                 return 404, {"error": {"code": "not_found", "message": "node app-dev not found"}}
             raise AssertionError(f"unexpected request: {req}")
 
-        with MockGateway(handle) as gw:
+        with MockHub(handle) as gw:
             fleet.remove("app-dev")
         self.assertEqual([r["method"] for r in gw.requests], ["GET"])
 
@@ -224,7 +224,7 @@ class FleetRemoveTest(unittest.TestCase):
                     return s, {"error": {"code": c, "message": m}}
                 raise AssertionError(f"unexpected request: {req}")
 
-            with MockGateway(handle) as gw:
+            with MockHub(handle) as gw:
                 with self.assertRaises(SystemExit) as ctx:
                     fleet.remove("app-dev", offline=True)
             err = str(ctx.exception)
@@ -249,7 +249,7 @@ class FleetRemoveTest(unittest.TestCase):
                 }
             raise AssertionError(f"unexpected request: {req}")
 
-        with MockGateway(handle) as gw:
+        with MockHub(handle) as gw:
             with self.assertRaises(SystemExit) as ctx:
                 fleet.remove("app-dev", offline=True)
 
@@ -381,7 +381,7 @@ class FleetRemoveTest(unittest.TestCase):
         old_guest = fleet.guest
         old_agent_current = fleet.agent_current
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _gateway, _running: False
+        fleet.agent_current = lambda _n, _hub, _running: False
 
         def fake_guest(_name, *argv, check=True):
             if argv[0] == "ssh-keygen":
@@ -394,7 +394,7 @@ class FleetRemoveTest(unittest.TestCase):
 
         fleet.guest = fake_guest
         try:
-            with MockGateway(handle) as gw:
+            with MockHub(handle) as gw:
                 rc = fleet.join()
         finally:
             fleet.NODES = old_nodes
@@ -417,9 +417,9 @@ class FleetRemoveTest(unittest.TestCase):
         old_nodes = fleet.NODES
         old_agent_current = fleet.agent_current
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _gateway, _running: False
+        fleet.agent_current = lambda _n, _hub, _running: False
         try:
-            with MockGateway(handle) as gw:
+            with MockHub(handle) as gw:
                 with self.assertRaises(SystemExit) as ctx:
                     fleet.join()
         finally:
@@ -430,7 +430,7 @@ class FleetRemoveTest(unittest.TestCase):
         self.assertEqual([r["method"] for r in gw.requests if r["method"] != "GET"], ["DELETE"])
 
 
-    def test_join_puts_the_gateways_agent_on_a_node_before_node_add(self):
+    def test_join_puts_the_hubs_agent_on_a_node_before_node_add(self):
         events = []
 
         def handle(req):
@@ -464,7 +464,7 @@ class FleetRemoveTest(unittest.TestCase):
         fleet.agent_current = fake_agent_current
         fleet.guest = fake_guest
         try:
-            with MockGateway(handle):
+            with MockHub(handle):
                 rc = fleet.join()
         finally:
             fleet.NODES, fleet.guest, fleet.agent_current = saved
@@ -501,9 +501,9 @@ class FleetRemoveTest(unittest.TestCase):
 
         saved = (fleet.NODES, fleet.agent_current)
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n, _gateway, _running: False
+        fleet.agent_current = lambda _n, _hub, _running: False
         try:
-            with MockGateway(handle, running={"app-prod": [{"id": "op-old", "kind": "node.add", "status": "running"}]}) as gw:
+            with MockHub(handle, running={"app-prod": [{"id": "op-old", "kind": "node.add", "status": "running"}]}) as gw:
                 rc = fleet.join()
         finally:
             fleet.NODES, fleet.agent_current = saved
@@ -663,7 +663,7 @@ class AttestTest(unittest.TestCase):
         self.assertEqual({p["status"] for p in evidence["processes"]}, {"ok"})
         self.assertCountEqual([n for n, _ in fleet.guest.calls], ["gateway", "app-dev", "app-prod"])
 
-    def test_stale_technician_despite_matching_symlink_fails(self):
+    def test_stale_agent_despite_matching_symlink_fails(self):
         pids, files = healthy_guests()
         # app-prod's `current` points at the right build, but the process still runs the old one.
         files[("app-prod", "/opt/orbit-agent/current/bin/orbit-agent")] = AGENT_BIN
@@ -758,7 +758,7 @@ class AttestTest(unittest.TestCase):
         self.assertIn("ok    app-dev", out.getvalue())
         self.assertIn("FAIL  app-dev   orbit-agent.service", out.getvalue())
 
-    def test_check_fails_when_the_staged_agent_differs_from_the_gateways(self):
+    def test_check_fails_when_the_staged_agent_differs_from_the_hubs(self):
         saved = fleet.wait_online
         fleet.wait_online = lambda name, _b: {"name": name, "online": True,
                                               "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
@@ -1114,7 +1114,7 @@ exit 0
 NATS
 chmod +x "$nats"
 
-write_gateway_stub() {
+write_hub_stub() {
     local body=$1 tag=$2
     cat >"$tmp/release/orbit-hub" <<GW
 #!/bin/sh
@@ -1137,7 +1137,7 @@ GW
 }
 
 # 1. Unchanged config: file is NOT rewritten (same inode), nats-server is NOT validated or restarted for config.
-write_gateway_stub "old-auth" "v1"
+write_hub_stub "old-auth" "v1"
 before_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
 refresh $'nats-server\norbit-hub\n'
 # First run restarted nats-server because we replaced the nats binary with the validator stub;
@@ -1145,7 +1145,7 @@ refresh $'nats-server\norbit-hub\n'
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
 [ ! -e "$RT_TEST/validated-auth" ]
 # Second run with only orbit-hub binary changing and still identical config: only orbit-hub restarts.
-write_gateway_stub "old-auth" "v2"
+write_hub_stub "old-auth" "v2"
 refresh $'orbit-hub\n'
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$before_ino" ]
 diff -u <(printf 'restart orbit-hub\n') "$RT_TEST/events"
@@ -1153,7 +1153,7 @@ diff -u <(printf 'restart orbit-hub\n') "$RT_TEST/events"
 # 2. Changed config: validated against temp config before touching live file, replaced atomically keeping owner/mode,
 #    and nats-server restarts BEFORE orbit-hub even though nats-server binary did not change.
 want_owner=$(stat -c '%u:%g' "$tmp/etc/nats/nats-auth.conf")
-write_gateway_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v3"
+write_hub_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v3"
 refresh $'nats-server\norbit-hub\n'
 after_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
 [ "$after_ino" != "$before_ino" ]
@@ -1175,7 +1175,7 @@ diff -u <(printf 'validate\nrestart nats-server\n') "$RT_TEST/events"
 
 # 4. Validation failure: fails clearly, leaves live file untouched, restarts neither unit.
 good_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
-write_gateway_stub "INVALID_CONFIG" "v4"
+write_hub_stub "INVALID_CONFIG" "v4"
 : >"$RT_TEST/restarts"
 : >"$RT_TEST/events"
 if TEST_COMMIT="$RANDOM" bash "$tmp/refresh" 2>"$RT_TEST/err"; then
@@ -1188,7 +1188,7 @@ diff -u <(printf 'SYS.ACCOUNT.ORBIT.CONNECT wss://10.232.2.11:8443\n') "$tmp/etc
 [ ! -s "$RT_TEST/restarts" ]
 
 # 5. Render failure: fails clearly, leaves live file untouched, restarts neither unit.
-write_gateway_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v5"
+write_hub_stub "SYS.ACCOUNT.ORBIT.CONNECT" "v5"
 : >"$RT_TEST/restarts"
 : >"$RT_TEST/events"
 if TEST_COMMIT="$RANDOM" RENDER_FAIL=1 bash "$tmp/refresh" 2>"$RT_TEST/err"; then
@@ -1225,13 +1225,13 @@ install_calls=$(
     mig_slot_acquire_guarded() { :; }
     mig_slot_release() { :; }
     as_agent() { :; }
-    gateway_env_ensure() { echo "gateway_env_ensure $1"; }
-    gateway_proxy_ensure() { echo "gateway_proxy_ensure $1"; }
+    hub_env_ensure() { echo "hub_env_ensure $1"; }
+    hub_proxy_ensure() { echo "hub_proxy_ensure $1"; }
     tooling_push() { echo "tooling_push $1"; }
     cx() { echo "cx $*"; }
-    gateway_db_ready() { echo "gateway_db_ready $1"; }
+    hub_db_ready() { echo "hub_db_ready $1"; }
     nats_auth_ensure() { echo "nats_auth_ensure $1"; }
     eval "$fn"
     runtime_install orbit-base
 )
-diff -u <(printf 'gateway_env_ensure orbit-base\ngateway_proxy_ensure orbit-base\ntooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\ngateway_db_ready orbit-base\nnats_auth_ensure orbit-base\n') <(printf '%s\n' "$install_calls")
+diff -u <(printf 'hub_env_ensure orbit-base\nhub_proxy_ensure orbit-base\ntooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\nhub_db_ready orbit-base\nnats_auth_ensure orbit-base\n') <(printf '%s\n' "$install_calls")

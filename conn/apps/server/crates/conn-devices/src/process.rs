@@ -8,7 +8,7 @@ use tokio::{
 };
 
 /// Output beyond this is dropped. A screenshot through `base64` is the largest answer
-/// (`maxOutputBytes` 64 MiB in T3).
+/// (`maxOutputBytes` 64 MiB in upstream).
 pub(crate) const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]

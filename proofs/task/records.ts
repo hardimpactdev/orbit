@@ -197,7 +197,7 @@ export async function githubApp(w: World, steps: Steps) {
     expect(text).not.toContain("PRIVATE KEY");
     expect(text).not.toContain(pem.slice(40, 80));
   };
-  // Whoever sends a webhook is nobody the Gateway knows. Only the signature speaks for it.
+  // Whoever sends a webhook is nobody the Hub knows. Only the signature speaks for it.
   const outside: Guest = "denied";
   const deliver = (event: string, body: object, { delivery, signature = "valid" }: { delivery?: string; signature?: "valid" | "none" | "other" } = {}) => {
     const raw = JSON.stringify(body);

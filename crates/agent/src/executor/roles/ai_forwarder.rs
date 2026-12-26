@@ -2,7 +2,7 @@ use super::super::{Context, firewall, instance, role};
 use super::{Settings, Step, access, runtime::Flavor};
 use tokio::sync::watch;
 
-/// The Gateway's desired state for the forwarder and its container configuration.
+/// The Hub's desired state for the forwarder and its container configuration.
 #[derive(Clone, Copy)]
 pub(crate) enum Activation {
     Disabled,
@@ -63,7 +63,7 @@ fn sync_bridge(s: &Settings) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Applies the current Gateway configuration to the node and its existing development Instances.
+/// Applies the current Hub configuration to the node and its existing development Instances.
 pub(crate) fn reconcile(
     ctx: &Context,
     desired: &watch::Receiver<Activation>,

@@ -1,7 +1,7 @@
 """`rollout_conn_server`: give an inner guest a stand-in for its own Conn Server
 (`crates/agent/tests/fixtures/rollout_conn_server.py`).
 
-It runs as `conn-server.service` outside the Station release tree: the Hub keeps its provider CLIs current and never
+It runs as `conn-server.service` outside the Conn Server release tree: the Hub keeps its provider CLIs current and never
 replaces the server. The step returns once the Agent has reported it. It also names the Grok model `core.yaml` approves
 as `${grok_model}`, so approving another one edits no proof. The case writes the AI Router's URL to its `router` file.
 """

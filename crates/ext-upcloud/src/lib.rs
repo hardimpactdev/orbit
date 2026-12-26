@@ -1,4 +1,4 @@
-//! Optional Gateway ownership of the `UpCloud` Public & Utility Firewall.
+//! Optional Hub ownership of the `UpCloud` Public & Utility Firewall.
 
 mod api;
 mod policy;
@@ -88,7 +88,7 @@ impl Extension for UpCloud {
     }
 }
 
-/// Registers `UpCloud` with the Gateway.
+/// Registers `UpCloud` with the Hub.
 pub fn register(registry: &mut Registry) {
     registry.register(UpCloud);
 }

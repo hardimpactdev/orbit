@@ -1,8 +1,8 @@
-//! One Route's site as the Gateway sends it, and the upstream address (`dial`) Caddy proxies to.
+//! One Route's site as the Hub sends it, and the upstream address (`dial`) Caddy proxies to.
 
 use serde::{Deserialize, Serialize};
 
-/// One Route on this node. The Gateway checked it; [`Site::check`] still refuses anything the node cannot serve.
+/// One Route on this node. The Hub checked it; [`Site::check`] still refuses anything the node cannot serve.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Site {
     pub id: i64,
@@ -18,7 +18,7 @@ pub struct Site {
     /// The development Instance an app Route serves. Its upstream is set to the agent's `wake.sock` during sleep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<u64>,
-    /// A Gateway check that must admit each request before it reaches a private proxy.
+    /// A Hub check that must admit each request before it reaches a private proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<orbit_proto::ingress::Authorization>,
     /// The only networks whose visitors this private site answers, such as the fleet's WireGuard network. Checked on the
@@ -342,7 +342,7 @@ mod tests {
             site(json!({"id": 9, "domain": "shop.orbit", "publication": "public", "release": 12}))
                 .unwrap();
         assert_eq!(release.instance(), Some(12));
-        // A field the agent no longer reads (an older Gateway's wake handler) is ignored.
+        // A field the agent no longer reads (an older Hub's wake handler) is ignored.
         let dev = site(
             json!({"id": 2, "domain": "b.orbit", "publication": "private",
             "upstream": "http://10.0.0.5:8080", "instance_id": 7,

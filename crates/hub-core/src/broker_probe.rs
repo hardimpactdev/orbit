@@ -5,11 +5,11 @@
 //!
 //! 1. **owner**: the effective broker owner ([`EffectiveBroker`]) is the one expected, and exactly one node holds the
 //!    `nats` role, the one named; or, for an explicit legacy co-located adoption, the Hub owns the broker, no node
-//!    holds `nats`, and the single `gateway` node runs it.
-//! 2. **service**: the Technician on that node reports `nats-server.service` active, running the pinned `nats-server`
+//!    holds `nats`, and the single `hub` node runs it.
+//! 2. **service**: the Orbit Agent on that node reports `nats-server.service` active, running the pinned `nats-server`
 //!    (by SHA-256) from its unit's `ExecStart=`, with `-c /etc/nats/nats.conf` ([`rpc::BrokerInspect`], the `nats`
 //!    role's own host read).
-//! 3. **endpoint**: the Hub's URL and the agents' URL each admit the Gateway's nkey within a bounded time, answer from
+//! 3. **endpoint**: the Hub's URL and the agents' URL each admit the Hub's nkey within a bounded time, answer from
 //!    the same server, and a `tls://` URL is served over TLS.
 //! 4. **config**: the broker listens where agents and the realtime URL expect it, nobody else holds those ports, and
 //!    its authorization names the fleet's issuer and exactly the Hub users its rotation phase admits (public
@@ -40,7 +40,7 @@ use crate::nats_auth::Keys;
 
 /// The longest the probe waits to connect to one URL.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// The longest one NATS request (the Technician call, a JetStream `INFO`) waits.
+/// The longest one NATS request (the Orbit Agent call, a JetStream `INFO`) waits.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest the whole probe runs.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -59,7 +59,7 @@ pub enum Target {
         /// The owner the Hub's broker settings must name.
         owner: BrokerOwner,
     },
-    /// The broker the Hub's own host runs beside the Gateway, before any node holds `nats`.
+    /// The broker the Hub's own host runs beside the Hub, before any node holds `nats`.
     LegacyColocated,
 }
 
@@ -102,7 +102,7 @@ impl Target {
     }
 }
 
-/// What the probe reads its expectations from. The CLI builds it from the Gateway's environment.
+/// What the probe reads its expectations from. The CLI builds it from the Hub's environment.
 pub struct Inputs {
     pub db_path: std::path::PathBuf,
     pub broker: EffectiveBroker,
@@ -237,13 +237,13 @@ impl Report {
 pub struct Fleet {
     /// Nodes that hold `nats`, counted like [`crate::db::other_role_holder`] counts a holder.
     pub nats: Vec<String>,
-    /// Nodes that hold `gateway`.
-    pub gateway: Vec<String>,
+    /// Nodes that hold `hub`.
+    pub hub: Vec<String>,
     /// Each holder's public seal key, when it has checked in.
     pub seal_keys: BTreeMap<String, String>,
 }
 
-/// Reads the fleet's `nats` and `gateway` holders from the database at `path`, opened read-only. A missing file is an
+/// Reads the fleet's `nats` and `hub` holders from the database at `path`, opened read-only. A missing file is an
 /// error: the probe needs the Hub's records.
 ///
 /// # Errors
@@ -253,7 +253,7 @@ pub fn read_fleet(path: &Path) -> anyhow::Result<Fleet> {
 
     anyhow::ensure!(
         path.exists(),
-        "no Gateway database at {}; set ORBIT_DB",
+        "no Hub database at {}; set ORBIT_DB",
         path.display()
     );
     let read = || -> rusqlite::Result<Fleet> {
@@ -285,7 +285,7 @@ pub fn read_fleet(path: &Path) -> anyhow::Result<Fleet> {
             }
             match role.as_str() {
                 "nats" => fleet.nats.push(node),
-                _ => fleet.gateway.push(node),
+                _ => fleet.hub.push(node),
             }
         }
         Ok(fleet)
@@ -332,7 +332,7 @@ pub fn check_owner(
             (*owner, Some(node.clone()))
         }
         Target::LegacyColocated => {
-            facts.insert("gateway_holders", json!(fleet.gateway));
+            facts.insert("gateway_holders", json!(fleet.hub));
             if !fleet.nats.is_empty() {
                 failures.push(fail(
                     "owner.nats_holder_present",
@@ -342,7 +342,7 @@ pub fn check_owner(
                     ),
                 ));
             }
-            let node = match fleet.gateway.as_slice() {
+            let node = match fleet.hub.as_slice() {
                 [hub] => Some(hub.clone()),
                 holders => {
                     failures.push(fail(
@@ -374,7 +374,7 @@ pub fn check_owner(
     {
         failures.push(fail(
             "owner.not_checked_in",
-            format!("{node} has no seal key yet, so its Technician cannot be asked"),
+            format!("{node} has no seal key yet, so its Orbit Agent cannot be asked"),
         ));
     }
     if let Some(node) = &node {
@@ -405,7 +405,7 @@ pub fn check_service(inspection: &BrokerInspection) -> Check {
     if inspection.unit != UNIT {
         failures.push(fail(
             "service.unit",
-            format!("the Technician read {}, not {UNIT}", inspection.unit),
+            format!("the Orbit Agent read {}, not {UNIT}", inspection.unit),
         ));
     }
     if inspection.main_pid.is_none() {
@@ -480,7 +480,7 @@ pub struct Endpoint {
     pub auth_required: bool,
 }
 
-/// Check 3: both URLs admit the Gateway, reach the same server, and `tls://` is served over TLS.
+/// Check 3: both URLs admit the Hub, reach the same server, and `tls://` is served over TLS.
 pub fn check_endpoint(
     hub: &Result<Endpoint, String>,
     agent: &Result<Endpoint, String>,
@@ -539,7 +539,7 @@ pub fn check_endpoint(
             }
             Err(err) => failures.push(fail(
                 "endpoint.unreachable",
-                format!("the {role} URL does not admit the Gateway: {err}"),
+                format!("the {role} URL does not admit the Hub: {err}"),
             )),
         }
     }
@@ -798,7 +798,7 @@ async fn connect(inputs: &Inputs, url: &str) -> Result<(async_nats::Client, Endp
     Ok((client, endpoint))
 }
 
-/// The sealed `nats.inspect` call to `node`'s Technician over the probe's own client.
+/// The sealed `nats.inspect` call to `node`'s Orbit Agent over the probe's own client.
 async fn inspect(
     client: &async_nats::Client,
     prefix: &str,
@@ -860,19 +860,19 @@ pub type LocalRead = dyn Fn(&BrokerInspect) -> Result<BrokerInspection, String> 
 
 /// How the probe reads the broker's host.
 pub enum HostRead<'a> {
-    /// The node's Technician answers the sealed `nats.inspect` call over the probe's own client.
-    Technician {
+    /// The node's Orbit Agent answers the sealed `nats.inspect` call over the probe's own client.
+    Agent {
         /// The node's public seal key.
         seal_key: String,
     },
-    /// The serving Hub's own host, which runs no Technician, read in this process ([`local_inspection`]).
+    /// The serving Hub's own host, which runs no Orbit Agent, read in this process ([`local_inspection`]).
     Local(&'a LocalRead),
 }
 
 impl std::fmt::Debug for HostRead<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Technician { .. } => f.write_str("Technician"),
+            Self::Agent { .. } => f.write_str("Technician"),
             Self::Local(_) => f.write_str("Local"),
         }
     }
@@ -891,7 +891,7 @@ pub async fn probe(inputs: &Inputs, target: &Target) -> Report {
     host_checks(
         inputs,
         node,
-        HostRead::Technician { seal_key },
+        HostRead::Agent { seal_key },
         vec![owner],
         false,
     )
@@ -935,14 +935,14 @@ async fn host_checks(
             "service",
             vec![fail(
                 "service.unreachable",
-                format!("the Hub's URL does not admit the Gateway, so the broker's host cannot be read: {err}"),
+                format!("the Hub's URL does not admit the Hub, so the broker's host cannot be read: {err}"),
             )],
             BTreeMap::new(),
         ));
         return Report::new(Some(node), checks);
     };
     let read = match read {
-        HostRead::Technician { seal_key } => {
+        HostRead::Agent { seal_key } => {
             inspect(
                 client,
                 &inputs.subject_prefix,
@@ -1000,14 +1000,14 @@ async fn host_checks(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adoption {
     pub node: String,
-    /// Whether the node is the agentless serving Hub, read locally; otherwise its Technician answers.
+    /// Whether the node is the agentless serving Hub, read locally; otherwise its Orbit Agent answers.
     pub local: bool,
-    /// The node's public seal key, for a Technician read.
+    /// The node's public seal key, for an Orbit Agent read.
     pub seal_key: Option<String>,
 }
 
 /// Check 1 for adoption: no node but `adoption.node` holds `nats` (any status, as the singleton index counts it),
-/// and the node's host can be read: a Technician that checked in, or the serving Hub itself.
+/// and the node's host can be read: an Orbit Agent that checked in, or the serving Hub itself.
 pub fn check_adoption_owner(fleet: &Fleet, adoption: &Adoption) -> Check {
     let mut failures = Vec::new();
     let mut facts = BTreeMap::new();
@@ -1040,7 +1040,7 @@ pub fn check_adoption_owner(fleet: &Fleet, adoption: &Adoption) -> Check {
         failures.push(fail(
             "owner.not_checked_in",
             format!(
-                "{} has no seal key yet, so its Technician cannot be asked",
+                "{} has no seal key yet, so its Orbit Agent cannot be asked",
                 adoption.node
             ),
         ));
@@ -1048,7 +1048,7 @@ pub fn check_adoption_owner(fleet: &Fleet, adoption: &Adoption) -> Check {
     Check::new("owner", failures, facts)
 }
 
-/// With adoption, the Hub's URL must reach a port of the inspected broker process: the endpoint the Gateway
+/// With adoption, the Hub's URL must reach a port of the inspected broker process: the endpoint the Hub
 /// authenticated against and the broker read on the host are then one process.
 fn check_adopted_endpoint(check: &mut Check, hub_url: &str, inspection: &BrokerInspection) {
     let port = hub_url
@@ -1087,7 +1087,7 @@ pub async fn probe_adoption(
     }
     let read = match (adoption.local, local, &adoption.seal_key) {
         (true, Some(read), _) => HostRead::Local(read),
-        (false, _, Some(seal_key)) => HostRead::Technician {
+        (false, _, Some(seal_key)) => HostRead::Agent {
             seal_key: seal_key.clone(),
         },
         _ => {
@@ -1123,7 +1123,7 @@ pub async fn run_adoption(
     }
 }
 
-/// Reads the broker on this host, as the serving Hub without a Technician: `systemctl show` for the unit's main
+/// Reads the broker on this host, as the serving Hub without an Orbit Agent: `systemctl show` for the unit's main
 /// process, and [`orbit_broker_inspect::inspect`] for the rest. Reads only; needs root to read the broker's sockets.
 ///
 /// # Errors

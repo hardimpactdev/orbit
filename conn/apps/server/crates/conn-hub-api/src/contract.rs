@@ -1,8 +1,8 @@
-//! The Gateway operations Conn reads with their Rust definitions (`contract` in `operations.txt`),
+//! The Hub operations Conn reads with their Rust definitions (`contract` in `operations.txt`),
 //! as a transport sends them: the method, the caller's identity and the filled-in path.
 //!
 //! The definitions, wire types and decoders live in `contracts/hub-shared-operations`
-//! (`orbit-hub-shared-operations`): the values the Gateway answers from and exports into
+//! (`orbit-hub-shared-operations`): the values the Hub answers from and exports into
 //! `docs/openapi.json`. They are re-exported here, so a client of this crate reads them without a
 //! second dependency. Hand-written; nothing here is generated.
 
@@ -27,7 +27,7 @@ pub const fn method(operation: &Operation) -> Method {
 }
 
 /// How the transport identifies the caller. Every access the definitions name admits a
-/// registered WireGuard peer by its address; the grant checks are the Gateway's. None of them
+/// registered WireGuard peer by its address; the grant checks are the Hub's. None of them
 /// takes a bearer.
 pub const fn auth(operation: &Operation) -> AuthKind {
     match operation.auth.access {

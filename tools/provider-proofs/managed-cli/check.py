@@ -1232,7 +1232,7 @@ def cmd_run(platform: str, ctx: dict[str, str]) -> int:
             'Simplified /opt/orbit-runtime/current/bin -> ../bin view (Orbit production creates a 12-hex hashed view directory with current -> <view>, <view>/bin -> ../bin, and sibling PHP/Node/Composer/Vite+ links and pruning in crates/agent/src/executor/roles/runtime.rs)',
             'Guest limits: no Incus container creation/exec (orbit-instances, orbit-nested), shifted host mounts, or separate guest filesystems (instance-staged and instance-one run as two clean-home invocations against one private tmpfs runtime root, so per-guest mount drift, stale per-container /usr/local binaries, and nested-fleet convergence/retry/teardown are not proved)',
             'systemd conn-server.service MainPID /proc/<pid>/environ and EnvironmentFile drop-in (clean env -i with Conn PATH and synthetic ROUTER_TOKEN used instead)',
-            'Orbit Gateway AI Router API, bridge forwarder (:8319) and Gateway relay (loopback-only stub on 127.0.0.1:8319 used directly)',
+            'Orbit Hub AI Router API, bridge forwarder (:8319) and Hub relay (loopback-only stub on 127.0.0.1:8319 used directly)',
             'Root file ownership (stat %U == root on /etc/codex/config.toml and /opt/orbit-runtime/claude/<ver>/claude; isolated check runs unprivileged as uid 60001 and verifies modes 644/755 instead)',
         ],
     }

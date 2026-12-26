@@ -16,15 +16,15 @@
 # crates/hub/src/api/tasks_merged_tests.rs prove it over the signed webhook with a fake node: the end whoever merged
 # it and at a head other than the recorded publication, with Conn Server off and on, once for a delivery GitHub sends twice
 # (`a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head`,
-# `a_merged_pull_request_ends_its_task_with_factory_on`). A parked task completes without a task wake or work read
+# `a_merged_pull_request_ends_its_task_with_tasks_on`). A parked task completes without a task wake or work read
 # (`a_merge_removes_a_parked_task_without_waking_or_reading_work`); a task instance with unsaved work kept and
 # flagged `unsaved_work` (`a_merge_keeps_a_task_instance_with_unsaved_work`); a park or a wake in flight that holds the
 # end until the safety check reads the awake Instance (`a_merge_during_a_park_ends_the_task_once_the_sleep_ends`,
 # `a_merge_during_a_wake_ends_the_task_once_the_wake_ends`); a failed teardown and its `task:complete` retry
 # (`a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it`); `task:complete` on a merged task with a
 # stale record and a newer approval, which publishes nothing (`task_complete_on_a_merged_task_never_publishes`); Hub
-# start ending a recorded merge (`gateway_start_ends_a_task_whose_merge_was_recorded`, and for a held task whose agents
-# finished, `gateway_start_ends_a_held_task_whose_agents_finished`); a merge while the task runs, held and flagged
+# start ending a recorded merge (`hub_start_ends_a_task_whose_merge_was_recorded`, and for a held task whose agents
+# finished, `hub_start_ends_a_held_task_whose_agents_finished`); a merge while the task runs, held and flagged
 # `pull_request_merged` (`a_merge_while_the_task_runs_is_held_for_the_operator`), whose flag survives the round and whose
 # approval ends the task (crates/hub/src/api/tasks_merged_held_tests.rs:
 # `a_merge_held_while_running_stays_flagged_and_ends_at_the_approval`,
@@ -45,7 +45,7 @@
 # teardown steps, a cancel or an unmerged end still needs the safety wake and work read unless forced.
 # A failed read after wake retries for up to 30 seconds. A real report of unsaved work or a persistent
 # failure blocks removal. The tests also cover duplicate merges, failed or timed-out wakes and `force: true`.
-# `gateway_start_finishes_a_queued_parked_merge_without_admitting_the_wake` checks that recovery
+# `hub_start_finishes_a_queued_parked_merge_without_admitting_the_wake` checks that recovery
 # skips wake admission and serves the saved history through the API.
 # `task_history_capture` proves that Hub captures history before sleep, keeps it after parked completion,
 # refreshes turns without duplicates on later parks and awake teardown, and preserves earlier history

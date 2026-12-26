@@ -1,5 +1,5 @@
-//! Instance contracts that exercise the full Gateway router or extension registry.
-use crate::api::tests::{GatewayRequests, TestState, call, instance_on, settle, state};
+//! Instance contracts that exercise the full Hub router or extension registry.
+use crate::api::tests::{HubRequests, TestState, call, instance_on, settle, state};
 use crate::db::{
     self,
     instances::{self as idb, status},
@@ -474,7 +474,7 @@ async fn create_refuses_reserved_platform_hostnames_and_invalid_domains(app: App
     }
 }
 
-/// No Gateway endpoint takes a visit to a sleeping Instance: its node wakes it.
+/// No Hub endpoint takes a visit to a sleeping Instance: its node wakes it.
 #[laravel::test(app = crate::app::testing)]
 async fn no_runtime_activation_endpoint_is_left(app: Application) {
     let s = state(&app).await;

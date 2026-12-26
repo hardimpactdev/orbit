@@ -32,7 +32,7 @@ fn task_key(instance_id: i64) -> String {
     format!("task.instance-{instance_id}")
 }
 
-/// Gateway-owned task guards and versioned node policies.
+/// Hub-owned task guards and versioned node policies.
 #[derive(Debug)]
 pub struct GuardStore(kv::Store);
 

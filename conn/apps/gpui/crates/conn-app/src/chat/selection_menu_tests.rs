@@ -1,4 +1,4 @@
-//! Headless tests of the right-click menu of message text: a real `ConnApp` window, real pointer
+//! Headless tests of the right-click menu of message text: a real `ConnMacApp` window, real pointer
 //! and key events, and the real clipboard of the test platform.
 
 use conn_state::{ItemStatus, ThreadState, TimelineEntry};
@@ -8,7 +8,7 @@ use gpui_kit::{
     TestAppContext, Window, point, px,
 };
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::ui_tests::{kitchen_sink_shell, mount_app};
 
 const USER_TEXT: &str = "Please review the plan carefully before we ship it";
@@ -41,7 +41,7 @@ fn thread() -> ThreadState {
     thread
 }
 
-fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {

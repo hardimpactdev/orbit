@@ -163,13 +163,13 @@ fn reads_stay_inside_the_root_and_out_of_server_state() {
     assert_eq!(result.byte_length, big.len() as i64);
     assert_eq!(result.contents.len(), 1024 * 1024);
 
-    // T3 "rejects files with invalid UTF-8": U+FFFD would overwrite Latin-1 bytes on save.
+    // Upstream "rejects files with invalid UTF-8": U+FFFD would overwrite Latin-1 bytes on save.
     fs::write(f.project.join("latin1.txt"), b"name=caf\xe9\n").unwrap();
     assert_eq!(read(&f, "latin1.txt").unwrap_err(), Failure::BinaryFile);
     // An incomplete last character is invalid when the whole file was read.
     fs::write(f.project.join("cut.txt"), b"a\xe2\x82").unwrap();
     assert_eq!(read(&f, "cut.txt").unwrap_err(), Failure::BinaryFile);
-    // T3 "drops a multibyte character split by the read limit".
+    // Upstream "drops a multibyte character split by the read limit".
     let mut split = vec![b'a'; 1024 * 1024 - 1];
     split.extend_from_slice("€\n".as_bytes());
     fs::write(f.project.join("split.txt"), &split).unwrap();
@@ -183,7 +183,7 @@ fn reads_stay_inside_the_root_and_out_of_server_state() {
     assert_eq!(read(&f, "split.txt").unwrap_err(), Failure::BinaryFile);
 }
 
-// T3 `readFile`: storage cleanup removes an idle worktree but keeps its path, so an optional
+// Upstream `readFile`: storage cleanup removes an idle worktree but keeps its path, so an optional
 // read below it is absent. A required read and any other root failure keep their error.
 #[test]
 fn an_optional_read_in_a_removed_worktree_is_absent() {
@@ -335,7 +335,7 @@ fn writes_only_inside_known_workspaces_and_outside_git() {
         "outside"
     );
 
-    // A worktree of the project in a managed folder, before a thread names it (T3
+    // A worktree of the project in a managed folder, before a thread names it (upstream
     // `KnownWorkspaces.contains`); a plain folder there, or a foreign repository, is not one.
     let managed = f.outside.join("managed");
     git(
@@ -553,7 +553,7 @@ fn lists_folders_with_links_inside_and_ignored_marks() {
     symlink(&f.outside, f.project.join("out")).unwrap();
     symlink(f.project.join("src"), f.project.join("src-link")).unwrap();
     symlink(&f.project, f.project.join("src/up")).unwrap();
-    // File links: inside (listed, as in T3), ignored by name, and out of the root.
+    // File links: inside (listed, as in upstream), ignored by name, and out of the root.
     symlink(f.project.join("src/main.rs"), f.project.join("alias.rs")).unwrap();
     symlink(
         f.project.join("src/main.rs"),
@@ -645,7 +645,7 @@ fn lists_folders_with_links_inside_and_ignored_marks() {
     assert_eq!(ignored, ["debug.log"], "build/ is a wholly ignored folder");
 }
 
-/// T3's WorkspaceEntries test: a query finds ignored files that sort past the 200 cap.
+/// Upstream's WorkspaceEntries test: a query finds ignored files that sort past the 200 cap.
 #[test]
 fn a_query_finds_ignored_files_past_the_listing_limit() {
     let f = fixture("ignored-query");
@@ -754,7 +754,7 @@ fn searches_names_and_contents_without_ignored_files() {
     assert!(broken.regex_fallback_error.is_some());
     assert!(broken.matches.is_empty());
 
-    // A file over 4 MiB is searched, not skipped: T3 finds its first and its last line.
+    // A file over 4 MiB is searched, not skipped: upstream finds its first and its last line.
     d.write(
         "large.txt",
         format!("earlyNeedle\n{}lateNeedle\n", "filler\n".repeat(610_000)),
@@ -828,7 +828,7 @@ fn search_leaves_out_what_ignore_files_exclude() {
     assert!(listed.contains(&"keep/kept.scratch"), "{listed:?}");
 }
 
-/// T3's WorkspaceEntries test: a path in a gitignored nested worktree is found only exactly.
+/// Upstream's WorkspaceEntries test: a path in a gitignored nested worktree is found only exactly.
 #[test]
 fn finds_a_path_inside_a_gitignored_nested_worktree_only_by_its_exact_path() {
     let f = fixture("nested-worktree");
@@ -898,7 +898,7 @@ fn finds_a_path_inside_a_gitignored_nested_worktree_only_by_its_exact_path() {
     );
 }
 
-/// T3's WorkspaceEntries test "matches glob metacharacters in the query literally".
+/// Upstream's WorkspaceEntries test "matches glob metacharacters in the query literally".
 #[test]
 fn name_globs_take_brace_alternatives_and_keep_literal_braces() {
     let f = fixture("brace-glob");
@@ -1308,7 +1308,7 @@ fn served_path(served: Option<Served>) -> Option<PathBuf> {
     }
 }
 
-/// T3 `validates canonical preview dependency paths`, plus a media alias.
+/// Upstream `validates canonical preview dependency paths`, plus a media alias.
 #[test]
 fn page_dependencies_are_checked_on_their_canonical_path() {
     let f = fixture("assets-canonical");
@@ -1426,7 +1426,7 @@ fn signs_asset_urls_and_rechecks_them_when_served() {
         served_path(f.files.resolve_asset(&token, "app.js", now)),
         Some(f.project.join("docs/app.js"))
     );
-    // Media next to the page plays through the same grant (T3's `clips/clip.*` case).
+    // Media next to the page plays through the same grant (upstream's `clips/clip.*` case).
     for media in ["clips/clip.mp4", "clips/clip.webm", "clips/clip.mp3"] {
         d.write(&format!("docs/{media}"), "media bytes");
         assert_eq!(
@@ -1589,7 +1589,7 @@ fn serves_a_published_theme_background_and_nothing_else() {
     fs::remove_file(themes.join("night.jpg")).unwrap();
     symlink(f.outside.join("secret.txt"), themes.join("night.png")).unwrap();
     assert!(f.files.resolve_asset(&token, &name, now).is_none());
-    // Ids T3's schema refuses never reach the folder.
+    // Ids upstream's schema refuses never reach the folder.
     assert!(mint("../secrets").is_err());
     assert!(mint("Night").is_err());
 }

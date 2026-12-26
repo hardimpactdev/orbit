@@ -3,7 +3,7 @@
 //!
 //! Every extension's routes always register, so the API's schema does not depend on the switch. Each extension's
 //! routes sit behind [`RequireEnabledExtension`], which refuses them with 409 `extension.disabled` while the switch is
-//! off. The Gateway is the only gate: node agents run what the Gateway sends them and never read a switch.
+//! off. The Hub is the only gate: node agents run what the Hub sends them and never read a switch.
 
 use axum::{extract::Path, http::StatusCode};
 use laravel::http::{Middleware, Next, Request, Response};

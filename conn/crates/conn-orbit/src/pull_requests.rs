@@ -1,4 +1,4 @@
-//! Orbit Hub Pull Requests client over any [`GatewayTransport`].
+//! Orbit Hub Pull Requests client over any [`HubTransport`].
 //!
 //! Reads the fleet-wide projected PR inbox (`GET /api/v1/pull-requests`), direct link lookup
 //! (`GET /api/v1/pull-requests/lookup`), detail/activity/diff/file-contents views
@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::client::{TasksError, TasksErrorReason, TasksResult};
-use super::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitGateway};
+use super::hub::{HubError, HubRequest, HubTransport, OrbitHub};
 use super::tasks::decode_error_envelope;
 
 /// Filter parameters for `GET /api/v1/pull-requests`.
@@ -112,7 +112,7 @@ pub struct HubGitHubOAuthStart {
 /// Client for Orbit Hub's Pull Requests API.
 #[derive(Clone)]
 pub struct OrbitPullRequestsClient {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
 }
 
 impl std::fmt::Debug for OrbitPullRequestsClient {
@@ -124,16 +124,16 @@ impl std::fmt::Debug for OrbitPullRequestsClient {
 
 impl OrbitPullRequestsClient {
     #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         Self { transport }
     }
 
-    /// A client for the live Gateway at `https://hub.orbit`.
-    pub fn live() -> Result<Self, GatewayError> {
-        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
+    /// A client for the live Hub at `https://hub.orbit`.
+    pub fn live() -> Result<Self, HubError> {
+        Ok(Self::new(Arc::new(OrbitHub::new()?)))
     }
 
-    async fn read_data<T: DeserializeOwned>(&self, request: GatewayRequest) -> TasksResult<T> {
+    async fn read_data<T: DeserializeOwned>(&self, request: HubRequest) -> TasksResult<T> {
         let path = request.path.clone();
         let response = self
             .transport
@@ -141,7 +141,7 @@ impl OrbitPullRequestsClient {
             .await
             .map_err(|cause| TasksError {
                 reason: TasksErrorReason::Unreachable,
-                message: format!("The Orbit Gateway did not answer: {cause}"),
+                message: format!("The Orbit Hub did not answer: {cause}"),
             })?;
         let body = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
         if !(200..300).contains(&response.status) {
@@ -156,7 +156,7 @@ impl OrbitPullRequestsClient {
             return Err(TasksError {
                 reason,
                 message: envelope.map_or_else(
-                    || format!("The Orbit Gateway answered {}.", response.status),
+                    || format!("The Orbit Hub answered {}.", response.status),
                     |(_, message)| message,
                 ),
             });
@@ -164,12 +164,12 @@ impl OrbitPullRequestsClient {
         let Some(data) = body.get("data") else {
             return Err(TasksError {
                 reason: TasksErrorReason::InvalidResponse,
-                message: format!("The Orbit Gateway sent an unexpected {path} response."),
+                message: format!("The Orbit Hub sent an unexpected {path} response."),
             });
         };
         serde_path_to_error::deserialize(data).map_err(|detail| TasksError {
             reason: TasksErrorReason::InvalidResponse,
-            message: format!("The Orbit Gateway sent an unexpected {path} response ({detail})."),
+            message: format!("The Orbit Hub sent an unexpected {path} response ({detail})."),
         })
     }
 
@@ -178,7 +178,7 @@ impl OrbitPullRequestsClient {
         &self,
         query: &PullRequestsListQuery,
     ) -> TasksResult<HubPullRequestListResponse> {
-        let mut request = GatewayRequest::get("/pull-requests").at_root();
+        let mut request = HubRequest::get("/pull-requests").at_root();
         if let Some(state) = query.state.as_deref().filter(|value| !value.is_empty()) {
             request = request.with_query("state", state);
         }
@@ -204,7 +204,7 @@ impl OrbitPullRequestsClient {
         number: i64,
         host: Option<&str>,
     ) -> TasksResult<HubPullRequestLookupResponse> {
-        let mut request = GatewayRequest::get("/pull-requests/lookup")
+        let mut request = HubRequest::get("/pull-requests/lookup")
             .at_root()
             .with_query("repository", repository)
             .with_query("number", number.to_string());
@@ -223,7 +223,7 @@ impl OrbitPullRequestsClient {
         query: &PullRequestViewQuery,
     ) -> TasksResult<HubPullRequestViewResponse> {
         let encoded_project = orbit_github_pr::normalize::encode_component(project);
-        let mut request = GatewayRequest::get(format!("/pull-requests/{encoded_project}/{number}"))
+        let mut request = HubRequest::get(format!("/pull-requests/{encoded_project}/{number}"))
             .at_root()
             .with_query("view", query.view.as_str());
         if let Some(commit) = query.commit.as_deref().filter(|value| !value.is_empty()) {
@@ -258,7 +258,7 @@ impl OrbitPullRequestsClient {
             Some(project) => json!({ "project": project.trim() }),
             None => json!({}),
         };
-        let request = GatewayRequest::post("/pull-requests/refresh")
+        let request = HubRequest::post("/pull-requests/refresh")
             .at_root()
             .with_body(body.to_string());
         self.read_data(request).await
@@ -266,7 +266,7 @@ impl OrbitPullRequestsClient {
 
     /// Reads the caller's GitHub OAuth / personal auth & write readiness (`GET /api/v1/github/oauth/status`).
     pub async fn github_auth_status(&self) -> TasksResult<HubGitHubAuthStatus> {
-        self.read_data(GatewayRequest::get("/github/oauth/status").at_root())
+        self.read_data(HubRequest::get("/github/oauth/status").at_root())
             .await
     }
 
@@ -274,7 +274,7 @@ impl OrbitPullRequestsClient {
     /// returning the browser `authorize_url` (HTTP-only; never relayed through CEF).
     pub async fn start_github_oauth(&self) -> TasksResult<HubGitHubOAuthStart> {
         self.read_data(
-            GatewayRequest::post("/github/oauth/start")
+            HubRequest::post("/github/oauth/start")
                 .at_root()
                 .with_body("{}".to_owned()),
         )
@@ -283,7 +283,7 @@ impl OrbitPullRequestsClient {
 
     /// Disconnects the caller profile's GitHub OAuth credentials (`DELETE /api/v1/github/oauth`).
     pub async fn disconnect_github_oauth(&self) -> TasksResult<Value> {
-        self.read_data(GatewayRequest::delete("/github/oauth").at_root())
+        self.read_data(HubRequest::delete("/github/oauth").at_root())
             .await
     }
 
@@ -291,7 +291,7 @@ impl OrbitPullRequestsClient {
     /// (`PUT /api/v1/github/personal-auth`).
     pub async fn set_github_personal_auth(&self, value: &str) -> TasksResult<Value> {
         self.read_data(
-            GatewayRequest::put("/github/personal-auth")
+            HubRequest::put("/github/personal-auth")
                 .at_root()
                 .with_body(json!({ "value": value }).to_string()),
         )
@@ -300,7 +300,7 @@ impl OrbitPullRequestsClient {
 
     /// Deletes stored personal GitHub credentials on Hub (`DELETE /api/v1/github/personal-auth`).
     pub async fn delete_github_personal_auth(&self) -> TasksResult<Value> {
-        self.read_data(GatewayRequest::delete("/github/personal-auth").at_root())
+        self.read_data(HubRequest::delete("/github/personal-auth").at_root())
             .await
     }
 
@@ -315,7 +315,7 @@ impl OrbitPullRequestsClient {
     ) -> TasksResult<Value> {
         let encoded_project = orbit_github_pr::normalize::encode_component(project);
         let encoded_endpoint = orbit_github_pr::normalize::encode_component(endpoint);
-        let request = GatewayRequest::post(format!(
+        let request = HubRequest::post(format!(
             "/pull-requests/{encoded_project}/{number}/{encoded_endpoint}"
         ))
         .at_root()
@@ -331,15 +331,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayMethod, GatewayResponse};
+    use crate::hub::{BoxFuture, HubMethod, HubResponse};
 
-    struct MockGateway {
+    struct MockHub {
         status: u16,
         body: Value,
-        seen: Mutex<Vec<GatewayRequest>>,
+        seen: Mutex<Vec<HubRequest>>,
     }
 
-    impl MockGateway {
+    impl MockHub {
         fn ok(body: Value) -> Arc<Self> {
             Arc::new(Self {
                 status: 200,
@@ -348,7 +348,7 @@ mod tests {
             })
         }
 
-        fn seen(&self) -> Vec<GatewayRequest> {
+        fn seen(&self) -> Vec<HubRequest> {
             self.seen
                 .lock()
                 .map(|guard| guard.clone())
@@ -356,15 +356,12 @@ mod tests {
         }
     }
 
-    impl GatewayTransport for MockGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for MockHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             if let Ok(mut guard) = self.seen.lock() {
                 guard.push(request);
             }
-            let response = GatewayResponse {
+            let response = HubResponse {
                 status: self.status,
                 body: self.body.to_string(),
             };
@@ -413,13 +410,13 @@ mod tests {
         let mut full = sample_entry();
         full["checkCounts"] = json!({"passed": 4, "total": 7});
         full["task"] = json!({"id": 1238, "number": 12, "projectCode": "OR", "tokens": 1237});
-        let gateway = MockGateway::ok(json!({"data": {
+        let hub = MockHub::ok(json!({"data": {
             "entries": [sample_entry(), full],
             "truncated": false,
             "canWrite": false,
             "sync": {"trackedProjects": 1, "syncedProjects": 1, "degraded": false}
         }}));
-        let list = OrbitPullRequestsClient::new(gateway)
+        let list = OrbitPullRequestsClient::new(hub)
             .list_pull_requests(&PullRequestsListQuery::default())
             .await
             .unwrap_or_else(|err| panic!("list failed: {err}"));
@@ -437,7 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_looks_up_views_and_refreshes_pull_requests() {
-        let list_gw = MockGateway::ok(json!({
+        let list_gw = MockHub::ok(json!({
             "data": {
                 "entries": [sample_entry()],
                 "truncated": false,
@@ -472,7 +469,7 @@ mod tests {
         assert_eq!(req.query.get("q").map(String::as_str), Some("hub"));
         assert_eq!(req.query.get("limit").map(String::as_str), Some("25"));
 
-        let lookup_gw = MockGateway::ok(json!({ "data": { "entry": sample_entry() } }));
+        let lookup_gw = MockHub::ok(json!({ "data": { "entry": sample_entry() } }));
         let lookup = OrbitPullRequestsClient::new(lookup_gw.clone())
             .lookup_pull_request("hardimpactdev/orbit", 388, Some("github.com"))
             .await
@@ -480,7 +477,7 @@ mod tests {
         assert_eq!(lookup.entry.project_slug, "orbit", "project slug mismatch");
         assert_eq!(lookup_gw.seen()[0].path, "/pull-requests/lookup");
 
-        let view_gw = MockGateway::ok(json!({
+        let view_gw = MockHub::ok(json!({
             "data": {
                 "projectSlug": "orbit",
                 "projectId": "78",
@@ -511,7 +508,7 @@ mod tests {
             Some("diff")
         );
 
-        let refresh_gw = MockGateway::ok(json!({
+        let refresh_gw = MockHub::ok(json!({
             "data": {
                 "queued": true,
                 "sync": {
@@ -527,7 +524,7 @@ mod tests {
             .await
             .unwrap_or_else(|err| panic!("refresh failed: {err}"));
         assert!(refreshed.queued, "expected queued = true");
-        assert_eq!(refresh_gw.seen()[0].method, GatewayMethod::Post);
+        assert_eq!(refresh_gw.seen()[0].method, HubMethod::Post);
         assert_eq!(refresh_gw.seen()[0].path, "/pull-requests/refresh");
     }
 }

@@ -292,7 +292,7 @@ pub(super) async fn show(
         return Err(invalid());
     }
     require_enabled(&*host).await?;
-    let deployed_by_release = host.gateway_release_projects().await?;
+    let deployed_by_release = host.hub_release_projects().await?;
     let data = report(
         &host.database()?,
         Scope {
@@ -341,7 +341,7 @@ impl TaskInsights for Summarizer {
     }
 }
 
-/// What the report reads: one Project or all, and the Projects a Gateway release deploys.
+/// What the report reads: one Project or all, and the Projects a Hub release deploys.
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     project_id: Option<i64>,
@@ -462,10 +462,10 @@ enum Deploy {
     /// The release with the merge failed or was rolled back.
     Failed,
     /// The Project deploys its merges, and no release has settled with the merge yet, or none ever can be verified
-    /// because the merge commit is not recorded. A Gateway release deploys the Project, or its live Instance deploys
+    /// because the merge commit is not recorded. A Hub release deploys the Project, or its live Instance deploys
     /// automatically: its production Instance, or its default when it has none, as releases are followed.
     Pending,
-    /// Nothing deploys the merge automatically: no Gateway release, and the live Instance does not deploy by itself.
+    /// Nothing deploys the merge automatically: no Hub release, and the live Instance does not deploy by itself.
     Untracked,
 }
 

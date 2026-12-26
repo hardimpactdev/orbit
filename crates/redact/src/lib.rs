@@ -1,5 +1,5 @@
 //! Secret redaction for logs, step output and Activity: a port of the old Orbit agent's
-//! `crates/contract/src/redact.rs` (itself a port of the PHP Gateway's `CommandActivityInputSanitizer::redactText`).
+//! `crates/contract/src/redact.rs` (itself a port of the PHP Hub's `CommandActivityInputSanitizer::redactText`).
 //!
 //! PHP runs these patterns without `/u`, so `\b`, `\s`, `\S`, and `/i` use ASCII byte semantics. The
 //! patterns below use `(?-u)` on bytes for the same result. `tests/redaction_cases.json` holds the
@@ -221,12 +221,12 @@ fn patterns() -> &'static Patterns {
             begin: compile(r"(?-u)-----BEGIN [A-Z0-9 ]+-----"),
             end: compile(r"(?-u)-----END [A-Z0-9 ]+-----"),
             // A bare GitHub token: `gh[pousr]_`, an installation token with dots and dashes, or a fine-grained `github_pat_`.
-            // The leading group stands in for the Gateway's `(?<![A-Za-z0-9])`.
+            // The leading group stands in for the Hub's `(?<![A-Za-z0-9])`.
             github: compile(r"(?-u)(\A|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_.-]{16,}|github_pat_[A-Za-z0-9_]{20,})"),
             // A JSON Web Token: two base64url segments that start `eyJ`, then the signature.
             // A console error box wraps a token over padded lines: each further piece has the box margin on both sides.
             continuation: compile(r"(?-u)\A[ \t]{2,}\r?\n[ \t]{2,}[A-Za-z0-9_.-]+"),
-            // What must follow a piece for it to be one (the Gateway's lookahead): an optional quote, the margin, the line end.
+            // What must follow a piece for it to be one (the Hub's lookahead): an optional quote, the margin, the line end.
             after_continuation: compile(r#"(?-u)\A["']?[ \t]{2,}(?:\r?\n|\z)"#),
             jwt: compile(r"(?-u)(\A|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
             word: compile(r"(?-u)[A-Za-z0-9]+"),
@@ -236,14 +236,14 @@ fn patterns() -> &'static Patterns {
     })
 }
 
-/// Redacts one text exactly as the Gateway's `redactText` does.
+/// Redacts one text exactly as the Hub's `redactText` does.
 pub fn redact_text(text: &str) -> String {
     let p = patterns();
     let pem = p.pem_text.replace_all(text.as_bytes(), REDACTED.as_bytes());
     into_string(redact_after_pem(&pem))
 }
 
-/// [`redact_text`], after dropping terminal escape sequences and every standalone run of exactly 64 hexadecimal digits, as the Gateway's `redactText` does with
+/// [`redact_text`], after dropping terminal escape sequences and every standalone run of exactly 64 hexadecimal digits, as the Hub's `redactText` does with
 /// `credentialHex`: for command output, where such a run is more likely a credential than a digest worth keeping.
 pub fn redact_credentials(text: &str) -> String {
     let p = patterns();
@@ -354,7 +354,7 @@ pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
     ("instance.check", &["deliverables", "*", "output"]),
     // Agent `node.converge` action: per-role failed-step error.
     ("node.converge", &["roles", "*", "error"]),
-    // Gateway `node.converge` Operation: per-node role and tool failed-step errors.
+    // Hub `node.converge` Operation: per-node role and tool failed-step errors.
     ("node.converge", &["nodes", "*", "roles", "*", "error"]),
     (
         "node.converge",
@@ -364,12 +364,12 @@ pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
         "node.converge",
         &["nodes", "*", "tools", "tools", "*", "error"],
     ),
-    // Agent and Gateway `tool.converge`: per-repository and per-tool failed-step errors.
+    // Agent and Hub `tool.converge`: per-repository and per-tool failed-step errors.
     ("tool.converge", &["repositories", "*", "error"]),
     ("tool.converge", &["tools", "*", "error"]),
     // Agent `log.streams_apply`: refused stream resolve error (may carry command stderr).
     ("log.streams_apply", &["refused", "*", "reason"]),
-    // Technician `ci.scaleset_run` and Gateway `ci.scaleset_proof`: redacted runner output tail.
+    // Orbit Agent `ci.scaleset_run` and Hub `ci.scaleset_proof`: redacted runner output tail.
     ("ci.scaleset_run", &["output_tail"]),
     ("ci.scaleset_proof", &["runner", "output_tail"]),
 ];
@@ -701,7 +701,7 @@ mod credential_tests {
             token_hex
         );
 
-        // Gateway multi-node converge Operation: nested role & tool errors are redacted.
+        // Hub multi-node converge Operation: nested role & tool errors are redacted.
         let mut gw_converge = json!({
             "nodes": {
                 "n1": {
@@ -890,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_cases_match_the_gateway_implementation() {
+    fn shared_cases_match_the_hub_implementation() {
         let cases: Vec<Case> =
             serde_json::from_str(include_str!("../tests/redaction_cases.json")).unwrap();
         assert!(cases.len() >= 50);

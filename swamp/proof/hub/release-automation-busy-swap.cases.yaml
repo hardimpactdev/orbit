@@ -9,8 +9,8 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  # The Hub regressions in crates/hub/src/gateway_release/automation/fleet/tests.rs prove this contract in
-  # process. Nodes sort as app-dev, app-dev-2, app-prod, so app-dev is the canary. `gateway_restart: {retry_due: true}`
+  # The Hub regressions in crates/hub/src/hub_release/automation/fleet/tests.rs prove this contract in
+  # process. Nodes sort as app-dev, app-dev-2, app-prod, so app-dev is the canary. `hub_restart: {retry_due: true}`
   # moves the stored next_retry_at to now and restarts the Hub, so the 30, 60 and 120 s waits stay deterministic.
 
   - id: busy-canary-swap-defers-then-retries-after-the-transfer
@@ -98,7 +98,7 @@ cases:
                 test "$(systemctl show --property=InvocationID --value orbit-agent)" = "${agent_run}"
       - act:
           - replica_relay_finish: {relay: relay}
-          - gateway_restart: {retry_due: true}
+          - hub_restart: {retry_due: true}
           - api:
               method: GET
               path: hub/release-automation
@@ -177,19 +177,19 @@ cases:
               path: hub/release-automation
               until_seconds: 600
               expect: {status: 200, request: none, json: [{path: data.fleet.latest.retries.app-dev-2, equals: 1}]}
-          - gateway_restart: {retry_due: true}
+          - hub_restart: {retry_due: true}
           - api:
               method: GET
               path: hub/release-automation
               until_seconds: 600
               expect: {status: 200, request: none, json: [{path: data.fleet.latest.retries.app-dev-2, equals: 2}]}
-          - gateway_restart: {retry_due: true}
+          - hub_restart: {retry_due: true}
           - api:
               method: GET
               path: hub/release-automation
               until_seconds: 600
               expect: {status: 200, request: none, json: [{path: data.fleet.latest.retries.app-dev-2, equals: 3}]}
-          - gateway_restart: {retry_due: true}
+          - hub_restart: {retry_due: true}
           - api:
               method: GET
               path: hub/release-automation
@@ -293,7 +293,7 @@ cases:
               method: POST
               path: hub/release-automation/disable
               expect: {status: 200, json: [{path: data.enabled, equals: false}]}
-          - gateway_restart: {retry_due: true}
+          - hub_restart: {retry_due: true}
         expect:
           - api:
               method: GET
@@ -314,7 +314,7 @@ cases:
       - act:
           - api: {method: POST, path: hub/release-automation/enable, expect: {status: 200}}
           - api: {method: POST, path: hub/release-automation/enable, expect: {status: 200}}
-          - gateway_restart: {}
+          - hub_restart: {}
           - api:
               method: GET
               path: hub/release-automation

@@ -5,7 +5,7 @@ sequenceDiagram
   %% deviation: HTTP/MCP replaces CLI
   %% deviation: Whole-action instance.wake over NATS JetStream orders and receipts replaces signed WebSocket wake plus Swamp fallback for stopped containers — the agent boots a stopped container itself
   %% not built yet: container ldconfig -X update on wake
-  %% not built yet: wait up to 30 s for T3 server environment endpoint (instance.t3_unready)
+  %% not built yet: wait up to 30 s for upstream server environment endpoint (instance.upstream_unready)
   %% not built yet: post-wake Conn session renewal (conn.environment_renew), held session renewals/revokes, and dated session extension
   %% not built yet: signed orders
   autonumber
@@ -42,7 +42,7 @@ sequenceDiagram
     %%> - with `dev_env` (or the newer file the node kept while the Instance slept), waits for systemd and writes the container's `instance.env` before visitors reach it; when the file changed (the domain changed while the Instance slept), cycles the running `vite` or `vp-dev` unit
     %%> - then closes swap limits, waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), and points the Routes' upstream files back at the container
     %%> Not built yet:
-    %%> - `ldconfig -X`, and waiting up to 30 s for T3 (`instance.t3_unready`)
+    %%> - `ldconfig -X`, and waiting up to 30 s for upstream (`instance.upstream_unready`)
     alt awake
       A-->>GW: Journaled receipt<br/>resumed or booted · restore
       Note over GW: Record power: awake<br/>Operation succeeded

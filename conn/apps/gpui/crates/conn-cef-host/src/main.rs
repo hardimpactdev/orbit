@@ -35,7 +35,7 @@
 //!
 //! - **Identity.** The host resolves its own runtime mode first (a bundle whose official markers
 //!   do not verify exits with status 2). An official host needs `--channel release` and the
-//!   archive digest its bundle pins, and accepts only Commander's Developer ID signature; a
+//!   archive digest its bundle pins, and accepts only Conn's Developer ID signature; a
 //!   development host needs `--channel dev` and the pinned CEF archive digest. The `HELLO` comes
 //!   from those verified values, never from the command line ([`conn_cef_host::launch`]).
 //! - `stub` is the deterministic backend of the offline proof.
@@ -45,11 +45,11 @@
 //!   A missing runtime stops the host unless `--install-if-missing` is given; then it installs
 //!   the runtime first, printing flushed `DOWNLOADING <0..=100>` lines before `READY`.
 //!
-//! - `--staging-lock-fd` names the shared `staging.lock` descriptor Commander handed over when it
+//! - `--staging-lock-fd` names the shared `staging.lock` descriptor Conn handed over when it
 //!   launched this host from its staged copy. The host adopts it before anything else
 //!   (`conn_web::host_staging::AdoptedStagingLock`: it must be the lock beside this bundle and
 //!   still held), marks it close-on-exec so Chromium's processes never inherit it, and keeps it
-//!   until it exits, after the backend shut down, so no Commander replaces the staged copy it
+//!   until it exits, after the backend shut down, so no Conn replaces the staged copy it
 //!   runs from.
 //!
 //! The same binary is its own CEF helper: development helpers re-execute it with `--type=...`,
@@ -303,7 +303,7 @@ mod macos {
         };
         // Only now may another host take the directory, and find the profile free.
         drop(host_lock);
-        // Only now may a Commander replace the staged copy this host ran from.
+        // Only now may a Conn replace the staged copy this host ran from.
         drop(staging_lock);
         let exit = stopped.map_err(|err| err.to_string())?;
         eprintln!("conn-cef-host: exiting ({exit:?})");

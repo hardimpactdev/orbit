@@ -503,7 +503,7 @@ mod tests {
             {"modelId": "grok-4.7", "_meta": {"reasoningEfforts": [{"value": "low"}, {"value": "high"}], "reasoningEffort": "high"}},
             {"modelId": "grok-4.7-build-fast"}
         ]}});
-        // Same model, an offered effort: T3 passes no current effort, so it sends.
+        // Same model, an offered effort: upstream passes no current effort, so it sends.
         assert_eq!(
             model_switch(&setup, "grok-4.7", Some("low")),
             Some(("grok-4.7".into(), Some("low".into())))

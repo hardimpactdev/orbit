@@ -355,7 +355,7 @@ pub(crate) fn replace_command(text: &str, original: &str) -> Option<String> {
 
 /// The tray's view, drawn by the composer under its card (`Composer::set_below_card`). It
 /// renders through the chat, which owns the goal and its listeners, as the shell's cached
-/// regions render through `ConnApp`.
+/// regions render through `ConnMacApp`.
 pub(crate) struct GoalTray {
     chat: WeakEntity<ChatView>,
 }

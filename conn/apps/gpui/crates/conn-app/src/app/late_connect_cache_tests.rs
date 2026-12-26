@@ -1,6 +1,6 @@
 //! Regression tests for Desktop late-connect device caching:
 //!
-//! Launches `ConnApp` with no startup server (`server: None`), connects through the real Orbit
+//! Launches `ConnMacApp` with no startup server (`server: None`), connects through the real Orbit
 //! fetch / held-session / `connect_orbit_target` / `connect_to_server_config` / `reset` path (no
 //! `use_engine_for_test` shortcut), and verifies:
 //! 1. Background sync in an unvisited primary thread and an unvisited linked thread.
@@ -11,7 +11,7 @@
 //! 4. Test/demo isolation (never touching live DB) and graceful plain-stream fallback when disk
 //!    storage is unavailable.
 //!
-//! The fake servers and Gateway here are shared with the Tasks panel agent-page tests in
+//! The fake servers and Hub here are shared with the Tasks panel agent-page tests in
 //! `ui_tests/linked_environments.rs`.
 
 use std::collections::HashMap;
@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use conn_client::{ConnectionStatus, Credential, ServerConfig};
-use conn_desktop::orbit::gateway::{BoxFuture, GatewayMethod};
+use conn_desktop::orbit::hub::{BoxFuture, HubMethod};
 use conn_desktop::orbit::{
-    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleet, OrbitNode,
-    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus,
+    HubError, HubRequest, HubResponse, HubTransport, OrbitFleet, OrbitNode, OrbitServerTarget,
+    OrbitTargetKind, OrbitTargetStatus,
 };
 use conn_state::TimelineEntry;
 use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
@@ -36,10 +36,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::threads::Threads;
 use crate::live::RT;
-use crate::orbit_sync::{OrbitFetchResult, held_session_gateway};
+use crate::orbit_sync::{OrbitFetchResult, held_session_hub};
 use crate::ui_tests::{mount_app, mount_app_with_device_db};
 
 pub(crate) const TOKEN: &str = "synthetic-late-connect-bearer";
@@ -204,12 +204,12 @@ impl GatedFakeServer {
     }
 }
 
-struct SyntheticOrbitGateway {
+struct SyntheticOrbitHub {
     environment: String,
     target_url: String,
 }
 
-impl SyntheticOrbitGateway {
+impl SyntheticOrbitHub {
     fn new(environment: &str, target_url: &url::Url) -> Self {
         Self {
             environment: environment.to_owned(),
@@ -218,15 +218,12 @@ impl SyntheticOrbitGateway {
     }
 }
 
-impl GatewayTransport for SyntheticOrbitGateway {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for SyntheticOrbitHub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let expected = format!("/environments/{}/session", self.environment);
         let response =
-            if request.method == GatewayMethod::Get && !request.root && request.path == expected {
-                GatewayResponse {
+            if request.method == HubMethod::Get && !request.root && request.path == expected {
+                HubResponse {
                     status: 200,
                     body: json!({
                         "data": {
@@ -240,7 +237,7 @@ impl GatewayTransport for SyntheticOrbitGateway {
                     .to_string(),
                 }
             } else {
-                GatewayResponse {
+                HubResponse {
                     status: 404,
                     body: json!({
                         "error": { "code": "test.unscripted", "message": "Not scripted." }
@@ -252,19 +249,19 @@ impl GatewayTransport for SyntheticOrbitGateway {
     }
 }
 
-pub(crate) struct GatewayGuard(String);
+pub(crate) struct HubGuard(String);
 
-impl GatewayGuard {
+impl HubGuard {
     pub(crate) fn install(environment: &str, target_url: &url::Url) -> Self {
-        let gateway = Arc::new(SyntheticOrbitGateway::new(environment, target_url));
-        held_session_gateway::install(environment, gateway);
+        let hub = Arc::new(SyntheticOrbitHub::new(environment, target_url));
+        held_session_hub::install(environment, hub);
         Self(environment.to_owned())
     }
 }
 
-impl Drop for GatewayGuard {
+impl Drop for HubGuard {
     fn drop(&mut self) {
-        held_session_gateway::clear(&self.0);
+        held_session_hub::clear(&self.0);
     }
 }
 
@@ -428,7 +425,7 @@ fn turn_item_event_json(
     })
 }
 
-pub(crate) fn assistant_messages(app: &ConnApp, thread_id: &str) -> Vec<String> {
+pub(crate) fn assistant_messages(app: &ConnMacApp, thread_id: &str) -> Vec<String> {
     app.thread(thread_id)
         .map(|thread| {
             thread
@@ -443,7 +440,7 @@ pub(crate) fn assistant_messages(app: &ConnApp, thread_id: &str) -> Vec<String> 
         .unwrap_or_default()
 }
 
-fn entry_ids(app: &ConnApp, thread_id: &str) -> Vec<String> {
+fn entry_ids(app: &ConnMacApp, thread_id: &str) -> Vec<String> {
     app.thread(thread_id)
         .map(|thread| {
             thread
@@ -457,9 +454,9 @@ fn entry_ids(app: &ConnApp, thread_id: &str) -> Vec<String> {
 
 pub(crate) fn pump_until(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     what: &str,
-    mut done: impl FnMut(&ConnApp, &[Seen]) -> bool,
+    mut done: impl FnMut(&ConnMacApp, &[Seen]) -> bool,
     seen: &mut Vec<Seen>,
     servers: &[&GatedFakeServer],
 ) {
@@ -489,7 +486,7 @@ pub(crate) fn subscribes<'a>(seen: &'a [Seen], session: u8, thread_id: &str) -> 
 
 pub(crate) fn flush_and_shutdown(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     linked_envs: &[&str],
 ) {
     let primary_save = cx.update(|cx| app.update(cx, |app, _| app.save_primary_shell(true)));
@@ -621,7 +618,7 @@ fn late_orbit_connect_syncs_unvisited_threads_and_reconciles_once_after_switch_a
         }
     });
 
-    let _gateway = GatewayGuard::install(PRIMARY_ENV, &primary_server.url);
+    let _hub = HubGuard::install(PRIMARY_ENV, &primary_server.url);
     let primary_env_key = primary_server.url.to_string();
 
     // Launch with NO startup server (matches real Desktop without server.json / active_server_id).
@@ -893,8 +890,8 @@ fn late_orbit_connect_isolates_same_thread_id_across_distinct_environments_and_r
 
     let server_a = spawn_env_server("proj-a", "item-env-a", "ONLY-IN-ENV-A");
     let server_b = spawn_env_server("proj-b", "item-env-b", "ONLY-IN-ENV-B");
-    let _gw_a = GatewayGuard::install(ENV_A, &server_a.url);
-    let _gw_b = GatewayGuard::install(ENV_B, &server_b.url);
+    let _gw_a = HubGuard::install(ENV_A, &server_a.url);
+    let _gw_b = HubGuard::install(ENV_B, &server_b.url);
     let env_a_key = server_a.url.to_string();
     let env_b_key = server_b.url.to_string();
 
@@ -1129,7 +1126,7 @@ fn device_cache_stays_isolated_in_tests_demo_and_falls_back_gracefully_when_disk
             _ => None,
         }
     });
-    let _gw = GatewayGuard::install(ENV_FAIL, &server.url);
+    let _gw = HubGuard::install(ENV_FAIL, &server.url);
     let env_key = server.url.to_string();
 
     let (_window, app) = mount_app_with_device_db(cx, None, Some(bad_db));

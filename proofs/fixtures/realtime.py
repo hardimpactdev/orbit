@@ -1,6 +1,6 @@
-"""One realtime client of the Gateway: NATS over a WebSocket, as a browser or an app speaks it. Standard library only.
+"""One realtime client of the Hub: NATS over a WebSocket, as a browser or an app speaks it. Standard library only.
 
-A proof runs it inside a guest, because the Gateway binds each grant to the address its caller has there. It reads
+A proof runs it inside a guest, because the Hub binds each grant to the address its caller has there. It reads
 one JSON document from stdin, so a token is never on a command line, and prints one JSON document:
 
 {"address": "10.241.S.N", "port": 8443, "name": "the certificate's name", "ca": "/path/root.crt",

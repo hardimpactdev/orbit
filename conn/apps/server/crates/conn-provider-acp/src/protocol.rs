@@ -1,12 +1,12 @@
 //! JSON-RPC 2.0 frames on the agent's stdio, one per line. Params and results stay
-//! `serde_json::Value`: the T3 server sends shapes no published ACP type holds (the
+//! `serde_json::Value`: the upstream server sends shapes no published ACP type holds (the
 //! negotiating `initialize`, see README "Trial"), and reads agent frames field by field.
 
 use serde_json::{Value, json};
 
 use crate::ordered::{J, obj};
 
-/// A request id as the agent sent it: T3 echoes it back unchanged in the reply.
+/// A request id as the agent sent it: upstream echoes it back unchanged in the reply.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RequestId {
     Number(i64),
@@ -101,7 +101,7 @@ impl Inbound {
 }
 
 /// A request as effect-acp's RPC client writes it: `jsonrpc`, `method`, `params`, `id`, then
-/// the trace context Effect attaches to every request (`traceId`, `spanId`, `sampled`). T3's
+/// the trace context Effect attaches to every request (`traceId`, `spanId`, `sampled`). Upstream's
 /// ids are fresh per request; ours are random too.
 pub(crate) fn request(id: i64, method: &str, params: J) -> String {
     let trace = conn_provider_support::ids::uuid_v4().replace('-', "");

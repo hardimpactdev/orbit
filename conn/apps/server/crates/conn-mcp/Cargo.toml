@@ -1,6 +1,6 @@
 [package]
 name = "conn-mcp"
-description = "`/mcp`: T3's MCP tool server over Streamable HTTP, on the engine."
+description = "`/mcp`: upstream's MCP tool server over Streamable HTTP, on the engine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

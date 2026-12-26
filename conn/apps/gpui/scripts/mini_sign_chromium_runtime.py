@@ -12,7 +12,7 @@ Runs with NO repository checkout, NO mutable policy files, NO third-party packag
 and NO caller-supplied signing targets, identities, entitlements, or CEF pins.
 
 Scope & security invariants (compiled-in, immutable):
-- Decoupled from `conn-app`, Commander versions, Commander commits, and product helpers:
+- Decoupled from `conn-app`, Conn versions, Conn commits, and product helpers:
   packaged, signed, verified, and cached ONCE per upstream CEF version + architecture.
 - Production rollout gate: `commander_app_signing_enabled = False` until packaged same-team
   macOS guest proof passes.
@@ -79,7 +79,7 @@ APPROVED_REPOSITORY = "hardimpactdev/orbit"
 TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
 DEVELOPER_ID_CA_OID = "1.2.840.113635.100.6.2.6"
 DEVELOPER_ID_APPLICATION_OID = "1.2.840.113635.100.6.1.13"
-COMMANDER_APP_SIGNING_ENABLED = False
+CONN_MAC_APP_SIGNING_ENABLED = False
 PRODUCTION_ROLLOUT_GATE = "pending_packaged_same_team_guest_proof"
 
 FRAMEWORK_NAME = "Chromium Embedded Framework.framework"
@@ -1673,7 +1673,7 @@ def run_signing_pipeline(
             "hardened_runtime": True,
             "library_validation_intact": True,
             "entitlements": [],
-            "commander_app_signing_enabled": COMMANDER_APP_SIGNING_ENABLED,
+            "commander_app_signing_enabled": CONN_MAC_APP_SIGNING_ENABLED,
             "production_rollout_gate": PRODUCTION_ROLLOUT_GATE,
             "cef_version": policy.cef_version,
             "cef_platform": CEF_PLATFORM,
@@ -1721,7 +1721,7 @@ def main(argv: list[str] | None = None) -> int:
         description=(
             "Narrow trusted Mini signing executable for the pinned standalone CEF runtime "
             "(3 nested dylibs + Chromium Embedded Framework.framework + redistribution notices). "
-            "No Commander app dependency; no caller-supplied targets, identities, or entitlements."
+            "No Conn app dependency; no caller-supplied targets, identities, or entitlements."
         ),
         allow_abbrev=False,
     )

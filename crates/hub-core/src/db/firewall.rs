@@ -234,7 +234,7 @@ pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
         .unwrap_or(serde_json::Value::Null))
 }
 
-/// What the Gateway protects on `node`: the ports Orbit keeps open there.
+/// What the Hub protects on `node`: the ports Orbit keeps open there.
 pub async fn protected(
     state: &crate::AppState,
     node: &crate::db::Node,

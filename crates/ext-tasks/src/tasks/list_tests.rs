@@ -211,7 +211,7 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
         };
         let full = page(reader, json!({})).await;
         let checks = || {
-            host.gateway_access_checks
+            host.hub_access_checks
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
         let before = checks();

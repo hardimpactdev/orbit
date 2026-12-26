@@ -65,6 +65,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.hardimpact.conn.tests
   ConnUITests:
     type: bundle.ui-testing
     platform: iOS

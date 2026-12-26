@@ -8,7 +8,7 @@ import { api, get, request, subscribe, observe, uuid, operationFact, ruleFact } 
 import { lifecycle } from "../lib/lifecycle";
 import { adoptApp, dir, front, outside, requests, storage } from "../lib/outside";
 import { listen, probe } from "../lib/traffic";
-import { brokerSample, gatewaySample, health, processSample } from "../lib/probes";
+import { brokerSample, hubSample, health, processSample } from "../lib/probes";
 import { record } from "../lib/evidence";
 import { withCleanup } from "../lib/diagnostics";
 import { bin, type Release } from "../lib/candidates";
@@ -40,7 +40,7 @@ test(
       expect(baseline.sha256).not.toBe(baseline.clean);
 
       function serving(expected: Release, unhealthy = false) {
-        const sample = gatewaySample(w);
+        const sample = hubSample(w);
         facts.push({ gateway: sample });
         expect(sample.process.pid).toBeGreaterThan(0);
         expect(sample.process.after).toBe(sample.pid);
@@ -213,16 +213,16 @@ echo killed`,
         expect(op.result.error_code).toBe(errorCode);
         if (badDigest) {
           expect(release.message).toContain("SHA-256 does not match");
-          const unchanged = gatewaySample(w);
+          const unchanged = hubSample(w);
           facts.push({ unchanged });
           expect(unchanged.pid).toBe(gateway.pid);
           expect(unchanged.current).toBe(a.commit.slice(0, 12));
           expect(unchanged.process.sha256).toBe(a.sha256);
           expect(unchanged.loopback.version).toBe(a.commit);
         }
-        if (fault) expect(release.message).toContain("Gateway did not serve /health at commit " + b.commit);
+        if (fault) expect(release.message).toContain("Hub did not serve /health at commit " + b.commit);
         if (interrupted) {
-          expect(release.message).toContain("The previous Gateway is serving again");
+          expect(release.message).toContain("The previous Hub is serving again");
           const journal = exec(w, "gateway", ["journalctl", "--no-pager", "-o", "cat", "-u", `orbit-hub-release-${operationId}-recover`]);
           facts.push({ recovery: journal.split("\n").length });
           expect(journal).not.toBe("");
@@ -238,7 +238,7 @@ echo killed`,
         return data.id;
       }
 
-      // What the Gateway says about itself, to whom, and what it refuses.
+      // What the Hub says about itself, to whom, and what it refuses.
       function surface() {
         const peer = { as: "node-b" } as const;
         quiet(() => {
@@ -290,7 +290,7 @@ echo killed`,
         );
       }
 
-      // GitHub, a bucket and the Gateway's TLS front, as this Gateway would meet them.
+      // GitHub, a bucket and the Hub's TLS front, as this Hub would meet them.
       const agentArchive = `orbit-agent-${a.commit}-linux-x86_64.tar.gz`;
       async function publishBuilds() {
         const temp = mkdtempSync(tmpdir() + "/orbit-proof-build-");
@@ -314,7 +314,7 @@ echo killed`,
           [422, "validation.failed", "GET", asset(none) + "?platform=windows"],
           [422, "validation.failed", "GET", asset(none) + "/download?platform=windows"],
           [409, "hub.agent_asset_not_ready", "GET", asset(none) + "?platform=darwin-arm64"],
-          // The builds are there, but without its App the Gateway may not read them.
+          // The builds are there, but without its App the Hub may not read them.
           [502, "hub.agent_asset_unavailable", "GET", asset(a.commit)],
           [403, "hub.agent_asset_forbidden", "GET", download],
           [403, "hub.agent_asset_forbidden", "GET", download + "?" + forged],
@@ -332,13 +332,13 @@ echo killed`,
         });
         refuse([
           [404, "hub.agent_asset_missing", "GET", asset(none)],
-          // GitHub answers now, and has no Gateway for this commit.
+          // GitHub answers now, and has no Hub for this commit.
           [409, "hub.release_not_ready", "POST", "/hub/releases", { commit: none }],
           // A pin alone opens nothing: its URL carries no grant.
           [403, "hub.agent_asset_forbidden", "GET", download],
         ]);
 
-        // A real update of node-b's Agent spends the one grant the Gateway signs for it.
+        // A real update of node-b's Agent spends the one grant the Hub signs for it.
         const tool = quiet(() => ok("GET", "/tools?node=node-b").data).find((t: any) => t.package === "orbit-agent");
         const before = node("node-b").version;
         const fetched = () => requests(w).filter((line) => line === `front GET /api/v1${download}`).length;
@@ -459,7 +459,7 @@ mkdir -p hub-backups/proof; echo kept >hub-backups/proof/hub.db.age; touch -d '9
         const mine = report.artifacts.find((x: any) => x.artifact_key === "macos/acme-app");
         expect(mine).toMatchObject({ max_releases: 1, pruned_s3_revisions: [rev("1"), rev("2")], pruned_s3_objects: 6 });
         expect(mine.kept_revisions).toContain(rev("3"));
-        // What this Gateway runs and could return to is safe whatever a bucket holds.
+        // What this Hub runs and could return to is safe whatever a bucket holds.
         for (const { commit } of [a, b]) expect(mine.pinned_revisions).toContain(commit);
         expect(files()).toEqual([
           "./hub-backups/proof/hub.db.age",

@@ -786,7 +786,7 @@ mod tests {
 autonumber
   %% lane CLI icon=terminal tone=gray
 participant CLI as CLI / MCP
-participant GW as Gateway<br/>Laravel API
+participant GW as Hub<br/>Laravel API
 participant altitude
 CLI->>GW: Sync the tool
 %%> Why it starts.
@@ -1126,7 +1126,7 @@ A-xB: fail
         )
         .expect("a click on a lane");
         assert_eq!(anchor.step, None);
-        assert_eq!(anchor.element(), "Gateway lane");
+        assert_eq!(anchor.element(), "Hub lane");
         let anchor = annotate(
             json!({"x": 1, "y": 2, "sx": 3, "sy": 4, "step": {"index": 100_000},
             "lane": {"sub": "only"}}),

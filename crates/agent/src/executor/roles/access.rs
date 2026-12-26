@@ -17,7 +17,7 @@
 //!
 //! TODO: Enforce the direct Hub block after accounting for Conn Server's thread filings
 //! (`thread_filings.rs`), peer discovery, held sessions and operation reads (`orbit_link.rs`),
-//! and annotations in containers without a credential. Host Stations still need direct access.
+//! and annotations in containers without a credential. Host Conn Servers still need direct access.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;

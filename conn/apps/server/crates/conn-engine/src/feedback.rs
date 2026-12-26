@@ -1,4 +1,4 @@
-//! `provider.uploadFeedback` (T3's handler in `ws.ts`): the thread's active provider thread,
+//! `provider.uploadFeedback` (upstream's handler in `ws.ts`): the thread's active provider thread,
 //! else its newest, must have a session that still runs here; the provider then uploads the
 //! thread and its logs through its official binary. Only Codex can (`feedback/upload`).
 use crate::{EngineError, engine::Inner};
@@ -40,7 +40,7 @@ impl Inner {
                 json!({"name": "Error", "message": format!("Thread '{thread}' was not found.")}),
             ));
         };
-        // T3's `getThreadRecords` order: `COALESCE(first_run_ordinal, 0)`, then the id.
+        // Upstream's `getThreadRecords` order: `COALESCE(first_run_ordinal, 0)`, then the id.
         // Its set also holds provider threads owned through nodes and subagents; this one
         // holds the thread's own (a difference only when no active provider thread is set).
         let mut provider_threads = provider_threads;
@@ -93,7 +93,7 @@ impl Inner {
                     "Provider '{driver}' does not support feedback uploads."
                 )),
             )),
-            // T3 maps every adapter failure to this protocol error; the user sees only the
+            // Upstream maps every adapter failure to this protocol error; the user sees only the
             // ProviderUploadFeedbackError text, never the provider's own words.
             Err(_) => Err(refuse(
                 &thread,

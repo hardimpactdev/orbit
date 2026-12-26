@@ -265,7 +265,7 @@ fn event_tap_a_display_change_forgets_held_keys_and_drops_input() {
     rig.swallow(down(0x00, CMD));
     rig.inputs.forget += 1;
     rig.inputs.blocked = true;
-    // Cmd+Q never reaches Commander, and nothing is sent until the new epoch shows.
+    // Cmd+Q never reaches Conn, and nothing is sent until the new epoch shows.
     assert!(rig.swallow(down(0x0C, CMD)).is_empty());
     assert!(rig.swallow(up(0x0C, CMD)).is_empty());
     assert!(

@@ -1,4 +1,4 @@
-//! What differs between ACP agents (`AcpAdapterV2Flavor` in T3): the launch, the handshake
+//! What differs between ACP agents (`AcpAdapterV2Flavor` in upstream): the launch, the handshake
 //! extras, prompt metadata, Stop, approval choices and failure text. One `static` per agent.
 
 use serde_json::{Value, json};
@@ -7,7 +7,7 @@ use crate::grok_background::{Lifecycle, SubagentUpdate, TaskMutation};
 use crate::ordered::{J, obj};
 use crate::tools::ToolState;
 
-/// The launch the T3 driver builds (`buildGrokAcpSpawnInput` and peers).
+/// The launch the upstream driver builds (`buildGrokAcpSpawnInput` and peers).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     pub program: String,
@@ -124,7 +124,7 @@ pub struct Flavor {
     /// `capabilities` (`OrchestrationV2ProviderCapabilities`) for the session row.
     pub(crate) capabilities: fn() -> Value,
     /// `supportsCompaction`: `/compact` goes to the agent as a prompt, and its success (or
-    /// the agent's own `compaction_update`) makes the next prompt resend T3's notes.
+    /// the agent's own `compaction_update`) makes the next prompt resend upstream's notes.
     pub(crate) supports_compaction: bool,
     /// `compactViaAdvertisedCommand`: `/compact` goes to the agent only while it advertises a
     /// `compact` command, and is refused otherwise.
@@ -136,10 +136,10 @@ pub struct Flavor {
     /// and can be released via `await_background_tasks(..., awaited: false)`.
     pub(crate) tool_outlives_prompt: Option<fn(&ToolState) -> bool>,
     /// `mcpOverHttp`: the `/mcp` entry goes as HTTP when the agent offers HTTP; otherwise
-    /// it is the stdio bridge. In T3: Grok, Kiro and fx no; Antigravity yes; the registry
+    /// it is the stdio bridge. In upstream: Grok, Kiro and fx no; Antigravity yes; the registry
     /// only for Copilot.
     pub(crate) mcp_over_http: bool,
-    /// Conn's own divergence from T3's `sessionMcpServers`: the stdio bridge entry carries no
+    /// Conn's own divergence from upstream's `sessionMcpServers`: the stdio bridge entry carries no
     /// bearer, and the bridge reads `CONN_ACP_MCP_AUTHORIZATION` from the agent's process
     /// environment instead. For an agent that persists entry `env` and resumes other threads'
     /// conversations in one process (agy 1.5.25), so a foreign entry can win the `conn` name.

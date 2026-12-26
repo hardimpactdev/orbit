@@ -21,7 +21,7 @@ use serde_json::json;
 use super::{ApiError, ApiResult, audit::RequestId};
 use crate::AppState;
 use crate::access::Caller;
-use crate::gateway_release::macos_signing::auto as macos_auto;
+use crate::hub_release::macos_signing::auto as macos_auto;
 
 pub(super) fn routes(route: &mut super::Api<'_>) {
     route.get(
@@ -105,7 +105,7 @@ async fn prune(
         None
     };
 
-    let local_root = crate::gateway_release::service()
+    let local_root = crate::hub_release::service()
         .await
         .ok()
         .and_then(|svc| macos_auto::retention_storage_root(svc.settings.database_path()).ok());
@@ -129,7 +129,7 @@ mod tests {
     use axum::http::{Method, StatusCode};
     use serde_json::json;
 
-    use crate::api::tests::{GatewayRequests as _, record_serving};
+    use crate::api::tests::{HubRequests as _, record_serving};
 
     const STORAGE_PATH: &str = "/api/v1/release-artifact-storage";
     const PRUNE_PATH: &str = "/api/v1/release-artifact-storage/prune";

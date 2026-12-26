@@ -389,7 +389,7 @@ pub fn task_usage(metrics: &TaskMetrics) -> TaskUsage {
 /// Subscribe to [`OrbitTasksClient::subscribe`](super::client::OrbitTasksClient::subscribe)
 /// before the first read, call [`TaskObserver::begin_read`] before each `get_task`, and pass
 /// the result to [`TaskObserver::finish_read`]. It drops stale answers, and keeps the shown task
-/// when a refresh fails to reach the Gateway.
+/// when a refresh fails to reach the Hub.
 #[derive(Debug, Clone, Default)]
 pub struct TaskObserver {
     task_id: i64,

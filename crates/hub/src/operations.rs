@@ -1,4 +1,4 @@
-//! Gateway composition of durable Operations.
+//! Hub composition of durable Operations.
 pub mod converge;
 pub(crate) mod provider_template;
 pub mod relocate;
@@ -57,7 +57,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
             )];
             Resumed::from(Box::pin(tools::write_deferred_update(s, deferred, held)) as Job)
         }
-        crate::gateway_release::KIND => crate::gateway_release::job(&s, op).into(),
+        crate::hub_release::KIND => crate::hub_release::job(&s, op).into(),
         crate::provider_rollout::KIND => {
             Resumed::from(Box::pin(crate::provider_rollout::resume(s, op.clone())) as Job)
         }
@@ -73,7 +73,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
             job.into()
         }
         kinds::MACOS_IOS_DELIVERY => {
-            return crate::gateway_release::ios_delivery::resume(state, op);
+            return crate::hub_release::ios_delivery::resume(state, op);
         }
         kinds::databases::SERVER_TRANSFER => {
             orbit_hub_databases::api::databases::transfer::resume(state, op)?.into()
@@ -121,7 +121,7 @@ pub async fn rebind_bridge(state: &AppState, node: &str) -> JobResult {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
-    use crate::{db::Status, gateway_release::finish_gateway_release};
+    use crate::{db::Status, hub_release::finish_hub_release};
     use chrono::Utc;
     use uuid::Uuid;
 
@@ -141,11 +141,11 @@ mod resume_tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn gateway_release_failure_settles_the_record_operation_and_pause_together(
+    async fn hub_release_failure_settles_the_record_operation_and_pause_together(
         app: laravel::Application,
     ) {
-        use crate::gateway_release::{KIND, Outcome, ResultRecord, automation, records};
-        let release = app.resolve::<crate::gateway_release::Service>().await;
+        use crate::hub_release::{KIND, Outcome, ResultRecord, automation, records};
+        let release = app.resolve::<crate::hub_release::Service>().await;
         let commit = "b".repeat(40);
         let previous = "a".repeat(40);
         for (outcome, code) in [
@@ -169,7 +169,7 @@ mod resume_tests {
                 message: Some("The release failed".into()),
                 snapshot: None,
             };
-            finish_gateway_release(&mut op, Ok(json!(result)))
+            finish_hub_release(&mut op, Ok(json!(result)))
                 .await
                 .unwrap();
 

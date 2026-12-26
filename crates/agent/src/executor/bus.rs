@@ -5,7 +5,7 @@
 //! it. A `database.write` the journal saw start but not end is never run again: it fails as
 //! `database.write_outcome_unknown` ([`crate::journal::at_most_once`]). While an action runs the
 //! agent sends progress acknowledgements, so a long step is never sent again while it still runs. An order that arrives again while the agent still runs it (the
-//! Gateway resent it after a restart) is left for the run in progress, which sends the receipt. An
+//! Hub resent it after a restart) is left for the run in progress, which sends the receipt. An
 //! order to a node that is down waits in the stream until its agent pulls it, unless it expired
 //! first. Each phase of a whole action goes out as progress on `<prefix>.agent.<node>.progress`.
 //!
@@ -18,7 +18,7 @@
 //! A development replica relay ([`Running::hold_relay`]) outlives the Offer order that opened it:
 //! its destination streams the snapshot after the order ended. The swap never cuts one off. A relay
 //! that already lives when the swap is requested refuses it at once, before the drain, so the
-//! refusal never waits behind a long order and reaches the Gateway within its swap wait. Once the
+//! refusal never waits behind a long order and reaches the Hub within its swap wait. Once the
 //! orders drained, the decision to start is taken again under the same lock that admits relays, so
 //! a relay a running Offer opened during the drain refuses it too. A refusal is
 //! `tool.agent_update_busy`: the plan is dropped, the agent takes orders again, and a later update
@@ -60,8 +60,8 @@ const BACKGROUND_SETTLE: Duration = Duration::from_secs(120);
 /// Give short orders time to finish without fencing new orders for the full drain during a check.
 const ORDER_DRAIN_LIMIT: Duration = Duration::from_secs(3);
 /// How long a prepared swap waits, in all, for the orders in flight, background host changes and
-/// the flush before it gives up and reopens the agent to orders. Well below the Gateway's 120s
-/// swap wait, so the Gateway reads the refusal instead of an unconfirmed swap, and below the 90s
+/// the flush before it gives up and reopens the agent to orders. Well below the Hub's 120s
+/// swap wait, so the Hub reads the refusal instead of an unconfirmed swap, and below the 90s
 /// a task's `tasks.sync` waits for its order.
 const SWAP_DRAIN_LIMIT: Duration = Duration::from_secs(30);
 /// Tries to store the receipt of an order that prepared a swap. Without a stored receipt the
@@ -516,16 +516,16 @@ impl OrderHandler for LinuxOrderHandler {
         if fresh {
             self.bus.changed.notify_one();
         }
-        // The switched broker takes this connection away, so the Gateway needs the answer first.
+        // The switched broker takes this connection away, so the Hub needs the answer first.
         if order.kind == orbit_proto::action::HUB_SWITCH_EXECUTE && result.ok {
             super::hub_switch::follow(&self.ctx).await;
         }
-        // Work that must happen after the Gateway has the answer. Trigger on a journaled redelivery
+        // Work that must happen after the Hub has the answer. Trigger on a journaled redelivery
         // too (`fresh == false`): if an earlier delivery journaled `node.remove` but failed to store
         // its receipt, the agent stayed running and must stop once the receipt finally lands.
         if should_stop_self(&order.kind, result) {
             if acked {
-                // Best-effort flush before stopping; never block forever if the Gateway has
+                // Best-effort flush before stopping; never block forever if the Hub has
                 // already revoked this node's NATS key and kicked its connection.
                 let _ = tokio::time::timeout(Duration::from_secs(2), self.bus.client.flush()).await;
             }
@@ -682,7 +682,7 @@ async fn swap_when_drained(
     drain_limit: Duration,
     restart_wait: Duration,
 ) -> Swap {
-    // A live transfer refuses the swap now: the Gateway reads the refusal only within its swap
+    // A live transfer refuses the swap now: the Hub reads the refusal only within its swap
     // wait. Orders are fenced already, so the refusal reopens them at once.
     if !running.relays_idle() {
         tracing::warn!("a replica relay streams from this node; refusing the agent swap");
@@ -1877,7 +1877,7 @@ mod tests {
 
     /// A swap requested while a transfer streams and a long order (a database import) still runs
     /// is refused at once, without waiting for the order: the busy record the heartbeat carries
-    /// to the Gateway is written while the import runs, well inside the Gateway's swap wait.
+    /// to the Hub is written while the import runs, well inside the Hub's swap wait.
     #[tokio::test]
     async fn a_swap_during_a_transfer_is_refused_before_a_long_order_ends() {
         use std::sync::atomic::{AtomicUsize, Ordering};

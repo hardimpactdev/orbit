@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 
 use orbit_proto::conn::ReceiptFile;
-use orbit_proto::station::InstanceStation;
+use orbit_proto::conn_server::InstanceConnServer;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -32,7 +32,7 @@ pub type Cli<'a> = &'a dyn Fn(&[&str]) -> Result<Zeroizing<String>, String>;
 /// Every CLI call in a guest order receives the same absolute deadline.
 pub type SessionCli<'a> = &'a dyn Fn(&[&str], Instant) -> Result<Zeroizing<String>, String>;
 
-/// One budget per guest order. The Gateway allows 60 s, including a possible 30 s
+/// One budget per guest order. The Hub allows 60 s, including a possible 30 s
 /// JetStream redelivery. Leave 5 s for dispatch, process cleanup and the reply.
 #[must_use]
 pub fn session_deadline() -> Instant {
@@ -310,7 +310,7 @@ pub fn session_id(id: &str) -> bool {
     id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
 
-/// A session subject the Gateway gives: lowercase letters, digits and inner hyphens.
+/// A session subject the Hub gives: lowercase letters, digits and inner hyphens.
 #[must_use]
 pub fn subject(s: &str) -> bool {
     (1..=80).contains(&s.len())
@@ -1348,7 +1348,7 @@ const REVOKER_SCOPES: [&str; 2] = ["access:read", "access:write"];
 #[derive(Debug, Deserialize)]
 pub struct RevokeParams {
     pub instance_id: u64,
-    /// The subjects of the sessions to revoke: the Gateway knows each held session by the subject it issued it under,
+    /// The subjects of the sessions to revoke: the Hub knows each held session by the subject it issued it under,
     /// also when the issue's answer was lost.
     pub subjects: Vec<String>,
 }
@@ -1564,7 +1564,7 @@ pub const DEFERRED_CONN_SERVER_SWEEP_INTERVAL: Duration = Duration::from_secs(30
 /// In-memory set of `(project, instance_name)` development containers whose Conn Server restart
 /// was deferred during Conn Server reconciliation (active turns in progress or fail-closed probe), and
 /// the last Conn Server reconciliation outcome of each running container's Conn Server, which the
-/// observer reports in [`orbit_proto::station::StationObservation::instances`].
+/// observer reports in [`orbit_proto::conn_server::ConnServerObservation::instances`].
 ///
 /// The background post-turn sweep parks on [`Self::wait_non_empty`] with zero polling whenever the
 /// set is empty.
@@ -1580,7 +1580,7 @@ struct Entries {
     deferred: BTreeSet<(String, String)>,
     /// The last reconciliation outcome of each running container's Conn Server, with the container run it was
     /// observed in (its start time; `None` when that could not be read).
-    observed: BTreeMap<(String, String), (InstanceStation, Option<String>)>,
+    observed: BTreeMap<(String, String), (InstanceConnServer, Option<String>)>,
 }
 
 impl DeferredConnServerSet {
@@ -1614,7 +1614,7 @@ impl DeferredConnServerSet {
         &self,
         project: &str,
         instance_name: &str,
-        outcome: Option<InstanceStation>,
+        outcome: Option<InstanceConnServer>,
         run: Option<String>,
     ) {
         let key = (project.to_owned(), instance_name.to_owned());
@@ -1649,7 +1649,7 @@ impl DeferredConnServerSet {
     pub fn observations(
         &self,
         mut running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
-    ) -> BTreeMap<u64, InstanceStation> {
+    ) -> BTreeMap<u64, InstanceConnServer> {
         let recorded: Vec<_> = self
             .lock()
             .observed
@@ -2892,7 +2892,7 @@ mod tests {
     }
 
     #[test]
-    fn a_revoke_selects_sessions_by_the_subjects_the_gateway_issued() {
+    fn a_revoke_selects_sessions_by_the_subjects_the_hub_issued() {
         let listed = json!([
             {"sessionId": "34b47148-e42d-4eb9-ba80-136a207be51f", "subject": "orbit-held-1"},
             {"sessionId": "9354dac7-fe65-445a-ab19-958ffc2c08ce", "subject": "someone-else"},

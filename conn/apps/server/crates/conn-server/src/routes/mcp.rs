@@ -1,4 +1,4 @@
-//! `/mcp`: the T3 tool server that agents and Swamp call (`crates/conn-mcp`). This file
+//! `/mcp`: the upstream tool server that agents and Swamp call (`crates/conn-mcp`). This file
 //! authenticates the caller and hands the request to the service.
 //!
 //! Credentials, in order:
@@ -6,11 +6,11 @@
 //! - an MCP OAuth client session (`crate::oauth`) of an outside agent, at the access it was
 //!   approved with, narrowed by `Conn-Mode-Limit`. A stored peer link's session is refused;
 //! - an environment bearer session (the desktop, `t3 auth session issue`, a session the Orbit
-//!   Gateway holds) with `orchestration:read`. With `orchestration:operate` it may start
+//!   Hub holds) with `orchestration:read`. With `orchestration:operate` it may start
 //!   threads in any runtime mode, as it already may over `/ws`; without, it is read-only. A
-//!   session an ordinary pairing code granted is refused (`auth::may_enter`). The T3 server
+//!   session an ordinary pairing code granted is refused (`auth::may_enter`). The upstream server
 //!   takes only MCP OAuth clients here; see `crates/conn-mcp/README.md`, "Auth". A session the
-//!   Orbit Gateway holds for another environment's Node, on a host (`orbit-held-session`) or an
+//!   Orbit Hub holds for another environment's Node, on a host (`orbit-held-session`) or an
 //!   instance (`orbit-held-<UUID>`, `auth::is_hub_held_subject`), names its sender thread and is
 //!   governed by its Orbit grant rather than the Linked environments setting.
 
@@ -236,7 +236,7 @@ async fn mcp(
         )
             .into_response();
     };
-    // The transport allows no browser origin, refused before anything else, as T3 does.
+    // The transport allows no browser origin, refused before anything else, as upstream does.
     let caller = match caller {
         Caller::Client(mut client) if !headers.contains_key(header::ORIGIN) => {
             let Some(limit) = mode_limit(&headers) else {
@@ -494,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sender_header_decodes_as_t3_writes_it() {
+    fn the_sender_header_decodes_as_upstream_writes_it() {
         let enc = conn_support::ids::encode_component;
         let header = ["env-a", "thread:1", "Fix a/b 🚀"].map(enc).join("/");
         assert_eq!(
@@ -549,7 +549,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A session the Orbit Gateway holds for another environment's Node names its sender: a
+    /// A session the Orbit Hub holds for another environment's Node names its sender: a
     /// host's (CLI-issued as `orbit-held-session`, or from a stored historical held code) and an
     /// instance's (CLI-issued under `orbit-held-<UUID>`). Another CLI session does not, whatever its label, and an ordinary
     /// device session no longer enters (plan 227).

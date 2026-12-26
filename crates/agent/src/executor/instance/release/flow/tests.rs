@@ -647,7 +647,7 @@ fn a_rollback_serves_the_retained_release_again_and_retains_the_rolled_away_one(
     assert_eq!(m.upstream.as_deref(), Some("10.0.0.1:8080"));
 }
 
-/// The static panel recipe's build steps (the Gateway's `presets::static_build_steps`).
+/// The static panel recipe's build steps (the Hub's `presets::static_build_steps`).
 fn panel_steps() -> Vec<Step> {
     [
         ("panel-install", "bun install --frozen-lockfile"),
@@ -747,7 +747,7 @@ fn refusals_name_their_code() {
             .message()
             .contains("input changed on retry")
     );
-    // A live link that moved under the Gateway.
+    // A live link that moved under the Hub.
     let mut m = node();
     m.link = Some("c9".into());
     assert!(
@@ -758,7 +758,7 @@ fn refusals_name_their_code() {
     );
 }
 
-/// An Operation whose agent died and whose Gateway gave up left its journal unfinished: the next one finishes that
+/// An Operation whose agent died and whose Hub gave up left its journal unfinished: the next one finishes that
 /// cleanup first, then deploys.
 #[test]
 fn a_new_operation_recovers_an_abandoned_one_first() {
@@ -1182,7 +1182,7 @@ fn a_crash_before_the_inventory_write_retires_and_records_the_new_live() {
     assert!(journal(&m).verified);
     assert_eq!(m.inventory.live.as_deref(), Some("c1"));
     m.calls.clear();
-    // The Gateway reads the live link back after the failed Operation and admits the next one against it.
+    // The Hub reads the live link back after the failed Operation and admits the next one against it.
     let mut p = plan(&mut m, "op3", "c3", Action::Deploy);
     p.expected_live = Some("c2".into());
     let out = run(&mut m, &p).unwrap();

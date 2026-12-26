@@ -1,8 +1,8 @@
 //! Detached `posix_spawn` of the CEF host: its own session (`POSIX_SPAWN_SETSID`), no
-//! descriptor but the ones named here (`POSIX_SPAWN_CLOEXEC_DEFAULT`), Commander's environment as
+//! descriptor but the ones named here (`POSIX_SPAWN_CLOEXEC_DEFAULT`), Conn's environment as
 //! it is (`_NSGetEnviron`), and responsibility disclaimed
 //! (`responsibility_spawnattrs_setdisclaim`), so macOS treats the host as its own process rather
-//! than as part of Commander.
+//! than as part of Conn.
 //!
 //! The child gets `stdin` from `/dev/null`, `stdout` and `stderr` on pipes whose read ends stay
 //! here (close-on-exec), and at most one more inherited descriptor. Every resource is released

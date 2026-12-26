@@ -1,4 +1,4 @@
-//! Enforces the central GitHub API boundary across the Gateway and extensions.
+//! Enforces the central GitHub API boundary across the Hub and extensions.
 //!
 //! Every outbound GitHub REST and GraphQL request from `orbit-hub*`, `orbit-ext-*`, and
 //! `orbit-github-repository` must flow through `crates/github-api` (`orbit_github_api::GitHubApi`)

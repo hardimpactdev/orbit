@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Gateway's one operation inventory: every Hub operation, joined from the sources that already own it.
+"""The Hub's one operation inventory: every Hub operation, joined from the sources that already own it.
 
     python3 contracts/hub_inventory.py check [--catalogue FILE] [--require-callers] [--root DIR] [--document FILE]
     python3 contracts/hub_inventory.py report [--catalogue FILE] [--json OUT|-] [...]
@@ -44,11 +44,11 @@ CALLERS = "contracts/hub-inventory/callers.py"
 SHARED_OPERATIONS = "contracts/hub-shared-operations/src"
 HUB_OPERATIONS = "contracts/hub-operations/src"
 # Where each operation defined in Rust lives, and the owner the inventory names for it.
-RUST_OPERATIONS = ((SHARED_OPERATIONS, "orbit:gateway-operations"), (HUB_OPERATIONS, "orbit:hub-operations"))
+RUST_OPERATIONS = ((SHARED_OPERATIONS, "orbit:hub-shared-operations"), (HUB_OPERATIONS, "orbit:hub-operations"))
 TYPESCRIPT_EXPORT = "contracts/typescript/export.mjs"
 HISTORICAL = f"{API_CRATE}/tests/release-2214.txt"
-CATALOGUE_SCHEMA = "orbit-gateway-routes/1"
-INVENTORY_SCHEMA = "orbit-gateway-inventory/1"
+CATALOGUE_SCHEMA = "orbit-hub-routes/1"
+INVENTORY_SCHEMA = "orbit-hub-inventory/1"
 API_PREFIX = "/api/v1/"
 METHODS = ("get", "post", "put", "patch", "delete")
 HISTORICAL_COUNT = 46
@@ -720,7 +720,7 @@ def caller_lines(inventory: dict) -> list[str]:
     unserved = k["unserved"]
     lines = [
         f"   callers ({RUNTIME}): {k['shipped_ids']} served ids called from shipped code: Conn {k['conn_ids']}, "
-        f"Orbit's own clients {k['orbit_ids']} ({k['orbit_local_ids']} on a nested fleet's local Gateway); "
+        f"Orbit's own clients {k['orbit_ids']} ({k['orbit_local_ids']} on a nested fleet's local Hub); "
         f"declared only (a generated client or an allowlist arm, no call site) {k['declared_only_ids']}; test-only {k['test_only_ids']}; conn-orbit allowlist arms "
         f"{k['allowlist_arms']}",
         f"   no in-tree client: {k['no_in_tree_client_ids']} served ids ({show_none(k['no_in_tree_client_mcp'])} of them "

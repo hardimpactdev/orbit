@@ -1095,7 +1095,7 @@ pub async fn record_change(
 
 /// Takes the next change sequence and logs that `owner`'s view of annotation `id`, in `project_id`, changed, without
 /// queueing an event: for a transaction that logs several changes and queues one invalidation itself. Called in the
-/// transaction that makes the change, so the sequence advances exactly when it commits; the Gateway's one writer
+/// transaction that makes the change, so the sequence advances exactly when it commits; the Hub's one writer
 /// connection commits changes in sequence order. Prunes changes older than [`CHANGE_RETENTION`] and raises the floor
 /// past them.
 async fn log_change(id: i64, project_id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<()> {
@@ -1865,7 +1865,7 @@ mod tests {
         assert_eq!(moved.capture_id, a.capture_id);
         assert_eq!(moved.created_by, a.created_by);
         assert_eq!(moved.revision, claimed.revision + 1);
-        // Releasing a todo annotation answers it unchanged, as Station does.
+        // Releasing a todo annotation answers it unchanged, as Conn Server does.
         assert_eq!(
             release(
                 a.id,

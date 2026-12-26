@@ -132,7 +132,7 @@ pub(crate) fn scan_installed_orbit_apps_in(
             .iter()
             .flat_map(|id| id.names().iter().copied())
             .collect();
-        if *builtin == ApprovedMacApp::Station {
+        if *builtin == ApprovedMacApp::ConnServer {
             names.push("Agent Station.app");
             names.push("Station.app");
         }

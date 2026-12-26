@@ -55,7 +55,7 @@ pub(super) async fn resolve(
         let Some(id) = served(&rdb::bindings(&domain).await?) else {
             return Ok(None);
         };
-        // The resolved Instance's own scope: grants to its node and worker node, or Gateway authority.
+        // The resolved Instance's own scope: grants to its node and worker node, or Hub authority.
         Ok(access::admit(&state, &caller, &Scope::Instance(id))
             .await?
             .is_ok()

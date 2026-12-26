@@ -1349,7 +1349,7 @@ class TestIosPolarRelease(unittest.TestCase):
         self.assertEqual(res["error_code"], "macho_wrong_platform")
         self.assertNotRegex(h.read_log(), r"(?m)^codesign ")
 
-    def test_info_plist_display_name_is_commander(self) -> None:
+    def test_info_plist_display_name_is_enforced(self) -> None:
         info = R.validate_info_plist(make_info_plist(), "0.1.0", "145")
         self.assertEqual(info["CFBundleDisplayName"], "Commander")
         self.assertEqual(info["CFBundleExecutable"], "Conn")

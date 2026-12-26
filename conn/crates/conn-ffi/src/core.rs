@@ -668,7 +668,7 @@ impl ConnCore {
             http_base_url,
             credential: credential.into(),
         };
-        // An Orbit session can re-pair through the Gateway, so a rejected bearer ends it.
+        // An Orbit session can re-pair through the Hub, so a rejected bearer ends it.
         let (connection, events_rx) = Connection::start_with_options(
             config,
             &runtime_handle,
@@ -899,7 +899,7 @@ impl FfiPullRequestOperation {
 }
 
 /// Refuses `payload` unless it names a full `baseSha` and `headSha` pair: both present, each a
-/// 40- or 64-character lowercase hex commit id. Station (#590) accepts both-or-neither and
+/// 40- or 64-character lowercase hex commit id. Conn Server (#590) accepts both-or-neither and
 /// shorter SHAs; the iPhone review never sends an unpinned or abbreviated comparison.
 fn require_revision_pair(payload: &serde_json::Value) -> Result<(), FfiError> {
     let sha = |key: &str| -> Result<(), FfiError> {

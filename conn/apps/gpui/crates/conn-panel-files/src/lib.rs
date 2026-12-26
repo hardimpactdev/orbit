@@ -4143,7 +4143,7 @@ mod tests {
         use std::cell::RefCell;
         let path = "docs/flows/tool/sync.mmd";
         let source = "sequenceDiagram\n%% kind: tool.sync\n%% command: tool:sync\n\
-                      participant A as CLI\nparticipant B as Gateway\nA->>B: Sync the tool\n\
+                      participant A as CLI\nparticipant B as Hub\nA->>B: Sync the tool\n\
                       B-->>A: 200 OK";
         let report = |cx: &mut TestAppContext, files: &Entity<FilesPanel>, message| {
             cx.update(|cx| {

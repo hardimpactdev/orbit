@@ -50,7 +50,7 @@ use zeroize::Zeroizing;
 
 use super::vmpal::{self, BRIDGE};
 
-/// The identity the Gateway knows an Instance by.
+/// The identity the Hub knows an Instance by.
 pub(crate) fn identity(instance_id: u64) -> String {
     format!("instance-{instance_id}")
 }
@@ -262,7 +262,7 @@ impl Clones {
         self.wakes.send_modify(|count| *count += 1);
     }
 
-    /// Whether the Gateway's guards are worth following: only a clone's model requests need them.
+    /// Whether the Hub's guards are worth following: only a clone's model requests need them.
     fn follows_guards(&self) -> bool {
         !self.live().is_empty()
     }
@@ -445,7 +445,7 @@ pub(crate) fn admit(
 /// A created clone already holds its model files and its admission ([`admit`]); its output gets only
 /// `ai_router: {base_url}`, so the credential never reaches the Operation's output. A failed create revokes the
 /// admission, because the lifecycle already removed the clone. A destroy revokes it whatever the outcome, so a clone
-/// that could not be deleted still stops reaching the Gateway.
+/// that could not be deleted still stops reaching the Hub.
 pub(crate) fn settle(
     clones: &Clones,
     kind: &str,
@@ -549,7 +549,7 @@ fn peer_resolver(
     }
 }
 
-/// What the forwarder needs to reach the Gateway.
+/// What the forwarder needs to reach the Hub.
 pub(crate) struct Settings {
     #[cfg(target_os = "macos")]
     pub(crate) state: PathBuf,
@@ -560,7 +560,7 @@ pub(crate) struct Settings {
     pub(crate) subject_prefix: String,
 }
 
-/// Follows the Gateway's guards and serves the bridge for as long as the agent runs.
+/// Follows the Hub's guards and serves the bridge for as long as the agent runs.
 ///
 /// Only the agent holds the NATS credentials used to follow guards and verify requests.
 #[cfg(target_os = "macos")]
@@ -570,7 +570,7 @@ pub(crate) async fn run(settings: Settings) {
     }
 }
 
-/// A Gateway restart can leave NATS connected with no responder for the initial snapshot.
+/// A Hub restart can leave NATS connected with no responder for the initial snapshot.
 async fn retry_guards<F: Future<Output = anyhow::Result<()>>>(
     clones: &Clones,
     mut connection: orbit_ai_forwarder::Connection,
@@ -1167,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gateways_instance_identity_is_what_is_admitted() {
+    fn the_hubs_instance_identity_is_what_is_admitted() {
         let clones = Clones::new();
         clones.register(7, None);
         assert!(clones.admits("instance-7"));

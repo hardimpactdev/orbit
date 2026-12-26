@@ -56,7 +56,7 @@ fn ids(input: &Value, field: &str) -> Vec<i64> {
 }
 
 /// What a `node.role_relocate` holds, from its input: the Instances (`instance_ids`) and Routes (`route_ids`) it moves or
-/// rebinds, and the database servers (`server_ids`) a `database` relocation moves, also after a Gateway restart.
+/// rebinds, and the database servers (`server_ids`) a `database` relocation moves, also after a Hub restart.
 pub fn relocate_keys(input: &Value) -> impl Iterator<Item = Key> {
     ids(input, "instance_ids")
         .into_iter()

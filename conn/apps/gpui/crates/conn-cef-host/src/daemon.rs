@@ -22,7 +22,7 @@
 //!   failure, so a stalled client can hold up neither the others, nor the frames, nor a shutdown,
 //!   nor the timers. On the way out the last messages and every `SHUTDOWN` share [`EXIT_BUDGET`],
 //!   each send at most [`EXIT_WRITE_CAP`]; clients left when it runs out are closed without one.
-//!   Chromium's close then fits well inside Commander's shutdown grace.
+//!   Chromium's close then fits well inside Conn's shutdown grace.
 //! - **Ways out** ([`Exit`]), each with every page closed and the backend returned for its clean
 //!   shutdown: `ShutdownHost`, a replacing client, `SIGTERM` ([`DaemonConfig::terminate_requested`]),
 //!   the disconnect grace with no client, and the idle exit with clients but no page.

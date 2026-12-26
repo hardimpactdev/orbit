@@ -10,9 +10,9 @@
 //! Closed release signing targets include:
 //! - **Remote Control** ([`ReleaseTarget::RemoteControl`], `Orbit Remote Control.app`,
 //!   with exactly one sealed `Orbit Remote Control Helper.app`)
-//! - **Agent Station** ([`ReleaseTarget::AgentStation`], `Conn Server.app`, `.zip`,
+//! - **Conn Server** ([`ReleaseTarget::ConnServer`], `Conn Server.app`, `.zip`,
 //!   `dev.hardimpact.conn.server`)
-//! - **Commander** ([`ReleaseTarget::Commander`], `Conn.app`, `.zip`, `dev.hardimpact.conn`,
+//! - **Commander** ([`ReleaseTarget::ConnMac`], `Conn.app`, `.zip`, `dev.hardimpact.conn`,
 //!   exactly one helper layout: the legacy four flat helpers `conn-browser-panel`,
 //!   `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer`, or `conn-browser-panel`,
 //!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Conn CEF Host.app`
@@ -20,7 +20,7 @@
 //!   `conn-cef-renderer`; `com.apple.security.cs.allow-jit` is restricted exclusively to
 //!   `conn-cef-renderer`, Library Validation is enabled everywhere, and signing is gated strictly
 //!   on a Hub-verified [`SignedCefRuntimeBinding`])
-//! - **Darwin Technician** ([`BinaryTarget::DarwinTechnician`], standalone arm64 `orbit-agent`,
+//! - **Darwin Agent** ([`BinaryTarget::DarwinAgent`], standalone arm64 `orbit-agent`,
 //!   `.tar.gz`, `dev.hardimpact.orbit.agent`)
 //! - **Standalone Chromium (CEF) Runtime** ([`ChromiumTarget::CefFrameworkArm64`], pinned upstream
 //!   `macosarm64_minimal.tar.bz2` -> signed `Chromium Embedded Framework.framework` `.zip`,
@@ -62,9 +62,9 @@ pub use orbit_proto::macos_signing::{
     CEF_PYTHON_EXECUTABLE, CEF_PYTHON_EXPECTED_VERSION, CEF_REDISTRIBUTION_NOTICES,
     CEF_RELEASE_TAG, CEF_SIGN_SCRIPT_REL_PATH, CEF_SIGNED_RELEASE_URL, CEF_UPSTREAM_ARCHIVE_FILE,
     CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA1, CEF_UPSTREAM_SHA256, CEF_UPSTREAM_URL, CEF_VERSION,
-    COMMANDER_APP_RECEIPT_FIELDS, COMMANDER_CEF_HOST_BUNDLE_PATH, COMMANDER_CEF_PLIST_KEYS,
-    COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
-    COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+    CONN_MAC_APP_RECEIPT_FIELDS, CONN_MAC_CEF_HOST_BUNDLE_PATH, CONN_MAC_CEF_PLIST_KEYS,
+    CONN_MAC_FLAT_CEF_HELPERS, CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+    CONN_MAC_NESTED_CEF_HOST_HELPERS, CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
     CefDistributionPlistKeys, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY,
     SIGNED_CEF_RUNTIME_BINDING_FIELDS, SignedCefRuntimeBinding, cef_signed_release_url,
@@ -105,11 +105,11 @@ use retention::{BINDING_SCHEMA_VERSION, RetainedBinding, RetainedTarget};
 /// The sole repository approved for Hub-dispatched macOS release signing.
 pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
 
-/// Optional Gateway env var pinning the macOS signing node name when multiple nodes advertise
+/// Optional Hub env var pinning the macOS signing node name when multiple nodes advertise
 /// `macos.app_sign` (or during rolling upgrades before `apple-signing.toml` capability reporting).
 pub const ENV_APPLE_SIGNING_NODE: &str = "ORBIT_APPLE_SIGNING_NODE";
 
-/// Optional Gateway env var pinning the expected 10-char Apple Developer Team ID (`[A-Z0-9]{10}`).
+/// Optional Hub env var pinning the expected 10-char Apple Developer Team ID (`[A-Z0-9]{10}`).
 pub const ENV_APPLE_TEAM_ID: &str = "ORBIT_APPLE_TEAM_ID";
 
 /// Required Apple certificate class resolved on the signing Mac (no personal certificate display
@@ -123,7 +123,7 @@ pub struct ResolvedSigningTarget {
     pub team_id: String,
 }
 
-/// Reads optional `ORBIT_APPLE_SIGNING_NODE` override from the Gateway environment.
+/// Reads optional `ORBIT_APPLE_SIGNING_NODE` override from the Hub environment.
 #[must_use]
 pub fn configured_apple_signing_node() -> Option<String> {
     std::env::var(ENV_APPLE_SIGNING_NODE)
@@ -132,7 +132,7 @@ pub fn configured_apple_signing_node() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Reads optional `ORBIT_APPLE_TEAM_ID` override from the Gateway environment, failing closed if
+/// Reads optional `ORBIT_APPLE_TEAM_ID` override from the Hub environment, failing closed if
 /// set to a malformed Team ID.
 ///
 /// # Errors
@@ -674,20 +674,23 @@ pub mod error_code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReleaseTarget {
-    /// Agent Station (`Conn Server.app`, `dev.hardimpact.conn.server`) — operable
+    /// Conn Server (`Conn Server.app`, `dev.hardimpact.conn.server`) — operable
     /// `.app` release target.
-    AgentStation,
+    #[serde(rename = "AgentStation")]
+    ConnServer,
     /// Standalone Orbit Remote Control.app.
     RemoteControl,
     /// Commander (`Conn.app`, `dev.hardimpact.conn`, exact 4-helper set: `conn-browser-panel`,
     /// `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer` with `allow-jit` only on
     /// `conn-cef-renderer`) — operable `.app` release target gated on a Hub-verified
     /// [`SignedCefRuntimeBinding`].
-    Commander,
+    #[serde(rename = "Commander")]
+    ConnMac,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
     /// operable `.app` release target.
-    OrbitApp,
-    /// Orbit Agent Darwin Technician app bundle (`Orbit Agent.app`, `dev.hardimpact.orbit.agent`,
+    #[serde(rename = "OrbitApp")]
+    OrbitMacApp,
+    /// Orbit Agent Darwin Agent app bundle (`Orbit Agent.app`, `dev.hardimpact.orbit.agent`,
     /// 0 helpers, 0 entitlements) — operable `.app` release target.
     OrbitAgent,
 }
@@ -697,14 +700,15 @@ pub enum ReleaseTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BinaryTarget {
-    /// Darwin Technician standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit.agent`,
+    /// Darwin Agent standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit.agent`,
     /// single-file `tar.gz`).
-    DarwinTechnician,
+    #[serde(rename = "DarwinTechnician")]
+    DarwinAgent,
 }
 
 /// Closed set of Hub-recognized standalone macOS Chromium (CEF) runtime framework targets under
 /// `hardimpactdev/orbit`, independent of Conn/Orbit application releases and separate from
-/// Commander `.app` activation.
+/// Conn `.app` activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChromiumTarget {
@@ -751,7 +755,7 @@ pub struct ApprovedBinaryPolicy {
     pub developer_id_ca_oid: &'static str,
     /// Required Apple Developer ID Application leaf OID.
     pub developer_id_application_oid: &'static str,
-    /// Approved protocol standalone binary identity (`ApprovedBinary::DarwinTechnician`).
+    /// Approved protocol standalone binary identity (`ApprovedBinary::DarwinAgent`).
     pub binary: ApprovedBinary,
 }
 
@@ -774,15 +778,15 @@ pub struct ApprovedChromiumPolicy {
     pub chromium: ApprovedChromium,
 }
 
-const AGENT_STATION_POLICY: ApprovedPolicy = ApprovedPolicy {
-    target: ReleaseTarget::AgentStation,
+const CONN_SERVER_POLICY: ApprovedPolicy = ApprovedPolicy {
+    target: ReleaseTarget::ConnServer,
     id: "agent-station",
     repository: APPROVED_REPOSITORY,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
-    bundle: ApprovedBundle::Station,
-    helper_layouts: ApprovedBundle::Station.helper_layouts(),
+    bundle: ApprovedBundle::ConnServer,
+    helper_layouts: ApprovedBundle::ConnServer.helper_layouts(),
 };
 
 const REMOTE_CONTROL_POLICY: ApprovedPolicy = ApprovedPolicy {
@@ -790,11 +794,11 @@ const REMOTE_CONTROL_POLICY: ApprovedPolicy = ApprovedPolicy {
     id: "remote-control",
     bundle: ApprovedBundle::RemoteControl,
     helper_layouts: ApprovedBundle::RemoteControl.helper_layouts(),
-    ..AGENT_STATION_POLICY
+    ..CONN_SERVER_POLICY
 };
 
-const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
-    target: ReleaseTarget::Commander,
+const CONN_MAC_POLICY: ApprovedPolicy = ApprovedPolicy {
+    target: ReleaseTarget::ConnMac,
     id: "commander",
     repository: APPROVED_REPOSITORY,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
@@ -805,7 +809,7 @@ const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
 };
 
 const ORBIT_APP_POLICY: ApprovedPolicy = ApprovedPolicy {
-    target: ReleaseTarget::OrbitApp,
+    target: ReleaseTarget::OrbitMacApp,
     id: "orbit-app",
     repository: APPROVED_REPOSITORY,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
@@ -826,14 +830,14 @@ const ORBIT_AGENT_POLICY: ApprovedPolicy = ApprovedPolicy {
     helper_layouts: &[&[]],
 };
 
-const DARWIN_TECHNICIAN_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
-    target: BinaryTarget::DarwinTechnician,
+const DARWIN_AGENT_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
+    target: BinaryTarget::DarwinAgent,
     id: "darwin-technician",
     repository: APPROVED_REPOSITORY,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
-    binary: ApprovedBinary::DarwinTechnician,
+    binary: ApprovedBinary::DarwinAgent,
 };
 
 const CHROMIUM_CEF_ARM64_POLICY: ApprovedChromiumPolicy = ApprovedChromiumPolicy {
@@ -851,10 +855,10 @@ impl ReleaseTarget {
     #[must_use]
     pub const fn policy(self) -> &'static ApprovedPolicy {
         match self {
-            Self::AgentStation => &AGENT_STATION_POLICY,
+            Self::ConnServer => &CONN_SERVER_POLICY,
             Self::RemoteControl => &REMOTE_CONTROL_POLICY,
-            Self::Commander => &COMMANDER_POLICY,
-            Self::OrbitApp => &ORBIT_APP_POLICY,
+            Self::ConnMac => &CONN_MAC_POLICY,
+            Self::OrbitMacApp => &ORBIT_APP_POLICY,
             Self::OrbitAgent => &ORBIT_AGENT_POLICY,
         }
     }
@@ -871,7 +875,7 @@ impl BinaryTarget {
     #[must_use]
     pub const fn policy(self) -> &'static ApprovedBinaryPolicy {
         match self {
-            Self::DarwinTechnician => &DARWIN_TECHNICIAN_POLICY,
+            Self::DarwinAgent => &DARWIN_AGENT_POLICY,
         }
     }
 
@@ -891,7 +895,7 @@ impl ChromiumTarget {
         }
     }
 
-    /// Whether standalone Chromium runtime signing execution is enabled (independent of Commander
+    /// Whether standalone Chromium runtime signing execution is enabled (independent of Conn
     /// `.app` signing gate).
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
@@ -982,7 +986,7 @@ impl ApprovedPolicy {
     }
 
     /// Exact `Contents/Info.plist` CEF distribution pin keys required on official signed release
-    /// builds of this bundle (`Some(COMMANDER_CEF_PLIST_KEYS)` for Commander, `None` for Station).
+    /// builds of this bundle (`Some(CONN_MAC_CEF_PLIST_KEYS)` for Conn, `None` for Conn Server).
     #[must_use]
     pub const fn cef_distribution_plist_keys(&self) -> Option<CefDistributionPlistKeys> {
         self.bundle.cef_distribution_plist_keys()
@@ -1125,7 +1129,7 @@ impl ApprovedBinaryPolicy {
 }
 
 impl ApprovedChromiumPolicy {
-    /// Whether standalone Chromium runtime signing execution is enabled (independent of Commander
+    /// Whether standalone Chromium runtime signing execution is enabled (independent of Conn
     /// `.app` signing gate).
     #[must_use]
     pub const fn is_release_signing_enabled(&self) -> bool {
@@ -1298,14 +1302,14 @@ pub struct ApprovedRelease {
 }
 
 impl ApprovedRelease {
-    /// Validates and binds one non-CEF macOS `.app` release target ([`ReleaseTarget::AgentStation`])
+    /// Validates and binds one non-CEF macOS `.app` release target ([`ReleaseTarget::ConnServer`])
     /// to its exact source commit and expected unsigned ZIP digest.
     ///
-    /// Refuses [`ReleaseTarget::Commander`] fail-closed; callers must use [`Self::new_commander`]
+    /// Refuses [`ReleaseTarget::ConnMac`] fail-closed; callers must use [`Self::new_conn_mac`]
     /// with a Hub-verified [`SignedCefRuntimeBinding`].
     ///
     /// # Errors
-    /// Returns [`SignError::PolicyViolation`] for an unapproved repository, Commander without a
+    /// Returns [`SignError::PolicyViolation`] for an unapproved repository, Conn without a
     /// verified signed CEF binding, or policy violation, or [`SignError::ValidationFailed`] for a
     /// malformed `release_version` or `source_commit`.
     pub fn new(
@@ -1361,18 +1365,18 @@ impl ApprovedRelease {
         self.bundle_id
     }
 
-    /// Validates and binds a Commander ([`ReleaseTarget::Commander`]) `.app` release to its exact
+    /// Validates and binds a Conn ([`ReleaseTarget::ConnMac`]) `.app` release to its exact
     /// source commit, unsigned ZIP digest, required Hub-verified [`SignedCefRuntimeBinding`], and
-    /// the helper layout the Hub verified in the unsigned ZIP ([`COMMANDER_FLAT_CEF_HELPERS`],
-    /// [`COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`], [`COMMANDER_NESTED_CEF_HOST_HELPERS`], or
-    /// [`COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]).
+    /// the helper layout the Hub verified in the unsigned ZIP ([`CONN_MAC_FLAT_CEF_HELPERS`],
+    /// [`CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`], [`CONN_MAC_NESTED_CEF_HOST_HELPERS`], or
+    /// [`CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]).
     ///
     /// # Errors
     /// Returns [`SignError::PolicyViolation`] for an unapproved repository, disabled policy,
     /// invalid [`SignedCefRuntimeBinding`], or a helper set that is not exactly one approved
-    /// Commander layout, or [`SignError::ValidationFailed`] for a malformed `release_version` or
+    /// Conn layout, or [`SignError::ValidationFailed`] for a malformed `release_version` or
     /// `source_commit`.
-    pub fn new_commander(
+    pub fn new_conn_mac(
         repository: &str,
         release_version: impl Into<String>,
         source_commit: impl Into<String>,
@@ -1381,7 +1385,7 @@ impl ApprovedRelease {
         helpers: &[ApprovedHelper],
     ) -> Result<Self, SignError> {
         Self::build(
-            ReleaseTarget::Commander,
+            ReleaseTarget::ConnMac,
             repository,
             release_version,
             source_commit,
@@ -1458,7 +1462,7 @@ impl ApprovedRelease {
         })
     }
 
-    /// Closed release target selector (`AgentStation` or `Commander`).
+    /// Closed release target selector (`ConnServer` or `ConnMac`).
     #[must_use]
     pub const fn target(&self) -> ReleaseTarget {
         self.target
@@ -1494,8 +1498,8 @@ impl ApprovedRelease {
         &self.expected_input_sha256
     }
 
-    /// Hub-verified signed standalone CEF runtime binding (`Some` for Commander only, `None` for
-    /// Agent Station).
+    /// Hub-verified signed standalone CEF runtime binding (`Some` for Conn only, `None` for
+    /// Conn Server).
     #[must_use]
     pub const fn signed_cef_runtime(&self) -> Option<&SignedCefRuntimeBinding> {
         self.signed_cef_runtime.as_ref()
@@ -1584,7 +1588,7 @@ impl ApprovedBinaryRelease {
         Ok(self)
     }
 
-    /// Closed standalone binary target selector (`DarwinTechnician`).
+    /// Closed standalone binary target selector (`DarwinAgent`).
     #[must_use]
     pub const fn target(&self) -> BinaryTarget {
         self.target
@@ -1957,9 +1961,9 @@ impl ApprovedGenericBinaryRelease {
 /// Union of validated macOS release artifacts that Hub orchestration can sign.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovedArtifact {
-    /// Approved built-in macOS `.app` bundle ZIP (`AgentStation`, `Commander`, `OrbitApp`, etc.).
+    /// Approved built-in macOS `.app` bundle ZIP (`ConnServer`, `ConnMac`, `OrbitMacApp`, etc.).
     App(ApprovedRelease),
-    /// Approved built-in standalone macOS arm64 executable `tar.gz` (`DarwinTechnician`).
+    /// Approved built-in standalone macOS arm64 executable `tar.gz` (`DarwinAgent`).
     Binary(ApprovedBinaryRelease),
     /// Approved standalone macOS arm64 Chromium (CEF) runtime `.tar.bz2` -> signed `.zip`.
     Chromium(ApprovedChromiumRelease),
@@ -2052,7 +2056,7 @@ impl ApprovedArtifact {
         }
     }
 
-    /// Hub-verified signed standalone CEF runtime binding (`Some` for Commander `.app` only).
+    /// Hub-verified signed standalone CEF runtime binding (`Some` for Conn `.app` only).
     #[must_use]
     pub const fn signed_cef_runtime(&self) -> Option<&SignedCefRuntimeBinding> {
         match self {
@@ -2107,14 +2111,14 @@ impl ApprovedArtifact {
     fn retained_target(&self) -> RetainedTarget {
         match self {
             Self::App(release) => match release.target() {
-                ReleaseTarget::AgentStation => RetainedTarget::agent_station(),
+                ReleaseTarget::ConnServer => RetainedTarget::conn_server(),
                 ReleaseTarget::RemoteControl => RetainedTarget::remote_control(),
-                ReleaseTarget::Commander => RetainedTarget::commander(),
-                ReleaseTarget::OrbitApp => RetainedTarget::orbit_app(),
-                ReleaseTarget::OrbitAgent => RetainedTarget::darwin_technician(),
+                ReleaseTarget::ConnMac => RetainedTarget::conn_mac(),
+                ReleaseTarget::OrbitMacApp => RetainedTarget::orbit_app(),
+                ReleaseTarget::OrbitAgent => RetainedTarget::darwin_agent(),
             },
             Self::Binary(release) => match release.target() {
-                BinaryTarget::DarwinTechnician => RetainedTarget::darwin_technician(),
+                BinaryTarget::DarwinAgent => RetainedTarget::darwin_agent(),
             },
             Self::Chromium(release) => match release.target() {
                 ChromiumTarget::CefFrameworkArm64 => RetainedTarget::chromium_cef_arm64(),
@@ -2222,7 +2226,7 @@ impl Default for SigningTimeouts {
 /// Result of a newly executed Hub-authorized `.app` signing run on `mini`.
 #[derive(Debug, Clone)]
 pub struct SignedRelease {
-    /// Recorded Gateway Operation (settled as `succeeded`, containing only metadata and receipt).
+    /// Recorded Hub Operation (settled as `succeeded`, containing only metadata and receipt).
     pub operation: Operation,
     /// Static Hub policy enforced for this signing run.
     pub policy: &'static ApprovedPolicy,
@@ -2235,7 +2239,7 @@ pub struct SignedRelease {
 /// Result of signing one [`ApprovedArtifact`] (`.app` ZIP or standalone arm64 `tar.gz`) on `mini`.
 #[derive(Debug, Clone)]
 pub struct SignedArtifact {
-    /// Recorded Gateway Operation (settled as `succeeded`, containing only metadata and receipt).
+    /// Recorded Hub Operation (settled as `succeeded`, containing only metadata and receipt).
     pub operation: Operation,
     /// Verified typed receipt returned by `mini`.
     pub receipt: SignReceipt,
@@ -2334,29 +2338,29 @@ pub struct RetainedSignedArtifact {
     pub retained: RetainedArtifactPaths,
 }
 
-/// Format and static Hub signing policy of a durably retained Darwin Technician artifact.
+/// Format and static Hub signing policy of a durably retained Darwin Agent artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetainedDarwinTechnicianFormat {
+pub enum RetainedDarwinAgentFormat {
     /// Signed `Orbit Agent.app` bundle `.zip` (`ReleaseTarget::OrbitAgent`).
     AppBundle(&'static ApprovedPolicy),
-    /// Legacy standalone signed `orbit-agent` `.tar.gz` (`BinaryTarget::DarwinTechnician`).
+    /// Legacy standalone signed `orbit-agent` `.tar.gz` (`BinaryTarget::DarwinAgent`).
     LegacyBinary(&'static ApprovedBinaryPolicy),
 }
 
-/// Confirmed, cryptographically verified, durably retained signed Darwin Technician (`orbit-agent`)
+/// Confirmed, cryptographically verified, durably retained signed Darwin Agent (`orbit-agent`)
 /// archive resolved strictly from local Hub SQLite state and private retained storage.
 ///
 /// Supports both the signed `Orbit Agent.app` `.zip` bundle (`ReleaseTarget::OrbitAgent`) and
-/// already-retained legacy standalone `.tar.gz` binaries (`BinaryTarget::DarwinTechnician`).
+/// already-retained legacy standalone `.tar.gz` binaries (`BinaryTarget::DarwinAgent`).
 ///
-/// Constructible only through [`lookup_retained_darwin_technician`] and
-/// [`lookup_retained_darwin_technician_with_timeout`]. Intentionally omits private storage
+/// Constructible only through [`lookup_retained_darwin_agent`] and
+/// [`lookup_retained_darwin_agent_with_timeout`]. Intentionally omits private storage
 /// filesystem paths so callers outside the retention trust boundary receive only verified archive
 /// bytes, exact archive/binary digests and sizes, source commit binding, and static signing policy.
 #[derive(Clone, PartialEq, Eq)]
-pub struct RetainedDarwinTechnician {
+pub struct RetainedDarwinAgent {
     operation_id: Uuid,
-    format: RetainedDarwinTechnicianFormat,
+    format: RetainedDarwinAgentFormat,
     source_commit: String,
     archive: Vec<u8>,
     archive_sha256: Sha256Hex,
@@ -2365,7 +2369,7 @@ pub struct RetainedDarwinTechnician {
     binary_bytes: u64,
 }
 
-impl fmt::Debug for RetainedDarwinTechnician {
+impl fmt::Debug for RetainedDarwinAgent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RetainedDarwinTechnician")
             .field("operation_id", &self.operation_id)
@@ -2381,16 +2385,16 @@ impl fmt::Debug for RetainedDarwinTechnician {
     }
 }
 
-impl RetainedDarwinTechnician {
+impl RetainedDarwinAgent {
     /// Settled `Status::Succeeded` `macos.app_sign` Operation ID that produced this artifact.
     #[must_use]
     pub const fn operation_id(&self) -> Uuid {
         self.operation_id
     }
 
-    /// Delivery format and static Hub policy for this retained Darwin Technician artifact.
+    /// Delivery format and static Hub policy for this retained Darwin Agent artifact.
     #[must_use]
-    pub const fn format(&self) -> RetainedDarwinTechnicianFormat {
+    pub const fn format(&self) -> RetainedDarwinAgentFormat {
         self.format
     }
 
@@ -2398,7 +2402,7 @@ impl RetainedDarwinTechnician {
     /// legacy standalone `.tar.gz` binary).
     #[must_use]
     pub const fn is_app_bundle(&self) -> bool {
-        matches!(self.format, RetainedDarwinTechnicianFormat::AppBundle(_))
+        matches!(self.format, RetainedDarwinAgentFormat::AppBundle(_))
     }
 
     /// Static Hub policy identifier (`"orbit-agent"` for `.app` ZIP or `"darwin-technician"` for
@@ -2406,8 +2410,8 @@ impl RetainedDarwinTechnician {
     #[must_use]
     pub const fn policy_id(&self) -> &'static str {
         match self.format {
-            RetainedDarwinTechnicianFormat::AppBundle(policy) => policy.id,
-            RetainedDarwinTechnicianFormat::LegacyBinary(policy) => policy.id,
+            RetainedDarwinAgentFormat::AppBundle(policy) => policy.id,
+            RetainedDarwinAgentFormat::LegacyBinary(policy) => policy.id,
         }
     }
 
@@ -2415,8 +2419,8 @@ impl RetainedDarwinTechnician {
     #[must_use]
     pub const fn app_policy(&self) -> Option<&'static ApprovedPolicy> {
         match self.format {
-            RetainedDarwinTechnicianFormat::AppBundle(policy) => Some(policy),
-            RetainedDarwinTechnicianFormat::LegacyBinary(_) => None,
+            RetainedDarwinAgentFormat::AppBundle(policy) => Some(policy),
+            RetainedDarwinAgentFormat::LegacyBinary(_) => None,
         }
     }
 
@@ -2424,8 +2428,8 @@ impl RetainedDarwinTechnician {
     #[must_use]
     pub const fn binary_policy(&self) -> Option<&'static ApprovedBinaryPolicy> {
         match self.format {
-            RetainedDarwinTechnicianFormat::LegacyBinary(policy) => Some(policy),
-            RetainedDarwinTechnicianFormat::AppBundle(_) => None,
+            RetainedDarwinAgentFormat::LegacyBinary(policy) => Some(policy),
+            RetainedDarwinAgentFormat::AppBundle(_) => None,
         }
     }
 
@@ -2433,10 +2437,10 @@ impl RetainedDarwinTechnician {
     #[must_use]
     pub const fn release_source(&self) -> &'static str {
         match self.format {
-            RetainedDarwinTechnicianFormat::AppBundle(_) => {
+            RetainedDarwinAgentFormat::AppBundle(_) => {
                 crate::release_assets::DARWIN_APP_BUNDLE_SOURCE
             }
-            RetainedDarwinTechnicianFormat::LegacyBinary(_) => crate::db::tools::AGENT_PACKAGE,
+            RetainedDarwinAgentFormat::LegacyBinary(_) => crate::db::tools::AGENT_PACKAGE,
         }
     }
 
@@ -2444,8 +2448,8 @@ impl RetainedDarwinTechnician {
     #[must_use]
     pub const fn content_type(&self) -> &'static str {
         match self.format {
-            RetainedDarwinTechnicianFormat::AppBundle(_) => "application/zip",
-            RetainedDarwinTechnicianFormat::LegacyBinary(_) => "application/gzip",
+            RetainedDarwinAgentFormat::AppBundle(_) => "application/zip",
+            RetainedDarwinAgentFormat::LegacyBinary(_) => "application/gzip",
         }
     }
 
@@ -2453,8 +2457,8 @@ impl RetainedDarwinTechnician {
     #[must_use]
     pub const fn repository(&self) -> &'static str {
         match self.format {
-            RetainedDarwinTechnicianFormat::AppBundle(policy) => policy.repository,
-            RetainedDarwinTechnicianFormat::LegacyBinary(policy) => policy.repository,
+            RetainedDarwinAgentFormat::AppBundle(policy) => policy.repository,
+            RetainedDarwinAgentFormat::LegacyBinary(policy) => policy.repository,
         }
     }
 
@@ -2581,14 +2585,14 @@ pub enum SignError {
     /// The recorded signing Operation failed (agent failure, bad receipt, timeout, cancellation,
     /// retention failure, or signed output mismatch), on either the initial run or a repeat.
     OperationFailed {
-        /// Settled Gateway Operation record.
+        /// Settled Hub Operation record.
         operation: Box<Operation>,
         /// Machine-readable failure code recorded on the Operation.
         code: String,
         /// Redacted error message recorded on the Operation.
         message: String,
     },
-    /// Unexpected internal Gateway or database failure.
+    /// Unexpected internal Hub or database failure.
     Internal(String),
 }
 
@@ -2852,21 +2856,21 @@ impl From<SignError> for ApiError {
 /// Resolves the authenticated Hub control-plane [`Caller`] for internal Hub release entry points.
 ///
 /// # Errors
-/// Returns [`SignError::Forbidden`] if no Gateway control-plane node is registered with a valid
+/// Returns [`SignError::Forbidden`] if no Hub control-plane node is registered with a valid
 /// WireGuard identity, or [`SignError::Internal`] on a database error.
 pub async fn hub_caller(state: &AppState) -> Result<Caller, SignError> {
-    let gateway_name = access::gateway_node(state)
+    let hub_name = access::hub_node(state)
         .await
         .map_err(|err| SignError::Internal(err.to_string()))?
         .ok_or_else(|| SignError::Forbidden {
             caller: String::new(),
             message: "no Hub control-plane node is configured".into(),
         })?;
-    let node = db::get_node(&gateway_name)
+    let node = db::get_node(&hub_name)
         .await
         .map_err(|err| SignError::Internal(err.to_string()))?
         .ok_or_else(|| SignError::Forbidden {
-            caller: gateway_name.clone(),
+            caller: hub_name.clone(),
             message: "configured Hub control-plane node is not registered".into(),
         })?;
     let ip = node
@@ -2874,15 +2878,15 @@ pub async fn hub_caller(state: &AppState) -> Result<Caller, SignError> {
         .as_deref()
         .and_then(access::canonical_address)
         .ok_or_else(|| SignError::Forbidden {
-            caller: gateway_name.clone(),
+            caller: hub_name.clone(),
             message: "configured Hub control-plane node has no canonical WireGuard IP".into(),
         })?;
     let caller = access::caller(ip)
         .await
         .map_err(|err| SignError::Internal(err.to_string()))?
-        .filter(|peer| peer.node == gateway_name)
+        .filter(|peer| peer.node == hub_name)
         .ok_or_else(|| SignError::Forbidden {
-            caller: gateway_name,
+            caller: hub_name,
             message: "could not verify Hub control-plane caller identity".into(),
         })?;
     authorize_caller(state, &caller).await?;
@@ -2893,7 +2897,7 @@ pub async fn hub_caller(state: &AppState) -> Result<Caller, SignError> {
 /// and matches the registered node's identity scope.
 ///
 /// Ordinary peers, `mini` itself, CI runners, and external nodes holding only a `node_access` grant
-/// to the Gateway are refused.
+/// to the Hub are refused.
 ///
 /// # Errors
 /// Returns [`SignError::Forbidden`] when the caller lacks control-plane authority or its identity
@@ -3149,7 +3153,7 @@ fn validate_idempotency_key(key: &str) -> Result<(), SignError> {
 }
 
 /// Hub internal release entry point: signs one approved unsigned macOS `.app` ZIP on `mini`
-/// using the existing Gateway authorization, idempotency, Operation, sealed order bus, and
+/// using the existing Hub authorization, idempotency, Operation, sealed order bus, and
 /// JetStream object transfer channels.
 ///
 /// Repeated requests with an already-seen `(caller, idempotency_key)` never return a new
@@ -3276,8 +3280,8 @@ pub async fn sign_release_to_path(
     Ok(signed)
 }
 
-/// Ephemeral Hub-internal entry point for signing any [`ApprovedArtifact`] (Agent Station `.app`
-/// ZIP or Darwin Technician standalone arm64 `orbit-agent` `tar.gz`) on `mini` without retaining
+/// Ephemeral Hub-internal entry point for signing any [`ApprovedArtifact`] (Conn Server `.app`
+/// ZIP or Darwin Agent standalone arm64 `orbit-agent` `tar.gz`) on `mini` without retaining
 /// signed bytes on disk.
 ///
 /// Repeating a succeeded `Idempotency-Key` fails with `410 macos_signing.artifact_not_retained`.
@@ -3331,7 +3335,7 @@ pub async fn sign_artifact_bytes(
 }
 
 /// Durably retained Hub-internal release signing entry point for any [`ApprovedArtifact`] (Agent
-/// Station `.app` ZIP or Darwin Technician standalone arm64 `orbit-agent` `tar.gz`).
+/// Conn Server `.app` ZIP or Darwin Agent standalone arm64 `orbit-agent` `tar.gz`).
 ///
 /// Reuses the exact same Hub authorization, static policy, `mini` locking, sealed order bus, and
 /// JetStream transfer pipeline as [`sign_artifact`], and durably persists the verified signed
@@ -3479,11 +3483,11 @@ pub async fn sign_artifact_retained_bytes(
 }
 
 /// Strictly read-only Hub-internal lookup for a confirmed, durably retained signed Darwin
-/// Technician (`orbit-agent`) archive matching an exact 40-character lowercase Git `source_commit`
+/// Orbit Agent (`orbit-agent`) archive matching an exact 40-character lowercase Git `source_commit`
 /// SHA.
 ///
 /// Never mutates SQLite, never creates directories, never touches GitHub or NATS, and never
-/// triggers signing on `mini`. Returns `Ok(None)` when no `Status::Succeeded` Darwin Technician
+/// triggers signing on `mini`. Returns `Ok(None)` when no `Status::Succeeded` Darwin Agent
 /// signing Operation exists for `source_commit` (including missing, queued, running, cancelled,
 /// failed, or unreconciled `retained_pending` records, as well as records belonging to other
 /// products or other commits).
@@ -3497,13 +3501,13 @@ pub async fn sign_artifact_retained_bytes(
 /// Returns [`SignError`] on unauthorized caller, malformed `source_commit` or `storage_root`,
 /// conflicting records, non-retained ephemeral signing, corrupted/mismatched SQLite or receipt
 /// metadata, or missing/tampered retained files on disk.
-pub async fn lookup_retained_darwin_technician(
+pub async fn lookup_retained_darwin_agent(
     state: &AppState,
     caller: &Caller,
     source_commit: &str,
     storage_root: &Path,
-) -> Result<Option<RetainedDarwinTechnician>, SignError> {
-    lookup_retained_darwin_technician_with_timeout(
+) -> Result<Option<RetainedDarwinAgent>, SignError> {
+    lookup_retained_darwin_agent_with_timeout(
         state,
         caller,
         source_commit,
@@ -3513,17 +3517,17 @@ pub async fn lookup_retained_darwin_technician(
     .await
 }
 
-/// [`lookup_retained_darwin_technician`] with an explicit transfer/read timeout bound.
+/// [`lookup_retained_darwin_agent`] with an explicit transfer/read timeout bound.
 ///
 /// # Errors
-/// Returns [`SignError`] under the same conditions as [`lookup_retained_darwin_technician`].
-pub async fn lookup_retained_darwin_technician_with_timeout(
+/// Returns [`SignError`] under the same conditions as [`lookup_retained_darwin_agent`].
+pub async fn lookup_retained_darwin_agent_with_timeout(
     state: &AppState,
     caller: &Caller,
     source_commit: &str,
     storage_root: &Path,
     timeout: Duration,
-) -> Result<Option<RetainedDarwinTechnician>, SignError> {
+) -> Result<Option<RetainedDarwinAgent>, SignError> {
     authorize_caller(state, caller).await?;
     if !is_valid_source_commit(source_commit) {
         return Err(SignError::ValidationFailed(
@@ -3541,7 +3545,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
             app_policy.bundle_name(),
         )));
     }
-    let binary_policy = BinaryTarget::DarwinTechnician.policy();
+    let binary_policy = BinaryTarget::DarwinAgent.policy();
     binary_policy
         .verify_requirements()
         .map_err(SignError::PolicyViolation)?;
@@ -3561,13 +3565,9 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
             SignError::Internal("approved app bundle policy did not serialize to a string".into())
         })?;
 
-    let candidate_ids = query_darwin_technician_operation_ids(
-        binary_policy,
-        app_policy.id,
-        &bundle_wire,
-        source_commit,
-    )
-    .await?;
+    let candidate_ids =
+        query_darwin_agent_operation_ids(binary_policy, app_policy.id, &bundle_wire, source_commit)
+            .await?;
     if candidate_ids.is_empty() {
         return Ok(None);
     }
@@ -3595,7 +3595,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
     }
     if succeeded.len() > 1 {
         return Err(SignError::IdempotencyConflict(
-            "multiple succeeded Darwin Technician signing operations exist for this source commit"
+            "multiple succeeded Darwin Agent signing operations exist for this source commit"
                 .into(),
         ));
     }
@@ -3607,7 +3607,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         return Err(SignError::InProgress {
             operation_id: Some(in_progress.id),
             message: format!(
-                "in-progress Darwin Technician signing operation {} exists for this source commit",
+                "in-progress Darwin Agent signing operation {} exists for this source commit",
                 in_progress.id
             ),
         });
@@ -3625,8 +3625,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
 
     if op.error.is_some() || op.error_code.is_some() {
         return Err(bad(
-            "settled Darwin Technician signing operation unexpectedly carries error metadata"
-                .into(),
+            "settled Darwin Agent signing operation unexpectedly carries error metadata".into(),
         ));
     }
 
@@ -3782,9 +3781,9 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
             ));
         }
 
-        return Ok(Some(RetainedDarwinTechnician {
+        return Ok(Some(RetainedDarwinAgent {
             operation_id: op.id,
-            format: RetainedDarwinTechnicianFormat::AppBundle(app_policy),
+            format: RetainedDarwinAgentFormat::AppBundle(app_policy),
             source_commit: stored_source_commit,
             archive,
             archive_sha256: app_receipt.sha256,
@@ -3816,13 +3815,13 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         })?;
 
     let release = ApprovedBinaryRelease::new(
-        BinaryTarget::DarwinTechnician,
+        BinaryTarget::DarwinAgent,
         APPROVED_REPOSITORY,
         source_commit,
         input_sha256.clone(),
     )?
     .with_identifier(op.input["identifier"].as_str().unwrap_or_default())
-    .map_err(|_| bad("stored Technician identity is not approved".into()))?;
+    .map_err(|_| bad("stored Orbit Agent identity is not approved".into()))?;
     let artifact = ApprovedArtifact::Binary(release);
     let expected_fingerprint = artifact_fingerprint(&artifact, input_sha256.as_str(), input_bytes);
 
@@ -3841,7 +3840,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
             || op.input.get("source_commit").and_then(Value::as_str) != Some(source_commit)
         {
             return Err(bad(
-                "settled Operation policy or source_commit does not match Darwin Technician lookup"
+                "settled Operation policy or source_commit does not match Darwin Agent lookup"
                     .into(),
             ));
         }
@@ -3870,8 +3869,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
     )?;
     let SignReceipt::Binary(binary_receipt) = receipt else {
         return Err(bad(
-            "settled Darwin Technician signing operation did not carry a binary signing receipt"
-                .into(),
+            "settled Darwin Agent signing operation did not carry a binary signing receipt".into(),
         ));
     };
     if constant_time_eq(
@@ -3879,7 +3877,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         binary_receipt.sha256.as_str().as_bytes(),
     ) {
         return Err(bad(
-            "settled Darwin Technician receipt binary_sha256 must differ from signed archive sha256"
+            "settled Darwin Agent receipt binary_sha256 must differ from signed archive sha256"
                 .into(),
         ));
     }
@@ -3888,7 +3886,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         input_sha256.as_str().as_bytes(),
     ) {
         return Err(bad(
-            "settled Darwin Technician signed archive sha256 must differ from unsigned input sha256"
+            "settled Darwin Agent signed archive sha256 must differ from unsigned input sha256"
                 .into(),
         ));
     }
@@ -3925,9 +3923,9 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
     let (archive, _retained_paths) =
         load_retained_bounded(storage_root, expected_binding, format, timeout).await?;
 
-    Ok(Some(RetainedDarwinTechnician {
+    Ok(Some(RetainedDarwinAgent {
         operation_id: op.id,
-        format: RetainedDarwinTechnicianFormat::LegacyBinary(binary_policy),
+        format: RetainedDarwinAgentFormat::LegacyBinary(binary_policy),
         source_commit: stored_source_commit,
         archive,
         archive_sha256: binary_receipt.sha256,
@@ -3937,16 +3935,16 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
     }))
 }
 
-/// The signed output of a settled, durably retained Agent Station signing run.
+/// The signed output of a settled, durably retained Conn Server signing run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedStationSigning {
+pub struct VerifiedConnServerSigning {
     /// The signed `.zip` digest the designated signer returned (never the unsigned input digest).
     pub signed_sha256: Sha256Hex,
     /// The signed `.zip` size in bytes.
     pub signed_bytes: u64,
 }
 
-/// Verifies `operation` as the succeeded, durably retained Agent Station ([`ReleaseTarget::AgentStation`])
+/// Verifies `operation` as the succeeded, durably retained Conn Server ([`ReleaseTarget::ConnServer`])
 /// signing run of `source_commit` from the unsigned signing input `input_sha256`, on the designated
 /// signer node under the approved repository and team, and returns its signed output.
 ///
@@ -3958,13 +3956,13 @@ pub struct VerifiedStationSigning {
 /// Returns [`SignError`] on an unauthorized caller, a malformed commit or digest, an Operation that
 /// did not succeed, ran on another node, or names another policy, team, repository, commit or
 /// input, a receipt that does not verify, or an idempotency record that does not bind the run.
-pub async fn verify_retained_station_signing(
+pub async fn verify_retained_conn_server_signing(
     state: &AppState,
     caller: &Caller,
     operation: &Operation,
     source_commit: &str,
     input_sha256: &str,
-) -> Result<VerifiedStationSigning, SignError> {
+) -> Result<VerifiedConnServerSigning, SignError> {
     authorize_caller(state, caller).await?;
     let bad = |message: &str| SignError::TransferFailed {
         code: error_code::BAD_RECEIPT,
@@ -3977,7 +3975,7 @@ pub async fn verify_retained_station_signing(
         || operation.error.is_some()
         || operation.error_code.is_some()
     {
-        return Err(bad("Agent Station signing operation did not succeed"));
+        return Err(bad("Conn Server signing operation did not succeed"));
     }
     let input_bytes = operation
         .input
@@ -3994,19 +3992,19 @@ pub async fn verify_retained_station_signing(
     // Reconstruct the original layout only for verifying a retained signing operation.
     let helpers: Vec<ApprovedHelper> =
         serde_json::from_value(operation.input["helpers"].clone())
-            .map_err(|_| bad("stored Station helpers are missing or invalid"))?;
+            .map_err(|_| bad("stored Conn Server helpers are missing or invalid"))?;
     let mut release = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         APPROVED_REPOSITORY,
         release_version,
         source_commit,
         input_sha256.clone(),
     )?
     .with_bundle_id(operation.input["bundle_id"].as_str().unwrap_or_default())
-    .map_err(|_| bad("stored Station identity is not approved"))?;
-    release.helpers = ApprovedBundle::Station
+    .map_err(|_| bad("stored Conn Server identity is not approved"))?;
+    release.helpers = ApprovedBundle::ConnServer
         .helper_layout(&helpers)
-        .map_err(|_| bad("stored Station helpers are not approved"))?;
+        .map_err(|_| bad("stored Conn Server helpers are not approved"))?;
     let artifact = ApprovedArtifact::App(release);
     let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
     let (receipt, _) = validate_retained_operation_and_result(
@@ -4019,7 +4017,7 @@ pub async fn verify_retained_station_signing(
     )?;
     let SignReceipt::App(receipt) = receipt else {
         return Err(bad(
-            "Agent Station signing operation did not carry an app signing receipt",
+            "Conn Server signing operation did not carry an app signing receipt",
         ));
     };
     if constant_time_eq(
@@ -4027,18 +4025,18 @@ pub async fn verify_retained_station_signing(
         input_sha256.as_str().as_bytes(),
     ) {
         return Err(bad(
-            "Agent Station signed archive sha256 must differ from unsigned input sha256",
+            "Conn Server signed archive sha256 must differ from unsigned input sha256",
         ));
     }
     let fingerprint = artifact_fingerprint(&artifact, input_sha256.as_str(), input_bytes);
     verify_operation_idempotency(operation.id, &caller.idempotency_scope, &fingerprint).await?;
-    Ok(VerifiedStationSigning {
+    Ok(VerifiedConnServerSigning {
         signed_sha256: receipt.sha256,
         signed_bytes: receipt.bytes,
     })
 }
 
-async fn query_darwin_technician_operation_ids(
+async fn query_darwin_agent_operation_ids(
     binary_policy: &ApprovedBinaryPolicy,
     app_policy_id: &str,
     bundle_wire: &str,
@@ -4284,13 +4282,13 @@ async fn verify_operation_idempotency(
 fn ensure_no_authoritative_sibling_conflict(other: &Operation) -> Result<(), SignError> {
     if !matches!(other.status, Status::Failed | Status::Cancelled) {
         return Err(SignError::IdempotencyConflict(format!(
-            "conflicting Darwin Technician signing operation {} has status {:?}",
+            "conflicting Darwin Agent signing operation {} has status {:?}",
             other.id, other.status
         )));
     }
     if is_recoverable_interrupted_retained(other) {
         return Err(SignError::IdempotencyConflict(format!(
-            "ambiguous recoverable interrupted retained Darwin Technician signing operation {} exists alongside a succeeded operation",
+            "ambiguous recoverable interrupted retained Darwin Agent signing operation {} exists alongside a succeeded operation",
             other.id
         )));
     }
@@ -4306,7 +4304,7 @@ fn ensure_no_authoritative_sibling_conflict(other: &Operation) -> Result<(), Sig
         })
     {
         return Err(SignError::IdempotencyConflict(format!(
-            "ambiguous Darwin Technician signing operation {} ({:?}) carries retained or receipt metadata alongside a succeeded operation",
+            "ambiguous Darwin Agent signing operation {} ({:?}) carries retained or receipt metadata alongside a succeeded operation",
             other.id, other.status
         )));
     }
@@ -6258,7 +6256,7 @@ fn validate_receipt_fields(
     let allowed_keys = match artifact {
         ApprovedArtifact::App(release) => {
             if release.policy().requires_signed_cef_runtime() {
-                COMMANDER_APP_RECEIPT_FIELDS
+                CONN_MAC_APP_RECEIPT_FIELDS
             } else {
                 APP_RECEIPT_FIELDS
             }

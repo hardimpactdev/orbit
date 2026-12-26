@@ -14,7 +14,7 @@ import { annotations, archived, completeAndRelease, cursors, files, intakeAndCla
 const node = "dev", guest = "app-a";
 
 test(
-  "Conn sessions, filings and annotations follow the grant, and the Gateway receives every request of a turn once and in order",
+  "Conn sessions, filings and annotations follow the grant, and the Hub receives every request of a turn once and in order",
   () =>
     record("app", "decisions/conn-server-task-events", async (w, observations) => {
       const { facts, outcomes } = observations;
@@ -79,7 +79,7 @@ test(
         matches(made, { node: "gateway", environment_id: environment, label: "Proof host", is_primary_agent: true });
         expect(made).not.toHaveProperty("admin_session");
         // Only the Node's own Agent issues a session. This Node has none that serves this environment, and
-        // the Gateway asks the server for neither a pairing link nor a token instead.
+        // the Hub asks the server for neither a pairing link nor a token instead.
         refuse([[409, "conn.environment_unavailable", "GET", session]]);
         const asked = host.requests().map((r) => r.path);
         expect(asked).toContain("/api/auth/clients");
@@ -147,7 +147,7 @@ test(
         expect([unfile(), unfile()]).toEqual([true, false]);
         expect(records(w, "SELECT count(*) AS n FROM project_thread_filings")).toEqual([{ n: 0 }]);
 
-        // Without the grant the session ends on the server too, not only at the Gateway.
+        // Without the grant the session ends on the server too, not only at the Hub.
         expect(revoke(guest)).toMatchObject({ already_absent: false });
         let revoked: any;
         await until("the revocation", 30, () => !!(revoked = ok("GET", "/operations?kind=conn.pairing_revoke&limit=1").data[0]));
@@ -201,7 +201,7 @@ test(
         facts.push({ files: files(w, 1) });
       });
 
-      // ---- what a turn asks, on its way from the Conn Server through the Agent to the Gateway ----
+      // ---- what a turn asks, on its way from the Conn Server through the Agent to the Hub ----
       await section(observations, "every request of a turn", async () => {
         const model = scriptedModel(w, "event-path");
         ok("POST", "/ai-router", { cliproxy_url: model.url, ...routerKeys });
@@ -214,7 +214,7 @@ g update-ref refs/heads/main "$(g commit-tree -p main -m 'one more' 'main^{tree}
         await run("POST", `/instances/${home.id}/deploy`, undefined, { kind: "instance.deploy", node, seconds: 180 });
         ok("PATCH", `/nodes/${node}/settings`, { task_instances: true, task_slots: 2 });
         const { task: read, todo, start } = tasks(steps);
-        const task = todo(shop.id, "Proof event path", brief("PROOF-ASK: the proof needs a question and an approval open at once.", "The Gateway keeps both requests and resolves each once."));
+        const task = todo(shop.id, "Proof event path", brief("PROOF-ASK: the proof needs a question and an approval open at once.", "The Hub keeps both requests and resolves each once."));
         const shown = () => read(task);
         const copy = show((await start(task)).result.instance_id);
         const attention = (reason: string | null) => ({ needs_attention: reason !== null, attention: reason === null ? null : expect.objectContaining({ reason }) });
@@ -226,7 +226,7 @@ g update-ref refs/heads/main "$(g commit-tree -p main -m 'one more' 'main^{tree}
         expect([question, approval]).toEqual([expect.any(String), expect.any(String)]);
         const event = (kind: string, request: string | null, type: string): Wanted => ({ id: `${thread}:${kind}:${request}`, type });
         const [asked, approve] = [event("waiting_for_input", question, "input"), event("waiting_for_input", approval, "approval")];
-        // What the Gateway still holds open for the accepted turn, oldest first.
+        // What the Hub still holds open for the accepted turn, oldest first.
         const holds = (requests: [string | null, string][], reason: string | null) => {
           const [row] = records(w, `SELECT json_extract(state, '$.step.Agent.turn.Accepted.requests') AS open FROM task_workflows WHERE task_id = ${task}`);
           expect(JSON.parse(row.open).map((r: any) => [r.id, r.reason])).toEqual(requests);

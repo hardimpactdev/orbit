@@ -117,7 +117,7 @@ Model mode:
                      documented levels and its default are inputs, so no file changes. Codex uses
                      Orbit's provider shape (auth.command) and reads the model from the stand-in's
                      /v1/models?client_version= catalogue, as it does through the AI Router.
-                     Requires the exact ID, levels and default in Station's list, then one full
+                     Requires the exact ID, levels and default in Conn Server's list, then one full
                      turn per level and one with the effort omitted.
 
 Failure classification:
@@ -239,7 +239,7 @@ if (args.length !== ({ "self-test": 0, model: 4 }[mode] ?? 7)) {
   process.exit(2);
 }
 
-const station = selfTest ? "" : resolve(args[0]);
+const connServer = selfTest ? "" : resolve(args[0]);
 const root = fs.mkdtempSync("/tmp/conn-codex-proof-");
 process.on("exit", () => fs.rmSync(root, { recursive: true, force: true }));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(2));
@@ -320,11 +320,11 @@ function readCmdline(pid) {
   return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
 }
 
-// While the HTTP request is pending, inspect Station's own child, including the
+// While the HTTP request is pending, inspect Conn Server's own child, including the
 // executable mapped by the kernel. A configured path or a PATH probe alone can lie.
 async function childIdentity(pid) {
   const servers = childProcesses(pid).filter((child) => readCmdline(child)[1] === "app-server");
-  assert.equal(servers.length, 1, "one Station app-server child");
+  assert.equal(servers.length, 1, "one Conn Server app-server child");
   checkPrivileges(servers[0]);
   const exe = `/proc/${servers[0]}/exe`;
   return { exe, path: fs.readlinkSync(exe), digest: await sha256(exe) };
@@ -335,7 +335,7 @@ async function tapChildIdentity(pid, tapPath) {
     const argv = readCmdline(child);
     return argv[1] === tapPath && argv[2] === "app-server";
   });
-  assert.equal(taps.length, 1, "one Station tap child");
+  assert.equal(taps.length, 1, "one Conn Server tap child");
   checkPrivileges(taps[0]);
   return childIdentity(taps[0]);
 }
@@ -389,12 +389,12 @@ async function listen(server) {
   return server.address().port;
 }
 
-async function waitForStation(origin) {
+async function waitForConnServer(origin) {
   for (let i = 0; i < 100; i++) {
     if (await fetch(`${origin}/.well-known/conn/environment`).then((r) => r.ok, () => false)) return;
     await sleep(100);
   }
-  assert.fail("Station startup");
+  assert.fail("Conn Server startup");
 }
 
 async function fetchEffectiveCatalog(origin, port, token) {
@@ -823,8 +823,8 @@ child.on("exit", (code, signal) => {
 }
 
 async function launch(origin, options, state, selection, { fetchCapabilities = false } = {}) {
-  await waitForStation(origin);
-  const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+  await waitForConnServer(origin);
+  const token = run(connServer, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
   const mcp = new McpSession(origin, `Bearer ${token}`);
   await mcp.initialize();
   const tool = async (name, toolArgs) => {
@@ -849,7 +849,7 @@ async function launch(origin, options, state, selection, { fetchCapabilities = f
   assert.ok(typeof runId === "string" && runId, "launched run ID");
   const result = await tool("conn_thread_wait", { threadId, runId, timeoutMs: 20000 });
   await mcp.close();
-  assert.equal(result.status, "completed", "Station run");
+  assert.equal(result.status, "completed", "Conn Server run");
   return { threadId, runId, modelSelection: launched.modelSelection, capabilities, token };
 }
 
@@ -880,7 +880,7 @@ async function checkCompletion(state, { threadId, runId }) {
   }
 }
 
-async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, useTap = false, catalogue = null, runTurn }) {
+async function runIsolatedConnServer({ pkg, other, connServerHash, probeOn = false, useTap = false, catalogue = null, runTurn }) {
   const dir = fs.mkdtempSync(join(root, "scenario-"));
   try {
     const env = profile(dir, probeOn ? { CONN_CODEX_STATUS_PROBE: "on" } : {});
@@ -954,12 +954,12 @@ ${auth}`);
           environment: [{ name: "PROOF_KEY", value: "dummy" }] },
       },
     }));
-    server = spawn(station, ["serve", "--state-dir", state, "--host", host, "--port", String(port), "--no-browser"],
+    server = spawn(connServer, ["serve", "--state-dir", state, "--host", host, "--port", String(port), "--no-browser"],
       { ...options, stdio: "ignore" });
     const exited = once(server, "exit");
     let turnResult;
     try {
-      assert.equal(await sha256(`/proc/${server.pid}/exe`), stationHash, "Station binary changed");
+      assert.equal(await sha256(`/proc/${server.pid}/exe`), connServerHash, "Conn Server binary changed");
       turnResult = await runTurn({ origin: `http://${host}:${port}`, port, options, state });
     } finally {
       server.kill("SIGTERM");
@@ -968,7 +968,7 @@ ${auth}`);
       clearTimeout(force);
       endpoint.close();
       if (failure) throw failure;
-      assert.equal(code, 0, "graceful Station shutdown");
+      assert.equal(code, 0, "graceful Conn Server shutdown");
     }
     assert.ok(request, "missing HTTP request");
     await checkCompletion(state, turnResult.launched);
@@ -981,7 +981,7 @@ ${auth}`);
   }
 }
 
-async function explicitScenario(pkg, other, phase, stationHash) {
+async function explicitScenario(pkg, other, phase, connServerHash) {
   activeContext.scenario = `${pkg.version}:${phase}`;
   const selection = { instanceId: "proof", model: explicitModel };
   if (phase === "object-options") {
@@ -989,8 +989,8 @@ async function explicitScenario(pkg, other, phase, stationHash) {
   } else if (phase !== "omitted") {
     selection.options = [{ id: "reasoningEffort", value: explicitEffort }];
   }
-  const { request } = await runIsolatedStation({
-    pkg, other, stationHash,
+  const { request } = await runIsolatedConnServer({
+    pkg, other, connServerHash,
     runTurn: async ({ origin, options, state }) => ({
       launched: await launch(origin, options, state, selection),
     }),
@@ -1008,13 +1008,13 @@ async function explicitScenario(pkg, other, phase, stationHash) {
   return failures;
 }
 
-async function catalogScenario(pkg, other, stationHash) {
+async function catalogScenario(pkg, other, connServerHash) {
   activeContext.scenario = `${pkg.version}:catalog`;
-  const { request, launched, configEntry } = await runIsolatedStation({
-    pkg, other, stationHash, probeOn: true,
+  const { request, launched, configEntry } = await runIsolatedConnServer({
+    pkg, other, connServerHash, probeOn: true,
     runTurn: async ({ origin, port, options, state }) => {
-      await waitForStation(origin);
-      const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+      await waitForConnServer(origin);
+      const token = run(connServer, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
       const configEntry = await fetchEffectiveCatalog(origin, port, token);
       const launched = await launch(origin, options, state, undefined, { fetchCapabilities: true });
       return { configEntry, launched };
@@ -1055,18 +1055,18 @@ async function catalogScenario(pkg, other, stationHash) {
   return { summary, failures };
 }
 
-async function persistentScenario(pkg, other, modelSlug, stationHash) {
+async function persistentScenario(pkg, other, modelSlug, connServerHash) {
   activeContext.scenario = `${pkg.version}:persistent`;
   const selection = {
     instanceId: "proof",
     model: modelSlug,
     options: [{ id: "reasoningEffort", value: "persistent" }],
   };
-  const { request, boundaryFrames } = await runIsolatedStation({
-    pkg, other, stationHash, probeOn: true, useTap: true,
+  const { request, boundaryFrames } = await runIsolatedConnServer({
+    pkg, other, connServerHash, probeOn: true, useTap: true,
     runTurn: async ({ origin, port, options, state }) => {
-      await waitForStation(origin);
-      const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+      await waitForConnServer(origin);
+      const token = run(connServer, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
       await fetchEffectiveCatalog(origin, port, token);
       const launched = await launch(origin, options, state, selection);
       return { launched };
@@ -1086,18 +1086,18 @@ async function persistentScenario(pkg, other, modelSlug, stationHash) {
   return failures;
 }
 
-async function modelScenario(pkg, target, effort, stationHash) {
+async function modelScenario(pkg, target, effort, connServerHash) {
   const phase = effort ?? "omitted";
   activeContext.scenario = `${pkg.version}:model:${phase}`;
   const selection = { instanceId: "proof", model: target.model };
   if (effort !== null) selection.options = [{ id: "reasoningEffort", value: effort }];
-  const { request, launched, configEntry } = await runIsolatedStation({
+  const { request, launched, configEntry } = await runIsolatedConnServer({
     // One release has no other package, so the wrong-child control uses an identity nothing has.
     pkg, other: { path: `${pkg.path}.other`, digest: "0".repeat(64) },
-    stationHash, probeOn: true, catalogue: modelCatalogue(target),
+    connServerHash, probeOn: true, catalogue: modelCatalogue(target),
     runTurn: async ({ origin, port, options, state }) => {
-      await waitForStation(origin);
-      const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+      await waitForConnServer(origin);
+      const token = run(connServer, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
       const configEntry = await fetchEffectiveCatalog(origin, port, token);
       const launched = await launch(origin, options, state, selection, { fetchCapabilities: true });
       return { configEntry, launched };
@@ -1514,13 +1514,13 @@ async function main() {
   if (mode === "model") {
     const target = parseModelTarget(...modelInputs);
     const pkg = await unpack("pinned", args.slice(1, 4));
-    const stationHash = await sha256(station);
-    console.log(`Station ${station} sha256=${stationHash}`);
+    const connServerHash = await sha256(connServer);
+    console.log(`Conn Server ${connServer} sha256=${connServerHash}`);
     activeContext.pair = `${pkg.version}+${target.model}`;
     const failures = [];
     for (const effort of [null, ...target.efforts]) {
       failures.push(...await withDeadline(
-        `${pkg.version}:model:${effort ?? "omitted"}`, () => modelScenario(pkg, target, effort, stationHash),
+        `${pkg.version}:model:${effort ?? "omitted"}`, () => modelScenario(pkg, target, effort, connServerHash),
       ));
     }
     reportFailures(failures);
@@ -1530,8 +1530,8 @@ async function main() {
   const control = await unpack("control", args.slice(1, 4));
   const candidate = await unpack("candidate", args.slice(4));
   assert.notEqual(control.digest, candidate.digest, "need distinct executables");
-  const stationHash = await sha256(station);
-  console.log(`Station ${station} sha256=${stationHash}`);
+  const connServerHash = await sha256(connServer);
+  console.log(`Conn Server ${connServer} sha256=${connServerHash}`);
   activeContext.pair = `${control.version}->${candidate.version}`;
 
   const failures = [];
@@ -1540,7 +1540,7 @@ async function main() {
     for (const pkg of [control, candidate]) {
       const other = pkg === control ? candidate : control;
       const { summary, failures: catFailures } = await withDeadline(
-        `${pkg.version}:catalog`, () => catalogScenario(pkg, other, stationHash),
+        `${pkg.version}:catalog`, () => catalogScenario(pkg, other, connServerHash),
       );
       summaries.set(pkg.version, summary);
       for (const f of catFailures) failures.push(formatFinding(`${pkg.version} catalog`, f));
@@ -1549,7 +1549,7 @@ async function main() {
         ?? summary.models.find((m) => m.efforts.some((e) => e.id === "persistent"));
       if (persistentModel) {
         const persFailures = await withDeadline(
-          `${pkg.version}:persistent`, () => persistentScenario(pkg, other, persistentModel.slug, stationHash),
+          `${pkg.version}:persistent`, () => persistentScenario(pkg, other, persistentModel.slug, connServerHash),
         );
         for (const f of persFailures) failures.push(formatFinding(`${pkg.version} persistent`, f));
       } else if (compareSemver(pkg.version, minCandidateModelVersion) >= 0) {
@@ -1585,7 +1585,7 @@ async function main() {
       const other = pkg === control ? candidate : control;
       for (const phase of phases) {
         const phaseFailures = await withDeadline(
-          `${pkg.version}:${phase}`, () => explicitScenario(pkg, other, phase, stationHash),
+          `${pkg.version}:${phase}`, () => explicitScenario(pkg, other, phase, connServerHash),
         );
         for (const f of phaseFailures) failures.push(formatFinding(`${pkg.version} ${phase}`, f));
       }

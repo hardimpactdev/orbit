@@ -91,7 +91,7 @@ pub enum DraftState {
     Ready,
 }
 
-/// A client for one repository. The caller supplies the installation token minted by the Gateway's GitHub App. Clones
+/// A client for one repository. The caller supplies the installation token minted by the Hub's GitHub App. Clones
 /// share the token, so a token replaced after GitHub refused it serves every later call.
 #[derive(Clone)]
 pub struct RepositoryClient {

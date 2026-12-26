@@ -589,7 +589,7 @@ pub(crate) struct ChatView {
     thumb_scale: f32,
     /// Content width shared by the composer and timeline rows, updated in `TimelineStack::prepaint`.
     sent_lane_px: f32,
-    /// The layout for the width the app draws the thread at (`ConnApp::chat_column_width`).
+    /// The layout for the width the app draws the thread at (`ConnMacApp::chat_column_width`).
     width: ChatWidth,
     /// The latest run when it was interrupted (`You stopped after ...`).
     interrupted_run_id: Option<String>,

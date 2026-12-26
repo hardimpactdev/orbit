@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 use super::{
     kitchen_sink_shell, kitchen_sink_thread, mount_app, mount_app_with_server, settle_timeline,
 };
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 const THREAD: &str = "thread-selected";
 const OBJECTIVE: &str = "Make every test in the suite pass";
 
 /// The open thread on `provider`, with `goal` as its shell goal, as a `thread.updated` item.
-fn shell_update(app: &ConnApp, provider: &str, goal: Value, sequence: i64) -> ClientEvent {
+fn shell_update(app: &ConnMacApp, provider: &str, goal: Value, sequence: i64) -> ClientEvent {
     let thread = app
         .shell()
         .find_thread(THREAD)
@@ -60,7 +60,7 @@ fn codex_goal(status: &str) -> Value {
 
 struct Mounted {
     window: AnyWindowHandle,
-    app: Entity<ConnApp>,
+    app: Entity<ConnMacApp>,
     sequence: i64,
 }
 
@@ -134,7 +134,7 @@ impl Mounted {
     }
 }
 
-fn open(cx: &mut TestAppContext, window: AnyWindowHandle, app: Entity<ConnApp>) -> Mounted {
+fn open(cx: &mut TestAppContext, window: AnyWindowHandle, app: Entity<ConnMacApp>) -> Mounted {
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_shell(kitchen_sink_shell(), cx);
@@ -368,7 +368,7 @@ async fn pause_and_resume_send_their_goal_commands_on_codex(cx: &mut TestAppCont
 
 /// [`shell_update`] with the thread's shell status set to `thread_status`.
 fn shell_with_status(
-    app: &ConnApp,
+    app: &ConnMacApp,
     provider: &str,
     goal: Value,
     thread_status: &str,

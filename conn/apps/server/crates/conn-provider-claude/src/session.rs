@@ -1,7 +1,7 @@
 //! [`ClaudeSession`]: one provider session, at most one live SDK query.
 //!
 //! A query is the SDK's `query()` in the shared helper process ([`crate::helper`]); the SDK
-//! starts and drives the `claude` CLI. The query opens lazily on the first turn (as T3 opens
+//! starts and drives the `claude` CLI. The query opens lazily on the first turn (as upstream opens
 //! its SDK query then), and again after it ended, went idle, or the thread, working directory
 //! or launch options changed. A driver task per query reads its events, feeds the [`Mapper`],
 //! and forwards provider events and callback answers in order. An idle watcher per query ends
@@ -41,7 +41,7 @@ use crate::protocol::{
     Delta, Elicitation, Inbound, StreamEvent, StreamEventMsg, UserDialog, user_message_value,
 };
 
-/// T3's `appliedSessionTitles`, which its adapter keeps for all sessions: the title last applied
+/// Upstream's `appliedSessionTitles`, which its adapter keeps for all sessions: the title last applied
 /// to each native session, so a turn renames it only when the thread title changed. One entry
 /// per thread the provider ran.
 pub(crate) type AppliedTitles = Arc<Mutex<HashMap<String, String>>>;
@@ -112,7 +112,7 @@ impl ModelLedgers {
     }
 }
 
-/// Native sessions Claude Code reported gone on resume (T3's `missingNativeThreads`). The
+/// Native sessions Claude Code reported gone on resume (upstream's `missingNativeThreads`). The
 /// provider keeps them for all sessions, because an idle session closes before the user
 /// resends. The oldest goes first.
 const MISSING_SESSIONS_CAP: usize = 256;
@@ -168,7 +168,7 @@ fn launch_resumes(state: &State, input: &TurnInput, native: &str) -> bool {
 }
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
-/// T3 gives `renameSession` 10 s.
+/// Upstream gives `renameSession` 10 s.
 const RENAME_TIMEOUT: Duration = Duration::from_secs(10);
 /// `CLAUDE_BOOT_TIMEOUT`: the SDK leaves boot unbounded.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -178,13 +178,13 @@ const MCP_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
 const MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
 /// How long a closing query may take: the SDK's 2 s grace, SIGTERM, then SIGKILL after 5 s.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long T3's `interruptTurn` waits for the SDK's `interrupt` (`"10 seconds"`).
+/// How long upstream's `interruptTurn` waits for the SDK's `interrupt` (`"10 seconds"`).
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `CLAUDE_STOP_CONFIRM_TIMEOUT_MS`: how long an interrupt waits for the CLI to exit.
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a workflow `stopTask` may wait for the SDK (T3's `"15 seconds"`).
+/// How long a workflow `stopTask` may wait for the SDK (upstream's `"15 seconds"`).
 const WORKFLOW_STOP_TIMEOUT: Duration = Duration::from_secs(15);
-/// The helper's session-file calls (T3's worker timeout).
+/// The helper's session-file calls (upstream's worker timeout).
 const FUNCTION_TIMEOUT: Duration = Duration::from_secs(30);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 pub const EVENT_CAPACITY: usize = 256;
@@ -214,7 +214,7 @@ struct Inner {
     /// Per-native-thread `modelUsage` anchors shared across idle session releases.
     model_ledgers: ModelLedgers,
     missing_sessions: MissingSessions,
-    /// Runs turn starts and interrupts one at a time, as T3's effect outbox runs a thread's
+    /// Runs turn starts and interrupts one at a time, as upstream's effect outbox runs a thread's
     /// effects: a turn sent after a Stop starts once the interrupted CLI has exited.
     turn_control: tokio::sync::Mutex<()>,
     /// Wakes a start the engine abandoned ([`State::abandoned_run`]).
@@ -241,7 +241,7 @@ struct State {
     attachment_thread: Option<String>,
     /// The running turn's prompt effort, for its steers.
     turn_prompt_effort: Option<String>,
-    /// `resolveBypassAvailability`, cached per working directory (T3's `bypassCache`).
+    /// `resolveBypassAvailability`, cached per working directory (upstream's `bypassCache`).
     bypass_cache: Option<(Option<String>, BypassAvailability)>,
     closed: bool,
     /// The run whose start Stop abandoned (`abandon_turn_start`). One is enough: a thread
@@ -292,7 +292,7 @@ type Notes = HashMap<String, (String, u64)>;
 /// A note an offer replaced: its key and what it held before, if anything.
 type Replaced = (String, Option<(String, u64)>);
 
-/// MCP app notes by native thread (T3's `deliveredAppContext` and `appContextOffered`).
+/// MCP app notes by native thread (upstream's `deliveredAppContext` and `appContextOffered`).
 /// A turn's offer enters the history only when the turn completes; compaction, a
 /// conversation reset and a rollback drop the history's notes. Each offer has an id until
 /// the SDK answers it: a refusal takes back that offer's notes wherever they went, even
@@ -341,7 +341,7 @@ impl AppContextState {
     }
 
     /// Records a message that carries notes as offered: a turn's first message starts the
-    /// turn's offer, a steer replaces it with the app's current notes (T3's `commitOffer`).
+    /// turn's offer, a steer replaces it with the app's current notes (upstream's `commitOffer`).
     /// Returns the offer's id for the SDK's answer.
     fn offer(
         &mut self,
@@ -475,14 +475,14 @@ struct Live {
     policy: QueryPolicy,
     /// The permission mode now in force (a denied ExitPlanMode can leave `plan`).
     permission_mode: String,
-    /// The mode the CLI reported in its first `init` (T3's `openedPermissionMode`).
+    /// The mode the CLI reported in its first `init` (upstream's `openedPermissionMode`).
     opened_permission_mode: String,
     requested_auto: bool,
     should_resume: bool,
     received_init: bool,
-    /// The CLI sent a message (T3's `answered`): stderr after it is not a startup failure.
+    /// The CLI sent a message (upstream's `answered`): stderr after it is not a startup failure.
     answered: bool,
-    /// A result reported the resumed conversation gone (T3's `conversationMissing`).
+    /// A result reported the resumed conversation gone (upstream's `conversationMissing`).
     conversation_missing: bool,
     emitted: VecDeque<String>,
     check_sign_ins: bool,
@@ -564,7 +564,7 @@ impl ClaudeSession {
                 resumable: HashSet::new(),
                 adopted_native_ids: HashMap::new(),
                 // Registered with `setMcpServers` once the first query is initialized, as
-                // T3's query runner does, so taking them at open sends the same.
+                // Upstream's query runner does, so taking them at open sends the same.
                 mcp_servers,
                 attachment_budget: attachments::Budget::default(),
                 attachment_thread: None,
@@ -851,7 +851,7 @@ impl Inner {
         self.live_query()?.call(method, args, timeout).await
     }
 
-    /// `setMcpServers`, as the T3 query runner calls it after `initializationResult`.
+    /// `setMcpServers`, as the upstream query runner calls it after `initializationResult`.
     /// Credentials stay out of argv. Servers that fail to connect are logged by name only.
     async fn set_mcp_servers(&self, servers: &[McpServer]) -> ProviderResult<()> {
         let mut map = Map::new();
@@ -977,7 +977,7 @@ fn callback_request(kind: &str, args: &Value) -> Option<ControlRequest> {
     }
 }
 
-/// The bytes one member transcript read takes at most (T3 drains 512 KiB reads unbounded).
+/// The bytes one member transcript read takes at most (upstream drains 512 KiB reads unbounded).
 const MEMBER_TRANSCRIPT_BYTE_CAP: u64 = 8 * 1024 * 1024;
 
 /// Reads a settled member's transcript under `root`.
@@ -1167,7 +1167,7 @@ async fn drive(
                         }
                     }
                     // Recorded now, not at the exit: a retry before it must not resume this id
-                    // (T3 adds it to `missingNativeThreads` unconditionally).
+                    // (upstream adds it to `missingNativeThreads` unconditionally).
                     if not_found {
                         inner.missing_sessions.insert(&native);
                         state.resumable.remove(&native);
@@ -1418,7 +1418,7 @@ async fn drive(
             touch(&mut state, Some(generation));
             let is_result = matches!(message, Inbound::Result(_));
             // A fresh CLI whose first result fails before `init` saved no session: its prompt
-            // is dropped and the query closes, so a retry opens fresh (T3's `preInitFailure`).
+            // is dropped and the query closes, so a retry opens fresh (upstream's `preInitFailure`).
             let pre_init_failure = matches!(&message, Inbound::Result(r)
                 if (r.subtype != "success" || r.is_error) && r.num_turns == Some(0))
                 && !stopping.load(Ordering::Relaxed)
@@ -1536,7 +1536,7 @@ fn note_init(inner: &Inner, state: &mut State, generation: u64, init: &Value, st
         .filter(|l| l.generation == generation && !l.received_init)
     {
         live.received_init = true;
-        // The CLI wrote the session: a later query resumes it (T3 marks it opened here).
+        // The CLI wrote the session: a later query resumes it (upstream marks it opened here).
         if !stopping {
             state.resumable.insert(live.native_thread_id.clone());
         }
@@ -1585,7 +1585,7 @@ fn touch(state: &mut State, generation: Option<u64>) {
 }
 
 /// Ends the query after `timeout` without a turn or output. Background work (a running
-/// subagent, output held for a continuation) holds it up to `max_hold`, as T3's session
+/// subagent, output held for a continuation) holds it up to `max_hold`, as upstream's session
 /// manager does with `hasPendingBackgroundWork`.
 async fn idle_watch(inner: Arc<Inner>, generation: u64, timeout: Duration, max_hold: Duration) {
     loop {
@@ -1642,7 +1642,7 @@ async fn end_query(helper: &Helper, live: Live) {
     helper.stop_if_idle().await;
 }
 
-/// The T3 query runner's teardown of an interrupted open: the host aborts the query (prompt
+/// The upstream query runner's teardown of an interrupted open: the host aborts the query (prompt
 /// stream ended, SIGKILL, up to 10 s for the exit, dispose), and `end` follows.
 async fn abort_query(helper: &Helper, live: Live) {
     live.stopping.store(true, Ordering::Relaxed);
@@ -1687,7 +1687,7 @@ async fn on_end(
         let mut state = inner.lock();
         let expected = state.closed || stopping;
         // A start that gave up on its query (a failed MCP boot) took the `Live` first; the id
-        // is recorded all the same, as T3 records it from the query's exit.
+        // is recorded all the same, as upstream records it from the query's exit.
         if !facts.answered
             && end
                 .stderr
@@ -1806,7 +1806,7 @@ enum ModelChange {
     WhenOpenedInMode,
 }
 
-/// The runtime policy as T3's Claude adapter reads it: modes, `approvalPolicy` and the
+/// The runtime policy as upstream's Claude adapter reads it: modes, `approvalPolicy` and the
 /// `sandboxPolicy` kind (`sandboxPolicyKindForClaudeRuntimePolicy`,
 /// `readOnlyPolicyAllowsGlobalReads`).
 #[derive(Debug)]
@@ -1814,7 +1814,7 @@ struct OwnedPolicyInput {
     runtime_mode: String,
     interaction_mode: String,
     /// The approval policy when it is a string; `Some("")` for any other set value (an object
-    /// such as `granular`), which T3 treats as "set, not never".
+    /// such as `granular`), which upstream treats as "set, not never".
     approval_policy: Option<String>,
     sandbox: Option<&'static str>,
     read_only_global_reads: bool,
@@ -1995,7 +1995,7 @@ fn read_settings(path: &std::path::Path, usage: SettingsUse) -> Result<Value, St
     }
 }
 
-/// T3's `ClaudeBypassSettings` accepts only "disable" or false for these switches.
+/// Upstream's `ClaudeBypassSettings` accepts only "disable" or false for these switches.
 /// A malformed file cannot explain why the CLI fell back.
 fn valid_mode_settings(settings: &Value) -> bool {
     let valid_switch = |value: &Value| value == "disable" || value == false;
@@ -2074,7 +2074,7 @@ impl Inner {
         let config = self.config.clone();
         let thread_id = thread_id.to_string();
         let built = tokio::task::spawn_blocking(move || {
-            // The login shell's PATH reaches the CLI as T3's `process.env` does.
+            // The login shell's PATH reaches the CLI as upstream's `process.env` does.
             let host = conn_support::login_env::child_env();
             let draft = launch::query_env(&config, &thread_id, resume, host.clone(), None);
             let entry = launch::settings_entrypoint(&launch::config_dir(&config, &draft));
@@ -2148,7 +2148,7 @@ impl Inner {
 impl ClaudeSession {
     /// `resolveBypassAvailability` for this working directory: Claude's effective settings
     /// (through the SDK's `resolveSettings`), the custom home's settings and the remote ones.
-    /// A failure counts as bypass disabled, as in T3.
+    /// A failure counts as bypass disabled, as in upstream.
     async fn bypass_availability(&self, cwd: Option<&str>) -> BypassAvailability {
         if let Some((cached_cwd, availability)) = &self.inner.lock().bypass_cache
             && cached_cwd.as_deref() == cwd
@@ -2292,7 +2292,7 @@ impl ClaudeSession {
                     && l.device_tools == device_tools
                     && (same_selection(l, &model, &effort, &selection_settings)
                         // canApplyClaudeSelectionLive, and a model change only when the CLI
-                        // opened in the policy's mode (T3's openedPermissionMode check).
+                        // opened in the policy's mode (upstream's openedPermissionMode check).
                         || (l.selection_settings.get("alwaysThinkingEnabled")
                             == selection_settings.get("alwaysThinkingEnabled")
                             && l.selection_settings.get("env") == selection_settings.get("env")
@@ -2459,7 +2459,7 @@ impl ClaudeSession {
         Ok(())
     }
 
-    /// Applies a selection to the live query when T3 would (`canApplyClaudeSelectionLive`, a
+    /// Applies a selection to the live query when upstream would (`canApplyClaudeSelectionLive`, a
     /// different `queryIdentity`), and returns whether it did. `model_change` allows a new API
     /// model too: a steer may change it when the CLI opened in the turn's mode; a selection sent
     /// on its own (`applyModelSelection`) may not, so a model change waits for the next turn.
@@ -2522,10 +2522,10 @@ impl ClaudeSession {
     }
 
     async fn start_turn_inner(&self, mut input: TurnInput) -> ProviderResult<()> {
-        // T3 emits the provider turn right after `query()`, which returns at once. Ours opens
+        // Upstream emits the provider turn right after `query()`, which returns at once. Ours opens
         // the query through the SDK host, and on a cold start the host first has to launch
         // (about 3.5 s, also for `resolveSettings`). With no live query the turn opens now, so
-        // the client shows it running as T3's does; what the CLI receives does not change.
+        // the client shows it running as upstream's does; what the CLI receives does not change.
         // With a live query the host is up, and frames of that query must not reach the new
         // turn before `prepare` decided to keep or close it, so the turn opens after it.
         let models = catalog::turn_models(&self.inner.config);
@@ -2552,7 +2552,7 @@ impl ClaudeSession {
                 adopt_provider_thread(&mut input.provider_thread, native);
             }
             // A resume of a session Claude Code reported gone fails before any turn opens, as
-            // T3 emits nothing before its query opens; the engine then recovers the run.
+            // Upstream emits nothing before its query opens; the engine then recovers the run.
             if let Some(native) = &native
                 && state.live.is_none()
                 && self.inner.missing_sessions.contains(native)
@@ -2581,7 +2581,7 @@ impl ClaudeSession {
             self.inner.deliver(None, outs).await;
         }
         let run_id = input.run_id.as_str();
-        // T3 reads the attachments before it opens the query (`ClaudeAdapterV2` startTurn).
+        // Upstream reads the attachments before it opens the query (`ClaudeAdapterV2` startTurn).
         let effort = self
             .inner
             .config
@@ -2611,7 +2611,7 @@ impl ClaudeSession {
                     let mut state = self.inner.lock();
                     state.attachment_budget = original_budget;
                     // A fresh session that never opened saved nothing: this turn's prompt is
-                    // dropped, so the engine does not count it (T3 #48908).
+                    // dropped, so the engine does not count it (upstream #48908).
                     let fresh = native_thread_id(&input.provider_thread)
                         .is_none_or(|native| !launch_resumes(&state, &input, &native));
                     if opened_early && fresh {
@@ -2764,13 +2764,13 @@ impl ClaudeSession {
     ) -> ProviderResult<()> {
         let inner = &self.inner;
         let env = inner.environment(&input.thread_id, input.resume).await;
-        // T3 resolves a relative CLAUDE_CODE_TMPDIR against the real cwd; this uses the cwd
+        // Upstream resolves a relative CLAUDE_CODE_TMPDIR against the real cwd; this uses the cwd
         // as given (it differs only through a symlinked cwd and a relative value).
         let cwd_path = input.cwd.as_deref().map(std::path::Path::new);
         let task_output_root = crate::tail::output_root(&env, cwd_path);
         let workflow_files_root = launch::workflow_files_root(&env, cwd_path);
         // `launchArgs`: files read off the runtime thread; a value the CLI would refuse fails
-        // the start, as T3's query runner does.
+        // the start, as upstream's query runner does.
         let (args, cwd) = (inner.config.launch_args.clone(), input.cwd.clone());
         let applied =
             tokio::task::spawn_blocking(move || crate::launch_args::apply(&args, cwd.as_deref()))
@@ -2790,7 +2790,7 @@ impl ClaudeSession {
         };
         let handle = query.handle();
         let (ended_tx, ended) = watch::channel(false);
-        // T3's `onExit`: once the CLI is gone, reap what it left in its scope.
+        // Upstream's `onExit`: once the CLI is gone, reap what it left in its scope.
         if let Some(unit) = unit {
             let mut ended = ended.clone();
             tokio::spawn(async move {
@@ -2864,7 +2864,7 @@ impl ClaudeSession {
                 inner.config.idle_max_hold,
             ));
         }
-        // As T3: only a query with MCP servers waits for boot, then registers them.
+        // As upstream: only a query with MCP servers waits for boot, then registers them.
         let servers = inner.lock().mcp_servers.clone();
         if servers.is_empty() {
             return Ok(());
@@ -2875,7 +2875,7 @@ impl ClaudeSession {
                 .await
                 .map(|_| ());
             if matches!(&result, Err(ProviderError::Failed { .. })) {
-                // T3 ignores a failed initialization here; the message stream reports it.
+                // Upstream ignores a failed initialization here; the message stream reports it.
                 result = Ok(());
             }
             if result.is_ok() {
@@ -2883,7 +2883,7 @@ impl ClaudeSession {
             }
             result.map(|()| false)
         };
-        // A Stop during the boot interrupts it, as T3's worker interrupts `openQuery`.
+        // A Stop during the boot interrupts it, as upstream's worker interrupts `openQuery`.
         let result = tokio::select! {
             result = boot => result,
             () = inner.until_abandoned(run_id) => Ok(true),
@@ -2896,7 +2896,7 @@ impl ClaudeSession {
             return Err(abandoned_error());
         }
         // Claude Code reported the resumed conversation gone during the boot: the engine
-        // starts a fresh session, as T3's start fails with `ClaudeConversationNotFoundError`.
+        // starts a fresh session, as upstream's start fails with `ClaudeConversationNotFoundError`.
         let missing = || input.resume && inner.missing_sessions.contains(&input.native_thread_id);
         if result.is_err() || missing() {
             let live = inner.lock().live.take();
@@ -2950,7 +2950,7 @@ impl ClaudeSession {
     }
 
     /// The `CLAUDE_CONFIG_DIR` the SDK's session-file functions must read, when it is not the
-    /// helper's own (T3 runs those in a worker then).
+    /// helper's own (upstream runs those in a worker then).
     fn function_config_dir(&self) -> Option<String> {
         let config = &self.inner.config;
         if let Some(home) = &config.home_path {
@@ -3289,7 +3289,7 @@ impl Session for ClaudeSession {
             if !live_native && self.inner.missing_sessions.contains(&native) {
                 return Err(missing_session_err(&native));
             }
-            // T3's `resumeThread` marks the session opened only when its transcript holds a
+            // Upstream's `resumeThread` marks the session opened only when its transcript holds a
             // conversation (a fork's exists from the moment `forkSession` made it). A first
             // turn that exited before `init` saved none, and a resume of it would fail.
             if !live_native {
@@ -3340,7 +3340,7 @@ impl Session for ClaudeSession {
 
     /// Stop ended the run before Claude started its turn: a start in flight stops where it
     /// waits. Reading attachments or launching the SDK host, nothing is open yet. Waiting for
-    /// the CLI's boot or `setMcpServers`, the query is torn down as T3's query runner does
+    /// the CLI's boot or `setMcpServers`, the query is torn down as upstream's query runner does
     /// (prompt stream ended, SIGKILL, up to 10 s for the exit, dispose). Takes no lock that a
     /// start holds.
     fn abandon_turn_start(&self, input: conn_provider::AbandonTurnStartInput) -> BoxFuture<'_, ()> {
@@ -3353,9 +3353,9 @@ impl Session for ClaudeSession {
     fn steer_turn(&self, input: SteerInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             // A cold-start turn shows as running before its query exists; a steer waits for
-            // the start, as T3's steer always finds the query its provider turn came with.
+            // the start, as upstream's steer always finds the query its provider turn came with.
             let _serial = self.inner.turn_control.lock().await;
-            // The steer's own selection when it applies live, else the running turn's (T3's
+            // The steer's own selection when it applies live, else the running turn's (upstream's
             // liveSteerSelection).
             let live_selection = match &input.model_selection {
                 Some(selection) => self
@@ -3484,7 +3484,7 @@ impl Session for ClaudeSession {
 
     /// `interruptTurn` with `requestRuntimeRestart` and no current turn: closes the thread's
     /// idle query (its background work ends with the CLI) and clears the wake and roster
-    /// state, as T3 does. The next turn resumes in a new CLI.
+    /// state, as upstream does. The next turn resumes in a new CLI.
     fn stop_background_work(&self, input: InterruptInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             let _serial = self.inner.turn_control.lock().await;
@@ -3513,7 +3513,7 @@ impl Session for ClaudeSession {
     }
 
     /// `ClaudeAdapterV2.applyModelSelection`: effort and settings apply to the live query of
-    /// this thread; a new model waits for the next turn. A failed update is logged, as T3 does.
+    /// this thread; a new model waits for the next turn. A failed update is logged, as upstream does.
     fn apply_model_selection(
         &self,
         thread: ProviderThread,
@@ -3548,7 +3548,7 @@ impl Session for ClaudeSession {
                 if live.policy == next {
                     return Ok(());
                 }
-                // The policy key is part of the query: like T3, a change opens a new query on
+                // The policy key is part of the query: like upstream, a change opens a new query on
                 // the next turn. A plain mode change between asking modes applies live.
                 let live_change = next.permission_mode != "bypassPermissions"
                     && live.policy.permission_mode != "bypassPermissions"
@@ -3739,7 +3739,7 @@ impl Session for ClaudeSession {
     }
 
     /// The SDK's `forkSession` copies the source transcript (up to the fork turn) into a new
-    /// session, as T3 does; the new thread resumes that session on its first turn.
+    /// session, as upstream does; the new thread resumes that session on its first turn.
     fn fork_thread(&self, input: ForkThreadInput) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
         Box::pin(async move {
             self.require_idle("fork")?;
@@ -4076,7 +4076,7 @@ mod tests {
     }
 
     #[test]
-    fn bypass_settings_read_like_t3() {
+    fn bypass_settings_read_like_upstream() {
         let remote = json!({"permissions": {"disableBypassPermissionsMode": "disable", "allow": []}, "disableAutoMode": false});
         let sdk = sdk_bypass_settings(remote.clone());
         assert_eq!(
@@ -4097,8 +4097,8 @@ mod tests {
     }
 
     #[test]
-    fn approval_and_sandbox_policy_are_read_like_t3() {
-        // READ_ONLY_NEVER_POLICY of T3's fixtures: dontAsk, read-only tools, allowed globally.
+    fn approval_and_sandbox_policy_are_read_like_upstream() {
+        // READ_ONLY_NEVER_POLICY of upstream's fixtures: dontAsk, read-only tools, allowed globally.
         let read_only = runtime_policy(json!({
             "runtimeMode": "full-access", "interactionMode": "default", "cwd": null,
             "approvalPolicy": "never",

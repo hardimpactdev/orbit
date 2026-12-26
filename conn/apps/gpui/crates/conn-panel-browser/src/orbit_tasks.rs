@@ -1,6 +1,6 @@
 //! App-level Orbit Tasks client and shared NATS realtime follower (`EVENTS` + `PROFILE_NOTICES`).
 //!
-//! Owned directly by `ConnApp` so Orbit fleet and profile notices stay alive even
+//! Owned directly by `ConnMacApp` so Orbit fleet and profile notices stay alive even
 //! when the Tasks panel is not mounted, and shared with bundled web panels subscribing
 //! to `GET /conn/events` (`conn.events.orbit_tasks`).
 
@@ -67,7 +67,7 @@ impl OrbitTasksRuntime {
         }
     }
 
-    /// Subscribes to app-wide Orbit Gateway NATS events (`FleetChanged`, `ProfileChanged`).
+    /// Subscribes to app-wide Orbit Hub NATS events (`FleetChanged`, `ProfileChanged`).
     #[must_use]
     pub fn subscribe_orbit_events(&self) -> Option<broadcast::Receiver<OrbitRealtimeEvent>> {
         self.follower.as_ref().map(TasksFollower::subscribe_events)

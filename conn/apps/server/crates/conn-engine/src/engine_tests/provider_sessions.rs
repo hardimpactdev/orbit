@@ -340,7 +340,7 @@ async fn antigravity_recovers_in_fresh_native_session_when_start_turn_loses_nati
     assert!(prompts[1].contains("second turn"), "{prompts:?}");
 }
 
-/// T3 `resumeFellBack`: the replacement native thread has no accepted attempts, so Claude
+/// Upstream `resumeFellBack`: the replacement native thread has no accepted attempts, so Claude
 /// opens it fresh instead of resuming a session that was never written.
 #[tokio::test]
 async fn lost_session_recovery_starts_the_replacement_native_thread_fresh() {
@@ -376,7 +376,7 @@ async fn lost_session_recovery_starts_the_replacement_native_thread_fresh() {
     );
 }
 
-/// T3's `forgetProviderThreadLoaded` (#37610): a failed start can leave its native thread
+/// Upstream's `forgetProviderThreadLoaded` (#37610): a failed start can leave its native thread
 /// gone, so the next start in the same live session asks the provider to resume it again.
 #[tokio::test]
 async fn a_failed_start_resumes_the_thread_again_at_the_next_start() {

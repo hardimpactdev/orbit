@@ -1,4 +1,4 @@
-//! `freshContext`: a run that starts a new provider conversation. T3's rules from
+//! `freshContext`: a run that starts a new provider conversation. Upstream's rules from
 //! `Orchestrator.ts` (`isScheduledFreshRun`, `contextBoundaryOrdinal`,
 //! `conversationProviderThread`, `providerThreadPredatesBoundary`).
 //!

@@ -1,7 +1,7 @@
-//! The state link between a macOS VM's Remote Control and the host Technician.
+//! The state link between a macOS VM's Remote Control and the host Orbit Agent.
 //!
 //! Remote Control runs inside each VMPal clone and holds one connection to the host over vsock port [`VSOCK_PORT`].
-//! VMPal forwards that port `to-mac` into a per-Instance Unix socket the Technician listens on
+//! VMPal forwards that port `to-mac` into a per-Instance Unix socket the Orbit Agent listens on
 //! (`--vsock-forward 5780:<socket>:to-mac`). The link carries state only, never video:
 //!
 //! - an open link means the VM runs, a closed one that it stopped;

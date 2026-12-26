@@ -38,7 +38,7 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: wireguard-key-requires-gateway-authority
+  - id: wireguard-key-requires-hub-authority
     batch: enrolled-nodes
     covers: [refused, auth]
     summary: PATCH /api/v1/nodes/app-dev with wireguard_public_key from app-prod without Hub authority returns 403 node_access.required and starts no Operation.

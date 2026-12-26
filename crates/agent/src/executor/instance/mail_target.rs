@@ -1,6 +1,6 @@
 //! Where development mail goes: the switch of an `app-dev` node to the fleet's Mailpit, and the target one Instance gets.
 //!
-//! The Gateway sends the active `mail-dev` holder's SMTP listener. Until it sends one that answers, nothing changes: the
+//! The Hub sends the active `mail-dev` holder's SMTP listener. Until it sends one that answers, nothing changes: the
 //! node keeps its own Mailpit, if it still has one, and every proxy keeps its target. Then, in this order, so mail never
 //! has nowhere to go: the guard ACL opens the new target beside the old one, each container proves it reaches the target
 //! before its proxies move, the target becomes the one later rebinds use, the node's own Mailpit goes, and the guard ACL
@@ -356,11 +356,11 @@ pub(super) enum Choice {
     Nothing,
     /// The node's own, from before the fleet's.
     Own(MailTarget),
-    /// The holder the Gateway named. The Instance must reach it itself before anything points there ([`connect`]).
+    /// The holder the Hub named. The Instance must reach it itself before anything points there ([`connect`]).
     Fleet(MailTarget),
 }
 
-/// Picks the Mailpit for an Instance, given the holder the Gateway `sent`.
+/// Picks the Mailpit for an Instance, given the holder the Hub `sent`.
 ///
 /// A node that has not switched yet uses its own Mailpit, and the switch moves the Instance with the others. After it,
 /// only a present holder counts: with none, a new Instance gets no path to a Mailpit that is gone, and the node is no
@@ -693,7 +693,7 @@ pub(super) mod tests {
     }
 
     /// A container `instance.create` makes from the image on a node that last settled on [`fleet`], given the holder the
-    /// Gateway `sent`: its start and its `mail` phase run what the real ones do.
+    /// Hub `sent`: its start and its `mail` phase run what the real ones do.
     #[derive(Debug)]
     pub struct Created {
         dir: tempfile::TempDir,
@@ -1138,7 +1138,7 @@ pub(super) mod tests {
         node.up = vec![fleet()];
         assert_eq!(choose_with(&files, None, unopened), Ok(Choice::Nothing));
         node.containers.push(Box::new("instance-3", None));
-        // The observer no longer reports the target, so the Gateway converges app-dev once a holder is back.
+        // The observer no longer reports the target, so the Hub converges app-dev once a holder is back.
         assert_eq!((files.settled(), files.current()), (None, Some(fleet())));
         // Until then a skipped container that wakes stays without a path to a Mailpit that is gone.
         node.containers[2].asleep = true;
@@ -1195,7 +1195,7 @@ pub(super) mod tests {
             guest.reload_fails = true;
             assert!(guest.wake(&files).is_err());
             assert_eq!((guest.at, guest.live), (Some(fleet()), Some(own())));
-            // The Gateway no longer sees the node in sync.
+            // The Hub no longer sees the node in sync.
             assert_eq!(files.settled(), None);
             if by_converge {
                 let out = node.switch(fleet(), false);

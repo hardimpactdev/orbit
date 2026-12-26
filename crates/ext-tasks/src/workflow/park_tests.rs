@@ -336,7 +336,7 @@ async fn a_refused_sleep_leaves_the_task_awake_and_unflagged_until_the_next_even
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sleeps(&fake), 3);
 
-    // The next event that leaves the task only waiting, here the Gateway's start, tries again.
+    // The next event that leaves the task only waiting, here the Hub's start, tries again.
     *fake.sleep_refusal.lock().unwrap() = None;
     reconcile(&fake.host()).await.unwrap();
     parked(&fake).await;
@@ -543,10 +543,10 @@ async fn a_merge_round_on_a_base_already_tried_parks_the_task_again(_app: Applic
 }
 
 #[laravel::test(app = app)]
-async fn gateway_start_parks_a_waiting_task_and_leaves_a_parked_one_asleep(_app: Application) {
+async fn hub_start_parks_a_waiting_task_and_leaves_a_parked_one_asleep(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
-    // The Gateway stopped after the publication and before the park.
+    // The Hub stopped after the publication and before the park.
     let fake = fake("awake").await;
     reconcile(&fake.host()).await.unwrap();
     parked(&fake).await;
@@ -563,7 +563,7 @@ async fn gateway_start_parks_a_waiting_task_and_leaves_a_parked_one_asleep(_app:
 async fn a_workflow_saved_before_parking_existed_parks(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
-    // The waiting state as a Gateway from before this change wrote it, with none of the later optional fields.
+    // The waiting state as a Hub from before this change wrote it, with none of the later optional fields.
     let state = json!({
         "work": group.id,
         "step": {"Approved": HEAD},
@@ -715,13 +715,11 @@ async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication
 }
 
 #[laravel::test(app = app)]
-async fn a_task_another_step_holds_at_gateway_start_still_parks_once_it_is_let_go(
-    _app: Application,
-) {
+async fn a_task_another_step_holds_at_hub_start_still_parks_once_it_is_let_go(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
     let fake = fake("awake").await;
-    // A GitHub delivery the Gateway's start catches up on holds the task while the startup pass runs.
+    // A GitHub delivery the Hub's start catches up on holds the task while the startup pass runs.
     fake.busy.lock().unwrap().push(group.id.to_string());
     reconcile(&fake.host()).await.unwrap();
     fake.busy.lock().unwrap().clear();

@@ -300,7 +300,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     .await;
     if let Some(release) = response
         .extensions_mut()
-        .remove::<super::gateway_releases::Admitted>()
+        .remove::<super::hub_releases::Admitted>()
     {
         release.start();
     }

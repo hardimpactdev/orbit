@@ -118,11 +118,11 @@ fn filing_failure(error: FilingError, environment_id: &str) -> ToolError {
     match error {
         FilingError::Unavailable => fail(
             "orchestration_error",
-            "The Orbit Gateway did not answer, so the thread's filing is unchanged. Try again later.",
+            "The Orbit Hub did not answer, so the thread's filing is unchanged. Try again later.",
         ),
         FilingError::Invalid => fail(
             "orchestration_error",
-            "The Orbit Gateway answered with a filing this version cannot read. Read the thread with conn_thread_read to see its filing.",
+            "The Orbit Hub answered with a filing this version cannot read. Read the thread with conn_thread_read to see its filing.",
         ),
         FilingError::Denied => fail(
             "capability_denied",
@@ -531,7 +531,7 @@ pub(super) async fn transfer(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .cloned()
         .unwrap_or_else(|| json!({"type": "latest_stable"}));
     let (id, source) = read_thread(cx, args).await?;
-    // T3 checks the modes of the snapshot it copies; this is the latest read before dispatch.
+    // Upstream checks the modes of the snapshot it copies; this is the latest read before dispatch.
     cx.within_limits(&limits, &source["thread"])?;
     let command_id = new_command_id();
     if action == "merge_back" {

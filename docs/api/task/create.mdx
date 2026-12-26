@@ -14,7 +14,7 @@ curl -s -X POST "$HUB/api/v1/tasks" \
         "brief": "## Problem\n- No health check\n## Expected outcome\n- GET /up returns 200\n## Guardrails\n- Keep the response private",
         "objectives": [
           {"id":"status","position":1,"title":"Return 200","verify_command":"python3 -B -m unittest tests.test_health","directory":"."},
-          {"id":"privacy","position":2,"title":"Hide details","area":"Gateway","verify_note":"Inspect the response for private data."}
+          {"id":"privacy","position":2,"title":"Hide details","area":"Hub","verify_note":"Inspect the response for private data."}
         ] }'
 ```
 

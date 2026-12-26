@@ -61,18 +61,18 @@ final class ConnSpikeUITests: XCTestCase {
         continueAfterFailure = false
     }
 
-    /// Launches signed out against `gateway`, a fake Orbit Gateway that names the seeded server as
+    /// Launches signed out against `hub`, a fake Orbit Hub that names the seeded server as
     /// its primary agent and holds its session. The Hub's held session is the app's only way in.
-    private func launchThroughGateway(_ app: XCUIApplication, _ gateway: String, arguments: [String] = []) {
-        app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = gateway
+    private func launchThroughHub(_ app: XCUIApplication, _ hub: String, arguments: [String] = []) {
+        app.launchEnvironment["CONN_TEST_TASK_HUB"] = hub
         app.launchArguments = ["--reset-session"] + arguments
         app.launch()
     }
 
     func testLayoutPortEndToEndFlow() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
-            throw XCTSkip("Set CONN_TEST_TASK_GATEWAY to a Gateway holding the seeded server's session")
+        guard let hub = env["CONN_TEST_TASK_HUB"], !hub.isEmpty else {
+            throw XCTSkip("Set CONN_TEST_TASK_HUB to a Hub holding the seeded server's session")
         }
         let screensDir = env["CONN_SCREENS_DIR"]
         let themeSuffix = env["CONN_SCREEN_SUFFIX"] ?? ""
@@ -87,8 +87,8 @@ final class ConnSpikeUITests: XCTestCase {
         }
 
         let app = XCUIApplication()
-        // 1. Connect through the Gateway
-        launchThroughGateway(app, gateway)
+        // 1. Connect through the Hub
+        launchThroughHub(app, hub)
 
         // 2. Home (Threads)
         let threadRow = app.staticTexts[expectedThreadTitle].firstMatch
@@ -276,14 +276,14 @@ final class ConnSpikeUITests: XCTestCase {
         let theme = env["CONN_APPEARANCE"] ?? "light"
         let app = XCUIApplication()
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = theme
-        for phase in ["splash", "checking", "setup", "finalizing", "no-gateway", "no-network"] {
-            if let fixture = env["CONN_TEST_TASK_GATEWAY"].flatMap(URL.init(string:)) {
+        for phase in ["splash", "checking", "setup", "finalizing", "no-hub", "no-network"] {
+            if let fixture = env["CONN_TEST_TASK_HUB"].flatMap(URL.init(string:)) {
                 _ = try await URLSession.shared.data(from: fixture.appending(path: "fixture-mode/" + (phase == "no-network" ? "unknown-node" : "normal")))
             }
             app.launchEnvironment["CONN_TEST_LAUNCH_PHASE"] = phase
-            app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = env["CONN_TEST_TASK_GATEWAY"]
+            app.launchEnvironment["CONN_TEST_TASK_HUB"] = env["CONN_TEST_TASK_HUB"]
             // The forced phases draw over an attempt that never connects.
-            app.launchArguments = ["--reset-session", phase == "no-network" ? "--test-orbit" : "--test-unreachable-gateway"]
+            app.launchArguments = ["--reset-session", phase == "no-network" ? "--test-orbit" : "--test-unreachable-hub"]
             app.launch()
             if phase.hasPrefix("no-") {
                 XCTAssertTrue(app.staticTexts["orbit.errorText"].waitForExistence(timeout: 20))
@@ -300,11 +300,11 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testComposerVisualStates() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_PANEL_GATEWAY"] else { throw XCTSkip("Requires an isolated panel fixture") }
+        guard let hub = env["CONN_PANEL_HUB"] else { throw XCTSkip("Requires an isolated panel fixture") }
         let app = XCUIApplication()
         let theme = env["CONN_APPEARANCE"] ?? "light"
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = theme
-        launchThroughGateway(app, gateway)
+        launchThroughHub(app, hub)
         func capture(_ name: String) {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             shot.name = theme + "-" + name
@@ -344,11 +344,11 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testDelegatedResultDisclosure() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_DELEGATE_GATEWAY"] else { throw XCTSkip("Requires a delegated completion fixture") }
+        guard let hub = env["CONN_DELEGATE_HUB"] else { throw XCTSkip("Requires a delegated completion fixture") }
         let app = XCUIApplication()
         let theme = env["CONN_APPEARANCE"] ?? "light"
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = theme
-        launchThroughGateway(app, gateway, arguments: ["-AppleLocale", "en_GB"])
+        launchThroughHub(app, hub, arguments: ["-AppleLocale", "en_GB"])
         let thread = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Conn iOS WireGuard Launch Experience")).firstMatch
         XCTAssertTrue(thread.waitForExistence(timeout: 20))
         thread.tap()
@@ -372,11 +372,11 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testFeedVisualStates() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_FEED_GATEWAY"] else { throw XCTSkip("Requires the feed fixture") }
+        guard let hub = env["CONN_FEED_HUB"] else { throw XCTSkip("Requires the feed fixture") }
         let app = XCUIApplication()
         let theme = env["CONN_APPEARANCE"] ?? "light"
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = theme
-        launchThroughGateway(app, gateway)
+        launchThroughHub(app, hub)
         func capture(_ name: String) {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             shot.name = theme + "-" + name
@@ -421,11 +421,11 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testJumpFromReadingAndHistory() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_READING_GATEWAY"] else { throw XCTSkip("Requires the long reading thread fixture") }
+        guard let hub = env["CONN_READING_HUB"] else { throw XCTSkip("Requires the long reading thread fixture") }
         let app = XCUIApplication()
         let theme = env["CONN_APPEARANCE"] ?? "light"
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = theme
-        launchThroughGateway(app, gateway, arguments: ["-AppleLocale", "en_GB"])
+        launchThroughHub(app, hub, arguments: ["-AppleLocale", "en_GB"])
         let row = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Long reading thread")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 20))
         row.tap()
@@ -486,12 +486,12 @@ final class ConnSpikeUITests: XCTestCase {
     /// Search segment swaps the toolbar for the search field, and Back from a result returns to it.
     func testWorkspaceToolbarSwitcher() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
-            throw XCTSkip("Set CONN_TEST_TASK_GATEWAY to a Gateway holding an isolated, seeded server's session")
+        guard let hub = env["CONN_TEST_TASK_HUB"], !hub.isEmpty else {
+            throw XCTSkip("Set CONN_TEST_TASK_HUB to a Hub holding an isolated, seeded server's session")
         }
         let threadTitle = env["CONN_THREAD_TITLE"] ?? "Inspect main.rs and greeting"
         let app = XCUIApplication()
-        launchThroughGateway(app, gateway)
+        launchThroughHub(app, hub)
 
         let switcher = app.workspaceSwitcher
         XCTAssertTrue(switcher.waitForExistence(timeout: 25))
@@ -546,19 +546,19 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testWorkspaceRecords() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_TEST_TASK_GATEWAY"] else {
-            throw XCTSkip("Requires a Gateway holding an isolated Conn server's session")
+        guard let hub = env["CONN_TEST_TASK_HUB"] else {
+            throw XCTSkip("Requires a Hub holding an isolated Conn server's session")
         }
         let appearance = env["CONN_APPEARANCE"] ?? "light"
         XCUIDevice.shared.appearance = appearance == "dark" ? .dark : .light
         let app = XCUIApplication()
-        // A task-fixture Gateway also serves fixture modes; a plain held-session Gateway may not.
-        let fixture = URL(string: gateway)
+        // A task-fixture Hub also serves fixture modes; a plain held-session Hub may not.
+        let fixture = URL(string: hub)
         if let fixture {
             _ = try? await URLSession.shared.data(from: fixture.appending(path: "fixture-mode/normal"))
         }
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = appearance
-        launchThroughGateway(app, gateway)
+        launchThroughHub(app, hub)
         func capture(_ name: String) {
             let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             attachment.name = "\(appearance)-\(name)"
@@ -687,7 +687,7 @@ final class ConnSpikeUITests: XCTestCase {
             for section in ["Overview", "Objectives", "Agents"] {
                 app.buttons[section].tap()
                 capture("task-" + section)
-                if section == "Objectives", env["CONN_TEST_TASK_GATEWAY"] != nil {
+                if section == "Objectives", env["CONN_TEST_TASK_HUB"] != nil {
                     let objective = app.descendants(matching: .any)
                         .matching(NSPredicate(format: "identifier BEGINSWITH 'task.objective.'")).firstMatch
                     XCTAssertTrue(objective.waitForExistence(timeout: 10))
@@ -733,7 +733,7 @@ final class ConnSpikeUITests: XCTestCase {
                 let item = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'pr.timeline.'")).firstMatch
                 XCTAssertTrue(item.waitForExistence(timeout: 30))
             }
-            if section == "Checks", env["CONN_TEST_TASK_GATEWAY"] != nil {
+            if section == "Checks", env["CONN_TEST_TASK_HUB"] != nil {
                 XCTAssertTrue(app.staticTexts["1m 12s"].waitForExistence(timeout: 8))
                 app.buttons["Filter checks"].tap()
                 capture("pr-detail-checks-filter")
@@ -750,7 +750,7 @@ final class ConnSpikeUITests: XCTestCase {
         capture("code-diff")
         let comment = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Comment on line")).firstMatch
         if env["CONN_TEST_INLINE_FIXTURE"] == "1" {
-            XCTAssertTrue(gateway.hasPrefix("http://127.0.0.1:"))
+            XCTAssertTrue(hub.hasPrefix("http://127.0.0.1:"))
             XCTAssertTrue(app.navigationBars["ios-fixture.txt"].exists)
             XCTAssertTrue(comment.exists)
         }
@@ -811,26 +811,26 @@ final class ConnSpikeUITests: XCTestCase {
 
     }
 
-    func testSavedWorkspaceGatewayFailure() async throws {
+    func testSavedWorkspaceHubFailure() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let saved = env["CONN_TEST_SAVED_SESSION"],
-              let gateway = env["CONN_TEST_TASK_GATEWAY"].flatMap(URL.init(string:)) else {
-            throw XCTSkip("Requires a disposable gateway and saved Orbit session")
+              let hub = env["CONN_TEST_TASK_HUB"].flatMap(URL.init(string:)) else {
+            throw XCTSkip("Requires a disposable hub and saved Orbit session")
         }
         func mode(_ value: String) async throws {
-            let (_, response) = try await URLSession.shared.data(from: gateway.appending(path: "fixture-mode/" + value))
+            let (_, response) = try await URLSession.shared.data(from: hub.appending(path: "fixture-mode/" + value))
             XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         }
         let app = XCUIApplication()
         let theme = env["CONN_APPEARANCE"] ?? "light"
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = theme
-        // The first connection needs the Gateway's held session; discovery then fails.
+        // The first connection needs the Hub's held session; discovery then fails.
         try await mode("normal")
-        launchThroughGateway(app, gateway.absoluteString)
+        launchThroughHub(app, hub.absoluteString)
         let row = app.buttons["inbox.thread.thread-parity-pinned"]
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["Retry discovery"].exists)
-        try await mode("gateway-failure")
+        try await mode("hub-failure")
         app.buttons["workspace.settingsButton"].tap()
         app.buttons.containing(.staticText, identifier: "Environments").firstMatch.tap()
         let retry = app.buttons["Retry discovery"]
@@ -846,15 +846,15 @@ final class ConnSpikeUITests: XCTestCase {
         app.terminate()
         app.launchArguments = []
         app.launchEnvironment["CONN_TEST_SAVED_SESSION"] = saved
-        try await mode("gateway-failure")
+        try await mode("hub-failure")
         app.launch()
-        // The Gateway can't confirm the held session, but the saved Station still answers: the
+        // The Hub can't confirm the held session, but the saved Conn Server still answers: the
         // saved session reconnects on its own bearer over WireGuard, with no alert.
         let newThread = app.buttons["inbox.newThreadButton"]
         let connected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"), object: newThread)
         await fulfillment(of: [connected], timeout: 20)
         let evidence = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        evidence.name = theme + "-saved-gateway-failure"
+        evidence.name = theme + "-saved-hub-failure"
         evidence.lifetime = .keepAlways
         add(evidence)
         XCTAssertFalse(app.alerts["Couldn’t reconnect to Orbit"].exists)
@@ -870,14 +870,14 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testCachedThreadWhileDisconnected() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_TEST_TASK_GATEWAY"],
+        guard let hub = env["CONN_TEST_TASK_HUB"],
               let endpoint = env["CONN_DISCONNECT_FIXTURE_URL"], let url = URL(string: endpoint) else {
-            throw XCTSkip("Requires a Gateway holding a disposable server's session, and its stop endpoint")
+            throw XCTSkip("Requires a Hub holding a disposable server's session, and its stop endpoint")
         }
         let app = XCUIApplication()
         let theme = env["CONN_APPEARANCE"] ?? "light"
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = theme
-        launchThroughGateway(app, gateway)
+        launchThroughHub(app, hub)
         let row = app.buttons["inbox.thread.thread-parity-pinned"]
         XCTAssertTrue(row.waitForExistence(timeout: 20))
         row.tap()
@@ -904,10 +904,10 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testQuestionPanelFlow() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty,
+        guard let hub = env["CONN_TEST_TASK_HUB"], !hub.isEmpty,
               let title = env["CONN_QUESTION_THREAD_TITLE"], !title.isEmpty
         else {
-            throw XCTSkip("Set CONN_TEST_TASK_GATEWAY and CONN_QUESTION_THREAD_TITLE")
+            throw XCTSkip("Set CONN_TEST_TASK_HUB and CONN_QUESTION_THREAD_TITLE")
         }
         let screensDir = env["CONN_SCREENS_DIR"]
         let suffix = env["CONN_SCREEN_SUFFIX"] ?? ""
@@ -918,7 +918,7 @@ final class ConnSpikeUITests: XCTestCase {
         }
 
         let app = XCUIApplication()
-        launchThroughGateway(app, gateway)
+        launchThroughHub(app, hub)
 
         let threadRow = app.staticTexts[title].firstMatch
         XCTAssertTrue(threadRow.waitForExistence(timeout: 15), "The question thread should be listed")
@@ -971,9 +971,9 @@ final class ConnSpikeUITests: XCTestCase {
             throw XCTSkip("Set CONN_FIDELITY_APP and CONN_FIDELITY_DIR")
         }
         let expo = which == "expo"
-        // Expo still pairs by URL; Conn connects only through a Gateway's held session.
-        guard let source = env[expo ? "CONN_EXPO_PAIRING_URL" : "CONN_TEST_TASK_GATEWAY"] else {
-            throw XCTSkip(expo ? "Set CONN_EXPO_PAIRING_URL" : "Set CONN_TEST_TASK_GATEWAY")
+        // Expo still pairs by URL; Conn connects only through a Hub's held session.
+        guard let source = env[expo ? "CONN_EXPO_PAIRING_URL" : "CONN_TEST_TASK_HUB"] else {
+            throw XCTSkip(expo ? "Set CONN_EXPO_PAIRING_URL" : "Set CONN_TEST_TASK_HUB")
         }
         switch env["CONN_APPEARANCE"] {
         case "dark": XCUIDevice.shared.appearance = .dark
@@ -1073,7 +1073,7 @@ final class ConnSpikeUITests: XCTestCase {
             }
         } else {
             app = XCUIApplication()
-            launchThroughGateway(app, source)
+            launchThroughHub(app, source)
         }
 
         let content = row(app, "Plan a greeting in main.rs")
@@ -1185,7 +1185,7 @@ final class ConnSpikeUITests: XCTestCase {
         let screensDir = env["CONN_SCREENS_DIR"]
         let suffix = env["CONN_SCREEN_SUFFIX"] ?? ""
         let app = XCUIApplication()
-        app.launchArguments = ["--reset-session", "--test-unreachable-gateway"]
+        app.launchArguments = ["--reset-session", "--test-unreachable-hub"]
         app.launch()
 
         let error = app.staticTexts["orbit.errorText"]
@@ -1201,12 +1201,12 @@ final class ConnSpikeUITests: XCTestCase {
     /// The workspace bar is one bottom-toolbar row: settings circle, segmented switcher, new-thread
     /// circle, level and not overlapping.
     func testWorkspaceBarRowLayout() throws {
-        guard let gateway = ProcessInfo.processInfo.environment["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
-            throw XCTSkip("Set CONN_TEST_TASK_GATEWAY to a Gateway holding an isolated, seeded server's session")
+        guard let hub = ProcessInfo.processInfo.environment["CONN_TEST_TASK_HUB"], !hub.isEmpty else {
+            throw XCTSkip("Set CONN_TEST_TASK_HUB to a Hub holding an isolated, seeded server's session")
         }
         continueAfterFailure = true
         let app = XCUIApplication()
-        launchThroughGateway(app, gateway)
+        launchThroughHub(app, hub)
 
         let switcher = app.workspaceSwitcher
         XCTAssertTrue(switcher.waitForExistence(timeout: 25))
@@ -1298,7 +1298,7 @@ final class ConnSpikeUITests: XCTestCase {
             return String(decoding: data, as: UTF8.self)
         }
         let app = XCUIApplication()
-        launchThroughGateway(app, fixture.absoluteString)
+        launchThroughHub(app, fixture.absoluteString)
         XCTAssertTrue(app.buttons["inbox.thread.witness-running"].waitForExistence(timeout: 15))
         app.open(try XCTUnwrap(URL(string: "conn://thread/linked/old-linked")))
         let back = app.buttons["Back"]
@@ -1354,13 +1354,13 @@ final class ConnSpikeUITests: XCTestCase {
     }
 
     /// Opens a linked Orbit Instance thread through the shared Rust client's held session
-    /// (`bun apps/ios/scripts/thread-inventory-fixture.mjs <UDID> session-open`). The Gateway first
+    /// (`bun apps/ios/scripts/thread-inventory-fixture.mjs <UDID> session-open`). The Hub first
     /// refuses the session (403 node_access.required), then an operator cancels its hold, then it
     /// answers 409 conn.session_pending once, 202 with a running hold, and 200 with the held bearer.
     /// The linked server accepts only that bearer, so the proof comes from what it served, not from
-    /// cached history. Then a cold saved launch: the Gateway refuses the linked session again and the
+    /// cached history. Then a cold saved launch: the Hub refuses the linked session again and the
     /// app relaunches with its saved sessions. The primary Node still reconnects through its held
-    /// session, but the saved linked bearer opens nothing until the Gateway holds that session again.
+    /// session, but the saved linked bearer opens nothing until the Hub holds that session again.
     func testHeldSessionOpensLinkedThread() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let fixture = env["CONN_INVENTORY_FIXTURE"].flatMap(URL.init(string:)) else {
@@ -1410,7 +1410,7 @@ final class ConnSpikeUITests: XCTestCase {
         }
         let link = try XCTUnwrap(URL(string: "conn://thread/linked/old-linked"))
         let app = XCUIApplication()
-        launchThroughGateway(app, fixture.absoluteString)
+        launchThroughHub(app, fixture.absoluteString)
         XCTAssertTrue(app.buttons["inbox.thread.old-primary"].waitForExistence(timeout: 15))
 
         // Denied: the read is refused, no hold starts and the linked server is never reached.
@@ -1457,29 +1457,29 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(message.waitForExistence(timeout: 15))
         XCTAssertTrue(app.navigationBars["old-linked"].exists)
 
-        // Cold saved launch: the Gateway no longer holds the session; the app keeps its saved
-        // bearers. The saved linked session asks the Gateway first, and its bearer opens nothing.
+        // Cold saved launch: the Hub no longer holds the session; the app keeps its saved
+        // bearers. The saved linked session asks the Hub first, and its bearer opens nothing.
         app.terminate()
         try await step("session-revoke")
         app.launchArguments = []
         app.launch()
-        // The app restores the open linked thread. The Gateway refuses it, so it stays offline.
+        // The app restores the open linked thread. The Hub refuses it, so it stays offline.
         XCTAssertTrue(app.buttons["thread.offline"].waitForExistence(timeout: 15),
-                      "the restored linked thread stays offline while the Gateway refuses it")
+                      "the restored linked thread stays offline while the Hub refuses it")
         XCUIDevice.shared.system.open(link)
         let refused = try await proof("session-restore-refused")
         let revoked = try XCTUnwrap(refused.revoked)
-        XCTAssertTrue(revoked.sessionReads.contains(403), "the relaunched app asked the Gateway")
-        XCTAssertFalse(revoked.sessionReads.contains(200), "the Gateway held nothing while revoked")
+        XCTAssertTrue(revoked.sessionReads.contains(403), "the relaunched app asked the Hub")
+        XCTAssertFalse(revoked.sessionReads.contains(200), "the Hub held nothing while revoked")
         XCTAssertEqual(revoked.heldSockets, 0, "the saved bearer opened no linked socket")
         XCTAssertEqual(revoked.heldRequests, 0, "the saved bearer reached the linked server not at all")
         assertQuiet(refused, "revoked")
 
-        // Held again: the next open connects with the Gateway's session.
+        // Held again: the next open connects with the Hub's session.
         try await step("session-reallow")
         XCUIDevice.shared.system.open(link)
         let reopened = try await proof("session-reopened")
-        XCTAssertEqual(reopened.revoked?.sessionReads.last, 200, "the Gateway held the session again")
+        XCTAssertEqual(reopened.revoked?.sessionReads.last, 200, "the Hub held the session again")
         XCTAssertGreaterThan(reopened.revoked?.heldSockets ?? 0, 0, "the held session opened the linked socket")
         assertQuiet(reopened, "reopened")
     }
@@ -1490,8 +1490,8 @@ final class ConnSpikeUITests: XCTestCase {
             throw XCTSkip("Run thread-inventory-fixture.mjs with the simulator UDID and child-project")
         }
         let app = XCUIApplication()
-        // The fixture's Gateway lists only the primary Node, so its threads are the only rows.
-        launchThroughGateway(app, fixture.absoluteString)
+        // The fixture's Hub lists only the primary Node, so its threads are the only rows.
+        launchThroughHub(app, fixture.absoluteString)
         let parent = app.buttons["inbox.thread.parent"]
         XCTAssertTrue(parent.waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["inbox.thread.child"].exists)
@@ -1565,9 +1565,9 @@ final class ConnSpikeUITests: XCTestCase {
             add(shot)
         }
 
-        // Both environments connect through the Gateway's held sessions: the primary Node as the
+        // Both environments connect through the Hub's held sessions: the primary Node as the
         // primary agent, then the linked Node once discovery finds it.
-        launchThroughGateway(app, fixture.absoluteString)
+        launchThroughHub(app, fixture.absoluteString)
         XCTAssertTrue(app.buttons["inbox.thread.old-linked"].waitForExistence(timeout: 30))
         expectRows(["old-linked", "old-primary"], phase: "Initial complete inventories")
         try await step("saved")
@@ -1636,8 +1636,8 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testGeneralDraftDoesNotCrossPrimarySignOut() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let first = env["CONN_TEST_TASK_GATEWAY"], let second = env["CONN_SECOND_GATEWAY"] else {
-            throw XCTSkip("Requires two Gateways holding two disposable servers' sessions and a single seeded synthetic photo.")
+        guard let first = env["CONN_TEST_TASK_HUB"], let second = env["CONN_SECOND_HUB"] else {
+            throw XCTSkip("Requires two Hubs holding two disposable servers' sessions and a single seeded synthetic photo.")
         }
         let app = XCUIApplication()
         func tap(_ element: XCUIElement) {
@@ -1645,7 +1645,7 @@ final class ConnSpikeUITests: XCTestCase {
             element.tap()
         }
         let add = app.buttons["inbox.newThreadButton"]
-        launchThroughGateway(app, first)
+        launchThroughHub(app, first)
         tap(add)
         let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
         let privateText = "First environment draft"
@@ -1667,9 +1667,9 @@ final class ConnSpikeUITests: XCTestCase {
         tap(app.buttons["workspace.settingsButton"])
         tap(app.buttons.containing(.staticText, identifier: "Environments").firstMatch)
         tap(app.buttons["Disconnect"].firstMatch)
-        // The second primary comes from another Gateway; the signed-out app keeps no draft.
+        // The second primary comes from another Hub; the signed-out app keeps no draft.
         app.terminate()
-        app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = second
+        app.launchEnvironment["CONN_TEST_TASK_HUB"] = second
         app.launchArguments = []
         app.launch()
         tap(add)
@@ -1683,10 +1683,10 @@ final class ConnSpikeUITests: XCTestCase {
 
     func testOfflineLinkedChildKeepsItsPromptAcrossReconnect() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let gateway = env["CONN_TEST_TASK_GATEWAY"],
+        guard let hub = env["CONN_TEST_TASK_HUB"],
               let identity = env["CONN_LINKED_ENVIRONMENT_ID"],
               let fixture = env["CONN_OFFLINE_FIXTURE_URL"] else {
-            throw XCTSkip("Requires a Gateway holding two disposable servers' sessions and an offline fixture controller")
+            throw XCTSkip("Requires a Hub holding two disposable servers' sessions and an offline fixture controller")
         }
         let app = XCUIApplication()
         let screenshots = env["CONN_SCREENS_DIR"]
@@ -1707,9 +1707,9 @@ final class ConnSpikeUITests: XCTestCase {
             saveScreenshot(named: name, dir: screenshots)
         }
 
-        // The Gateway names the primary server as its primary agent and lists the linked one as a
+        // The Hub names the primary server as its primary agent and lists the linked one as a
         // Node, so discovery connects it through its held session.
-        launchThroughGateway(app, gateway)
+        launchThroughHub(app, hub)
         tap(app.buttons["workspace.settingsButton"])
         tap(app.buttons.containing(.staticText, identifier: "Environments").firstMatch)
         XCTAssertTrue(app.staticTexts["Connected"].firstMatch.waitForExistence(timeout: 30))

@@ -39,7 +39,7 @@ pub(crate) fn parse_settings(params: &Value) -> Result<Option<orbit_proto::RoleS
     }
 }
 
-/// Parses optional `params.pki`: the Fleet Root CA and this node's intermediate the Gateway sends a node that serves
+/// Parses optional `params.pki`: the Fleet Root CA and this node's intermediate the Hub sends a node that serves
 /// sites.
 pub(crate) fn parse_pki(params: &Value) -> Result<Option<orbit_proto::pki::NodePki>, String> {
     match params.get("pki") {
@@ -63,7 +63,7 @@ pub(crate) fn resolve_settings(
     Ok(base.with_role_settings(&rs))
 }
 
-/// Parses optional `params.runtimes`: the PHP and Bun minors the Gateway sums for the node's Instances.
+/// Parses optional `params.runtimes`: the PHP and Bun minors the Hub sums for the node's Instances.
 pub(crate) fn parse_runtimes(
     params: &Value,
 ) -> Result<Option<orbit_proto::runtimes::NodeRuntimes>, String> {
@@ -76,13 +76,13 @@ pub(crate) fn parse_runtimes(
 }
 
 /// Parses optional `params.conn_server`: the dynamic Conn Server pin the Hub sends. An earlier Hub names it `station`.
-pub(crate) fn parse_station(
+pub(crate) fn parse_conn_server(
     params: &Value,
-) -> Result<Option<orbit_proto::station::StationPin>, String> {
+) -> Result<Option<orbit_proto::conn_server::ConnServerPin>, String> {
     match params.get("conn_server").or_else(|| params.get("station")) {
         None | Some(Value::Null) => Ok(None),
         Some(val) => {
-            let pin = orbit_proto::station::StationPin::deserialize(val)
+            let pin = orbit_proto::conn_server::ConnServerPin::deserialize(val)
                 .map_err(|e| format!("invalid conn_server: {e}"))?;
             pin.validate()
                 .map_err(|e| format!("invalid conn_server: {e}"))?;
@@ -259,11 +259,11 @@ pub fn seed_role_settings_if_missing(
 
 /// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}, "nats"?: {...},
 /// "mail_target"?: {"address", "port"}}`.
-/// Installs and starts what the role needs. The PKI replaces the node's as the settings do: a node the Gateway sends
+/// Installs and starts what the role needs. The PKI replaces the node's as the settings do: a node the Hub sends
 /// none serves no sites and keeps none. The runtime set replaces the node's when sent.
 ///
 /// `dns` goes through its orbit-dns install ([`roles::dns::apply`]), never the step runner: with no `"dns"` pin (the
-/// Gateway's enrollment sends none) it starts nothing and the role is recorded; the Technician never serves port 53.
+/// Hub's enrollment sends none) it starts nothing and the role is recorded; the Orbit Agent never serves port 53.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     add_with(ctx, params, super::firewall::sync)
 }
@@ -281,7 +281,7 @@ fn add_with(
     let ports = super::firewall::parse_ports(params)?;
     let pki = parse_pki(params)?;
     let runtimes = parse_runtimes(params)?;
-    let station = parse_station(params)?;
+    let conn_server = parse_conn_server(params)?;
     let broker = parse_broker(params)?;
     let mail = parse_mail_target(params)?;
     let provider_clis = parse_provider_clis(params)?;
@@ -293,8 +293,8 @@ fn add_with(
         .with_broker(broker)?
         .with_provider_clis(provider_clis)?
         .effective();
-    let plan_settings = match &station {
-        Some(pin) => s.with_station_pin(pin),
+    let plan_settings = match &conn_server {
+        Some(pin) => s.with_conn_server_pin(pin),
         None => s.clone(),
     };
     let dns_pin = match &params["dns"] {
@@ -326,9 +326,9 @@ fn add_with(
         report
     };
     if role == "app-dev"
-        && let Some(pin) = &station
+        && let Some(pin) = &conn_server
     {
-        s.save_station(&pin.identity)?;
+        s.save_conn_server(&pin.identity)?;
     }
     // A node that still runs its own Mailpit switches only with a converge, which also withdraws that one's Route.
     let mail = match mail {
@@ -339,7 +339,7 @@ fn add_with(
     };
     sync_firewall(&s, ports)?;
     if matches!(role, "app-dev" | "app-prod") {
-        super::providers::Host::live(&s).reclaim_parts(&plan_settings, &s.reload_station());
+        super::providers::Host::live(&s).reclaim_parts(&plan_settings, &s.reload_conn_server());
     }
     let mut out = report(role, "installed", steps);
     if let Some(mail) = mail {
@@ -609,7 +609,7 @@ mod tests {
     }
 
     /// `role.add dns` from a fresh hub enrollment, which carries no `orbit-dns` pin, with a zone saved: nothing starts,
-    /// the zone file stays as it was, and the Technician binds nothing on the zone's address.
+    /// the zone file stays as it was, and the Orbit Agent binds nothing on the zone's address.
     #[test]
     fn role_add_dns_without_a_pin_starts_no_unit_and_binds_nothing() {
         let ctx = crate::executor::tests::ctx();
@@ -841,7 +841,7 @@ mod tests {
         fs::remove_dir_all(&base.state).unwrap();
     }
 
-    /// The Gateway passes the retired ports on for older agents: this one drops them, and still finds its own Mailpit.
+    /// The Hub passes the retired ports on for older agents: this one drops them, and still finds its own Mailpit.
     #[test]
     fn role_settings_persist_without_the_retired_mailpit_ports() {
         let dir = tempfile::tempdir().unwrap();
@@ -898,7 +898,7 @@ mod tests {
         assert_eq!(eff.zfs_arc_max, None);
         assert_eq!(eff.role_settings_digest(), beast_rs.digest());
 
-        // Converging with Gateway's stored Beast settings keeps every value unchanged.
+        // Converging with Hub's stored Beast settings keeps every value unchanged.
         let converged = resolve_settings(&beast, Some(beast_rs.clone())).unwrap();
         assert_eq!(converged.http_port, 8480);
         assert_eq!(converged.https_port, 8444);
@@ -942,7 +942,7 @@ mod tests {
         // Second startup sees role-settings.json already present and does nothing.
         assert!(!seed_role_settings_if_missing(&base, &agent_env, |_| None).unwrap());
 
-        // Once Gateway clears settings to '{}' on converge, a subsequent agent restart must NOT
+        // Once Hub clears settings to '{}' on converge, a subsequent agent restart must NOT
         // re-seed 8480/8443 from the old agent.env.
         resolve_settings(&base, Some(orbit_proto::RoleSettings::default())).unwrap();
         assert_eq!(base.effective().http_port, 80);

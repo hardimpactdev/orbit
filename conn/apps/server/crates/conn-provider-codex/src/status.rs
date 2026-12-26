@@ -1,4 +1,4 @@
-//! Codex's `ServerProvider` entry, probed as the T3 server probes it
+//! Codex's `ServerProvider` entry, probed as the upstream server probes it
 //! (`checkCodexProviderStatus` and `probeCodexAppServerProvider` in
 //! `apps/server/src/provider/CodexProvider.ts`; `CodexDriver.ts` applies the model catalog,
 //! `applyCodexModelCatalog`, and stamps the instance, `withInstanceIdentity`).
@@ -14,7 +14,7 @@
 //!
 //! What the account read returns is the account's status (type, plan, email), never a token;
 //! this module reads no credential file. It reads `$CODEX_HOME/models_cache.json` for its
-//! `fetched_at` stamp only, as T3 does.
+//! `fetched_at` stamp only, as upstream does.
 //!
 //! Not ported, on purpose: the version advisory (a registry lookup), the managed setup mode
 //! and shadow homes, and the watch on `auth.json` that probes again after `codex login`
@@ -180,7 +180,7 @@ fn shared_home(config: &CodexConfig, host: &[(String, String)]) -> String {
 
 // ---- The app-server client ----
 
-/// Why the probe failed, with T3's texts (`effect-codex-app-server` errors).
+/// Why the probe failed, with upstream's texts (`effect-codex-app-server` errors).
 #[derive(Clone, Debug, PartialEq)]
 enum ProbeError {
     /// `CodexAppServerSpawnError`: the binary could not start.
@@ -1205,7 +1205,7 @@ async fn probe_app_server(
     };
     // `Effect.all`: the first failure ends the others.
     let (skills, models, (config, native_usage, rate_limits)) = tokio::try_join!(
-        // In T3's order every time: a failed read ends the others before they send more.
+        // In upstream's order every time: a failed read ends the others before they send more.
         biased;
         async { skills.await.transpose() },
         models,

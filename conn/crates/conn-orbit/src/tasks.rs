@@ -1,7 +1,7 @@
 //! The tasks Orbit tracks, as Conn reads them (Orbit's Conn Tasks read contract v1).
 //!
 //! Port of `packages/client-runtime/src/orbitGateway/tasks.ts` and `tasksWire.ts`. Field names
-//! match the Gateway's snake_case JSON. Orbit owns tasks; Conn Server owns conversations.
+//! match the Hub's snake_case JSON. Orbit owns tasks; Conn Server owns conversations.
 //!
 //! Decoding is forgiving the way Conn's is: a list row off the contract hides that task, not the
 //! page; an unknown subtask or agent literal degrades that item to `Unknown`; an insights number
@@ -152,10 +152,10 @@ pub enum TaskSetup {
     Unknown,
 }
 
-/// Station availability for the task's persisted conversations according to Hub.
+/// Conn Server availability for the task's persisted conversations according to Hub.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TaskStation {
+pub enum TaskConnServer {
     /// Power or setup prevents access.
     Unavailable,
     /// Online Node, ready Instance, and matching Conn environment.
@@ -191,7 +191,7 @@ pub struct HubTaskState {
     pub setup: TaskSetup,
     /// Whether the task's Conn Server is usable. A Hub from before the rename, and a task saved then, say `station`.
     #[serde(default, alias = "station", deserialize_with = "lenient_default")]
-    pub conn_server: TaskStation,
+    pub conn_server: TaskConnServer,
     /// Hub's admitted transitions in Hub order. An empty list grants nothing.
     #[serde(default, deserialize_with = "lenient_actions")]
     pub available_actions: Vec<TaskAction>,
@@ -202,12 +202,12 @@ pub struct HubTaskState {
 }
 
 impl HubTaskState {
-    /// Whether Hub confirmed the task's Instance is awake, setup is ready, and Station is usable.
+    /// Whether Hub confirmed the task's Instance is awake, setup is ready, and Conn Server is usable.
     #[must_use]
-    pub fn is_station_ready(&self) -> bool {
+    pub fn is_conn_server_ready(&self) -> bool {
         self.power == TaskPower::Awake
             && self.setup == TaskSetup::Ready
-            && self.conn_server == TaskStation::Usable
+            && self.conn_server == TaskConnServer::Usable
     }
 }
 
@@ -566,7 +566,7 @@ pub struct TaskDetail {
 /// `interactive` of a task view: what Hub vouches for on an interactive task.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TaskInteractive {
-    /// The task Instance's private route. Present only when Hub found the caller has Gateway
+    /// The task Instance's private route. Present only when Hub found the caller has Hub
     /// access and the route is live on the task's own restricted Instance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<TaskPreview>,
@@ -1227,7 +1227,7 @@ pub struct TaskInsights {
     pub projects: Vec<ProjectTaskInsights>,
 }
 
-/// Factory insights returned by Omega for one Project.
+/// Conn Server insights returned by Omega for one Project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectTaskInsights {
     pub project_id: i64,
@@ -1410,7 +1410,7 @@ pub fn decode_task_created(json: &Value) -> Option<TaskSummary> {
         .map(|summary| finalize_summary(summary, &normalised))
 }
 
-/// The Gateway's error envelope, loosely: only the code and message matter.
+/// The Hub's error envelope, loosely: only the code and message matter.
 pub fn decode_error_envelope(json: &Value) -> Option<(String, String)> {
     let error = json.get("error")?;
     Some((
@@ -1503,7 +1503,7 @@ pub fn decode_task_insights(json: &Value) -> Option<TaskInsights> {
     })
 }
 
-/// A string the way the Gateway stores it: trimmed, and `None` when nothing is left.
+/// A string the way the Hub stores it: trimmed, and `None` when nothing is left.
 fn optional_text(value: Option<&Value>) -> Option<String> {
     let trimmed = value?.as_str()?.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -1695,7 +1695,7 @@ impl TaskSummary {
             {
                 return TaskEnvironment::Disposed;
             }
-            if hub.is_station_ready()
+            if hub.is_conn_server_ready()
                 && let Some(workspace) = &self.workspace
                 && workspace.status == "active"
                 && let Some(environment_id) = trimmed_env_id(workspace)
@@ -2328,7 +2328,7 @@ mod tests {
             Some(HubTaskState {
                 power: TaskPower::Unknown,
                 setup: TaskSetup::Unknown,
-                conn_server: TaskStation::Unknown,
+                conn_server: TaskConnServer::Unknown,
                 available_actions: vec![TaskAction::MoveToTodo, TaskAction::Cancel],
                 review_approval_id: None,
             })
@@ -2382,7 +2382,7 @@ mod tests {
             Some(HubTaskState {
                 power: TaskPower::Unknown,
                 setup: TaskSetup::Unknown,
-                conn_server: TaskStation::Unknown,
+                conn_server: TaskConnServer::Unknown,
                 available_actions: vec![TaskAction::Start, TaskAction::Cancel],
                 review_approval_id: None,
             })

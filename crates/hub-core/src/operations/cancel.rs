@@ -119,13 +119,13 @@ pub async fn wait<T>(future: impl Future<Output = Result<T, JobError>>) -> Resul
     }
 }
 
-/// Outcome of sending an order with cancellation coordination, distinguishing a Technician-proven
+/// Outcome of sending an order with cancellation coordination, distinguishing an Orbit Agent-proven
 /// pre-start fence (`CancelOrderReply::Fenced`) from a delivered receipt.
 #[derive(Debug, Clone)]
 pub enum OrderReceiptOutcome {
-    /// The Technician executed or recalled the order and returned this authoritative receipt.
+    /// The Orbit Agent executed or recalled the order and returned this authoritative receipt.
     Receipt(ActionResult),
-    /// Cancellation was requested before the order started and the Technician replied
+    /// Cancellation was requested before the order started and the Orbit Agent replied
     /// `CancelOrderReply::Fenced`, proving no worker was created and journaling a permanent fence
     /// against future delivery.
     FencedPreStart,

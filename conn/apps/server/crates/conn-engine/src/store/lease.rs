@@ -6,7 +6,7 @@ use super::{Store, StoreResult, err, stored_high};
 
 /// An engine's lease on the store: the `engine_epoch` it took at open, and the flag its drop
 /// raises. Every write checks both in its own transaction, so a dropped or replaced engine
-/// never writes again (T3 scopes its workers to the runtime that owns the database).
+/// never writes again (upstream scopes its workers to the runtime that owns the database).
 #[derive(Clone)]
 pub(crate) struct Owner {
     epoch: i64,

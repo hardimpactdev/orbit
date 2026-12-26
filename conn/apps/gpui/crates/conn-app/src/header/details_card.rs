@@ -30,7 +30,7 @@ use gpui_kit::{
 };
 
 use crate::a11y::ConnA11yExt as _;
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::icons;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::panels::header::dropdown_glass_shadow;
@@ -400,7 +400,7 @@ fn menu_row(
 #[must_use]
 pub(crate) fn render_thread_details_card(
     props: &DetailsCardProps<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> AnyElement {
     let tokens = props.tokens;
     let thread = props.thread;
@@ -559,7 +559,7 @@ pub(crate) fn render_thread_details_card(
 
 fn render_workspace_section(
     props: &DetailsCardProps<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let tokens = props.tokens;
     let thread = props.thread;
@@ -777,7 +777,7 @@ fn render_workspace_section(
 
 fn render_version_control_section(
     props: &DetailsCardProps<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
     let tokens = props.tokens;
     let thread = props.thread;
@@ -1066,7 +1066,7 @@ fn status_dot_color(status: ScheduledTaskRunStatus, tokens: &Tokens) -> Hsla {
 fn render_automations_section(
     props: &DetailsCardProps<'_>,
     tasks: &[&ScheduledTask],
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> AnyElement {
     let tokens = props.tokens;
     let muted = hsla(tokens.muted_foreground);
@@ -1403,7 +1403,7 @@ fn lineage_row(
     icon: AnyElement,
     trailing: Option<String>,
     props: &DetailsCardProps<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let tokens = props.tokens;
     let highlight = hsla(tokens.shell_highlight);
@@ -1469,7 +1469,7 @@ fn agent_row(
     ax_id: String,
     agent: &AgentRow,
     props: &DetailsCardProps<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> AnyElement {
     let tokens = props.tokens;
     let muted = hsla(tokens.muted_foreground);
@@ -1533,7 +1533,7 @@ fn agent_row(
 fn render_lineage_section(
     props: &DetailsCardProps<'_>,
     lineage: &Lineage<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let tokens = props.tokens;
     let muted = hsla(tokens.muted_foreground);

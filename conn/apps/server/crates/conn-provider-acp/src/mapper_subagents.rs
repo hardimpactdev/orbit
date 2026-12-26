@@ -1,11 +1,11 @@
 //! Native subagents of the root turn (`emitSubagent`, `emitSubagentAssistant`,
 //! `projectSubagentNotification`, `projectSubagentTool`, `finishSubagentFromNotice` and the
-//! child-session branch of `handleSessionUpdate` in T3's `adapter.ts`).
+//! child-session branch of `handleSessionUpdate` in upstream's `adapter.ts`).
 //!
 //! A spawn tool becomes a subagent row in the parent thread and a child app thread with the
 //! prompt; once the child's ACP session id is known, the child's assistant text and tools
 //! show in the child thread. Bounds: subagents and their state live in the turn and go with
-//! it; held child notifications are capped per child session ([`HELD_PER_SESSION`]; T3 keeps
+//! it; held child notifications are capped per child session ([`HELD_PER_SESSION`]; upstream keeps
 //! all).
 
 use std::collections::{HashMap, HashSet};
@@ -641,7 +641,7 @@ impl<E: Env> Mapper<E> {
     }
 
     /// `emitSubagentAssistant`. `replace` sets the text; otherwise it is appended. A message's
-    /// first text goes out at once; later appends wait for the next subagent flush (T3 #29422,
+    /// first text goes out at once; later appends wait for the next subagent flush (upstream #29422,
     /// `ACP_SUBAGENT_TEXT_FLUSH_INTERVAL`), each message once per flush.
     fn emit_subagent_assistant(
         &mut self,
@@ -741,7 +741,7 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    /// The delayed subagent flush (the session's 400 ms timer, or T3's test clock advancing):
+    /// The delayed subagent flush (the session's 400 ms timer, or upstream's test clock advancing):
     /// every subagent's waiting messages.
     pub(crate) fn flush_subagent_text(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
@@ -1100,7 +1100,7 @@ impl<E: Env> Mapper<E> {
     }
 
     /// Terminalize any carryover subagents that outlived their turn (e.g. on agent exit or
-    /// settled-turn Stop, T3 #49409) instead of silently dropping `self.carryover`.
+    /// settled-turn Stop, upstream #49409) instead of silently dropping `self.carryover`.
     pub(super) fn terminalize_carryover_subagents(&mut self, status: &str, out: &mut Vec<Out>) {
         let Some(owner) = self.carryover.take() else {
             return;

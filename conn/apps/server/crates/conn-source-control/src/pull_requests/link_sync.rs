@@ -1,16 +1,16 @@
-//! What the server's pull request sweeps decide, as T3 decides it. No I/O here: the server
+//! What the server's pull request sweeps decide, as upstream decides it. No I/O here: the server
 //! (`conn-server/src/methods/pull_requests/links.rs`) reads GitHub and dispatches the commands.
 //!
-//! - [`LinkSync`]: T3's `PullRequestSyncReactor` (`orchestration-v2/PullRequestSyncReactor.ts`).
+//! - [`LinkSync`]: upstream's `PullRequestSyncReactor` (`orchestration-v2/PullRequestSyncReactor.ts`).
 //!   Each linked pull request is read on its cadence and its link gets the snapshot (title,
 //!   state, checks, review state) and stack the host gave, through
 //!   `thread.pull-request-link.sync`. New stack layers are linked with `source: "stack"`.
-//! - [`BranchSync`] and [`plan_branch`]: T3's `ThreadPullRequestService`. A thread's branch is
+//! - [`BranchSync`] and [`plan_branch`]: upstream's `ThreadPullRequestService`. A thread's branch is
 //!   looked up on GitHub and the thread gets `thread.pull-request.sync` with its pull request.
 //!
-//! Not here (README, "Pull request link sync"): T3's sibling stack retries across groups, its
+//! Not here (README, "Pull request link sync"): upstream's sibling stack retries across groups, its
 //! per-host pauses until a rate limit's reset time (GitHub's answer here carries no reset
-//! time, so a limited read backs off as T3 does without one), the replacement of an older
+//! time, so a limited read backs off as upstream does without one), the replacement of an older
 //! single `linkedPullRequest`, and the start-up backfill of settled threads.
 
 use crate::registry::{
@@ -21,7 +21,7 @@ use conn_support::time::millis_from_iso;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// T3 sweeps every minute (`Schedule.spaced("1 minute")`), links and branches alike.
+/// Upstream sweeps every minute (`Schedule.spaced("1 minute")`), links and branches alike.
 pub const SWEEP_MS: u64 = 60_000;
 const SLOW_SYNC_INTERVAL_MS: f64 = 15.0 * 60_000.0;
 /// `QUIET_AFTER_MS`: an open pull request nobody updated for this long is read less often.
@@ -31,7 +31,7 @@ const QUIET_SYNC_INTERVAL_MS: f64 = 5.0 * 60_000.0;
 const CLOSED_FINAL_AFTER_MS: f64 = 24.0 * 60.0 * 60_000.0;
 /// `FAILED_READ_BACKOFF_MS`: a failed read waits a sweep, then twice as long each time.
 const FAILED_READ_BACKOFF_MS: f64 = 60_000.0;
-/// Requested pull requests waiting for the next sweep. T3's set has no bound; past this, a
+/// Requested pull requests waiting for the next sweep. Upstream's set has no bound; past this, a
 /// request waits for the periodic sweep.
 const MAX_PENDING: usize = 1024;
 
@@ -314,7 +314,7 @@ pub enum StackRead {
     Limited,
 }
 
-/// T3's `PullRequestSyncReactor` state. Every map is pruned to the current links on every
+/// Upstream's `PullRequestSyncReactor` state. Every map is pruned to the current links on every
 /// sweep; pending requests are bounded by [`MAX_PENDING`].
 #[derive(Debug, Default)]
 pub struct LinkSync {
@@ -751,7 +751,7 @@ impl BranchGroup {
     }
 }
 
-/// T3's `noPullRequestRechecks` and the group selection of `synchronize`. Pruned to the
+/// Upstream's `noPullRequestRechecks` and the group selection of `synchronize`. Pruned to the
 /// current branches on every sweep.
 #[derive(Debug, Default)]
 pub struct BranchSync {
@@ -785,7 +785,7 @@ impl BranchSync {
 
     /// `finishBackfill`: the group's lookup answered. `failed` threads lose one attempt;
     /// threads in `writing` stay until their write lands ([`Self::written`]) or fails
-    /// ([`Self::fail`]), as T3 deletes a thread's entry only after its dispatch.
+    /// ([`Self::fail`]), as upstream deletes a thread's entry only after its dispatch.
     pub fn finish(&mut self, group: &BranchGroup, failed: &[String], writing: &[&str]) {
         for t in &group.threads {
             let id = text(t, "id");
@@ -1096,7 +1096,7 @@ pub fn detected_reference(project: &BranchProject<'_>, detected: Option<&Value>)
 }
 
 /// Whether a found pull request closed before some thread of the group was made; then only a
-/// pull request T3 checked out onto the branch stays with those threads (`dropsHistorical`).
+/// pull request upstream checked out onto the branch stays with those threads (`dropsHistorical`).
 pub fn needs_checkout_check(
     group: &BranchGroup,
     project: &BranchProject<'_>,
@@ -1113,7 +1113,7 @@ pub fn needs_checkout_check(
 }
 
 /// The pull request a thread would save before its saved one is checked: the found one, or
-/// none when it closed before the thread was made and T3 did not check it out.
+/// none when it closed before the thread was made and upstream did not check it out.
 fn candidate_for(
     group: &BranchGroup,
     project: &BranchProject<'_>,
@@ -1164,7 +1164,7 @@ pub fn previous_to_check(
 #[derive(Debug, Default)]
 pub struct BranchPlan {
     pub commands: Vec<Value>,
-    /// Threads whose saved pull request could not be read: T3 leaves them as they are and
+    /// Threads whose saved pull request could not be read: upstream leaves them as they are and
     /// tries again later (`failBackfill`).
     pub failed: Vec<String>,
 }
@@ -1345,7 +1345,7 @@ mod tests {
         assert_eq!(branch_pull_request(&nodes[..1], &main, Some("main")), None);
     }
 
-    /// Codex finding 3 (T3 `matchesBranchHeadContext`): a pull request from a deleted fork
+    /// Codex finding 3 (upstream `matchesBranchHeadContext`): a pull request from a deleted fork
     /// (`headRepository: null`) with the same head name is not the branch's own.
     #[test]
     fn a_deleted_forks_pull_request_does_not_match_a_branch() {

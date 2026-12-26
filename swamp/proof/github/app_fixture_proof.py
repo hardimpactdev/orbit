@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Proof of the GitHub App family on a fan-out clone, against recorded GitHub answers.
 
-Runs inside a clone's inner `gateway` container, next to the Gateway, with the standard library only. It serves
-recorded GitHub REST answers on 127.0.0.1:18787 and drives the Gateway's HTTP API through register, callback, show,
-sync, the signed webhook and its Actions observation hint, destroy and adopt. The Gateway must run with ORBIT_GITHUB_API_URL=http://127.0.0.1:18787
-(the clone is disposable; never point a real Gateway at this). No request reaches github.com.
+Runs inside a clone's inner `gateway` container, next to the Hub, with the standard library only. It serves
+recorded GitHub REST answers on 127.0.0.1:18787 and drives the Hub's HTTP API through register, callback, show,
+sync, the signed webhook and its Actions observation hint, destroy and adopt. The Hub must run with ORBIT_GITHUB_API_URL=http://127.0.0.1:18787
+(the clone is disposable; never point a real Hub at this). No request reaches github.com.
 
     python3 app_fixture_proof.py --key test_app_key.pem [--api http://10.232.2.11:8080] [--env /etc/orbit/hub.env]
     python3 app_fixture_proof.py --key test_app_key.pem --serve
@@ -12,10 +12,10 @@ sync, the signed webhook and its Actions observation hint, destroy and adopt. Th
 `--serve` only serves the recorded answers until stopped. The runner's `github_app_fixture` step uses it to adopt the
 synthetic App, so a proof case can send signed webhook deliveries.
 
-The key is the throwaway test key committed under crates/hub-test-support/fixtures/. The Gateway must recognize its own
+The key is the throwaway test key committed under crates/hub-test-support/fixtures/. The Hub must recognize its own
 serving address. Before running, assign an unused local address in the clone's WireGuard CIDR, for example
 `ip address add 10.232.2.99/32 dev lo`. Pass `--peer-address` if it differs from 10.232.2.99. The proof first calls
-from this address as an unknown peer, then enrolls it without a Gateway grant. Exit 0 when every step passes.
+from this address as an unknown peer, then enrolls it without a Hub grant. Exit 0 when every step passes.
 """
 
 import argparse
@@ -119,7 +119,7 @@ def fixture_handler(pem: str):
     return Handler
 
 
-class Gateway:
+class Hub:
     def __init__(self, base: str, source: str | None = None):
         self.base = urllib.parse.urlsplit(base.rstrip("/"))
         self.source = (source, 0) if source else None
@@ -146,7 +146,7 @@ class Gateway:
         return status, parsed, text, hdrs
 
 
-def prove_peer_refusals(gw: Gateway, peer: Gateway, address: str) -> None:
+def prove_peer_refusals(gw: Hub, peer: Hub, address: str) -> None:
     status, body, _, _ = peer.call("GET", "github/app")
     code = (body or {}).get("error", {}).get("code")
     unknown = status == 403 and code == "peer.identity_unknown"
@@ -156,7 +156,7 @@ def prove_peer_refusals(gw: Gateway, peer: Gateway, address: str) -> None:
     name = "proof-github-app-peer"
     status, body, _, _ = gw.call("POST", "nodes", {"name": name, "agent": False, "wireguard_ip": address})
     code = (body or {}).get("error", {}).get("code")
-    check("enroll a peer without a Gateway grant", status == 201, f"POST nodes returned {status} {code}")
+    check("enroll a peer without a Hub grant", status == 201, f"POST nodes returned {status} {code}")
     if status != 201:
         return
     try:
@@ -214,7 +214,7 @@ def head_read(sha: str, timeout: float = 15.0) -> bool:
     return sha in HEAD_READS
 
 
-def prove_actions_hint(peer: Gateway, gw: Gateway) -> None:
+def prove_actions_hint(peer: Hub, gw: Hub) -> None:
     """A handled signed check_run or push hints Actions observation to read its head; the reply stays as before."""
     st, before, _, _ = gw.call("GET", "github/app")
     head = "c" * 40
@@ -272,8 +272,8 @@ def main() -> int:
     if args.serve:
         ThreadingHTTPServer(("127.0.0.1", FIXTURE_PORT), fixture_handler(pem)).serve_forever()
         return 0
-    gw = Gateway(args.api)
-    peer = Gateway(args.api, source=args.peer_address)
+    gw = Hub(args.api)
+    peer = Hub(args.api, source=args.peer_address)
     db_path = env_value(args.env, "ORBIT_DB")
     api_url = env_value(args.env, "ORBIT_GITHUB_API_URL")
     fixture_url = f"http://127.0.0.1:{FIXTURE_PORT}"
@@ -375,10 +375,10 @@ def main() -> int:
     st, body, _, _ = gw.call("POST", "github/app/sync")
     check("sync after adopt", st == 200 and len(body["data"]["installations"]) == 2)
 
-    # Nothing secret in the Gateway's log.
+    # Nothing secret in the Hub's log.
     log = subprocess.run(["journalctl", "-u", args.unit, "--since", since, "--no-pager", "-o", "cat"],
                          capture_output=True, text=True).stdout
-    check("the Gateway log holds no key, secret or code", secrets_absent(log, pem) and "fixture-code" not in log)
+    check("the Hub log holds no key, secret or code", secrets_absent(log, pem) and "fixture-code" not in log)
 
     gw.call("DELETE", "github/app")
     server.shutdown()

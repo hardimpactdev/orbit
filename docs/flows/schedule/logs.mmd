@@ -41,6 +41,6 @@ sequenceDiagram
       GW-->>C: 200 OK<br/>id · name · lines · output · truncated
     else agent error or timeout
       A--xGW: Error reply or timeout
-      GW--xC: 502 Bad Hub<br/>agent schedule.* code or schedule.logs_failed
+      GW--xC: 502 Bad Gateway<br/>agent schedule.* code or schedule.logs_failed
     end
   end

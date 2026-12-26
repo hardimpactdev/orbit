@@ -104,12 +104,12 @@ elif [[ ${mode[0]-} == --model && -z $state_file && -z $cache_dir && $# == 4 ]];
   for file in "$1" "$4"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
   done
-  /usr/bin/install -m 700 -- "$1" "$input/station"
+  /usr/bin/install -m 700 -- "$1" "$input/conn-server"
   /usr/bin/install -m 600 -- "$4" "$input/pinned.tar.gz"
-  args=(./station "$2" "$3" pinned.tar.gz)
+  args=(./conn-server "$2" "$3" pinned.tar.gz)
 elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -n $state_file && $# == 1 ]]; then
   [[ -f $state_file && ! -L $state_file ]] || { echo "Expected a regular state file" >&2; exit 2; }
-  [[ -f $1 && ! -L $1 ]] || { echo "Expected a regular Station binary" >&2; exit 2; }
+  [[ -f $1 && ! -L $1 ]] || { echo "Expected a regular Conn Server binary" >&2; exit 2; }
   if [[ -n $cache_dir ]]; then
     [[ -d $cache_dir && ! -L $cache_dir ]] || { echo "Expected a real cache directory" >&2; exit 2; }
   fi
@@ -118,18 +118,18 @@ elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -n $state_file &
       "$server/tools/upkeep/codex-proof.mjs" --read-state "$state_file"
   )
   IFS=$'\t' read -r ctrl_ver ctrl_sha ctrl_url cand_ver cand_sha cand_url <<< "$state_line"
-  /usr/bin/install -m 700 -- "$1" "$input/station"
+  /usr/bin/install -m 700 -- "$1" "$input/conn-server"
   stage_release control "$ctrl_ver" "$ctrl_sha" "$ctrl_url"
   stage_release candidate "$cand_ver" "$cand_sha" "$cand_url"
-  args=(./station "$ctrl_ver" "$ctrl_sha" control.tar.gz "$cand_ver" "$cand_sha" candidate.tar.gz)
+  args=(./conn-server "$ctrl_ver" "$ctrl_sha" control.tar.gz "$cand_ver" "$cand_sha" candidate.tar.gz)
 elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -z $state_file && -z $cache_dir && $# == 7 ]]; then
   for file in "$1" "$4" "$7"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
   done
-  /usr/bin/install -m 700 -- "$1" "$input/station"
+  /usr/bin/install -m 700 -- "$1" "$input/conn-server"
   /usr/bin/install -m 600 -- "$4" "$input/control.tar.gz"
   /usr/bin/install -m 600 -- "$7" "$input/candidate.tar.gz"
-  args=(./station "$2" "$3" control.tar.gz "$5" "$6" candidate.tar.gz)
+  args=(./conn-server "$2" "$3" control.tar.gz "$5" "$6" candidate.tar.gz)
 else
   echo "See tools/upkeep/codex-proof.sh --help" >&2
   exit 2

@@ -1,34 +1,34 @@
-//! [`HostSession`]: Commander's launch of the persistent CEF host (`conn-cef-host`), with no CEF
+//! [`HostSession`]: Conn's launch of the persistent CEF host (`conn-cef-host`), with no CEF
 //! in this process.
 //!
-//! - **Which host** ([`HostCommand::for_commander`]). The Commander executable's channel decides
+//! - **Which host** ([`HostCommand::for_conn_mac`]). The Conn executable's channel decides
 //!   ([`crate::AppChannel::for_exe`]); a bundle whose official markers do not verify stops the
-//!   launch. An official Commander launches only its verified nested `Conn CEF Host.app`
+//!   launch. An official Conn launches only its verified nested `Conn CEF Host.app`
 //!   ([`crate::verify_official_cef_host`]) with the archive digest both bundles pin and the
 //!   `release` channel, and accepts only that host's Developer ID signature with the verified
-//!   code directory hash. A development Commander launches `CONN_CEF_HOST_BIN` (an absolute path
+//!   code directory hash. A development Conn launches `CONN_CEF_HOST_BIN` (an absolute path
 //!   to an executable), else the nested host beside it, else a sibling `conn-cef-host`, with
 //!   [`crate::PINNED_CEF_ARCHIVE_SHA256`] and the `dev` channel.
-//! - **Staging** ([`HostOptions::stage_dir`]). An official Commander, and a development Commander
+//! - **Staging** ([`HostOptions::stage_dir`]). An official Conn, and a development Conn
 //!   bundle (`Conn Dev.app`, whose host holds only `Info.plist` and `conn-cef-host`), stage
 //!   their `Conn CEF Host.app` outside their own bundle and run it from there
-//!   ([`crate::host_staging`]), so the host keeps spawning Chromium processes after Commander's
+//!   ([`crate::host_staging`]), so the host keeps spawning Chromium processes after Conn's
 //!   bundle is replaced. An unbundled development host runs where it is.
 //! - **Spawn** ([`crate::spawn`]). The host is `posix_spawn`ed detached: its own session,
-//!   responsibility disclaimed, Commander's environment, only `stdin` (`/dev/null`), the
+//!   responsibility disclaimed, Conn's environment, only `stdin` (`/dev/null`), the
 //!   `stdout`/`stderr` pipes and, when staged, the shared `staging.lock` descriptor
 //!   (`--staging-lock-fd`) the host keeps until it exits. A cancel is checked again after
 //!   staging, right before the spawn.
-//! - **Socket.** A Commander's socket directory is stable and shared by every Commander of the
-//!   same channel and profile ([`crate::host_runtime::commander_socket_dir`]), so a host outlives
-//!   the Commander that launched it and the next one attaches to it. The launcher never unlinks
+//! - **Socket.** A Conn's socket directory is stable and shared by every Conn of the
+//!   same channel and profile ([`crate::host_runtime::conn_mac_socket_dir`]), so a host outlives
+//!   the Conn that launched it and the next one attaches to it. The launcher never unlinks
 //!   `host.sock` or removes the directory: the host's own bind clears a stale socket under its
 //!   lock.
-//! - **Connect or start** ([`HostSession::connect_or_start`], see [`attach`]). Commander first
-//!   probes the socket and attaches to a host that proves it is Commander's host
+//! - **Connect or start** ([`HostSession::connect_or_start`], see [`attach`]). Conn first
+//!   probes the socket and attaches to a host that proves it is Conn's host
 //!   ([`HostCommand::attach_requirement`]) and sends the same `HELLO`; it replaces one that is
 //!   its own but another build (a mismatch reboot), refuses anything else, and only then
-//!   launches one, which must prove exactly the build it launched ([`HostCommand::requirement`]). Contention with another Commander doing the same
+//!   launches one, which must prove exactly the build it launched ([`HostCommand::requirement`]). Contention with another Conn doing the same
 //!   (a lock held, a staged copy in use, a host that lost the lock race and exited
 //!   [`crate::host_process::EXIT_ALREADY_RUNNING`]) is waited out within a bounded budget.
 //! - **Start** ([`HostSession::start`]). The host's stdout is read line by line. A
@@ -49,7 +49,7 @@
 //!   session only detaches: the connection closes without the sender's lock
 //!   ([`HostProxy::disconnect`]), nothing is sent and nothing killed, and a launched child is
 //!   handed to a reaper thread ([`SpawnedChild::reap_eventually`]). The host keeps its pages for
-//!   its disconnect grace, for the next Commander.
+//!   its disconnect grace, for the next Conn.
 
 use crate::host_staging::{self, StageCheck, StagedHost};
 use crate::ipc::{self, PeerRequirement, PeerRole};
@@ -104,12 +104,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The `Conn CEF Host.app` a launch stages before it runs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StageSource {
-    /// Commander's verified official host, and what its staged copy must match.
+    /// Conn's verified official host, and what its staged copy must match.
     Release {
         bundle: PathBuf,
         pins: Box<CefHostPins>,
     },
-    /// A development Commander bundle's host (`Info.plist` and `conn-cef-host`).
+    /// A development Conn bundle's host (`Info.plist` and `conn-cef-host`).
     Dev { bundle: PathBuf },
 }
 
@@ -131,7 +131,7 @@ pub struct HostCommand {
 
 /// What a host that already serves the socket must prove before its `HELLO` decides whether it
 /// is kept: for Release the launch requirement without its code directory hash pin (any build of
-/// Commander's Developer ID host; every build stamps its own commit into the host bundle, so a
+/// Conn's Developer ID host; every build stamps its own commit into the host bundle, so a
 /// pin would replace the host on every update), otherwise the launch requirement itself.
 fn attach_requirement_for(requirement: &PeerRequirement, channel: AppChannel) -> PeerRequirement {
     match channel {
@@ -141,31 +141,29 @@ fn attach_requirement_for(requirement: &PeerRequirement, channel: AppChannel) ->
 }
 
 impl HostCommand {
-    /// The host the Commander executable at `commander_exe` launches (see the module docs).
+    /// The host the Conn executable at `conn_mac_exe` launches (see the module docs).
     ///
     /// # Errors
     ///
     /// [`WebError::Integrity`] when the bundle's official markers or its nested host do not
     /// verify, [`WebError::InvalidArgument`] for an unusable `CONN_CEF_HOST_BIN`, and
-    /// [`WebError::NotInstalled`] when a development Commander finds no host.
-    pub fn for_commander(commander_exe: &Path) -> Result<Self, WebError> {
-        match AppChannel::for_exe(commander_exe)? {
+    /// [`WebError::NotInstalled`] when a development Conn finds no host.
+    pub fn for_conn_mac(conn_mac_exe: &Path) -> Result<Self, WebError> {
+        match AppChannel::for_exe(conn_mac_exe)? {
             AppChannel::Release => {
                 let (host, pins) =
-                    verify_official_cef_host_pins(commander_exe)?.ok_or_else(|| {
-                        WebError::Integrity(
-                            "the official Commander has no verified CEF host".into(),
-                        )
+                    verify_official_cef_host_pins(conn_mac_exe)?.ok_or_else(|| {
+                        WebError::Integrity("the official Conn has no verified CEF host".into())
                     })?;
                 Ok(Self {
                     exe: host.host_exe,
                     hello: Hello::new(host.archive_sha256, AppChannel::Release.hello_channel()),
-                    // The child this Commander spawns must be exactly its verified host build.
+                    // The child this Conn spawns must be exactly its verified host build.
                     requirement: PeerRequirement::developer_id_pinned(
                         PeerRole::CefHost.signing_identifier(),
                         &host.host_cdhash,
                     ),
-                    // A host already running may be any build of Commander's Developer ID
+                    // A host already running may be any build of Conn's Developer ID
                     // host: its frozen `HELLO` decides whether it is kept or replaced.
                     attach_requirement: PeerRequirement::developer_id(
                         PeerRole::CefHost.signing_identifier(),
@@ -179,8 +177,7 @@ impl HostCommand {
                 })
             }
             AppChannel::Dev => {
-                let (exe, bundle) =
-                    dev_host_location(commander_exe, |name| std::env::var_os(name))?;
+                let (exe, bundle) = dev_host_location(conn_mac_exe, |name| std::env::var_os(name))?;
                 let mut command = Self::development(exe);
                 command.stage = bundle.map(|bundle| StageSource::Dev { bundle });
                 Ok(command)
@@ -226,7 +223,7 @@ impl HostCommand {
     }
 
     /// This command with a development `Conn CEF Host.app` to stage and run, as a bundled
-    /// development Commander has; `exe` should be its `Contents/MacOS/conn-cef-host`. For process
+    /// development Conn has; `exe` should be its `Contents/MacOS/conn-cef-host`. For process
     /// tests of staged launches.
     #[doc(hidden)]
     #[must_use]
@@ -269,7 +266,7 @@ impl HostCommand {
     }
 
     /// What a host already serving the socket must prove before its `HELLO` is read: for
-    /// Release, any build of Commander's Developer ID host ([`PeerRequirement::DeveloperId`]).
+    /// Release, any build of Conn's Developer ID host ([`PeerRequirement::DeveloperId`]).
     #[must_use]
     pub fn attach_requirement(&self) -> &PeerRequirement {
         &self.attach_requirement
@@ -282,8 +279,8 @@ impl HostCommand {
     }
 
     /// The `Conn CEF Host.app` a launch with [`HostOptions::stage_dir`] stages and runs
-    /// instead of [`HostCommand::exe`]: Commander's nested host for an official or a bundled
-    /// development Commander, `None` for an unbundled development host.
+    /// instead of [`HostCommand::exe`]: Conn's nested host for an official or a bundled
+    /// development Conn, `None` for an unbundled development host.
     #[must_use]
     pub fn staged_bundle(&self) -> Option<&Path> {
         match self.stage.as_ref()? {
@@ -297,25 +294,25 @@ fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
 }
 
-/// The development host for `commander_exe`, reading the environment through `env`:
+/// The development host for `conn_mac_exe`, reading the environment through `env`:
 /// `CONN_CEF_HOST_BIN`, else `../Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-host`
-/// beside Commander's executable, else a sibling `conn-cef-host`.
+/// beside Conn's executable, else a sibling `conn-cef-host`.
 ///
 /// # Errors
 ///
 /// [`WebError::InvalidArgument`] when `CONN_CEF_HOST_BIN` is set but is not an absolute path to an
 /// executable file (there is no fallback then), [`WebError::NotInstalled`] when nothing is found.
 pub fn dev_host_exe(
-    commander_exe: &Path,
+    conn_mac_exe: &Path,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, WebError> {
-    dev_host_location(commander_exe, env).map(|(exe, _)| exe)
+    dev_host_location(conn_mac_exe, env).map(|(exe, _)| exe)
 }
 
-/// [`dev_host_exe`] and, when it is the host nested in a development Commander bundle, that
+/// [`dev_host_exe`] and, when it is the host nested in a development Conn bundle, that
 /// `Conn CEF Host.app` (the one a launch stages).
 fn dev_host_location(
-    commander_exe: &Path,
+    conn_mac_exe: &Path,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<(PathBuf, Option<PathBuf>), WebError> {
     if let Some(value) = env(HOST_BIN_ENV).filter(|value| !value.is_empty()) {
@@ -328,7 +325,7 @@ fn dev_host_location(
             path.display()
         )));
     }
-    let dir = commander_exe.parent().ok_or(WebError::NotInstalled)?;
+    let dir = conn_mac_exe.parent().ok_or(WebError::NotInstalled)?;
     // `<app>/Contents/MacOS/<exe>` -> `<app>/Contents/Helpers/Conn CEF Host.app`.
     let in_bundle = dir.file_name().is_some_and(|name| name == "MacOS")
         && dir
@@ -789,7 +786,7 @@ fn reap(child: &mut SpawnedChild) -> Option<ExitStatus> {
 impl HostSession {
     /// Launches a fresh host and connects to it (see the module docs). The socket directory must
     /// have no host: one that holds its lock or answers is refused. Blocking: run it off the UI
-    /// thread. Commander uses [`HostSession::connect_or_start`].
+    /// thread. Conn uses [`HostSession::connect_or_start`].
     ///
     /// # Errors
     ///
@@ -819,14 +816,14 @@ impl HostSession {
 
     /// Attaches to the host that serves `options.socket_dir` when it proves
     /// [`HostCommand::attach_requirement`] and sends `command`'s `HELLO`, replaces it when it is
-    /// Commander's own host of another build (another `HELLO`), and
+    /// Conn's own host of another build (another `HELLO`), and
     /// launches one when none serves; contention is waited out within
     /// [`HostOptions::contention_budget`] (see [`attach`]). Blocking: run it off the UI thread.
     /// [`HostOptions::cancel`] ends it at any step.
     ///
     /// # Errors
     ///
-    /// [`WebError::Integrity`] (fail closed) for a peer on the socket that is not Commander's
+    /// [`WebError::Integrity`] (fail closed) for a peer on the socket that is not Conn's
     /// host, a launch's own [`LaunchError`], or a timeout once the budget is spent.
     pub fn connect_or_start(
         command: &HostCommand,
@@ -844,7 +841,7 @@ impl HostSession {
     ///
     /// # Errors
     ///
-    /// [`WebError::Integrity`] (fail closed) for a peer on the socket that is not Commander's
+    /// [`WebError::Integrity`] (fail closed) for a peer on the socket that is not Conn's
     /// host, or a cancelled probe.
     pub fn connect_existing(
         command: &HostCommand,
@@ -1173,7 +1170,7 @@ impl HostSession {
     /// Detaches from the host without asking it for anything: what dropping the session does.
     /// The connection closes through [`HostProxy::disconnect`] (no lock, nothing sent), and a
     /// launched child is handed to a reaper, so it never lingers as a zombie while the host
-    /// keeps its pages for the next Commander. Idempotent.
+    /// keeps its pages for the next Conn. Idempotent.
     pub fn detach(&self) {
         self.proxy.disconnect();
         let child = {
@@ -1268,10 +1265,10 @@ mod tests {
     fn a_bundled_development_host_is_staged_and_an_unbundled_one_is_not() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let bundle = dev_source(tmp.path());
-        let commander = tmp.path().join("Conn Dev.app/Contents/MacOS/conn");
-        executable(&commander);
+        let conn_mac = tmp.path().join("Conn Dev.app/Contents/MacOS/conn");
+        executable(&conn_mac);
         let none = |_: &str| None;
-        let (exe, staged) = dev_host_location(&commander, none).expect("nested");
+        let (exe, staged) = dev_host_location(&conn_mac, none).expect("nested");
         assert_eq!(
             staged.as_deref(),
             Some(bundle.as_path()),
@@ -1291,7 +1288,7 @@ mod tests {
         let custom = tmp.path().join("custom-host");
         executable(&custom);
         let env = |name: &str| (name == HOST_BIN_ENV).then(|| custom.clone().into_os_string());
-        assert_eq!(dev_host_location(&commander, env).expect("env").1, None);
+        assert_eq!(dev_host_location(&conn_mac, env).expect("env").1, None);
     }
 
     #[test]
@@ -1346,16 +1343,16 @@ mod tests {
     fn a_development_host_is_found_by_env_nested_then_sibling() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let macos = tmp.path().join("ConnDev.app/Contents/MacOS");
-        let commander = macos.join("conn");
-        executable(&commander);
+        let conn_mac = macos.join("conn");
+        executable(&conn_mac);
         let none = |_: &str| None;
         assert!(matches!(
-            dev_host_exe(&commander, none),
+            dev_host_exe(&conn_mac, none),
             Err(WebError::NotInstalled)
         ));
         let sibling = macos.join(OFFICIAL_HOST_BIN_NAME);
         executable(&sibling);
-        assert_eq!(dev_host_exe(&commander, none).expect("sibling"), sibling);
+        assert_eq!(dev_host_exe(&conn_mac, none).expect("sibling"), sibling);
         let nested = tmp
             .path()
             .join("ConnDev.app/Contents/Helpers")
@@ -1364,7 +1361,7 @@ mod tests {
             .join(OFFICIAL_HOST_BIN_NAME);
         executable(&nested);
         assert_eq!(
-            dev_host_exe(&commander, none)
+            dev_host_exe(&conn_mac, none)
                 .expect("nested")
                 .canonicalize()
                 .expect("canonical"),
@@ -1374,13 +1371,13 @@ mod tests {
         let custom = tmp.path().join("custom-host");
         executable(&custom);
         let env = |name: &str| (name == HOST_BIN_ENV).then(|| custom.clone().into_os_string());
-        assert_eq!(dev_host_exe(&commander, env).expect("env"), custom);
+        assert_eq!(dev_host_exe(&conn_mac, env).expect("env"), custom);
         // An unusable override fails closed, with no fallback.
         for bad in ["relative/host", "/nonexistent/conn-cef-host"] {
             let env = |name: &str| (name == HOST_BIN_ENV).then(|| OsString::from(bad));
             assert!(
                 matches!(
-                    dev_host_exe(&commander, env),
+                    dev_host_exe(&conn_mac, env),
                     Err(WebError::InvalidArgument(_))
                 ),
                 "{bad}"
@@ -1389,7 +1386,7 @@ mod tests {
         let plain = tmp.path().join("not-executable");
         std::fs::write(&plain, b"x").expect("write");
         let env = |name: &str| (name == HOST_BIN_ENV).then(|| plain.clone().into_os_string());
-        assert!(dev_host_exe(&commander, env).is_err());
+        assert!(dev_host_exe(&conn_mac, env).is_err());
     }
 
     #[test]

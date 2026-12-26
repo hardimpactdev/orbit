@@ -105,7 +105,7 @@ pub fn configure_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
 
 /// Verifies each listener using only the installed Fleet Root CA and the requested SNI, and each probe's HTTP
 /// direct-client [`Access`](orbit_proto::cluster::Access) decision. The answer carries the
-/// `direct_client_policy` capability, which older Technicians lack.
+/// `direct_client_policy` capability, which older Orbit Agents lack.
 pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, ActionError> {
     let orbit_proto::cluster::Probes { probes } = params(p)?;
     let settings = ctx.roles.effective();

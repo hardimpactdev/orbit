@@ -1,6 +1,6 @@
-//! Publishes ConnApp's active offscreen CEF surfaces to Annotator (`~/.annotator/surfaces/<pid>.json`)
+//! Publishes ConnMacApp's active offscreen CEF surfaces to Annotator (`~/.annotator/surfaces/<pid>.json`)
 //! and serves authenticated `POST /hit-test` requests over loopback so Annotator can highlight
-//! and annotate individual DOM elements inside CEF surfaces while keeping ConnApp's desktop
+//! and annotate individual DOM elements inside CEF surfaces while keeping ConnMacApp's desktop
 //! window context.
 //!
 //! Contract: `annotator/apps/mac/docs/surfaces.md`.
@@ -1555,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn web_anchor_serializes_css_geometry_and_derives_the_commander_projection() {
+    fn web_anchor_serializes_css_geometry_and_derives_the_conn_mac_projection() {
         let mut input = web_hit();
         let reply = normalized_hit(input.clone()).unwrap();
         assert_eq!(reply["url"], "https://example.test/a%20b?page=2");

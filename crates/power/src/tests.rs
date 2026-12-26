@@ -934,7 +934,7 @@ fn incus_reports_the_first_global_ipv4_address() {
     assert_eq!(incus::address(&serde_json::Value::Null), None);
 }
 
-/// A crash after the unfreeze leaves a running container and open limits. The Gateway repeats the wake, which
+/// A crash after the unfreeze leaves a running container and open limits. The Hub repeats the wake, which
 /// finishes the steps after the unfreeze and freezes nothing again.
 #[test]
 fn a_repeated_wake_after_the_unfreeze_finishes_the_wake() {

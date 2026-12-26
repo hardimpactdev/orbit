@@ -5,31 +5,31 @@
 //! command), and the fleet tooling as root in the container:
 //!
 //! 1. The inner Incus is ready and every inner guest runs (a stopped one is started).
-//! 2. **Runtime** ([`runtime`]): the Gateway's guest must hold and run one runtime (both units on `current`'s binaries,
+//! 2. **Runtime** ([`runtime`]): the Hub's guest must hold and run one runtime (both units on `current`'s binaries,
 //!    an agent beside it). It is kept for the commit when its provenance record names that identity and the commit (a
 //!    copy of a seed, on any branch), when `VERSION` names the commit and `current` holds the workspace's own build, or
 //!    when the release planner of a trusted main commit finds neither binary changed since the recorded one. Otherwise a
 //!    pending publish of the commit is completed, or the runtime is published with the fan-out tooling the fleet carries
 //!    ([`RUNTIME_REFRESH`]) from the recorded binaries, verified `builds-main` binaries and the local build of the rest;
 //!    a published runtime must then name the commit and the guest must hold and run exactly what was handed over.
-//! 3. The inner Gateway answers `/api/v1/hub/status` with its database and NATS up; a kept runtime from before that
+//! 3. The inner Hub answers `/api/v1/hub/status` with its database and NATS up; a kept runtime from before that
 //!    route answers `/api/v1/gateway/status`.
-//! 4. **Agents:** every node runs the Gateway's agent (the SHA-256 of its running process's executable is that of
-//!    `/opt/orbit-agent/current/bin/orbit-agent` in the Gateway's guest). The agent puts it on every node that does not
-//!    at once ([`SWITCH`], the tooling's own folder layout), and waits until each runs it and the Gateway heard from it
+//! 4. **Agents:** every node runs the Hub's agent (the SHA-256 of its running process's executable is that of
+//!    `/opt/orbit-agent/current/bin/orbit-agent` in the Hub's guest). The agent puts it on every node that does not
+//!    at once ([`SWITCH`], the tooling's own folder layout), and waits until each runs it and the Hub heard from it
 //!    since. After a runtime switch, the inner nodes are then joined again ([`FLEET_TOOL`] `join`, which changes
 //!    nothing for a joined fleet and finds every agent already in place).
 //! 5. **Converge:** after any change in 2 or 4, or when the fleet was never converged with this runtime and agent, one
 //!    full `node.converge` of every node ([`FLEET_TOOL`] `converge`), which brings each node's own `/opt/orbit-runtime`
-//!    and roles onto the new agent. A healthy Gateway or a new agent binary alone does not show that.
-//! 6. **Proof:** every node is online, every role it holds is active, its health is `healthy` (the inner Gateway found
-//!    every item it reported, its runtimes included, as wanted) and it runs the Gateway's agent. Only then is the
+//!    and roles onto the new agent. A healthy Hub or a new agent binary alone does not show that.
+//! 6. **Proof:** every node is online, every role it holds is active, its health is `healthy` (the inner Hub found
+//!    every item it reported, its runtimes included, as wanted) and it runs the Hub's agent. Only then is the
 //!    converged runtime and agent recorded ([`marker`]), with the identity proved and where each binary came from
 //!    ([`provenance`]), so the seed and its copies carry the record; the pending publish is then dropped.
 //! 7. Only then trim obsolete agent builds in the switched app guests, preserving rollback targets.
 //!
 //! Every step is bounded ([`orbit_proto::nested_fleet::budget`]) and the phase as a whole is bounded by
-//! [`orbit_proto::nested_fleet::PHASE_SECONDS`], which the Gateway's wait for the order covers with a margin.
+//! [`orbit_proto::nested_fleet::PHASE_SECONDS`], which the Hub's wait for the order covers with a margin.
 //!
 //! The fleet tooling's paths are fixed and the agent picks the arguments; nothing a Project or a request names runs.
 //! Only a deploy of hardimpactdev/orbit's main tip or a verified first-parent commit may update the helpers from
@@ -37,9 +37,9 @@
 //! Publishes without a trusted refresh script retain the agent's bundled
 //! `orbit-runtime-refresh`, which re-renders the inner broker's config with `orbit-hub nats-config` and restarts
 //! `nats-server` when it changes before restarting `orbit-hub`. Only the one-time host-side bootstrap steps
-//! (`gateway_db_ready`, initial `nats_auth_ensure` seed and include setup) stay outside the phase; a fleet that lacks
-//! them fails the Gateway status check instead of being taken into a seed.
-//! The inner Gateway is a separate fleet the outer agent has no NATS link to, so its health is read over its API with
+//! (`hub_db_ready`, initial `nats_auth_ensure` seed and include setup) stay outside the phase; a fleet that lacks
+//! them fails the Hub status check instead of being taken into a seed.
+//! The inner Hub is a separate fleet the outer agent has no NATS link to, so its health is read over its API with
 //! a bounded wait.
 
 mod published;
@@ -67,7 +67,7 @@ const RETENTION: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../dev/fanout/agent-retention.py"
 ));
-/// The inner Gateway guest's runtime and agent folders.
+/// The inner Hub guest's runtime and agent folders.
 const RUNTIME_VERSION: &str = "/opt/orbit-runtime/current/VERSION";
 const RUNTIME_CURRENT: &str = "/opt/orbit-runtime/current";
 const AGENT_BINARY: &str = "/opt/orbit-agent/current/bin/orbit-agent";
@@ -83,7 +83,7 @@ pub(super) const UNHEALTHY: &str = "instance.nested_fleet_unhealthy";
 
 /// Maximum interval between probes and cumulative sleep budgets, excluding the reads themselves.
 const HEALTH_PAUSE: Duration = Duration::from_secs(5);
-const GATEWAY_WAIT: Duration = Duration::from_secs(60);
+const HUB_WAIT: Duration = Duration::from_secs(60);
 const HEALTH_WAIT: Duration = Duration::from_secs(175);
 /// How often, and how many times, a node is read again after its agent switched (it reports every 5 s).
 const SWITCH_PAUSE: Duration = Duration::from_millis(250);
@@ -138,7 +138,7 @@ pub trait Inside {
     fn now(&mut self) -> Instant {
         Instant::now()
     }
-    /// The wall clock, as the inner Gateway stamps a node's `last_seen`.
+    /// The wall clock, as the inner Hub stamps a node's `last_seen`.
     fn wall(&mut self) -> DateTime<Utc> {
         Utc::now()
     }
@@ -577,9 +577,9 @@ impl Budget {
     }
 }
 
-/// The inner Gateway's own status: it answers, and its database and NATS are up. The runtime step may keep a recorded
+/// The inner Hub's own status: it answers, and its database and NATS are up. The runtime step may keep a recorded
 /// runtime from before `/hub/status`, which serves the same status at `/gateway/status`: only a 404 asks there.
-fn gateway_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
+fn hub_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
     let status = match api_get(sh, fleet, "/hub/status") {
         Err(error) if error.contains("returned error: 404") => {
             api_get(sh, fleet, "/gateway/status")?
@@ -746,19 +746,19 @@ if [ "$#" -eq 5 ]; then
 fi
 "#;
 
-/// Puts the Gateway's agent on `nodes` at once, in the fan-out tooling's layout (`/opt/orbit-agent/<version>/bin`,
+/// Puts the Hub's agent on `nodes` at once, in the fan-out tooling's layout (`/opt/orbit-agent/<version>/bin`,
 /// `current` flipped, the unit restarted where it is enabled or active), with no pause between nodes.
-/// `$1` the Gateway's guest, `$2` the agent's SHA-256, then the nodes.
+/// `$1` the Hub's guest, `$2` the agent's SHA-256, then the nodes.
 const SWITCH: &str = r#"set -eu
 A=/opt/orbit-agent
 gw=$1; want=$2; shift 2
 v=$(incus exec "$gw" -- readlink "$A/current" </dev/null)
-case "$v" in *[!0-9a-f]*|'') echo "invalid Gateway agent build name" >&2; exit 1 ;; esac
+case "$v" in *[!0-9a-f]*|'') echo "invalid Hub agent build name" >&2; exit 1 ;; esac
 [ "${#v}" = 12 ] || exit 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 incus file pull "$gw$A/current/bin/orbit-agent" "$tmp/orbit-agent" </dev/null
-[ "$(sha256sum "$tmp/orbit-agent" | cut -d' ' -f1)" = "$want" ] || { echo "the Gateway's agent changed while it was read" >&2; exit 1; }
+[ "$(sha256sum "$tmp/orbit-agent" | cut -d' ' -f1)" = "$want" ] || { echo "the Hub's agent changed while it was read" >&2; exit 1; }
 for n in "$@"; do
   { incus file push --create-dirs --uid 0 --gid 0 --mode 0755 "$tmp/orbit-agent" "$n$A/$v/bin/.orbit-agent.new" </dev/null &&
     incus exec "$n" -- sh -c "mv -f $A/$v/bin/.orbit-agent.new $A/$v/bin/orbit-agent &&
@@ -784,7 +784,7 @@ for n in "$@"; do
 done
 "#;
 
-/// Whether the inner Gateway shows `node` online and heard from it after `since`; a node it does not know (404) counts,
+/// Whether the inner Hub shows `node` online and heard from it after `since`; a node it does not know (404) counts,
 /// as the join adds it.
 fn heard_since(
     sh: &mut impl Inside,
@@ -804,8 +804,8 @@ fn heard_since(
     }
 }
 
-/// Switches `behind` to the Gateway's agent `wanted` at once ([`SWITCH`]); then waits until each node whose agent unit
-/// ran before runs `wanted` and the Gateway heard from every node since.
+/// Switches `behind` to the Hub's agent `wanted` at once ([`SWITCH`]); then waits until each node whose agent unit
+/// ran before runs `wanted` and the Hub heard from every node since.
 fn switch_agents(
     sh: &mut impl Inside,
     fleet: &NestedFleet,
@@ -848,7 +848,7 @@ fn switch_agents(
         Err(unhealthy(
             "agent",
             format_args!(
-                "{} did not run the Gateway's agent and report with it",
+                "{} did not run the Hub's agent and report with it",
                 pending.join(", ")
             ),
         ))
@@ -921,9 +921,9 @@ pub fn converge(
     start(sh, &fleet.hub, &started)?;
 
     let start_ms = lap(sh.now());
-    // 2. The runtime for the commit, kept or published, and the Gateway's guest then holding and running it.
-    // Read once the Gateway's guest has brought its units up: a guest just started is Running in Incus before systemd
-    // starts the Gateway and NATS, and that moment must not count as an unfinished publish.
+    // 2. The runtime for the commit, kept or published, and the Hub's guest then holding and running it.
+    // Read once the Hub's guest has brought its units up: a guest just started is Running in Incus before systemd
+    // starts the Hub and NATS, and that moment must not count as an unfinished publish.
     let before = settled(
         sh,
         &budget,
@@ -951,14 +951,14 @@ pub fn converge(
         &records.pending,
     )?;
     let mut changed = Vec::new();
-    if let Some((gateway, agent)) = &rt.expected {
+    if let Some((hub, agent)) = &rt.expected {
         changed.push("runtime");
         let built = runtime_commit(sh, fleet);
         if built.as_deref() != Some(commit) {
             return Err(unhealthy(
                 "runtime",
                 format_args!(
-                    "the inner Gateway runs the build of {}, not {commit}",
+                    "the inner Hub runs the build of {}, not {commit}",
                     built.as_deref().unwrap_or("nothing")
                 ),
             ));
@@ -971,13 +971,13 @@ pub fn converge(
             |sh| identity(sh, fleet),
             runtime::Identity::starting,
         )?;
-        if !after.consistent() || after.gateway != *gateway || after.agent != *agent {
+        if !after.consistent() || after.hub != *hub || after.agent != *agent {
             return Err(unhealthy(
                 "runtime",
                 format_args!(
-                    "the Gateway's guest does not hold and run the published binaries (orbit-hub {} runs {}, agent {}); a retry publishes them again",
-                    short(&after.gateway),
-                    short(&after.running_gateway),
+                    "the Hub's guest does not hold and run the published binaries (orbit-hub {} runs {}, agent {}); a retry publishes them again",
+                    short(&after.hub),
+                    short(&after.running_hub),
                     short(&after.agent),
                 ),
             ));
@@ -985,35 +985,30 @@ pub fn converge(
     }
 
     let runtime_ms = lap(sh.now());
-    // 3. The inner Gateway answers with its database and NATS up.
-    let mut ready = gateway_ready(sh, fleet);
-    for wait in ProbeBackoff::new(GATEWAY_WAIT) {
+    // 3. The inner Hub answers with its database and NATS up.
+    let mut ready = hub_ready(sh, fleet);
+    for wait in ProbeBackoff::new(HUB_WAIT) {
         if ready.is_ok() {
             break;
         }
         budget.secs(sh, 0, "gateway")?;
         sh.pause(wait);
-        ready = gateway_ready(sh, fleet);
+        ready = hub_ready(sh, fleet);
     }
     ready.map_err(|e| unhealthy("gateway", e))?;
 
-    let gateway_ready_ms = lap(sh.now());
-    // 4. Every node runs the Gateway's agent: the ones that do not switch at once; after a runtime switch, the join.
+    let hub_ready_ms = lap(sh.now());
+    // 4. Every node runs the Hub's agent: the ones that do not switch at once; after a runtime switch, the join.
     let wanted = if rt.expected.is_none() && !before.agent.is_empty() {
         Some(before.agent)
     } else {
         agent_digest(sh, &fleet.hub)
     }
-    .ok_or_else(|| {
-        unhealthy(
-            "agent",
-            format_args!("the inner Gateway has no {AGENT_BINARY}"),
-        )
-    })?;
+    .ok_or_else(|| unhealthy("agent", format_args!("the inner Hub has no {AGENT_BINARY}")))?;
     let mut agent_stats = SettleStats::default();
     let mut behind = Vec::new();
     for node in &fleet.nodes {
-        // As for the Gateway: a node just started runs its agent a moment after Incus reports it Running.
+        // As for the Hub: a node just started runs its agent a moment after Incus reports it Running.
         let runs = settled(
             sh,
             &budget,
@@ -1081,11 +1076,11 @@ pub fn converge(
         if problems.is_empty() {
             for node in &fleet.nodes {
                 if running_agent(sh, node).as_deref() != Some(wanted.as_str()) {
-                    problems.push(format!("{node}: runs another agent than the Gateway's"));
+                    problems.push(format!("{node}: runs another agent than the Hub's"));
                 }
             }
             if problems.is_empty() {
-                match gateway_ready(sh, fleet) {
+                match hub_ready(sh, fleet) {
                     Ok(()) => break,
                     Err(e) => problems.push(format!("gateway: {e}")),
                 }
@@ -1103,16 +1098,16 @@ pub fn converge(
     if !proved.consistent() || proved.runtime_id != runtime_id || proved.agent != wanted {
         return Err(unhealthy(
             "runtime",
-            "the Gateway's guest changed its runtime during the proof",
+            "the Hub's guest changed its runtime during the proof",
         ));
     }
     let proof_ms = lap(sh.now());
     let provenance = runtime::Record {
         commit: commit.to_owned(),
         runtime_id,
-        gateway_sha256: proved.gateway,
+        hub_sha256: proved.hub,
         agent_sha256: wanted,
-        gateway: rt.gateway.clone(),
+        hub: rt.hub.clone(),
         agent: rt.agent.clone(),
     };
     let provenance = serde_json::to_string(&provenance).map_err(|e| unhealthy("record", e))?;
@@ -1136,7 +1131,7 @@ pub fn converge(
     tracing::info!(
         start_ms,
         runtime_ms,
-        gateway_ready_ms,
+        hub_ready_ms,
         agents_ms,
         agent_settle_retries = agent_stats.retries,
         agent_settle_sleep_ms = agent_stats.sleep.as_millis(),
@@ -1162,7 +1157,7 @@ pub fn converge(
     }))
 }
 
-/// What the Gateway's guest holds and runs ([`runtime::Identity`]); empty members where a read fails.
+/// What the Hub's guest holds and runs ([`runtime::Identity`]); empty members where a read fails.
 fn identity(sh: &mut impl Inside, fleet: &NestedFleet) -> runtime::Identity {
     sh.in_guest(&fleet.hub, 60, &["sh", "-c", runtime::IDENTITY])
         .map(|out| runtime::Identity::parse(&out))
@@ -1178,13 +1173,13 @@ fn short(digest: &str) -> &str {
     }
 }
 
-/// The id of the runtime the inner Gateway's guest runs (`readlink /opt/orbit-runtime/current`).
+/// The id of the runtime the inner Hub's guest runs (`readlink /opt/orbit-runtime/current`).
 fn runtime_id(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<String, String> {
     sh.in_guest(&fleet.hub, 30, &["readlink", RUNTIME_CURRENT])
         .map(|id| id.trim().to_owned())
 }
 
-/// Stops the fleet's running guests for a consistent seed pair, the nodes before the Gateway; answers them so [`start`]
+/// Stops the fleet's running guests for a consistent seed pair, the nodes before the Hub; answers them so [`start`]
 /// brings them back. A stop that fails starts every guest it had stopped again before it answers.
 pub fn stop(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>, ActionError> {
     let running: Vec<&str> = states(sh, fleet)?
@@ -1202,7 +1197,7 @@ pub fn stop(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>, Ac
 
 /// Stops the inner guests before the container goes (a destroy, or a failed create's cleanup); unlike [`stop`] it
 /// accepts a partly provisioned fleet. On an inventory the inner Incus answered, a configured guest it holds no such
-/// guest for and a stopped one are skipped, and every present running one is stopped, nodes before the Gateway. It
+/// guest for and a stopped one are skipped, and every present running one is stopped, nodes before the Hub. It
 /// fails when the inventory cannot be read, a present guest is in any other state, or a stop fails (the guests it
 /// stopped are started again), so the caller detaches nothing. Answers the guests it stopped.
 pub fn stop_for_teardown(
@@ -1235,11 +1230,11 @@ fn stop_present(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>
 
 fn stop_running(
     sh: &mut impl Inside,
-    gateway: &str,
+    hub: &str,
     mut running: Vec<&str>,
 ) -> Result<Vec<String>, String> {
-    let has_gateway = running.contains(&gateway);
-    running.retain(|&g| g != gateway);
+    let has_hub = running.contains(&hub);
+    running.retain(|&g| g != hub);
     let mut stopped = Vec::new();
     let mut failed = Vec::new();
     for (guest, result) in sh.set_running_many(&running, false) {
@@ -1248,10 +1243,10 @@ fn stop_running(
             Err(e) => failed.push(format!("{guest}: {e}")),
         }
     }
-    if failed.is_empty() && has_gateway {
-        match sh.set_running(gateway, false) {
-            Ok(()) => stopped.insert(0, gateway.to_owned()),
-            Err(e) => failed.push(format!("{gateway}: {e}")),
+    if failed.is_empty() && has_hub {
+        match sh.set_running(hub, false) {
+            Ok(()) => stopped.insert(0, hub.to_owned()),
+            Err(e) => failed.push(format!("{hub}: {e}")),
         }
     }
     if failed.is_empty() {
@@ -1260,7 +1255,7 @@ fn stop_running(
     let mut error = failed.join("; ");
     if let Err(e) = start(
         sh,
-        gateway,
+        hub,
         &stopped.iter().map(String::as_str).collect::<Vec<_>>(),
     ) {
         error.push_str(&format!(". Starting the others again failed too: {e}"));
@@ -1268,12 +1263,12 @@ fn stop_running(
     Err(error)
 }
 
-/// Both inventories put the Gateway first when present. Try every guest even after a failure.
-pub fn start(sh: &mut impl Inside, gateway: &str, mut guests: &[&str]) -> Result<(), ActionError> {
+/// Both inventories put the Hub first when present. Try every guest even after a failure.
+pub fn start(sh: &mut impl Inside, hub: &str, mut guests: &[&str]) -> Result<(), ActionError> {
     let mut failed = Vec::new();
-    if guests.first() == Some(&gateway) {
-        if let Err(e) = sh.set_running(gateway, true) {
-            failed.push(format!("{gateway}: {e}"));
+    if guests.first() == Some(&hub) {
+        if let Err(e) = sh.set_running(hub, true) {
+            failed.push(format!("{hub}: {e}"));
         }
         guests = &guests[1..];
     }
@@ -1301,7 +1296,7 @@ mod tests {
     const RECORD: &str = "/var/lib/orbit/nested-fleet-runtime";
     const PENDING: &str = "/var/lib/orbit/nested-fleet-runtime.pending";
     const MARKER: &str = "/var/lib/orbit/nested-fleet-converged";
-    /// The SHA-256 of the Gateway binaries in play: the one a fixture starts with, a local build, a published one; the
+    /// The SHA-256 of the Hub binaries in play: the one a fixture starts with, a local build, a published one; the
     /// local and published agent; NATS.
     const G0: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const BUILT_GW: &str = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -1420,7 +1415,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 .unwrap();
             assert!(out.status.success());
             let id = runtime::Identity::parse(&String::from_utf8(out.stdout).unwrap());
-            assert_eq!(id.gateway == id.running_gateway, matches);
+            assert_eq!(id.hub == id.running_hub, matches);
             assert_eq!(
                 fs::read_to_string(root.join("calls"))
                     .unwrap()
@@ -1437,7 +1432,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     struct Fleet {
         runtime_commit: String,
         runtime_id: String,
-        gateway_agent: String,
+        hub_agent: String,
         /// The agent each node runs.
         node_agents: BTreeMap<String, String>,
         health: BTreeMap<String, Vec<&'static str>>,
@@ -1454,9 +1449,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         stopped: Vec<String>,
         /// Guests whose start or stop fails.
         stuck: Vec<String>,
-        /// The inner Gateway's NATS stays down.
+        /// The inner Hub's NATS stays down.
         nats_down: bool,
-        /// The inner Gateway is a build from before `/hub/status`.
+        /// The inner Hub is a build from before `/hub/status`.
         former_routes: bool,
         stale_once_at_proof: bool,
         /// Guests the inner Incus holds no such guest for, guests in another state, and an inventory it cannot answer.
@@ -1489,12 +1484,12 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         /// Health reads move on only after a converge.
         converged: bool,
         /// The runtime's `orbit-gateway` (empty: [`G0`]) and what its unit runs (none: the same).
-        gateway_bin: String,
-        running_gateway: Option<String>,
+        hub_bin: String,
+        running_hub: Option<String>,
         /// The SHA-256 of `target/release/orbit-hub` and `orbit-agent`, when both are there.
         target: Option<(String, String)>,
         pending: String,
-        /// How many publishes fail after `current` and `VERSION` moved, before the Gateway restarts and the agent
+        /// How many publishes fail after `current` and `VERSION` moved, before the Hub restarts and the agent
         /// folder moves; and whether the units never pick up a new runtime.
         refresh_breaks: u32,
         units_stuck: bool,
@@ -1503,7 +1498,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         /// After a guest starts, how many reads still find systemd starting its units (no main process yet).
         boot_reads: u32,
         booting: BTreeMap<String, u32>,
-        /// The Gateway's units fail to start: the guest is booted, the units failed.
+        /// The Hub's units fail to start: the guest is booted, the units failed.
         units_failed: bool,
         /// Every read of a guest's units.
         unit_reads: u32,
@@ -1519,17 +1514,17 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             format!("{:x}  {path}\n", Sha256::digest(bytes))
         }
 
-        fn current_gateway(&self) -> String {
-            if self.gateway_bin.is_empty() {
+        fn current_hub(&self) -> String {
+            if self.hub_bin.is_empty() {
                 G0.into()
             } else {
-                self.gateway_bin.clone()
+                self.hub_bin.clone()
             }
         }
 
         /// `target/release` holds what the runtime holds: a runtime the workspace built.
         fn settled(mut self) -> Self {
-            self.target = Some((self.current_gateway(), self.gateway_agent.clone()));
+            self.target = Some((self.current_hub(), self.hub_agent.clone()));
             self
         }
 
@@ -1551,7 +1546,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 .clone()
                 .unwrap_or_else(|| (G0.into(), OLD.into()));
             self.target = Some(match binary {
-                Binary::Gateway => (digest.into(), a),
+                Binary::Hub => (digest.into(), a),
                 Binary::Agent => (g, digest.into()),
             });
         }
@@ -1628,13 +1623,13 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 ["cat", RUNTIME_VERSION] => Ok(format!("commit={}\n", self.runtime_commit)),
                 ["readlink", _] => Ok(format!("{}\n", self.runtime_id)),
                 ["sha256sum", _] if guest == "gateway" => {
-                    Ok(format!("{}  {AGENT_BINARY}\n", self.gateway_agent))
+                    Ok(format!("{}  {AGENT_BINARY}\n", self.hub_agent))
                 }
                 ["sh", "-c", runtime::IDENTITY] => {
-                    let current = self.current_gateway();
+                    let current = self.current_hub();
                     let files = format!(
                         "runtime_id {}\ncurrent_orbit-gateway {current}\ncurrent_nats-server {NATS}\nagent {}\n",
-                        self.runtime_id, self.gateway_agent
+                        self.runtime_id, self.hub_agent
                     );
                     if self.boots(guest) {
                         return Ok(format!(
@@ -1646,10 +1641,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                             "system degraded\n{files}state_orbit-gateway failed\nstate_nats-server failed\n"
                         ));
                     }
-                    let running = self
-                        .running_gateway
-                        .clone()
-                        .unwrap_or_else(|| current.clone());
+                    let running = self.running_hub.clone().unwrap_or_else(|| current.clone());
                     Ok(format!(
                         "system running\n{files}state_orbit-gateway active\nrunning_orbit-gateway {running}\nstate_nats-server active\nrunning_nats-server {NATS}\n"
                     ))
@@ -1769,7 +1761,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                         for p in &packages {
                             match p.as_str() {
                                 "orbit-gateway" | "orbit-hub" => {
-                                    self.set_target(Binary::Gateway, BUILT_GW)
+                                    self.set_target(Binary::Hub, BUILT_GW)
                                 }
                                 "orbit-agent" => self.set_target(Binary::Agent, BUILT_AG),
                                 _ => panic!("unexpected fleet package {p}"),
@@ -1816,10 +1808,10 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     }
                 }
                 ["sh", "-c", script, "sh", path, ..]
-                    if *script == runtime::CHECK_GATEWAY || *script == runtime::CHECK_AGENT =>
+                    if *script == runtime::CHECK_HUB || *script == runtime::CHECK_AGENT =>
                 {
                     let binary = if path.contains("orbit-hub") {
-                        Binary::Gateway
+                        Binary::Hub
                     } else {
                         Binary::Agent
                     };
@@ -1832,30 +1824,30 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 ["mv", "-f", "-T", "--", _, to] => {
                     self.installed.push((*to).to_owned());
                     if to.ends_with("orbit-hub") {
-                        self.set_target(Binary::Gateway, PUB_GW);
+                        self.set_target(Binary::Hub, PUB_GW);
                     } else {
                         self.set_target(Binary::Agent, PUB_AG);
                     }
                     Ok(String::new())
                 }
                 [RUNTIME_REFRESH] => {
-                    let (gateway, agent) = self.target.clone().ok_or("no build to publish")?;
-                    // What the Gateway's unit ran before: a unit that does not restart keeps running it.
+                    let (hub, agent) = self.target.clone().ok_or("no build to publish")?;
+                    // What the Hub's unit ran before: a unit that does not restart keeps running it.
                     let old = self
-                        .running_gateway
+                        .running_hub
                         .clone()
-                        .unwrap_or_else(|| self.current_gateway());
+                        .unwrap_or_else(|| self.current_hub());
                     // `current` and VERSION move first, then the agent folder, then the units restart.
                     self.runtime_commit.clone_from(&self.head);
                     self.runtime_id = "fedcba987654".into();
-                    self.gateway_bin = gateway;
+                    self.hub_bin = hub;
                     if self.refresh_breaks > 0 {
                         self.refresh_breaks -= 1;
-                        self.running_gateway = Some(old);
+                        self.running_hub = Some(old);
                         return Err("orbit-runtime-refresh exited with 1: cut off".into());
                     }
-                    self.gateway_agent = agent;
-                    self.running_gateway = self.units_stuck.then_some(old);
+                    self.hub_agent = agent;
+                    self.running_hub = self.units_stuck.then_some(old);
                     Ok(String::new())
                 }
                 ["sh", "-c", SWITCH, "sh", _, want, nodes @ ..] => {
@@ -1980,7 +1972,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         Fleet {
             runtime_commit: C1.into(),
             runtime_id: LIVE.into(),
-            gateway_agent: NEW.into(),
+            hub_agent: NEW.into(),
             node_agents: agents(OLD, NEW),
             health: [
                 ("app-dev".into(), vec!["drifted", "drifted", "healthy"]),
@@ -1998,9 +1990,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         runtime::Record {
             commit: commit.into(),
             runtime_id: LIVE.into(),
-            gateway_sha256: G0.into(),
+            hub_sha256: G0.into(),
             agent_sha256: NEW.into(),
-            gateway: runtime::Built::Published {
+            hub: runtime::Built::Published {
                 commit: commit.into(),
                 sha256: "b".repeat(64),
             },
@@ -2015,7 +2007,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         Fleet {
             runtime_commit: C1.into(),
             runtime_id: LIVE.into(),
-            gateway_agent: NEW.into(),
+            hub_agent: NEW.into(),
             node_agents: agents(NEW, NEW),
             health: healthy(),
             marker: format!("{LIVE}:{NEW}\n"),
@@ -2147,7 +2139,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     #[test]
-    fn gateway_retries_exhaust_60_seconds_before_failing() {
+    fn hub_retries_exhaust_60_seconds_before_failing() {
         let mut sh = recorded();
         sh.nats_down = true;
         let err = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
@@ -2206,7 +2198,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         );
         assert!(at(&sh, "su - agent -c cd /srv/workspace && nice") < at(&sh, RUNTIME_REFRESH));
         // The publish is pending until the proof; tooling is pushed before the refresh runs; the record then names
-        // what the Gateway's guest runs.
+        // what the Hub's guest runs.
         assert!(at(&sh, &format!("sh -c {PERSIST} sh {PENDING}")) < at(&sh, RUNTIME_REFRESH));
         assert!(at(&sh, &format!("push_tool {RUNTIME_REFRESH}")) < at(&sh, RUNTIME_REFRESH));
         assert_eq!(sh.pushed_tools.len(), 1);
@@ -2229,7 +2221,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let record = proved(&sh);
         assert_eq!(record.commit, C2);
         assert_eq!(
-            (record.runtime_id.as_str(), record.gateway_sha256.as_str()),
+            (record.runtime_id.as_str(), record.hub_sha256.as_str()),
             (PUBLISHED, BUILT_GW)
         );
         assert!(sh.pending.is_empty(), "the proof completes the publish");
@@ -2265,9 +2257,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert!(!sh.ran.iter().any(|r| r.ends_with("converge")));
     }
 
-    /// A Gateway whose NATS stays down after the switch fails the phase before any join, agent or converge.
+    /// A Hub whose NATS stays down after the switch fails the phase before any join, agent or converge.
     #[test]
-    fn a_gateway_without_nats_fails_before_the_fleet_tooling() {
+    fn a_hub_without_nats_fails_before_the_fleet_tooling() {
         let mut sh = stale();
         sh.nats_down = true;
         let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
@@ -2295,7 +2287,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let mut sh = Fleet {
             runtime_commit: C2.into(),
             runtime_id: LIVE.into(),
-            gateway_agent: NEW.into(),
+            hub_agent: NEW.into(),
             node_agents: agents(NEW, NEW),
             health: healthy(),
             marker: format!("{LIVE}:{NEW}\n"),
@@ -2314,7 +2306,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         );
     }
 
-    /// A publish cut off after `current` and VERSION moved (the units still run the old Gateway, the agent folder did not
+    /// A publish cut off after `current` and VERSION moved (the units still run the old Hub, the agent folder did not
     /// move) is never taken as the commit's runtime: the retry publishes the pending binaries again, with no build or
     /// download, and the record names what then runs. A publish whose units never pick it up fails without a record.
     #[test]
@@ -2325,7 +2317,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
         assert!(err.message().contains("cut off"), "{err}");
         assert_eq!(sh.runtime_commit, C2, "VERSION already names the commit");
-        assert_eq!(sh.running_gateway.as_deref(), Some(G0));
+        assert_eq!(sh.running_hub.as_deref(), Some(G0));
         assert_eq!(proved(&sh).commit, C1, "nothing was recorded for C2");
         assert_eq!(sh.built.len(), 1);
 
@@ -2337,12 +2329,12 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                 .to_string()
                 .contains("unfinished publish")
         );
-        assert_eq!(sh.running_gateway, None);
+        assert_eq!(sh.running_hub, None);
         let record = proved(&sh);
         assert_eq!(
             (
                 record.commit.as_str(),
-                record.gateway_sha256.as_str(),
+                record.hub_sha256.as_str(),
                 record.agent_sha256.as_str()
             ),
             (C2, BUILT_GW, BUILT_AG)
@@ -2358,7 +2350,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         );
         assert!(stuck.provenance.is_empty());
         assert!(!ran(&stuck, &format!("{FLEET_TOOL} converge")));
-        // Its retry does not keep the VERSION either: the Gateway still runs the old binary, so it publishes again.
+        // Its retry does not keep the VERSION either: the Hub still runs the old binary, so it publishes again.
         let err = converge(&mut stuck, &fleet(), C2, &records(), Origin::local()).unwrap_err();
         assert!(err.message().contains("does not hold and run"), "{err}");
         assert_eq!(
@@ -2415,9 +2407,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             (record.runtime_id.as_str(), record.agent_sha256.as_str()),
             (LIVE, NEW)
         );
-        assert!(
-            matches!(record.gateway, runtime::Built::Published { ref commit, .. } if commit == C1)
-        );
+        assert!(matches!(record.hub, runtime::Built::Published { ref commit, .. } if commit == C1));
         assert_eq!(sh.marker, format!("{LIVE}:{NEW}\n"));
     }
 
@@ -2467,11 +2457,11 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             || r.contains(FLEET_TOOL)
             || r.contains("A=/opt/orbit-agent")));
 
-        // A record of another identity proves nothing: a runtime moved after the record, or a Gateway that runs an
+        // A record of another identity proves nothing: a runtime moved after the record, or a Hub that runs an
         // older binary than `current`. The copy then builds.
         for change in [
             (|f: &mut Fleet| f.runtime_id = "999999999999".into()) as fn(&mut Fleet),
-            |f| f.running_gateway = Some(OLD.into()),
+            |f| f.running_hub = Some(OLD.into()),
         ] {
             let mut moved = recorded();
             moved.runtime_commit = C3.into();
@@ -2486,7 +2476,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     /// The normal fresh copy from a docs-only seed: its inner guests were stopped for the seed, so the phase starts
-    /// them, and Incus reports them Running a few reads before systemd runs the Gateway, NATS and the agents. The phase
+    /// them, and Incus reports them Running a few reads before systemd runs the Hub, NATS and the agents. The phase
     /// waits for the units, not a fixed time, and the copy keeps the recorded runtime with no download, build, publish,
     /// agent switch or converge.
     #[test]
@@ -2519,10 +2509,10 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(proved(&sh).commit, C1);
     }
 
-    /// A Gateway whose units fail to start is not waited on: the guest is booted and the units failed, so the record is
+    /// A Hub whose units fail to start is not waited on: the guest is booted and the units failed, so the record is
     /// not taken, the publish runs, and the phase fails on the identity with no record, within its bounds.
     #[test]
-    fn a_gateway_whose_units_cannot_start_fails_without_waiting_or_a_record() {
+    fn a_hub_whose_units_cannot_start_fails_without_waiting_or_a_record() {
         let mut sh = recorded();
         sh.runtime_commit = C3.into();
         sh.stopped = vec!["gateway".into()];
@@ -2594,7 +2584,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             "the earlier attempt recorded no converge"
         );
         let record = proved(&sh);
-        assert_eq!(record.gateway, runtime::Built::Build { commit: C2.into() });
+        assert_eq!(record.hub, runtime::Built::Build { commit: C2.into() });
         assert!(sh.pending.is_empty());
     }
 
@@ -2783,7 +2773,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let mut untrusted = recorded();
         untrusted.plans.insert(C1.into(), vec![]);
         let mut builds = Builds {
-            pairs: vec![(Binary::Gateway, C1.into()), (Binary::Agent, C1.into())],
+            pairs: vec![(Binary::Hub, C1.into()), (Binary::Agent, C1.into())],
             ..Builds::default()
         };
         let out = converge(
@@ -2818,7 +2808,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             sh.plans.insert(C1.into(), vec![]);
             sh.target_plan = Some(target);
             let mut builds = Builds {
-                pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C1.into())],
+                pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C1.into())],
                 ..Builds::default()
             };
             let out = converge(
@@ -2838,14 +2828,14 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         }
     }
 
-    /// Mixed publication: the Gateway's pair is the commit's own; the agent's newest pair is older, and its planner finds
+    /// Mixed publication: the Hub's pair is the commit's own; the agent's newest pair is older, and its planner finds
     /// the agent unchanged since. Both are published binaries; nothing builds.
     #[test]
     fn published_builds_replace_the_local_build_binary_by_binary() {
         let mut sh = recorded();
         sh.plans.insert(C1.into(), vec!["orbit-gateway"]);
         let mut builds = Builds {
-            pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C1.into())],
+            pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C1.into())],
             ..Builds::default()
         };
         let out = converge(
@@ -2872,14 +2862,14 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         // The published agent is new to the nodes: they switch to it.
         assert_eq!(out["changed"], json!(["runtime", "agents"]));
         assert_eq!(out["converged"], true);
-        assert_eq!(proved(&sh).gateway_sha256, PUB_GW);
+        assert_eq!(proved(&sh).hub_sha256, PUB_GW);
 
-        // The recorded agent is still in target/release and unchanged since: it stays; only the Gateway is fetched.
+        // The recorded agent is still in target/release and unchanged since: it stays; only the Hub is fetched.
         let mut sh = recorded();
         sh.plans.insert(C1.into(), vec!["orbit-gateway"]);
         sh.target = Some((G0.into(), NEW.into()));
         let mut builds = Builds {
-            pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C1.into())],
+            pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C1.into())],
             ..Builds::default()
         };
         let out = converge(
@@ -2890,7 +2880,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             trusting(&[C1, C2], &mut builds),
         )
         .unwrap();
-        assert_eq!(builds.fetched, [Binary::Gateway.asset(C2)]);
+        assert_eq!(builds.fetched, [Binary::Hub.asset(C2)]);
         assert_eq!(
             out["runtime"]["agent"],
             json!({"from": "build", "commit": C1})
@@ -2902,7 +2892,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         sh.plans
             .insert(C1.into(), vec!["orbit-gateway", "orbit-agent"]);
         let mut builds = Builds {
-            pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C1.into())],
+            pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C1.into())],
             ..Builds::default()
         };
         let out = converge(
@@ -2932,9 +2922,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let mut sh = recorded();
         sh.plans
             .insert(C1.into(), vec!["orbit-gateway", "orbit-agent"]);
-        sh.bad_staged = vec![Binary::Gateway];
+        sh.bad_staged = vec![Binary::Hub];
         let mut builds = Builds {
-            pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C2.into())],
+            pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C2.into())],
             corrupt: vec![Binary::Agent],
             ..Builds::default()
         };
@@ -2964,7 +2954,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             let mut sh = recorded();
             change(&mut sh);
             let mut builds = Builds {
-                pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C2.into())],
+                pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C2.into())],
                 ..Builds::default()
             };
             let out = converge(
@@ -3095,7 +3085,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let mut sh = Fleet {
             runtime_commit: C2.into(),
             runtime_id: LIVE.into(),
-            gateway_agent: NEW.into(),
+            hub_agent: NEW.into(),
             node_agents: agents(OLD, OLD),
             health: healthy(),
             marker: format!("{LIVE}:{NEW}\n"),
@@ -3118,7 +3108,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let mut silent = Fleet {
             runtime_commit: C2.into(),
             runtime_id: LIVE.into(),
-            gateway_agent: NEW.into(),
+            hub_agent: NEW.into(),
             node_agents: agents(OLD, NEW),
             health: healthy(),
             head: C2.into(),
@@ -3129,7 +3119,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let err = converge(&mut silent, &fleet(), C2, &records(), Origin::local()).unwrap_err();
         assert!(
             err.message()
-                .contains("app-dev did not run the Gateway's agent"),
+                .contains("app-dev did not run the Hub's agent"),
             "{err}"
         );
         assert!(silent.marker.is_empty());
@@ -3160,7 +3150,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     /// A destroy of a partly provisioned Instance: a guest the inner Incus does not hold and a stopped one are skipped,
-    /// the running ones stop, nodes before the Gateway. The strict paths still refuse the missing guest.
+    /// the running ones stop, nodes before the Hub. The strict paths still refuse the missing guest.
     #[test]
     fn a_teardown_stops_the_present_guests_and_skips_missing_and_stopped_ones() {
         let mut sh = Fleet {
@@ -3229,7 +3219,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     #[test]
-    fn failed_sibling_stop_restores_later_success_without_stopping_gateway() {
+    fn failed_sibling_stop_restores_later_success_without_stopping_hub() {
         let mut sh = Fleet {
             stuck: vec!["app-dev".into()],
             ..Fleet::default()
@@ -3270,7 +3260,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(
             stopped,
             ["gateway", "app-dev", "app-prod"],
-            "the Gateway starts first"
+            "the Hub starts first"
         );
         sh.stuck = vec!["gateway".into(), "app-dev".into(), "app-prod".into()];
         let guests: Vec<_> = stopped.iter().map(String::as_str).collect();

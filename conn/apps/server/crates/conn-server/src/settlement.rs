@@ -5,7 +5,7 @@
 //! `updatedAt` as its snapshot, so the engine refuses it when the thread changed since.
 //!
 //! Not built: settling on a pull request found by a branch lookup on the host (the second half
-//! of T3's sweep). A merged or closed pull request already stored on the thread's links counts.
+//! of upstream's sweep). A merged or closed pull request already stored on the thread's links counts.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +33,7 @@ fn ms(value: &Value) -> Option<i64> {
 }
 
 /// A project's automatic settlement settings (`resolveProjectSettings`): the project's override
-/// when it has the key (a `null` day count included), else the environment's, else T3's default.
+/// when it has the key (a `null` day count included), else the environment's, else upstream's default.
 /// The day count is a number, so it can be fractional (`SidebarAutoSettleAfterDays`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoSettle {
@@ -289,7 +289,7 @@ pub fn resolve_auto_settlement_at(
         .flatten()
         .max()
         .unwrap_or(activity);
-    // As T3, in floating point: `inactivityAtMs < nowMs - autoSettleAfterDays * DAY_MS`.
+    // As upstream, in floating point: `inactivityAtMs < nowMs - autoSettleAfterDays * DAY_MS`.
     let settles = (inactive_since as f64) < now as f64 - days * DAY_MS as f64;
     settles.then_some(inactive_since)
 }
@@ -320,7 +320,7 @@ pub fn decide(thread: &Value, settings: &Map<String, Value>, now: i64) -> Option
 
 /// One sweep over `candidates`: the sweep's own read skips the threads that do not settle,
 /// and each one that does is decided again on the settings and time read right before its
-/// command, as T3's `settleThread` does, since `thread.auto-settle` does not read settings.
+/// command, as upstream's `settleThread` does, since `thread.auto-settle` does not read settings.
 pub(crate) async fn sweep_with<F: std::future::Future<Output = ()>>(
     candidates: &[Value],
     settings: impl Fn() -> Map<String, Value>,

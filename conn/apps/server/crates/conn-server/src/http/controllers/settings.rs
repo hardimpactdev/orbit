@@ -85,7 +85,7 @@ fn provider_instances_view(settings: &Value) -> Response {
     Json(json!({ "providerInstances": instances })).into_response()
 }
 
-/// ADR 0274's 400 body, exactly: Orbit's Gateway reads `reason` and `index`.
+/// ADR 0274's 400 body, exactly: Orbit's Hub reads `reason` and `index`.
 fn invalid_mutation(index: usize, message: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,

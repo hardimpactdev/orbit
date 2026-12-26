@@ -1,4 +1,4 @@
-//! Gateway routes resource handlers and jobs.
+//! Hub routes resource handlers and jobs.
 
 #![cfg_attr(
     not(test),

@@ -1141,7 +1141,7 @@ async fn split_deploy_post_switch_web_error_rolls_forward_worker_and_never_abort
     let runs_before = agent.runs().len();
 
     // Second deploy (COMMIT_2): web switches to COMMIT_2 and then fails in after_activation.
-    // Gateway must read back web, see live == COMMIT_2, and roll worker FORWARD (ActivateCandidate),
+    // Hub must read back web, see live == COMMIT_2, and roll worker FORWARD (ActivateCandidate),
     // NEVER AbortCandidate, while still honestly surfacing the after_activation failure.
     let (status, body) = call(
         &s,

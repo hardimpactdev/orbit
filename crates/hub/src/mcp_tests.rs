@@ -1,4 +1,4 @@
-//! Integration tests for stateless MCP through the Gateway's HTTP router.
+//! Integration tests for stateless MCP through the Hub's HTTP router.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     api::{
         self,
-        tests::{GatewayRequests, SERVING_IP, SERVING_NODE, path_shape, record_serving},
+        tests::{HubRequests, SERVING_IP, SERVING_NODE, path_shape, record_serving},
     },
     db::activities::{self, Filter},
     mcp::{MAX_RESPONSE_BYTES, response_result, route_input, tool},
@@ -194,7 +194,7 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(doctor_legacy["data"]["health"], "healthy");
     assert_eq!(doctor_legacy["data"]["time"], Value::Null);
     assert_eq!(doctor_legacy["data"]["dns"], Value::Null);
-    // An older Technician reports no WireGuard, broker or DNS probe observation: unknown, never failing.
+    // An older Orbit Agent reports no WireGuard, broker or DNS probe observation: unknown, never failing.
     for signal in [
         &doctor_legacy["data"]["wireguard"],
         &doctor_legacy["data"]["broker"],
@@ -250,7 +250,7 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
         }],
         "observed_at": stamp
     });
-    // A Technician that leaks credentials into its target never gets them shown.
+    // An Orbit Agent that leaks credentials into its target never gets them shown.
     let broker = json!({
         "state": "disconnected",
         "target": "nats://node:SUAsekretseed@10.6.0.1:4222/x?token=sekret",
@@ -386,7 +386,7 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn initialize_negotiates_versions_and_describes_the_gateway(app: Application) {
+async fn initialize_negotiates_versions_and_describes_the_hub(app: Application) {
     let (status, reply) = rpc(&app, "initialize", json!({"protocolVersion": "2025-06-18"})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reply["id"], 1);
@@ -449,7 +449,7 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
     );
     assert_eq!(
         proof_route.1,
-        crate::gateway_release::macos_signing::STATION_PROOF_ROUTE
+        crate::hub_release::macos_signing::CONN_SERVER_PROOF_ROUTE
     );
     assert!(
         !named.contains(&proof_route),
@@ -516,7 +516,7 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn gateway_read_tools_return_the_certificate_and_openapi_document(app: Application) {
+async fn hub_read_tools_return_the_certificate_and_openapi_document(app: Application) {
     let root = crate::pki::generate(false).await.unwrap();
     let (status, reply) = rpc(
         &app,
@@ -1131,7 +1131,7 @@ async fn tool_calls_keep_the_http_activity_policy_and_request_id(app: Applicatio
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn gateway_auto_release_tools_use_the_http_controls(app: Application) {
+async fn hub_auto_release_tools_use_the_http_controls(app: Application) {
     let (_, reply) = rpc(
         &app,
         "tools/call",
@@ -1151,7 +1151,7 @@ async fn gateway_auto_release_tools_use_the_http_controls(app: Application) {
 }
 
 #[test]
-fn gateway_release_deploy_mcp_result_exposes_operation_uuid_and_poll_interval() {
+fn hub_release_deploy_mcp_result_exposes_operation_uuid_and_poll_interval() {
     let op_id = "8e6c2b47-98b5-4a34-9f36-1d82f506253c";
     let body = json!({
         "data": {
@@ -1193,7 +1193,7 @@ async fn node_pool_expand_mcp_tool_lists_schema_and_dispatches_operation(app: Ap
     assert_eq!(tool["inputSchema"]["required"], json!(["node", "size"]));
     assert!(tool["inputSchema"]["properties"].get("pool").is_some());
 
-    // Calling against an unknown node surfaces the Gateway 404 error cleanly through MCP.
+    // Calling against an unknown node surfaces the Hub 404 error cleanly through MCP.
     let (status, reply) = rpc(
         &app,
         "tools/call",
@@ -1222,7 +1222,7 @@ async fn node_pool_expand_mcp_tool_lists_schema_and_dispatches_operation(app: Ap
     assert_eq!(tool_body(&reply)["status"], 422);
 }
 
-/// `project:destination:resolve` through the Gateway's real router: the definition's registration and read-only MCP
+/// `project:destination:resolve` through the Hub's real router: the definition's registration and read-only MCP
 /// tool, HTTP and MCP parity, admission ahead of the lookup, and Activity that keeps neither `environment_id` nor
 /// `path`. Every fixture is synthetic and in memory; no node answers.
 mod project_destination {
@@ -1234,7 +1234,7 @@ mod project_destination {
     use serde_json::{Value, json};
 
     use crate::api::tests::{
-        GatewayRequests, SERVING_NODE, instance_on, operation_count, record_serving,
+        HubRequests, SERVING_NODE, instance_on, operation_count, record_serving,
     };
     use crate::db::{self, activities, conn as cdb, instances as idb};
 
@@ -1564,7 +1564,7 @@ fn testing_mcp_with_agent() -> Application {
 }
 
 #[laravel::test(app = testing_mcp_with_agent)]
-async fn node_role_relocate_tool_refuses_hub_gateway_before_any_operation(app: Application) {
+async fn node_role_relocate_tool_refuses_hub_before_any_operation(app: Application) {
     use chrono::Utc;
 
     use crate::db;
@@ -1626,16 +1626,16 @@ async fn node_role_relocate_tool_refuses_hub_gateway_before_any_operation(app: A
     assert!(db::list_roles("hub-dst").await.unwrap().is_empty());
 }
 
-/// `project:sync` through the Gateway's real router: admission needs only an authenticated peer, and the in-process MCP
-/// caller (which `/mcp` admits only with Gateway authority) gets exactly the snapshot the same peer reads over HTTP,
-/// filtered by its own node and grants: Gateway authority reaches every Project but no other node's environment.
+/// `project:sync` through the Hub's real router: admission needs only an authenticated peer, and the in-process MCP
+/// caller (which `/mcp` admits only with Hub authority) gets exactly the snapshot the same peer reads over HTTP,
+/// filtered by its own node and grants: Hub authority reaches every Project but no other node's environment.
 mod project_sync {
     use axum::http::{Method, StatusCode};
     use chrono::Utc;
     use laravel::Application;
     use serde_json::{Value, json};
 
-    use crate::api::tests::{GatewayRequests, SERVING_NODE, instance_on, record_serving};
+    use crate::api::tests::{HubRequests, SERVING_NODE, instance_on, record_serving};
     use crate::db::{self, conn as cdb, thread_filings as fdb};
 
     const PATH: &str = "/api/v1/project-sync";

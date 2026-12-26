@@ -7,12 +7,12 @@
 //!
 //! Requests go through [`crate::orbit_link::send_json`]: `laravel::http::client::Client`,
 //! trusting the OS/Orbit CA store natively, with a bounded response body. Orbit knows this
-//! machine by its WireGuard address, so a request carries no credential. The Gateway address
+//! machine by its WireGuard address, so a request carries no credential. The Hub address
 //! is chosen as for the other Hub calls (`ORBIT_HUB_URL`, `ORBIT_GATEWAY_URL`,
 //! else `https://hub.orbit`).
 //!
-//! The Hub is asked only once Orbit serves this server: a configured Gateway address, or a
-//! live "Orbit Hub" or "Orbit Gateway" registration session. Otherwise every call fails as unavailable at
+//! The Hub is asked only once Orbit serves this server: a configured Hub address, or a
+//! live "Orbit Hub" or "Orbit Hub" registration session. Otherwise every call fails as unavailable at
 //! once, so a server outside Orbit never waits on an address it cannot reach. A filing is a
 //! label only; nothing here changes a thread.
 
@@ -47,7 +47,7 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One HTTP request: `(method, url, JSON body, timeout)` to `(status, body)`, or `Err` when
-/// the Gateway could not be reached. [`crate::orbit_link::send_json`] in a server.
+/// the Hub could not be reached. [`crate::orbit_link::send_json`] in a server.
 pub type Send = Arc<
     dyn Fn(
             Method,
@@ -63,7 +63,7 @@ pub type Send = Arc<
 pub struct HubFilings {
     base: String,
     send: Send,
-    /// Orbit serves this server: set from the start when the Gateway address is configured,
+    /// Orbit serves this server: set from the start when the Hub address is configured,
     /// else once the registration session is seen.
     serving: AtomicBool,
     registered: Option<Registered>,
@@ -79,11 +79,11 @@ impl std::fmt::Debug for HubFilings {
 }
 
 impl HubFilings {
-    /// Filings at `gateway_url` through `send`. `registered` says whether Orbit has registered
+    /// Filings at `hub_url` through `send`. `registered` says whether Orbit has registered
     /// this server; `None` means Orbit serves it from the start.
-    pub fn new(gateway_url: &str, send: Send, registered: Option<Registered>) -> Self {
+    pub fn new(hub_url: &str, send: Send, registered: Option<Registered>) -> Self {
         Self {
-            base: gateway_url.trim_end_matches('/').to_owned(),
+            base: hub_url.trim_end_matches('/').to_owned(),
             send,
             serving: AtomicBool::new(registered.is_none()),
             registered,
@@ -92,7 +92,7 @@ impl HubFilings {
 
     /// This server's filings, over HTTP.
     pub fn for_server(registered: Registered) -> Self {
-        Self::at(crate::orbit_link::configured_gateway(), registered)
+        Self::at(crate::orbit_link::configured_hub(), registered)
     }
 
     /// The filings at the `configured` Hub, else the default one.

@@ -1,4 +1,4 @@
-//! Ports of T3's `desktopTabRelay.test.ts`, against a fake server and a fake page.
+//! Ports of upstream's `desktopTabRelay.test.ts`, against a fake server and a fake page.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -686,7 +686,7 @@ async fn a_refused_admission_answers_without_running() {
     let executor = FakeExecutor::new(Box::new(|connection, request| {
         Box::pin(async move { Ok(FakeExecutor::ok(&connection, &request, json!({}))) })
     }));
-    *executor.refusal.lock().unwrap() = Some("Commander is updating.".to_owned());
+    *executor.refusal.lock().unwrap() = Some("Conn is updating.".to_owned());
     let state = FakeState::new(Some(snapshot(None)));
     let (_host, _connected) = start(&api, &executor, &state, true);
     executor.until_connects(1).await;
@@ -699,7 +699,7 @@ async fn a_refused_admission_answers_without_running() {
     assert!(!response.ok);
     assert_eq!(
         response.error.expect("refused").message,
-        "Commander is updating."
+        "Conn is updating."
     );
     assert_eq!(executor.executed.load(Ordering::SeqCst), 0);
     tokio::task::yield_now().await;

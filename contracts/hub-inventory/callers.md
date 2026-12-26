@@ -11,7 +11,7 @@
 - an unsupported call (any gap) is not in the reviewed `unsupported` baseline, or has more call sites than its entry names;
 - a baseline entry's call is gone (a stale exception);
 - a call row whose path the scanner could not read (`{dynamic}`, or method `?`) names no calls;
-- a Conn request that Hub does not serve has no decision in `commander` (see [Conn decisions](#commander-decisions)), or a decision is invalid.
+- a Conn request that Hub does not serve has no decision in `conn_client` (see [Conn decisions](#conn-client-decisions)), or a decision is invalid.
 
 The inventory (`../hub_inventory.py`) joins the result to each operation. You can also run it alone:
 
@@ -19,9 +19,9 @@ The inventory (`../hub_inventory.py`) joins the result to each operation. You ca
 python3 -I contracts/hub-inventory/callers.py check            # exit 0 ok, 1 FAIL lines, 2 unreadable input
 python3 -I contracts/hub-inventory/callers.py report --json -  # every call record, classified non-call and dev scope
 python3 -I contracts/hub-inventory/callers.py files            # the files a sparse --root copy needs
-python3 -I contracts/hub-inventory/callers.py commander        # each Commander request and its decision; exit 1 if one is unresolved
+python3 -I contracts/hub-inventory/callers.py conn_client        # each Conn request and its decision; exit 1 if one is unresolved
 python3 -I contracts/hub-inventory/test_callers.py             # the real tree, then mutations of a sparse copy
-python3 -I contracts/hub-inventory/test_production_hub.py      # new unsupported Commander and Station calls
+python3 -I contracts/hub-inventory/test_production_hub.py      # new unsupported Conn and Conn Server calls
 ```
 
 ## What counts as a call
@@ -29,7 +29,7 @@ python3 -I contracts/hub-inventory/test_production_hub.py      # new unsupported
 The scanner reads the `roots` in `callers.json` and skips comments, test code and `dev_scope`. Test code is a test path, a Rust item under `#[cfg(test)]` or `#[cfg(all(test, …))]` until the `}` at its indentation, or a file that such a `mod x;` declares (`held_session/tests.rs`). `#[cfg(any(test, feature = …))]` ships, so it is scanned. Each of these is a site:
 
 - any string literal with `/api/v1` or `api/v1/`. Its method is the one the code states: a callee listed in `methods` (orbit_link's `self.list` is GET), the `curl` command it is in (`-X`/`--request`, else POST with data, else GET), the `URLRequest` it builds in Swift (its `httpMethod` literal, else GET), else a method word on its line or within three lines. When none is stated, the method is `?`;
-- `GatewayRequest::<method>(…)` anywhere. The path is below `/api/v1/conn`, or below `/api/v1` when the statement calls `.at_root()`;
+- `HubRequest::<method>(…)` anywhere. The path is below `/api/v1/conn`, or below `/api/v1` when the statement calls `.at_root()`;
 - `contract_request(&<op>::OPERATION…)` and `HeldSessionFlow::new(…)`, the calls that the Rust definitions in `contracts/hub-shared-operations` make;
 - each arm of conn-orbit's allowlist (`is_allowed_conn_method`, `is_root_call`), expanded into one method and path shape per arm (18 today);
 - relative joins of the clients listed in `extractors`: `orbit_link`'s `self.call` and the agent's `api_get`. The `swift-url` join reads a Swift base URL's whole chain of `.appending(path:)`/`.appending(component:)`; no shipped file uses it since 2D-4, and `test_callers.py` plants a Swift caller to keep it proven;
@@ -43,7 +43,7 @@ An extractor may name a `helpers` map: a path then takes its method from the fun
 
 Some calls are built at runtime behind one guard. `boundaries` pins each guard with a pattern and the number of times it occurs in the file's non-test code. When a guard changes, the check fails and asks for review. The guards are:
 
-- conn-orbit's HTTP send checks each request with `checked_url_with_base`, which starts with the allowlist. `contract_request` checks it too. A variable path such as `GatewayRequest::post(path)` can reach only the 18 arms. Retargeting it (`"/instances/batch"`) is refused at runtime, and the scanner does not need to see it;
+- conn-orbit's HTTP send checks each request with `checked_url_with_base`, which starts with the allowlist. `contract_request` checks it too. A variable path such as `HubRequest::post(path)` can reach only the 18 arms. Retargeting it (`"/instances/batch"`) is refused at runtime, and the scanner does not need to see it;
 - the allowlist functions may call only the helpers in `allowlist_helpers`, which narrow id segments. They may name a method only inside a `(Method, Some([…]))` arm. A new helper such as `is_push_call(request)`, or a condition such as `request.method == Post && …`, fails;
 - orbit_link's `list()` pages with `GET`.
 - thread_filings builds its one path in `filings_url()` and sends `GET`, `PUT` and `DELETE` from it through one `call()`.
@@ -98,7 +98,7 @@ Of the 172 rows, 149 give 167 call records and 23 make no call. Ten of those 23 
 - **Hub-first agent link resolver (4D-2):** conn-orbit's `agent_links.rs` reads `GET /api/v1/tasks/{task}` (`task-show`), `GET /api/v1/tasks/{task}/agents` (`task-agent-list`) and `GET /api/v1/tasks/{task}/history` (`task-history`) before any wake or Conn Server call, through two new allowlist arms. The history arm admits only `attempt`, `limit` 1 to 20 and Hub's hex `cursor`. All three ids were already reached, so shipped calls still reach 64 served ids, now across 49 allowlist arms.
 - **Backlog draft Save and Save and start (5A-5b):** conn-orbit's `save_task_draft` and `save_and_start_task` send `POST /api/v1/tasks` (`task-create`), task:create's first in-tree client, through a new allowlist arm that admits only a JSON object body and no query. Save and start is the same single request with `start: true` and a `submission_id`, never a create followed by a start. Shipped calls now reach 65 served ids, 60 of them Conn's, across 50 allowlist arms and 96 shipped use records, and 280 served ids have no in-tree client.
 - **Brief-review verdicts (5B):** `POST /api/v1/tasks/{task}/brief-reviews` (`task-brief-review`) is served with no in-tree client and operators and the Swamp `task_fixture` reach it over HTTP and MCP. 279 served ids have no in-tree client.
-- **Host Conn Server self-registration (7D-9a, 7D-9b):** the Linux and Mac Orbit Agents (`orbit-agent host Station registration`) send `POST /api/v1/conn/environments` (`conn-environment-register`). 7D-9b removed the `t3-orbit-register` shell, its systemd units and its launchd job, so Orbit's Orbit Agents are the only callers. Shipped calls still reach 64 served ids, 59 of them Conn's, and Orbit's own clients reach 5: `conn-environment-register` joins `hub-status`, `node-self-enroll`, `node-show` and `node-whoami`.
+- **Host Conn Server self-registration (7D-9a, 7D-9b):** the Linux and Mac Orbit Agents (`orbit-agent host Conn Server registration`) send `POST /api/v1/conn/environments` (`conn-environment-register`). 7D-9b removed the `t3-orbit-register` shell, its systemd units and its launchd job, so Orbit's Orbit Agents are the only callers. Shipped calls still reach 64 served ids, 59 of them Conn's, and Orbit's own clients reach 5: `conn-environment-register` joins `hub-status`, `node-self-enroll`, `node-show` and `node-whoami`.
 - **Desktop tasks panel removed (Mission Control):** `conn/apps/gpui/panels/tasks` and its `tasks-addon` registry place are gone; the profile's Mission Control panel (`orbit`), outside this tree, holds the Tasks board. Its extractor, boundaries and rows left with it, and its seven task actions (`task-update`, `task-start`, `task-complete`, `task-cancel`, `task-wake`, `task-request-changes`, `task-archive`) have no in-tree client. Shipped calls now reach 58 served ids, 53 of them Conn's, across 50 allowlist arms and 82 shipped use records, and 287 served ids have no in-tree client.
 - **Conn Server Hub annotations (8D-1a Pt2c-i):** `conn-server orbit_link`'s `HubAnnotationClient` sends Hub's eight annotation routes for the Orbit-managed checkout: `POST /api/v1/annotations` (`annotation-create`, with its sha256 `capture_id` as `Idempotency-Key`), `GET /api/v1/annotations` (`annotation-list`), `POST` `/claim`, `/complete`, `/release` and `/reassign` under `/api/v1/annotations/{annotation}`, `PATCH /api/v1/annotations/{annotation}` (`annotation-update`) and `DELETE /api/v1/annotations/{annotation}` (`annotation-delete`). Each goes through `self.call("METHOD", ...)`, so the extractor and the literal scan each find it; two boundaries pin `call()` as the only transport use and the eight sites. `annotation-resolve-target` has no in-tree client. Shipped calls now reach 66 served ids, 61 of them Conn's, across 50 allowlist arms and 98 shipped use records, and 282 served ids have no in-tree client.
 - **Conn Server Hub annotation screenshots (8D-1a Pt2c-ii):** when a managed draft's thread launches, `conn-server orbit_link` uploads each staged capture's screenshot with `PUT /api/v1/annotations/{annotation}/screenshot` (`annotation-screenshot-upload`), the file's bytes with `Content-Type` `image/png`, `image/jpeg` or `image/webp`. The client downloads the owner thread's screenshot with `GET /api/v1/annotations/{annotation}/screenshot` (`annotation-screenshot-download`) and accepts the same image types up to 8 MiB. Both calls keep the method and path on one line so the extractor and literal scan find all ten annotation routes.
@@ -116,9 +116,9 @@ The release 2214 list of 46 ids is history, not coverage. This file uses it to n
 
 ## Conn decisions
 
-A Conn client is Conn for Mac, the iPhone app or the shared core they use (`conn-orbit`, `conn-ffi`). The `commander` block in `callers.json` decides each request that a Conn client makes or made and that `docs/openapi.json` does not serve (Orbit plan 227, Phase 2D-5). It adds no route and changes no client.
+A Conn client is Conn for Mac, the iPhone app or the shared core they use (`conn-orbit`, `conn-ffi`). The `conn_client` block in `callers.json` decides each request that a Conn client makes or made and that `docs/openapi.json` does not serve (Orbit plan 227, Phase 2D-5). It adds no route and changes no client.
 
-A request is either a live gap call (a status in `GAP_STATUSES`) from a client in `commander.clients`, or a release 2214 id that `operations.txt` marks `unsupported`. A live call is matched by client, method, path shape, file and status. A decision or an exclusion for one live call names `file`, `status` and the number of `sites`. The check counts real source sites, so one row whose `count` covers two sites still needs `sites: 2`. A new file, a new status or an extra site is therefore a new, unclassified call. Each request ends in exactly one state:
+A request is either a live gap call (a status in `GAP_STATUSES`) from a client in `conn_client.clients`, or a release 2214 id that `operations.txt` marks `unsupported`. A live call is matched by client, method, path shape, file and status. A decision or an exclusion for one live call names `file`, `status` and the number of `sites`. The check counts real source sites, so one row whose `count` covers two sites still needs `sites: 2`. A new file, a new status or an extra site is therefore a new, unclassified call. Each request ends in exactly one state:
 
 | State | Meaning | What the check requires |
 | --- | --- | --- |
@@ -126,15 +126,15 @@ A request is either a live gap call (a status in `GAP_STATUSES`) from a client i
 | `replaced` with `lost` | As above, but fields or behavior are gone | `lost` names `what`, `owner` and `impact`. It stays `adopted: false` with `decide: "Nick"`, because the lost part is a removal. |
 | `removal` | No served operation does the work | `owner` and `impact`, `adopted: false`, `decide: "Nick"`. `partial` may name served operations that keep part of it. |
 | `excluded` | Another slice owns it | Only a call in `callers.py`'s `EXCLUDABLE`, under its owning slice. The list is empty since 2D-4 removed the iPhone's push pair, so no call can be excluded. `test_callers.py` plants a synthetic pair to keep proving the rule. |
-| `station` | Conn Server owns it | A GAP id with its `inventory.json` retirement, or a `commander.station` entry with an owner and a reason. |
+| `conn_server` | Conn Server owns it | A GAP id with its `inventory.json` retirement, or a `conn_client.station` entry with an owner and a reason. |
 
-`commander` also fails, with `coverage incomplete`, when the scan has any other problem, such as a call that no row covers. The check fails on a gap call from a client in neither `clients` nor `station_clients`, on an unclassified Conn call, on an unsupported id with no state or with two, on a decision whose request Hub serves, and on a decision or exclusion whose call is gone. A decision is not an approval. Nothing here authorizes a removal: Nick decides each `removal` and `lost` before any adoption.
+`conn_client` also fails, with `coverage incomplete`, when the scan has any other problem, such as a call that no row covers. The check fails on a gap call from a client in neither `clients` nor `conn_server_clients`, on an unclassified Conn call, on an unsupported id with no state or with two, on a decision whose request Hub serves, and on a decision or exclusion whose call is gone. A decision is not an approval. Nothing here authorizes a removal: Nick decides each `removal` and `lost` before any adoption.
 
 ### Before and after
 
-With `decisions`, `excluded` and `station` emptied in a disposable copy, `commander` exits 1 with 30 unresolved requests: the 30 unsupported release 2214 ids (none is a GAP id since 2D-7). No live gap call is left since 2D-4. `test_callers.py` asserts that exact list.
+With `decisions`, `excluded` and `conn_server` emptied in a disposable copy, `conn_client` exits 1 with 30 unresolved requests: the 30 unsupported release 2214 ids (none is a GAP id since 2D-7). No live gap call is left since 2D-4. `test_callers.py` asserts that exact list.
 
-At this tree, `commander` lists 30 requests and exits 0: 0 unresolved, 7 replaced (5 with loss), 10 removals, 0 excluded and 13 Conn Server (0 GAP).
+At this tree, `conn_client` lists 30 requests and exits 0: 0 unresolved, 7 replaced (5 with loss), 10 removals, 0 excluded and 13 Conn Server (0 GAP).
 
 ### Replaced
 

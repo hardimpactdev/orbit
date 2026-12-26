@@ -103,7 +103,7 @@ def ensure_demo_repos(projects_dir: Path) -> tuple[Path, Path]:
         (
             demo_app,
             {
-                "README.md": "# conn-demo\n\nDeterministic parity workspace for Conn vs Commander.\n",
+                "README.md": "# conn-demo\n\nDeterministic parity workspace for Conn vs Conn.\n",
                 "src/sidebar.rs": "pub fn row_height() -> f32 {\n    52.0\n}\n",
                 "src/subagent_card.rs": "pub fn card_padding() -> f32 {\n    12.0\n}\n",
                 ".gitignore": "/target\n",

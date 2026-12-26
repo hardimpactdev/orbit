@@ -13,12 +13,12 @@
 //! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs the nested helper before the
 //!   outer app with Developer ID and hardened runtime. Fleet releases upload the verified ZIP
 //!   without Apple notarization.
-//! - **Conn Server** (`ApprovedBundle::Station`), without nested helpers
+//! - **Conn Server** (`ApprovedBundle::ConnServer`), without nested helpers
 //!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
-//! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Technician bundle
+//! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Agent bundle
 //!   release signing target (zero helpers, zero entitlements, library validation intact,
 //!   `OrbitAgentCommit`, `Orbit.icns`, no `signed_cef_runtime`).
-//! - **Darwin Technician** (`ApprovedBinary::DarwinTechnician`): standalone arm64
+//! - **Darwin Agent** (`ApprovedBinary::DarwinAgent`): standalone arm64
 //!   `orbit-agent` executable signing target (zero entitlements, library validation intact).
 //! - **Standalone Chromium (CEF) runtime** (`ApprovedChromium::CefFrameworkArm64`):
 //!   version-only CEF framework signing target on a physical signing Mac via the embedded trusted
@@ -2598,7 +2598,7 @@ fn hash_and_inspect_reader<R: io::Read>(
     ))
 }
 
-/// Thin 64-bit little-endian arm64 Mach-O (`MH_MAGIC_64` + `CPU_TYPE_ARM64`), matching Station's
+/// Thin 64-bit little-endian arm64 Mach-O (`MH_MAGIC_64` + `CPU_TYPE_ARM64`), matching Conn Server's
 /// `release-lib.mjs` `isArm64MachO`.
 pub(crate) fn is_arm64_macho(bytes: &[u8]) -> bool {
     bytes.len() >= 8
@@ -3268,7 +3268,7 @@ fn validate_bundle_policy(
     {
         check_plist(bundle.source_commit_plist_key(), &order.source_commit)?;
     }
-    // The historical Conn GPUI alias predates the display-name pin.
+    // The historical Conn for Mac alias predates the display-name pin.
     if layout.root == layout.app.names()[0]
         && matches!(
             bundle,
@@ -3306,7 +3306,7 @@ fn validate_bundle_policy(
                 .map_err(|err| ActionError::coded(error_code::POLICY_VIOLATION, err))?;
             // Reject any unexpected `Orbit*`, `*Cef*`, `*Chromium*`, or `*Bootstrap*` keys so
             // callers cannot smuggle untrusted URLs, extra Orbit metadata, or bootstrap markers
-            // into signed Commander builds.
+            // into signed Conn builds.
             for key in &plist.all_keys {
                 let lower = key.to_ascii_lowercase();
                 let is_approved_orbit_key = key == bundle.source_commit_plist_key()
@@ -3705,7 +3705,7 @@ struct ExecutablePair<'a> {
 }
 
 /// Proven thin arm64 Mach-O layout where `__LINKEDIT.vmsize` was page-rounded for a replaced code
-/// signature and left in place by `codesign --remove-signature` (mirroring Station's
+/// signature and left in place by `codesign --remove-signature` (mirroring Conn Server's
 /// `conn/apps/server/tools/release/release-lib.mjs` `retainedLayout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RetainedLayout {
@@ -5439,7 +5439,7 @@ fn run_app_sign_body(
     team_id: &str,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
-    // 2b. Commander signing requires real physical Mac checks (not a VM, consistent LocalHostName
+    // 2b. Conn signing requires real physical Mac checks (not a VM, consistent LocalHostName
     // and hostname -s) before touching object storage or archives.
     if builtin_bundle.requires_signed_cef_runtime() {
         chromium::verify_physical_signing_host(tools)?;
@@ -5841,7 +5841,7 @@ fn run_app_sign_body(
 
     // Bind the verified on-disk tree under `user/verify` back to immutable `in/signed.zip` using
     // symlink/hardlink/owner-safe fd traversal so a substituted `user/verify` tree cannot spoof
-    // `codesign --verify` or alter the re-extracted `Contents/Info.plist` (including Commander's
+    // `codesign --verify` or alter the re-extracted `Contents/Info.plist` (including Conn's
     // pinned `OrbitCef*` metadata) relative to `in/signed-Info.plist`.
     let verified_on_disk = scan_user_extracted_bundle(scratch, "verify", bundle_name)?;
     if verified_on_disk != verified_tree {
@@ -6268,9 +6268,9 @@ mod tests {
     use flate2::write::GzEncoder;
     use orbit_proto::macos_signing::{
         APP_RECEIPT_FIELDS, ApprovedBinary, BinarySignOrder, BinarySignReceipt,
-        CEF_UPSTREAM_SHA256, CEF_VERSION, COMMANDER_APP_RECEIPT_FIELDS, COMMANDER_FLAT_CEF_HELPERS,
-        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
-        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, InputArchive,
+        CEF_UPSTREAM_SHA256, CEF_VERSION, CONN_MAC_APP_RECEIPT_FIELDS, CONN_MAC_FLAT_CEF_HELPERS,
+        CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, CONN_MAC_NESTED_CEF_HOST_HELPERS,
+        CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, InputArchive,
         MAX_CEF_SIGNED_ZIP_BYTES, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_AGENT_BINARY_NAME,
         ORBIT_AGENT_IDENTIFIER, ObjectKey, SignedCefRuntimeBinding,
     };
@@ -6581,11 +6581,11 @@ mod tests {
         fs::write(out_zip, build_zip(&refs)).map_err(|e| e.to_string())
     }
 
-    fn station_plist(bundle_id: &str) -> String {
-        station_plist_with_meta(bundle_id, SAMPLE_VERSION, Some(SAMPLE_COMMIT))
+    fn conn_server_plist(bundle_id: &str) -> String {
+        conn_server_plist_with_meta(bundle_id, SAMPLE_VERSION, Some(SAMPLE_COMMIT))
     }
 
-    fn station_plist_with_meta(bundle_id: &str, version: &str, commit: Option<&str>) -> String {
+    fn conn_server_plist_with_meta(bundle_id: &str, version: &str, commit: Option<&str>) -> String {
         let commit_line = commit.map_or_else(String::new, |sha| {
             format!("\n  <key>ConnServerCommit</key><string>{sha}</string>")
         });
@@ -6619,7 +6619,7 @@ mod tests {
         .expect("valid sample signed CEF runtime binding")
     }
 
-    fn conn_gpui_helpers() -> Vec<ApprovedHelper> {
+    fn conn_mac_helpers() -> Vec<ApprovedHelper> {
         vec![
             ApprovedHelper::ConnBrowserPanel,
             ApprovedHelper::ConnDatabaseHelper,
@@ -6628,8 +6628,8 @@ mod tests {
         ]
     }
 
-    fn conn_gpui_plist(version: &str, commit: Option<&str>) -> String {
-        conn_gpui_plist_with_cef(
+    fn conn_mac_plist(version: &str, commit: Option<&str>) -> String {
+        conn_mac_plist_with_cef(
             version,
             commit,
             Some(CEF_VERSION),
@@ -6638,7 +6638,7 @@ mod tests {
         )
     }
 
-    fn conn_gpui_plist_with_cef(
+    fn conn_mac_plist_with_cef(
         version: &str,
         commit: Option<&str>,
         cef_version: Option<&str>,
@@ -6682,7 +6682,7 @@ mod tests {
         )
     }
 
-    fn station_zip_with_plist(plist: &str) -> Vec<u8> {
+    fn conn_server_zip_with_plist(plist: &str) -> Vec<u8> {
         let exe = fake_macho(b"conn-server-bin");
         build_zip(&[
             ZipFixtureEntry {
@@ -6733,27 +6733,27 @@ mod tests {
         ])
     }
 
-    fn station_zip() -> Vec<u8> {
-        station_zip_with_plist(&station_plist("dev.hardimpact.conn.server"))
+    fn conn_server_zip() -> Vec<u8> {
+        conn_server_zip_with_plist(&conn_server_plist("dev.hardimpact.conn.server"))
     }
 
-    fn conn_gpui_zip(include_db_helper: bool) -> Vec<u8> {
+    fn conn_mac_zip(include_db_helper: bool) -> Vec<u8> {
         let cef_helper = fake_macho(b"conn-web-standalone-helper");
-        conn_gpui_zip_with_helpers(
-            &conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)),
+        conn_mac_zip_with_helpers(
+            &conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)),
             include_db_helper,
             &cef_helper,
             &cef_helper,
         )
     }
 
-    fn conn_gpui_zip_with_helpers(
+    fn conn_mac_zip_with_helpers(
         plist: &str,
         include_db_helper: bool,
         cef_helper_exe: &[u8],
         cef_renderer_exe: &[u8],
     ) -> Vec<u8> {
-        conn_gpui_zip_rooted(
+        conn_mac_zip_rooted(
             ApprovedBundle::ConnGpui.bundle_name(),
             plist,
             include_db_helper,
@@ -6765,14 +6765,14 @@ mod tests {
     /// Builds a desktop ZIP under an arbitrary top-level `root` directory, so tests cover both
     /// `Conn.app` and the retained `Commander.app` identity. The main executable is the one
     /// `plist` names.
-    fn conn_gpui_zip_rooted(
+    fn conn_mac_zip_rooted(
         root: &str,
         plist: &str,
         include_db_helper: bool,
         cef_helper_exe: &[u8],
         cef_renderer_exe: &[u8],
     ) -> Vec<u8> {
-        conn_gpui_zip_rooted_with_extra(
+        conn_mac_zip_rooted_with_extra(
             root,
             plist,
             include_db_helper,
@@ -6782,8 +6782,8 @@ mod tests {
         )
     }
 
-    /// [`conn_gpui_zip_rooted`] plus extra bundle-relative `(path, mode, bytes)` members.
-    fn conn_gpui_zip_rooted_with_extra(
+    /// [`conn_mac_zip_rooted`] plus extra bundle-relative `(path, mode, bytes)` members.
+    fn conn_mac_zip_rooted_with_extra(
         root: &str,
         plist: &str,
         include_db_helper: bool,
@@ -7382,7 +7382,7 @@ mod tests {
                             if !is_nested_helper && self.faults.tamper_plist_commit_on_sign {
                                 fs::write(
                                     target.join("Contents/Info.plist"),
-                                    station_plist_with_meta(
+                                    conn_server_plist_with_meta(
                                         "dev.hardimpact.conn.server",
                                         SAMPLE_VERSION,
                                         Some("ffffffffffffffffffffffffffffffffffffffff"),
@@ -7393,7 +7393,7 @@ mod tests {
                             if !is_nested_helper && self.faults.tamper_plist_cef_on_sign {
                                 fs::write(
                                     target.join("Contents/Info.plist"),
-                                    conn_gpui_plist_with_cef(
+                                    conn_mac_plist_with_cef(
                                         SAMPLE_VERSION,
                                         Some(SAMPLE_COMMIT),
                                         Some(CEF_VERSION),
@@ -7751,11 +7751,11 @@ mod tests {
     }
 
     #[test]
-    fn signs_station_and_verifies_reextracted_package_and_receipt() {
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+    fn signs_conn_server_and_verifies_reextracted_package_and_receipt() {
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
-        // Exercise __LINKEDIT.vmsize page rounding on signature replacement (Station retainedLayout).
+        // Exercise __LINKEDIT.vmsize page rounding on signature replacement (Conn Server retainedLayout).
         let runner = FakeRunner::with_faults(Faults {
             grow_signature_past_page: true,
             ..Faults::default()
@@ -7771,11 +7771,11 @@ mod tests {
         assert_eq!(
             out_keys,
             APP_RECEIPT_FIELDS.iter().copied().collect::<BTreeSet<_>>(),
-            "Station receipt must omit signed_cef_runtime and preserve exact wire shape"
+            "Conn Server receipt must omit signed_cef_runtime and preserve exact wire shape"
         );
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
 
-        assert_eq!(receipt.bundle, ApprovedBundle::Station);
+        assert_eq!(receipt.bundle, ApprovedBundle::ConnServer);
         assert_eq!(receipt.bundle_id, "dev.hardimpact.conn.server");
         assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert!(receipt.signed_helpers.is_empty());
@@ -7854,7 +7854,7 @@ mod tests {
         assert!(!sign_call.contains(&"--deep".to_owned()));
         assert!(sign_call.contains(&format!(
             "=designated => {}",
-            ApprovedBundle::Station.designated_requirement(TEST_TEAM_ID)
+            ApprovedBundle::ConnServer.designated_requirement(TEST_TEAM_ID)
         )));
 
         // Verify re-extracted bundle under verify/ was verified.
@@ -7869,14 +7869,14 @@ mod tests {
                 .contains("/verify/Conn Server.app")
         );
 
-        // Station must preserve its existing tool surface without adding physical-mini probes.
+        // Conn Server must preserve its existing tool surface without adding physical-mini probes.
         assert!(
             !calls.iter().any(|a| {
                 a.contains(&chromium::SYSCTL_PATH.to_owned())
                     || a.contains(&chromium::SCUTIL_PATH.to_owned())
                     || a.contains(&chromium::HOSTNAME_PATH.to_owned())
             }),
-            "Station signing must not alter its existing tool invocation surface"
+            "Conn Server signing must not alter its existing tool invocation surface"
         );
 
         let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
@@ -7887,10 +7887,10 @@ mod tests {
     }
 
     #[test]
-    fn signs_commander_and_verifies_cef_binding_physical_mini_entitlements_and_receipt() {
-        let zip = conn_gpui_zip(true);
+    fn signs_conn_mac_and_verifies_cef_binding_physical_mini_entitlements_and_receipt() {
+        let zip = conn_mac_zip(true);
         let binding = sample_signed_cef_binding();
-        let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
         let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
         order
             .validate()
@@ -7903,7 +7903,7 @@ mod tests {
         });
 
         let out = run(&mini_root_host(), &objects, &runner, &params)
-            .expect("Commander release signing must succeed on physical mini with valid CEF pin");
+            .expect("Conn release signing must succeed on physical mini with valid CEF pin");
         let out_keys: BTreeSet<&str> = out
             .as_object()
             .expect("receipt object")
@@ -7912,20 +7912,20 @@ mod tests {
             .collect();
         assert_eq!(
             out_keys,
-            COMMANDER_APP_RECEIPT_FIELDS
+            CONN_MAC_APP_RECEIPT_FIELDS
                 .iter()
                 .copied()
                 .collect::<BTreeSet<_>>(),
-            "Commander receipt must match exact wire shape including signed_cef_runtime"
+            "Conn receipt must match exact wire shape including signed_cef_runtime"
         );
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
         receipt
             .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
-            .expect("Commander receipt must validate against order");
+            .expect("Conn receipt must validate against order");
         assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
         assert_eq!(receipt.bundle_id, "dev.hardimpact.conn");
         assert_eq!(receipt.team_id, TEST_TEAM_ID);
-        assert_eq!(receipt.signed_helpers, conn_gpui_helpers());
+        assert_eq!(receipt.signed_helpers, conn_mac_helpers());
         assert_eq!(receipt.signed_cef_runtime.as_ref(), Some(&binding));
 
         let uploaded = objects.out_bucket.borrow();
@@ -8010,7 +8010,7 @@ mod tests {
     }
 
     fn sign_desktop_zip(id: &str, zip: Vec<u8>) -> (Result<Value, ActionError>, FakeObjects) {
-        let mut params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let mut params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
         params["expected_bundle_id"] = id.into();
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::new();
@@ -8023,15 +8023,15 @@ mod tests {
     /// the received root. Every other top-level name, the other identity's root and a stale
     /// visible name are refused.
     #[test]
-    fn signs_conn_app_and_the_retained_commander_identity_only_under_their_own_ids() {
+    fn signs_conn_app_and_the_retained_conn_mac_identity_only_under_their_own_ids() {
         const CONN: &str = "dev.hardimpact.conn";
-        const COMMANDER: &str = "com.nckrtl.conn";
+        const CONN_MAC: &str = "com.nckrtl.conn";
         let oldest_root = orbit_proto::macos_signing::LEGACY_CONN_GPUI_BUNDLE_NAME;
         let cef_helper = fake_macho(b"conn-web-standalone-helper");
         let zip = |root: &str, plist: &str| {
-            conn_gpui_zip_rooted(root, plist, true, &cef_helper, &cef_helper)
+            conn_mac_zip_rooted(root, plist, true, &cef_helper, &cef_helper)
         };
-        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
         let named = |plist: &str, name: &str| {
             ["CFBundleName", "CFBundleDisplayName"]
                 .iter()
@@ -8042,18 +8042,18 @@ mod tests {
                     )
                 })
         };
-        let retained = plist.replace(CONN, COMMANDER).replace(
+        let retained = plist.replace(CONN, CONN_MAC).replace(
             "<key>CFBundleExecutable</key><string>conn</string>",
             "<key>CFBundleExecutable</key><string>conn-app</string>",
         );
-        let commander = named(&retained, "Commander");
+        let conn_mac = named(&retained, "Commander");
         let oldest = named(&retained, "Conn GPUI");
 
         for (id, root, plist) in [
             (CONN, "Conn.app", &plist),
-            (COMMANDER, "Commander.app", &commander),
-            (COMMANDER, oldest_root, &oldest),
-            (COMMANDER, oldest_root, &commander),
+            (CONN_MAC, "Commander.app", &conn_mac),
+            (CONN_MAC, oldest_root, &oldest),
+            (CONN_MAC, oldest_root, &conn_mac),
         ] {
             let (out, objects) = sign_desktop_zip(id, zip(root, plist));
             let receipt: AppSignReceipt = serde_json::from_value(
@@ -8077,8 +8077,8 @@ mod tests {
             (CONN, &plist, "Commander.app"),
             (CONN, &plist, oldest_root),
             (CONN, &plist, "Conn Server.app"),
-            (COMMANDER, &commander, "Conn.app"),
-            (COMMANDER, &commander, "Commander Dev.app"),
+            (CONN_MAC, &conn_mac, "Conn.app"),
+            (CONN_MAC, &conn_mac, "Commander Dev.app"),
         ] {
             let (out, objects) = sign_desktop_zip(id, zip(bad_root, plist));
             let err = out.expect_err(bad_root);
@@ -8094,7 +8094,7 @@ mod tests {
         );
         assert_ne!(missing_display, plist);
         for (label, bad_plist) in [
-            ("stale Commander CFBundleName", &stale),
+            ("stale Conn CFBundleName", &stale),
             ("missing CFBundleDisplayName", &missing_display),
         ] {
             let (out, objects) = sign_desktop_zip(CONN, zip("Conn.app", bad_plist));
@@ -8125,37 +8125,37 @@ mod tests {
         );
         assert!(objects.out_bucket.borrow().is_empty());
 
-        // The desktop names are the desktop app's alone: Station never accepts them.
-        assert!(!ApprovedBundle::Station.accepts_bundle_name("Conn.app"));
-        assert!(!ApprovedBundle::Station.accepts_bundle_name(oldest_root));
+        // The desktop names are the desktop app's alone: Conn Server never accepts them.
+        assert!(!ApprovedBundle::ConnServer.accepts_bundle_name("Conn.app"));
+        assert!(!ApprovedBundle::ConnServer.accepts_bundle_name(oldest_root));
     }
 
     #[test]
-    fn rejects_commander_physical_mini_binding_plist_framework_entitlement_and_helper_violations() {
-        let zip = conn_gpui_zip(true);
+    fn rejects_conn_mac_physical_mini_binding_plist_framework_entitlement_and_helper_violations() {
+        let zip = conn_mac_zip(true);
         let binding = sample_signed_cef_binding();
 
-        // 1. Order-level CEF binding validation: missing on Commander, forbidden on Station,
+        // 1. Order-level CEF binding validation: missing on Conn, forbidden on Conn Server,
         //    upstream/placeholder digest, and out-of-bounds archive_bytes refuse before any tool.
-        let mut missing_binding = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let mut missing_binding = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
         missing_binding
             .as_object_mut()
             .unwrap()
             .remove("signed_cef_runtime");
-        let mut station_with_binding = order_json(ApprovedBundle::Station, vec![], &station_zip());
-        station_with_binding.as_object_mut().unwrap().insert(
+        let mut conn_server_with_binding =
+            order_json(ApprovedBundle::ConnServer, vec![], &conn_server_zip());
+        conn_server_with_binding.as_object_mut().unwrap().insert(
             "signed_cef_runtime".to_owned(),
             serde_json::to_value(&binding).unwrap(),
         );
         let mut upstream_digest_binding =
-            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+            order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
         upstream_digest_binding["signed_cef_runtime"]["archive_sha256"] =
             json!(CEF_UPSTREAM_SHA256);
-        let mut undersized_binding =
-            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let mut undersized_binding = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
         undersized_binding["signed_cef_runtime"]["archive_bytes"] =
             json!(MIN_CEF_SIGNED_ZIP_BYTES - 1);
-        let mut oversized_binding = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let mut oversized_binding = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
         oversized_binding["signed_cef_runtime"]["archive_bytes"] =
             json!(MAX_CEF_SIGNED_ZIP_BYTES + 1);
         let incomplete_helpers = order_json(
@@ -8168,21 +8168,18 @@ mod tests {
         );
 
         for (params, label) in [
-            (missing_binding, "Commander missing signed_cef_runtime"),
-            (station_with_binding, "Station with signed_cef_runtime"),
+            (missing_binding, "Conn missing signed_cef_runtime"),
+            (
+                conn_server_with_binding,
+                "Conn Server with signed_cef_runtime",
+            ),
             (
                 upstream_digest_binding,
-                "Commander binding pointing to unsigned upstream CEF digest",
+                "Conn binding pointing to unsigned upstream CEF digest",
             ),
-            (
-                undersized_binding,
-                "Commander binding below min signed ZIP size",
-            ),
-            (
-                oversized_binding,
-                "Commander binding above max signed ZIP size",
-            ),
-            (incomplete_helpers, "Commander with incomplete helper set"),
+            (undersized_binding, "Conn binding below min signed ZIP size"),
+            (oversized_binding, "Conn binding above max signed ZIP size"),
+            (incomplete_helpers, "Conn with incomplete helper set"),
         ] {
             let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
             let runner = FakeRunner::new();
@@ -8194,7 +8191,7 @@ mod tests {
         }
 
         // 2. Physical mini checks refuse VMs and non-mini hostnames before touching archives.
-        let valid_params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let valid_params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
         for (faults, label) in [
             (
                 Faults {
@@ -8230,30 +8227,30 @@ mod tests {
         //    no unexpected Orbit/CEF/Chromium/bootstrap keys, and missing OrbitSourceCommit.
         let cef_helper_bin = fake_macho(b"conn-web-standalone-helper");
         let other_valid_sha = "102030405060708090a0b0c0d0e0f001102030405060708090a0b0c0d0e0f001";
-        let string_bytes_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
+        let string_bytes_plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
             &format!("<integer>{SAMPLE_SIGNED_CEF_BYTES}</integer>"),
             &format!("<string>{SAMPLE_SIGNED_CEF_BYTES}</string>"),
         );
-        let unexpected_orbit_key_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
+        let unexpected_orbit_key_plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
             .replace(
                 "<key>CFBundleURLTypes</key>",
                 "<key>OrbitCefReleaseUrl</key><string>https://evil.example/cef.zip</string>\n  <key>CFBundleURLTypes</key>",
             );
-        let bootstrap_key_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
+        let bootstrap_key_plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)).replace(
             "<key>CFBundleURLTypes</key>",
             "<key>OrbitBootstrapMode</key><true/>\n  <key>CFBundleURLTypes</key>",
         );
         for (bad_plist, label) in [
             (
-                conn_gpui_plist_with_cef(SAMPLE_VERSION, Some(SAMPLE_COMMIT), None, None, None),
+                conn_mac_plist_with_cef(SAMPLE_VERSION, Some(SAMPLE_COMMIT), None, None, None),
                 "unpinned-bootstrap bundle (no OrbitCef* keys)",
             ),
             (
-                conn_gpui_plist(SAMPLE_VERSION, None),
+                conn_mac_plist(SAMPLE_VERSION, None),
                 "missing OrbitSourceCommit",
             ),
             (
-                conn_gpui_plist_with_cef(
+                conn_mac_plist_with_cef(
                     SAMPLE_VERSION,
                     Some(SAMPLE_COMMIT),
                     Some("156.0.99"),
@@ -8263,7 +8260,7 @@ mod tests {
                 "mismatched OrbitCefVersion",
             ),
             (
-                conn_gpui_plist_with_cef(
+                conn_mac_plist_with_cef(
                     SAMPLE_VERSION,
                     Some(SAMPLE_COMMIT),
                     Some(CEF_VERSION),
@@ -8273,7 +8270,7 @@ mod tests {
                 "mismatched OrbitCefArchiveSha256 vs Hub-approved binding",
             ),
             (
-                conn_gpui_plist_with_cef(
+                conn_mac_plist_with_cef(
                     SAMPLE_VERSION,
                     Some(SAMPLE_COMMIT),
                     Some(CEF_VERSION),
@@ -8283,7 +8280,7 @@ mod tests {
                 "mismatched OrbitCefArchiveBytes vs Hub-approved binding",
             ),
             (
-                conn_gpui_plist_with_cef(
+                conn_mac_plist_with_cef(
                     SAMPLE_VERSION,
                     Some(SAMPLE_COMMIT),
                     Some(CEF_VERSION),
@@ -8298,16 +8295,16 @@ mod tests {
             ),
             (
                 unexpected_orbit_key_plist,
-                "unexpected OrbitCefReleaseUrl key in Commander Info.plist",
+                "unexpected OrbitCefReleaseUrl key in Conn Info.plist",
             ),
             (
                 bootstrap_key_plist,
-                "unexpected OrbitBootstrapMode key in Commander Info.plist",
+                "unexpected OrbitBootstrapMode key in Conn Info.plist",
             ),
         ] {
             let bad_zip =
-                conn_gpui_zip_with_helpers(&bad_plist, true, &cef_helper_bin, &cef_helper_bin);
-            let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &bad_zip);
+                conn_mac_zip_with_helpers(&bad_plist, true, &cef_helper_bin, &cef_helper_bin);
+            let params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &bad_zip);
             let objects = FakeObjects::with_input("sign-in-00000001", bad_zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -8315,17 +8312,23 @@ mod tests {
             assert!(objects.out_bucket.borrow().is_empty(), "{label} uploaded");
         }
 
-        // Station also refuses unexpected Orbit*/CEF/bootstrap keys.
-        let station_with_orbit_key = station_plist("dev.hardimpact.conn.server").replace(
+        // Conn Server also refuses unexpected Orbit*/CEF/bootstrap keys.
+        let conn_server_with_orbit_key = conn_server_plist("dev.hardimpact.conn.server").replace(
             "<key>LSUIElement</key><true/>",
             "<key>OrbitCefVersion</key><string>156.0.26</string>\n  <key>LSUIElement</key><true/>",
         );
-        let station_bad_zip = station_zip_with_plist(&station_with_orbit_key);
-        let station_bad_params = order_json(ApprovedBundle::Station, vec![], &station_bad_zip);
-        let objects = FakeObjects::with_input("sign-in-00000001", station_bad_zip);
+        let conn_server_bad_zip = conn_server_zip_with_plist(&conn_server_with_orbit_key);
+        let conn_server_bad_params =
+            order_json(ApprovedBundle::ConnServer, vec![], &conn_server_bad_zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", conn_server_bad_zip);
         let runner = FakeRunner::new();
-        let err = run(&mini_root_host(), &objects, &runner, &station_bad_params)
-            .expect_err("Station must reject OrbitCef* keys");
+        let err = run(
+            &mini_root_host(),
+            &objects,
+            &runner,
+            &conn_server_bad_params,
+        )
+        .expect_err("Conn Server must reject OrbitCef* keys");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
         assert!(objects.out_bucket.borrow().is_empty());
 
@@ -8333,7 +8336,7 @@ mod tests {
         let app_exe = fake_macho(b"conn-app-bin");
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
         let db_exe = fake_macho(b"conn-database-helper-bin");
-        let valid_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let valid_plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
         let embedded_fw_zip = build_zip(&[
             ZipFixtureEntry {
                 path: "Conn.app/",
@@ -8393,7 +8396,7 @@ mod tests {
         ]);
         let embedded_fw_params = order_json(
             ApprovedBundle::ConnGpui,
-            conn_gpui_helpers(),
+            conn_mac_helpers(),
             &embedded_fw_zip,
         );
         let objects = FakeObjects::with_input("sign-in-00000001", embedded_fw_zip);
@@ -8417,9 +8420,9 @@ mod tests {
         // 6. Rejects diverged pre-sign bytes between conn-cef-helper and conn-cef-renderer.
         let helper_a = fake_macho(b"conn-web-helper-a");
         let helper_b = fake_macho(b"conn-web-helper-b");
-        let diverged_zip = conn_gpui_zip_with_helpers(&valid_plist, true, &helper_a, &helper_b);
+        let diverged_zip = conn_mac_zip_with_helpers(&valid_plist, true, &helper_a, &helper_b);
         let diverged_params =
-            order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &diverged_zip);
+            order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &diverged_zip);
         let objects = FakeObjects::with_input("sign-in-00000001", diverged_zip);
         let runner = FakeRunner::new();
         let err = run(&mini_root_host(), &objects, &runner, &diverged_params)
@@ -8488,7 +8491,7 @@ mod tests {
     }
 
     /// Builds a Commander ZIP in the nested `Contents/Helpers/Conn CEF Host.app` layout.
-    fn conn_gpui_nested_cef_host_zip(fixture: &NestedCefHostFixture) -> Vec<u8> {
+    fn conn_mac_nested_cef_host_zip(fixture: &NestedCefHostFixture) -> Vec<u8> {
         let (name, executable, id) = if fixture.retained {
             ("Commander", "conn-app", "com.nckrtl.conn")
         } else {
@@ -8496,7 +8499,7 @@ mod tests {
         };
         let root = format!("{name}.app");
         let host = format!("{root}/Contents/Helpers/{name} CEF Host.app");
-        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
+        let plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
             .replace(
                 "CFBundleName</key><string>Conn",
                 &format!("CFBundleName</key><string>{name}"),
@@ -8632,8 +8635,8 @@ mod tests {
     #[test]
     fn signs_helper_free_servers_and_the_conn_nested_host_with_matching_ids() {
         for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
-            let zip = station_zip_with_plist(&station_plist(id));
-            let mut params = order_json(ApprovedBundle::Station, vec![], &zip);
+            let zip = conn_server_zip_with_plist(&conn_server_plist(id));
+            let mut params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
             params["expected_bundle_id"] = id.into();
             let runner = FakeRunner::new();
             let receipt = run(
@@ -8655,14 +8658,14 @@ mod tests {
             (true, "com.nckrtl.conn", "dev.hardimpact.conn.cef-host"),
         ] {
             for host_identifier in [None, Some(foreign)] {
-                let zip = conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                let zip = conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                     retained,
                     host_identifier,
                     ..Default::default()
                 });
                 let mut params = order_json(
                     ApprovedBundle::ConnGpui,
-                    COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+                    CONN_MAC_NESTED_CEF_HOST_HELPERS.to_vec(),
                     &zip,
                 );
                 params["expected_bundle_id"] = id.into();
@@ -8696,8 +8699,8 @@ mod tests {
 
     #[test]
     fn signs_nested_cef_host_inside_out_with_closed_entitlements_and_rejects_mixed_layouts() {
-        let nested_helpers = COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec();
-        let zip = conn_gpui_nested_cef_host_zip(&NestedCefHostFixture::default());
+        let nested_helpers = CONN_MAC_NESTED_CEF_HOST_HELPERS.to_vec();
+        let zip = conn_mac_nested_cef_host_zip(&NestedCefHostFixture::default());
         let params = order_json(ApprovedBundle::ConnGpui, nested_helpers.clone(), &zip);
         let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
         order.validate().expect("nested CEF host order validates");
@@ -8705,7 +8708,7 @@ mod tests {
         let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
         let runner = FakeRunner::new();
         let out = run(&mini_root_host(), &objects, &runner, &params)
-            .expect("nested CEF host Commander must sign and verify");
+            .expect("nested CEF host Conn must sign and verify");
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
         receipt
             .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
@@ -8770,12 +8773,12 @@ mod tests {
         assert!(objects.out_bucket.borrow().is_empty());
 
         // Layout/order mismatches and malformed nested bundles are refused before signing.
-        let legacy_zip = conn_gpui_zip(true);
+        let legacy_zip = conn_mac_zip(true);
         let cases: Vec<(&str, Vec<u8>, Vec<ApprovedHelper>)> = vec![
             (
                 "legacy order for nested bundle",
                 zip.clone(),
-                conn_gpui_helpers(),
+                conn_mac_helpers(),
             ),
             (
                 "nested order for legacy bundle",
@@ -8784,7 +8787,7 @@ mod tests {
             ),
             (
                 "mixed flat CEF helpers and nested host",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                     mixed_flat_cef: true,
                     ..Default::default()
                 }),
@@ -8792,7 +8795,7 @@ mod tests {
             ),
             (
                 "nested host missing conn-cef-host",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                     omit_host_exe: true,
                     ..Default::default()
                 }),
@@ -8800,7 +8803,7 @@ mod tests {
             ),
             (
                 "diverged nested conn-cef-renderer",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                     diverged_renderer: true,
                     ..Default::default()
                 }),
@@ -8808,7 +8811,7 @@ mod tests {
             ),
             (
                 "wrong nested host identifier",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                     host_identifier: Some("dev.hardimpact.conn"),
                     ..Default::default()
                 }),
@@ -8828,7 +8831,7 @@ mod tests {
         // A mixed helper set in the order itself never validates.
         let mixed_params = order_json(
             ApprovedBundle::ConnGpui,
-            [conn_gpui_helpers(), vec![ApprovedHelper::ConnCefHost]].concat(),
+            [conn_mac_helpers(), vec![ApprovedHelper::ConnCefHost]].concat(),
             &zip,
         );
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
@@ -8842,13 +8845,13 @@ mod tests {
         assert!(objects.out_bucket.borrow().is_empty(), "{err}");
     }
 
-    /// Builds a legacy flat-CEF Commander ZIP that also ships `Contents/MacOS/conn-panel-service`
+    /// Builds a legacy flat-CEF Conn ZIP that also ships `Contents/MacOS/conn-panel-service`
     /// with `panel_service_exe` bytes.
-    fn conn_gpui_flat_panel_service_zip(panel_service_exe: &[u8]) -> Vec<u8> {
+    fn conn_mac_flat_panel_service_zip(panel_service_exe: &[u8]) -> Vec<u8> {
         let cef_helper = fake_macho(b"conn-web-standalone-helper");
-        conn_gpui_zip_rooted_with_extra(
+        conn_mac_zip_rooted_with_extra(
             ApprovedBundle::ConnGpui.bundle_name(),
-            &conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)),
+            &conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT)),
             true,
             &cef_helper,
             &cef_helper,
@@ -8867,8 +8870,8 @@ mod tests {
     #[test]
     fn signs_optional_panel_service_in_documented_order_with_zero_entitlements_in_both_layouts() {
         let panel_service_exe = fake_macho(b"conn-panel-service-bin");
-        let flat_zip = conn_gpui_flat_panel_service_zip(&panel_service_exe);
-        let nested_zip = conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+        let flat_zip = conn_mac_flat_panel_service_zip(&panel_service_exe);
+        let nested_zip = conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
             panel_service: true,
             ..Default::default()
         });
@@ -8899,17 +8902,17 @@ mod tests {
             (
                 "flat + panel service",
                 &flat_zip,
-                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
                 &flat_order,
             ),
             (
                 "nested + panel service",
                 &nested_zip,
-                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
                 &nested_order,
             ),
         ] {
-            // The order lists helpers in reverse; the Technician still signs inside-out.
+            // The order lists helpers in reverse; the Orbit Agent still signs inside-out.
             let mut order_helpers = layout.to_vec();
             order_helpers.reverse();
             let params = order_json(ApprovedBundle::ConnGpui, order_helpers, zip);
@@ -8956,15 +8959,11 @@ mod tests {
 
         // Older bundles without conn-panel-service keep signing in both layouts.
         for (label, zip, layout) in [
-            (
-                "legacy flat",
-                conn_gpui_zip(true),
-                COMMANDER_FLAT_CEF_HELPERS,
-            ),
+            ("legacy flat", conn_mac_zip(true), CONN_MAC_FLAT_CEF_HELPERS),
             (
                 "nested",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture::default()),
-                COMMANDER_NESTED_CEF_HOST_HELPERS,
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture::default()),
+                CONN_MAC_NESTED_CEF_HOST_HELPERS,
             ),
         ] {
             let params = order_json(ApprovedBundle::ConnGpui, layout.to_vec(), &zip);
@@ -8984,27 +8983,27 @@ mod tests {
 
         // Order/bundle mismatches and empty, misplaced, or mixed panel services are refused
         // before anything is signed.
-        let flat_with = COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS.to_vec();
-        let nested_with = COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS.to_vec();
+        let flat_with = CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS.to_vec();
+        let nested_with = CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS.to_vec();
         let cases: Vec<(&str, Vec<u8>, Vec<ApprovedHelper>)> = vec![
             (
                 "flat order without panel service for a bundle that ships one",
                 flat_zip.clone(),
-                COMMANDER_FLAT_CEF_HELPERS.to_vec(),
+                CONN_MAC_FLAT_CEF_HELPERS.to_vec(),
             ),
             (
                 "nested order without panel service for a bundle that ships one",
                 nested_zip.clone(),
-                COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+                CONN_MAC_NESTED_CEF_HOST_HELPERS.to_vec(),
             ),
             (
                 "flat panel service order for a bundle without one",
-                conn_gpui_zip(true),
+                conn_mac_zip(true),
                 flat_with.clone(),
             ),
             (
                 "nested panel service order for a bundle without one",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture::default()),
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture::default()),
                 nested_with.clone(),
             ),
             (
@@ -9014,17 +9013,17 @@ mod tests {
             ),
             (
                 "empty conn-panel-service",
-                conn_gpui_flat_panel_service_zip(&[]),
+                conn_mac_flat_panel_service_zip(&[]),
                 flat_with.clone(),
             ),
             (
                 "non-Mach-O conn-panel-service",
-                conn_gpui_flat_panel_service_zip(b"#!/bin/sh\nexit 0\n"),
+                conn_mac_flat_panel_service_zip(b"#!/bin/sh\nexit 0\n"),
                 flat_with.clone(),
             ),
             (
                 "conn-panel-service misplaced inside the nested host",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                     panel_service_in_host: true,
                     ..Default::default()
                 }),
@@ -9032,7 +9031,7 @@ mod tests {
             ),
             (
                 "conn-panel-service in both the outer app and the nested host",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                     panel_service: true,
                     panel_service_in_host: true,
                     ..Default::default()
@@ -9041,7 +9040,7 @@ mod tests {
             ),
             (
                 "mixed flat CEF helpers, nested host, and panel service",
-                conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                conn_mac_nested_cef_host_zip(&NestedCefHostFixture {
                     panel_service: true,
                     mixed_flat_cef: true,
                     ..Default::default()
@@ -9063,7 +9062,7 @@ mod tests {
         for bad in [
             vec![ApprovedHelper::ConnPanelService],
             [
-                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
                 &[ApprovedHelper::ConnCefHost],
             ]
             .concat(),
@@ -9080,10 +9079,10 @@ mod tests {
 
     #[test]
     fn rejects_changed_code_in_main_and_helper_executables_beyond_signature() {
-        // 1. Offline negative fixture: Station main executable code byte flipped during signing,
+        // 1. Offline negative fixture: Conn Server main executable code byte flipped during signing,
         // while keeping valid arm64 Mach-O structure and passing `codesign --verify`.
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::with_faults(Faults {
             tamper_executable_code_on_sign: true,
@@ -9203,17 +9202,17 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_release_version_and_source_commit_pre_and_post_sign() {
-        let wrong_version_zip = station_zip_with_plist(&station_plist_with_meta(
+        let wrong_version_zip = conn_server_zip_with_plist(&conn_server_plist_with_meta(
             "dev.hardimpact.conn.server",
             "9.9.9",
             Some(SAMPLE_COMMIT),
         ));
-        let wrong_commit_zip = station_zip_with_plist(&station_plist_with_meta(
+        let wrong_commit_zip = conn_server_zip_with_plist(&conn_server_plist_with_meta(
             "dev.hardimpact.conn.server",
             SAMPLE_VERSION,
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         ));
-        let missing_commit_zip = station_zip_with_plist(&station_plist_with_meta(
+        let missing_commit_zip = conn_server_zip_with_plist(&conn_server_plist_with_meta(
             "dev.hardimpact.conn.server",
             SAMPLE_VERSION,
             None,
@@ -9223,7 +9222,7 @@ mod tests {
             ("wrong_commit", wrong_commit_zip),
             ("missing_commit", missing_commit_zip),
         ] {
-            let params = order_json(ApprovedBundle::Station, vec![], &zip);
+            let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
             let objects = FakeObjects::with_input("sign-in-00000001", zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -9239,8 +9238,8 @@ mod tests {
         }
 
         // Post-sign tampering of ConnServerCommit fails verification.
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::with_faults(Faults {
             tamper_plist_commit_on_sign: true,
@@ -9254,8 +9253,8 @@ mod tests {
 
     #[test]
     fn refuses_non_aqua_session_and_maps_keychain_interaction_refusal() {
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
 
         // 1. launchctl managername returns Background -> refused before security find-identity.
         let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
@@ -9288,8 +9287,8 @@ mod tests {
 
     #[test]
     fn bounds_diagnostics_and_never_leaks_raw_tool_output_or_personal_label() {
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
         let huge_stderr = format!(
             "Developer ID Application: Alice Personal (9SVJ4SYB9B) TOKEN=s3cr3t-token {}\n",
             "x".repeat(65_536)
@@ -9323,8 +9322,8 @@ mod tests {
 
     #[test]
     fn fences_cancelled_and_expired_orders_before_upload() {
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
 
         // 1. Pre-cancelled order runs zero tools and uploads nothing.
         let cancel = Arc::new(AtomicBool::new(true));
@@ -9387,8 +9386,8 @@ mod tests {
 
     #[test]
     fn refuses_non_mini_host_non_macos_missing_user_and_inactive_console_session() {
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
 
         let cases = [
             (
@@ -9501,8 +9500,8 @@ mod tests {
 
     #[test]
     fn refuses_missing_revoked_or_ambiguous_developer_id_identity() {
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
 
         for bad_output in [
             "     0 valid identities found\n",
@@ -9528,8 +9527,8 @@ mod tests {
 
     #[test]
     fn refuses_input_digest_and_size_mismatch_before_extraction() {
-        let zip = station_zip();
-        let mut params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let mut params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
         params["input"]["sha256"] = json!("f".repeat(64));
 
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
@@ -9549,7 +9548,7 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_zip_containment_before_extraction() {
-        let plist = station_plist("dev.hardimpact.conn.server");
+        let plist = conn_server_plist("dev.hardimpact.conn.server");
         let exe = fake_macho(b"bin");
         let bad_zips: Vec<(&str, Vec<u8>)> = vec![
             (
@@ -9633,7 +9632,7 @@ mod tests {
         ];
 
         for (label, zip) in bad_zips {
-            let params = order_json(ApprovedBundle::Station, vec![], &zip);
+            let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
             let objects = FakeObjects::with_input("sign-in-00000001", zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -9656,8 +9655,8 @@ mod tests {
 
     #[test]
     fn rejects_extra_executables_nested_bundles_and_plist_mismatch() {
-        let good_plist = station_plist("dev.hardimpact.conn.server");
-        let wrong_plist = station_plist("com.example.spoof");
+        let good_plist = conn_server_plist("dev.hardimpact.conn.server");
+        let wrong_plist = conn_server_plist("com.example.spoof");
         let exe = fake_macho(b"main");
         let sneaky = fake_macho(b"sneaky");
 
@@ -9749,7 +9748,7 @@ mod tests {
             ("nested_framework", nested_fw),
             ("spoof_plist", spoof_plist),
         ] {
-            let params = order_json(ApprovedBundle::Station, vec![], &zip);
+            let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
             let objects = FakeObjects::with_input("sign-in-00000001", zip);
             let runner = FakeRunner::new();
             let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
@@ -9771,9 +9770,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_retired_station_helper_before_signing() {
-        let zip = station_zip();
-        let mut params = order_json(ApprovedBundle::Station, vec![], &zip);
+    fn rejects_retired_conn_server_helper_before_signing() {
+        let zip = conn_server_zip();
+        let mut params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
         params["helpers"] = serde_json::json!(["factory_portal"]);
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let runner = FakeRunner::new();
@@ -9787,8 +9786,8 @@ mod tests {
 
     #[test]
     fn rejects_post_sign_tampering_bad_signatures_entitlements_and_cleans_temp() {
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
 
         let apple_default_req = r#"designated => anchor apple generic and identifier "dev.hardimpact.conn.server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")"#;
 
@@ -10036,8 +10035,8 @@ mod tests {
 
     #[test]
     fn rejects_workspace_substitution_and_symlink_or_hardlink_redirection() {
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
 
         // External "private root file" on the same filesystem as `SCRATCH_PARENT` so hardlink
         // redirection tests exercise real `st_nlink > 1` checks rather than `EXDEV`.
@@ -10224,8 +10223,8 @@ mod tests {
         // 2. End-to-end `run_with_controls` regression: an in-flight cancelled `BoundedCommand`
         // during `codesign --force` propagates as `operation.cancelled` (not `SIGN_FAILED`),
         // uploads nothing, and cleans up the workspace.
-        let zip = station_zip();
-        let params = order_json(ApprovedBundle::Station, vec![], &zip);
+        let zip = conn_server_zip();
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
         let e2e_cancel = Arc::new(AtomicBool::new(false));
         let objects = FakeObjects::with_input("sign-in-00000001", zip);
         let fake_runner = FakeRunner::with_faults(Faults {
@@ -10356,7 +10355,7 @@ mod tests {
 
     fn binary_order_json(tar_gz_bytes: &[u8]) -> Value {
         let order = BinarySignOrder {
-            binary: ApprovedBinary::DarwinTechnician.into(),
+            binary: ApprovedBinary::DarwinAgent.into(),
             expected_identifier: ORBIT_AGENT_IDENTIFIER.to_owned(),
             source_commit: SAMPLE_COMMIT.to_owned(),
             input: InputArchive {
@@ -10369,7 +10368,7 @@ mod tests {
         serde_json::to_value(order).unwrap()
     }
 
-    fn darwin_technician_tar_gz() -> Vec<u8> {
+    fn darwin_agent_tar_gz() -> Vec<u8> {
         let macho = build_arm64_macho(b"orbit-agent-code", b"linker-adhoc-sig", 0);
         build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &macho, 0o755)
     }
@@ -10377,7 +10376,7 @@ mod tests {
     #[test]
     fn signs_both_agent_forms_under_the_ordered_identity() {
         let id = "dev.hardimpact.orbit-agent";
-        let tar = darwin_technician_tar_gz();
+        let tar = darwin_agent_tar_gz();
         let mut binary = binary_order_json(&tar);
         binary["expected_identifier"] = id.into();
         let plist = orbit_agent_plist_with_extra("").replace(ORBIT_AGENT_IDENTIFIER, id);
@@ -10406,7 +10405,7 @@ mod tests {
     }
 
     #[test]
-    fn signs_darwin_technician_and_verifies_reextracted_tarball_and_receipt() {
+    fn signs_darwin_agent_and_verifies_reextracted_tarball_and_receipt() {
         let unsigned_bin = build_arm64_macho(b"orbit-agent-code", b"linker-adhoc-sig", 0);
         let tar_gz = build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &unsigned_bin, 0o755);
         let params = binary_order_json(&tar_gz);
@@ -10419,7 +10418,7 @@ mod tests {
         });
 
         let value = run(&mini_root_host(), &objects, &runner, &params)
-            .expect("Darwin Technician signing must succeed");
+            .expect("Darwin Agent signing must succeed");
         let receipt: BinarySignReceipt = serde_json::from_value(value).unwrap();
         receipt
             .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
@@ -10490,7 +10489,7 @@ mod tests {
     }
 
     #[test]
-    fn signs_darwin_technician_with_benign_bsdtar_pax_and_strips_pax_on_output() {
+    fn signs_darwin_agent_with_benign_bsdtar_pax_and_strips_pax_on_output() {
         let macho = build_arm64_macho(b"orbit-agent-bsdtar", b"linker-adhoc-sig", 0);
         let mut pax = pax_record("mtime", "1700000000.1234");
         pax.extend_from_slice(&pax_record(
@@ -10520,7 +10519,7 @@ mod tests {
     }
 
     #[test]
-    fn signs_darwin_technician_from_pure_unsigned_macho_baseline() {
+    fn signs_darwin_agent_from_pure_unsigned_macho_baseline() {
         let signed_fixture = build_arm64_macho(b"orbit-agent-unsigned", b"tmp", 0);
         let pure_unsigned = strip_arm64_macho(&signed_fixture);
         let tar_gz = build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &pure_unsigned, 0o755);
@@ -10555,7 +10554,7 @@ mod tests {
 
         // 1. Not gzip (ZIP archive / random garbage).
         expect_err(
-            station_zip(),
+            conn_server_zip(),
             error_code::ARCHIVE_INVALID,
             "zip disguised as tar.gz",
         );
@@ -10710,7 +10709,7 @@ mod tests {
 
     #[test]
     fn rejects_altered_binary_tampered_output_and_wrong_team_or_session() {
-        let tar_gz = darwin_technician_tar_gz();
+        let tar_gz = darwin_agent_tar_gz();
         let params = binary_order_json(&tar_gz);
 
         // 1. Input digest mismatch.
@@ -10884,57 +10883,57 @@ mod tests {
     }
 
     #[test]
-    fn enforces_bundle_icon_plist_and_icns_file_for_station_and_commander() {
-        // 1. Station accepts `AppIcon.icns` suffix in CFBundleIconFile.
-        let station_suffix_plist = station_plist("dev.hardimpact.conn.server").replace(
+    fn enforces_bundle_icon_plist_and_icns_file_for_conn_server_and_conn_mac() {
+        // 1. Conn Server accepts `AppIcon.icns` suffix in CFBundleIconFile.
+        let conn_server_suffix_plist = conn_server_plist("dev.hardimpact.conn.server").replace(
             "<key>CFBundleIconFile</key><string>AppIcon</string>",
             "<key>CFBundleIconFile</key><string>AppIcon.icns</string>",
         );
-        let station_suffix_zip = station_zip_with_plist(&station_suffix_plist);
-        let params = order_json(ApprovedBundle::Station, vec![], &station_suffix_zip);
+        let conn_server_suffix_zip = conn_server_zip_with_plist(&conn_server_suffix_plist);
+        let params = order_json(ApprovedBundle::ConnServer, vec![], &conn_server_suffix_zip);
         run(
             &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", station_suffix_zip),
+            &FakeObjects::with_input("sign-in-00000001", conn_server_suffix_zip),
             &FakeRunner::new(),
             &params,
         )
-        .expect("Station with CFBundleIconFile=AppIcon.icns should succeed");
+        .expect("Conn Server with CFBundleIconFile=AppIcon.icns should succeed");
 
-        // 2. Station rejects missing or wrong CFBundleIconFile and missing/empty AppIcon.icns.
-        let station_missing_key =
-            station_zip_with_plist(&station_plist("dev.hardimpact.conn.server").replace(
+        // 2. Conn Server rejects missing or wrong CFBundleIconFile and missing/empty AppIcon.icns.
+        let conn_server_missing_key =
+            conn_server_zip_with_plist(&conn_server_plist("dev.hardimpact.conn.server").replace(
                 "\n  <key>CFBundleIconFile</key><string>AppIcon</string>",
                 "",
             ));
-        let station_wrong_key =
-            station_zip_with_plist(&station_plist("dev.hardimpact.conn.server").replace(
+        let conn_server_wrong_key =
+            conn_server_zip_with_plist(&conn_server_plist("dev.hardimpact.conn.server").replace(
                 "<key>CFBundleIconFile</key><string>AppIcon</string>",
                 "<key>CFBundleIconFile</key><string>Conn</string>",
             ));
-        let station_exe = fake_macho(b"conn-server-bin");
-        let good_station_plist = station_plist("dev.hardimpact.conn.server");
-        let station_missing_icns = build_zip(&[
+        let conn_server_exe = fake_macho(b"conn-server-bin");
+        let good_conn_server_plist = conn_server_plist("dev.hardimpact.conn.server");
+        let conn_server_missing_icns = build_zip(&[
             ZipFixtureEntry {
                 path: "Conn Server.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
-                data: good_station_plist.as_bytes(),
+                data: good_conn_server_plist.as_bytes(),
             },
             ZipFixtureEntry {
                 path: "Conn Server.app/Contents/MacOS/conn-server",
                 unix_mode: 0o100_755,
-                data: &station_exe,
+                data: &conn_server_exe,
             },
         ]);
-        let station_empty_icns = build_zip(&[
+        let conn_server_empty_icns = build_zip(&[
             ZipFixtureEntry {
                 path: "Conn Server.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
-                data: good_station_plist.as_bytes(),
+                data: good_conn_server_plist.as_bytes(),
             },
             ZipFixtureEntry {
                 path: "Conn Server.app/Contents/MacOS/conn-server",
                 unix_mode: 0o100_755,
-                data: &station_exe,
+                data: &conn_server_exe,
             },
             ZipFixtureEntry {
                 path: "Conn Server.app/Contents/Resources/AppIcon.icns",
@@ -10943,12 +10942,12 @@ mod tests {
             },
         ]);
         for (label, zip) in [
-            ("station_missing_icon_key", station_missing_key),
-            ("station_wrong_icon_key", station_wrong_key),
-            ("station_missing_icns", station_missing_icns),
-            ("station_empty_icns", station_empty_icns),
+            ("station_missing_icon_key", conn_server_missing_key),
+            ("station_wrong_icon_key", conn_server_wrong_key),
+            ("station_missing_icns", conn_server_missing_icns),
+            ("station_empty_icns", conn_server_empty_icns),
         ] {
-            let params = order_json(ApprovedBundle::Station, vec![], &zip);
+            let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
             let err = run(
                 &mini_root_host(),
                 &FakeObjects::with_input("sign-in-00000001", zip),
@@ -10961,8 +10960,8 @@ mod tests {
 
         // 3. Commander accepts `Conn.icns` suffix and rejects missing/wrong key or missing/empty Conn.icns.
         let cef = fake_macho(b"conn-web-standalone-helper");
-        let good_gpui_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
-        let gpui_suffix_zip = conn_gpui_zip_with_helpers(
+        let good_gpui_plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let gpui_suffix_zip = conn_mac_zip_with_helpers(
             &good_gpui_plist.replace(
                 "<key>CFBundleIconFile</key><string>Conn</string>",
                 "<key>CFBundleIconFile</key><string>Conn.icns</string>",
@@ -10973,7 +10972,7 @@ mod tests {
         );
         let params = order_json(
             ApprovedBundle::ConnGpui,
-            conn_gpui_helpers(),
+            conn_mac_helpers(),
             &gpui_suffix_zip,
         );
         run(
@@ -10984,13 +10983,13 @@ mod tests {
         )
         .expect("Commander with CFBundleIconFile=Conn.icns should succeed");
 
-        let gpui_missing_key = conn_gpui_zip_with_helpers(
+        let gpui_missing_key = conn_mac_zip_with_helpers(
             &good_gpui_plist.replace("\n  <key>CFBundleIconFile</key><string>Conn</string>", ""),
             true,
             &cef,
             &cef,
         );
-        let gpui_wrong_key = conn_gpui_zip_with_helpers(
+        let gpui_wrong_key = conn_mac_zip_with_helpers(
             &good_gpui_plist.replace(
                 "<key>CFBundleIconFile</key><string>Conn</string>",
                 "<key>CFBundleIconFile</key><string>AppIcon</string>",
@@ -11077,7 +11076,7 @@ mod tests {
             ("gpui_missing_icns", gpui_missing_icns),
             ("gpui_empty_icns", gpui_empty_icns),
         ] {
-            let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+            let params = order_json(ApprovedBundle::ConnGpui, conn_mac_helpers(), &zip);
             let err = run(
                 &mini_root_host(),
                 &FakeObjects::with_input("sign-in-00000001", zip),
@@ -11358,21 +11357,21 @@ mod tests {
         .expect_err("extra Orbit* key on Orbit.app must fail policy validation");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
 
-        // 3. OrbitAppCommit is still rejected on Station (its commit key is ConnServerCommit).
-        let station_with_orbit_app_commit = station_plist("dev.hardimpact.conn.server").replace(
+        // 3. OrbitAppCommit is still rejected on Conn Server (its commit key is ConnServerCommit).
+        let conn_server_with_orbit_app_commit = conn_server_plist("dev.hardimpact.conn.server").replace(
             "<key>LSUIElement</key><true/>",
             &format!(
                 "<key>OrbitAppCommit</key><string>{SAMPLE_COMMIT}</string>\n  <key>LSUIElement</key><true/>"
             ),
         );
-        let bad_station_zip = station_zip_with_plist(&station_with_orbit_app_commit);
+        let bad_conn_server_zip = conn_server_zip_with_plist(&conn_server_with_orbit_app_commit);
         let err = run(
             &mini_root_host(),
-            &FakeObjects::with_input("sign-in-00000001", bad_station_zip.clone()),
+            &FakeObjects::with_input("sign-in-00000001", bad_conn_server_zip.clone()),
             &FakeRunner::new(),
-            &order_json(ApprovedBundle::Station, vec![], &bad_station_zip),
+            &order_json(ApprovedBundle::ConnServer, vec![], &bad_conn_server_zip),
         )
-        .expect_err("OrbitAppCommit on Station must still fail policy validation");
+        .expect_err("OrbitAppCommit on Conn Server must still fail policy validation");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
     }
 

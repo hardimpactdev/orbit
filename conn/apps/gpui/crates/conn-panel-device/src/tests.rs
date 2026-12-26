@@ -335,14 +335,14 @@ fn a_state_stream_that_ends_before_any_state_shows_an_error_and_retry(cx: &mut T
 
 /// A loopback Hub that never grants a session.
 fn vm_candidate(rt: &tokio::runtime::Runtime) -> super::ScreenCandidate {
-    let gateway = conn_orbit::OrbitGateway::with_base_url("http://127.0.0.1:9").expect("test Hub");
+    let hub = conn_orbit::OrbitHub::with_base_url("http://127.0.0.1:9").expect("test Hub");
     super::ScreenCandidate {
         instance_id: 1,
         label: "mac-vm-1".to_owned(),
         host: Some("studio".to_owned()),
         current: false,
         runtime: rt.handle().clone(),
-        hub: conn_orbit::OrbitFleetClient::new(std::sync::Arc::new(gateway)),
+        hub: conn_orbit::OrbitFleetClient::new(std::sync::Arc::new(hub)),
     }
 }
 
@@ -513,10 +513,10 @@ fn blur(cx: &mut TestAppContext, window: AnyWindowHandle) {
 gpui_kit::actions!(vm_tests, [HostShortcut]);
 
 #[gpui_kit::test]
-fn focused_vm_intercepts_commander_shortcuts_only_with_a_visible_epoch(cx: &mut TestAppContext) {
+fn focused_vm_intercepts_conn_mac_shortcuts_only_with_a_visible_epoch(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (window, panel) = live_vm(cx, &rt);
-    // Commander also checks this context before handling root-level thread shortcuts.
+    // Conn also checks this context before handling root-level thread shortcuts.
     let vm_context = |cx: &mut TestAppContext| {
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
@@ -1441,11 +1441,7 @@ fn an_older_helper_gets_no_pause_and_resumes_from_a_keyframe(cx: &mut TestAppCon
     let (_window, panel) = parkable_vm(cx, &rt, false);
     show(cx, &panel, false);
     assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
-    assert_eq!(
-        parked(cx, &panel),
-        Some(true),
-        "Commander parks it all the same"
-    );
+    assert_eq!(parked(cx, &panel), Some(true), "Conn parks it all the same");
     show(cx, &panel, true);
     assert_eq!(sent(cx, &panel), [ScreenClientMessage::RequestKeyframe]);
     assert_eq!(parked(cx, &panel), Some(false));

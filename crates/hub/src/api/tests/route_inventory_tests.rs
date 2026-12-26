@@ -1,4 +1,4 @@
-//! The registered route catalogue, read from the real router of the test application, for the Gateway inventory
+//! The registered route catalogue, read from the real router of the test application, for the Hub inventory
 //! (`contracts/hub_inventory.py`). With `ORBIT_ROUTE_EXPORT=<file>` the test writes it there as JSON; without it,
 //! the test still checks what the export relies on. It changes no route: it reads `catalogue()`, the access scope
 //! `admit_caller` would pick, the idempotency table and, per route, the real router's answer to a request from an
@@ -11,16 +11,16 @@ use axum::http::StatusCode;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use super::GatewayRequests;
+use super::HubRequests;
 use crate::access::{self, Scope};
 use crate::api::idempotency::{CLUSTER_ENDPOINTS, ENDPOINTS, Endpoint, Scope as Replay, normalize};
 use crate::extensions::is_test_only;
 use crate::mcp::tool_name;
 use orbit_extension::Operation;
 
-/// No node has this address, so the Gateway knows no peer for it.
+/// No node has this address, so the Hub knows no peer for it.
 const STRANGER: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 250);
-const SCHEMA: &str = "orbit-gateway-routes/1";
+const SCHEMA: &str = "orbit-hub-routes/1";
 
 /// A stand-in value for a path parameter: an Operation id must be a UUID and an Instance id a number, as
 /// `access::scope` reads them.
@@ -61,7 +61,7 @@ fn access(operation: &Operation) -> &'static str {
         return "project";
     }
     match access::scope(&operation.method, &operation.path, &params) {
-        Scope::Gateway => "gateway",
+        Scope::Hub => "gateway",
         Scope::Peer => "peer",
         Scope::Collection => "collection",
         Scope::Node(_) => "node",

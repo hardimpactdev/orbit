@@ -42,7 +42,7 @@ fn websocket_serving_app() -> Application {
 }
 
 async fn mcp_call(s: &crate::api::tests::TestState, method: &str, params: Value) -> Value {
-    use crate::api::tests::GatewayRequests;
+    use crate::api::tests::HubRequests;
     let res = s
         .app
         .request(Method::POST, "/mcp")

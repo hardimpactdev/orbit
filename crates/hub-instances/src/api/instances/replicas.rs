@@ -1,4 +1,4 @@
-//! Gateway-owned development replica intent. Eligibility is checked at admission, dispatch,
+//! Hub-owned development replica intent. Eligibility is checked at admission, dispatch,
 //! publication and clone time. A replica has no Instance, Route, checkout or Conn record.
 use axum::{
     Json,
@@ -313,12 +313,12 @@ async fn enable_input(
     Ok(op)
 }
 
-/// Whether an active Gateway self-update or Node lifecycle/converge Operation on `source` or
+/// Whether an active Hub self-update or Node lifecycle/converge Operation on `source` or
 /// `destination` should defer an automatic replica refresh so it neither gets killed mid-stream
-/// by a Gateway restart (`operation.interrupted`) nor triggers `tool.agent_update_busy` on the
+/// by a Hub restart (`operation.interrupted`) nor triggers `tool.agent_update_busy` on the
 /// source node. Deferred refreshes are woken automatically when the blocking Operation finishes.
 async fn rollout_blocks_replica(source: &str, destination: &str) -> db::Result<bool> {
-    Ok(db::has_running_gateway_release().await?
+    Ok(db::has_running_hub_release().await?
         || db::has_running_node_operation(source).await?
         || db::has_running_node_operation(destination).await?)
 }
@@ -395,7 +395,7 @@ const NODE_NOT_READY: &[&str] = &[
     "instance.nested_fleet_unavailable",
 ];
 
-/// At Gateway start: starts a refresh again for every enabled replica whose last refresh ended without verifying the
+/// At Hub start: starts a refresh again for every enabled replica whose last refresh ended without verifying the
 /// default's current seed, whatever its failure.
 pub fn retry_all(state: AppState) {
     laravel::task::spawn(async move {
@@ -405,9 +405,9 @@ pub fn retry_all(state: AppState) {
     });
 }
 
-/// After a Gateway release finishes without a Linux fleet handover: wakes enabled replicas that
+/// After a Hub release finishes without a Linux fleet handover: wakes enabled replicas that
 /// missed a deployment or failed because a Node was not ready, without bypassing the readiness
-/// allowlist or repeated-timeout guard reserved for Gateway boot.
+/// allowlist or repeated-timeout guard reserved for Hub boot.
 pub fn retry_deferred_all(state: AppState) {
     laravel::task::spawn(async move {
         if let Err(e) = retry_with(&state, None, false).await {
@@ -454,7 +454,7 @@ async fn retry_with(state: &AppState, node: Option<&str>, startup: bool) -> db::
                 return Ok(None);
             }
             // A missed deployment always counts. Otherwise the last refresh is for the current seed: retry only one
-            // that did not verify, and outside Gateway startup only one that failed because a Node was not ready.
+            // that did not verify, and outside Hub startup only one that failed because a Node was not ready.
             if let Some(op) = transfer
                 && row.revision == records::revision(id).await?
             {
@@ -463,7 +463,7 @@ async fn retry_with(state: &AppState, node: Option<&str>, startup: bool) -> db::
                     .as_deref()
                     .is_some_and(|c| NODE_NOT_READY.contains(&c));
                 // A transfer that a non-startup signal retried and that timed out again waits for a deployment or
-                // Gateway start: a flapping Node does not start a full transfer each time it returns.
+                // Hub start: a flapping Node does not start a full transfer each time it returns.
                 let timed_out_again = op.input["retry"] == "node"
                     && op.error_code.as_deref() == Some("operation.timed_out");
                 if (op.status == db::Status::Succeeded && !row.invalid)
@@ -473,7 +473,7 @@ async fn retry_with(state: &AppState, node: Option<&str>, startup: bool) -> db::
                 }
             }
             // Wait for the signal instead of recording a refresh that cannot succeed yet, or that
-            // would collide with an active Gateway self-update or Node converge.
+            // would collide with an active Hub self-update or Node converge.
             if !state.presence.is_online(&i.node)
                 || !state.presence.is_online(&destination)
                 || rollout_blocks_replica(&i.node, &destination).await?

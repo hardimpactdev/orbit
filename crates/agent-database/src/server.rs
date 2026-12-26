@@ -156,8 +156,8 @@ pub fn volume(prefix: &str, slug: &str) -> String {
 }
 
 /// The kernel setting that lets Docker publish a server on an address the node does not hold yet.
-/// The file that names the servers the Gateway records active on this node, one slug each: `<state>/database-servers.json`.
-/// Only these servers are watched and started again; a server whose create failed, or that the Gateway does not know,
+/// The file that names the servers the Hub records active on this node, one slug each: `<state>/database-servers.json`.
+/// Only these servers are watched and started again; a server whose create failed, or that the Hub does not know,
 /// is left as it is.
 pub fn active_servers_file(state: &str) -> String {
     format!("{state}/database-servers.json")
@@ -203,7 +203,7 @@ pub fn update_active(path: &str, change: impl FnOnce(&mut BTreeSet<String>)) -> 
         .map_err(|e| format!("write {path}: {e}"))
 }
 
-/// What `node.converge` learns of each server the Gateway records on the node: its slug and whether the Gateway
+/// What `node.converge` learns of each server the Hub records on the node: its slug and whether the Hub
 /// records it `active`, `pending` (a server action runs; it records its own outcome) or anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recorded {
@@ -223,7 +223,7 @@ impl Recorded {
     }
 }
 
-/// Makes the active servers match the Gateway's records: an active server is in, a pending one keeps what its own
+/// Makes the active servers match the Hub's records: an active server is in, a pending one keeps what its own
 /// action records, and every other server, listed or not, is out.
 pub fn sync_active(path: &str, servers: &[(&str, Recorded)]) -> Result<(), String> {
     update_active(path, |active| {
@@ -856,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn the_active_servers_follow_the_gateways_records() {
+    fn the_active_servers_follow_the_hubs_records() {
         let dir = std::env::temp_dir().join(format!("orbit-db-active-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("database-servers.json");

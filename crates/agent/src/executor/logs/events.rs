@@ -2,7 +2,7 @@
 //! (`<prefix>.logs.<node>.<stream>`).
 //!
 //! Ported from the old Orbit agent's `apps/agent/src/logs/events.rs` (ADR 0153), which sent `client-log` and
-//! `client-log-end` frames on a Reverb channel. Frames keep Reverb's 10,000-byte cap, so the Gateway can relay each one
+//! `client-log-end` frames on a Reverb channel. Frames keep Reverb's 10,000-byte cap, so the Hub can relay each one
 //! to a viewer as it is.
 use super::limits::{TRUNCATED, floor_char_boundary};
 use serde::Serialize;

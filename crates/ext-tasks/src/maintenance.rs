@@ -59,7 +59,7 @@ pub(super) fn services(services: &mut Registrar) {
     services.instance_as::<dyn TaskGroupFinished>(Arc::new(GroupFinished));
 }
 
-/// Restarts the CI runners in the background and closes the maintenance rounds whose tasks ended while no Gateway
+/// Restarts the CI runners in the background and closes the maintenance rounds whose tasks ended while no Hub
 /// listened. Does nothing while Tasks is disabled.
 pub(super) async fn reconcile() -> HostResult<()> {
     runners::schedule_reconcile();

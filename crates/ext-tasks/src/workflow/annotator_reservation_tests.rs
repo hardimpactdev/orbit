@@ -174,7 +174,7 @@ async fn annotator_reservation_an_end_held_for_unsaved_work_keeps_the_reservatio
     published(&group).await;
     let fake = fake("awake").await;
     reserve(&group).await;
-    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
         "dirty",
         &[checkout_row(
             orbit_proto::INSTANCE_WORKSPACE,

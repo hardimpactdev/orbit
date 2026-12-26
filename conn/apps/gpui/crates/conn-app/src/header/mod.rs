@@ -41,7 +41,7 @@ use gpui_kit::{
 };
 
 use crate::a11y::ConnA11yExt as _;
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::icons;
 use crate::panels::chrome::ConnTooltipExt as _;
 use crate::shell::MACOS_TRAFFIC_LIGHTS_INSET_PX;
@@ -69,7 +69,7 @@ const NARROW_BREADCRUMB_GAP_PX: f32 = 6.0;
 /// `--control-radius: 0.5rem` (`8px`) on `SidebarTrigger`.
 const SIDEBAR_TOGGLE_RADIUS_PX: f32 = 8.0;
 
-/// Header state the chat header reads from `ConnApp`.
+/// Header state the chat header reads from `ConnMacApp`.
 pub(crate) struct ChatHeaderProps<'a> {
     pub(crate) shell: &'a ShellState,
     pub(crate) layout: &'a LayoutState,
@@ -115,7 +115,7 @@ pub(crate) fn header_project<'a>(
 #[must_use]
 pub(crate) fn render_chat_header(
     props: &ChatHeaderProps<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     #[cfg(test)]
     crate::render_stats::rendered(|c| &mut c.header);

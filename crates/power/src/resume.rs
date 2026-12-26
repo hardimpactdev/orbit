@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// Pages per pool item: one `process_madvise` and at most one `process_vm_readv` batch (`IOV_MAX`) per failed page plus one.
 const ITEM_PAGES: u64 = 1024;
 /// How long a wake waits for the app when its order names no `web.ready_seconds`. A thaw during a role converge (bridge, ACL and
-/// nftables rewrites, a `FrankenPHP` restart) can take seconds; the Gateway's held visit waits as long.
+/// nftables rewrites, a `FrankenPHP` restart) can take seconds; the Hub's held visit waits as long.
 pub(crate) const READY_BOUND: Duration = Duration::from_secs(30);
 /// One connect attempt's own bound, so a connect into a dropped route is tried again before the deadline.
 const CONNECT_BOUND: Duration = Duration::from_secs(2);
@@ -333,7 +333,7 @@ pub enum WebProbe {
 /// never serialize addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeOutcome {
-    /// What the wake did, as the Gateway records it.
+    /// What the wake did, as the Hub records it.
     pub receipt: WakeReceipt,
     /// The container's `eth0` address after the wake, when it has one.
     pub address: Option<IpAddr>,

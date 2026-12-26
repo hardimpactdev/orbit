@@ -1,10 +1,10 @@
-//! Ended Schedule runs, as the Instance containers report them, for the Gateway's run records (Orbit's
+//! Ended Schedule runs, as the Instance containers report them, for the Hub's run records (Orbit's
 //! `schedule:complete`).
 //!
 //! Each container's reporter ([`crate::executor::schedules::reporter`]) posts its held records to `reports.sock` as they land.
 //! [`serve`] names the container by the caller's cgroup, queues each run on the node ([`runs::accept`]) and answers what
-//! it now holds. [`deliver`] sends the queue to the Gateway on `<prefix>.agent.<node>.schedule_runs` and keeps each run
-//! until the Gateway answers `ok`; the Gateway keeps a run it already holds once.
+//! it now holds. [`deliver`] sends the queue to the Hub on `<prefix>.agent.<node>.schedule_runs` and keeps each run
+//! until the Hub answers `ok`; the Hub keeps a run it already holds once.
 //!
 //! The agent never execs into a container for this. It sends when a report arrives or the agent starts; only a send that
 //! failed is tried again, after a pause that doubles up to five minutes, while undelivered runs remain.
@@ -33,7 +33,7 @@ const LIMITS: Limits = Limits::new(32, Duration::from_secs(5))
     .one_request_per_connection();
 /// A report holds at most one line per Schedule of the container, each well under 128 bytes.
 const MAX_REPORT: usize = runs::MAX_REPORT_LINES * 128;
-/// How long the Gateway may take to answer one run.
+/// How long the Hub may take to answer one run.
 const REPLY: Duration = Duration::from_secs(10);
 /// The first and the longest pause before a failed send is tried again.
 const RETRY_FIRST: Duration = Duration::from_secs(5);
@@ -156,7 +156,7 @@ fn response(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     response
 }
 
-/// Sends the queued runs to the Gateway now, then each time a report queues more. A send that failed is tried again
+/// Sends the queued runs to the Hub now, then each time a report queues more. A send that failed is tried again
 /// after [`RETRY_FIRST`], doubling to [`RETRY_MAX`], or sooner when a report arrives.
 pub async fn deliver(
     client: async_nats::Client,
@@ -181,7 +181,7 @@ pub async fn deliver(
     }
 }
 
-/// Whether the Gateway now holds every queued run.
+/// Whether the Hub now holds every queued run.
 async fn send_queue(client: &async_nats::Client, subject: &str, settings: &Settings) -> bool {
     let read = settings.effective();
     let pending = match tokio::task::spawn_blocking(move || runs::pending(&read)).await {
@@ -217,7 +217,7 @@ async fn send_queue(client: &async_nats::Client, subject: &str, settings: &Setti
     all
 }
 
-/// Whether the Gateway holds the run.
+/// Whether the Hub holds the run.
 async fn report(client: &async_nats::Client, subject: &str, e: &Ended) -> bool {
     let payload = match serde_json::to_vec(&e.run) {
         Ok(p) => p,

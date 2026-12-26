@@ -118,7 +118,7 @@ impl Extension for Metrics {
     }
 }
 
-/// Adds Metrics to the Gateway's extension registry.
+/// Adds Metrics to the Hub's extension registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Metrics);
 }

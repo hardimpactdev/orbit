@@ -4,7 +4,7 @@
 //! after the process ends.
 //!
 //! The settings are fixed per provider: the server builds a new provider when the instance's
-//! entry changes (`conn_server::instances`), as T3 rebuilds the instance.
+//! entry changes (`conn_server::instances`), as upstream rebuilds the instance.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -151,7 +151,7 @@ impl AntigravityProvider {
         self.update(|observed| antigravity::auth_required(&self.settings, observed));
     }
 
-    /// The session events T3's driver forwards (`onConfigOptionsUpdated`,
+    /// The session events upstream's driver forwards (`onConfigOptionsUpdated`,
     /// `onAvailableCommands`); `cwd` is the session's workspace, `None` for a model refresh.
     fn observer(&self, cwd: Option<String>) -> session::Observer {
         let observed = self.observed.clone();
@@ -194,7 +194,7 @@ impl AntigravityProvider {
         let mut values = antigravity::model_option_values(options);
         values.push(current);
         for value in values {
-            // T3 ignores a refused selection; the observer hears the options it applied.
+            // Upstream ignores a refused selection; the observer hears the options it applied.
             let _ = session.set_config_option_in_order("model", &value).await;
         }
         session.drain().await;
@@ -265,7 +265,7 @@ impl AntigravityProvider {
         });
     }
 
-    /// Starts `agy acp` and opens a session in `cwd` (T3's `openSession` start); the session
+    /// Starts `agy acp` and opens a session in `cwd` (upstream's `openSession` start); the session
     /// reports the account and models. A throwaway's `control` may end the open; the agent is
     /// stopped then.
     async fn start(
@@ -297,7 +297,7 @@ impl AntigravityProvider {
             .await
             .unwrap_or(Err(antigravity::PROFILE_DIRECTORY_FAILED))
             .map_err(|detail| ProviderError::Failed {
-                // Not a setup step T3 shows as is ([`credential_failure`]).
+                // Not a setup step upstream shows as is ([`credential_failure`]).
                 operation: PROFILE_OPERATION,
                 detail: detail.into(),
             })?;
@@ -342,7 +342,7 @@ impl AntigravityProvider {
         let _ = gate.set(session.delegated_work_will_wake());
         let (initialize, setup) = session.handshake().await;
         self.session_started(&initialize, &setup, workspace.then_some(cwd.as_str()));
-        // T3 publishes the session, then its event stream: the metadata the agent sent
+        // Upstream publishes the session, then its event stream: the metadata the agent sent
         // while it started (its commands) lands on the signed-in entry.
         session.release_catalog_updates().await;
         Ok((session, events))
@@ -412,11 +412,11 @@ impl AntigravityProvider {
             }
             Err(error) => Err(error),
         };
-        // T3's finalizer (`AntigravityDriver.ts` `makeDisposableRuntime`): the agent has
+        // Upstream's finalizer (`AntigravityDriver.ts` `makeDisposableRuntime`): the agent has
         // stopped, so its files for this workspace can go, found by the id it returned. The
         // process's disposable slot went with it (`antigravity_slot`); this sweeps the legacy
         // shared folder too. Beyond
-        // T3: when the open ended with `session/new` unanswered, the agent may have stored the
+        // Upstream: when the open ended with `session/new` unanswered, the agent may have stored the
         // session already; its `.meta` names this scratch folder.
         let session_new = std::mem::take(&mut *lock(&session_new));
         #[cfg(test)]
@@ -440,7 +440,7 @@ impl AntigravityProvider {
     }
 
     /// `refreshModels`. A failure leaves the entry as the last check made it. The error
-    /// carries the text T3 shows for a failed explicit refresh.
+    /// carries the text upstream shows for a failed explicit refresh.
     async fn load_models(&self) -> ProviderResult<()> {
         let deadline = tokio::time::Instant::now() + MODEL_LOAD_TIMEOUT;
         let control = OpenControl {
@@ -462,9 +462,9 @@ impl AntigravityProvider {
             })
     }
 
-    /// T3's Antigravity sign-in without a browser (`antigravityAuthUsesBrowser` false): a
+    /// Upstream's Antigravity sign-in without a browser (`antigravityAuthUsesBrowser` false): a
     /// session with the credentials from the settings that publishes the catalog before it
-    /// succeeds, as T3's `onAuthenticated` does. The error carries T3's text.
+    /// succeeds, as upstream's `onAuthenticated` does. The error carries upstream's text.
     async fn check_credentials(&self, check: CredentialCheck) -> ProviderResult<()> {
         // Never start `agy` without a key: it would fall back to another sign-in.
         if !self.settings.has_key_sign_in() {
@@ -494,7 +494,7 @@ enum Purpose {
     Throwaway(OpenControl),
 }
 
-/// T3's `safeAuthFailure` without a browser: a setup failure's own text, fixed texts for the
+/// Upstream's `safeAuthFailure` without a browser: a setup failure's own text, fixed texts for the
 /// agent's known JSON-RPC errors, and one fixed text for the rest. The agent's own message
 /// never reaches the client: it can quote the credentials.
 fn credential_failure(error: &OpenError) -> &str {
@@ -524,7 +524,7 @@ fn credential_failure(error: &OpenError) -> &str {
     }
 }
 
-/// The profile's preparation, which T3 fails as a transport error (`authSupportError`): its
+/// The profile's preparation, which upstream fails as a transport error (`authSupportError`): its
 /// text shows when a session opens, while a check and a refresh show their fixed texts.
 const PROFILE_OPERATION: &str = "prepare-profile";
 
@@ -533,7 +533,7 @@ const SETUP_WORKSPACE_FAILED: &str = "Could not create an Antigravity setup work
 const RUNTIME_TEMP_FAILED: &str = "Could not create an Antigravity runtime temp directory.";
 /// The thread's app-data folder could not be made ready (or another process still holds it).
 const SLOT_FAILED: &str = "Could not prepare the Antigravity thread folder.";
-/// T3's `refreshModels` limit for the throwaway session.
+/// Upstream's `refreshModels` limit for the throwaway session.
 const MODEL_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// `AntigravityAuth.ts` texts for a failed credential check, copied by hand.
 const CREDENTIALS_FAILED: &str =
@@ -577,7 +577,7 @@ fn open_sign_in_required(error: &OpenError) -> bool {
     }
 }
 
-/// T3's texts: a sign-in instruction, a configuration or start failure's own text, the
+/// Upstream's texts: a sign-in instruction, a configuration or start failure's own text, the
 /// fixed text with the `python-socks` diagnostic, or the fixed text alone.
 fn refresh_failure_detail(error: &ProviderError) -> String {
     match error {
@@ -624,7 +624,7 @@ fn spawner(
             })?;
         let run_temp = make_run_temp(&dirs.runtime_temp)
             .map_err(|_| SpawnError::Setup(RUNTIME_TEMP_FAILED))?;
-        // T3's `prepareSpawn`: a log of this process's own, only when the profile lists enabled
+        // Upstream's `prepareSpawn`: a log of this process's own, only when the profile lists enabled
         // MCP servers, so the first prompt can wait for them in this process.
         let profile_mcp_log = (!antigravity::profile_mcp_servers(&dirs.profile).is_empty())
             .then(|| antigravity::profile_mcp_log_file(&dirs.profile))
@@ -666,7 +666,7 @@ fn spawner(
             env_remove: launch.env_remove,
             env_set: launch.env,
         };
-        // T3's `AcpSessionRuntime` runs `agy` in an agent scope too (`name: "acp"`).
+        // Upstream's `AcpSessionRuntime` runs `agy` in an agent scope too (`name: "acp"`).
         let target = conn_provider_support::agent_scope::ScopeTarget {
             name: "acp",
             thread_id: thread.clone(),
@@ -674,7 +674,7 @@ fn spawner(
         };
         let launch = conn_provider_support::agent_scope::current().wrap_spec_blocking(spec, target);
         let (events_tx, events) = mpsc::channel(session::EVENT_CAPACITY);
-        // T3's stderr handler: a sign-in URL there ends the session as one on stdout does.
+        // Upstream's stderr handler: a sign-in URL there ends the session as one on stdout does.
         let process = match Process::spawn_scoped(
             &launch,
             MAX_LINE_BYTES,
@@ -899,7 +899,7 @@ impl Provider for AntigravityProvider {
         Some(Box::pin(self.load_models()))
     }
 
-    /// Only with a configured key: T3's Google sign-in and Agent Platform's Application
+    /// Only with a configured key: upstream's Google sign-in and Agent Platform's Application
     /// Default Credentials are not served here.
     fn has_credential_check(&self) -> bool {
         self.settings.has_key_sign_in()
@@ -1207,7 +1207,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// T3's `publishCatalog`: each model is selected, then the original again, and the
+    /// Upstream's `publishCatalog`: each model is selected, then the original again, and the
     /// updates the agent sends before each reply are applied before the session closes. Each
     /// model keeps the thinking levels it reported; here `gemini-b` reports its own through a
     /// `config_option_update` ahead of an empty reply.
@@ -1265,7 +1265,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's sign-in runs `publishCatalog` before it succeeds (`onAuthenticated`): a
+    /// Upstream's sign-in runs `publishCatalog` before it succeeds (`onAuthenticated`): a
     /// credential check lists each model's own thinking levels, as a refresh does.
     #[tokio::test(flavor = "current_thread")]
     async fn a_credential_check_lists_each_models_thinking_levels() {
@@ -1302,7 +1302,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's "closes refresh processes and clears account metadata when Google sign-in is
+    /// Upstream's "closes refresh processes and clears account metadata when Google sign-in is
     /// required": the entry turns unauthenticated without the account's models before the
     /// refresh fails with the sign-in instruction, and health checks stop loading models.
     #[tokio::test(flavor = "current_thread")]
@@ -1348,7 +1348,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's `isAntigravitySignInRequiredError` and `refreshFailureDetail` on error replies.
+    /// Upstream's `isAntigravitySignInRequiredError` and `refreshFailureDetail` on error replies.
     #[test]
     fn error_replies_keep_t3s_sign_in_and_python_socks_texts() {
         use crate::protocol::RpcError;
@@ -1412,7 +1412,7 @@ mod tests {
         assert!(detail.as_deref().is_some_and(|d| !d.contains("sk-secret")));
     }
 
-    /// T3's `configOptionUpdates` check: an update the agent pushed while a selection was in
+    /// Upstream's `configOptionUpdates` check: an update the agent pushed while a selection was in
     /// flight is newer than the selection's reply, which stays out.
     #[tokio::test(flavor = "current_thread")]
     async fn an_update_during_a_selection_beats_its_stale_reply() {
@@ -1445,7 +1445,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3 consumes `AvailableCommandsUpdated` and drains the events before it closes the
+    /// Upstream consumes `AvailableCommandsUpdated` and drains the events before it closes the
     /// session, also when no model switch runs.
     #[tokio::test(flavor = "current_thread")]
     async fn a_refresh_without_a_model_switch_keeps_the_agents_commands() {
@@ -1467,7 +1467,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's expired-sign-in fixture: `agy` prints a plain-text sign-in URL. The refresh stops
+    /// Upstream's expired-sign-in fixture: `agy` prints a plain-text sign-in URL. The refresh stops
     /// the agent, and a client already subscribed sees the unauthenticated entry before the
     /// sign-in error returns.
     #[tokio::test(flavor = "current_thread")]
@@ -1514,9 +1514,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// `parseAntigravityAuthorizationUrl` and T3's stdout and stderr signals.
+    /// `parseAntigravityAuthorizationUrl` and upstream's stdout and stderr signals.
     #[test]
-    fn sign_in_urls_are_recognised_as_t3_recognises_them() {
+    fn sign_in_urls_are_recognised_as_upstream_recognises_them() {
         let url = "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2F&state=fixture-state";
         assert!(antigravity::is_authorization_url(url));
         for bad in [
@@ -1653,7 +1653,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's refresh is scoped: its 90 s limit interrupts an agent that never answers
+    /// Upstream's refresh is scoped: its 90 s limit interrupts an agent that never answers
     /// `initialize`, and the scope stops that agent before the refresh answers.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_refresh_that_times_out_in_initialize_stops_the_agent() {
@@ -1676,7 +1676,7 @@ mod tests {
     }
 
     /// After a sign-in failure clears the account's metadata, the retry's commands, sent
-    /// while the agent starts, land on the signed-in entry: T3 publishes the session before
+    /// while the agent starts, land on the signed-in entry: upstream publishes the session before
     /// it delivers the session's events.
     #[tokio::test(flavor = "current_thread")]
     async fn a_retry_after_a_sign_in_failure_keeps_the_agents_commands() {
@@ -1803,7 +1803,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's start checks the recorded termination when it commits: a sign-in URL right
+    /// Upstream's start checks the recorded termination when it commits: a sign-in URL right
     /// behind the final `session/new` reply fails the open, signs out, and releases none of
     /// the commands held since the start.
     #[tokio::test(flavor = "current_thread")]
@@ -1848,7 +1848,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's `refreshModels` starts its throwaway session as the agent opens it: the catalog
+    /// Upstream's `refreshModels` starts its throwaway session as the agent opens it: the catalog
     /// starts from the agent's own model.
     #[tokio::test(flavor = "current_thread")]
     async fn a_model_refresh_starts_from_the_agents_current_model() {
@@ -1869,7 +1869,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's runtime publishes one root session: another session's commands and options stay
+    /// Upstream's runtime publishes one root session: another session's commands and options stay
     /// out, and the root's commands sent before `session/new` answered still count.
     #[tokio::test(flavor = "current_thread")]
     async fn only_the_root_sessions_metadata_reaches_the_entry() {
@@ -2046,7 +2046,7 @@ done
         found
     }
 
-    /// T3 interrupts the check and its scope ends the agent and removes both temp folders
+    /// Upstream interrupts the check and its scope ends the agent and removes both temp folders
     /// (`AntigravityDriver.ts`): when the check returns, the agent is gone and so are they.
     #[tokio::test(flavor = "current_thread")]
     async fn a_cancelled_check_stops_the_agent_and_removes_its_folders() {
@@ -2079,7 +2079,7 @@ done
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A rejected key gets T3's fixed text, never the agent's message (it can quote the
+    /// A rejected key gets upstream's fixed text, never the agent's message (it can quote the
     /// key), and the agent and its folders go as on a cancel.
     #[tokio::test(flavor = "current_thread")]
     async fn a_rejected_key_shows_t3s_text_without_the_agents_message() {
@@ -2216,7 +2216,7 @@ done
         path
     }
 
-    /// T3's `makeDisposableRuntime` finalizer (`removeAntigravitySessionFiles`): after a
+    /// Upstream's `makeDisposableRuntime` finalizer (`removeAntigravitySessionFiles`): after a
     /// check succeeds and the agent closes, the session it opened in the check's workspace is
     /// gone; another workspace's session and the user's own history stay.
     #[tokio::test(flavor = "current_thread")]
@@ -2331,7 +2331,7 @@ done
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Beyond T3, which keeps them: a check cancelled after the agent stored its session but
+    /// Beyond upstream, which keeps them: a check cancelled after the agent stored its session but
     /// before `session/new` answered still removes that session's files, found by the
     /// scratch folder its `.meta` names.
     #[tokio::test(flavor = "current_thread")]
@@ -2376,7 +2376,7 @@ done
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// T3 fails a profile it cannot prepare as a transport error (`authSupportError`), not a
+    /// Upstream fails a profile it cannot prepare as a transport error (`authSupportError`), not a
     /// setup error: a check shows its fixed text, and so does a refresh. The server's own
     /// setup steps keep their text (`local_setup_failures_keep_the_servers_text`).
     #[tokio::test(flavor = "current_thread")]
@@ -2406,7 +2406,7 @@ done
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// T3's `safeAuthFailure` shows a `ProviderSetupError`'s own text: a missing executable
+    /// Upstream's `safeAuthFailure` shows a `ProviderSetupError`'s own text: a missing executable
     /// and an unusable scratch folder are local problems, not rejected credentials.
     #[tokio::test(flavor = "current_thread")]
     async fn local_setup_failures_keep_the_servers_text() {

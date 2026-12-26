@@ -485,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn picks_like_t3() {
+    fn picks_like_upstream() {
         let s = state();
         let ambiguous = pick(&s, Some("a"), None, None).err().map(|e| e.message());
         assert_eq!(

@@ -1,4 +1,4 @@
-//! Publish typed client events through the Gateway's post-commit outbox.
+//! Publish typed client events through the Hub's post-commit outbox.
 
 use serde::Serialize;
 
@@ -59,7 +59,7 @@ impl<T> std::fmt::Debug for LiveEvent<T> {
     }
 }
 
-/// A validated event ready for the Gateway's outbox. Construct it through publish.
+/// A validated event ready for the Hub's outbox. Construct it through publish.
 pub struct PendingEvent {
     kind: &'static str,
     id: RecordId,

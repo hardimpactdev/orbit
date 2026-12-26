@@ -1,13 +1,13 @@
 [package]
 name = "orbit-hub-shared-operations"
-description = "Orbit Gateway HTTP operations defined once: method, path, parameters, auth, answers by status, stable error codes and their wire types."
+description = "Orbit Hub HTTP operations defined once: method, path, parameters, auth, answers by status, stable error codes and their wire types."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 publish = false
 
-# Definitions and wire types only: no HTTP client or server, no retries. The Gateway produces
+# Definitions and wire types only: no HTTP client or server, no retries. The Hub produces
 # these answers and Conn's clients read them; the OpenAPI document comes from
 # `orbit-hub-openapi`, which only the exporter builds.
 [dependencies]

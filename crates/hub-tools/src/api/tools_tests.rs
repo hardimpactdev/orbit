@@ -665,7 +665,7 @@ async fn darwin_dispatch_blocks_legacy_pin_and_signs_node_bound_verified_pin(app
     assert!(url.contains("node=mac1"));
 }
 
-/// macOS agent pins require a 40-char commit, the configured Gateway `darwin-arm64` download URL
+/// macOS agent pins require a 40-char commit, the configured Hub `darwin-arm64` download URL
 /// for that commit, `source = "orbit-agent"`, and a verified retained signed archive; Linux agent
 /// pins keep their existing URL rules, and `release` Tools admit no query at all.
 #[laravel::test(app = testing_with_darwin_verifier)]
@@ -845,7 +845,7 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     finished(&state, answer["data"]["id"].as_str().unwrap()).await;
 
-    // Existing Linux agent pins still accept Gateway Linux pins and direct HTTPS URLs.
+    // Existing Linux agent pins still accept Hub Linux pins and direct HTTPS URLs.
     node("n1").await;
     let linux_id = agent_tool("n1").await.id;
     let linux_uri = format!("/api/v1/tools/{linux_id}/update");
@@ -3001,11 +3001,11 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(answer["data"]["display_name"], "Alias App");
 
         // Disabled built-in override keyed via `delivery.target_id = "station"` blocks enrolling `"station"`.
-        let disabled_station = ReleasePipeline {
-            id: TargetId::parse("station-override").unwrap(),
+        let disabled_conn_server = ReleasePipeline {
+            id: TargetId::parse("conn-server-override").unwrap(),
             kind: PipelineKind::MacosApp,
             enabled: true,
-            package: Some("station-custom".into()),
+            package: Some("conn-server-custom".into()),
             display_name: None,
             source: pipeline.source,
             signing: pipeline.signing,
@@ -3019,7 +3019,9 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             }),
             ios_delivery: None,
         };
-        upsert_release_pipeline(&disabled_station).await.unwrap();
+        upsert_release_pipeline(&disabled_conn_server)
+            .await
+            .unwrap();
         let (status, answer) = post(
             &state,
             "/api/v1/tools",

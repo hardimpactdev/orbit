@@ -1,6 +1,6 @@
 //! macOS policy-down / reality-up coordinator: local policy cache (`managed-cache.json`),
 //! single observed snapshot (tools, available updates, processes), single local mutation mutex
-//! serializing `Orbit.app` actions with Gateway orders, and instant push notifications to local
+//! serializing `Orbit.app` actions with Hub orders, and instant push notifications to local
 //! IPC subscribers.
 
 use std::collections::BTreeMap;
@@ -42,7 +42,7 @@ struct CachedUpdates {
     checked_at: Option<DateTime<Utc>>,
 }
 
-/// Shared state connecting the macOS observer, NATS policy watcher, Gateway order consumer, and
+/// Shared state connecting the macOS observer, NATS policy watcher, Hub order consumer, and
 /// local `Orbit.app` IPC push stream.
 pub struct MacSync {
     state_dir: String,
@@ -81,7 +81,7 @@ impl MacSync {
         }
     }
 
-    /// The single local mutex serializing `Orbit.app` mutations with incoming Gateway orders.
+    /// The single local mutex serializing `Orbit.app` mutations with incoming Hub orders.
     pub fn mutation_lock(&self) -> Arc<AsyncMutex<()>> {
         Arc::clone(&self.mutation_lock)
     }
@@ -124,8 +124,8 @@ impl MacSync {
         self.rebuild_filtered_snapshot();
     }
 
-    /// Fetches the node's authoritative managed policy inventory from the Gateway over NATS.
-    pub async fn sync_policy_from_gateway(
+    /// Fetches the node's authoritative managed policy inventory from the Hub over NATS.
+    pub async fn sync_policy_from_hub(
         &self,
         handle: &ipc::NatsHandle,
     ) -> Result<managed::Inventory, String> {
@@ -135,10 +135,10 @@ impl MacSync {
             handle.client.request(subj, Vec::new().into()),
         )
         .await
-        .map_err(|_| "timed out querying Gateway for adopted tools".to_owned())?
-        .map_err(|err| format!("failed to query Gateway for adopted tools: {err}"))?;
+        .map_err(|_| "timed out querying Hub for adopted tools".to_owned())?
+        .map_err(|err| format!("failed to query Hub for adopted tools: {err}"))?;
         let inv: managed::Inventory = serde_json::from_slice(&reply.payload)
-            .map_err(|err| format!("invalid managed inventory from Gateway: {err}"))?;
+            .map_err(|err| format!("invalid managed inventory from Hub: {err}"))?;
         self.set_managed(inv.clone());
         Ok(inv)
     }
@@ -319,7 +319,7 @@ mod tests {
                 .any(|t| t.name == "ghostty" && t.outdated && t.latest == "1.4.0")
         );
 
-        // Removing ghostty on Gateway drops it immediately from the pushed snapshot.
+        // Removing ghostty on Hub drops it immediately from the pushed snapshot.
         sync.set_managed(managed::Inventory {
             tools: vec![managed::Tool {
                 id: 1,

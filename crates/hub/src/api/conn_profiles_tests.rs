@@ -8,7 +8,7 @@ use laravel::{
 use laravel_database::db::migrations::Migrator;
 use serde_json::{Value, json};
 
-use super::tests::{GatewayRequests, SERVING_NODE, TestState, call, state};
+use super::tests::{HubRequests, SERVING_NODE, TestState, call, state};
 use crate::{
     AppState,
     db::{self, activities, conn},
@@ -412,7 +412,7 @@ async fn a_restricted_device_uses_only_its_own_profile_and_sees_only_threads_it_
     enable(&s).await;
     environment("edge", "192.168.6.10", "shop", "env-edge").await;
     environment("far", "192.168.6.11", "blog", "env-far").await;
-    // The phone is a Gateway admin with grants to both servers; the laptop reaches only edge.
+    // The phone is a Hub admin with grants to both servers; the laptop reaches only edge.
     peer("phone", "10.44.0.12", SERVING_NODE).await;
     let now = Utc::now();
     db::access::add_grant("phone", "edge", now).await.unwrap();
@@ -738,7 +738,7 @@ async fn conn_profile_answers_match_the_shared_contract_fixture(app: Application
     }
 }
 
-/// Stores a profile's settings, document version and section versions as an older Gateway wrote them.
+/// Stores a profile's settings, document version and section versions as an older Hub wrote them.
 async fn store_profile(id: i64, settings: Value, version: i64, section_meta: Value) {
     db::sql(
         "UPDATE conn_profiles SET settings = ?2, settings_version = ?3, section_meta = ?4 WHERE id = ?1",
@@ -755,7 +755,7 @@ async fn store_profile(id: i64, settings: Value, version: i64, section_meta: Val
 
 const DROP_BUILTIN_PANELS: &str = "2026_12_19_950000_conn_drop_builtin_panels";
 
-/// Runs the conn extension's `conn_drop_builtin_panels` migration again, as the Gateway runs it when it starts, on the
+/// Runs the conn extension's `conn_drop_builtin_panels` migration again, as the Hub runs it when it starts, on the
 /// profiles stored since, and answers the `conn_profiles` rows it changed.
 async fn drop_stored_builtin_panels() -> Vec<i64> {
     let before = profile_rows().await;

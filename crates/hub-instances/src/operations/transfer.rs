@@ -2,7 +2,7 @@
 //! chart, with Swamp replaced by NATS; ported from `gw:families/instance/transfer.rs`'s step order).
 //!
 //! 1. `instance.transfer_export` on the source: the container stops and its export goes into the source's out-bucket.
-//!    The Gateway checks it and copies it into the destination's in-bucket ([`crate::objects`]): no node reads another
+//!    The Hub checks it and copies it into the destination's in-bucket ([`crate::objects`]): no node reads another
 //!    node's objects. The source's copy goes only once the copy is recorded; a resumed copy keeps a destination object
 //!    whose size and digest match the export.
 //! 2. `instance.transfer_import` on the destination: the export becomes a started container there.
@@ -14,7 +14,7 @@
 //! 6. After cutover: `route.caddy_converge` on the destination, then on the source, the cluster routing, the Conn
 //!    revocations and publication on the destination, then `instance.destroy` on the source.
 //!
-//! A failure before cutover moves nothing: the Gateway deletes the destination's container when the import made one and
+//! A failure before cutover moves nothing: the Hub deletes the destination's container when the import made one and
 //! runs `instance.transfer_restore` on the source, which wakes or starts the container again through the node's power
 //! path; then it waits until it serves, renders stale Process units again, and records the Instance `awake`.
 //!
@@ -60,7 +60,7 @@
 //! The Conn ports stay held (`conn_port_reservations`) until the transfer settles: the destination's from admission
 //! until cutover, the source's from cutover until its old container is gone or the rollback finished. Every forward
 //! step, the rollback start, and every rollback step are recorded in `operation_steps` with distinct step keys
-//! (`forward.*`, `rollback.*`), so a Gateway restart mid-rollback always finishes the rollback and a restart after
+//! (`forward.*`, `rollback.*`), so a Hub restart mid-rollback always finishes the rollback and a restart after
 //! cutover always goes forward.
 //!
 //! Every step key and order step goes through the job's step scope ([`super::in_step_scope`]): an `app-dev` role
@@ -152,7 +152,7 @@ pub struct Production {
     pub commit: String,
     pub artifact: String,
     /// The `worker_node` a split production Instance keeps: only its web release moves. None for a single-node one,
-    /// and for an Operation an earlier Gateway release recorded.
+    /// and for an Operation an earlier Hub release recorded.
     pub worker_node: Option<String>,
 }
 
@@ -305,7 +305,7 @@ fn attempt_step(step: &str, attempt: u32) -> String {
 }
 
 /// Whether the records moved to the destination: the point of no return. `STEP_MOVE_INSTANCE` alone marks a transfer an
-/// earlier Gateway release ran, which recorded no `STEP_CUTOVER`.
+/// earlier Hub release ran, which recorded no `STEP_CUTOVER`.
 async fn cut_over() -> Result<bool, String> {
     Ok(load_step(STEP_CUTOVER).await?.is_some() || load_step(STEP_MOVE_INSTANCE).await?.is_some())
 }

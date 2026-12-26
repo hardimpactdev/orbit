@@ -1,8 +1,8 @@
-//! Settings secrets in the T3 server's secret store (`apps/server/src/settingsSecrets.ts`,
+//! Settings secrets in the upstream server's secret store (`apps/server/src/settingsSecrets.ts`,
 //! `serverSettings.ts`): `settings.json` holds `••••••` where a secret is saved (a sensitive
 //! environment variable holds `""` and `valueRedacted: true`), and the value lives in
 //! `<state>/secrets/<name>.bin`. The names, when a value moves, and what a client sees follow
-//! the T3 server, so either server reads the other's state.
+//! the upstream server, so either server reads the other's state.
 //!
 //! Nothing here logs a value; errors name the secret, never its value.
 
@@ -79,7 +79,7 @@ fn encode(text: &str) -> String {
 
 /// The secret store takes names of at most 200 bytes (`secret_store`). A longer slot name, as a
 /// 64-character instance id with a 128-character variable name gives, is stored under its
-/// first 100 characters and its SHA-256; every name that fits keeps its T3 form.
+/// first 100 characters and its SHA-256; every name that fits keeps its upstream form.
 fn bounded(name: String) -> String {
     const STORE_NAME_MAX: usize = 200;
     if name.len() <= STORE_NAME_MAX {
@@ -134,7 +134,7 @@ enum Visit<'a> {
 }
 
 /// Every field group and every provider environment, as `mapSecretFieldGroups` walks them,
-/// with the T3 server's store name for each slot.
+/// with the upstream server's store name for each slot.
 fn walk(settings: &mut Map<String, Value>, visit: &mut dyn FnMut(Visit<'_>)) {
     for (name, value) in settings.iter_mut() {
         match (name.as_str(), value) {
@@ -897,7 +897,7 @@ pub(super) fn move_inline(dir: &Path, settings: &mut Map<String, Value>) -> bool
 }
 
 /// `materializeSettingsSecrets`: the settings with each saved secret read from the store (a
-/// missing file reads as `""`). A variable keeps `valueRedacted` beside its value, as in T3.
+/// missing file reads as `""`). A variable keeps `valueRedacted` beside its value, as in upstream.
 pub(super) fn materialize(
     dir: &Path,
     settings: &Map<String, Value>,

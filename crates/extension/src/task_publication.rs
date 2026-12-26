@@ -17,7 +17,7 @@ pub struct TaskPublished {
     pub head: Commit,
 }
 
-/// Hears committed task publications. The Gateway binds one that asks the Actions observer to refresh the
+/// Hears committed task publications. The Hub binds one that asks the Actions observer to refresh the
 /// published head. Tasks runs without a binding too.
 pub trait TaskPublicationHook: Send + Sync + 'static {
     /// Takes note of `publication` and returns at once. It cannot fail, slow down or retry the publication: any work

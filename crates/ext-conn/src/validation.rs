@@ -3,7 +3,7 @@
 use orbit_extension::Refusal;
 use serde_json::{Map, Value, json};
 
-/// A Gateway record named by a setting.
+/// A Hub record named by a setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reference {
     /// `projects.slug`.

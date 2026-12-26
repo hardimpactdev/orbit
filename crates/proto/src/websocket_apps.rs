@@ -1,4 +1,4 @@
-//! Websocket registry messages shared by the Gateway and the node's Reverb watcher.
+//! Websocket registry messages shared by the Hub and the node's Reverb watcher.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +14,7 @@ pub fn subject(prefix: &str, key: &str) -> String {
     format!("$KV.{}.{key}", bucket(prefix))
 }
 
-/// The Gateway's registry snapshot endpoint for one node.
+/// The Hub's registry snapshot endpoint for one node.
 pub fn snapshot_subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.websocket_apps")
 }

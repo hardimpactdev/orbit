@@ -1,6 +1,6 @@
-//! Orbit's extensions: optional Gateway features behind one switch each.
+//! Orbit's extensions: optional Hub features behind one switch each.
 //!
-//! An extension lives in its own crate (`crates/ext-<name>`) and implements [`Extension`]. The Gateway composes every
+//! An extension lives in its own crate (`crates/ext-<name>`) and implements [`Extension`]. The Hub composes every
 //! extension crate in one place, its registration point, into a [`Registry`]. The registry is the only list of
 //! extensions. It holds the switch rules: [`Registry::enable`] refuses while a dependency is off and runs the enable
 //! check before the switch turns on; [`Registry::disable`] refuses while an enabled extension depends on the one being
@@ -113,7 +113,7 @@ pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 pub use transaction::testing;
 pub use transaction::transaction;
 
-/// The peer identity established by the Gateway for the current request.
+/// The peer identity established by the Hub for the current request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Caller {
@@ -124,7 +124,7 @@ pub enum Caller {
 }
 
 impl Caller {
-    /// The calling node, when the Gateway could identify it.
+    /// The calling node, when the Hub could identify it.
     pub fn node(&self) -> Option<&str> {
         match self {
             Self::Node(node) => Some(node),
@@ -133,7 +133,7 @@ impl Caller {
     }
 }
 
-/// A refusal with an HTTP status and an error code, such as an enable check that is not met yet. The Gateway renders
+/// A refusal with an HTTP status and an error code, such as an enable check that is not met yet. The Hub renders
 /// it as its error envelope, `{"error": {"code", "message"}}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -204,8 +204,8 @@ impl laravel::http::IntoResponse for Refusal {
     }
 }
 
-/// A maintenance subcommand that runs with the existing Gateway database and no serving services.
-/// The Gateway opens the database read-only when the arguments include `--dry-run`.
+/// A maintenance subcommand that runs with the existing Hub database and no serving services.
+/// The Hub opens the database read-only when the arguments include `--dry-run`.
 #[derive(Debug)]
 pub struct OfflineCommand {
     /// The command name after `orbit-hub`.
@@ -214,16 +214,16 @@ pub struct OfflineCommand {
     pub run: fn(Connection, Vec<OsString>) -> BoxFuture<'static, laravel::Result<String>>,
 }
 
-/// A Gateway-local job scheduled by an extension while its switch is on.
+/// A Hub-local job scheduled by an extension while its switch is on.
 #[derive(Debug)]
 pub struct ScheduledWork {
-    /// Time between ticks. The first run is one period after Gateway startup.
+    /// Time between ticks. The first run is one period after Hub startup.
     pub period: Duration,
-    /// Runs one tick, in the Gateway application context.
+    /// Runs one tick, in the Hub application context.
     pub tick: fn() -> BoxFuture<'static, HostResult<()>>,
 }
 
-/// An optional Gateway feature behind one switch.
+/// An optional Hub feature behind one switch.
 ///
 /// The switch rules live in [`Registry`]; an extension only declares itself and its parts.
 pub trait Extension: Send + Sync + 'static {
@@ -262,13 +262,13 @@ pub trait Extension: Send + Sync + 'static {
     /// Registers application-local services used by this extension.
     fn services(&self, _services: &mut Registrar) {}
 
-    /// Reconciles background work against the committed switch. The Gateway calls this at boot
+    /// Reconciles background work against the committed switch. The Hub calls this at boot
     /// and after switch changes, outside the switch transaction.
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 
-    /// The extension's periodic Gateway-local jobs.
+    /// The extension's periodic Hub-local jobs.
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
         &[]
     }
@@ -304,15 +304,15 @@ pub trait Extension: Send + Sync + 'static {
 
     /// The typed signal that a task node's agent is back: the node came online, or a new agent process
     /// took over while the node stayed online (an update, a crash or a manual restart). Sent once per such change, never on a timer. An order the agent refused
-    /// or missed while it was offline, old or restarting may now succeed. The Gateway waits for the hook in a background
+    /// or missed while it was offline, old or restarting may now succeed. The Hub waits for the hook in a background
     /// task, so it may wait for the extension's own locks.
     fn node_agent_returned<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 
-    /// The typed signal that a live release settled: a Gateway release, or a deploy or rollback of a Project's live
-    /// Instance. Sent once, after its record commits; a Gateway restart may lose it, so an extension that needs every
-    /// settlement also reads the latest ones at boot ([`Host::recent_settled_deployments`]). The Gateway waits for the
+    /// The typed signal that a live release settled: a Hub release, or a deploy or rollback of a Project's live
+    /// Instance. Sent once, after its record commits; a Hub restart may lose it, so an extension that needs every
+    /// settlement also reads the latest ones at boot ([`Host::recent_settled_deployments`]). The Hub waits for the
     /// hook in a background task, so it may wait for the extension's own locks.
     fn deployment_settled<'a>(
         &'a self,
@@ -324,13 +324,13 @@ pub trait Extension: Send + Sync + 'static {
     /// The typed signal that copy admission for `project`'s default may have reopened, sent after the change
     /// commits: the default's create or deploy ended, its automatic deployment's public tick result changed, or its
     /// automatic deployment policy changed. It is only an invalidation: core clone admission still decides, and keeps
-    /// refusing `instance.default_seed_in_flight` while the seed is refreshing, failed or behind. The Gateway waits
+    /// refusing `instance.default_seed_in_flight` while the seed is refreshing, failed or behind. The Hub waits
     /// for the hook in a background task, so it may wait for the extension's own locks.
     fn copy_admission_may_have_reopened(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 
-    /// The VM templates new VMs of this extension are cloned from. The Gateway keeps them on the approved provider
+    /// The VM templates new VMs of this extension are cloned from. The Hub keeps them on the approved provider
     /// CLIs.
     fn vm_templates(&self) -> BoxFuture<'_, HostResult<Vec<String>>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -391,7 +391,7 @@ pub trait Extension: Send + Sync + 'static {
     }
 
     /// Waits until the background work the extension started so far has drained. Tests use it to know that work
-    /// ended; the Gateway never calls it.
+    /// ended; the Hub never calls it.
     fn background_settled(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -429,7 +429,7 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// Registers the extension's API routes, relative to `/api/v1`. They always register; the Gateway refuses them
+    /// Registers the extension's API routes, relative to `/api/v1`. They always register; the Hub refuses them
     /// with 409 `extension.disabled` while the switch is off.
     fn routes(&self, _route: &mut Api<'_>) {}
 
@@ -468,7 +468,7 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
-    /// Migrations for extension-owned tables. The Gateway runs them regardless of the switch.
+    /// Migrations for extension-owned tables. The Hub runs them regardless of the switch.
     /// Use unique names that sort after any migrations they depend on.
     fn migrations(&self) -> Migrations {
         Migrations::default()
@@ -486,11 +486,11 @@ pub trait Extension: Send + Sync + 'static {
     }
 
     /// Re-encrypts values written with a previous key and returns the number of values rewritten.
-    /// The Gateway calls this inside its rotation transaction even while the extension is disabled.
+    /// The Hub calls this inside its rotation transaction even while the extension is disabled.
     ///
     /// # Errors
     ///
-    /// An unreadable value or failed write aborts the Gateway's entire rotation transaction.
+    /// An unreadable value or failed write aborts the Hub's entire rotation transaction.
     fn rotate_keys<'a>(
         &'a self,
         tx: &'a mut Transaction<'_>,
@@ -545,7 +545,7 @@ pub trait Extension: Send + Sync + 'static {
     }
 }
 
-/// Where the switches are stored. The Gateway implements it on its database.
+/// Where the switches are stored. The Hub implements it on its database.
 pub trait Switches {
     /// A failure of the store itself.
     type Error;
@@ -589,7 +589,7 @@ pub enum SwitchError<E> {
     Store(E),
 }
 
-/// The known extensions, in registration order. The Gateway builds it once at its registration point.
+/// The known extensions, in registration order. The Hub builds it once at its registration point.
 #[derive(Default, Clone)]
 pub struct Registry {
     extensions: Vec<Arc<dyn Extension>>,
@@ -702,7 +702,7 @@ impl Registry {
     /// # Errors
     ///
     /// [`SwitchError::Unknown`], [`SwitchError::Required`], the hook's [`SwitchError::Hook`] or
-    /// [`SwitchError::Store`]. The Gateway rolls back the switch change if the hook refuses.
+    /// [`SwitchError::Store`]. The Hub rolls back the switch change if the hook refuses.
     pub async fn disable<S: Switches>(
         &self,
         slug: &str,

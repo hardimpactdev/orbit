@@ -1,4 +1,4 @@
-//! The pure parts of `PortScanner.ts`: what `lsof`, `/proc` and `ps` print, read as T3 reads
+//! The pure parts of `PortScanner.ts`: what `lsof`, `/proc` and `ps` print, read as upstream reads
 //! them, the configured URL rules, the projection a subscriber sees, and the process group a
 //! stop may signal.
 
@@ -37,7 +37,7 @@ pub struct Server {
     pub process_name: Option<String>,
     pub pid: Option<i64>,
     pub owner: Owner,
-    /// False for a configured URL with no listener behind it: T3 leaves `agent` out there.
+    /// False for a configured URL with no listener behind it: upstream leaves `agent` out there.
     pub has_agent_field: bool,
 }
 

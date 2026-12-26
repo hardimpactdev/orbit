@@ -21,9 +21,9 @@ pub(crate) const RUNTIME_BUNDLE_NAME: &str = "Conn Web.bundle";
 /// Separate runtime pseudo-bundle identifier for `Conn Web.bundle`.
 const OFFICIAL_WEB_BUNDLE_ID: &str = "dev.hardimpact.conn.web";
 /// The identifier `Commander.app` wrote into the same cache slot. Its slots stay valid, so an
-/// upgrade reuses the installed runtime offline, and never replaces it under a Commander whose
+/// upgrade reuses the installed runtime offline, and never replaces it under a Conn whose
 /// host still runs from it.
-const COMMANDER_WEB_BUNDLE_ID: &str = "com.nckrtl.conn.web";
+const CONN_MAC_WEB_BUNDLE_ID: &str = "com.nckrtl.conn.web";
 
 /// Cache manifest schema version.
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -209,7 +209,7 @@ impl OfficialCacheLayout {
 
     /// Immutable version+platform+archive-digest cache slot.
     ///
-    /// Reused across Commander upgrades that pin the same CEF version and signed
+    /// Reused across Conn upgrades that pin the same CEF version and signed
     /// archive; new CEF versions or re-signed archives occupy sibling slots so
     /// existing caches remain preserved.
     pub(crate) fn slot_dir(&self, config: &OfficialRuntimeConfig) -> PathBuf {
@@ -2185,7 +2185,7 @@ fn verify_slot_contents(
 
     // Verify `Conn Web.bundle/Contents/Info.plist` matches exact expected content.
     let actual_web_plist = fs::read_to_string(slot_dir.join(&web_plist_rel))?;
-    if ![OFFICIAL_WEB_BUNDLE_ID, COMMANDER_WEB_BUNDLE_ID]
+    if ![OFFICIAL_WEB_BUNDLE_ID, CONN_MAC_WEB_BUNDLE_ID]
         .into_iter()
         .any(|id| actual_web_plist == official_runtime_bundle_plist(id))
     {
@@ -2704,7 +2704,7 @@ mod tests {
 
     #[test]
     #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
-    fn a_slot_commander_app_installed_is_reused_and_a_foreign_bundle_id_is_not()
+    fn a_slot_conn_mac_app_installed_is_reused_and_a_foreign_bundle_id_is_not()
     -> Result<(), WebError> {
         let tmp = tempfile::tempdir()?;
         let notices = test_notice_specs();
@@ -2858,7 +2858,7 @@ mod tests {
             "notices must be extracted and preserved"
         );
 
-        // Offline reuse across Commander upgrade (renamed app bundle, same CEF pin) works without ZIP!
+        // Offline reuse across Conn upgrade (renamed app bundle, same CEF pin) works without ZIP!
         fs::remove_file(&zip_path)?;
         let upgraded_exe = write_app_bundle(tmp.path(), "Conn.app", "conn", Some(&plist), true);
         let RuntimeMode::Official(upgraded_cfg) =
@@ -2992,7 +2992,7 @@ mod tests {
             let zip_path = tmp.path().join("bad.zip");
             fs::write(&zip_path, &zip_bytes)?;
             let cfg = OfficialRuntimeConfig {
-                bundle: OfficialBundle::Commander,
+                bundle: OfficialBundle::ConnMac,
                 source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 app_bundle_dir: tmp.path().join("Conn.app"),
                 macos_dir: tmp.path().join("Conn.app/Contents/MacOS"),
@@ -3111,7 +3111,7 @@ mod tests {
         let bomb_path = tmp.path().join("bomb.zip");
         fs::write(&bomb_path, &valid_zip)?;
         let bomb_cfg = OfficialRuntimeConfig {
-            bundle: OfficialBundle::Commander,
+            bundle: OfficialBundle::ConnMac,
             source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             app_bundle_dir: tmp.path().join("Conn.app"),
             macos_dir: tmp.path().join("Conn.app/Contents/MacOS"),
@@ -3147,7 +3147,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let layout = OfficialCacheLayout::new(tmp.path().join("cef-lock-test"));
         let config = OfficialRuntimeConfig {
-            bundle: OfficialBundle::Commander,
+            bundle: OfficialBundle::ConnMac,
             source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             app_bundle_dir: tmp.path().join("Conn.app"),
             macos_dir: tmp.path().join("Conn.app/Contents/MacOS"),

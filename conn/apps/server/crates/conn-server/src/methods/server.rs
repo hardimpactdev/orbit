@@ -73,7 +73,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
     table.unary("server.getProcessDiagnostics", |_, _: Value| async move {
         blocking(diagnostics::process_diagnostics).await
     });
-    // The contract's signal type: an unknown signal fails at decode, as in the T3 server.
+    // The contract's signal type: an unknown signal fails at decode, as in the upstream server.
     table.unary(
         "server.signalProcess",
         |_, input: ServerSignalProcessInput| async move {
@@ -128,7 +128,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
         }
     });
 
-    // T3's `redactServerSettingsForClient`, as `server.getConfig` sends it.
+    // Upstream's `redactServerSettingsForClient`, as `server.getConfig` sends it.
     let env = environment.clone();
     table.unary("server.getSettings", move |_, _: Value| {
         let env = env.clone();
@@ -137,8 +137,8 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
             Ok(env.settings.for_client())
         }
     });
-    // T3 reads `<state>/logs/server.trace.ndjson` and its rotations. This server writes no
-    // trace, but its state folder may hold an earlier T3 server's: read them as T3 does.
+    // Upstream reads `<state>/logs/server.trace.ndjson` and its rotations. This server writes no
+    // trace, but its state folder may hold an earlier upstream server's: read them as upstream does.
     let env = environment.clone();
     table.unary("server.getTraceDiagnostics", move |_, _: Value| {
         let state_dir = env.state_dir.clone();
@@ -147,7 +147,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
             blocking(move || crate::trace_diagnostics::read(&state_dir, &read_at)).await
         }
     });
-    // T3 publishes a status only when its offline `t3 doctor` repairs this database, and
+    // Upstream publishes a status only when its offline `t3 doctor` repairs this database, and
     // `null` otherwise. This server has no such command, so the status stays `null` and the
     // client shows no database notice.
     table.stream("server.getDatabaseStorage", |_, _: Value| async {
@@ -284,7 +284,7 @@ pub fn server_config(environment: &Environment, providers: Vec<Value>) -> Result
     config.scratch_workspace_root = Some(environment.scratch_dir.display().to_string());
     crate::environment::config_flags(&mut config);
     // The host's clock when the config is built, so clients count live times against it
-    // (T3 `ws.ts`, 2d80cb6bc7). Only a subscription's first snapshot is fresh, as in T3.
+    // (upstream `ws.ts`, 2d80cb6bc7). Only a subscription's first snapshot is fresh, as in upstream.
     config.server_time = Some(conn_support::time::iso_from_ms(conn_support::time::now_ms()));
     Ok(conn_contract::to_json(&config))
 }
@@ -322,7 +322,7 @@ fn config_stream(
     // A blocking catalog write can publish between the snapshot and subscribe.
     // Reconcile once through the same de-duplicating path as later changes.
     providers.mark_changed();
-    // T3 de-dupes the provider list against the last one seen, then debounces 200 ms
+    // Upstream de-dupes the provider list against the last one seen, then debounces 200 ms
     // (`PROVIDER_STATUS_DEBOUNCE_MS`): only the last list of a burst goes out.
     let mut seen_providers = config["providers"].clone();
     let mut pending_providers: Option<Value> = None;
@@ -359,7 +359,7 @@ fn config_stream(
                     themes_event(&current)
                 }
                 _ = theme_poll.tick(), if themes.is_some() => {
-                    // T3 watches the folder; this re-reads it when its listing changed.
+                    // Upstream watches the folder; this re-reads it when its listing changed.
                     if let Some(themes) = themes.clone() {
                         let _ = tokio::task::spawn_blocking(move || themes.refresh()).await;
                     }
@@ -530,7 +530,7 @@ fn open_stream(first: Vec<Value>) -> ItemStream {
     rx
 }
 
-/// The providers `server.refreshProviders` answers with (T3's `ws.ts`), for a refresh
+/// The providers `server.refreshProviders` answers with (upstream's `ws.ts`), for a refresh
 /// without a workspace: none for `omitProviders`; with `workspaceSnapshotsOnDemand`, every
 /// entry without its workspace snapshots, and `usageLimitsCommand` adds `/usage-limits`.
 fn refresh_reply(input: &Value, providers: Vec<Value>) -> Vec<Value> {
@@ -651,9 +651,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A Claude opt-out holds in the advertised config and at launch: T3's legacy map beside an
+    /// A Claude opt-out holds in the advertised config and at launch: upstream's legacy map beside an
     /// invalid field (read apart, the file never rewritten), and a modern opt-out beside a
-    /// retention written as `30.0`, which T3 reads as the whole number 30.
+    /// retention written as `30.0`, which upstream reads as the whole number 30.
     #[tokio::test(flavor = "current_thread")]
     async fn a_claude_opt_out_holds_in_config_and_at_launch() {
         struct Admission(Arc<Environment>);
@@ -675,7 +675,7 @@ mod tests {
                 r#"{"usageHistoryRetentionDays":30.0,"providerInstances":{"claudeAgent":{"driver":"claudeAgent","enabled":false}}}"#,
                 false,
             ),
-            // T3's schema takes `null` here: the file is valid and its opt-out holds.
+            // Upstream's schema takes `null` here: the file is valid and its opt-out holds.
             (
                 r#"{"defaultThreadEnvMode":null,"providerInstances":{"claudeAgent":{"driver":"claudeAgent","enabled":false}}}"#,
                 false,
@@ -813,7 +813,7 @@ mod tests {
         let event = stream.recv().await.unwrap().unwrap();
         assert_eq!(event["type"], "providerStatuses");
         assert_eq!(event["payload"]["providers"][0]["instanceId"], "grok");
-        // A burst of refreshes sends one list, the last, after T3's 200 ms debounce.
+        // A burst of refreshes sends one list, the last, after upstream's 200 ms debounce.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         super::super::provider::refresh(&deps, None).await;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -897,7 +897,7 @@ mod tests {
         }
     }
 
-    /// T3's `serverRefreshProviders`: `modelCatalogOnly` answers no providers and probes none,
+    /// Upstream's `serverRefreshProviders`: `modelCatalogOnly` answers no providers and probes none,
     /// as the bundled manifest never changes; `refreshModels` runs each
     /// targeted provider's model refresh after the probe, and a failure answers
     /// `ProviderSetupError` with operation `refresh-models`.
@@ -1065,7 +1065,7 @@ mod tests {
         }
     }
 
-    /// T3's shared `refreshAll` (`ProviderRegistry.test.ts`, "keeps a shared refresh running
+    /// Upstream's shared `refreshAll` (`ProviderRegistry.test.ts`, "keeps a shared refresh running
     /// after its first caller is interrupted"): a second full refresh joins the pass in
     /// flight instead of answering early, and cancelling the first caller does not lose it.
     #[tokio::test(flavor = "current_thread")]
@@ -1150,7 +1150,7 @@ mod tests {
 
     /// `withUsageLimitsCommands`: providers that report limits get `/usage-limits` last.
     #[test]
-    fn the_usage_limits_command_follows_t3() {
+    fn the_usage_limits_command_follows_upstream() {
         let with = json!({"driver": "codex", "enabled": true, "installed": true,
             "usageLimits": {}, "slashCommands": [{"name": "usage-limits"}, {"name": "goal"}],
             "workspaceSnapshots": [{"cwd": "/w", "slashCommands": []}]});

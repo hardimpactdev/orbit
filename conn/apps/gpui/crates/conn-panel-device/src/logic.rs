@@ -807,7 +807,7 @@ pub(super) fn build_eas_host_config(
 pub(super) fn build_simlock_host_config(
     id: String,
     label: &str,
-    gateway_url: &str,
+    hub_url: &str,
     agent_token: Option<SettingsSecretValue>,
     max_leases_text: &str,
     max_lease_minutes_text: &str,
@@ -816,8 +816,8 @@ pub(super) fn build_simlock_host_config(
     if label.is_empty() {
         return Err("Give the host a label.");
     }
-    let gateway_url = gateway_url.trim();
-    let parsed_url = url::Url::parse(gateway_url).ok();
+    let hub_url = hub_url.trim();
+    let parsed_url = url::Url::parse(hub_url).ok();
     let valid_origin = parsed_url.is_some_and(|u| {
         matches!(u.scheme(), "http" | "https")
             && u.host_str().is_some()
@@ -844,7 +844,7 @@ pub(super) fn build_simlock_host_config(
         kind: lit::Simlock,
         id,
         label: label.to_owned(),
-        gateway_url: gateway_url.trim_end_matches('/').to_owned(),
+        hub_url: hub_url.trim_end_matches('/').to_owned(),
         agent_token,
         max_leases: Some(max_leases),
         max_lease_minutes: Some(max_lease_minutes),

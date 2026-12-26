@@ -36,7 +36,7 @@ def check(results, selected, *, proved=False, event="pull_request", gateway=Fals
           conn_server=False, agent_signing=False, conn=False, orbit=False, polar=False):
     """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
     return verdict(results, selected, proved=proved, event=event, ref=ref, repo=repo,
-                   gateway_changed=gateway, agent_changed=agent, dns_changed=dns, publish=publish,
+                   hub_changed=gateway, agent_changed=agent, dns_changed=dns, publish=publish,
                    apple_sign_conn_server=conn_server, apple_sign_agent=agent_signing,
                    apple_sign_conn=conn, apple_sign_orbit=orbit,
                    apple_deliver_polar=polar)

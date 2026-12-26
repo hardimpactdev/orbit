@@ -402,7 +402,7 @@ pub(crate) async fn run_project_script(
     trigger: ScriptTrigger,
 ) -> Result<Value, String> {
     // A settle script is followed to its end (`observeCompletion`); after exit 0 its terminal
-    // closes when idle, as T3's settle cleanup does.
+    // closes when idle, as upstream's settle cleanup does.
     let observe = (trigger == ScriptTrigger::Settle).then(Observe::default);
     Ok(
         start_project_script(config, thread, project, path, trigger, observe)
@@ -581,7 +581,7 @@ pub(crate) async fn start_project_script(
     })
 }
 
-// RC-file prompts may consume early input. Match T3's line-editor signal or quiet fallback.
+// RC-file prompts may consume early input. Match upstream's line-editor signal or quiet fallback.
 async fn shell_ready<S>(
     stream: &mut S,
     next: impl AsyncFn(&mut S) -> conn_contract::TerminalAttachStreamEvent,

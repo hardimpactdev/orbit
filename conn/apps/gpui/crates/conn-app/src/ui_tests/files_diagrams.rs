@@ -17,7 +17,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::chat::diagram::inline_pages_for_test;
 use crate::chat::markdown::diagram_key;
 
@@ -54,7 +54,7 @@ fn requested_frames(cx: &mut TestAppContext, window: AnyWindowHandle) {
     }
 }
 
-fn files_of(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Entity<FilesPanel> {
+fn files_of(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Entity<FilesPanel> {
     cx.read(|cx| {
         app.read(cx)
             .right_panel_for_test()
@@ -84,7 +84,7 @@ fn open_file(
     cx: &mut TestAppContext,
     path: &str,
     contents: &str,
-) -> (AnyWindowHandle, Entity<ConnApp>, Entity<FilesPanel>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>, Entity<FilesPanel>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -386,7 +386,7 @@ impl conn_panel_files::OrbitDocumentSource for ScriptedHub {
 fn open_orbit_document(
     cx: &mut TestAppContext,
     entry: u64,
-) -> (AnyWindowHandle, Entity<ConnApp>, Entity<FilesPanel>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>, Entity<FilesPanel>) {
     let (window, app) = mount_app(cx);
     let files = files_of(cx, &app);
     cx.update(|cx| {
@@ -462,7 +462,7 @@ fn files_markdown_diagram_blocks_draw_in_an_orbit_document_with_an_inline_pictur
 fn first_block_card_stays_clear_of_the_file_controls(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     files: &Entity<FilesPanel>,
 ) {
     let keys = keys(cx, files);

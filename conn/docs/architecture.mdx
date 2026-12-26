@@ -7,7 +7,7 @@ The `conn/` directory contains the shared Rust core, separate workspaces for Con
 
 ```text
 conn/ (Conn product root)
-├── crates/                     # Workspace 1: Shared GPUI-free Rust core (Commander on Mac + iPhone)
+├── crates/                     # Workspace 1: Shared GPUI-free Rust core (Conn for Mac + iPhone)
 │   ├── conn-client             # Dedicated Tokio WebSocket RPC client (/ws?orchestrationProtocol=2)
 │   ├── conn-state              # Pure Rust reducers for workspaces, threads, turns, and panels
 │   ├── conn-orbit              # Orbit Hub HTTPS client, profile sync, Tasks & NATS WSS realtime
@@ -16,7 +16,7 @@ conn/ (Conn product root)
 │   ├── conn-panel-proto        # Line-delimited JSON protocol for out-of-process declarative panels
 │   └── conn-{api-client,cache,database,image-cache,mcp-client,process}
 │
-├── apps/gpui/                  # Workspace 2: Commander on Mac (Rust + GPUI + CEF)
+├── apps/gpui/                  # Workspace 2: Conn for Mac (Rust + GPUI + CEF)
 │   ├── crates/conn-app         # Metal 120fps shell, workspace rail, sidebar, chat, composer, panels
 │   ├── crates/conn-desktop     # Desktop-only panel backends (API, DB, MCP, Orbit session store)
 │   ├── crates/conn-ui          # Shared GPUI chrome controls, icons, accessibility, color utilities
@@ -30,7 +30,7 @@ conn/ (Conn product root)
 │   ├── Conn/                   # SwiftUI views, KeychainStore, Dictation, OrbitConnectView
 │   └── ConnCore/Generated/     # Swift bindings + C header generated from crates/conn-ffi
 │
-└── apps/server/                # Workspace 3: Factory, the headless Rust server (macOS + Linux / Orbit containers)
+└── apps/server/                # Workspace 3: Conn Server, the headless Rust server (macOS + Linux / Orbit containers)
     └── crates/
         ├── conn-server         # Axum HTTP/WS server, MethodTable, bearer auth, PeerLinks, Hub link
         ├── conn-engine         # SQLite event store, projections, run/queue/wake engine, outbox
@@ -67,7 +67,7 @@ Heavy native runtimes are isolated and loaded only when needed so idle memory st
 
 ### 4. Orbit Hub integration without node credentials
 
-When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches the Hub at `https://hub.orbit` over WireGuard with plain HTTPS and **no bearer token** (the Hub identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. The Hub issues held sessions into each Conn Server, and no session bearer reaches logs. Where each client keeps them:
+When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches the Hub at `https://hub.orbit` over WireGuard with plain HTTPS and **no bearer token** (the Hub identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitHub`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. The Hub issues held sessions into each Conn Server, and no session bearer reaches logs. Where each client keeps them:
 
 - **Conn Server** keeps the held sessions it reads for linked environments in memory only.
 - **Conn for Mac** caches them in `orbit-sessions.json` under Application Support (`conn-gpui/`, file mode `0600`) so it reconnects after a relaunch.

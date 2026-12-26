@@ -77,7 +77,7 @@ fn orbit_color(color: ProjectIconColor) -> OrbitIconColor {
     }
 }
 
-/// A Hub Project's icon in the shared rules' (and the Gateway write's) type.
+/// A Hub Project's icon in the shared rules' (and the Hub write's) type.
 #[must_use]
 pub(crate) fn hub_icon_to_orbit(icon: &HubProjectIcon) -> OrbitProjectIcon {
     match icon {
@@ -152,7 +152,7 @@ pub(crate) fn render_project_monogram_badge(text: &str, accent: Rgba, size_px: f
 }
 
 /// Renders the shared automatic monogram of a label that names no Project of its own (a
-/// Station filing's slug, `No project`, `New`).
+/// Conn Server filing's slug, `No project`, `New`).
 #[must_use]
 pub(crate) fn render_project_monogram(label: &str, size_px: f32, tokens: &Tokens) -> Div {
     render_icon_face(&project_icon_face(label, "", None), size_px, tokens)
@@ -202,7 +202,7 @@ pub(crate) fn render_project_favicon(project: &ProjectShell, size_px: f32, token
 /// covers the thread's environment) wins over the Conn project.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ThreadProject<'a> {
-    /// Filed under an Orbit Project, by the user or the Orbit Gateway librarian. Never
+    /// Filed under an Orbit Project, by the user or the Orbit Hub librarian. Never
     /// [`OrbitFiling::None`].
     Orbit(OrbitFiling<'a>),
     /// A Conn project.

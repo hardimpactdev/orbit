@@ -298,7 +298,7 @@ const STARTUP_RECOVERY_BACKOFF: [Duration; 6] = [
 /// Number of prompt recovery attempts (~3.5 minutes) before falling back to the regular sweep interval.
 const STARTUP_RECOVERY_FAST_ATTEMPTS: usize = 12;
 /// How often running containers with `boot.autostart=false` are rechecked for newly applied exemptions
-/// (such as `PATCH never_sleep: true`). Does no Gateway RPC when no running container has `boot.autostart=false`.
+/// (such as `PATCH never_sleep: true`). Does no Hub RPC when no running container has `boot.autostart=false`.
 const EXEMPT_AUTOSTART_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 fn startup_recovery_delay(failed_attempts: usize, sweep: Duration) -> Duration {
@@ -352,13 +352,13 @@ async fn default_sleep_policy(ctx: &Context, id: u64) -> Option<DefaultSleepPoli
 
 /// Whether a running container with `boot.autostart=false` should have `boot.autostart` cleared back to normal
 /// last-power-state semantics: ONLY when explicitly exempted by the Agent's `never_sleep` list or positively
-/// confirmed `DefaultSleepPolicy::Exempt` by the Gateway — NEVER on `Busy`, `Ineligible`, `Eligible`, or unknown.
+/// confirmed `DefaultSleepPolicy::Exempt` by the Hub — NEVER on `Busy`, `Ineligible`, `Eligible`, or unknown.
 fn should_restore_running_autostart(
     id: u64,
     agent_never_sleep: &[u64],
-    gateway_policy: Option<DefaultSleepPolicy>,
+    hub_policy: Option<DefaultSleepPolicy>,
 ) -> bool {
-    agent_never_sleep.contains(&id) || gateway_policy == Some(DefaultSleepPolicy::Exempt)
+    agent_never_sleep.contains(&id) || hub_policy == Some(DefaultSleepPolicy::Exempt)
 }
 
 async fn reconcile_exempt_running_autostart(ctx: &Arc<Context>, settings: &Settings) {
@@ -775,13 +775,13 @@ mod tests {
             &[106],
             Some(DefaultSleepPolicy::Busy)
         ));
-        // Gateway Exempt restores running autostart.
+        // Hub Exempt restores running autostart.
         assert!(should_restore_running_autostart(
             106,
             &[],
             Some(DefaultSleepPolicy::Exempt)
         ));
-        // Eligible, Busy, Ineligible, and Unknown (None / timeout / older Gateway) NEVER restore autostart.
+        // Eligible, Busy, Ineligible, and Unknown (None / timeout / older Hub) NEVER restore autostart.
         for policy in [
             Some(DefaultSleepPolicy::Eligible),
             Some(DefaultSleepPolicy::Busy),

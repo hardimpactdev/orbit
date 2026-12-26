@@ -1,7 +1,7 @@
 //! Orbit Nodes, Instances, profile, workspace, theme, and desktop settings sync controller.
 //!
 //! Bridges [`conn_desktop::orbit::OrbitProfileClient`] and [`conn_desktop::orbit::OrbitFleetClient`]
-//! (running on [`crate::live::RT`]) with [`crate::app::ConnApp`]'s UI state, active server
+//! (running on [`crate::live::RT`]) with [`crate::app::ConnMacApp`]'s UI state, active server
 //! switching, workspace rail, custom theme catalog, Command Palette (`⌘K`), and Settings modal.
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::projects::{OrbitProjectIcon, ProjectSyncChanges, ProjectSyncSnapshot};
 use conn_desktop::orbit::{
-    CachedOrigin, CachedProjectSync, CachedSyncError, CachedSyncOutcome, GatewayTransport,
+    CachedOrigin, CachedProjectSync, CachedSyncError, CachedSyncOutcome, HubTransport,
     ProjectIdentityCache,
 };
 use conn_state::{HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon};
@@ -23,7 +23,7 @@ use conn_desktop::orbit::{
     PROFILE_SCHEMA_VERSION, ProfileAppearance, ProfileAppearanceMode, ProfileError,
     ProfilePanelsSection, ProfileThemeAppearance, ProfileThemeSlot, SectionMeta, SectionPatch,
     ThemeSlotSource, extract_section, merge_appearance, merge_device_section,
-    parse_profile_appearance, parse_profile_device_section, parse_profile_panels, to_gateway_form,
+    parse_profile_appearance, parse_profile_device_section, parse_profile_panels, to_hub_form,
 };
 use conn_theme::{Appearance, Rgba, ThemeDefinition, theme_from_role_colors};
 use serde_json::{Map, Value, json};
@@ -32,7 +32,7 @@ pub(crate) use conn_settings_ui::{
     LinkedEnvironmentInfo, LinkedEnvironmentState, OrbitSettingsInfo, OrbitSyncStatus,
 };
 
-/// Full result returned by a background Orbit Gateway sync fetch.
+/// Full result returned by a background Orbit Hub sync fetch.
 #[derive(Clone, Debug)]
 pub(crate) struct OrbitFetchResult {
     pub(crate) node: OrbitNode,
@@ -57,9 +57,9 @@ pub(crate) struct ProjectSyncRead {
 
 /// The Hub and account a profile fetch confirmed, the scope of the Project identity cache.
 ///
-/// `hub` names the Hub the answering connection reached: the Gateway origin and its Fleet Root
+/// `hub` names the Hub the answering connection reached: the Hub origin and its Fleet Root
 /// CA's key identifier, read from the TLS chain the platform verifier accepted
-/// ([`conn_desktop::orbit::hub_identity`]). Every Gateway has its own Fleet Root, so a replaced
+/// ([`conn_desktop::orbit::hub_identity`]). Every Hub has its own Fleet Root, so a replaced
 /// Hub is another identity even behind the same origin and for the same node name. `account` is
 /// the subject that Hub authenticated: the calling node `GET /conn/me` (or `PUT /conn/me/profile`)
 /// named in a successful answer. Neither is ever a Project id, a Project's display name or
@@ -73,7 +73,7 @@ pub(crate) struct ConfirmedHubAccount {
 impl ConfirmedHubAccount {
     /// The scope a successful `/conn/me` answer confirmed, `hub` being the identity of the Hub
     /// that answered ([`OrbitProfileClient::hub_identity`]). `None` when the answer names no node:
-    /// nothing is confirmed then. An Orbit Node id the answer carries (older Gateways send one)
+    /// nothing is confirmed then. An Orbit Node id the answer carries (older Hubs send one)
     /// is part of the Hub identity too.
     #[must_use]
     pub(crate) fn of(hub: &str, confirmed_node: &OrbitNode) -> Option<Self> {
@@ -170,18 +170,18 @@ pub(crate) enum ProjectSyncApplied {
 pub(crate) fn authorization_withdrawn(error: &ProfileError) -> bool {
     matches!(
         error,
-        ProfileError::Gateway {
+        ProfileError::Hub {
             status: 401 | 403,
             ..
         }
     )
 }
 
-/// The Gateway a [`HubProjectSync`] reads and writes the Hub's Projects through.
+/// The Hub a [`HubProjectSync`] reads and writes the Hub's Projects through.
 #[derive(Clone)]
-struct HubGateway(Arc<dyn conn_desktop::orbit::GatewayTransport>);
+struct HubServer(Arc<dyn conn_desktop::orbit::HubTransport>);
 
-impl std::fmt::Debug for HubGateway {
+impl std::fmt::Debug for HubServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HubGateway").finish_non_exhaustive()
     }
@@ -199,8 +199,8 @@ impl std::fmt::Debug for HubGateway {
 pub(crate) struct HubProjectSync {
     /// The reader for the current Hub identity, once one was started.
     reader: Option<CachedProjectSync>,
-    /// The Gateway the reader reads through; Project icon writes go through it too.
-    transport: Option<HubGateway>,
+    /// The Hub the reader reads through; Project icon writes go through it too.
+    transport: Option<HubServer>,
     /// The Orbit Node this reader reads for; a different Node is another Hub identity.
     identity: Option<i64>,
     /// The Hub and account the last profile fetch confirmed.
@@ -223,15 +223,15 @@ impl HubProjectSync {
     }
 
     /// The reader to start a read with. Builds the live reader on first use; `None` when the
-    /// Gateway client cannot be built (or, in tests, none was installed).
+    /// Hub client cannot be built (or, in tests, none was installed).
     pub(crate) fn reader(&mut self) -> Option<ProjectSyncReader> {
         if self.reader.is_none() && !cfg!(test) {
-            let gateway: Arc<dyn conn_desktop::orbit::GatewayTransport> =
-                Arc::new(conn_desktop::orbit::OrbitGateway::new().ok()?);
+            let hub: Arc<dyn conn_desktop::orbit::HubTransport> =
+                Arc::new(conn_desktop::orbit::OrbitHub::new().ok()?);
             let cache = OrbitSessionStore::project_identity_cache_dir()
                 .map_or_else(ProjectIdentityCache::memory_only, ProjectIdentityCache::new);
-            self.reader = Some(CachedProjectSync::new(Arc::clone(&gateway), cache));
-            self.transport = Some(HubGateway(gateway));
+            self.reader = Some(CachedProjectSync::new(Arc::clone(&hub), cache));
+            self.transport = Some(HubServer(hub));
         }
         self.reader.clone().map(|sync| ProjectSyncReader {
             sync,
@@ -242,7 +242,7 @@ impl HubProjectSync {
     /// Reads through `transport` with a memory-only cache from now on, as a new Hub identity
     /// would.
     #[cfg(test)]
-    pub(crate) fn install(&mut self, transport: Arc<dyn conn_desktop::orbit::GatewayTransport>) {
+    pub(crate) fn install(&mut self, transport: Arc<dyn conn_desktop::orbit::HubTransport>) {
         self.install_with_cache(transport, ProjectIdentityCache::memory_only());
     }
 
@@ -250,17 +250,17 @@ impl HubProjectSync {
     #[cfg(test)]
     pub(crate) fn install_with_cache(
         &mut self,
-        transport: Arc<dyn conn_desktop::orbit::GatewayTransport>,
+        transport: Arc<dyn conn_desktop::orbit::HubTransport>,
         cache: ProjectIdentityCache,
     ) {
         self.reader = Some(CachedProjectSync::new(Arc::clone(&transport), cache));
-        self.transport = Some(HubGateway(transport));
+        self.transport = Some(HubServer(transport));
         self.confirmed = None;
         self.generation += 1;
     }
 
-    /// The client a Project icon write goes through: the Gateway of the current Hub identity,
-    /// with the generation it was started under. `None` when no Gateway can be built.
+    /// The client a Project icon write goes through: the Hub of the current Hub identity,
+    /// with the generation it was started under. `None` when no Hub can be built.
     pub(crate) fn icon_writer(
         &mut self,
     ) -> Option<(conn_desktop::orbit::OrbitProjectsClient, u64)> {
@@ -433,7 +433,7 @@ pub(crate) fn hub_filings_of(
     }
 }
 
-/// The Gateway's icon in Conn's palette type; both name the same colors. An icon whose color
+/// The Hub's icon in Conn's palette type; both name the same colors. An icon whose color
 /// Conn does not know shows the name's monogram.
 fn hub_icon_of(icon: &OrbitProjectIcon) -> Option<HubProjectIcon> {
     let color = |color: &conn_desktop::orbit::projects::ProjectIconColor| {
@@ -622,7 +622,7 @@ pub(crate) struct OrbitSyncState {
     pub(crate) project_sync: HubProjectSync,
     /// The profile read that runs, and whether another must follow it.
     pub(crate) profile_fetches: ProfileFetches,
-    /// Fleet re-reads requested in tests, which never reach the Gateway (an `RT` spawn inside a
+    /// Fleet re-reads requested in tests, which never reach the Hub (an `RT` spawn inside a
     /// `#[gpui::test]` breaks its `TestScheduler`).
     #[cfg(test)]
     pub(crate) fleet_refreshes_for_test: usize,
@@ -862,7 +862,7 @@ impl OrbitSyncState {
         self.fleet = fleet;
     }
 
-    /// Applies a completed fetch from the Orbit Gateway and returns optional UI adopt effects.
+    /// Applies a completed fetch from the Orbit Hub and returns optional UI adopt effects.
     pub(crate) fn apply_fetch(
         &mut self,
         result: OrbitFetchResult,
@@ -1306,12 +1306,12 @@ fn rgba_to_hex(rgba: Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// One Gateway client for the calls of one profile read: `/me` makes the first TLS connection,
+/// One Hub client for the calls of one profile read: `/me` makes the first TLS connection,
 /// and the calls after it reuse it or open theirs beside it. A fresh client per read, so the Hub
 /// identity read after `/me` is the chain that answered it.
-fn profile_read_gateway() -> Result<Arc<dyn GatewayTransport>, ProfileError> {
-    conn_desktop::orbit::OrbitGateway::new()
-        .map(|gateway| Arc::new(gateway) as Arc<dyn GatewayTransport>)
+fn profile_read_hub() -> Result<Arc<dyn HubTransport>, ProfileError> {
+    conn_desktop::orbit::OrbitHub::new()
+        .map(|hub| Arc::new(hub) as Arc<dyn HubTransport>)
         .map_err(|err| ProfileError::Unreachable(err.to_string()))
 }
 
@@ -1328,28 +1328,28 @@ pub(crate) async fn fetch_orbit_profile(
     project_sync: Option<ProjectSyncReader>,
     trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    let gateway = profile_read_gateway()?;
-    let client = OrbitProfileClient::new(Arc::clone(&gateway));
+    let hub = profile_read_hub()?;
+    let client = OrbitProfileClient::new(Arc::clone(&hub));
     let (node, me_ms) = timed(client.me()).await;
-    read_after_me(gateway, node?, me_ms, project_sync, trigger).await
+    read_after_me(hub, node?, me_ms, project_sync, trigger).await
 }
 
 /// The reads that follow a successful `/me` (or `PUT /conn/me/profile`) answer naming `node`, at
-/// once on the `gateway` that answered. The Hub and account that answer confirmed are read before
+/// once on the `hub` that answered. The Hub and account that answer confirmed are read before
 /// any of them, so no later connection's chain can stand in for the one that answered. The
 /// settings read decides the outcome, and `project-sync` starts only once it succeeded: a fetch
 /// that fails leaves the Project identity cache as it was. The profile list and the fleet fall
 /// back as before.
 async fn read_after_me(
-    gateway: Arc<dyn GatewayTransport>,
+    hub: Arc<dyn HubTransport>,
     node: OrbitNode,
     me_ms: u128,
     project_sync: Option<ProjectSyncReader>,
     trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    let client = OrbitProfileClient::new(Arc::clone(&gateway));
+    let client = OrbitProfileClient::new(Arc::clone(&hub));
     let confirmed = ConfirmedHubAccount::of_answer(&client, &node);
-    let fleet_client = OrbitFleetClient::new(gateway);
+    let fleet_client = OrbitFleetClient::new(hub);
     let started = std::time::Instant::now();
     let profile_id = node.profile.as_ref().map(|profile| profile.id);
     let settings_then_project_sync = async {
@@ -1415,18 +1415,18 @@ pub(crate) async fn bind_and_fetch_orbit_profile(
     project_sync: Option<ProjectSyncReader>,
     trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    bind_on(profile_read_gateway()?, profile_id, project_sync, trigger).await
+    bind_on(profile_read_hub()?, profile_id, project_sync, trigger).await
 }
 
 async fn bind_on(
-    gateway: Arc<dyn GatewayTransport>,
+    hub: Arc<dyn HubTransport>,
     profile_id: i64,
     project_sync: Option<ProjectSyncReader>,
     trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    let client = OrbitProfileClient::new(Arc::clone(&gateway));
+    let client = OrbitProfileClient::new(Arc::clone(&hub));
     let (node, bind_ms) = timed(client.bind_profile(profile_id)).await;
-    read_after_me(gateway, node?, bind_ms, project_sync, trigger).await
+    read_after_me(hub, node?, bind_ms, project_sync, trigger).await
 }
 
 /// Creates a new Orbit profile (`POST /profiles`), binds this Node to it, and fetches state.
@@ -1435,14 +1435,14 @@ pub(crate) async fn create_and_bind_orbit_profile(
     project_sync: Option<ProjectSyncReader>,
     trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    let gateway = profile_read_gateway()?;
-    let created = OrbitProfileClient::new(Arc::clone(&gateway))
+    let hub = profile_read_hub()?;
+    let created = OrbitProfileClient::new(Arc::clone(&hub))
         .create_profile(name.trim())
         .await?;
-    bind_on(gateway, created.id, project_sync, trigger).await
+    bind_on(hub, created.id, project_sync, trigger).await
 }
 
-/// Pushes an updated `appearance` section to Orbit Gateway with 3-way conflict merge.
+/// Pushes an updated `appearance` section to Orbit Hub with 3-way conflict merge.
 pub(crate) async fn push_appearance_section(
     profile_id: i64,
     base: Option<Map<String, Value>>,
@@ -1463,7 +1463,7 @@ pub(crate) async fn push_appearance_section(
         .await
 }
 
-/// Pushes an updated `devices.desktop` section to Orbit Gateway with 3-way conflict merge.
+/// Pushes an updated `devices.desktop` section to Orbit Hub with 3-way conflict merge.
 pub(crate) async fn push_desktop_section(
     profile_id: i64,
     base: Option<Map<String, Value>>,
@@ -1505,7 +1505,7 @@ pub(crate) async fn force_push_profile_sections(
             APPEARANCE_SECTION.to_owned(),
             SectionPatch {
                 version: ver,
-                value: Some(to_gateway_form(&app_doc)),
+                value: Some(to_hub_form(&app_doc)),
             },
         );
     }
@@ -1519,7 +1519,7 @@ pub(crate) async fn force_push_profile_sections(
             DESKTOP_DEVICE_SECTION.to_owned(),
             SectionPatch {
                 version: ver,
-                value: Some(to_gateway_form(&desk_doc)),
+                value: Some(to_hub_form(&desk_doc)),
             },
         );
     }
@@ -1538,7 +1538,7 @@ pub(crate) async fn orbit_confirmed_connect(
     server_id: String,
 ) -> Result<conn_desktop::orbit::EnvironmentConnectPlan, ProfileError> {
     #[cfg(test)]
-    if let Some(transport) = held_session_gateway::scripted(&server_id) {
+    if let Some(transport) = held_session_hub::scripted(&server_id) {
         return OrbitFleetClient::new(transport)
             .resolve_environment_connect(&server_id)
             .await;
@@ -1548,11 +1548,11 @@ pub(crate) async fn orbit_confirmed_connect(
             OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
         return client.resolve_environment_connect(&server_id).await;
     }
-    // A handover guest counts the Gateway's answers for `handover.log`; the read is the same.
-    let gateway = conn_desktop::orbit::OrbitGateway::new()
+    // A handover guest counts the Hub's answers for `handover.log`; the read is the same.
+    let hub = conn_desktop::orbit::OrbitHub::new()
         .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
     let counted = Arc::new(CountedTransport {
-        inner: gateway,
+        inner: hub,
         requests: AtomicU32::new(0),
         waits: AtomicU32::new(0),
     });
@@ -1570,7 +1570,7 @@ pub(crate) async fn orbit_confirmed_connect(
     plan
 }
 
-/// A Gateway transport that counts its requests and the `202`/`409` answers that make a
+/// A Hub transport that counts its requests and the `202`/`409` answers that make a
 /// held-session read wait and ask again. Statuses only: nothing of a body is kept.
 struct CountedTransport<T> {
     inner: T,
@@ -1578,15 +1578,15 @@ struct CountedTransport<T> {
     waits: AtomicU32,
 }
 
-impl<T: conn_desktop::orbit::GatewayTransport> conn_desktop::orbit::GatewayTransport
+impl<T: conn_desktop::orbit::HubTransport> conn_desktop::orbit::HubTransport
     for CountedTransport<T>
 {
     fn send(
         &self,
-        request: conn_desktop::orbit::GatewayRequest,
+        request: conn_desktop::orbit::HubRequest,
     ) -> futures::future::BoxFuture<
         '_,
-        Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>,
+        Result<conn_desktop::orbit::HubResponse, conn_desktop::orbit::HubError>,
     > {
         Box::pin(async move {
             self.requests.fetch_add(1, Ordering::Relaxed);
@@ -1606,23 +1606,23 @@ impl<T: conn_desktop::orbit::GatewayTransport> conn_desktop::orbit::GatewayTrans
     }
 }
 
-/// Test seam: a scripted Gateway for one environment's held-session read. The app's entry points
+/// Test seam: a scripted Hub for one environment's held-session read. The app's entry points
 /// still go through [`orbit_confirmed_connect`] and the shared
 /// [`OrbitFleetClient::resolve_environment_connect`]; only the transport under them is replaced. Keyed by environment, so parallel tests that use
 /// distinct ids never share a script.
 #[cfg(test)]
-pub(crate) mod held_session_gateway {
+pub(crate) mod held_session_hub {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use conn_desktop::orbit::GatewayTransport;
+    use conn_desktop::orbit::HubTransport;
 
-    type Scripts = Mutex<HashMap<String, Arc<dyn GatewayTransport>>>;
+    type Scripts = Mutex<HashMap<String, Arc<dyn HubTransport>>>;
 
     static SCRIPTS: std::sync::LazyLock<Scripts> = std::sync::LazyLock::new(Scripts::default);
 
     /// Routes `environment_id`'s held-session reads to `transport` until [`clear`].
-    pub(crate) fn install(environment_id: &str, transport: Arc<dyn GatewayTransport>) {
+    pub(crate) fn install(environment_id: &str, transport: Arc<dyn HubTransport>) {
         SCRIPTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1636,7 +1636,7 @@ pub(crate) mod held_session_gateway {
             .remove(environment_id);
     }
 
-    pub(super) fn scripted(environment_id: &str) -> Option<Arc<dyn GatewayTransport>> {
+    pub(super) fn scripted(environment_id: &str) -> Option<Arc<dyn HubTransport>> {
         SCRIPTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1653,12 +1653,12 @@ pub(crate) mod held_session_gateway {
 }
 
 /// Asks Hub where a task-agent link stands ([`conn_desktop::orbit::AgentLinkResolver`]), before
-/// the app wakes anything, reads a cached environment or contacts a Station for it.
+/// the app wakes anything, reads a cached environment or contacts a Conn Server for it.
 ///
-/// The resolver sends passive Gateway `GET` reads only. In the app it runs on
+/// The resolver sends passive Hub `GET` reads only. In the app it runs on
 /// [`crate::live::RT`]; dropping the returned future (the GPUI task that awaits it) aborts that
 /// read. In `cfg(test)` builds it runs inside the awaiting GPUI task itself, over the scripted
-/// Gateway [`agent_link_gateway`] installed for the task, so no Tokio thread wakes or drops a
+/// Hub [`agent_link_hub`] installed for the task, so no Tokio thread wakes or drops a
 /// `TestScheduler` task; a task without a script fails closed as unreachable.
 pub(crate) fn resolve_agent_link(
     target: conn_desktop::orbit::AgentLinkTarget,
@@ -1667,12 +1667,12 @@ pub(crate) fn resolve_agent_link(
 
     #[cfg(test)]
     {
-        let transport = agent_link_gateway::scripted(target.task_id);
+        let transport = agent_link_hub::scripted(target.task_id);
         async move {
             match transport {
                 Some(transport) => AgentLinkResolver::new(transport).resolve(&target).await,
                 None => Err(agent_link_unreachable(
-                    "no Orbit Gateway in this test".to_owned(),
+                    "no Orbit Hub in this test".to_owned(),
                 )),
             }
         }
@@ -1704,26 +1704,26 @@ pub(crate) fn resolve_agent_link(
 fn agent_link_unreachable(cause: String) -> conn_desktop::orbit::AgentLinkError {
     conn_desktop::orbit::AgentLinkError {
         kind: conn_desktop::orbit::AgentLinkErrorKind::Transport,
-        message: format!("The Orbit Gateway did not answer: {cause}"),
+        message: format!("The Orbit Hub did not answer: {cause}"),
     }
 }
 
-/// Test seam: a scripted Gateway for one task's Hub-first link reads
+/// Test seam: a scripted Hub for one task's Hub-first link reads
 /// ([`resolve_agent_link`]). Keyed by task id, so parallel tests that use distinct ids never
 /// share a script.
 #[cfg(test)]
-pub(crate) mod agent_link_gateway {
+pub(crate) mod agent_link_hub {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use conn_desktop::orbit::GatewayTransport;
+    use conn_desktop::orbit::HubTransport;
 
-    type Scripts = Mutex<HashMap<i64, Arc<dyn GatewayTransport>>>;
+    type Scripts = Mutex<HashMap<i64, Arc<dyn HubTransport>>>;
 
     static SCRIPTS: std::sync::LazyLock<Scripts> = std::sync::LazyLock::new(Scripts::default);
 
     /// Routes task `task_id`'s link reads to `transport` until [`clear`].
-    pub(crate) fn install(task_id: i64, transport: Arc<dyn GatewayTransport>) {
+    pub(crate) fn install(task_id: i64, transport: Arc<dyn HubTransport>) {
         SCRIPTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1737,7 +1737,7 @@ pub(crate) mod agent_link_gateway {
             .remove(&task_id);
     }
 
-    pub(super) fn scripted(task_id: i64) -> Option<Arc<dyn GatewayTransport>> {
+    pub(super) fn scripted(task_id: i64) -> Option<Arc<dyn HubTransport>> {
         SCRIPTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1781,7 +1781,7 @@ pub(crate) mod tests {
     use super::*;
 
     use crate::app::project_sync_tests::ScriptedHub;
-    use conn_desktop::orbit::GatewayResponse;
+    use conn_desktop::orbit::HubResponse;
 
     fn body(filings: &[(&str, i64)], icon: &Value) -> Value {
         json!({"data": {
@@ -1832,8 +1832,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn refused(status: u16) -> Result<GatewayResponse, conn_desktop::orbit::GatewayError> {
-        Ok(GatewayResponse {
+    fn refused(status: u16) -> Result<HubResponse, conn_desktop::orbit::HubError> {
+        Ok(HubResponse {
             status,
             body: json!({"error": {"code": "forbidden", "message": "no"}}).to_string(),
         })
@@ -1868,7 +1868,7 @@ pub(crate) mod tests {
             Some(HubProjectIcon::Emoji("🚀".to_owned()))
         );
         // A transient failure keeps the snapshot.
-        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+        hub.push(Err(conn_desktop::orbit::HubError::Network(
             "down".to_owned(),
         )));
         assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
@@ -1916,7 +1916,7 @@ pub(crate) mod tests {
         ));
 
         // A transient failure keeps the cached identity.
-        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+        hub.push(Err(conn_desktop::orbit::HubError::Network(
             "down".to_owned(),
         )));
         assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
@@ -2007,7 +2007,7 @@ pub(crate) mod tests {
         shown(run(&mut sync));
         assert!(matches!(sync.sign_out(), ProjectSyncApplied::Cleared));
         assert!(sync.filings().is_none());
-        assert!(authorization_withdrawn(&ProfileError::Gateway {
+        assert!(authorization_withdrawn(&ProfileError::Hub {
             code: "unauthorized".to_owned(),
             message: "no".to_owned(),
             status: 401,
@@ -2020,24 +2020,24 @@ pub(crate) mod tests {
     /// The `/conn/me` answers Orbit's handler is held to (`contracts/conn-me.json`).
     const CONN_ME_CONTRACT: &str = include_str!("../../../../../../contracts/conn-me.json");
 
-    /// A Gateway answering `/conn/me` exactly as Orbit's current one does, over a connection whose
+    /// A Hub answering `/conn/me` exactly as Orbit's current one does, over a connection whose
     /// verified TLS chain named Fleet Root `fleet_ca` (`None`: no key id in the chain).
-    struct CurrentGateway {
+    struct CurrentHub {
         fleet_ca: Option<&'static str>,
     }
 
-    impl conn_desktop::orbit::GatewayTransport for CurrentGateway {
+    impl conn_desktop::orbit::HubTransport for CurrentHub {
         fn send(
             &self,
-            request: conn_desktop::orbit::GatewayRequest,
-        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            request: conn_desktop::orbit::HubRequest,
+        ) -> conn_desktop::orbit::hub::BoxFuture<
             '_,
-            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+            Result<HubResponse, conn_desktop::orbit::HubError>,
         > {
             assert_eq!(request.path, "/me");
             let contract: Value = serde_json::from_str(CONN_ME_CONTRACT).expect("contract");
             let body = contract["unbound"].to_string();
-            Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+            Box::pin(async move { Ok(HubResponse { status: 200, body }) })
         }
 
         fn hub_identity(&self) -> Option<String> {
@@ -2046,23 +2046,23 @@ pub(crate) mod tests {
         }
     }
 
-    /// What the profile fetch confirms from a `/conn/me` answer through `gateway`: the real
+    /// What the profile fetch confirms from a `/conn/me` answer through `hub`: the real
     /// client and decoder, as `fetch_orbit_profile` reads it.
-    fn answered(gateway: CurrentGateway) -> (OrbitNode, Option<ConfirmedHubAccount>) {
-        let client = OrbitProfileClient::new(Arc::new(gateway));
+    fn answered(hub: CurrentHub) -> (OrbitNode, Option<ConfirmedHubAccount>) {
+        let client = OrbitProfileClient::new(Arc::new(hub));
         let node = futures::executor::block_on(client.me()).expect("the contract answer decodes");
         let who = ConfirmedHubAccount::of_answer(&client, &node);
         (node, who)
     }
 
-    /// Against the Gateway Orbit runs now, which sends no Node id, a replaced Hub (another Fleet
+    /// Against the Hub Orbit runs now, which sends no Node id, a replaced Hub (another Fleet
     /// Root behind the same origin, the same node name) never shows its predecessor's cached
     /// identity: not after the replacement, not after a transient failure, not in a fresh
     /// process. The old Hub's file is revoked.
     #[test]
-    fn orbit_filing_current_gateway_hub_replacement_evicts_by_fleet_root() {
+    fn orbit_filing_current_hub_replacement_evicts_by_fleet_root() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (node, hub_a) = answered(CurrentGateway {
+        let (node, hub_a) = answered(CurrentHub {
             fleet_ca: Some("e6a13fbd"),
         });
         assert_eq!(node.id, 0, "Orbit's current /conn/me sends no Node id");
@@ -2076,7 +2076,7 @@ pub(crate) mod tests {
         shown(run(&mut sync));
 
         // Replaced: another Fleet Root, the same origin, the same node name, still no Node id.
-        let (node, hub_b) = answered(CurrentGateway {
+        let (node, hub_b) = answered(CurrentHub {
             fleet_ca: Some("8f1a7f7c"),
         });
         let hub_b = hub_b.expect("confirmed");
@@ -2088,7 +2088,7 @@ pub(crate) mod tests {
         assert_ne!(hub_a, hub_b);
         assert!(matches!(sync.confirm(&hub_b), ProjectSyncApplied::Cleared));
         assert!(sync.filings().is_none());
-        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+        hub.push(Err(conn_desktop::orbit::HubError::Network(
             "down".to_owned(),
         )));
         assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
@@ -2116,21 +2116,21 @@ pub(crate) mod tests {
     /// A connection whose chain named no Fleet Root confirms nothing: the cache is never used.
     #[test]
     fn orbit_filing_no_verified_hub_identity_confirms_nothing() {
-        let (node, who) = answered(CurrentGateway { fleet_ca: None });
+        let (node, who) = answered(CurrentHub { fleet_ca: None });
         assert_eq!(node.name, "phone");
         assert_eq!(who, None);
     }
 
-    /// On an older Gateway that sends Node ids, a replaced Hub (a new Orbit Node id behind the
-    /// same Gateway origin and node name) never shows its predecessor's cached identity.
+    /// On an older Hub that sends Node ids, a replaced Hub (a new Orbit Node id behind the
+    /// same Hub origin and node name) never shows its predecessor's cached identity.
     #[test]
     fn orbit_filing_hub_replacement_never_rehydrates_the_old_hubs_identity() {
-        let gateway = "https://gateway.orbit";
+        let address = "https://gateway.orbit";
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = Arc::new(ScriptedHub::default());
         let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir.path()));
         assert!(!sync.set_identity(1));
-        sync.confirm(&who_on_node(gateway, "nick", 1));
+        sync.confirm(&who_on_node(address, "nick", 1));
         hub.push_json(&body(&[("t1", 7)], &rocket()));
         shown(run(&mut sync));
 
@@ -2139,14 +2139,14 @@ pub(crate) mod tests {
         assert!(sync.filings().is_none());
         assert!(
             matches!(
-                sync.confirm(&who_on_node(gateway, "nick", 2)),
+                sync.confirm(&who_on_node(address, "nick", 2)),
                 ProjectSyncApplied::Kept
             ),
             "the new Hub has no cache of its own yet"
         );
         assert!(sync.filings().is_none());
         // Its first read fails transiently: still nothing of the old Hub's.
-        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+        hub.push(Err(conn_desktop::orbit::HubError::Network(
             "down".to_owned(),
         )));
         assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
@@ -2159,7 +2159,7 @@ pub(crate) mod tests {
         );
         assert!(!fresh.set_identity(2));
         assert!(matches!(
-            fresh.confirm(&who_on_node(gateway, "nick", 2)),
+            fresh.confirm(&who_on_node(address, "nick", 2)),
             ProjectSyncApplied::Kept
         ));
         assert!(fresh.filings().is_none());
@@ -2169,7 +2169,7 @@ pub(crate) mod tests {
             ProjectIdentityCache::new(dir.path()),
         );
         assert!(matches!(
-            old.confirm(&who_on_node(gateway, "nick", 1)),
+            old.confirm(&who_on_node(address, "nick", 1)),
             ProjectSyncApplied::Kept
         ));
     }
@@ -2177,14 +2177,11 @@ pub(crate) mod tests {
     /// The Hub identity a confirmation carries changes with the Node id the Hub assigned.
     #[test]
     fn orbit_filing_scope_carries_the_hub_assigned_node_id() {
-        let gateway = "https://gateway.orbit";
-        assert_ne!(
-            who_on_node(gateway, "nick", 1),
-            who_on_node(gateway, "nick", 2)
-        );
-        assert_eq!(who_on_node(gateway, "nick", 0).hub, gateway);
+        let hub = "https://gateway.orbit";
+        assert_ne!(who_on_node(hub, "nick", 1), who_on_node(hub, "nick", 2));
+        assert_eq!(who_on_node(hub, "nick", 0).hub, hub);
         assert_eq!(
-            who_on_node(gateway, "nick", 2).hub,
+            who_on_node(hub, "nick", 2).hub,
             "https://gateway.orbit#node=2"
         );
     }
@@ -2309,31 +2306,31 @@ pub(crate) mod tests {
         );
     }
 
-    /// A Gateway whose reads after `/conn/me` only answer once all four are in flight, and whose
+    /// A Hub whose reads after `/conn/me` only answer once all four are in flight, and whose
     /// connections after the first name another Fleet Root.
-    struct ConcurrentGateway {
+    struct ConcurrentHub {
         barrier: tokio::sync::Barrier,
         after_me: std::sync::atomic::AtomicBool,
     }
 
-    impl conn_desktop::orbit::GatewayTransport for ConcurrentGateway {
+    impl conn_desktop::orbit::HubTransport for ConcurrentHub {
         fn send(
             &self,
-            request: conn_desktop::orbit::GatewayRequest,
-        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            request: conn_desktop::orbit::HubRequest,
+        ) -> conn_desktop::orbit::hub::BoxFuture<
             '_,
-            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+            Result<HubResponse, conn_desktop::orbit::HubError>,
         > {
             Box::pin(async move {
                 if request.path == "/me" {
                     let contract: Value = serde_json::from_str(CONN_ME_CONTRACT).expect("contract");
                     let body = contract["unbound"].to_string();
-                    return Ok(GatewayResponse { status: 200, body });
+                    return Ok(HubResponse { status: 200, body });
                 }
                 self.after_me
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 self.barrier.wait().await;
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status: 200,
                     body: json!({"data": []}).to_string(),
                 })
@@ -2360,20 +2357,16 @@ pub(crate) mod tests {
         }
     }
 
-    impl conn_desktop::orbit::GatewayTransport for CountedHub {
+    impl conn_desktop::orbit::HubTransport for CountedHub {
         fn send(
             &self,
-            _: conn_desktop::orbit::GatewayRequest,
-        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            _: conn_desktop::orbit::HubRequest,
+        ) -> conn_desktop::orbit::hub::BoxFuture<
             '_,
-            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+            Result<HubResponse, conn_desktop::orbit::HubError>,
         > {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async {
-                Err(conn_desktop::orbit::GatewayError::Network(
-                    "down".to_owned(),
-                ))
-            })
+            Box::pin(async { Err(conn_desktop::orbit::HubError::Network("down".to_owned())) })
         }
     }
 
@@ -2384,24 +2377,24 @@ pub(crate) mod tests {
         (hub, sync.reader())
     }
 
-    /// A Gateway answering a bound node's reads, its settings read failing.
+    /// A Hub answering a bound node's reads, its settings read failing.
     struct SettingsDown;
 
-    impl conn_desktop::orbit::GatewayTransport for SettingsDown {
+    impl conn_desktop::orbit::HubTransport for SettingsDown {
         fn send(
             &self,
-            request: conn_desktop::orbit::GatewayRequest,
-        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            request: conn_desktop::orbit::HubRequest,
+        ) -> conn_desktop::orbit::hub::BoxFuture<
             '_,
-            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+            Result<HubResponse, conn_desktop::orbit::HubError>,
         > {
             let response = if request.path.ends_with("/settings") {
-                GatewayResponse {
+                HubResponse {
                     status: 503,
                     body: json!({"error": {"code": "unavailable", "message": "down"}}).to_string(),
                 }
             } else {
-                GatewayResponse {
+                HubResponse {
                     status: 200,
                     body: json!({"data": []}).to_string(),
                 }
@@ -2417,14 +2410,14 @@ pub(crate) mod tests {
     #[test]
     fn device_inventory_is_not_polled_by_profile_timers() {
         for trigger in [ProfileTrigger::Renewal, ProfileTrigger::Realtime] {
-            let gateway = Arc::new(CountedHub::default());
+            let hub = Arc::new(CountedHub::default());
             let mut node = panel_fetch(7, 1, json!([])).node;
             node.profile = None;
             let result =
-                futures::executor::block_on(read_after_me(gateway.clone(), node, 0, None, trigger))
+                futures::executor::block_on(read_after_me(hub.clone(), node, 0, None, trigger))
                     .unwrap();
             assert!(result.fleet.is_none());
-            assert_eq!(gateway.reads(), 1, "only the profiles request");
+            assert_eq!(hub.reads(), 1, "only the profiles request");
         }
     }
 
@@ -2446,18 +2439,18 @@ pub(crate) mod tests {
     }
 
     /// `/profiles` and the fleet's `/nodes`, `/instances` and `/projects` all run at once on the
-    /// one Gateway client, and the Hub confirmed is the one whose chain answered `/conn/me`.
+    /// one Hub client, and the Hub confirmed is the one whose chain answered `/conn/me`.
     #[test]
     fn the_reads_after_me_run_at_once_and_confirm_the_hub_that_answered_me() {
-        let gateway = Arc::new(ConcurrentGateway {
+        let hub_server = Arc::new(ConcurrentHub {
             barrier: tokio::sync::Barrier::new(4),
             after_me: std::sync::atomic::AtomicBool::new(false),
         });
-        let client = OrbitProfileClient::new(gateway.clone());
+        let client = OrbitProfileClient::new(hub_server.clone());
         let (hub, reader) = counted_project_sync();
         let fetched = futures::executor::block_on(async {
             let node = client.me().await.expect("the contract answer decodes");
-            read_after_me(gateway.clone(), node, 0, reader, ProfileTrigger::Startup).await
+            read_after_me(hub_server.clone(), node, 0, reader, ProfileTrigger::Startup).await
         })
         .expect("an unbound node reads no settings");
         assert!(fetched.settings.is_none());
@@ -2472,7 +2465,11 @@ pub(crate) mod tests {
             confirmed.hub, "https://gateway.orbit#fleet-ca=answered-me",
             "never a later connection's chain"
         );
-        assert!(gateway.after_me.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            hub_server
+                .after_me
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 
     pub(crate) fn panel_fetch(profile_id: i64, version: i64, items: Value) -> OrbitFetchResult {

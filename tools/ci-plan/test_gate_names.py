@@ -52,7 +52,7 @@ class GateNames(unittest.TestCase):
         want = gate_names.expected(ROOT)
         # The parser reads every form the scripts use: arrays, expect_ran, exactly_failed, the mock, anchors.
         names = set(want["names"])
-        for name in ("api::gateway::tests::served_openapi_is_the_checked_in_document",
+        for name in ("api::hub::tests::served_openapi_is_the_checked_in_document",
                      "api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency",
                      "realtime::replay::tests::replay_answers_match_the_shared_contract_fixture",
                      "conn_me_reads_the_shared_fixture",
@@ -69,13 +69,13 @@ class GateNames(unittest.TestCase):
 
     def test_a_renamed_or_removed_test_fails_in_the_hub_conn_orbit_and_conn_hub_api(self):
         cases = (
-            # The Hub (Orbit's Gateway): the export test the inventory join reads.
+            # The Hub (Orbit's Hub): the export test the inventory join reads.
             ("crates/hub/src/api/tests/route_inventory_tests.rs",
              "fn registered_routes_export_with_admission_and_idempotency(",
              "fn registered_routes_exported(",
              "api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency"),
-            ("crates/hub/src/api/gateway.rs", "fn served_openapi_is_the_checked_in_document(",
-             "fn served_openapi_matches(", "api::gateway::tests::served_openapi_is_the_checked_in_document"),
+            ("crates/hub/src/api/hub.rs", "fn served_openapi_is_the_checked_in_document(",
+             "fn served_openapi_matches(", "api::hub::tests::served_openapi_is_the_checked_in_document"),
             # conn-orbit's production callers' contract tests.
             ("conn/crates/conn-orbit/src/fleet.rs", "fn wake_reads_the_shared_instance_wake_answers(",
              "fn wake_reads_shared_answers(", "fleet::tests::wake_reads_the_shared_instance_wake_answers"),
@@ -92,7 +92,7 @@ class GateNames(unittest.TestCase):
         for rel, old, new, name in cases:
             with self.subTest(rel):
                 self.setUp()
-                self.assertTrue(surfaces.gateway_inventory_input(rel, ROOT), rel)
+                self.assertTrue(surfaces.hub_inventory_input(rel, ROOT), rel)
                 self.edit(rel, old, new)
                 problems = self.problems()
                 self.assertIn(name, "\n".join(problems))
@@ -122,7 +122,7 @@ class GateNames(unittest.TestCase):
         self.assertTrue(any(p.startswith("conn/crates/conn-orbit/src/fleet.rs: a gate script edits") for p in problems),
                         problems)
         self.setUp()
-        mock = "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs"
+        mock = "conn/apps/ios/scripts/thread-inventory-hub.test.mjs"
         self.edit(mock, 'test("held-session answers match the shared contract fixture (contracts/conn-session.json)"',
                   'test("held-session answers match the fixture"')
         self.assertTrue(any(p.startswith(f"{mock}: a gate script runs its test") for p in self.problems()))

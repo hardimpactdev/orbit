@@ -175,7 +175,7 @@ pub struct RemotePolicy {
 }
 
 impl Default for RemotePolicy {
-    /// T3's defaults: fetch every 30 s, no automatic pull.
+    /// Upstream's defaults: fetch every 30 s, no automatic pull.
     fn default() -> Self {
         Self {
             fetch_interval: REMOTE_INTERVAL,

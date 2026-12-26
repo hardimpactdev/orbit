@@ -44,17 +44,17 @@ pub const MAX_BOOTSTRAP_SKEW_SECS: i64 = 15;
 /// How long the SSH step may take, the agent copy included.
 const BUDGET: Duration = Duration::from_secs(5 * 60);
 
-/// What node:add needs to reach a node. Stored as the Operation's input, so a Gateway restart resumes it.
+/// What node:add needs to reach a node. Stored as the Operation's input, so a Hub restart resumes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub name: String,
     pub host: String,
     pub ssh_port: u16,
     pub ssh_user: String,
-    /// The name of a key in the Gateway's key folder.
+    /// The name of a key in the Hub's key folder.
     pub ssh_key: String,
     pub ssh_host_fingerprint: String,
-    /// The user that gets the Gateway's key and passwordless sudo: `orbit`, or the running Orbit's login user on a
+    /// The user that gets the Hub's key and passwordless sudo: `orbit`, or the running Orbit's login user on a
     /// shared node.
     pub login_user: String,
     /// The ports the node's Caddy serves on (`ORBIT_HTTP_PORT`, `ORBIT_HTTPS_PORT`).
@@ -76,7 +76,7 @@ pub struct Target {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Brings a node's agent up. The Gateway uses [`SshBootstrap`]; tests use a stand-in.
+/// Brings a node's agent up. The Hub uses [`SshBootstrap`]; tests use a stand-in.
 pub trait Bootstrap: Send + Sync {
     /// Runs the SSH step and answers what it did. `nats_seed` is the node's NATS nkey seed: a secret that only the
     /// session's stdin carries.
@@ -102,7 +102,7 @@ pub struct Settings {
     pub wireguard_interface: Option<String>,
     /// The NATS URL agents connect to.
     pub agent_nats_url: String,
-    /// Gateway transport ports used before a node receives its first configuration order.
+    /// Hub transport ports used before a node receives its first configuration order.
     pub firewall_ports: orbit_proto::firewall::TransportPorts,
     pub subject_prefix: String,
     /// The folder of SSH keys a request may name.
@@ -110,7 +110,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The agent's folder: `<version>/bin/orbit-agent` behind `current`, on the Gateway's host and on every node.
+    /// The agent's folder: `<version>/bin/orbit-agent` behind `current`, on the Hub's host and on every node.
     pub fn agent_folder(&self) -> PathBuf {
         PathBuf::from(format!("/opt/{}-agent", self.prefix))
     }
@@ -125,20 +125,20 @@ pub fn valid_key_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// The names of the Gateway's own key in the key folder, and in a request's `ssh_key`: both name the same key.
+/// The names of the Hub's own key in the key folder, and in a request's `ssh_key`: both name the same key.
 const HUB_KEYS: [&str; 2] = ["hub", "gateway"];
 
 /// `<key_dir>/hub`, else `<key_dir>/gateway`. Two different keys are refused: nodes trust only one of them.
 async fn hub_key(key_dir: &Path) -> Result<PathBuf, String> {
-    let [hub, gateway] = HUB_KEYS.map(|name| key_dir.join(name));
-    match (key_bytes(&hub).await?, key_bytes(&gateway).await?) {
+    let [hub, former] = HUB_KEYS.map(|name| key_dir.join(name));
+    match (key_bytes(&hub).await?, key_bytes(&former).await?) {
         (Some(new), Some(old)) if *new != *old => Err(format!(
             "{} and {} hold different SSH keys; keep the one the nodes trust",
             hub.display(),
-            gateway.display()
+            former.display()
         )),
         (Some(_), _) => Ok(hub),
-        (None, _) => Ok(gateway),
+        (None, _) => Ok(former),
     }
 }
 
@@ -150,17 +150,17 @@ async fn key_bytes(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     }
 }
 
-/// The Gateway's own SSH bootstrap.
+/// The Hub's own SSH bootstrap.
 pub struct SshBootstrap {
     settings: Settings,
-    /// The Gateway's key (one of [`HUB_KEYS`] in `key_dir`); the login user gets its public half.
-    gateway: Identity,
+    /// The Hub's key (one of [`HUB_KEYS`] in `key_dir`); the login user gets its public half.
+    former: Identity,
 }
 
 impl SshBootstrap {
     pub async fn new(settings: Settings) -> Result<Self, String> {
-        let gateway = Identity::load(&hub_key(&settings.key_dir).await?).await?;
-        Ok(Self { settings, gateway })
+        let former = Identity::load(&hub_key(&settings.key_dir).await?).await?;
+        Ok(Self { settings, former })
     }
 
     async fn bootstrap(
@@ -173,7 +173,7 @@ impl SshBootstrap {
         let deadline = Instant::now() + BUDGET;
         let endpoint = Endpoint::new(&target.host, target.ssh_port, &target.ssh_user)?;
         let identity = if HUB_KEYS.contains(&target.ssh_key.as_str()) {
-            self.gateway.clone()
+            self.former.clone()
         } else {
             Identity::load(&self.settings.key_dir.join(&target.ssh_key)).await?
         };
@@ -193,11 +193,11 @@ impl SshBootstrap {
         let script = script(&Script {
             settings: &self.settings,
             target,
-            login_key: self.gateway.public_key(),
+            login_key: self.former.public_key(),
             agent,
             seed_len: nats_seed.len(),
             wireguard_len: wg_bytes.as_ref().map(Vec::len),
-            gateway_epoch: chrono::Utc::now().timestamp(),
+            hub_epoch: chrono::Utc::now().timestamp(),
         });
         let mut sends = vec![
             (SEND_CREDENTIALS, Payload::Bytes(nats_seed.as_bytes())),
@@ -287,11 +287,11 @@ impl Bootstrap for SshBootstrap {
     }
 
     fn login_key(&self) -> &str {
-        self.gateway.public_key()
+        self.former.public_key()
     }
 }
 
-/// The agent binary the Gateway sends over SSH.
+/// The agent binary the Hub sends over SSH.
 #[derive(Debug)]
 pub struct Agent {
     pub path: PathBuf,
@@ -368,8 +368,8 @@ pub struct Script<'a> {
     pub seed_len: usize,
     /// The length of the WireGuard peer JSON, when this node needs a tunnel.
     pub wireguard_len: Option<usize>,
-    /// Gateway UTC Unix timestamp at SSH bootstrap start, used for the read-only host clock check.
-    pub gateway_epoch: i64,
+    /// Hub UTC Unix timestamp at SSH bootstrap start, used for the read-only host clock check.
+    pub hub_epoch: i64,
 }
 
 /// POSIX shell helpers ported from `apps/agent/src/commands/node_bootstrap.rs` and `os_release.rs`
@@ -477,7 +477,7 @@ check_clock() {
   [ "$skew" -lt 0 ] && skew=$((-skew))
   probe_clock
   if [ "$skew" -gt "$max_skew" ]; then
-    echo "node.bootstrap_clock_skew: Node clock differs from Gateway by ${skew}s (max ${max_skew}s, synchronized=${clock_synced}, service=${clock_svc}). Establish trustworthy NTP sync on the host before enrolling with Orbit; Orbit will not modify host time services or step the system clock." >&2
+    echo "node.bootstrap_clock_skew: Node clock differs from Hub by ${skew}s (max ${max_skew}s, synchronized=${clock_synced}, service=${clock_svc}). Establish trustworthy NTP sync on the host before enrolling with Orbit; Orbit will not modify host time services or step the system clock." >&2
     exit 1
   fi
   printf '%s%s\n' 'orbit:clock ' "skew=${skew} synchronized=${clock_synced} service=${clock_svc}"
@@ -594,7 +594,7 @@ put() {{
 
 # Verify supported Ubuntu release and host clock before any host mutation.
 check_ubuntu /etc/os-release
-check_clock {gateway_epoch} {max_skew}
+check_clock {hub_epoch} {max_skew}
 
 # The login user, reused when it exists. Refuse uid 0, unsafe homes and symlinks before writing.
 id -u "$u" >/dev/null 2>&1 || useradd --create-home --home-dir "/home/$u" --shell /bin/bash "$u"
@@ -685,7 +685,7 @@ echo {done}
         env = quote(&env),
         unit = quote(&unit),
         done = DONE,
-        gateway_epoch = s.gateway_epoch,
+        hub_epoch = s.hub_epoch,
         max_skew = MAX_BOOTSTRAP_SKEW_SECS,
     )
 }
@@ -762,7 +762,7 @@ mod tests {
             prefix: "orbit-alt".into(),
             wireguard_interface: None,
             agent_nats_url: "nats://10.232.2.11:4222".into(),
-            firewall_ports: crate::firewall::GatewayPorts::default().transport(),
+            firewall_ports: crate::firewall::HubPorts::default().transport(),
             subject_prefix: "alt".into(),
             key_dir: "/etc/orbit/ssh".into(),
         }
@@ -811,24 +811,24 @@ mod tests {
             agent: &agent(),
             seed_len: 58,
             wireguard_len: None,
-            gateway_epoch: 1_765_800_000,
+            hub_epoch: 1_765_800_000,
         })
     }
 
     #[tokio::test]
-    async fn the_hub_key_falls_back_to_the_gateway_key_and_refuses_two_keys() {
+    async fn the_hub_key_falls_back_to_the_hub_key_and_refuses_two_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let [hub, gateway] = HUB_KEYS.map(|name| dir.path().join(name));
-        assert_eq!(hub_key(dir.path()).await.unwrap(), gateway);
-        std::fs::write(&gateway, "synthetic-key-a").unwrap();
-        assert_eq!(hub_key(dir.path()).await.unwrap(), gateway);
+        let [hub, former] = HUB_KEYS.map(|name| dir.path().join(name));
+        assert_eq!(hub_key(dir.path()).await.unwrap(), former);
+        std::fs::write(&former, "synthetic-key-a").unwrap();
+        assert_eq!(hub_key(dir.path()).await.unwrap(), former);
         std::fs::write(&hub, "synthetic-key-b").unwrap();
         let error = hub_key(dir.path()).await.unwrap_err();
         assert!(error.contains("different SSH keys"), "{error}");
         assert!(!error.contains("synthetic-key"), "{error}");
         std::fs::write(&hub, "synthetic-key-a").unwrap();
         assert_eq!(hub_key(dir.path()).await.unwrap(), hub);
-        std::fs::remove_file(&gateway).unwrap();
+        std::fs::remove_file(&former).unwrap();
         assert_eq!(hub_key(dir.path()).await.unwrap(), hub);
     }
 
@@ -842,8 +842,7 @@ mod tests {
         .unwrap();
         let broker = crate::state::EffectiveBroker::from_stored(&stored);
         let ports =
-            crate::firewall::GatewayPorts::for_broker("127.0.0.1:8080", &broker, None, 51820)
-                .unwrap();
+            crate::firewall::HubPorts::for_broker("127.0.0.1:8080", &broker, None, 51820).unwrap();
         let settings = Settings {
             agent_nats_url: broker.agent_url().to_owned(),
             firewall_ports: ports.transport(),
@@ -856,7 +855,7 @@ mod tests {
             agent: &agent(),
             seed_len: 58,
             wireguard_len: None,
-            gateway_epoch: 1_765_800_000,
+            hub_epoch: 1_765_800_000,
         });
         assert!(s.contains("ORBIT_NATS_URL=tls://10.8.0.1:4323\n"));
         assert!(
@@ -1230,7 +1229,7 @@ mod tests {
             agent: &agent(),
             seed_len: 58,
             wireguard_len: Some(123),
-            gateway_epoch: 1_765_800_000,
+            hub_epoch: 1_765_800_000,
         });
         assert!(out.contains(
             "ORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_WIREGUARD_INTERFACE=orbit'"

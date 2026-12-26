@@ -1,13 +1,13 @@
 [package]
 name = "conn-panel-service"
-description = "The persistent web-panel service: per-panel loopback HTTP bridges that outlive Commander."
+description = "The persistent web-panel service: per-panel loopback HTTP bridges that outlive Conn."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 
-# No GPUI, no CEF, no Commander crates: the service is the panel bridges' daemon and nothing else.
+# No GPUI, no CEF, no Conn crates: the service is the panel bridges' daemon and nothing else.
 [dependencies]
 # `/api/send` and `/api/requests`: the request runner and the saved-requests store.
 conn-api-client.workspace = true

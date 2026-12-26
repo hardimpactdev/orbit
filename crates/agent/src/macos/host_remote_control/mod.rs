@@ -1,5 +1,5 @@
 //! Converge intent and signed app delivery may arrive in either order. The
-//! Technician persists the intent independently of the app-install receipt.
+//! Orbit Agent persists the intent independently of the app-install receipt.
 #[cfg(target_os = "macos")]
 pub(crate) mod signature;
 mod user;
@@ -60,7 +60,7 @@ struct Saved {
     owner: Option<u32>,
     installed: Option<String>,
     /// An off order arrived without a setup record. Wait for a console user
-    /// before claiming cleanup, even across a Technician restart.
+    /// before claiming cleanup, even across an Orbit Agent restart.
     #[serde(default)]
     recover_owner: bool,
 }

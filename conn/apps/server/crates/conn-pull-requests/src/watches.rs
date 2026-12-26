@@ -1,11 +1,11 @@
-//! The pull request watch loop, as T3's `PullRequestWatchReactor` runs it: every two minutes,
+//! The pull request watch loop, as upstream's `PullRequestWatchReactor` runs it: every two minutes,
 //! and at once for a new watch, it reads each watched pull request from GitHub through the
 //! panel's client (`gh`'s login), evaluates it (`conn_source_control::pull_requests::watch`)
 //! and sends the engine `thread.pull-request-watch.sync` with the new watch and at most one
 //! wake per thread. Watches live on the thread's links, so they survive a restart.
 //!
 //! Not here (README, "Pull request watches"): GitHub's change feed and watch fingerprints
-//! (T3 reads sooner after a host event and skips unchanged pull requests), the cached
+//! (upstream reads sooner after a host event and skips unchanged pull requests), the cached
 //! review-thread tails, and the watch-life log lines.
 
 use super::{
@@ -156,7 +156,7 @@ fn wake_json(wake: &Wake, includes_remarks: bool, message_id: &str) -> Value {
     value
 }
 
-/// T3's `providerFailureReason`: the provider's reason inside a `PullRequestOperationError`.
+/// Upstream's `providerFailureReason`: the provider's reason inside a `PullRequestOperationError`.
 fn failure_reason(failure: &super::Failure) -> Option<String> {
     match failure {
         super::Failure::Fail(value)
@@ -191,7 +191,7 @@ impl Watcher {
             .ends(target.thread_id(), &repository, target.number())
     }
 
-    /// The reads after agents' close commands ended (T3's `readThreadWatches` and `done`):
+    /// The reads after agents' close commands ended (upstream's `readThreadWatches` and `done`):
     /// each thread's watches are read at once, quietly for those its commands closed, then
     /// the commands let go of them.
     pub(super) async fn read_after_agents(&mut self) {
@@ -719,7 +719,7 @@ impl Observed {
     }
 }
 
-/// The link sweep's requests for one thread update (`links::Request`), as T3's reactors react
+/// The link sweep's requests for one thread update (`links::Request`), as upstream's reactors react
 /// to `thread.created`, `thread.unsettled`, `thread.metadata-updated`, a run's end,
 /// `thread.settled` and a link without a snapshot.
 pub(super) fn link_requests(
@@ -876,7 +876,7 @@ pub(super) async fn run(panel: Arc<Panel>) {
     }
 }
 
-/// T3's `isTerminalRunStatus`.
+/// Upstream's `isTerminalRunStatus`.
 fn run_ended(status: &str) -> bool {
     matches!(
         status,
@@ -888,7 +888,7 @@ fn run_ended(status: &str) -> bool {
 /// ended asks it for a read. Other commands are skipped. It never waits on the watch loop.
 pub(super) async fn agent_events(mut events: mpsc::Receiver<(String, Value)>, ends: AgentEnds) {
     // Close commands the feed saw end, for the feed's whole life, so a later update of the
-    // same item is not taken for a second merge (T3's `finished`).
+    // same item is not taken for a second merge (upstream's `finished`).
     let mut finished = std::collections::HashSet::new();
     while let Some((thread_id, event)) = events.recv().await {
         let payload = &event["payload"];

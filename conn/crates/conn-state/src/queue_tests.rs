@@ -298,7 +298,7 @@ fn a_thread_owned_create_sends_only_its_source_thread() {
     assert_eq!(payload["annotation"]["id"], json!("ann-9"));
     assert_eq!(payload["sourceThreadId"], json!(THREAD));
     assert!(payload.get("sourceDraftId").is_none(), "{payload}");
-    // The legacy `threadId` stays unset: Station ignores it.
+    // The legacy `threadId` stays unset: Conn Server ignores it.
     assert!(payload.get("threadId").is_none(), "{payload}");
 }
 

@@ -48,7 +48,7 @@ fn resolve_target(ctx: &Context) -> Result<IncusTarget, ActionError> {
 }
 
 /// Reconciles any interrupted owned CI runner containers recorded in `<state>/ci-scaleset` before
-/// the Technician begins pulling new orders. Never performs a broad Incus sweep.
+/// the Orbit Agent begins pulling new orders. Never performs a broad Incus sweep.
 pub(crate) fn reconcile_on_startup(roles: &roles::Settings) {
     let settings = roles.effective();
     let dir = state_dir(&settings);
@@ -73,7 +73,7 @@ pub(crate) fn reconcile_on_startup(roles: &roles::Settings) {
         tracing::info!(
             cleaned = report.cleaned,
             quarantined = report.quarantined,
-            "completed Technician startup reconciliation for CI Scale Set state"
+            "completed Orbit Agent startup reconciliation for CI Scale Set state"
         );
     }
 }
@@ -126,7 +126,7 @@ fn run_assignment(ctx: &Context, id: Uuid, assignment: RunAssignment) -> ActionR
             id,
             Err(RunFailure::unverified(ActionError::coded(
                 TARGET_MISMATCH_CODE,
-                "ci.scaleset_run target 'macos_native' is not supported on a Linux Incus Technician",
+                "ci.scaleset_run target 'macos_native' is not supported on a Linux Incus Orbit Agent",
             ))),
         ),
     }

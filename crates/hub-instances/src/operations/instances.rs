@@ -1,9 +1,9 @@
 //! The Instance Operations. Each sends the agent one whole action, as one JetStream order, and records what it answers:
 //!
-//! - `instance.create`: the Gateway records the Instance's Processes, then sends `instance.create`, whose phases make the
+//! - `instance.create`: the Hub records the Instance's Processes, then sends `instance.create`, whose phases make the
 //!   container, check out the branch, write `.env`, run the setup steps, install and start FrankenPHP and the Processes,
 //!   and for the Project's default take the seed. Then the Instance's Route goes live. A failed create withdraws the
-//!   Route. A resent order (after an agent or Gateway restart) continues from the last finished phase.
+//!   Route. A resent order (after an agent or Hub restart) continues from the last finished phase.
 //! - `instance.deploy`: a Project's default moves to its branch's new commit and retakes the seed (`instance.deploy`).
 //!   While it runs, clones of the default are refused. A failed deploy keeps the old seed.
 //! - `instance.destroy`: the Instance's Routes go from the node's Caddy (`route.caddy_converge`), then `instance.destroy`,
@@ -106,7 +106,7 @@ impl SeedSource {
     }
 }
 
-/// The names the node merges the render with (Orbit's `cloneKeys`): the Instance owns every key the Gateway renders; a
+/// The names the node merges the render with (Orbit's `cloneKeys`): the Instance owns every key the Hub renders; a
 /// copy drops and guards its default's attachment keys, and its values that name its default's domain move to its own.
 pub fn merge_names(i: &Instance, source: Option<&SeedSource>) -> Value {
     let (drop, guard) = source.map(SeedSource::drop_and_guard).unwrap_or_default();
@@ -212,7 +212,7 @@ const STEP_CREATE_SLEEP: &str = "create.sleep";
 /// instance.create: makes the container and its checkout, attaches any requested databases (their `.env` keys and
 /// container access, as `instance:database:add` writes them) before the setup steps run, starts the Instance, seeds a
 /// default without the attachments, installs Schedules, publishes its Route, and puts an eligible authoritative
-/// development default to sleep. Every phase is checkpointed in `operation_steps` so a Gateway restart resumes where
+/// development default to sleep. Every phase is checkpointed in `operation_steps` so a Hub restart resumes where
 /// it stopped without repeating completed orders.
 pub async fn create(
     state: AppState,
@@ -510,7 +510,7 @@ async fn stage_source(node: &str) -> Result<Value, JobError> {
     Ok(json!({"project": project, "instance": instance}))
 }
 
-/// Copies an uploaded seed archive from the Gateway's bucket into `node`'s in-bucket, where only that node reads it
+/// Copies an uploaded seed archive from the Hub's bucket into `node`'s in-bucket, where only that node reads it
 /// (through the object relay). The upload stays until the create succeeded, so a retry copies it again.
 async fn seed_archive_on_node(
     state: &AppState,
@@ -761,7 +761,7 @@ async fn create_phases(
 /// A macOS Instance: one whole-action `instance.create` order that carries the typed `vm_template` and no `source`.
 /// The VM runs Conn Server only, so the create has no Route, Schedule, database or seed phase. The order names the
 /// repository, a read-only token for it and the base branch, so the guest checks the Instance's branch out into its
-/// workspace. Its one phase is checkpointed, so a Gateway restart records the answer of an order that already ran
+/// workspace. Its one phase is checkpointed, so a Hub restart records the answer of an order that already ran
 /// instead of sending it again.
 async fn create_vm(
     state: &AppState,
@@ -957,7 +957,7 @@ struct Attachments {
     /// The order's `attachments`: every key to write in `.env` and the container's whole access; null for none.
     /// Secrets.
     order: Value,
-    /// What the Gateway stores once the node made the container: each attachment and the `.env` values.
+    /// What the Hub stores once the node made the container: each attachment and the `.env` values.
     targets: Vec<(String, i64)>,
     values: Map<String, Value>,
     /// One summary per attachment, key names only.

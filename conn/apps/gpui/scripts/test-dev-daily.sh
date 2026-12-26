@@ -219,7 +219,7 @@ $repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-panel-service --bi
   # The panel service carries no entitlements.
   [[ -z "$(codesign -d --entitlements - "$dest/Contents/MacOS/conn-panel-service" 2>/dev/null)" ]] \
     || fail "install: conn-panel-service carries entitlements"
-  # The persistent CEF host is nested, an agent app of its own, and signed before Commander.
+  # The persistent CEF host is nested, an agent app of its own, and signed before Conn.
   host="$dest/Contents/Helpers/Conn CEF Host.app"
   [[ -x "$host/Contents/MacOS/conn-cef-host" ]] || fail "install: conn-cef-host is not nested"
   [[ ! -e "$dest/Contents/MacOS/conn-cef-helper" ]] || fail "install: a flat CEF helper ships"

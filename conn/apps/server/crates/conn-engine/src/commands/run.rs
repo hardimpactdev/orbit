@@ -13,7 +13,7 @@ use super::{Effect, active_run, is_live, is_null, queued_runs_in_delivery_order}
 /// Starts the next queued run when nothing is active (`startNextQueuedRun`). `only` picks one
 /// queued run, as `queued-run.start` does. Returns the effect that starts it.
 /// Whether the next queued run the queue would start runs on the failed run's provider.
-/// Stale pull request wakes at the head of the queue are dropped first, as T3's
+/// Stale pull request wakes at the head of the queue are dropped first, as upstream's
 /// `startNextQueuedRun` drops them before it compares providers.
 pub(crate) fn next_runs_on_failed_provider(
     tx: &mut Tx<'_>,
@@ -81,7 +81,7 @@ pub(crate) fn latest_executed_run(tx: &Tx<'_>, thread_id: &str) -> StoreResult<O
 
 /// A run whose worktree setup failed or was stopped, on a thread with no checkout of its own:
 /// work started now would run in the project checkout (`worktreeSetupPending`). Runs imported
-/// from T3 carry `workspacePreparation`.
+/// from upstream carry `workspacePreparation`.
 pub(super) fn failed_worktree_setup(run: &Value) -> bool {
     matches!(run["status"].as_str(), Some("failed" | "interrupted"))
         && run["workspacePreparation"]["type"] == "worktree"
@@ -445,7 +445,7 @@ pub(crate) fn finish_run(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunEnd {
     /// The provider or the engine ended the run (a confirmed Stop, a failure, a cancel): an
-    /// interrupted, failed or cancelled run takes its open native subagents with it, as T3's
+    /// interrupted, failed or cancelled run takes its open native subagents with it, as upstream's
     /// `cascadeTerminalizeRunOwnedSubagents`.
     Settled,
     /// The run's session went away (released, or its events ended). A native subagent still
@@ -457,7 +457,7 @@ pub(crate) enum RunEnd {
 /// When a run's end writes its provider thread `idle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdleWrite {
-    /// A provider terminal or a failed start: always, as T3's `writeFinalRunEvents` writes
+    /// A provider terminal or a failed start: always, as upstream's `writeFinalRunEvents` writes
     /// the run's provider thread at every turn end.
     TurnEnd,
     /// A cancel, Force stop, delete or restart recovery: only while the row still says
@@ -472,7 +472,7 @@ pub(crate) enum IdleWrite {
 /// already ended.
 #[expect(
     clippy::too_many_arguments,
-    reason = "T3's turn terminal (status, failure, reason) plus how the run persists"
+    reason = "Upstream's turn terminal (status, failure, reason) plus how the run persists"
 )]
 pub(crate) fn finish_run_as(
     tx: &mut Tx<'_>,
@@ -523,7 +523,7 @@ pub(crate) fn finish_run_as(
     }
     for mut item in tx.entities_where(thread_id, "turnItems", "runId", run_id)? {
         // A completed run leaves its background work running (a command, tool or subagent
-        // the provider did not end): T3 settles only the rows its provider closes, and the
+        // the provider did not end): upstream settles only the rows its provider closes, and the
         // shell lists the rest as pending background work.
         let background = status == "completed"
             && crate::background::BACKGROUND_ITEM_TYPES
@@ -658,7 +658,7 @@ pub(crate) fn finish_run_as(
 }
 
 /// The run's provider thread when the run ends: `idle`, or `error` when the provider says the
-/// native thread cannot take another turn (`finalProviderThreadStatus` in T3's
+/// native thread cannot take another turn (`finalProviderThreadStatus` in upstream's
 /// `RunExecutionService`). Only while this run is the thread's last (`lastRunOrdinal`), so a
 /// later run's row is never overwritten; with [`IdleWrite::WhileActive`] only from `active`.
 pub(crate) fn settle_provider_thread(

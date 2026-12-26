@@ -423,7 +423,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
     if projects.is_empty() {
         return Ok(0);
     }
-    // Tasks ends the task whose pull request merged, with or without Factory (`task/publish-and-merge`), and records a
+    // Tasks ends the task whose pull request merged, with or without Tasks (`task/publish-and-merge`), and records a
     // person's touch on its pull request. Its failure does not stop the merge queue's reaction to the same delivery;
     // the delivery still answers with it afterwards.
     let mut tasks_failed = None;
@@ -441,7 +441,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
             }
         }
     }
-    // Tasks cancels the task whose pull request closed without merging, with or without Factory; a standalone pull
+    // Tasks cancels the task whose pull request closed without merging, with or without Tasks; a standalone pull
     // request matches no task.
     let mut cancelled = 0;
     if let Some(number) = closed
@@ -499,7 +499,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
             }
         }
     }
-    // Tasks registers the only `TaskMergeQueue`, so each delivery reaches one consumer, with or without Factory.
+    // Tasks registers the only `TaskMergeQueue`, so each delivery reaches one consumer, with or without Tasks.
     let queue = laravel::resolve::<dyn TaskMergeQueue>().await?;
     let mut started = 0;
     for project in projects {

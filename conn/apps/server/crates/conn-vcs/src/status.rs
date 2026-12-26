@@ -162,7 +162,7 @@ async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
     };
     let numstat = match numstat {
         Ok(out) => review::parse_numstat(&out.stdout_text()),
-        // No commit yet: one net diff against the empty tree, as T3 does. Staged and unstaged
+        // No commit yet: one net diff against the empty tree, as upstream does. Staged and unstaged
         // diffs summed would count a line replaced before the first commit twice.
         Err(ProcessError::Exit { stderr, .. }) if is_unborn_stderr(&stderr) => {
             let empty = repo::empty_tree(cwd).await?;
@@ -203,7 +203,7 @@ async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
         .collect();
     files.sort_by_key(|f| f.path.to_lowercase());
 
-    // T3 reads only the remote default here: without one, `main` and `master` both count.
+    // Upstream reads only the remote default here: without one, `main` and `master` both count.
     let default_branch = remotes
         .as_ref()
         .ok()

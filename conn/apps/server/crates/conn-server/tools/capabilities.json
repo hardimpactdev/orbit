@@ -4,7 +4,7 @@
   },
   "connectionProbe": {
     "methods": ["server.probe"],
-    "off": "server.probe answers; no client in the monorepo reads the flag, and nobody compared the answer with the T3 server's"
+    "off": "server.probe answers; no client in the monorepo reads the flag, and nobody compared the answer with the upstream server's"
   },
   "accessTokenRenewal": { "undecided": "a DPoP session from a pairing link renews at /oauth/token" },
   "attachmentUploads": { "methods": ["attachments.createUploadUrl", "attachments.delete"] },
@@ -16,9 +16,9 @@
   "sideChats": { "undecided": "hidden lineage.sideChat forks" },
   "vcsBranchStatus": {
     "methods": ["subscribeVcsBranch", "vcs.refreshBranch"],
-    "off": "both answer (methods/vcs.rs); the client falls back to subscribeVcsStatus, and nobody compared the stream with the T3 server's"
+    "off": "both answer (methods/vcs.rs); the client falls back to subscribeVcsStatus, and nobody compared the stream with the upstream server's"
   },
-  "inlineMessageContext": { "undecided": "every protocol-2 T3 server sends it; older mobile builds read it" },
+  "inlineMessageContext": { "undecided": "every protocol-2 upstream server sends it; older mobile builds read it" },
   "requiredWorktreeBootstrap": { "undecided": "a worktree thread waits for its setup script" },
   "threadSettlement": {
     "commands": ["thread.settle", "thread.unsettle"],
@@ -36,7 +36,7 @@
   "projectWorktreeCleanup": { "undecided": "the per-project worktree cleanup settings" },
   "settledWorktreeCleanup": { "undecided": "the cleanup of a settled thread's worktree" },
   "worktreesDirectory": { "undecided": "the worktreesDirectory setting" },
-  "fastWorktreeCheckout": { "undecided": "sent by macOS T3 servers, which honor the setting" },
+  "fastWorktreeCheckout": { "undecided": "sent by macOS upstream servers, which honor the setting" },
   "threadAutoSettlementScope": { "undecided": "the scope of the auto-settle settings" },
   "threadRestartContinuation": { "undecided": "a thread continues after the server restarts" },
   "projectSettingsOverrides": { "undecided": "per-project settings overrides" },
@@ -68,7 +68,7 @@
   },
   "threadAutoSettleOptOut": {
     "commands": ["thread.auto-settle.set"],
-    "proof": "settlement::tests::an_opted_out_thread_stays_until_it_follows_the_settings_again (conn-server, real engine, moved clock): the cases of T3's ProjectionSettlement.test.ts (auto-settle-disabled), ThreadSettlementService.test.ts (the opted-out delegate) and Orchestrator.control-reads.test.ts (enabled false, then true). Not run side by side against the T3 server"
+    "proof": "settlement::tests::an_opted_out_thread_stays_until_it_follows_the_settings_again (conn-server, real engine, moved clock): the cases of upstream's ProjectionSettlement.test.ts (auto-settle-disabled), ThreadSettlementService.test.ts (the opted-out delegate) and Orchestrator.control-reads.test.ts (enabled false, then true). Not run side by side against the upstream server"
   },
   "threadProjectFromScratch": { "undecided": "a thread that starts a project from an empty folder" },
   "threadTitleRegeneration": { "undecided": "the server writes a thread's title again on request" },
@@ -83,7 +83,7 @@
   "serverResolvedCommandContext": { "undecided": "the server fills a command's context itself" },
   "threadStop": {
     "commands": ["thread.stop"],
-    "off": "the engine accepts it; the client falls back to run.interrupt, and nobody compared the two stops with the T3 server's"
+    "off": "the engine accepts it; the client falls back to run.interrupt, and nobody compared the two stops with the upstream server's"
   },
   "localServerStop": { "methods": ["preview.stopLocalServer"] },
   "threadPullRequests": { "undecided": "a thread's pull requests in its shell row" },

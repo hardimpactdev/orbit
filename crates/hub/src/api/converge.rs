@@ -187,7 +187,7 @@ pub(crate) async fn admit_fleet(
     repin: &[db::tools::Tool],
     agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
-    // Keep host adoption in the Station worker, even on a retry or FIFO resume.
+    // Keep host adoption in the Conn Server worker, even on a retry or FIFO resume.
     let mut input = json!({"nodes": names, "full": false, "agent_fleet": true});
     let mut admitted =
         admit_operation(state, MANY, input.clone(), names, None, false, None).await?;
@@ -374,7 +374,7 @@ async fn admit_provider_template(
     db::Operation,
     Option<orbit_proto::provider_template::Target>,
 )> {
-    use crate::gateway_release::VERSION;
+    use crate::hub_release::VERSION;
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
@@ -665,9 +665,9 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn node_show_reports_stale_gateway_transport_ports(app: Application) {
+    async fn node_show_reports_stale_hub_transport_ports(app: Application) {
         let state = state(&app).await;
-        // The broker owner is compared the same way as the Gateway node.
+        // The broker owner is compared the same way as the Hub node.
         for (name, role) in [("n1", "gateway"), ("n2", "nats")] {
             node(name, &[(role, "active")]).await;
             crate::presence::test_heartbeat(name, Utc::now())
@@ -1017,11 +1017,11 @@ mod tests {
     const DNS_COMMIT: &str = "4444444444444444444444444444444444444444";
     const DNS_BINARY: &[u8] = b"orbit-dns-binary";
 
-    /// The fake GitHub's listener, bound before the Gateway state so its URL can be the state's `github_api`.
+    /// The fake GitHub's listener, bound before the Hub state so its URL can be the state's `github_api`.
     static FAKE_GITHUB: std::sync::Mutex<Option<std::net::TcpListener>> =
         std::sync::Mutex::new(None);
 
-    /// A Gateway with a release origin, a release service and a fake GitHub that publishes one green `orbit-dns`
+    /// A Hub with a release origin, a release service and a fake GitHub that publishes one green `orbit-dns`
     /// build, and an agent that answers every order.
     fn with_dns_release() -> Application {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1047,8 +1047,8 @@ mod tests {
             services.singleton(move |_| {
                 let database = database.clone();
                 async move {
-                    Ok(crate::gateway_release::Service {
-                        settings: crate::gateway_release::Settings::from_config(
+                    Ok(crate::hub_release::Service {
+                        settings: crate::hub_release::Settings::from_config(
                             &database,
                             "127.0.0.1:8080",
                             3,
@@ -1288,7 +1288,7 @@ mod tests {
         }
     }
 
-    /// A Gateway whose Mac installs each Tool at its pin, or at some version when it has none. It takes or refuses a
+    /// A Hub whose Mac installs each Tool at its pin, or at some version when it has none. It takes or refuses a
     /// settings order by the rules the Mac's own agent uses ([`orbit_proto::host_link`]).
     fn with_tool_agent() -> Application {
         crate::app::testing_with(|state| tool_agent(state, true))

@@ -1,6 +1,6 @@
 //! Firewall-rule handler tests using offline nodes and simulated agent receipts.
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
@@ -313,8 +313,8 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
 }
 
-fn configured_ports() -> crate::firewall::GatewayPorts {
-    crate::firewall::GatewayPorts::from_config(
+fn configured_ports() -> crate::firewall::HubPorts {
+    crate::firewall::HubPorts::from_config(
         "[::1]:8452",
         "nats://[::1]:4252",
         "tls://nats.example:4253",
@@ -324,11 +324,11 @@ fn configured_ports() -> crate::firewall::GatewayPorts {
     .unwrap()
 }
 
-fn configured_gateway() -> Application {
+fn configured_hub() -> Application {
     crate::app::testing_with(|state| state.firewall_ports = configured_ports())
 }
 
-#[laravel::test(app = configured_gateway)]
+#[laravel::test(app = configured_hub)]
 async fn configured_service_ports_are_managed_and_block_denies(app: Application) {
     let state = state(&app).await;
     node("gw", &["gateway"]).await;
@@ -436,7 +436,7 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
     for (node, port) in [
         ("gw", "4222"),
         ("gw", "8080"),
-        // The broker node never protects the Gateway API or application HTTP.
+        // The broker node never protects the Hub API or application HTTP.
         ("broker", "8452"),
         ("broker", "80"),
         ("dev", "4252"),
@@ -808,7 +808,7 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Application) {
+async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Application) {
     use std::collections::BTreeMap;
     use std::num::NonZeroU16;
 

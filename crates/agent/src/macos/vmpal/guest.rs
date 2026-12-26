@@ -1,9 +1,9 @@
 //! The guest side of a task Instance on a Mac: the Conn relay's view of the clone's Conn Server, and the task orders'
 //! commands through `vmpal exec` and files through `vmpal cp`.
 //!
-//! The Gateway never connects to a guest. The agent reaches the server at `127.0.0.1:<host_port>`, the port VMPal
+//! The Hub never connects to a guest. The agent reaches the server at `127.0.0.1:<host_port>`, the port VMPal
 //! forwards to the guest's 3773, and runs the server's CLI and reads turn receipts inside the guest with `vmpal exec`.
-//! Callers the Gateway granted a held session reach the same server through the Instance's private route
+//! Callers the Hub granted a held session reach the same server through the Instance's private route
 //! ([`super::route`]); `conn.session_revoke` revokes those sessions here, as on Linux.
 //!
 //! # Guest template contract

@@ -6,8 +6,8 @@
 //!   release replayed after it changes nothing;
 //! - a compare GitHub could not answer changes nothing;
 //! - a merge into another branch, or without a full merge commit, records no merge commit;
-//! - a Project on the Gateway's release repository follows Gateway releases only, any other its live Instance only;
-//! - Gateway start and a delayed merge webhook apply releases that already settled, a rollback after the latest
+//! - a Project on the Hub's release repository follows Hub releases only, any other its live Instance only;
+//! - Hub start and a delayed merge webhook apply releases that already settled, a rollback after the latest
 //!   verified release included;
 //! - a release reads merged tasks of any age, page by page, and a rollback skips, without asking GitHub per task, a
 //!   task whose verified release the restored commit holds.
@@ -233,16 +233,16 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
             (MERGE, LATER, true),
         ],
     );
-    let gateway = |id: &str, outcome, target, displaced| {
+    let hub = |id: &str, outcome, target, displaced| {
         event(
-            DeploymentSource::GatewayRelease,
+            DeploymentSource::HubRelease,
             id,
             outcome,
             Some(target),
             Some(displaced),
         )
     };
-    let verified = gateway(
+    let verified = hub(
         "hub_release:1",
         DeploymentOutcome::Verified,
         RELEASE,
@@ -257,7 +257,7 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
     // `hub.release` switched back from RELEASE to BASELINE (or a rollback to BASELINE).
     let rollback = DeploymentSettled {
         settled_at: Utc::now() + TimeDelta::seconds(1),
-        ..gateway(
+        ..hub(
             "hub_release:2",
             DeploymentOutcome::RolledBack,
             BASELINE,
@@ -276,7 +276,7 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
         Some("verified")
     );
 
-    // Replayed at Gateway start, the older verified release does not undo the rollback.
+    // Replayed at Hub start, the older verified release does not undo the rollback.
     let reads = fake.ancestry_reads.load(Ordering::SeqCst);
     *fake.settled_deployments.lock().unwrap() = vec![verified.clone(), rollback.clone()];
     crate::merged::reconcile_deployments(&*host).await.unwrap();
@@ -291,7 +291,7 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
         &host,
         &DeploymentSettled {
             settled_at: Utc::now() + TimeDelta::seconds(2),
-            ..gateway(
+            ..hub(
                 "hub_release:3",
                 DeploymentOutcome::Verified,
                 LATER,
@@ -348,14 +348,14 @@ async fn a_task_merged_without_a_merge_commit_is_never_verified(_app: Applicatio
 }
 
 #[laravel::test(app = app)]
-async fn the_release_project_follows_gateway_releases_and_others_their_live_instance(
+async fn the_release_project_follows_hub_releases_and_others_their_live_instance(
     _app: Application,
 ) {
     let fake = fake("awake").await;
     let host = fake.host();
     let task = merged_task(Some(MERGE)).await;
 
-    // Orbit's own Project: its default Instance deploying the merge is not the live Gateway.
+    // Orbit's own Project: its default Instance deploying the merge is not the live Hub.
     *fake.release_projects.lock().unwrap() = vec![1];
     settle(
         &host,
@@ -369,7 +369,7 @@ async fn the_release_project_follows_gateway_releases_and_others_their_live_inst
     .await;
     assert_eq!(deploy_state(task).await.deployed_at, None);
     let release = event(
-        DeploymentSource::GatewayRelease,
+        DeploymentSource::HubRelease,
         "hub_release:5",
         DeploymentOutcome::Verified,
         Some(MERGE),
@@ -381,7 +381,7 @@ async fn the_release_project_follows_gateway_releases_and_others_their_live_inst
         Some("hub_release:5")
     );
 
-    // Any other Project: a Gateway release is not its release; its live Instance is.
+    // Any other Project: a Hub release is not its release; its live Instance is.
     let other = merged_task(Some(MERGE)).await;
     fake.release_projects.lock().unwrap().clear();
     settle(
@@ -410,14 +410,14 @@ async fn the_release_project_follows_gateway_releases_and_others_their_live_inst
 }
 
 #[laravel::test(app = app)]
-async fn gateway_start_verifies_a_merge_the_release_that_booted_it_carried(_app: Application) {
+async fn hub_start_verifies_a_merge_the_release_that_booted_it_carried(_app: Application) {
     let fake = fake("awake").await;
     let host = fake.host();
     *fake.release_projects.lock().unwrap() = vec![1];
     let task = merged_task(Some(MERGE)).await;
     knows(&fake, &[(MERGE, RELEASE, true)]);
     *fake.settled_deployments.lock().unwrap() = vec![event(
-        DeploymentSource::GatewayRelease,
+        DeploymentSource::HubRelease,
         "hub_release:11",
         DeploymentOutcome::Verified,
         Some(RELEASE),

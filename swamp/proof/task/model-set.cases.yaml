@@ -20,7 +20,7 @@
 # The candidate Conn Server. The Conn Server that a task copy runs is the approved `conn-server-linux-x86_64` entry of the
 # Hub's promoted release manifest, which the proof node's agent records in its `conn-server.json`. A Conn Server that does
 # not apply the neutral `effort` cannot pass a live turn with an effort: the Orbit Agent refuses the thread with
-# `effort_refused ... Update the Conn Server.` (the case `an-old-station-is-refused-visibly...` proves that refusal on
+# `effort_refused ... Update the Conn Server.` (the case `an-old-conn-server-is-refused-visibly...` proves that refusal on
 # such a release). Every other live case runs on a candidate Conn Server built from the clone's own checkout and mounted
 # over the approved release on the proof node by the `candidate_conn_server` step
 # (swamp/proof/runner/step_ops/candidate_conn_server.py). The promotion, the node's release cache and the agent's install
@@ -423,7 +423,7 @@ cases:
               query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${ending.id}"
               expect: [{path: rows.0.n, equals: 0}]
 
-  - id: model-set-refuses-callers-without-gateway-access
+  - id: model-set-refuses-callers-without-hub-access
     batch: no-grant
     exclusive: true
     covers:
@@ -1591,7 +1591,7 @@ cases:
               contains:
                 - '"effort": "high", "model": "gpt-5.5", "rule": "responses"'
 
-  - id: an-old-station-is-refused-visibly-and-nothing-is-substituted
+  - id: an-old-conn-server-is-refused-visibly-and-nothing-is-substituted
     batch: web-task-model-set
     exclusive: true
     timeout: 3600

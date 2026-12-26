@@ -1,4 +1,4 @@
-//! Repository installations and scoped tokens used by the Gateway's deployment source reads.
+//! Repository installations and scoped tokens used by the Hub's deployment source reads.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -31,7 +31,7 @@ pub enum Permission {
     PullRequestsMinimal,
     /// A pull request with its commits or file contents: activity, one commit's diff and file expansion.
     PullRequestContents,
-    /// The Factory merge driver: checks and statuses read, contents and pull requests write.
+    /// Tasks merge driver: checks and statuses read, contents and pull requests write.
     MergeQueue,
 }
 
@@ -79,7 +79,7 @@ struct Installation {
 
 type Slot = Arc<AsyncMutex<Option<Installation>>>;
 
-/// Clones of the Gateway state share one cache. The slot serializes upstream requests for a repository.
+/// Clones of the Hub state share one cache. The slot serializes upstream requests for a repository.
 #[derive(Clone, Default)]
 pub struct ReadCache(Arc<Mutex<HashMap<String, Slot>>>);
 
@@ -109,7 +109,7 @@ impl ReadCache {
             .map(|(token, id, _)| (token, id))
     }
 
-    /// The Factory merge driver's token with the App's slug. Both are reused while the installation's entry lasts, so
+    /// Tasks merge driver's token with the App's slug. Both are reused while the installation's entry lasts, so
     /// a reconciliation pass mints at most once per repository instead of once per pull request.
     pub async fn merge_queue_token(
         &self,

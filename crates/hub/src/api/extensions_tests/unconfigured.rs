@@ -1,4 +1,4 @@
-//! What each enabled extension refuses or reports on a Gateway that never set it up.
+//! What each enabled extension refuses or reports on a Hub that never set it up.
 
 use super::*;
 use crate::api::tests::operation_count;

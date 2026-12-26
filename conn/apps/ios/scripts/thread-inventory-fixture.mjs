@@ -1,14 +1,14 @@
 // bun apps/ios/scripts/thread-inventory-fixture.mjs <task simulator UDID> [scenario]   (from conn/)
 // Scenarios: inventory (default), child-project, archived-child-project, sleeping, session-open.
 // session-open (testHeldSessionOpensLinkedThread) opens a linked Instance thread through the shared
-// client's held session: the Gateway refuses it, then cancels its hold, then holds it after a
+// client's held session: the Hub refuses it, then cancels its hold, then holds it after a
 // pending read; the linked server accepts only that held bearer and reports what it served. Then a
-// cold saved launch: the Gateway refuses again, the app relaunches with its saved sessions, and the
-// saved held bearer must open nothing until the Gateway holds the session again.
-// Every environment connects through the Gateway's held sessions, as the app has no other way in:
+// cold saved launch: the Hub refuses again, the app relaunches with its saved sessions, and the
+// saved held bearer must open nothing until the Hub holds the session again.
+// Every environment connects through the Hub's held sessions, as the app has no other way in:
 // the primary Node is the fleet's primary agent, and the linked server is a Node that discovery
 // connects (inventory) or an Instance that thread links open (sleeping, session-open).
-// The Orbit Gateway it serves is thread-inventory-gateway.mjs. CONN_FIXTURE_GATEWAY selects its
+// The Orbit Hub it serves is thread-inventory-hub.mjs. CONN_FIXTURE_HUB selects its
 // version: orbit-held-session-v1 (default, the current contract) or legacy-pairing-v0 (the
 // retired environment list and pairing links, only to replay old builds).
 import { readFileSync, readdirSync } from "node:fs";
@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CURRENT, NODE, createGateway, toResponse } from "./thread-inventory-gateway.mjs";
+import { CURRENT, NODE, createHub, toResponse } from "./thread-inventory-hub.mjs";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
@@ -31,7 +31,7 @@ const sessionTest = scenario === "session-open";
 // What the linked server saw in session-open. Bearers are compared, never stored or printed.
 const linkedSeen = { heldRequests: 0, refusedRequests: 0, heldSockets: 0, threads: [] };
 let linkedMode = "deny"; // session-open: deny, then cancel, then allow, then revoke and allow again
-// session-open: what the linked server had seen when the Gateway revoked the session.
+// session-open: what the linked server had seen when the Hub revoked the session.
 let revokedAt = null;
 const heldSockets = new Set();
 const releaseDiscovery = Promise.withResolvers();
@@ -127,7 +127,7 @@ function environment(name) {
       }
       if (sessionTest && name === "linked" && path !== "/.well-known/conn/environment") {
         // The held bearer is the only credential this server accepts, so a connection proves the
-        // shared client used the Gateway's held session and nothing else. The descriptor is public.
+        // shared client used the Hub's held session and nothing else. The descriptor is public.
         if (req.headers.get("authorization") !== "Bearer " + heldToken("linked")) {
           linkedSeen.refusedRequests++;
           return new Response(null, { status: 401 });
@@ -244,8 +244,8 @@ const linkedServer = childProjectTest ? {}
   : sleepingTest || sessionTest
     ? { linked: { kind: "instance", instanceId: 19, label: "Linked instance", url: linked.url } }
     : { linked: { kind: "node", label: "Linked machine", url: linked.url } };
-const gateway = createGateway({
-  version: process.env.CONN_FIXTURE_GATEWAY || CURRENT,
+const gateway = createHub({
+  version: process.env.CONN_FIXTURE_HUB || CURRENT,
   servers: {
     primary: { kind: "node", primary: true, url: primary.url },
     ...(witness ? { witness: { kind: "node", url: witness.url },
@@ -377,7 +377,7 @@ const control = Bun.serve({
       case "session-opened":
         return awaitProof((p) => p.linked.threads.includes("old-linked"), 50);
       case "session-revoke":
-        // The app is closed. The Gateway no longer holds the session; the app keeps its bearer.
+        // The app is closed. The Hub no longer holds the session; the app keeps its bearer.
         linkedMode = "revoked";
         gateway.refuse("linked", 403, ...DENIED);
         revokedAt = {
@@ -387,7 +387,7 @@ const control = Bun.serve({
         };
         break;
       case "session-restore-refused": {
-        // The relaunched app asked the Gateway and was refused. A bearer fallback would follow
+        // The relaunched app asked the Hub and was refused. A bearer fallback would follow
         // the refusal at once, so wait a little longer before answering what it served.
         const refused = await awaitProof((p) => p.revoked?.sessionReads.includes(403));
         if (refused.status !== 200) return refused;
@@ -453,7 +453,7 @@ const child = spawn("xcodebuild", ["test", "-project", "apps/ios/Conn.xcodeproj"
   } });
 child.on("exit", (code) => {
   if (gateway.state.retiredCalls.length) {
-    console.error("The app called retired Gateway routes: " + [...new Set(gateway.state.retiredCalls)].join(", "));
+    console.error("The app called retired Hub routes: " + [...new Set(gateway.state.retiredCalls)].join(", "));
     if (gateway.version === CURRENT) process.exit(code || 1);
   }
   process.exit(code ?? 1);

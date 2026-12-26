@@ -1,15 +1,15 @@
 //! The `dns` role: the fleet's private DNS as its own service, `<prefix>-dns.service` running the standalone
-//! `orbit-dns` build the Gateway pins, on the node that holds `dns`, with or without `vpn`. The Technician never serves
+//! `orbit-dns` build the Hub pins, on the node that holds `dns`, with or without `vpn`. The Orbit Agent never serves
 //! DNS and never binds port 53: it stages the build, publishes the zone file the service answers from, and verifies the
 //! service's answers.
 //!
 //! The role has four parts, each serialized by the role lock:
 //!
 //! - **Install** ([`apply`], from `node.converge` or `role.add` with an `orbit-dns` pin): [`activate`] downloads the
-//!   pinned build through the Gateway's grant, checks its SHA-256 and that it runs, flips `/opt/<prefix>/dns/current`
+//!   pinned build through the Hub's grant, checks its SHA-256 and that it runs, flips `/opt/<prefix>/dns/current`
 //!   to it and writes the unit, then (re)starts the service when a zone is saved and proves it owns port 53 and answers
 //!   the zone over UDP and TCP. A failed start or verification puts the previous build back ([`Service::revert`]);
-//!   the Technician never takes the port.
+//!   the Orbit Agent never takes the port.
 //! - **Publish** ([`converge`], the `dns.converge` order): saves the zone in `<state>/vpn/dns.json` for the WireGuard
 //!   address and the optional LAN address, then verifies over UDP and TCP on every address that the service answers
 //!   the newly published zone ([`publish`]). On a cold install (the build staged, no zone yet) the first zone starts
@@ -19,7 +19,7 @@
 //!   then deletes `vpn/dns.json` and the builds. `orbit-dns` keeps serving its last zone when only the file goes, so
 //!   the order matters; every step is idempotent, so a crash between any two is finished by the next removal.
 //!
-//! Without a pin (the Gateway holds no verified build yet) or before the first zone, the install starts nothing; the
+//! Without a pin (the Hub holds no verified build yet) or before the first zone, the install starts nothing; the
 //! role is recorded installed but never applied (an empty mark), so it stays out of sync and the next converge tries
 //! again. Neither outcome counts as verified.
 
@@ -143,8 +143,8 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// The name the Gateway reads. `serving` is the one success; an older Hub also accepts `handed_over`, which this
-    /// Technician no longer answers.
+    /// The name the Hub reads. `serving` is the one success; an older Hub also accepts `handed_over`, which this
+    /// Orbit Agent no longer answers.
     fn name(self) -> &'static str {
         match self {
             Self::NoPin => "no_pin",
@@ -157,7 +157,7 @@ impl Outcome {
     fn problem(self) -> Option<&'static str> {
         match self {
             Self::NoPin => Some(
-                "dns.pin_missing: the Gateway sent no verified orbit-dns build; orbit-dns.service is not installed",
+                "dns.pin_missing: the Hub sent no verified orbit-dns build; orbit-dns.service is not installed",
             ),
             Self::NoZone => Some(
                 "dns.zone_missing: no private DNS zone is saved yet; orbit-dns.service starts with the first dns.converge",
@@ -196,7 +196,7 @@ pub trait Service {
 /// # Errors
 ///
 /// `dns.pin_invalid`, `dns.stage_failed` and `dns.zone_invalid` change nothing that serves. `dns.service_failed`
-/// follows a [`Service::revert`] and says what runs now; the Technician never binds port 53 instead.
+/// follows a [`Service::revert`] and says what runs now; the Orbit Agent never binds port 53 instead.
 pub fn activate(
     service: &mut impl Service,
     file: &ZoneFile,
@@ -250,7 +250,7 @@ fn revert(service: &mut impl Service, cause: &str) -> String {
         Ok(false) => message.push_str("; orbit-dns.service is stopped"),
         Err(err) => message.push_str(&format!("; reverting orbit-dns failed: {err}")),
     }
-    message.push_str("; the Technician never serves port 53");
+    message.push_str("; the Orbit Agent never serves port 53");
     tracing::error!(error = %message, "orbit-dns start reverted");
     message
 }
@@ -329,7 +329,7 @@ pub fn publish(
     if cold && !service.staged() {
         return Err(
             "dns.service_missing: no orbit-dns build is staged (the dns role needs a verified orbit-dns pin); the \
-             zone is saved for orbit-dns.service and the Technician never serves it"
+             zone is saved for orbit-dns.service and the Orbit Agent never serves it"
                 .into(),
         );
     }
@@ -388,7 +388,7 @@ pub fn retire(
     Ok(json!({"service_stopped": true, "zone_withdrawn": withdrawn, "steps": steps}))
 }
 
-/// The real service: systemd, the Gateway's download grant and `/proc`.
+/// The real service: systemd, the Hub's download grant and `/proc`.
 pub struct SystemService {
     unit: String,
     unit_file: String,

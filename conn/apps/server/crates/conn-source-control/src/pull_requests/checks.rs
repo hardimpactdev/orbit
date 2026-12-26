@@ -1,4 +1,4 @@
-//! CI log tails and check re-runs for GitHub Actions jobs, as T3's `readCheckLogs` and
+//! CI log tails and check re-runs for GitHub Actions jobs, as upstream's `readCheckLogs` and
 //! `rerunChecks` (`GitHubPullRequestApi.ts`) and `tailLogLines` / `gitHubActionsJobId`
 //! (`source-control-core/src/server/PullRequestProvider.ts`).
 
@@ -20,7 +20,7 @@ const NOT_A_JOB: &str = "This check is not a GitHub Actions job, so GitHub canno
 const ONE_JOB_AT_A_TIME: &str =
     "GitHub re-runs one job of a run at a time. Re-run this one after the other finishes.";
 const FAILED_CONCLUSIONS: [&str; 4] = ["failure", "cancelled", "timed_out", "startup_failure"];
-/// T3 reads up to four logs or jobs at once.
+/// Upstream reads up to four logs or jobs at once.
 const CONCURRENCY: usize = 4;
 
 /// `gitHubActionsJobId`: the job id in a check's Actions URL, else a check run's id.
@@ -357,7 +357,7 @@ mod unit {
     use super::*;
 
     #[test]
-    fn job_ids_as_t3_reads_them() {
+    fn job_ids_as_upstream_reads_them() {
         let id = |url: &str| actions_job_id(Some(url));
         assert_eq!(
             id("https://github.com/a/b/actions/runs/12/job/34"),
@@ -377,7 +377,7 @@ mod unit {
     }
 
     #[test]
-    fn tails_as_t3_does() {
+    fn tails_as_upstream_does() {
         assert_eq!(tail_log_lines("a\nb\nc\n", 2), ("b\nc".into(), true));
         assert_eq!(tail_log_lines("a\nb", 5), ("a\nb".into(), false));
         assert_eq!(tail_log_lines("a\n\n", 5), ("a\n".into(), false));

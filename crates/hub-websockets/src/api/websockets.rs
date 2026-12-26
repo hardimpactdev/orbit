@@ -187,10 +187,7 @@ async fn create(
                 }
                 CreateRefused::Limit => ApiError::conflict(
                     "websocket.app_limit",
-                    format!(
-                        "the Gateway already holds {} websocket apps",
-                        wdb::APP_LIMIT
-                    ),
+                    format!("the Hub already holds {} websocket apps", wdb::APP_LIMIT),
                 ),
             })?;
         let version = wdb::advance().await?;
@@ -712,7 +709,7 @@ mod tests {
         let published: wire::App = serde_json::from_slice(&plain).unwrap();
         assert!(published == app.registry_entry());
 
-        // Model a publish that reached KV before the Gateway committed its row.
+        // Model a publish that reached KV before the Hub committed its row.
         kv.put("orphaned-app", sealed.value).await.unwrap();
         kv.purge(&app.app_id).await.unwrap();
         let done = completed(&s, sync(live).await).await;

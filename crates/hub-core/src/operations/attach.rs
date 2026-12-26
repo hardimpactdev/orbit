@@ -4,7 +4,7 @@
 //! The keys follow Orbit's `DatabaseConnectionEnvProjection` and `WebSocketAppEnvProjection`; the stored values are the
 //! Instance's `environment`, as Orbit's `InstanceEnvironmentStore`. Orbit stores and leaves the file to `env:sync`; slice
 //! 2 writes `.env` at once, so each change is a short Operation: the node runs `instance.connection_environment` (the
-//! container's access to its servers, the keys in `.env`, the units restarted), then the Gateway records the attachment
+//! container's access to its servers, the keys in `.env`, the units restarted), then the Hub records the attachment
 //! and the stored keys. A failed run records nothing, so the same call can run again.
 //!
 //! The container's access is the whole set after the change ([`access`]): one ACL rule per attached server (its address

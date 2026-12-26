@@ -2,15 +2,15 @@
 
 The `conn_events` step (`step_ops/conn_event_path.py`) runs this file as `python3 -I -c <source> <instance>` on the
 inner `gateway` guest of a fan-out clone. It reads nothing but the stream `<PREFIX>_CONN_OBSERVATIONS`, the
-limits-retained stream every Technician publishes its observations to and Hub's tasks extension consumes, and prints one
+limits-retained stream every Orbit Agent publishes its observations to and Hub's tasks extension consumes, and prints one
 JSON document: the stream's first and last sequence and, oldest first, each observation of the Instance as
-`{seq, event_id, type, thread_id, request_id, run_id}`. Each observation is stored once per event ID: the Technician
+`{seq, event_id, type, thread_id, request_id, run_id}`. Each observation is stored once per event ID: the Orbit Agent
 publishes it with the `Nats-Msg-Id` `<subject>:<instance>:<event ID>`.
 
 Read only: `$JS.API.STREAM.INFO` and `$JS.API.STREAM.MSG.GET` leave the stream and Hub's consumer as they are.
 
 Isolated NATS only: it refuses unless `/etc/orbit/hub.env` names the guest's own NATS (`nats://127.0.0.1:4222`)
-and the clone's agent URL (`nats://10.232.2.11:4222`). It connects as the Gateway's own NATS user, whose ed25519 key is
+and the clone's agent URL (`nats://10.232.2.11:4222`). It connects as the Hub's own NATS user, whose ed25519 key is
 derived from `ORBIT_NATS_SEED` as `crates/hub-core/src/nats_auth.rs` derives it (HMAC-SHA256 with the label
 `orbit-nats-user:gateway`). The seed and the key stay in this process: they are never printed, written or passed on.
 """
@@ -105,8 +105,8 @@ def user_nkey(public):
     return base64.b32encode(raw + crc16(raw).to_bytes(2, 'little')).decode().rstrip('=')
 
 
-def gateway_key(seed):
-    """The Gateway user's ed25519 seed from `ORBIT_NATS_SEED` (`base64:` and 32 bytes)."""
+def hub_key(seed):
+    """The Hub user's ed25519 seed from `ORBIT_NATS_SEED` (`base64:` and 32 bytes)."""
     if not seed.startswith('base64:'):
         raise SystemExit('ORBIT_NATS_SEED is not base64: and 32 bytes')
     raw = base64.b64decode(seed[len('base64:'):], validate=True)
@@ -210,9 +210,9 @@ class Nats:
 def read(instance, env_text):
     env = environment(env_text)
     if env.get('ORBIT_NATS_URL') != ISOLATED_URL or env.get('ORBIT_AGENT_NATS_URL') != CLONE_AGENT_URL:
-        raise SystemExit("refused: the Gateway's NATS is not the clone's own isolated server")
+        raise SystemExit("refused: the Hub's NATS is not the clone's own isolated server")
     seed = env.get('ORBIT_NATS_SEED')
-    nats = Nats('127.0.0.1', 4222, gateway_key(seed) if seed else None)
+    nats = Nats('127.0.0.1', 4222, hub_key(seed) if seed else None)
     stream = stream_name(env.get('ORBIT_SUBJECT_PREFIX') or 'orbit')
     info = nats.request(f'$JS.API.STREAM.INFO.{stream}', None)
     if 'error' in info:

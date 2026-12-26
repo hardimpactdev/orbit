@@ -3,7 +3,7 @@
 //! (`registerSubagentThread`, `registerSubagentThreads`, `registerSubagentActivity`,
 //! `updateSubagentStates`, `emitSubagentTaskUpdate`, `emitSubagentProviderTurnStarted`,
 //! `rememberSubagentTurnStarted`, `updateSubagentSelection`, `emitSubagentUserMessage`, and the
-//! subagent part of `finalizeCodexTurn`), with T3's shared `makeSubagentChildThread`,
+//! subagent part of `finalizeCodexTurn`), with upstream's shared `makeSubagentChildThread`,
 //! `subagentThreadTitle` and `makeSubagentConversationArtifacts`.
 //!
 //! A child's turns are ordinary [`Turn`]s with `subagent` set: the item handlers serve them as
@@ -34,7 +34,7 @@ const TITLE_MAX_UNITS: usize = 72;
 
 /// What a child keeps of the turn that spawned it (`parentContext`). A snapshot: the parent
 /// turn may end before the child does. Refreshed from the parent thread's running turn when
-/// the child starts a new turn, as T3 does.
+/// the child starts a new turn, as upstream does.
 #[derive(Clone, Debug)]
 pub(super) struct Scope {
     thread_id: String,
@@ -96,7 +96,7 @@ pub(super) struct Sub {
 }
 
 /// A model selection Codex reported for a native thread (`subagentSelections`): the model and
-/// the options T3 derives from effort and service tier. `options` is `None` until either is
+/// the options upstream derives from effort and service tier. `options` is `None` until either is
 /// reported.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Selection {
@@ -1340,7 +1340,7 @@ impl<E: Env> Mapper<E> {
         false
     }
 
-    /// Ends a running turn as interrupted without Codex's word, as T3's
+    /// Ends a running turn as interrupted without Codex's word, as upstream's
     /// `finalizeRemainingInterruptLineage` does for a Stop's lineage.
     pub fn end_interrupted(&mut self, native_turn: &str) -> Vec<Out> {
         self.end_turn(native_turn, "interrupted")
@@ -1460,8 +1460,8 @@ mod tests {
     }
 
     #[test]
-    fn child_thread_ids_match_t3() {
-        // From T3's capture of `subagent_v2`.
+    fn child_thread_ids_match_upstream() {
+        // From upstream's capture of `subagent_v2`.
         assert_eq!(
             subagent_thread_id("01a0d5ff-5f36-77f1-afa9-cc3dd93018dc"),
             "thread:subagent:c7e538cd63191064"

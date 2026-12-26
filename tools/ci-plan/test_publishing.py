@@ -81,7 +81,7 @@ def simulate_ci(outputs, *, event="push", ref="refs/heads/main", repo="hardimpac
 
 def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardimpactdev/orbit"):
     return gate.verdict(needs, json.loads(outputs["selected"]), proved=False, event=event, ref=ref, repo=repo,
-                        gateway_changed=outputs["gateway_changed"], agent_changed=outputs["agent_changed"],
+                        hub_changed=outputs["hub_changed"], agent_changed=outputs["agent_changed"],
                         dns_changed=outputs.get("dns_changed", False), publish=outputs["publish"],
                         apple_sign_conn_server=outputs.get("apple_sign_conn_server", False),
                         apple_sign_agent=outputs.get("apple_sign_agent", False),
@@ -93,7 +93,7 @@ def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardi
 
 class PublishingSwitchTests(unittest.TestCase):
     def test_the_checked_in_switches(self):
-        # builds-main keeps Orbit's existing main builds (the Gateway and Agent release pipeline);
+        # builds-main keeps Orbit's existing main builds (the Hub and Agent release pipeline);
         # builds-rehearsal, static-php and core-yaml-nightly stay off until their own reviewed opt-in.
         self.assertEqual(publishing.load(), {"builds-main": True, "builds-rehearsal": False, "static-php": False, "core-yaml-nightly": False})
 
@@ -123,7 +123,7 @@ class WorkflowPublicationTests(unittest.TestCase):
     def outputs(self, publish):
         # The plan of the whole import as a main push (monorepo/test_check.py plans it for real).
         return {"selected": json.dumps(sorted(CHECK_JOBS)), "releases": '["orbit-hub","orbit-agent"]',
-                "gateway_changed": True, "agent_changed": True, "publish": publish}
+                "hub_changed": True, "agent_changed": True, "publish": publish}
 
     def test_ci_main_push_publishes_nothing_while_off_and_everything_after_opt_in(self):
         off = self.outputs(False)
@@ -142,7 +142,7 @@ class WorkflowPublicationTests(unittest.TestCase):
             self.assertTrue(all(needs[job]["result"] == "skipped" for job in gate.RELEASE_JOBS), event)
 
     def test_with_the_checked_in_switch_only_a_main_push_that_changed_a_binary_builds(self):
-        """Upstream Orbit's conditions: a main push that changed the Gateway or the Agent builds that
+        """Upstream Orbit's conditions: a main push that changed the Hub or the Agent builds that
         binary (the macOS agent only for an Agent change) and publishes it. A change to neither (Conn or
         docs only), a pull request, a merge group, a dispatch or another branch builds nothing."""
         publish = publishing.enabled("builds-main")
@@ -151,7 +151,7 @@ class WorkflowPublicationTests(unittest.TestCase):
         def outputs(gateway, agent):
             releases = [n for n, on in (("orbit-hub", gateway), ("orbit-agent", agent)) if on]
             return {"selected": json.dumps(sorted(CHECK_JOBS)), "releases": json.dumps(releases),
-                    "gateway_changed": gateway, "agent_changed": agent, "publish": publish}
+                    "hub_changed": gateway, "agent_changed": agent, "publish": publish}
 
         for gateway, agent, expected in ((True, False, ("release-binaries", "publish")),
                                          (False, True, gate.RELEASE_JOBS), (True, True, gate.RELEASE_JOBS),
@@ -227,7 +227,7 @@ class WorkflowPublicationTests(unittest.TestCase):
         base = {
             "selected": json.dumps(["rust"]),
             "releases": "[]",
-            "gateway_changed": False,
+            "hub_changed": False,
             "agent_changed": False,
             "publish": True,
             "apple_sign_conn_server": False,

@@ -2,7 +2,7 @@
 //!
 //! Issues a short-lived, single-use Remote Control connect token for a macOS `VMPal` Instance: the proof a guest checks
 //! offline, with the Hub's public key, before it lets a viewer watch, type and share the clipboard. The caller needs a
-//! grant to the Instance's node or Gateway authority. No request body, no Operation and no node contact. The answer
+//! grant to the Instance's node or Hub authority. No request body, no Operation and no node contact. The answer
 //! names where the viewer connects: the Instance's Remote Control private route. Three refusals share `409`: branch on
 //! the code.
 
@@ -55,7 +55,7 @@ pub const OPERATION: Operation = Operation {
     method: Method::Post,
     path: "/api/v1/instances/{instance}/remote-control/token",
     summary: "Issue a Remote Control connect token",
-    description: "Issues a connect token for a macOS `VMPal` Instance's Remote Control (`200 OK` with `Cache-Control: no-store`). A grant to the Instance's node, or Gateway authority, means full control: watch, input and clipboard. The token is `base64url(claims JSON).base64url(ed25519 signature)`, signed with the Hub's Remote Control key. Its claims are `v` (1), `instance_id`, the calling `node` and its `wireguard_ip`, `scope` (`control`), `iat`, `exp` (60 seconds after `iat`) and a random 128-bit `jti`. The guest verifies it offline and accepts each `jti` once. `url` is where the viewer connects: the Instance's Remote Control private route, `http://<node private address>:<Remote Control port>`. `409 node.unsupported_platform` when the Instance is not a macOS `VMPal` Instance, `409 remote_control.unavailable` when it was created before Remote Control had its own port (it has Remote Control once created again), `409 instance.lifecycle_conflict` when it is not active and awake. No Operation, node contact or record.",
+    description: "Issues a connect token for a macOS `VMPal` Instance's Remote Control (`200 OK` with `Cache-Control: no-store`). A grant to the Instance's node, or Hub authority, means full control: watch, input and clipboard. The token is `base64url(claims JSON).base64url(ed25519 signature)`, signed with the Hub's Remote Control key. Its claims are `v` (1), `instance_id`, the calling `node` and its `wireguard_ip`, `scope` (`control`), `iat`, `exp` (60 seconds after `iat`) and a random 128-bit `jti`. The guest verifies it offline and accepts each `jti` once. `url` is where the viewer connects: the Instance's Remote Control private route, `http://<node private address>:<Remote Control port>`. `409 node.unsupported_platform` when the Instance is not a macOS `VMPal` Instance, `409 remote_control.unavailable` when it was created before Remote Control had its own port (it has Remote Control once created again), `409 instance.lifecycle_conflict` when it is not active and awake. No Operation, node contact or record.",
     tags: &["Instances"],
     auth: Auth {
         access: Access::ServingNodeGrant,

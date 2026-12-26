@@ -233,7 +233,7 @@ async fn a_worktree_child_gets_its_own_checkout_from_the_parent_commit() {
 }
 
 /// A parent checkout that is no git repository cannot name a commit: the call is refused
-/// with T3's text and makes no child.
+/// with upstream's text and makes no child.
 #[tokio::test(flavor = "current_thread")]
 async fn a_parent_without_git_is_refused() {
     let host = GitHost::new("no-git");
@@ -273,7 +273,7 @@ async fn a_parent_without_git_is_refused() {
 }
 
 /// A parent in a worktree of another repository: the project cannot find its commit, so
-/// the call is refused with T3's text.
+/// the call is refused with upstream's text.
 #[tokio::test(flavor = "current_thread")]
 async fn a_parent_commit_missing_from_the_project_is_refused() {
     let host = GitHost::new("foreign");
@@ -411,7 +411,7 @@ async fn a_fenced_parents_worktree_child_runs_no_setup_script() {
     assert_eq!(host.setup.starts.load(Ordering::SeqCst), 0);
 }
 
-/// T3 `resolveProjectScripts`: once project settings are folded, a project without an override
+/// Upstream `resolveProjectScripts`: once project settings are folded, a project without an override
 /// uses the machine defaults, and absent defaults are no scripts, never the old project row.
 #[tokio::test]
 async fn a_folded_project_reset_to_empty_defaults_runs_no_setup_script() {
@@ -471,7 +471,7 @@ async fn a_blocking_worktree_delegate_dropped_during_setup_upgrades_the_wake() {
     until_wake_upgraded(&f, &parent).await;
 }
 
-/// T3 runs a worktree child's setup script once, in its preparation: the checkout runs none,
+/// Upstream runs a worktree child's setup script once, in its preparation: the checkout runs none,
 /// and the child's `preparing` run runs it in the child's worktree.
 #[tokio::test(flavor = "current_thread")]
 async fn a_worktree_childs_setup_script_runs_once_in_its_worktree() {
@@ -558,7 +558,7 @@ async fn set_setup_script(f: &Fixture, id: &str, command: &str, background: bool
         .unwrap();
 }
 
-/// Audit 1.9, T3's `ThreadLaunchService.prepareRun`: a `worktree` child waits in `preparing`
+/// Audit 1.9, upstream's `ThreadLaunchService.prepareRun`: a `worktree` child waits in `preparing`
 /// until its synchronous (`async: false`) setup ends. Held, the provider has started nothing;
 /// released, it starts once; a failed script starts nothing and fails the run. An async
 /// script (the default) still overlaps the agent. A gate file holds each script.
@@ -643,7 +643,7 @@ async fn a_worktree_child_waits_for_its_synchronous_setup() {
     }
 }
 
-/// T3's `prepareRun` on interrupt: `task_cancel` during a synchronous setup stops the child,
+/// Upstream's `prepareRun` on interrupt: `task_cancel` during a synchronous setup stops the child,
 /// and its setup terminal closes, so the script stops changing the checkout.
 #[tokio::test(flavor = "current_thread")]
 async fn cancelling_a_child_during_setup_closes_its_setup_terminal() {
@@ -686,7 +686,7 @@ async fn cancelling_a_child_during_setup_closes_its_setup_terminal() {
         .ok("task_status", json!({"taskId": task["taskId"]}))
         .await;
     assert_eq!(status["status"], "interrupted", "{status}");
-    // T3's interrupt before provider start ends the preparation item too.
+    // Upstream's interrupt before provider start ends the preparation item too.
     let item = preparation_item(&f, &child).await;
     assert_eq!(item["status"], "interrupted", "{item}");
     assert_eq!(item["title"], "Workspace preparation interrupted");
@@ -700,7 +700,7 @@ async fn cancelling_a_child_during_setup_closes_its_setup_terminal() {
     );
 }
 
-/// T3's archive of a preparing child (`thread.archive`): its run ends `cancelled`, its
+/// Upstream's archive of a preparing child (`thread.archive`): its run ends `cancelled`, its
 /// preparation item says so, and the parent's task finalizes in the same write.
 #[tokio::test(flavor = "current_thread")]
 async fn archiving_a_preparing_child_finalizes_its_task() {

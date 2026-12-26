@@ -1,4 +1,4 @@
-//! Offline Tasks data, in the Gateway's wire form so it runs through the real decoder.
+//! Offline Tasks data, in the Hub's wire form so it runs through the real decoder.
 //!
 //! Port of `apps/web/src/orbit/tasks/orbitTasksFixtures.ts`. Use [`FixtureTransport`] with
 //! [`OrbitTasksClient::new`](super::client::OrbitTasksClient::new) to render the panel offline,
@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use super::gateway::{BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport};
+use super::hub::{BoxFuture, HubError, HubRequest, HubResponse, HubTransport};
 use super::insights::{format_iso_ms, parse_date_ms};
 use super::tasks::{
     InsightsPeriod, TaskDetail, TaskInsights, TaskSummary, decode_task_detail,
@@ -16,7 +16,7 @@ use super::tasks::{
 const ENV: &str = "a5bf17aa-d514-4c78-a644-edf55dba343f";
 const AT: &str = "2026-11-17T16:11:09+00:00";
 
-/// What the fixture Gateway answers.
+/// What the fixture Hub answers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum FixtureScenario {
     #[default]
@@ -65,7 +65,7 @@ pub struct FixtureOverrides {
     /// `(number, url)` of task 482's pull request.
     pub pull_request: Option<(i64, String)>,
     pub tokens: Option<f64>,
-    /// Answers the insights read the way the Gateway did before Orbit 6040.
+    /// Answers the insights read the way the Hub did before Orbit 6040.
     pub insights_failure: bool,
 }
 
@@ -559,21 +559,21 @@ fn insights_of(period: InsightsPeriod) -> Value {
     })
 }
 
-fn respond(status: u16, body: &Value) -> GatewayResponse {
-    GatewayResponse {
+fn respond(status: u16, body: &Value) -> HubResponse {
+    HubResponse {
         status,
         body: body.to_string(),
     }
 }
 
-fn failure(status: u16, code: &str, message: &str) -> GatewayResponse {
+fn failure(status: u16, code: &str, message: &str) -> HubResponse {
     respond(
         status,
         &json!({ "status": status, "error": { "code": code, "message": message, "details": {} } }),
     )
 }
 
-/// A Gateway transport that answers the Tasks routes (and `/environments`) from fixtures.
+/// A Hub transport that answers the Tasks routes (and `/environments`) from fixtures.
 #[derive(Debug, Clone, Default)]
 pub struct FixtureTransport {
     pub scenario: FixtureScenario,
@@ -620,7 +620,7 @@ impl FixtureTransport {
     }
 
     /// The answer to one request.
-    pub fn answer(&self, request: &GatewayRequest) -> Result<GatewayResponse, GatewayError> {
+    pub fn answer(&self, request: &HubRequest) -> Result<HubResponse, HubError> {
         match self.scenario {
             FixtureScenario::NotANode => {
                 return Ok(failure(
@@ -633,7 +633,7 @@ impl FixtureTransport {
                 return Ok(failure(
                     403,
                     "node_access.required",
-                    "This Node has no access to the Gateway.",
+                    "This Node has no access to the Hub.",
                 ));
             }
             FixtureScenario::ExtensionDisabled => {
@@ -644,7 +644,7 @@ impl FixtureTransport {
                 ));
             }
             FixtureScenario::Unreachable => {
-                return Err(GatewayError::Network("connect ECONNREFUSED".to_owned()));
+                return Err(HubError::Network("connect ECONNREFUSED".to_owned()));
             }
             FixtureScenario::Default | FixtureScenario::Empty => {}
         }
@@ -722,11 +722,8 @@ impl FixtureTransport {
     }
 }
 
-impl GatewayTransport for FixtureTransport {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for FixtureTransport {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let answer = self.answer(&request);
         Box::pin(async move { answer })
     }
@@ -736,7 +733,7 @@ impl GatewayTransport for FixtureTransport {
 pub fn fixture_tasks() -> Vec<TaskSummary> {
     let transport = FixtureTransport::default();
     transport
-        .answer(&GatewayRequest::get("/tasks"))
+        .answer(&HubRequest::get("/tasks"))
         .ok()
         .and_then(|response| serde_json::from_str(&response.body).ok())
         .and_then(|json| decode_tasks_page(&json))
@@ -747,7 +744,7 @@ pub fn fixture_tasks() -> Vec<TaskSummary> {
 /// One default task's detail, decoded.
 pub fn fixture_task(id: i64) -> Option<TaskDetail> {
     let response = FixtureTransport::default()
-        .answer(&GatewayRequest::get(format!("/tasks/{id}")))
+        .answer(&HubRequest::get(format!("/tasks/{id}")))
         .ok()?;
     decode_task_detail(&serde_json::from_str(&response.body).ok()?)
 }

@@ -32,7 +32,7 @@ idle clone holds a few GiB, and the guard's memory floor stops new clones before
 The inner fleet is joined: `app-dev` and `app-prod` came in through `node:add`, run the Hub's agent from their own
 `/opt/orbit-agent`, and have their roles active (`app-dev`: `app-dev`, `database`, `websocket`; `app-prod`: `app-prod`). Their
 agents pass `instance_proxy` (`http://10.232.2.1:3128`), so Instance containers and the Instance image build reach apt and
-GitHub through it. Every clone starts that way. None of them is an Orbit Instance: Orbit does not know them, and T3 (the Conn
+GitHub through it. Every clone starts that way. None of them is an Orbit Instance: Orbit does not know them, and upstream (the Conn
 server) and the GitHub token timer are fenced off at `/etc/orbit/orbit-fanout`.
 
 ## Scripts
@@ -66,7 +66,7 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
 - **Disk hygiene:** `fanout-build.sh` and `dev/cargo.sh` invoke `fanout-prune.sh --quiet` to keep `~/cargo-target` (default 60 GB
   LRU cap, 6h max age), `~/orbit-builds` (20 GB cap, 24h mirror age) and dead `/tmp/*-target` dirs bounded without touching active builds.
 - **Tests:** `bash dev/fanout/tests/hosts.test.sh`, `bash dev/fanout/tests/inner.test.sh`,
-  `bash dev/fanout/tests/gateway-proxy.test.sh`, `bash dev/fanout/tests/disk-guard.test.sh`,
+  `bash dev/fanout/tests/hub-proxy.test.sh`, `bash dev/fanout/tests/disk-guard.test.sh`,
   `bash dev/fanout/tests/host-copy.test.sh`, and `bash dev/fanout/tests/fleet.test.sh`.
 - **Builds:** at most `MIG_CARGO_SLOTS` cargo slots per host. Sabre never builds: build on Beast or Shark, then
   `orbit-host-copy.sh --runtime`.

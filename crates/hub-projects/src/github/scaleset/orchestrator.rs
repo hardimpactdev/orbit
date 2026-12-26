@@ -15,15 +15,15 @@
 //!   `orbit_hub_core::operations::send_order_receipt` (zeroizing transient JSON params before
 //!   awaiting)
 //! - Safe reconciliation boundaries (no blanket override):
-//!   - Hub NEVER infers Technician container absence from an error code or error class alone.
-//!   - Technician cleanup is marked verified ONLY when a received `ci.scaleset_run` receipt carries
+//!   - Hub NEVER infers Orbit Agent container absence from an error code or error class alone.
+//!   - Orbit Agent cleanup is marked verified ONLY when a received `ci.scaleset_run` receipt carries
 //!     either a matching [`RunResult`] with `cleanup_verified == true` or an explicit,
 //!     assignment-bound [`CleanupEvidence`] (`run_id`, `container_name`, `runner_name`,
 //!     `image_alias`, `image_fingerprint`, `cleanup_verified == true`) in `ActionResult.output`.
 //!   - Lost/timed-out order replies, missing/mismatched cleanup evidence, identity mismatch, or
-//!     incomplete Hub/Technician teardown ALWAYS quarantine single-proof admission across restarts
+//!     incomplete Hub/Orbit Agent teardown ALWAYS quarantine single-proof admission across restarts
 //!     with no blanket override or unverified unlock switch.
-//!   - Verified cleanup on a failed/cancelled Technician run preserves the original failure or
+//!   - Verified cleanup on a failed/cancelled Orbit Agent run preserves the original failure or
 //!     cancellation outcome while marking the proof `Cleaned` once Hub teardown also verifies clean.
 //! - Authoritative completion: runner exit `0` alone NEVER certifies proof success; a matching
 //!   `JobCompleted` event with `"succeeded"` conclusion is mandatory.
@@ -210,7 +210,7 @@ pub async fn run_proof(
     let (client, actions_read_token) = match setup {
         Ok(pair) => pair,
         Err(err) => {
-            // No GitHub resources created and no Technician order dispatched.
+            // No GitHub resources created and no Orbit Agent order dispatched.
             let _ = sdb::mark_cleaned(operation_id, Utc::now()).await;
             return Err(err.into_job_error());
         }
@@ -316,11 +316,11 @@ pub async fn run_proof(
 }
 
 /// Fail-closed Hub restart recovery for a `ci.scaleset_proof` Operation left `running` when the
-/// Gateway stopped.
+/// Hub stopped.
 ///
 /// NEVER replays the proof, NEVER mints a new JIT config, and NEVER resends `ci.scaleset_run`.
 /// Reconciles ONLY resources with exact persisted ownership and quarantines single-proof
-/// admission across restarts whenever either Hub or Technician cleanup cannot be verified.
+/// admission across restarts whenever either Hub or Orbit Agent cleanup cannot be verified.
 pub async fn resume_interrupted_proof(
     state: AppState,
     operation_id: Uuid,
@@ -335,7 +335,7 @@ pub async fn resume_interrupted_proof(
     if record.phase == Phase::Cleaned {
         return Err(JobError::coded(
             "scaleset.interrupted_recovered",
-            "Gateway restarted after Scale Set proof cleanup was already verified; not replayed",
+            "Hub restarted after Scale Set proof cleanup was already verified; not replayed",
         ));
     }
     if record.phase == Phase::Quarantined {
@@ -347,7 +347,7 @@ pub async fn resume_interrupted_proof(
         );
     }
 
-    // Technician side: only clean if already verified OR Hub never reached order dispatch.
+    // Orbit Agent side: only clean if already verified OR Hub never reached order dispatch.
     let tech_clean = record.agent_cleanup_verified
         || (!record.phase.may_have_dispatched_order() && record.order_id.is_none());
 
@@ -449,7 +449,7 @@ pub async fn resume_interrupted_proof(
         Err(JobError::coded(
             "scaleset.interrupted_recovered",
             format!(
-                "Gateway restarted during Scale Set proof {}; verified cleanup completed with no replay",
+                "Hub restarted during Scale Set proof {}; verified cleanup completed with no replay",
                 record.run_id
             ),
         ))
@@ -460,7 +460,7 @@ pub async fn resume_interrupted_proof(
         }
         if !tech_clean {
             reasons.push(format!(
-                "Gateway restarted while ci.scaleset_run ({}) was in flight on {}; Technician cleanup unverified",
+                "Hub restarted while ci.scaleset_run ({}) was in flight on {}; Orbit Agent cleanup unverified",
                 record.container_name.as_deref().unwrap_or("unknown"),
                 record.node
             ));
@@ -671,7 +671,7 @@ pub fn validate_cleanup_target(
 /// `ci.scaleset_proof` Operation.
 ///
 /// Never creates a Scale Set, session, or runner, never acquires or dispatches a job, never
-/// contacts the Technician, and never alters the original failed Operation. Removes ONLY the
+/// contacts the Orbit Agent, and never alters the original failed Operation. Removes ONLY the
 /// verified exact owned persisted session/Scale Set if still present, and conditionally releases
 /// the unchanged quarantined `ci_scaleset_proofs` row ONLY after positively proving absence.
 pub async fn run_proof_cleanup(
@@ -1166,7 +1166,7 @@ async fn execute_with_owned(
             Err(err) => err,
             Ok(_) => JobError::coded(
                 "ci.scaleset_receipt_invalid",
-                "Technician returned a malformed ci.scaleset_run failure receipt",
+                "Orbit Agent returned a malformed ci.scaleset_run failure receipt",
             ),
         });
     }
@@ -1174,7 +1174,7 @@ async fn execute_with_owned(
     let runner_result: RunResult = serde_json::from_value(receipt.output).map_err(|_| {
         JobError::coded(
             "ci.scaleset_receipt_invalid",
-            "Technician returned an invalid ci.scaleset_run receipt",
+            "Orbit Agent returned an invalid ci.scaleset_run receipt",
         )
     })?;
 
@@ -1186,7 +1186,7 @@ async fn execute_with_owned(
     if !assignment_matches {
         return Err(JobError::coded(
             "ci.scaleset_receipt_invalid",
-            "Technician ci.scaleset_run receipt did not match the dispatched assignment",
+            "Orbit Agent ci.scaleset_run receipt did not match the dispatched assignment",
         ));
     }
 
@@ -1198,7 +1198,7 @@ async fn execute_with_owned(
     } else {
         return Err(JobError::coded(
             "ci.runner_cleanup_failed",
-            "Technician did not verify disposable CI container cleanup",
+            "Orbit Agent did not verify disposable CI container cleanup",
         ));
     }
 

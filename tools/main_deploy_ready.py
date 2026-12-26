@@ -186,7 +186,7 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
 
 
 def supplement_plan(chain, assets, plan_releases, plan_packages,
-                    gateway_changed, agent_changed, dns_changed, deadline):
+                    hub_changed, agent_changed, dns_changed, deadline):
     """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale."""
     missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
     selected = set(plan_releases) | set(missing)
@@ -194,7 +194,7 @@ def supplement_plan(chain, assets, plan_releases, plan_packages,
     packages = dict(plan_packages)
     for binary in ordered:
         packages.setdefault(binary, plan.RELEASE_PACKAGES[binary])
-    new_gateway = gateway_changed or ("orbit-hub" in missing)
+    new_hub = hub_changed or ("orbit-hub" in missing)
     new_agent = agent_changed or ("orbit-agent" in missing)
     new_dns = dns_changed or ("orbit-dns" in missing)
     supplement_agent_base = ""
@@ -202,7 +202,7 @@ def supplement_plan(chain, assets, plan_releases, plan_packages,
         idx = missing["orbit-agent"]
         if 0 < idx < len(chain):
             supplement_agent_base = chain[idx]
-    return ordered, packages, new_gateway, new_agent, new_dns, supplement_agent_base
+    return ordered, packages, new_hub, new_agent, new_dns, supplement_agent_base
 
 
 def published_assets():
@@ -259,7 +259,7 @@ def wait_for_builds(chain):
 def emit_supplement_plan():
     plan_releases = json.loads(os.environ.get("PLAN_RELEASES", "[]"))
     plan_packages = json.loads(os.environ.get("PLAN_RELEASE_PACKAGES", "{}"))
-    gw = os.environ.get("PLAN_GATEWAY_CHANGED", "false") == "true"
+    gw = os.environ.get("PLAN_HUB_CHANGED", "false") == "true"
     ag = os.environ.get("PLAN_AGENT_CHANGED", "false") == "true"
     dns = os.environ.get("PLAN_DNS_CHANGED", "false") == "true"
     agent_base = ""
@@ -289,7 +289,7 @@ def emit_supplement_plan():
         ordered, packages = plan_releases, plan_packages
     print(f"releases={json.dumps(ordered, separators=(',', ':'))}")
     print(f"release_packages={json.dumps(packages, separators=(',', ':'))}")
-    print(f"gateway_changed={'true' if gw else 'false'}")
+    print(f"hub_changed={'true' if gw else 'false'}")
     print(f"agent_changed={'true' if ag else 'false'}")
     print(f"dns_changed={'true' if dns else 'false'}")
     print(f"supplement_agent_base={agent_base}")

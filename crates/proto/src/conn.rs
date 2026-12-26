@@ -9,12 +9,12 @@ pub struct Inventory {
     pub instances: Vec<u64>,
 }
 
-/// A node requests its inventory from the Gateway on its own subject.
+/// A node requests its inventory from the Hub on its own subject.
 pub fn inventory_subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.conn_inventory")
 }
 
-/// An invalidation after the Gateway commits an inventory change.
+/// An invalidation after the Hub commits an inventory change.
 pub fn inventory_changed(prefix: &str) -> String {
     format!("{prefix}.conn.inventory_changed")
 }
@@ -144,7 +144,7 @@ pub enum CostSource {
     Estimated,
 }
 
-/// A thread's cumulative usage from Conn, with optional Gateway cost estimation.
+/// A thread's cumulative usage from Conn, with optional Hub cost estimation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
@@ -216,32 +216,32 @@ pub struct LineDiff {
     pub deletions: u64,
 }
 
-/// The largest `GET /api/orbit/work` body a Technician passes on. Station lists at most 32
+/// The largest `GET /api/orbit/work` body an Orbit Agent passes on. Conn Server lists at most 32
 /// checkouts, each with at most 100 paths and 20 commits; the answer, encoded again, stays under
 /// 1 MiB, one NATS message. A larger body is refused, never cut.
 pub const MAX_WORK_BYTES: usize = 768 * 1024;
 
-/// Station's `GET /api/orbit/work` answer: the unsaved work of every checkout Conn knows in a task
-/// Instance, project roots and thread worktrees. The Technician passes it on unchanged in meaning.
-/// `state` is Station's own summary, and it is **not** a proof of clean work: a checkout that is
+/// Conn Server's `GET /api/orbit/work` answer: the unsaved work of every checkout Conn knows in a task
+/// Instance, project roots and thread worktrees. The Orbit Agent passes it on unchanged in meaning.
+/// `state` is Conn Server's own summary, and it is **not** a proof of clean work: a checkout that is
 /// not a repository (`work: null`, `reason: "not_a_repository"`) and an empty `checkouts` list
 /// both leave it `clean`. A reader that must know the work is safe checks each checkout it
 /// expects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Work {
-    /// When Station read the checkouts.
+    /// When Conn Server read the checkouts.
     pub read_at: String,
     pub state: WorkSummary,
-    /// The checkouts read, sorted by path. At most Station's limit (32).
+    /// The checkouts read, sorted by path. At most Conn Server's limit (32).
     #[serde(default)]
     pub checkouts: Vec<WorkCheckout>,
-    /// Station left checkouts unread. An unread checkout may hold work.
+    /// Conn Server left checkouts unread. An unread checkout may hold work.
     #[serde(default)]
     pub truncated: bool,
 }
 
-/// Station's summary of all checkouts read. A summary this agent does not know reads as
+/// Conn Server's summary of all checkouts read. A summary this agent does not know reads as
 /// [`WorkSummary::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -263,10 +263,10 @@ pub struct WorkCheckout {
     /// The threads whose worktree this is; empty for a project root.
     #[serde(default)]
     pub thread_ids: Vec<String>,
-    /// The checkout's work; `None` when Station could not read it, see `reason`.
+    /// The checkout's work; `None` when Conn Server could not read it, see `reason`.
     #[serde(default)]
     pub work: Option<CheckoutWork>,
-    /// Why `work` is `None`: `not_a_repository` or `git_failed`, or a reason a newer Station
+    /// Why `work` is `None`: `not_a_repository` or `git_failed`, or a reason a newer Conn Server
     /// adds.
     #[serde(default)]
     pub reason: Option<String>,

@@ -158,14 +158,14 @@ impl crate::EngineHost for SelectionHost {
     }
 }
 
-struct Station {
+struct ConnServer {
     _db: TempDb,
     engine: SqliteEngine,
     host: Arc<SelectionHost>,
     providers: Vec<Arc<FakeProvider>>,
 }
 
-impl Station {
+impl ConnServer {
     fn new(name: &str) -> Self {
         Self::with(name, |_| {})
     }
@@ -346,7 +346,7 @@ fn assert_option_refused(
 /// unadvertised option are refused with no thread, worktree, session or turn.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_thread_create() {
-    let s = Station::new("create");
+    let s = ConnServer::new("create");
     let mut c = create("t-create", "create-1");
     c["initialMessage"] = json!({"messageId": "m-1", "text": PROMPT, "attachments": []});
     let cases = [
@@ -466,7 +466,7 @@ async fn acp_selection_thread_create() {
 /// refused, and the thread keeps its instance, selection and session.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_provider_switch() {
-    let s = Station::new("switch");
+    let s = ConnServer::new("switch");
     s.with_session("t1", selection(GROK, GROK_OLD, None)).await;
     let before = s.thread("t1").await.unwrap();
     let closed = s.provider(GROK).closed.load(Ordering::SeqCst);
@@ -510,7 +510,7 @@ async fn acp_selection_provider_switch() {
 /// `thread.model-selection.set` on a thread with a live session, for both drivers.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_set_with_session() {
-    let s = Station::new("set-session");
+    let s = ConnServer::new("set-session");
     s.with_session("g", selection(GROK, GROK_BUILD, None)).await;
     s.with_session("a", selection(AGY, TIERED, None)).await;
     let saved_g = s.thread("g").await.unwrap()["modelSelection"].clone();
@@ -576,7 +576,7 @@ async fn acp_selection_set_with_session() {
 /// public dispatch: the refusal is the bounded `Rejected` detail.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_set_without_session() {
-    let s = Station::new("set-idle");
+    let s = ConnServer::new("set-idle");
     s.create_idle("g", selection(GROK_NEXT, GROK_NEW, None))
         .await;
     s.create_idle("a", selection(AGY_WEST, TIERED, None)).await;
@@ -645,7 +645,7 @@ async fn acp_selection_set_without_session() {
 /// message, run or session. A thread that already ran is not checked again.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_first_idle_run() {
-    let s = Station::new("first-run");
+    let s = ConnServer::new("first-run");
     s.create_idle("g", selection(GROK, GROK_OLD, opt(EFFORT, "high")))
         .await;
     s.create_idle("a", selection(AGY, TIERED, opt(THOUGHT, "high")))
@@ -705,7 +705,7 @@ async fn acp_selection_first_idle_run() {
 /// A message's own selection is checked, queued and immediate, with or without an instance.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_message_with_selection() {
-    let s = Station::new("message");
+    let s = ConnServer::new("message");
     s.with_session("a", selection(AGY, TIERED, None)).await;
     let work = s.provider_work();
     let cases = [
@@ -757,7 +757,7 @@ async fn acp_selection_message_with_selection() {
 /// selection on a message or an effort change is accepted. Another thread cannot pick it.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_open_thread_keeps_an_unlisted_model() {
-    let s = Station::new("open-thread");
+    let s = ConnServer::new("open-thread");
     let own = |effort: &str| selection(GROK, GROK_OLD, opt(EFFORT, effort));
     s.with_session("ran", own("high")).await;
     s.create_idle("idle", own("high")).await;
@@ -788,7 +788,7 @@ async fn acp_selection_open_thread_keeps_an_unlisted_model() {
 /// mark, listed or not. Naming another model drops the mark: `grok-build` is exact after that.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_keeps_the_session_model_of_an_upgraded_thread() {
-    let s = Station::new("session-model");
+    let s = ConnServer::new("session-model");
     let mark = json!({"id": "sessionModel", "value": GROK_BUILD});
     let effort = json!({"id": EFFORT, "value": "low"});
     s.with_session("old", selection(GROK, GROK_BUILD, Some(json!([mark]))))
@@ -821,7 +821,7 @@ async fn acp_selection_keeps_the_session_model_of_an_upgraded_thread() {
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_swept_thread_keeps_an_unlisted_model() {
     let clock = Arc::new(crate::ManualClock::at(1_797_500_000_000));
-    let s = Station::with("swept-thread", |config| config.clock = clock.clone());
+    let s = ConnServer::with("swept-thread", |config| config.clock = clock.clone());
     let own = selection(GROK, GROK_OLD, opt(EFFORT, "high"));
     for thread in ["bare", "named"] {
         s.with_session(thread, own.clone()).await;
@@ -853,7 +853,7 @@ async fn acp_selection_swept_thread_keeps_an_unlisted_model() {
 /// command is checked against the listing now.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_replay_after_capability_change() {
-    let s = Station::new("replay");
+    let s = ConnServer::new("replay");
     let mut c = create("g", "create-g");
     c["modelSelection"] = selection(GROK, GROK_OLD, opt(EFFORT, "medium"));
     s.send(c.clone()).await.unwrap();
@@ -900,7 +900,7 @@ async fn acp_selection_replay_after_capability_change() {
 /// refusal says the list is not complete.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_is_checked_before_the_cli_reports() {
-    let s = Station::new("absent");
+    let s = ConnServer::new("absent");
     let mut pending = entry(
         GROK_NEXT,
         "grok",
@@ -955,7 +955,7 @@ async fn acp_selection_is_checked_before_the_cli_reports() {
 /// select with no choices, an omitted model and blank option values.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_leaves_what_the_listing_does_not_describe() {
-    let s = Station::new("undescribed");
+    let s = ConnServer::new("undescribed");
     let mut listing = listing();
     listing[3]["models"] = json!([
         model(PLAIN, vec![]),
@@ -984,7 +984,7 @@ async fn acp_selection_leaves_what_the_listing_does_not_describe() {
 /// driver, and an instance the listing does not name.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_looks_up_by_instance_and_driver() {
-    let s = Station::new("driver");
+    let s = ConnServer::new("driver");
     let mut listing = listing();
     // An instance whose ID reads "antigravity" but whose driver is Grok's.
     listing[2] = entry(AGY, "grok", "1.0.0", vec![grok_model(GROK_BUILD, &["low"])]);
@@ -1033,7 +1033,7 @@ async fn acp_selection_looks_up_by_instance_and_driver() {
 #[tokio::test(flavor = "current_thread")]
 async fn acp_selection_default_placeholder_and_aliases() {
     const DEFAULT: &str = "antigravity-default";
-    let s = Station::new("alias");
+    let s = ConnServer::new("alias");
     let mut listing = listing();
     let mut flash = agy_model("gemini-3.8-flash", &["low", "high"]);
     flash["isDefault"] = json!(true);

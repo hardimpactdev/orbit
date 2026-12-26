@@ -6,7 +6,7 @@
 
 batches:
   fresh-fleet:
-    summary: Clean inner fleet restored to `base` (Gateway + NATS healthy, no test Projects or Instances).
+    summary: Clean inner fleet restored to `base` (Hub + NATS healthy, no test Projects or Instances).
     budget_seconds: 1800
   enrolled-nodes:
     summary: Clean inner fleet with `app-dev` and `app-prod` enrolled through POST /api/v1/nodes and online.

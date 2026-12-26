@@ -342,7 +342,7 @@ EXACT = {'edit-a': 1, 'edit-b': 1, 'review': 1}
 
 
 class FramingTest(unittest.TestCase):
-    """Request bodies as the Gateway forwards them (chunked) and as a direct client sends them (Content-Length)."""
+    """Request bodies as the Hub forwards them (chunked) and as a direct client sends them (Content-Length)."""
 
     def run_conversation(self, frame):
         server = Loopback(self)

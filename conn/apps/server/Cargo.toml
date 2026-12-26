@@ -40,7 +40,7 @@ conn-terminal = { path = "crates/conn-terminal" }
 conn-support = { path = "crates/conn-support" }
 conn-devices = { path = "crates/conn-devices" }
 # Fixed-time scheduled tasks run on the server's local calendar, across daylight saving, as
-# the T3 server's `DateTime.withCurrentZoneLocal`. The system's tz database only: no bundled
+# the upstream server's `DateTime.withCurrentZoneLocal`. The system's tz database only: no bundled
 # copy.
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 conn-source-control = { path = "crates/conn-source-control" }
@@ -82,7 +82,7 @@ rustix = { version = "1", default-features = false, features = ["std"] }
 # Bundled SQLite with JSON1 (built in since 3.38) and statement cache (`prepare_cached`);
 # aligned with laravel-rust 0.4.0 on rusqlite 0.43 / libsqlite3-sys 0.40.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
-# conn-engine search: case and accent folding and NFC queries, as T3 folds.
+# conn-engine search: case and accent folding and NFC queries, as upstream folds.
 unicode-normalization = "0.1.26"
 # Display and std::error::Error for the error types at crate boundaries. Already in the tree
 # through tungstenite; a proc macro, so no run-time code beyond the impls it writes.
@@ -102,7 +102,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "s
 # pinned via SHA-256 in /.well-known/conn/environment, reusing rustls + ring already in the graph.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-# Text generator answers that the endpoint compresses: the T3 server's fetch asks for gzip and
+# Text generator answers that the endpoint compresses: the upstream server's fetch asks for gzip and
 # deflate, so this server asks for them too and must decode them. Pure Rust (miniz_oxide).
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 # Already used by conn-server and grep-regex; shared for HTML pattern scans, no new features.

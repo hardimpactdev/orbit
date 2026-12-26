@@ -2,14 +2,14 @@
 
 Read routes for a process on the same host as a Conn Server: Orbit's agent (`orbit-agent`) in
 a task instance. The agent follows the server's events, pulls usage, line diffs, unpushed
-work and the task history export, and relays them to the Gateway over NATS. **The Conn
-Server never calls the Gateway for these.** Code: `crates/conn-server/src/routes/orbit.rs`
+work and the task history export, and relays them to the Hub over NATS. **The Conn
+Server never calls the Hub for these.** Code: `crates/conn-server/src/routes/orbit.rs`
 and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`line_diff`),
 `task_history.rs` and `store/task_history.rs`; `crates/conn-vcs/src/work.rs`.
 
 ## Task review access
 
-Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Gateway probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. An explicit refusal stops delivery. A temporary Agent outage leaves the turn pending for retry. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit, task base and optional round and repair bases. Conn binds these to the handoff in the run’s user message ID and verifies HEAD before dispatch.
+Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Hub probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. An explicit refusal stops delivery. A temporary Agent outage leaves the turn pending for retry. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit, task base and optional round and repair bases. Conn binds these to the handoff in the run’s user message ID and verifies HEAD before dispatch.
 
 The engine applies `readOnly` and `never` after resolving the provider. Claude uses read tools and a strict MCP configuration, Codex disables shell and delegation, and Grok ACP denies non-read permissions. Other drivers fail closed. An implementer keeps the ordinary writable task launch. A reviewer’s Conn credential exposes two tools for its running provider and checked HEAD.
 
@@ -105,7 +105,7 @@ no state to the engine. Each connection holds one small entry per followed threa
 - `turnsWithoutUsage`: turns still running, or whose provider reported no usage.
 - `costUsd` is the sum of USD costs providers reported (ACP providers do); `costSource` is
   `provider_reported`. Claude and Codex report none, so `costUsd` is `null` and `costSource` is
-  `unreported`: the Gateway prices the tokens with its model prices.
+  `unreported`: the Hub prices the tokens with its model prices.
 - `404` with `"reason": "thread_not_found"` for an unknown or deleted thread.
 
 ## 2b. Line diff: `GET /api/orbit/threads/{threadId}/line-diff`
@@ -275,17 +275,17 @@ Deleted children are left out; archived ones are listed. Export each child with 
 
 ## 5. Annotation delivery
 
-The Technician sends `POST /api/orbit/annotations/deliver` with its `orbit-agent-conn-prompt`
+The Orbit Agent sends `POST /api/orbit/annotations/deliver` with its `orbit-agent-conn-prompt`
 bearer session and the `orchestration:operate` scope. The JSON body identifies the delivery.
 
 ```json
 {"environmentId":"env-1","threadId":"t1","annotationId":42,"revision":3}
 ```
 
-The Factory checks its environment and the live thread. It reads the annotation from
+The Conn Server checks its environment and the live thread. It reads the annotation from
 Hub as that owner, including a stored screenshot. On a busy thread the user message
 waits behind the active turn. The engine records `annotation:42:3` with the command,
-so the Technician can retry after a timeout or restart.
+so the Orbit Agent can retry after a timeout or restart.
 
 | HTTP status | Body | Meaning |
 | --- | --- | --- |
@@ -293,12 +293,12 @@ so the Technician can retry after a timeout or restart.
 | 200 | `{"posted":false}` | The engine already accepted this delivery or the annotation is done. |
 | 404 | `{"reason":"thread_not_found"}` | The thread is missing or deleted. |
 | 404 | `{"reason":"annotation_not_found"}` | Hub no longer shows this annotation to the owner. |
-| 409 | `{"reason":"environment_mismatch"}` | The delivery names another Factory. |
-| 502 | `{"reason":"hub_unavailable"}` | The Factory could not read from Hub. |
+| 409 | `{"reason":"environment_mismatch"}` | The delivery names another Conn Server. |
+| 502 | `{"reason":"hub_unavailable"}` | The Conn Server could not read from Hub. |
 
 ## 6. Rollout message
 
-Before an Orbit rollout gives other machines a new AI Router, CLI or model version, the Technician sends
+Before an Orbit rollout gives other machines a new AI Router, CLI or model version, the Orbit Agent sends
 `POST /api/orbit/message` to the first machine's own Conn Server, with the same session and scope as an annotation
 delivery.
 

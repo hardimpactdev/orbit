@@ -1,4 +1,4 @@
-//! The agent's answers to the Gateway's calls over Core NATS, served beside the order consumer.
+//! The agent's answers to the Hub's calls over Core NATS, served beside the order consumer.
 //! Cancellation can fence a queued order in the journal. Calls use no Instance lock or order slot.
 
 use std::sync::Arc;
@@ -144,13 +144,13 @@ impl Handler for Calls {
     }
 }
 
-/// The `node_doctor` report: the node state the observer publishes, with each running Instance's Station outcome,
-/// so a Gateway that records it as the node's newest report never loses a deferred or failed Conn Server.
+/// The `node_doctor` report: the node state the observer publishes, with each running Instance's Conn Server outcome,
+/// so a Hub that records it as the node's newest report never loses a deferred or failed Conn Server.
 fn doctor_report(
     ctx: &Context,
     running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
 ) -> orbit_proto::state::NodeState {
-    crate::observer::state::with_instance_stations_using(
+    crate::observer::state::with_instance_conn_servers_using(
         crate::observer::state::observe(&ctx.roles, &ctx.node, &ctx.session_key),
         &ctx.deferred_conn_servers,
         running_since,
@@ -231,21 +231,21 @@ mod tests {
     }
 
     #[test]
-    fn node_doctor_reports_the_recorded_instance_station_outcomes() {
-        use orbit_proto::station::{InstanceStation, InstanceStationState};
+    fn node_doctor_reports_the_recorded_instance_conn_server_outcomes() {
+        use orbit_proto::conn_server::{InstanceConnServer, InstanceConnServerState};
 
         let ctx = crate::executor::tests::ctx();
         ctx.deferred_conn_servers.observe(
             "p",
             "instance-4",
-            Some(InstanceStation {
-                state: InstanceStationState::DeferredBusy,
+            Some(InstanceConnServer {
+                state: InstanceConnServerState::DeferredBusy,
                 target: Some("0.7.7".into()),
             }),
             Some("run-1".into()),
         );
         let report = doctor_report(&ctx, |_, _| Ok(Some("run-1".into())));
         let instances = report.conn_server_observation.unwrap().instances;
-        assert_eq!(instances[&4].state, InstanceStationState::DeferredBusy);
+        assert_eq!(instances[&4].state, InstanceConnServerState::DeferredBusy);
     }
 }

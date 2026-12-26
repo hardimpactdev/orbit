@@ -29,16 +29,16 @@ const RETIRE_FAILS_ONCE: u8 = 3;
 /// The target's handover answers `serving`: its service already owned port 53.
 const ALREADY_SERVING: u8 = 4;
 
-/// The test Gateways whose Hub holds no verified `orbit-dns` build, by the address of their bus. Every other test
-/// Gateway holds one: a test running in parallel never sees another's missing pin.
+/// The test Hubs whose Hub holds no verified `orbit-dns` build, by the address of their bus. Every other test
+/// Hub holds one: a test running in parallel never sees another's missing pin.
 static UNPINNED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-fn gateway_id(state: &crate::AppState) -> usize {
+fn hub_id(state: &crate::AppState) -> usize {
     std::sync::Arc::as_ptr(&state.bus) as usize
 }
 
 fn set_pinned(state: &crate::AppState, pinned: bool) {
-    let id = gateway_id(state);
+    let id = hub_id(state);
     let mut unpinned = UNPINNED.lock().unwrap();
     unpinned.retain(|other| *other != id);
     if !pinned {
@@ -120,7 +120,7 @@ fn app<const MODE: u8>() -> Application {
         );
         state.hooks.dns_pin = Some(|state, node| {
             let node = node.to_owned();
-            let pinned = !UNPINNED.lock().unwrap().contains(&gateway_id(state));
+            let pinned = !UNPINNED.lock().unwrap().contains(&hub_id(state));
             Box::pin(async move {
                 pinned.then(|| {
                     json!({"commit": "c".repeat(40), "sha256": "a".repeat(64),
@@ -372,7 +372,7 @@ async fn a_pinned_source_listener_refuses_the_move_before_anything_changes(app: 
 }
 
 #[laravel::test(app = app::<OK>)]
-async fn admission_refuses_without_a_pin_a_capable_technician_or_an_online_peer(app: Application) {
+async fn admission_refuses_without_a_pin_a_capable_agent_or_an_online_peer(app: Application) {
     let s = state(&app).await;
     fleet(&s).await;
 

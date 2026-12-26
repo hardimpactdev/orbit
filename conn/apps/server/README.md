@@ -5,7 +5,7 @@
 Conn Server is the Rust server for the native desktop and iOS clients. Its native tests cover
 the client contract, `/mcp` and provider protocols using recordings, fake providers and stubs.
 
-**Contract:** hand-owned since upstream T3 Code `05e3674636` (`crates/conn-contract`). Its files
+**Contract:** hand-owned since upstream `05e3674636` (`crates/conn-contract`). Its files
 were generated from `packages/contracts` until the generators were removed; see
 [Frozen files](#frozen-files).
 
@@ -17,7 +17,7 @@ cargo build --release
 ./target/release/conn-server --state-dir /tmp/conn-state ~/code/my-repo   # short form: the folder is a project
 ```
 
-The command line follows the T3 server's (`t3 serve`, `t3 pair`, `t3 auth …`,
+The command line follows the upstream server's (`t3 serve`, `t3 pair`, `t3 auth …`,
 `t3 thread list|start|send|show`). `project add` and `--project` are gone (7D-8d): a thread
 binds its folder with no project row, and clients add projects over `projects.mutate`; [`crates/conn-server/DROP-IN.md`](crates/conn-server/DROP-IN.md) lists what
 Orbit and Conn desktop run and what the Conn Server does with it. `conn-server --help` prints
@@ -86,7 +86,7 @@ No model is listed in this code. An instance offers the models its CLI reports, 
 ## Connect a client
 
 Since plan 227, Orbit (the Hub) authorizes every incoming connection. A remote client reaches
-the server through a session the Orbit Gateway holds for it; the local desktop app uses its
+the server through a session the Orbit Hub holds for it; the local desktop app uses its
 own bootstrap. The server prints no pairing URL at start. `conn-server pair` and
 `auth pairing create` still issue one-time codes, but a session from such a code is refused
 on every incoming route, so they do not connect a client. `conn-server auth session issue`
@@ -112,7 +112,7 @@ CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-
 | Toolchain pin       | `rust-toolchain.toml` against `RUST_TOOLCHAIN` in the monorepo's `.github/workflows/conn-server-*.yml`                          | CI builds with the pinned toolchain                                                                  |
 | Format, lint, tests | `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace`           | All crates, offline, under the lint set (`CRATES.md`, "Lint set")                                    |
 | Recordings decode   | `cargo test --manifest-path fixtures/decode-check/Cargo.toml`                                                                   | Every recorded frame decodes with `conn_ws`                                                          |
-| Gateway API current | `cargo run -p conn-hub-api --features gen -- --check` | `conn-hub-api` types and ops match its pinned `openapi.json` |
+| Hub API current | `cargo run -p conn-hub-api --features gen -- --check` | `conn-hub-api` types and ops match its pinned `openapi.json` |
 | Dependencies        | `cargo deny check` | Advisories, licences, bans and sources (`deny.toml`) |
 | Sealed run          | `node tools/sealed-run-check.mjs` | A hand run of `cargo test` is sealed, the way out works, and the runner order holds |
 | Release build       | `cargo build --release --workspace --bins --examples --features fake-provider`                                                  | The binaries and every example build                                       |
@@ -188,7 +188,7 @@ is the versioned `conn-server-<version>-linux-x64/` folder. The job
 `tools/release/conn-server-verify.sh`. These builds need no version bump or tag and are not
 versioned releases. `builds-main` keeps the newest 20 complete pairs. A failed build, upload or
 verification shows as a red run that names the commit and stage. The last verified pair stays in
-place and Orbit's Gateway and Agent releases continue. Rerun the whole workflow for that commit
+place and Orbit's Hub and Agent releases continue. Rerun the whole workflow for that commit
 to recover. Published bytes never change: a rebuild with other bytes fails. Installing on
 Instances belongs to #155. The contract, failure handling and consumer rules are in the [monorepo guide](../../../monorepo/README.md#linux-conn-server-on-builds-main).
 
@@ -198,21 +198,21 @@ Instances belongs to #155. The contract, failure handling and consumer rules are
 | ----------------------- | --------------------------------------------------------------------- |
 | `conn-ws`               | Effect RPC frame types and JSON codec                                 |
 | `conn-contract`         | Contract types (hand-owned, once generated), method list, ids          |
-| `conn-hub-api`      | Typed Orbit Gateway operations generated from the Gateway's OpenAPI document; no HTTP client (see its README) |
+| `conn-hub-api`      | Typed Orbit Hub operations generated from the Hub's OpenAPI document; no HTTP client (see its README) |
 | `conn-engine`           | `Engine` trait; SQLite event store, projections, streams, turn runner |
 | `conn-provider`         | `Provider` and `Session` traits, `ProviderEvent`, `ProviderSet` (the instances, changed as the settings change) |
 | `conn-provider-claude`  | The Claude provider, through the official Agent SDK in the SDK host (see [Claude](#claude)) |
 | `conn-provider-codex`   | The Codex provider over `codex app-server` (JSON-RPC on stdio)        |
 | `conn-provider-acp`     | The ACP provider (Grok so far, offered by the server; off until settings enable it) |
-| `conn-provider-support` | Ids, line framing, the process supervisor, the SDK host client (`sdk_host`), a rooted file host, and a provider instance's settings envelope (`instance`: enabled rule, identity, environment with T3's `~` expansion), shared by providers |
-| `conn-mcp`              | `/mcp`: T3 tools over MCP Streamable HTTP; see its README             |
+| `conn-provider-support` | Ids, line framing, the process supervisor, the SDK host client (`sdk_host`), a rooted file host, and a provider instance's settings envelope (`instance`: enabled rule, identity, environment with upstream's `~` expansion), shared by providers |
+| `conn-mcp`              | `/mcp`: upstream tools over MCP Streamable HTTP; see its README             |
 | `conn-vcs`              | Git status, refs, review diffs, worktrees and their setup             |
 | `conn-files`            | Project files, search, asset URLs, attachments                        |
 | `conn-terminal`         | Shells on PTYs: sessions, scrollback, viewers (`terminal.*`)          |
 | `conn-source-control`   | GitHub source control: discovery, sign-in, stars, repositories, provider detection, GitHub's GraphQL operations; later pull requests |
 | `conn-source-control-core` | The source control rules the engine needs too: the host definition registry, remote text, a watch's wake; see its README |
 | `conn-server`           | Binary: HTTP, `/ws` session, pairing, method table, handlers          |
-| `conn-support`          | Helpers several crates share: time, hex, base64, SHA-256 and HMAC, atomic writes, v4 ids, the T3 secret store, URL text |
+| `conn-support`          | Helpers several crates share: time, hex, base64, SHA-256 and HMAC, atomic writes, v4 ids, the upstream secret store, URL text |
 | `conn-features`         | Scheduled tasks (webhook tasks too) and the Conn-only areas beside the engine; see its README |
 | `conn-devices`          | Device hosts (this machine, a Mac over SSH): `device.*`, the hub proxy rules, the device tools |
 
@@ -262,7 +262,7 @@ pub trait Session: Send + Sync {
 runtime request (permission prompts and questions), plan, `turn.terminal`.
 `apply_runtime_policy` is new: it carries a permission mode change to a running Claude process
 (`setPermissionMode`). `abandon_turn_start` is new too: a Stop before the provider accepted the
-turn ends the run in the engine, and the provider stops the start in flight as T3's effect
+turn ends the run in the engine, and the provider stops the start in flight as upstream's effect
 worker interrupts it (Claude aborts a booting CLI; ACP sends nothing more; Codex sends nothing
 more, and stops a turn that its `turn/start`, already written, still started: a deliberate
 difference, `crates/conn-provider-codex/README.md`). Left out
@@ -271,12 +271,12 @@ injection, background tasks, subagent stop.
 
 Adding a provider: one new crate that implements both traits.
 
-**Instances.** As in the T3 server, a driver has a default instance whose id is the driver
+**Instances.** As in the upstream server, a driver has a default instance whose id is the driver
 kind (`claudeAgent`, `codex`), and each `providerInstances` entry of that driver is one more
 instance (Orbit's `claudeLow` … `claudeMax`). `conn-server/src/instances.rs` builds them
 from the settings at start and again on every change: an entry that changes gives a new
 provider for that id, a removed one is dropped, and open sessions keep the provider they
-opened with, as T3's open sessions keep their adapter. The engine, titles, `/mcp` and the
+opened with, as upstream's open sessions keep their adapter. The engine, titles, `/mcp` and the
 server share one `ProviderSet`. Grok's default instance follows its settings itself.
 
 ### 2. Engine (`crates/conn-engine/src/lib.rs`)
@@ -320,10 +320,10 @@ table.coverage()      // "15 of 235 methods (9 of 32 streams)", plus the missing
 - Registration panics at startup on a tag not in the contract, a duplicate, or a unary handler
   for a stream method (or the reverse).
 - Registration also panics on a tag with no entry in the scope table. That table holds the
-  auth scope T3 requires per method (T3 leaves none unguarded). It holds the T3 server's
+  auth scope upstream requires per method (upstream leaves none unguarded). It holds the upstream server's
   `RPC_REQUIRED_SCOPES` in `src/scopes/generated.rs` (hand-owned, once generated);
   the payload-dependent rules stay by hand in `scopes.rs`, and a test holds their list to the
-  T3 server's. The table checks the scope before the handler runs and fails with
+  upstream server's. The table checks the scope before the handler runs and fails with
   `EnvironmentAuthorizationError`. Handlers do not check scopes.
 - A payload that does not decode into `I` ends the call with a defect, as Effect does.
 - `Failure::Fail(value)` is a typed contract error; `Failure::Die(value)` is a defect.
@@ -352,9 +352,9 @@ and whose `RpcServer.ts`/`RpcClient.ts` changes do not touch the wire.
 | server → client | `Defect {defect}`                                                                             | connection-level; fails every pending request                                                                                  |
 | server → client | `Pong`                                                                                        |                                                                                                                                |
 | server → client | `ClientProtocolError {error, requestIds?}`                                                    | decoder accepts it; servers do not send it                                                                                     |
-| server → client | `Request`                                                                                     | server-originated; unused by T3                                                                                                |
+| server → client | `Request`                                                                                     | server-originated; unused by upstream                                                                                                |
 
-T3 adds on top (`apps/server/src/ws.ts`): the `/ws` URL must carry `orchestrationProtocol=2`
+Upstream adds on top (`apps/server/src/ws.ts`): the `/ws` URL must carry `orchestrationProtocol=2`
 (else 426); auth on upgrade (`authenticateWebSocketUpgrade`); frame parts when the URL has
 `frameParts` (`packages/shared/src/socketFrameParts.ts`; Conn always sets it); an ack window of 8 chunks for
 `subscribeServerConfig`, `subscribeShell`, `subscribeThread`, and 8 chunks / 64 KiB for
@@ -375,8 +375,8 @@ T3 adds on top (`apps/server/src/ws.ts`): the `/ws` URL must carry `orchestratio
 - **rusqlite** with `bundled` SQLite for the event store; `tokio::process` for provider CLIs;
   `getrandom` and `sha2` for credentials.
 - **flate2** (`rust_backend`: miniz_oxide) decodes text generator answers sent gzip or
-  deflate encoded, which the T3 server's `fetch` asks for and this server now asks for too.
-- **Settings secrets** live in the T3 server's secret store, `<state>/secrets/<name>.bin`
+  deflate encoded, which the upstream server's `fetch` asks for and this server now asks for too.
+- **Settings secrets** live in the upstream server's secret store, `<state>/secrets/<name>.bin`
   (0700 folder, 0600 files); `settings.json` holds `••••••` in their place
   (`docs/conn-only-areas.md`, "Settings secrets").
 - No `async-trait`, no `futures`: traits return `BoxFuture`, streams are `tokio::sync::mpsc`.
@@ -388,7 +388,7 @@ Read from `packages/client-runtime` and `apps/web` at the pinned commit. Referen
 
 ### Pairing and connect
 
-No DPoP: it is only used on the T3 Connect relay path (`authorization/service.ts`
+No DPoP: it is only used on the upstream Connect relay path (`authorization/service.ts`
 `authorizeDpop`). Direct pairing is bearer token + WebSocket ticket.
 
 1. **Pairing URL** `<origin>/pair#token=<code>`, printed at startup (`apps/server/src/startupAccess.ts`).
@@ -426,7 +426,7 @@ access-management endpoints, MCP OAuth, relay, DPoP.
 | `orchestration.launchThread`    | new thread with first message (`operations/commands.ts`)           | Send fails.                                                                                                                                                                                  |
 | `orchestration.dispatchCommand` | `message.dispatch`, `thread.create`, …                             | Send fails.                                                                                                                                                                                  |
 | `server.probe`                  | on wake, network change, long silence (`connection/supervisor.ts`) | **Tears the session down and reconnects.** Implemented.                                                                                                                                      |
-| `panels.requests` (fork)        | at boot in web (`apps/web/src/panels/agentPanelRequests.ts`)       | Re-subscribes after a delay; nothing visible. Not served, as the T3 server leaves it unmounted (`wsFork.ts`).                                                                               |
+| `panels.requests` (fork)        | at boot in web (`apps/web/src/panels/agentPanelRequests.ts`)       | Re-subscribes after a delay; nothing visible. Not served, as the upstream server leaves it unmounted (`wsFork.ts`).                                                                               |
 | everything else                 | from a specific view or user action                                | That feature shows an error.                                                                                                                                                                 |
 
 `server.getConfig` is never called by clients. Of the fork methods, only `panels.requests` runs
@@ -461,10 +461,10 @@ client send `omit*` shell flags and call methods we would then need.
 `x-conn-orchestration-protocol: 2` (else 400) and a bearer with `orchestration:read` (else 401 or
 403). The shell route ignores its query and always sends the full snapshot. An unknown thread
 is a plain 404, never `EnvironmentResourceNotFoundError`, which would make the client mark the
-thread deleted. `/transcript` is served as T3 serves it: the whole visible turn items, the
+thread deleted. `/transcript` is served as upstream serves it: the whole visible turn items, the
 same header and bearer, `thread_transcript_too_large` past `PROVIDER_SEND_TURN_MAX_FILE_BYTES`,
-and T3's structured `thread_not_found`. `/history` is served for a bounded snapshot's cursor
-(T3's `invalid_history_cursor` and `thread_not_found`; no work folding). `/bounded` is not
+and upstream's structured `thread_not_found`. `/history` is served for a bounded snapshot's cursor
+(upstream's `invalid_history_cursor` and `thread_not_found`; no work folding). `/bounded` is not
 routed; the client falls back to the socket.
 
 ### Opt-in flags
@@ -483,7 +483,7 @@ routed; the client falls back to the socket.
 ## Status
 
 The method table reports coverage at startup. Every
-registered method checks the scope the T3 server requires (`src/scopes.rs`). `assets.createUrl`, `terminal.open` and `terminal.attach` also get the contract's
+registered method checks the scope the upstream server requires (`src/scopes.rs`). `assets.createUrl`, `terminal.open` and `terminal.attach` also get the contract's
 length, pattern and range limits before decode (`crates/conn-support/src/input.rs`). Every
 capability flag of the contract has a row that says what proves it, and the advertised flags
 must agree with what is registered (`tools/capabilities-check.mjs`, `capabilities.json`). The engine's
@@ -526,7 +526,7 @@ thread, and runs turns through `/mcp`.
 | After 20 turns in 3 threads  | 13.1 | 13.1 | 4.3      | 4.3           |
 | After 2 idle minutes         | 12.3 | 12.3 | 4.1      | 4.2           |
 
-Five container T3 servers (`/opt/orbit-agent/current/agent/bin/t3 serve`), read at the same
+Five container upstream servers (`/opt/orbit-agent/current/agent/bin/t3 serve`), read at the same
 moments: `Pss_Anon` 354, 283, 285, 299 and 285 MiB (mean 301), unchanged through the run. The
 server's anonymous memory after 20 turns is about 70 times smaller. The rest of its `Rss` is the
 binary's file pages, which every container on the host shares through the page cache.
@@ -545,7 +545,7 @@ The SDK host runs only while a Claude session is open. Measured with
 2026-11-14 pin bump read 94 to 117 MiB `Rss` with the same `Pss_Anon` (21 to 41). Only
 `Pss_Anon` is private to one container. A real
 session also has the `claude` CLI (about 140 MiB `Pss_Anon` in an earlier run) and the MCP
-helpers from the user's Claude settings. The T3 figures do not count those either.
+helpers from the user's Claude settings. The upstream figures do not count those either.
 
 Build for `x86_64-unknown-linux-musl`: in an earlier run the glibc build used slightly more
 (`Pss_Anon` 3.0 against 2.6 MiB after 11 Haiku turns).
@@ -567,7 +567,7 @@ What a real Conn session hits that this server does not do:
   scheduled-task edits, provider sign-in and install, peer links, discovered local servers and
   the other methods the startup coverage line lists as missing.
 - **No checkpoints:** turns are not captured as git refs, so no turn diff or restore.
-- **`/mcp` serves 28 of 87 T3 tools** (`crates/conn-mcp/README.md`).
+- **`/mcp` serves 28 of 87 upstream tools** (`crates/conn-mcp/README.md`).
 - **Worktree launch and worktree delegates:** the worktree is made before the thread exists;
   `prepared-run.*` stays refused. A launch runs no project setup script; a `delegate_task`
   child with `isolation: worktree` starts it in its terminal without waiting for it.
@@ -578,7 +578,7 @@ What a real Conn session hits that this server does not do:
   shadow homes are outside the Rust adapter.
 - **Auth:** bearer and ticket only. No cookie sessions, DPoP or relay (`DROP-IN.md` §4).
 - **Desktop-local backend:** the `--bootstrap-fd` start works; the desktop itself still
-  spawns the T3 server (`DROP-IN.md` §2).
+  spawns the upstream server (`DROP-IN.md` §2).
 - **Each start prints a new pairing code**; unspent ones expire after 24 hours.
 
 ## Claude

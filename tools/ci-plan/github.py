@@ -748,27 +748,27 @@ def publish(directory, sha, packages, *, channel=MAIN):
 # ---------------------------------------------------------------- the Linux Conn Server
 #
 # conn-server-linux.yml publishes the Linux Conn Server to the same rolling release, through its own
-# path: its own allowlist, pair validation, lock and retention. Nothing here touches a Gateway or
+# path: its own allowlist, pair validation, lock and retention. Nothing here touches a Hub or
 # Agent asset, and publish()/prunable_builds() above never match a Conn Server name.
 #
 # Each build is published under two names with the same bytes: `conn-server-<sha>`, which the Hub
 # resolves first, and `orbit-station-<sha>`, which Hubs and nodes from before the rename still need.
 
 STATION_REPOSITORY = "hardimpactdev/orbit"
-STATION_WORKFLOW = CONN_SERVER.path
-STATION_PLATFORM = "linux-x86_64"
+CONN_SERVER_WORKFLOW = CONN_SERVER.path
+CONN_SERVER_PLATFORM = "linux-x86_64"
 # The name the build stages and verifies, then the older name co-published from the same bytes.
-STATION_PRODUCTS = ("conn-server", "orbit-station")
-STATION_ASSET = re.compile(
-    rf"(?P<product>{'|'.join(STATION_PRODUCTS)})-(?P<commit>[0-9a-f]{{40}})-{STATION_PLATFORM}"
+CONN_SERVER_PRODUCTS = ("conn-server", "orbit-station")
+CONN_SERVER_ASSET = re.compile(
+    rf"(?P<product>{'|'.join(CONN_SERVER_PRODUCTS)})-(?P<commit>[0-9a-f]{{40}})-{CONN_SERVER_PLATFORM}"
     r"\.tar\.gz(?P<sidecar>\.sha256)?")
 # GitHub enforces uniqueness per filename. Check both names before and after creating
 # the current lock, then bind the mutation and cleanup to the uploaded asset ID.
-STATION_LOCK_NAMES = ("conn-server-publish.lock", "orbit-station-publish.lock")
-STATION_LOCK = STATION_LOCK_NAMES[0]
+CONN_SERVER_LOCK_NAMES = ("conn-server-publish.lock", "orbit-station-publish.lock")
+CONN_SERVER_LOCK = CONN_SERVER_LOCK_NAMES[0]
 LOCK_WAIT_SECONDS = 25 * 60
 LOCK_POLL_SECONDS = 15
-# Longer than every Station mutation job's timeout: a lock this old was left by a dead job.
+# Longer than every Conn Server mutation job's timeout: a lock this old was left by a dead job.
 LOCK_STALE_SECONDS = 60 * 60
 HOLDER = re.compile(r"[1-9][0-9]*-[1-9][0-9]*-(?:publish|prune)")
 
@@ -778,21 +778,21 @@ def download_url(name, channel=MAIN, repository=STATION_REPOSITORY):
     return f"https://github.com/{repository}/releases/download/{quote(channel.tag)}/{quote(name)}"
 
 
-class StationError(ValueError):
-    """The Station publication refused, before any write or leaving every existing file unchanged."""
+class ConnServerError(ValueError):
+    """The Conn Server publication refused, before any write or leaving every existing file unchanged."""
 
 
-def station_names(sha, product=STATION_PRODUCTS[0]):
-    archive = f"{product}-{sha}-{STATION_PLATFORM}.tar.gz"
+def conn_server_names(sha, product=CONN_SERVER_PRODUCTS[0]):
+    archive = f"{product}-{sha}-{CONN_SERVER_PLATFORM}.tar.gz"
     return archive, f"{archive}.sha256"
 
 
-def station_pairs(sha):
+def conn_server_pairs(sha):
     """Both published (archive, sidecar) pairs of a commit, the staged name first."""
-    return [station_names(sha, product) for product in STATION_PRODUCTS]
+    return [conn_server_names(sha, product) for product in CONN_SERVER_PRODUCTS]
 
 
-def station_sidecar(digest, name):
+def conn_server_sidecar(digest, name):
     """The sidecar's only accepted bytes: lowercase SHA-256, two spaces, the final basename, one LF."""
     return f"{digest}  {name}\n".encode()
 
@@ -805,11 +805,11 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def station_trusted_run(sha, environ=None):
+def conn_server_trusted_run(sha, environ=None):
     """Refuse anything but a push to main of the canonical repository, from a trusted publisher, for `sha`."""
     environ = os.environ if environ is None else environ
     if not COMMIT.fullmatch(sha or ""):
-        raise StationError(f"not a full lowercase commit: {sha!r}")
+        raise ConnServerError(f"not a full lowercase commit: {sha!r}")
     wanted = {
         "GITHUB_REPOSITORY": STATION_REPOSITORY,
         "GITHUB_EVENT_NAME": "push",
@@ -818,17 +818,17 @@ def station_trusted_run(sha, environ=None):
     }
     for key, value in wanted.items():
         if environ.get(key) != value:
-            raise StationError(f"{key} is {environ.get(key)!r}, not {value!r}: only a main push publishes the Station")
+            raise ConnServerError(f"{key} is {environ.get(key)!r}, not {value!r}: only a main push publishes the Conn Server")
     for spec in SERVER_WORKFLOWS.values():
         if environ.get("GITHUB_WORKFLOW_REF") == f"{STATION_REPOSITORY}/{spec.path}@refs/heads/{BRANCH}":
             return spec
-    raise StationError("GITHUB_WORKFLOW_REF is not a trusted Linux Conn Server publisher on main")
+    raise ConnServerError("GITHUB_WORKFLOW_REF is not a trusted Linux Conn Server publisher on main")
 
 
 VERDICT = "Checks verdict"
-STATION_CHECKS = CONN_SERVER.checks
+CONN_SERVER_CHECKS = CONN_SERVER.checks
 # How long the guard waits for ci.yml's own main push run of the commit to finish. Past this the
-# Station run fails at stage selection; a full rerun after ci.yml finished publishes it.
+# Conn Server run fails at stage selection; a full rerun after ci.yml finished publishes it.
 CHECKS_WAIT_SECONDS = 5 * 60 * 60
 CHECKS_POLL_SECONDS = 15
 
@@ -865,69 +865,69 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
             run = api(f"actions/runs/{listed_run['id']}")
             attempt = field(run, "run_attempt")
             if not (canonical(run) and run["id"] == listed_run["id"] and type(attempt) is int and attempt >= 1):
-                raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the main push run it was listed as")
+                raise ConnServerError(f"{WORKFLOW} run {listed_run['id']} is not the main push run it was listed as")
             jobs = attempt_jobs(run["id"], attempt)
             verdict = jobs.get(VERDICT)
             if verdict == ["success"]:
                 return {"run_id": run["id"], "run_attempt": attempt}
             if verdict and (any(c is not None and c != "success" for c in verdict)
                             or (len(verdict) > 1 and all(c is not None for c in verdict))):
-                raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt}: {VERDICT} is {verdict}, not one success")
+                raise ConnServerError(f"{WORKFLOW} run {run['id']} attempt {attempt}: {VERDICT} is {verdict}, not one success")
             if field(run, "status") == "completed":
                 if field(run, "conclusion") != "success":
-                    raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt} for main push {sha} concluded "
+                    raise ConnServerError(f"{WORKFLOW} run {run['id']} attempt {attempt} for main push {sha} concluded "
                                        f"{field(run, 'conclusion')}; rerun this workflow after it succeeds")
                 problem = one_success(jobs, (VERDICT,))
                 if problem:
-                    raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt}: {problem}")
+                    raise ConnServerError(f"{WORKFLOW} run {run['id']} attempt {attempt}: {problem}")
                 return {"run_id": run["id"], "run_attempt": attempt}
         if now() >= deadline:
-            raise StationError(f"{WORKFLOW}'s main push run for {sha} has not passed {VERDICT} after {wait} seconds; "
+            raise ConnServerError(f"{WORKFLOW}'s main push run for {sha} has not passed {VERDICT} after {wait} seconds; "
                                "rerun this workflow ('Re-run all jobs') once it has")
         sleep(CHECKS_POLL_SECONDS)
 
 
-def station_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
-    """Protected result for the Station of main commit `sha`, or a StationError: ci.yml's own main
+def conn_server_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
+    """Protected result for the Conn Server of main commit `sha`, or a ConnServerError: ci.yml's own main
     push run of `sha` must pass Checks verdict (which itself proved or executed every selected
     check). Read only: `actions: read`."""
-    station_trusted_run(sha, environ)
+    conn_server_trusted_run(sha, environ)
     main_run = main_push_checks(sha, wait=wait, sleep=sleep, now=now)
     return {"main": main_run}
 
 
-def station_files(directory, sha):
+def conn_server_files(directory, sha):
     """The archive, sidecar and digest in a staging folder that holds exactly this commit's pair.
 
     Any other name (another commit, platform or product, a duplicate, a nested or hidden file), a
     link, a missing member or a sidecar that is not exactly the archive's line is refused."""
     if not COMMIT.fullmatch(sha or ""):
-        raise StationError(f"not a full lowercase commit: {sha!r}")
+        raise ConnServerError(f"not a full lowercase commit: {sha!r}")
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
-        raise StationError(f"{directory}: not a folder")
-    archive, sidecar = station_names(sha)
+        raise ConnServerError(f"{directory}: not a folder")
+    archive, sidecar = conn_server_names(sha)
     found = sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*"))
     if found != sorted([archive, sidecar]):
-        raise StationError(f"the staging folder must hold exactly {archive} and {sidecar}, not {found}")
+        raise ConnServerError(f"the staging folder must hold exactly {archive} and {sidecar}, not {found}")
     for name in (archive, sidecar):
         path = directory / name
         if path.is_symlink() or not path.is_file():
-            raise StationError(f"{name}: not a regular file")
+            raise ConnServerError(f"{name}: not a regular file")
     digest = file_sha256(directory / archive)
-    if (directory / sidecar).read_bytes() != station_sidecar(digest, archive):
-        raise StationError(f"{sidecar} is not exactly '<sha256>  {archive}' and one LF for the archive's bytes")
+    if (directory / sidecar).read_bytes() != conn_server_sidecar(digest, archive):
+        raise ConnServerError(f"{sidecar} is not exactly '<sha256>  {archive}' and one LF for the archive's bytes")
     return directory / archive, directory / sidecar, digest
 
 
 def published_digest(asset):
     digest = asset.get("digest") or ""
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-        raise StationError(f"GitHub has no SHA-256 for the published asset {asset.get('name')}")
+        raise ConnServerError(f"GitHub has no SHA-256 for the published asset {asset.get('name')}")
     return digest.removeprefix("sha256:")
 
 
-def station_actions(rows, sha, digests, channel=MAIN):
+def conn_server_actions(rows, sha, digests, channel=MAIN):
     """What to write for this commit's two pairs, given the release's assets: [("delete", asset) |
     ("upload", name)], archive before sidecar. `digests` maps each name to its verified SHA-256.
 
@@ -935,12 +935,12 @@ def station_actions(rows, sha, digests, channel=MAIN):
     stay immutable: a mismatch refuses everything before any write. A member GitHub never finished
     (`starter`) is deleted and uploaded again; a missing one is uploaded. Complete matching pairs
     need nothing."""
-    names = [name for pair in station_pairs(sha) for name in pair]
+    names = [name for pair in conn_server_pairs(sha) for name in pair]
     existing = {}
     for asset in rows:
         if asset.get("name") in names:
             if asset["name"] in existing:
-                raise StationError(f"{asset['name']} is listed twice on {channel.tag}")
+                raise ConnServerError(f"{asset['name']} is listed twice on {channel.tag}")
             existing[asset["name"]] = asset
     actions = []
     for name in names:
@@ -949,12 +949,12 @@ def station_actions(rows, sha, digests, channel=MAIN):
             actions.append(("upload", name))
         elif old.get("state") == "uploaded":
             if published_digest(old) != digests[name]:
-                raise StationError(f"{name} is already published with other bytes; verified bytes are immutable, "
+                raise ConnServerError(f"{name} is already published with other bytes; verified bytes are immutable, "
                                    "so nothing was changed. Investigate the non-reproducible rebuild.")
         elif old.get("state") == "starter":
             actions += [("delete", old), ("upload", name)]
         else:
-            raise StationError(f"{name} is in state {old.get('state')!r} on {channel.tag}")
+            raise ConnServerError(f"{name} is in state {old.get('state')!r} on {channel.tag}")
     return actions
 
 
@@ -970,78 +970,78 @@ def upload_url(release_id, name, label):
     release = api(f"releases/{release_id}")
     base = text(release, "upload_url").split("{", 1)[0]
     if not base.startswith("https://uploads.github.com/"):
-        raise StationError("GitHub gave no upload URL for the release")
+        raise ConnServerError("GitHub gave no upload URL for the release")
     return f"{base}?{urlencode({'name': name, 'label': label})}"
 
 
-def station_lock_payload(holder):
+def conn_server_lock_payload(holder):
     if not isinstance(holder, str) or not HOLDER.fullmatch(holder):
-        raise StationError("invalid Station lock holder")
+        raise ConnServerError("invalid Conn Server lock holder")
     return f"{holder}\n".encode("ascii")
 
 
-def station_locks(rows):
+def conn_server_locks(rows):
     """Validate all locks before recovering or releasing either spelling."""
-    locks = [a for a in rows if a.get("name") in STATION_LOCK_NAMES]
+    locks = [a for a in rows if a.get("name") in CONN_SERVER_LOCK_NAMES]
     if len({lock["name"] for lock in locks}) != len(locks):
-        raise StationError("ambiguous Station publication locks")
-    checked = [(lock, station_lock_timestamp(lock)) for lock in locks]
+        raise ConnServerError("ambiguous Conn Server publication locks")
+    checked = [(lock, conn_server_lock_timestamp(lock)) for lock in locks]
     if len({lock["id"] for lock in locks}) != len(locks):
-        raise StationError("ambiguous Station publication lock IDs")
+        raise ConnServerError("ambiguous Conn Server publication lock IDs")
     return checked
 
 
-def station_lock_timestamp(lock):
+def conn_server_lock_timestamp(lock):
     # GitHub's digest binds the exact uploaded bytes to the label. An unfinished
     # starter cannot establish ownership, even if its label matches this job.
-    payload = station_lock_payload(lock.get("label"))
+    payload = conn_server_lock_payload(lock.get("label"))
     if (lock.get("state") != "uploaded" or type(lock.get("id")) is not int or lock["id"] <= 0
             or ("size" in lock and lock["size"] != len(payload))
             or lock.get("digest") != "sha256:" + hashlib.sha256(payload).hexdigest()):
-        raise StationError("invalid Station publication lock")
+        raise ConnServerError("invalid Conn Server publication lock")
     stamp = asset_created_at(lock)
     if stamp is None:
-        raise StationError("invalid Station lock timestamp")
+        raise ConnServerError("invalid Conn Server lock timestamp")
     return stamp
 
 
-def owns_station_lock(lock, holder, asset_id=None):
-    return (lock["name"] == STATION_LOCK and lock["label"] == holder
+def owns_conn_server_lock(lock, holder, asset_id=None):
+    return (lock["name"] == CONN_SERVER_LOCK and lock["label"] == holder
             and (asset_id is None or lock["id"] == asset_id))
 
 
-def station_lock(rows):
+def conn_server_lock(rows):
     """Only a single validated lock can authorize a mutation."""
-    locks = station_locks(rows)
+    locks = conn_server_locks(rows)
     if len(locks) > 1:
-        raise StationError("ambiguous Station publication locks")
+        raise ConnServerError("ambiguous Conn Server publication locks")
     return locks[0] if locks else None
 
 
-def station_locked_assets(release_id, holder, asset_id=None):
+def conn_server_locked_assets(release_id, holder, asset_id=None):
     rows = assets(release_id)
-    current = station_lock(rows)
-    if current is None or not owns_station_lock(current[0], holder, asset_id):
-        raise StationError("Station publication lock lost")
+    current = conn_server_lock(rows)
+    if current is None or not owns_conn_server_lock(current[0], holder, asset_id):
+        raise ConnServerError("Conn Server publication lock lost")
     return rows
 
 
-def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sleep=None, now=None):
-    """Acquire the Station mutation lock and return its verified GitHub asset ID."""
+def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sleep=None, now=None):
+    """Acquire the Conn Server mutation lock and return its verified GitHub asset ID."""
     sleep, now = sleep or time.sleep, now or time.time
-    body = station_lock_payload(holder)
+    body = conn_server_lock_payload(holder)
     deadline = now() + wait
     while True:
-        locks = station_locks(assets(release_id))
+        locks = conn_server_locks(assets(release_id))
         if not locks:
             try:
                 with tempfile.TemporaryDirectory() as tmp:
-                    payload = Path(tmp) / STATION_LOCK
+                    payload = Path(tmp) / CONN_SERVER_LOCK
                     payload.write_bytes(body)
                     # uploads.github.com rejects chunked stdin (--input -) with HTTP 400 Bad Content-Length;
                     # passing a real file path makes `gh api` send an exact Content-Length header.
                     response = gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
-                                  upload_url(release_id, STATION_LOCK, holder), "--input", str(payload))
+                                  upload_url(release_id, CONN_SERVER_LOCK, holder), "--input", str(payload))
             except subprocess.CalledProcessError as error:
                 if "(HTTP 422)" not in error.stderr:
                     raise
@@ -1051,9 +1051,9 @@ def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sl
             uploaded = json.loads(response)
             asset_id = field(uploaded, "id")
             if type(asset_id) is not int or asset_id <= 0:
-                raise StationError("invalid Station lock upload ID")
+                raise ConnServerError("invalid Conn Server lock upload ID")
             try:
-                station_locked_assets(release_id, holder, asset_id)
+                conn_server_locked_assets(release_id, holder, asset_id)
             except BaseException:
                 gh_delete_asset(repo, uploaded)
                 raise
@@ -1065,19 +1065,19 @@ def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sl
             gh_delete_asset(repo, stale)
             continue
         if len(locks) > 1:
-            raise StationError("ambiguous Station publication locks")
+            raise ConnServerError("ambiguous Conn Server publication locks")
         lock, _ = locks[0]
-        if owns_station_lock(lock, holder):
+        if owns_conn_server_lock(lock, holder):
             gh_delete_asset(repo, lock)
             continue
         if now() >= deadline:
-            raise StationError(f"another Station publication ({lock.get('label')}) held the lock for {wait} seconds")
+            raise ConnServerError(f"another Conn Server publication ({lock.get('label')}) held the lock for {wait} seconds")
         sleep(LOCK_POLL_SECONDS)
 
 
-def release_station_lock(repo, release_id, holder, asset_id=None):
-    for lock, _ in station_locks(assets(release_id)):
-        if owns_station_lock(lock, holder, asset_id):
+def release_conn_server_lock(repo, release_id, holder, asset_id=None):
+    for lock, _ in conn_server_locks(assets(release_id)):
+        if owns_conn_server_lock(lock, holder, asset_id):
             gh_delete_asset(repo, lock)
 
 
@@ -1086,49 +1086,49 @@ def lock_holder(job, environ=None):
     return f"{environ.get('GITHUB_RUN_ID', '')}-{environ.get('GITHUB_RUN_ATTEMPT', '')}-{job}"
 
 
-def station_publish(directory, sha, *, expected=None, environ=None, channel=MAIN):
+def conn_server_publish(directory, sha, *, expected=None, environ=None, channel=MAIN):
     """Upload this commit's verified Conn Server bytes to the channel's release (builds-main by
     default) under both names, in one locked pass; return the accepted SHA-256."""
     # Reviewed opt-in before any write (publishing.py): refuses while the channel's switch is off.
     require_channel(channel)
-    station_trusted_run(sha, environ)
-    archive, sidecar, digest = station_files(directory, sha)
+    conn_server_trusted_run(sha, environ)
+    archive, sidecar, digest = conn_server_files(directory, sha)
     if expected is not None and expected != digest:
-        raise StationError(f"{archive.name}: the staged archive is not the one the build verified "
+        raise ConnServerError(f"{archive.name}: the staged archive is not the one the build verified "
                            f"({digest} against {expected})")
     repo = os.environ["GITHUB_REPOSITORY"]
     with tempfile.TemporaryDirectory() as staging:
         files = {}
-        for archive_name, sidecar_name in station_pairs(sha):
+        for archive_name, sidecar_name in conn_server_pairs(sha):
             # The verified archive itself under each name, never a second build.
             files[archive_name] = Path(staging) / archive_name
             shutil.copyfile(archive, files[archive_name])
             files[sidecar_name] = Path(staging) / sidecar_name
-            files[sidecar_name].write_bytes(station_sidecar(digest, archive_name))
+            files[sidecar_name].write_bytes(conn_server_sidecar(digest, archive_name))
         digests = {name: file_sha256(path) for name, path in files.items()}
-        if any(digests[name] != digest for name, _ in station_pairs(sha)):
-            raise StationError(f"{archive.name}: the staged archive changed while it was copied")
+        if any(digests[name] != digest for name, _ in conn_server_pairs(sha)):
+            raise ConnServerError(f"{archive.name}: the staged archive changed while it was copied")
         release_id = rolling_release(repo, sha, channel=channel)
         holder = lock_holder("publish", environ)
-        lock_id = acquire_station_lock(repo, release_id, holder)
+        lock_id = acquire_conn_server_lock(repo, release_id, holder)
         try:
-            rows = station_locked_assets(release_id, holder, lock_id)
-            for action, target in station_actions(rows, sha, digests, channel):
+            rows = conn_server_locked_assets(release_id, holder, lock_id)
+            for action, target in conn_server_actions(rows, sha, digests, channel):
                 if action == "delete":
                     gh_delete_asset(repo, target)
                 else:
                     gh("release", "upload", channel.tag, "--repo", repo, str(files[target]))
             # Read back: every member uploaded with exactly the verified digests.
-            if station_actions(station_locked_assets(release_id, holder, lock_id), sha, digests, channel):
-                raise StationError(f"{archive.name}: a pair is still incomplete on {channel.tag} after the upload")
+            if conn_server_actions(conn_server_locked_assets(release_id, holder, lock_id), sha, digests, channel):
+                raise ConnServerError(f"{archive.name}: a pair is still incomplete on {channel.tag} after the upload")
         finally:
-            release_station_lock(repo, release_id, holder, lock_id)
+            release_conn_server_lock(repo, release_id, holder, lock_id)
     return digest
 
 
-def station_prunable(rows, history, protected, *, now=None):
+def conn_server_prunable(rows, history, protected, *, now=None):
     """The Conn Server pairs of the commits outside every name's window, sidecar first, plus stale
-    orphaned `starter` Station assets for unprotected commits.
+    orphaned `starter` Conn Server assets for unprotected commits.
 
     `history` is main's first-parent history, newest first. Each name's window is its own newest
     KEEP_BUILDS complete pairs by that history, so an upload interrupted between the names never
@@ -1140,7 +1140,7 @@ def station_prunable(rows, history, protected, *, now=None):
     published = defaultdict(dict)
     stale_starters = []
     for asset in rows:
-        match = STATION_ASSET.fullmatch(text(asset, "name"))
+        match = CONN_SERVER_ASSET.fullmatch(text(asset, "name"))
         if not match:
             continue
         if asset.get("state") == "uploaded":
@@ -1148,12 +1148,12 @@ def station_prunable(rows, history, protected, *, now=None):
         elif match["commit"] not in protected and stale_starter(asset, now):
             stale_starters.append(asset)
     rank = {commit: index for index, commit in enumerate(history)}
-    complete = {commit: [pair for pair in station_pairs(commit) if all(name in found for name in pair)]
+    complete = {commit: [pair for pair in conn_server_pairs(commit) if all(name in found for name in pair)]
                 for commit, found in published.items() if commit in rank}
     ranked = sorted(complete, key=rank.get)
     kept = set(protected)
-    for product in STATION_PRODUCTS:
-        kept.update([commit for commit in ranked if station_names(commit, product) in complete[commit]][:KEEP_BUILDS])
+    for product in CONN_SERVER_PRODUCTS:
+        kept.update([commit for commit in ranked if conn_server_names(commit, product) in complete[commit]][:KEEP_BUILDS])
     for commit in ranked:
         if commit not in kept:
             for archive, sidecar in complete[commit]:
@@ -1166,28 +1166,28 @@ def first_parent_history(sha):
     out = subprocess.run(["git", "rev-list", "--first-parent", sha], check=True, text=True,
                          capture_output=True).stdout.split()
     if not out or out[0] != sha:
-        raise StationError(f"no first-parent history for {sha}; fetch the whole history first")
+        raise ConnServerError(f"no first-parent history for {sha}; fetch the whole history first")
     return out
 
 
-def station_prune(sha, *, environ=None, channel=MAIN):
+def conn_server_prune(sha, *, environ=None, channel=MAIN):
     """Retention after the verified download: keep KEEP_BUILDS complete pairs under each name on
     the channel's own release."""
     require_channel(channel)
-    station_trusted_run(sha, environ)
+    conn_server_trusted_run(sha, environ)
     history = first_parent_history(sha)
     repo = os.environ["GITHUB_REPOSITORY"]
     release_id = rolling_release(repo, sha, channel=channel)
     holder = lock_holder("prune", environ)
-    lock_id = acquire_station_lock(repo, release_id, holder)
+    lock_id = acquire_conn_server_lock(repo, release_id, holder)
     removed = []
     try:
-        for pair in station_prunable(station_locked_assets(release_id, holder, lock_id), history, {sha}):
+        for pair in conn_server_prunable(conn_server_locked_assets(release_id, holder, lock_id), history, {sha}):
             for asset in pair:  # sidecar first, so the pair stops looking deployable
                 gh_delete_asset(repo, asset)
                 removed.append(asset["name"])
     finally:
-        release_station_lock(repo, release_id, holder, lock_id)
+        release_conn_server_lock(repo, release_id, holder, lock_id)
     return removed
 
 
@@ -1205,33 +1205,33 @@ def main():
     delivery.add_argument("directory", type=Path)
     delivery.add_argument("sha")
     delivery.add_argument("packages", type=json.loads)
-    station = commands.add_parser("station-publish")
+    station = commands.add_parser("conn-server-publish")
     station.add_argument("directory", type=Path)
     station.add_argument("sha")
     station.add_argument("--sha256")
-    retention = commands.add_parser("station-prune")
+    retention = commands.add_parser("conn-server-prune")
     retention.add_argument("sha")
     for writer in (delivery, station, retention):
         # Off by default: production keeps builds-main. A rehearsal writes only builds-rehearsal,
         # behind its own builds-rehearsal switch.
         writer.add_argument("--rehearsal", action="store_true")
-    guard = commands.add_parser("station-checks")
+    guard = commands.add_parser("conn-server-checks")
     guard.add_argument("sha")
     args = parser.parse_args()
-    if args.command.startswith("station-"):
+    if args.command.startswith("conn-server-"):
         try:
-            if args.command == "station-checks":
-                found = station_protected_checks(args.sha)
+            if args.command == "conn-server-checks":
+                found = conn_server_protected_checks(args.sha)
                 print(f"main_run={found['main']['run_id']}")
                 print(f"main_attempt={found['main']['run_attempt']}")
-            elif args.command == "station-publish":
-                digest = station_publish(args.directory.resolve(), args.sha, expected=args.sha256,
+            elif args.command == "conn-server-publish":
+                digest = conn_server_publish(args.directory.resolve(), args.sha, expected=args.sha256,
                                          channel=channel_for(args.rehearsal))
                 print(f"sha256={digest}")
             else:
-                for name in station_prune(args.sha, channel=channel_for(args.rehearsal)):
+                for name in conn_server_prune(args.sha, channel=channel_for(args.rehearsal)):
                     print(f"pruned {name}", file=sys.stderr)
-        except (publishing.PublishingError, StationError, Malformed, ValueError) as error:
+        except (publishing.PublishingError, ConnServerError, Malformed, ValueError) as error:
             print(f"::error::{error}", file=sys.stderr)
             sys.exit(1)
         except subprocess.CalledProcessError as error:

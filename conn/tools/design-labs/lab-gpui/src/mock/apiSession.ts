@@ -67,7 +67,7 @@ class ApiSession {
         durationMs: response.durationMs,
         data: response.toolbar,
       };
-      // T3 keeps the latest 200 captures and selects each newly captured request.
+      // Upstream keeps the latest 200 captures and selects each newly captured request.
       this.update({
         results,
         history: [...this.state.history.slice(-199), capture],

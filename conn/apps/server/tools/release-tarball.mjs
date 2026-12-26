@@ -128,7 +128,7 @@ for (const file of SDK_HOST_FILES) {
 }
 
 // The lockfile only, production dependencies only, no install script; the SDK host's .npmrc
-// leaves out the SDK's optional platform packages (each bundles a claude binary), as T3 does.
+// leaves out the SDK's optional platform packages (each bundles a claude binary), as upstream does.
 const npmEnv = {
   ...sealedNodeEnv(NodePath.join(work, "npm")),
   npm_config_cache: NodePath.join(work, "npm-cache"),

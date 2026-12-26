@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""The names the Gateway API gate scripts expect, and the one file that defines each.
+"""The names the Hub API gate scripts expect, and the one file that defines each.
 
     python3 -I tools/ci-plan/gate_names.py check    # every name defined once, in surfaces.GATE_TEST_FILES
     python3 -I tools/ci-plan/gate_names.py files    # the files that define them, as found now
 
 `contracts/check-hub-api.sh` and `contracts/check-hub-negative.sh` run tests by name (Orbit's
-Gateway and Gateway core, the shared operations crate, conn-hub-api, conn-orbit and the iPhone
-app's Gateway mock) and edit source anchors in temp copies. A name that is renamed or removed makes
+Hub and Hub core, the shared operations crate, conn-hub-api, conn-orbit and the iPhone
+app's Hub mock) and edit source anchors in temp copies. A name that is renamed or removed makes
 the script fail, but only where it runs. This check is the cheap guard: it reads the scripts' own
 names, resolves each to the file that defines it, and fails when one is defined nowhere (or twice),
-so a rename fails CI on the file change alone, without a Gateway build.
+so a rename fails CI on the file change alone, without a Hub build.
 
 surfaces.GATE_TEST_FILES is committed, not derived from the tree being checked: the selector reads
 it, so a change to a file that defines a name selects this check even after the name is gone from
@@ -28,7 +28,7 @@ import surfaces  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ("contracts/check-hub-api.sh", "contracts/check-hub-negative.sh")
-GATEWAY_API = "conn/apps/server/crates/conn-hub-api"
+HUB_API = "conn/apps/server/crates/conn-hub-api"
 # The crates whose tests the scripts run by name. A name resolves in exactly one of them. The selector
 # reads the same list, so a `.rs` change below their src/ or tests/ runs this check.
 CRATES = surfaces.GATE_CRATES
@@ -78,7 +78,7 @@ def expected(root: Path) -> dict:
         for match in EDIT.finditer(text.replace("\\\n", " ")):
             target = match[1].split("/", 1)[1] if match[1].startswith("$") else match[1]
             if not target.startswith(("conn/", "contracts/", "crates/", "docs/")):
-                target = f"{GATEWAY_API}/{target}"  # copy() returns the copied crate's folder
+                target = f"{HUB_API}/{target}"  # copy() returns the copied crate's folder
             anchors.append((target, ansi_c(match[2])))
         # The iPhone mock's comparison test: `<x>_test=<file under conn/>` and `<x>_name='<title>'`.
         for key, file in re.findall(r"^(\w+)_test=(\S+\.mjs)$", text, re.M):

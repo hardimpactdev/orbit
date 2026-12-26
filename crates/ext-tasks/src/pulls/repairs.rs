@@ -37,7 +37,7 @@ const AGGREGATES: [&str; 11] = [
     "checks-verdict",
     "Plan",
     "Conn checks",
-    "Conn GPUI checks",
+    "Conn for Mac checks",
     "Conn iOS checks",
     "Conn Server checks",
     "Require protected checks",
@@ -247,7 +247,7 @@ pub(super) async fn hold(
     let groups = Groups;
     let mut repairs = Vec::with_capacity(checks.len());
     let mut exhausted = false;
-    // One transaction on the Gateway's one connection: concurrent pull requests never open a second repair.
+    // One transaction on the Hub's one connection: concurrent pull requests never open a second repair.
     host.commit_project_operation(
         OPEN,
         project,
@@ -494,7 +494,7 @@ pub(super) async fn finish(host: &dyn Host, project: i64) -> HostResult<bool> {
     Ok(finished)
 }
 
-/// Ends repairs whose task finished while the Gateway was down or Tasks was off.
+/// Ends repairs whose task finished while the Hub was down or Tasks was off.
 pub(super) async fn reconcile() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await
@@ -570,7 +570,7 @@ mod tests {
             "Require protected checks",
             "Main deploy ready",
             "Conn panels, API, contracts and docs / Conn checks",
-            "Conn core and GPUI / Conn GPUI checks",
+            "Conn core and GPUI / Conn for Mac checks",
             "Conn iOS / Conn iOS checks",
             "Conn Server checks / Conn Server checks",
         ] {
@@ -581,7 +581,7 @@ mod tests {
             "Format and planner tests",
             "Conn checks of the panels",
             "Conn panels, API, contracts and docs / Panels",
-            "Conn panels, API, contracts and docs / Gateway API contract and decode-check",
+            "Conn panels, API, contracts and docs / Hub API contract and decode-check",
             "Conn iOS / iOS core and Swift (macos-arm64)",
             "Conn Server checks / lint",
             "Conn checks / lint",

@@ -39,7 +39,7 @@ sequenceDiagram
   %%> - a web-serving Project names its PHP version, and the runtime folder holds that build
   %%> - deviation: no nested-fleet branch; no slice 2 Project is a nested-fleet Project
   %%> Result:
-  %%> - the default is reserved with its runtime record and Route; no T3/Conn port
+  %%> - the default is reserved with its runtime record and Route; no upstream/Conn port
   %%> - `.env` is rendered from the Project's env template
   %%> - deviation: the GitHub App read token goes into the fetch order, not a vault; the agent keeps it in memory only
   %%> - a retried create records the Project's current development Processes in this transaction

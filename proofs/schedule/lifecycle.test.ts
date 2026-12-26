@@ -181,15 +181,15 @@ test(
         expect((await add({ ...wanted, start: true })).result.schedule_id).toBe(id);
         refuse([[409, "schedule.retry_conflict", "POST", path, { ...place.target, ...wanted, calendar: "hourly" }]], () => show(id).calendar);
 
-        // While the Gateway does not answer, runs wait on the machine. They go once it has them.
+        // While the Hub does not answer, runs wait on the machine. They go once it has them.
         const queue = () => exec(w, node, ["bash", "-c", "ls /var/lib/orbit/agent/schedule-runs 2>/dev/null | wc -l"]);
         const hub = exec(w, "gateway", ["systemctl", "show", "orbit-hub", "-p", "MainPID", "--value"]);
         const before = show(id).last_run_at;
         const ran = ticks().length;
         script(w, "gateway", `kill -STOP ${hub}`);
         try {
-          await until("runs without a Gateway", 20, () => ticks().length >= ran + 2);
-          await until("a run kept for the Gateway", 20, () => queue() !== "0");
+          await until("runs without a Hub", 20, () => ticks().length >= ran + 2);
+          await until("a run kept for the Hub", 20, () => queue() !== "0");
         } finally {
           script(w, "gateway", `kill -CONT ${hub}`);
         }

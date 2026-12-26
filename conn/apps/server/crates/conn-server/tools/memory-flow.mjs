@@ -5,7 +5,7 @@
 // Usage: node memory-flow.mjs <server-binary> [turns] [threads] [idle-seconds]
 // Append --recorded with 10 turns and 10 threads for the production-binary benchmark
 // (tools/bench/). It pairs with the startup code and uses the recorded Codex app-server fixture.
-// MEM_T3_PIDS=<pid,pid,...> also samples those T3 servers at the same moments (read with
+// MEM_UPSTREAM_PIDS=<pid,pid,...> also samples those upstream servers at the same moments (read with
 // `sudo -n cat`, as their smaps are not ours). The server binds 127.0.0.1 on a free port and
 // keeps its state in a temp folder (--state-dir), never ~/.conn. Needs no monorepo.
 import * as NodeChildProcess from "node:child_process";
@@ -32,7 +32,7 @@ if (!NodeFS.existsSync(binary))
 const turns = Number(process.argv[3] ?? 20);
 const threadCount = Number(process.argv[4] ?? 3);
 const idleSeconds = Number(process.argv[5] ?? 120);
-const t3Pids = (process.env.MEM_T3_PIDS ?? "").split(",").filter(Boolean).map(Number);
+const upstreamPids = (process.env.MEM_UPSTREAM_PIDS ?? "").split(",").filter(Boolean).map(Number);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const port = await new Promise((resolve) => {
@@ -90,16 +90,16 @@ const sudoRead = (pid) => {
 const samples = [];
 const sample = (label, pid) => {
   const own = rollup(NodeFS.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8"));
-  const t3 = t3Pids.map((p) => rollup(sudoRead(p)).Pss_Anon).filter((v) => v !== undefined);
+  const t3 = upstreamPids.map((p) => rollup(sudoRead(p)).Pss_Anon).filter((v) => v !== undefined);
   samples.push({ label, ...own, t3 });
-  const t3Text =
+  const upstreamText =
     t3.length === 0
       ? ""
-      : `; T3 Pss_Anon ${t3.map((v) => v.toFixed(0)).join(", ")} MiB (mean ${(
+      : `; upstream Pss_Anon ${t3.map((v) => v.toFixed(0)).join(", ")} MiB (mean ${(
           t3.reduce((a, b) => a + b, 0) / t3.length
         ).toFixed(0)})`;
   console.log(
-    `${label}: ${KEYS.map((k) => `${k} ${own[k]?.toFixed(1)}`).join(", ")} MiB${t3Text}`,
+    `${label}: ${KEYS.map((k) => `${k} ${own[k]?.toFixed(1)}`).join(", ")} MiB${upstreamText}`,
   );
 };
 

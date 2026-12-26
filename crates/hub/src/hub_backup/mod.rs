@@ -1,4 +1,4 @@
-//! The serving Gateway's hourly encrypted Hub backup: a `VACUUM INTO` copy of the live WAL
+//! The serving Hub's hourly encrypted Hub backup: a `VACUUM INTO` copy of the live WAL
 //! database, refused unless `PRAGMA integrity_check` says `ok`, then encrypted and promoted to
 //! Hub's private S3 storage by [`orbit_hub_core::hub_backup::publish`].
 //!
@@ -56,7 +56,7 @@ pub(crate) struct Status {
     pub(crate) last_error_sanitized: Option<String>,
 }
 
-/// Runs a backup every hour for as long as the Gateway serves.
+/// Runs a backup every hour for as long as the Hub serves.
 pub(crate) async fn schedule() {
     match read_status().await {
         Ok(Some(status)) => tracing::info!(
@@ -168,7 +168,7 @@ async fn run_once() -> Result<Outcome, BackupError> {
     run_with(&store, &key, &work_parent(), &secrets).await
 }
 
-/// The Gateway database directory: the snapshot stays on its filesystem, never on a tmpfs.
+/// The Hub database directory: the snapshot stays on its filesystem, never on a tmpfs.
 fn work_parent() -> PathBuf {
     let database = PathBuf::from(std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()));
     database
@@ -266,8 +266,8 @@ async fn checked_snapshot(work_parent: &Path) -> Result<Zeroizing<Vec<u8>>, Back
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(work_parent)
         .map_err(|err| snapshot_err(&err))?;
-    let copy = stage.path().join(crate::gateway_release::backup::DATABASE);
-    crate::gateway_release::backup::vacuum(&copy)
+    let copy = stage.path().join(crate::hub_release::backup::DATABASE);
+    crate::hub_release::backup::vacuum(&copy)
         .await
         .map_err(|err| snapshot_err(&err))?;
     check_integrity(&copy).await?;

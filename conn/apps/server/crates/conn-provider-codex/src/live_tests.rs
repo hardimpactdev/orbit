@@ -530,7 +530,7 @@ fn assert_no_late_turn(events: &[Value]) {
     }
 }
 
-/// Stop before `turn/start` went out: as T3's interrupted `startTurn`, ours stops at the
+/// Stop before `turn/start` went out: as upstream's interrupted `startTurn`, ours stops at the
 /// request it waits on and sends nothing more. The session stays usable. No CLI, no model.
 #[tokio::test(flavor = "current_thread")]
 async fn an_abandoned_start_before_turn_start_sends_nothing_more() {
@@ -559,7 +559,7 @@ async fn an_abandoned_start_before_turn_start_sends_nothing_more() {
 }
 
 /// Stop while `turn/start` waits for its answer, and the answer comes later: the turn it
-/// names gets `turn/interrupt`, and nothing of it becomes an event (Nick, 2026-11-15; T3
+/// names gets `turn/interrupt`, and nothing of it becomes an event (Nick, 2026-11-15; upstream
 /// leaves the turn running).
 #[tokio::test(flavor = "current_thread")]
 async fn a_late_answer_to_an_abandoned_start_interrupts_its_turn() {
@@ -600,7 +600,7 @@ async fn a_late_answer_to_an_abandoned_start_interrupts_its_turn() {
 }
 
 /// Only `turn/started` comes for the abandoned start: that turn gets `turn/interrupt`, and it
-/// is neither a new run nor a subagent turn (T3 takes it for one, `rememberSubagentTurnStarted`).
+/// is neither a new run nor a subagent turn (upstream takes it for one, `rememberSubagentTurnStarted`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_turn_started_for_an_abandoned_start_is_interrupted() {
     let Some(mut fake) = Fake::open(

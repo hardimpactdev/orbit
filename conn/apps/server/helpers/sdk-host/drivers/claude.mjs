@@ -1,9 +1,9 @@
-// The Claude driver of the SDK host: Anthropic's official Claude Agent SDK, used as the T3 server
+// The Claude driver of the SDK host: Anthropic's official Claude Agent SDK, used as the upstream server
 // uses it. The host imports this module the first time a `claude` message arrives.
 //
 // The Rust side sends the whole `query()` option object. This module adds only what JSON cannot
 // carry: the prompt stream, the callbacks (canUseTool, onElicitation, onUserDialog, hooks) and
-// the process spawn, which copies the T3 server's (`spawnClaudeProcessGroup` and the descendant
+// the process spawn, which copies the upstream server's (`spawnClaudeProcessGroup` and the descendant
 // tracker in `ClaudeAdapterV2.ts`).
 
 import {
@@ -17,11 +17,11 @@ import { execFile, spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 
-/** Prompts waiting for the CLI to take them, per query. T3's queue is unbounded. */
+/** Prompts waiting for the CLI to take them, per query. Upstream's queue is unbounded. */
 const MAX_QUEUED_PROMPTS = 64;
-/** T3's `CLAUDE_STDERR_TAIL_LENGTH`: what a CLI that fails before its first message said. */
+/** upstream's `CLAUDE_STDERR_TAIL_LENGTH`: what a CLI that fails before its first message said. */
 const STDERR_TAIL_LENGTH = 2048;
-/** T3's `CLAUDE_DESCENDANT_POLL`. */
+/** upstream's `CLAUDE_DESCENDANT_POLL`. */
 const DESCENDANT_POLL_MS = 1000;
 /** Delay before probing `/proc/<pid>/cgroup` after `systemd-run --user --scope` enters its scope. */
 const CGROUP_PROBE_DELAY_MS = 150;
@@ -132,11 +132,11 @@ export async function killCgroupStragglers(
   return killed;
 }
 
-// T3's CLAUDE_GROUP_WATCH_SCRIPT: the CLI runs as `t3-claude` under /bin/sh; a watcher stops the
+// Upstream's CLAUDE_GROUP_WATCH_SCRIPT: the CLI runs as `t3-claude` under /bin/sh; a watcher stops the
 // CLI's process group when fd 3 (a pipe only this process holds) closes, also when we crash.
-// fd 4 gates the launch: T3 first records the process so a restarted server can reap it. This
+// fd 4 gates the launch: upstream first records the process so a restarted server can reap it. This
 // host has no such record (nothing reaps after a restart), so it opens the gate at once. The
-// shell enters the cwd itself (`cd -P`), as T3 does, so a mount that hangs chdir hangs only it.
+// shell enters the cwd itself (`cd -P`), as upstream does, so a mount that hangs chdir hangs only it.
 const GROUP_WATCH_SCRIPT = [
   "read -r _ <&4 || exit 1",
   "exec 4<&-",
@@ -148,7 +148,7 @@ const GROUP_WATCH_SCRIPT = [
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref());
 
-// ---- process spawn (T3's spawnClaudeProcessGroup and trackDescendants) ----
+// ---- process spawn (upstream's spawnClaudeProcessGroup and trackDescendants) ----
 
 function signalGroup(pid, signal) {
   if (pid > 0) process.kill(-pid, signal);
@@ -367,7 +367,7 @@ function makeSpawner(state, describeError) {
 
 // ---- the driver ----
 
-/** Query methods the Rust side may call, as the T3 adapter calls them. */
+/** Query methods the Rust side may call, as the upstream adapter calls them. */
 const QUERY_METHODS = new Set([
   "interrupt",
   "setModel",
@@ -383,7 +383,7 @@ const QUERY_METHODS = new Set([
 ]);
 
 /**
- * T3's `renameSession`: the `rename_session` control request through the Query's own `request`
+ * upstream's `renameSession`: the `rename_session` control request through the Query's own `request`
  * (`sendClaudeControlRequest`), so `claude --resume` shows the thread's title.
  */
 async function renameSession(q, title) {
@@ -396,7 +396,7 @@ async function renameSession(q, title) {
   return reply !== null && typeof reply === "object" ? (reply.response ?? null) : null;
 }
 
-/** T3's `DEFAULT_TIMEOUT_MS`: the deadline of the probe's optional usage and settings reads. */
+/** upstream's `DEFAULT_TIMEOUT_MS`: the deadline of the probe's optional usage and settings reads. */
 const PROBE_READ_TIMEOUT_MS = 4_000;
 /** The account fields the probe reports (`ClaudeCapabilitiesProbe`); never a token. */
 const PROBE_ACCOUNT_FIELDS = ["email", "subscriptionType", "tokenSource", "apiKeySource", "apiProvider"];
@@ -417,7 +417,7 @@ const withTimeout = (ms, promise) =>
     );
   });
 
-/** T3's `spawnClaudeProbeThroughEnv` (Linux, when `env -C` works): `env` enters the cwd. */
+/** upstream's `spawnClaudeProbeThroughEnv` (Linux, when `env -C` works): `env` enters the cwd. */
 function spawnProbeThroughEnv({ command, args, cwd, env, signal }) {
   const usable = command !== "" && command !== "-" && !command.includes("=");
   const launch = usable
@@ -432,9 +432,9 @@ function spawnProbeThroughEnv({ command, args, cwd, env, signal }) {
 }
 
 /**
- * T3's `probeClaudeCapabilities`: a query whose prompt never yields, so the CLI initializes
- * and no request reaches the API. `options` is T3's `buildClaudeCapabilitiesProbeQueryOptions`
- * as JSON; `unsetEnv` names variables T3 sets to undefined. Returns the account status fields,
+ * upstream's `probeClaudeCapabilities`: a query whose prompt never yields, so the CLI initializes
+ * and no request reaches the API. `options` is upstream's `buildClaudeCapabilitiesProbeQueryOptions`
+ * as JSON; `unsetEnv` names variables upstream sets to undefined. Returns the account status fields,
  * the slash commands and models from initialization, and, with `includeStatus`, the usage
  * windows and each settings source's effort caps. The CLI is stopped before this returns
  * (after `graceMs` when gateway model discovery runs).
@@ -537,7 +537,7 @@ const FUNCTIONS = {
 export function createDriver(host) {
   const { describeError } = host;
   // The SDK reads CLAUDE_CONFIG_DIR from process.env. Calls with a configDir run one at a time,
-  // each with its own value, so callers with different homes do not mix (T3 uses a worker).
+  // each with its own value, so callers with different homes do not mix (upstream uses a worker).
   let functionChain = Promise.resolve();
 
   return {
@@ -589,9 +589,9 @@ export function createDriver(host) {
         session.request("elicitation", callbackOptions?.requestId, request, callbackOptions?.signal);
       options.onUserDialog = (request, callbackOptions) =>
         session.request("userDialog", callbackOptions?.requestId, request, callbackOptions?.signal);
-      // T3's `onStop` answers `{continue: false}` only while a Claude goal is active and a
+      // Upstream's `onStop` answers `{continue: false}` only while a Claude goal is active and a
       // delegated task will wake the thread. The Conn Server tracks no Claude goals, so it gives
-      // T3's answer for a thread without an active goal.
+      // Upstream's answer for a thread without an active goal.
       if (command.stopHook === true) {
         options.hooks = {
           Stop: [
@@ -621,7 +621,7 @@ export function createDriver(host) {
       (async () => {
         let error;
         try {
-          // Iterate Query itself (T3's claudeQueryMessages).
+          // Iterate Query itself (upstream's claudeQueryMessages).
           for await (const message of { [Symbol.asyncIterator]: () => q }) {
             state.answered = true;
             const fastDelta = extractFastDelta(message);
@@ -723,7 +723,7 @@ export function createDriver(host) {
     },
 
     /**
-     * The T3 server's teardown of a query whose open was interrupted (a Stop while it waits for
+     * The upstream server's teardown of a query whose open was interrupted (a Stop while it waits for
      * `initializationResult` or `setMcpServers`, `ClaudeAdapterV2` `openQuery`): the prompt
      * stream ends, the CLI's wrapper gets SIGKILL (its exit kills the CLI's group), up to 10 s
      * for it to exit, then the query is disposed. `end` follows as for any query.
@@ -755,7 +755,7 @@ export function createDriver(host) {
       // mutate the host SDK environment, and must not hold the session-file queue.
       if (name === "probeCapabilities") return fn(...args);
       const run = async () => {
-        // Without a configDir the SDK reads the host's own environment, as T3's in-process calls do.
+        // Without a configDir the SDK reads the host's own environment, as upstream's in-process calls do.
         if (typeof configDir !== "string") return (await fn(...args)) ?? null;
         const before = process.env.CLAUDE_CONFIG_DIR;
         process.env.CLAUDE_CONFIG_DIR = configDir;

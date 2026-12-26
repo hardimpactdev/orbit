@@ -9,9 +9,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// The answer to an agent call that arrives while Commander hands over to its update.
+/// The answer to an agent call that arrives while Conn hands over to its update.
 pub const DRAINING_MESSAGE: &str =
-    "Commander is switching to its update right now. Try again in a few seconds.";
+    "Conn is switching to its update right now. Try again in a few seconds.";
 
 struct Admission {
     calls: AtomicUsize,

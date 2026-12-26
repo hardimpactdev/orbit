@@ -1,27 +1,27 @@
 //! The root view's big, stable regions (the sidebar and the thread header) as cached views.
 //!
 //! GPUI re-renders a view and every ancestor when the view notifies. Every view sits under
-//! `ConnApp`, so a frame of the chat's shimmer used to rebuild the whole window: the sidebar's
+//! `ConnMacApp`, so a frame of the chat's shimmer used to rebuild the whole window: the sidebar's
 //! lists and rows, the header, the panels. A cached region keeps last frame's layout and paint
 //! and rebuilds only when its own entity is notified.
 //!
-//! A region renders through `ConnApp` (`app.update`), so its elements, listeners and state stay
+//! A region renders through `ConnMacApp` (`app.update`), so its elements, listeners and state stay
 //! where they were. It is notified:
-//! - when `ConnApp` notifies: a region observes it, as everything it draws is `ConnApp`'s state;
+//! - when `ConnMacApp` notifies: a region observes it, as everything it draws is `ConnMacApp`'s state;
 //! - when a view drawn inside it notifies (the search and rename inputs), as GPUI dirties every
 //!   ancestor view of a notified one;
 //! - by the window: focus, activation, resize and appearance changes refresh every view.
 //!
 //! What a region reads from another entity that notifies only itself would not reach it; the
 //! sidebar's one such input, the chat's model picker, is checked each frame in
-//! [`ConnApp::sync_sidebar_inputs`].
+//! [`ConnMacApp::sync_sidebar_inputs`].
 
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, IntoElement, Render, StyleRefinement,
     Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::turning::{TurningHost, TurningSlots};
 use conn_ui::overlay::Covers;
 
@@ -36,7 +36,7 @@ pub(crate) enum RegionKind {
 
 /// A cached slice of the root view; see the module docs.
 pub(crate) struct ShellRegion {
-    app: WeakEntity<ConnApp>,
+    app: WeakEntity<ConnMacApp>,
     kind: RegionKind,
     /// The overlays it draws, kept while its frame is reused (`conn_ui::overlay`).
     covers: Covers,
@@ -53,7 +53,7 @@ impl std::fmt::Debug for ShellRegion {
 
 impl ShellRegion {
     pub(crate) fn new(
-        app: &Entity<ConnApp>,
+        app: &Entity<ConnMacApp>,
         kind: RegionKind,
         covers: Covers,
         cx: &mut Context<'_, Self>,
@@ -98,7 +98,7 @@ pub(crate) struct ShellRegions {
 }
 
 impl ShellRegions {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, ConnApp>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, ConnMacApp>) -> Self {
         let app = cx.entity();
         let (sidebar_covers, header_covers) = (Covers::default(), Covers::default());
         let turning = cx.new(|cx| TurningHost::new(window, cx));
@@ -141,9 +141,9 @@ pub(crate) fn header_region(region: &Entity<ShellRegion>, height: f32) -> AnyEle
     region.clone().cached(style).into_any_element()
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Notifies the sidebar region on the next frame when an input it draws from, that does not
-    /// notify `ConnApp`, changed since it last drew: whether the rows wear their jump numbers,
+    /// notify `ConnMacApp`, changed since it last drew: whether the rows wear their jump numbers,
     /// which the chat's model picker turns off. Runs as the root renders, every frame.
     pub(super) fn sync_sidebar_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if !self.layout.sidebar_open
@@ -159,7 +159,7 @@ impl ConnApp {
 }
 
 #[cfg(all(target_os = "macos", feature = "badge-bench"))]
-impl ConnApp {
+impl ConnMacApp {
     /// Bench: selects a still thread with an empty, loaded timeline (no spinner on screen).
     pub(crate) fn select_bench_thread(&mut self, cx: &mut Context<'_, Self>) {
         let id = "thread-row-0".to_owned();

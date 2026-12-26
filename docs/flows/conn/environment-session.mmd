@@ -10,7 +10,7 @@ sequenceDiagram
   %% lane S icon=server pill=target tone=purple
   %% deviation: HTTP-only caller lane replaces CLI / MCP lane — Orbit has no CLI, and a session-bearing answer is never an MCP tool
   participant C as HTTP<br/>calling node
-  %% deviation: plain orbit-hub and Conn Server naming instead of Laravel API and T3 server — plain Orbit naming
+  %% deviation: plain orbit-hub and Conn Server naming instead of Laravel API and upstream server — plain Orbit naming
   participant GW as Hub<br/>orbit-hub
   %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp runs, vault copies, mktemp private directories, and curl on serve — whole-action JetStream orders (ADR 0271)
   participant B as NATS JetStream<br/>orders · receipts

@@ -88,7 +88,7 @@ pub(super) async fn sync(
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Destroy {
-    /// Remove the Gateway's Vault state even when Vaultwarden or the collection cannot be reached.
+    /// Remove the Hub's Vault state even when Vaultwarden or the collection cannot be reached.
     #[serde(default)]
     force: bool,
 }
@@ -135,7 +135,7 @@ pub(super) async fn destroy(
                     // A server or collection that is gone for good would otherwise keep the setup forever.
                     Err(error) if force => tracing::warn!(
                         code = error.code,
-                        "Vault teardown could not remove the Vaultwarden items; force removes the Gateway state and leaves them"
+                        "Vault teardown could not remove the Vaultwarden items; force removes the Hub state and leaves them"
                     ),
                     Err(error) => return Err(error),
                 }

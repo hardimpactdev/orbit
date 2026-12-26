@@ -5,9 +5,9 @@ use gpui_kit::Context;
 
 use crate::theme::apply_kit_theme;
 
-use super::{ConnApp, ThemeSource};
+use super::{ConnMacApp, ThemeSource};
 
-impl ConnApp {
+impl ConnMacApp {
     /// Dev loop: applies `CONN_GPUI_THEME_FILE` now and again whenever the file changes, so
     /// theme colors and the shell tokens derived from them can be tuned live, no rebuild.
     pub(super) fn watch_theme_file(path: std::path::PathBuf, cx: &mut Context<'_, Self>) {

@@ -15,7 +15,7 @@ pub(crate) const GUEST_CONN_PORT: u16 = 3773;
 /// A guest display that VMPal's `set --display <width>x<height>@<scale>` configures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DisplayPreset {
-    /// 1440x900 points at 2x (2880x1800 pixels): the Commander screen view's default, so the guest desktop and the
+    /// 1440x900 points at 2x (2880x1800 pixels): the Conn screen view's default, so the guest desktop and the
     /// streamed frames have the same logical size.
     Retina1440x900,
 }
@@ -37,7 +37,7 @@ pub(crate) enum VmpalCommand {
     /// `set <name> --network on --network-mode shared --forward <host_port>:3773 [--forward <remote_control>:3780]
     /// [--vsock-forward 5780:<vm_link>:to-mac] --clipboard off --drag-and-drop off [--display <preset>]`: NAT
     /// networking switched on, the Conn Server forward, the Remote Control forward when the Instance has its port, the
-    /// guest's state link into the host socket the Technician listens on ([`orbit_proto::vm_link`]), no clipboard or
+    /// guest's state link into the host socket the Orbit Agent listens on ([`orbit_proto::vm_link`]), no clipboard or
     /// drag-and-drop sharing with the host and, for a task VM, its display.
     Configure {
         name: String,

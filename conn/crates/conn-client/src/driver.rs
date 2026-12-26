@@ -794,10 +794,10 @@ fn is_auth_rejection(err: &WebSocketError) -> bool {
     matches!(err, WebSocketError::InvalidStatusCode(401 | 403))
 }
 
-/// The reason Station gives with close `1008` when it withdraws a live session's access.
+/// The reason Conn Server gives with close `1008` when it withdraws a live session's access.
 const ACCESS_REVOKED_REASON: &str = "access revoked";
 
-/// Whether `frame` is Station's `1008 access revoked` close. Any other `1008` (or another code
+/// Whether `frame` is Conn Server's `1008 access revoked` close. Any other `1008` (or another code
 /// with this reason) stays an ordinary disconnect.
 fn is_access_revoked_close(frame: &Frame) -> bool {
     frame.opcode() == OpCode::Close
@@ -2331,7 +2331,7 @@ where
         thread_id: thread_id.to_owned(),
         after_sequence,
         changes_after_sequence,
-        // T3 always asks for `synchronized`: it ends "Loading thread…" for threads whose
+        // Upstream always asks for `synchronized`: it ends "Loading thread…" for threads whose
         // snapshot has no rows, and marks the end of an `afterSequence` replay.
         request_completion_marker: Some(true),
         // Opt in to bounded snapshots (newest ~75 items / 10 turns) with on-demand `/history`

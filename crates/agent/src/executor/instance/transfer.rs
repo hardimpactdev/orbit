@@ -5,12 +5,12 @@
 //! Orbit moved a host checkout: Swamp packed it on the source, copied the archive to its own node and on to the
 //! destination over pinned SSH, bound to its SHA-256 and size, and unpacked it there; container Instances were refused.
 //! Orbit's Instances are containers, so the archive is the container's Incus export, and NATS carries it in place of
-//! Swamp: the source agent writes it into its own out-bucket (`bucket`, publish only), the Gateway checks it and copies
-//! it into the destination's in-bucket, and the destination agent reads it back through the Gateway's object relay,
+//! Swamp: the source agent writes it into its own out-bucket (`bucket`, publish only), the Hub checks it and copies
+//! it into the destination's in-bucket, and the destination agent reads it back through the Hub's object relay,
 //! checks the same SHA-256 and size, and imports it ([`orbit_proto::object`]). The bytes never enter an action's
 //! answer. The agent makes no bucket and reads none itself.
 //!
-//! The Gateway runs the flow: export on the source (the container stops; downtime starts), import on the destination,
+//! The Hub runs the flow: export on the source (the container stops; downtime starts), import on the destination,
 //! `instance.start` there (units with the destination's values), the Route moved to the destination, then
 //! `instance.destroy` on the source. A failure before the Route moved runs `instance.transfer_restore` on the source.
 //!
@@ -57,7 +57,7 @@ const MOVE_SECONDS: u64 = 3600;
 struct ExportParams {
     instance_id: u64,
     transfer: String,
-    /// This node's out-bucket, which the Gateway made.
+    /// This node's out-bucket, which the Hub made.
     bucket: String,
     /// A production export of a split Instance's web release, with its workspace volume.
     #[serde(default)]
@@ -677,7 +677,7 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     result
 }
 
-/// The production import: the export received and checked, its manifest checked against the Gateway's record, then
+/// The production import: the export received and checked, its manifest checked against the Hub's record, then
 /// the shared volume and the live release imported and started ([`release::transfer_stage`]). Anything of the Instance
 /// already on this node is refused unless this transfer's own interrupted import made it.
 fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
@@ -789,12 +789,12 @@ pub fn transfer_publish_conn(ctx: &Context, params: &Value) -> Result<Value, Str
 struct RestoreParams {
     instance_id: u64,
     transfer: String,
-    /// The address the Gateway records for the source container. The export dropped its reservation; a boot reserves it
+    /// The address the Hub records for the source container. The export dropped its reservation; a boot reserves it
     /// again and refuses (`instance.address_changed`) when the container comes up with another.
     address: String,
 }
 
-/// What the restore does with the Instance's sites: it leaves them for the Gateway's rollback wake.
+/// What the restore does with the Instance's sites: it leaves them for the Hub's rollback wake.
 const RESTORE_VISITORS: super::power::Visitors = super::power::Visitors::Hold;
 
 /// Params [`RestoreParams`]. Wakes or starts the exported source container again through the power path, at its
@@ -823,14 +823,14 @@ fn development_restore(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err(format!("container {name} not found"));
     }
     // The power path wakes a Frozen container (a failure before the export stopped it) and boots a Stopped one. It
-    // leaves the sites: the Gateway's rollback wake renders the stale units before it releases visitors.
+    // leaves the sites: the Hub's rollback wake renders the stale units before it releases visitors.
     super::power::awake(ctx, p.instance_id, Some(&p.address), RESTORE_VISITORS)?;
     let address = address(&project, &name)?;
     Ok(json!({"container": name, "address": address}))
 }
 
-/// A seed archive: the export of a container that becomes a Project's default, read through the Gateway's object relay
-/// from this node's in-bucket, where the Gateway copied it.
+/// A seed archive: the export of a container that becomes a Project's default, read through the Hub's object relay
+/// from this node's in-bucket, where the Hub copied it.
 #[derive(Debug, Deserialize)]
 pub(super) struct SeedArchive {
     pub name: String,
@@ -956,7 +956,7 @@ pub(super) fn own_seed_workspace(
     .map_err(|error| format!("adopted workspace ownership: {error}"))
 }
 
-/// Reads object `transfer` from this node's in-bucket through the Gateway's object relay into `file`, at most `limit`
+/// Reads object `transfer` from this node's in-bucket through the Hub's object relay into `file`, at most `limit`
 /// bytes, and returns its SHA-256 and size.
 async fn receive(
     ctx: &Context,
@@ -1038,7 +1038,7 @@ mod tests {
     }
 
     /// A rollback's restore leaves the Instance's sites, so no visit is released to the source's stale Process units
-    /// before the Gateway's rollback wake renders them.
+    /// before the Hub's rollback wake renders them.
     #[test]
     fn the_restore_leaves_the_sites_to_the_rollback_wake() {
         assert_eq!(RESTORE_VISITORS, super::super::power::Visitors::Hold);
@@ -1283,7 +1283,7 @@ mod tests {
         assert_eq!(read(&manifest), br#"{"instance_id":4}"#);
         assert_eq!(read(&shared_span), shared);
         assert_eq!(read(&live_span), live);
-        // The digest the Gateway checks covers the whole tar.
+        // The digest the Hub checks covers the whole tar.
         assert_eq!(digest(&path).unwrap().1, fs::metadata(&path).unwrap().len());
     }
 

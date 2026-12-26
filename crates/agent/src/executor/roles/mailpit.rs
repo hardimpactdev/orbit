@@ -5,7 +5,7 @@
 //!
 //! - SMTP on the node's WireGuard address at port 1025, never a wildcard or public address. The address is read when the
 //!   role runs and written into `/etc/<prefix>/mail-dev.env` ([`Bind`]).
-//! - The web UI and API on a loopback address of its own, 127.0.0.2:8026. The Gateway records the private Route `mailpit.<suffix>` for
+//! - The web UI and API on a loopback address of its own, 127.0.0.2:8026. The Hub records the private Route `mailpit.<suffix>` for
 //!   it, which the node's Caddy serves like any other.
 //!
 //! An `app-dev` node installs none. Its containers' loopback mail proxies forward to the holder, and [`Files`] is what the
@@ -109,7 +109,7 @@ pub struct Stored {
     #[serde(default)]
     pub next: Option<MailTarget>,
     /// No work is outstanding: every running container uses `target`, none was made without a mail path since, and the
-    /// node's own Mailpit is gone. The Gateway sees only a settled target, so anything else gets another converge.
+    /// node's own Mailpit is gone. The Hub sees only a settled target, so anything else gets another converge.
     #[serde(default)]
     pub settled: bool,
 }
@@ -469,7 +469,7 @@ pub(in crate::executor) mod tests {
         let files = Files::in_folder(dir.path());
         assert_eq!((files.current(), files.open()), (None, vec![]));
 
-        // The port comes from the running Mailpit's own settings, whatever the Gateway's settings hold.
+        // The port comes from the running Mailpit's own settings, whatever the Hub's settings hold.
         own_mailpit(dir.path(), "10.253.0.1:1125");
         let own = target("10.253.0.1", 1125);
         assert_eq!((files.own(), files.current()), (Some(own), Some(own)));

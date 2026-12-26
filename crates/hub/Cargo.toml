@@ -79,7 +79,7 @@ orbit-broker-handoff = { path = "../broker-handoff" }
 [dev-dependencies]
 orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
-# The Technician library the scale set, Conn relay, interactive task and dependency tests drive.
+# The Orbit Agent library the scale set, Conn relay, interactive task and dependency tests drive.
 orbit-agent = { path = "../agent" }
 tokio = { workspace = true, features = ["test-util"] }
 orbit-hub-nodes = { path = "../hub-nodes", features = ["test-fixtures"] }

@@ -214,9 +214,9 @@ for i in $(seq 1 24); do echo "$(cat visit-$i.code) $(cat visit-$i)"; done`,
         facts.push({ replies });
         expect(replies).toHaveLength(24);
         for (const reply of replies) expect(reply).toMatch(new RegExp(`^200 [\\d.]+ ${bridge.replaceAll(".", "\\.")}$`));
-        await until("the Gateway to know", 15, () => show(id).power === "awake");
+        await until("the Hub to know", 15, () => show(id).power === "awake");
         expect(container(name).status).toBe("Running");
-        // The visit woke it on its own Node. Nobody had to ask the Gateway for a wake.
+        // The visit woke it on its own Node. Nobody had to ask the Hub for a wake.
         expect(ok("GET", "/operations?limit=50").data.filter((o: any) => o.kind === "instance.wake")).toHaveLength(operations);
         expect(at(instance.laravel, "ls /etc/orbit/php-data-bridge/*.tar.gz | wc -l")).toBe("1");
         expect(at(instance.laravel, ask)).toBe(bridge);

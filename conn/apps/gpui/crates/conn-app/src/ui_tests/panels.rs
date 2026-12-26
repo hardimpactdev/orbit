@@ -7,7 +7,7 @@ use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 use super::{
     ThreadSeedSpec, fixture_server_config, headless_shot_context, kitchen_sink_shell,
@@ -141,7 +141,7 @@ fn a_background_database_query_waits_for_its_thread_and_connections(cx: &mut Tes
 /// The folder the Files tree lists, and the line it shows while it has nothing to list.
 fn files_tree(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<ConnApp>,
+    app: &gpui_kit::Entity<ConnMacApp>,
 ) -> (Option<String>, Option<&'static str>) {
     cx.read(|cx| {
         let files = app
@@ -444,7 +444,7 @@ fn render_no_project_panel_screenshots() {
                     cx,
                     |window, cx| {
                         let tokens = tokens.clone();
-                        cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                        cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
                     },
                 )
                 .expect("a window")
@@ -528,7 +528,7 @@ fn render_hover_card_orbit_project_screenshots() {
                 cx,
                 |window, cx| {
                     let tokens = tokens.clone();
-                    cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                    cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
                 },
             )
             .expect("a window")
@@ -602,7 +602,7 @@ fn render_disabled_primary_secret_card_screenshots() {
                     cx,
                     |window, cx| {
                         let tokens = tokens.clone();
-                        cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                        cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
                     },
                 )
                 .expect("a window")
@@ -670,7 +670,7 @@ fn render_disabled_primary_secret_card_screenshots() {
     }
 }
 
-fn right_panel_card(window: &gpui_kit::Window, app: &ConnApp) -> gpui_kit::Quad {
+fn right_panel_card(window: &gpui_kit::Window, app: &ConnMacApp) -> gpui_kit::Quad {
     use gpui_kit::px;
     let geometry = conn_theme::ShellGeometry::default();
     let scale = window.scale_factor();
@@ -741,7 +741,7 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
         &mut ctx,
         &tokens.clone(),
         (1100.0, 420.0),
-        move |window, cx| ConnApp::new(theme.id, tokens, None, window, cx),
+        move |window, cx| ConnMacApp::new(theme.id, tokens, None, window, cx),
     );
     ctx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -852,7 +852,7 @@ fn loaded_browser_footer_preserves_the_shell_corner_pixel() {
     let mut ctx = shots::context();
     let tokens = shots::tokens_for("dark-ocean");
     let (window, app) = shots::open(&mut ctx, &tokens.clone(), (1100.0, 420.0), move |w, cx| {
-        ConnApp::new("dark-ocean".into(), tokens, None, w, cx)
+        ConnMacApp::new("dark-ocean".into(), tokens, None, w, cx)
     });
     ctx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -1435,9 +1435,9 @@ fn overlays_keep_device_shown_and_each_thread_hands_it_its_owner(cx: &mut TestAp
     assert_eq!(device(cx).0, (true, true), "the Device tab shows");
     let toggle = |cx: &mut TestAppContext,
                   open: fn(
-        &mut ConnApp,
+        &mut ConnMacApp,
         &mut gpui_kit::Window,
-        &mut gpui_kit::Context<'_, ConnApp>,
+        &mut gpui_kit::Context<'_, ConnMacApp>,
     )| {
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| open(app, window, cx));
@@ -1448,10 +1448,14 @@ fn overlays_keep_device_shown_and_each_thread_hands_it_its_owner(cx: &mut TestAp
     for (overlay, open) in [
         (
             "command palette",
-            ConnApp::open_command_palette
-                as fn(&mut ConnApp, &mut gpui_kit::Window, &mut gpui_kit::Context<'_, ConnApp>),
+            ConnMacApp::open_command_palette
+                as fn(
+                    &mut ConnMacApp,
+                    &mut gpui_kit::Window,
+                    &mut gpui_kit::Context<'_, ConnMacApp>,
+                ),
         ),
-        ("settings", ConnApp::open_settings),
+        ("settings", ConnMacApp::open_settings),
     ] {
         toggle(cx, open);
         assert_eq!(
@@ -3949,7 +3953,7 @@ fn mission_control_open_task_and_close_surface_clean_up_task_agent_and_host(
     });
     cx.read(|cx| assert!(right_panel.read(cx).task_agent_open_for_test()));
     // The shell asks Hub about task 42's agent first, inside the GPUI task (no `conn-client`
-    // Tokio thread). This test scripts no Gateway, so the lookup fails closed: the page ends
+    // Tokio thread). This test scripts no Hub, so the lookup fails closed: the page ends
     // with an error, wakes nothing and holds no machine.
     cx.run_until_parked();
     cx.read(|cx| {
@@ -4598,9 +4602,8 @@ impl conn_panel_files::OrbitDocumentSource for ScriptedOrbitDocuments {
         let answer = match (document.project(), document.entry()) {
             ("orbit", 341) => Ok(OrbitDocumentView {
                 name: "Migration orchestrator guide.md".into(),
-                path:
-                    "Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md"
-                        .into(),
+                path: "Orbit - Hub and Conn implementation plan/Migration orchestrator guide.md"
+                    .into(),
                 revision: 1,
                 media_type: "text/markdown".into(),
                 content: OrbitDocumentContent::Text("# Migration orchestrator guide\n".into()),
@@ -4688,7 +4691,7 @@ fn an_orbit_document_link_opens_in_the_files_panel_without_a_thread(cx: &mut Tes
         assert_eq!(
             files.orbit_header_for_test(),
             Some((
-                "orbit · Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md · rev 1"
+                "orbit · Orbit - Hub and Conn implementation plan/Migration orchestrator guide.md · rev 1"
                     .into(),
                 false
             ))
@@ -4743,7 +4746,7 @@ fn mount_mission_control_work(
     cx: &mut TestAppContext,
 ) -> (
     gpui_kit::AnyWindowHandle,
-    gpui_kit::Entity<ConnApp>,
+    gpui_kit::Entity<ConnMacApp>,
     gpui_kit::Entity<crate::panels::RightPanel>,
     std::rc::Rc<std::cell::Cell<usize>>,
     gpui_kit::Subscription,

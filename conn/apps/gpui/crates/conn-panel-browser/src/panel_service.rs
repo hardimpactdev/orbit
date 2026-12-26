@@ -1,17 +1,17 @@
-//! Commander's side of the persistent web-panel service (`conn-panel-service`): the lazy
-//! [`PanelServiceRuntime`], the session ledger a later Commander recovers from, the host
+//! Conn's side of the persistent web-panel service (`conn-panel-service`): the lazy
+//! [`PanelServiceRuntime`], the session ledger a later Conn recovers from, the host
 //! compatibility fingerprint, and the reattachment decisions.
 //!
 //! - **Lazy start.** Nothing runs until a panel that needs a bridge asks ([`request`], from a
 //!   [`crate::web_panel::WebPanelConfig::needs_bridge`] panel). Plain Browser tabs, Radar, panels
 //!   without a bridge, and quitting never start the service. The connection is made off the GPUI
 //!   thread, cancellably.
-//! - **Hold.** While another Commander still owns the service (an update handover), [`hold`]
+//! - **Hold.** While another Conn still owns the service (an update handover), [`hold`]
 //!   keeps this one from connecting at all: connecting would supersede the outgoing shell, and a
 //!   cancelled or refused handover must leave that shell and its service untouched. Whatever was
 //!   asked meanwhile runs on [`release_hold`].
 //! - **Recovery.** After a restart ([`prepare_after_launch`]) and after a handover
-//!   ([`release_hold`]) Commander looks for a service an earlier Commander left running, without
+//!   ([`release_hold`]) Conn looks for a service an earlier Conn left running, without
 //!   ever starting one ([`PanelServiceClient::connect_existing`]). Both triggers coalesce into one
 //!   pass, which raises the recovery generation once; the app then reattaches its open and parked
 //!   panels ([`plan_recovery`]) before their sessions' disconnect grace ends.
@@ -284,20 +284,20 @@ impl ServiceLink for PanelServiceClient {
     }
 }
 
-/// The real service: [`ClientOptions`] for this Commander's executable.
+/// The real service: [`ClientOptions`] for this Conn's executable.
 #[derive(Debug)]
 pub struct ClientConnector {
     options: ClientOptions,
 }
 
 impl ClientConnector {
-    /// The service this Commander, running from `exe`, may use; `Ok(None)` when it has none (an
+    /// The service this Conn, running from `exe`, may use; `Ok(None)` when it has none (an
     /// official bundle from before the service, or a development build without one beside it).
     ///
     /// # Errors
     ///
     /// Why the bundle's service does not verify, or its socket directory can't be used.
-    pub fn for_commander(exe: &Path) -> Result<Option<Self>, String> {
+    pub fn for_conn_mac(exe: &Path) -> Result<Option<Self>, String> {
         let channel = AppChannel::for_build();
         let Some(executable) = service_executable(exe, channel, &|name| std::env::var_os(name))?
         else {
@@ -358,7 +358,7 @@ impl Connector for ClientConnector {
     }
 }
 
-/// The service executable a Commander running from `exe` uses in `channel`:
+/// The service executable a Conn running from `exe` uses in `channel`:
 ///
 /// - **Release:** only the verified `Contents/MacOS/conn-panel-service` of its own official
 ///   bundle (`None` for an official bundle from before the service, and for anything that is not
@@ -469,7 +469,7 @@ impl ReplyHandle {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuntimeEvent {
     /// A service is connected: one this process started (`recovered == false`), or one an
-    /// earlier Commander left running that a recovery pass found (`recovered == true`).
+    /// earlier Conn left running that a recovery pass found (`recovered == true`).
     Connected {
         /// Whether a recovery pass found it.
         recovered: bool,
@@ -529,7 +529,7 @@ pub type LostHook = Arc<dyn Fn(&LostReport) + Send + Sync>;
 pub enum ServiceQuit {
     /// Stop it: an explicit quit.
     Shutdown,
-    /// Leave it for the next Commander: an update restart or a completed handover.
+    /// Leave it for the next Conn: an update restart or a completed handover.
     Detach,
 }
 
@@ -801,7 +801,7 @@ impl PanelServiceRuntime {
         live.queue(command)
     }
 
-    /// Holds every connection until [`PanelServiceRuntime::release_hold`]: another Commander
+    /// Holds every connection until [`PanelServiceRuntime::release_hold`]: another Conn
     /// still owns the service.
     pub fn hold(&self) {
         lock(&self.state).held = true;
@@ -868,7 +868,7 @@ impl PanelServiceRuntime {
         self.connect_in_background(cancel, true);
     }
 
-    /// Looks for a service an earlier Commander left running, off the calling thread, and never
+    /// Looks for a service an earlier Conn left running, off the calling thread, and never
     /// starts one. Coalesced: a look under way, a connection, or a hold absorbs it (a held one
     /// runs on release).
     pub fn try_connect_existing(&'static self) {
@@ -1079,7 +1079,7 @@ impl PanelServiceRuntime {
     }
 
     /// For an update restart or a completed handover: lets go of the service and leaves it
-    /// running for the next Commander. A connection under way is cancelled. Does nothing when
+    /// running for the next Conn. A connection under way is cancelled. Does nothing when
     /// nothing was started; never starts anything. Idempotent.
     pub fn detach_if_started(&self) {
         self.quit(ServiceQuit::Detach);
@@ -1355,12 +1355,12 @@ fn configure_global() {
             return;
         }
     };
-    match ClientConnector::for_commander(&exe) {
+    match ClientConnector::for_conn_mac(&exe) {
         Ok(Some(connector)) => {
             let connector = connector.with_log_file(runtime().service_log_file());
             runtime().set_connector(Arc::new(connector));
         }
-        Ok(None) => log::info!("this Commander has no panel service"),
+        Ok(None) => log::info!("this Conn has no panel service"),
         Err(why) => log::error!("the bundled panel service does not verify: {why}"),
     }
 }
@@ -1393,7 +1393,7 @@ pub fn request() {
     );
 }
 
-/// After launch: look for a service an earlier Commander left (never start one).
+/// After launch: look for a service an earlier Conn left (never start one).
 pub fn prepare_after_launch() {
     with_global(
         |runtime| runtime.try_connect_existing(),
@@ -1401,7 +1401,7 @@ pub fn prepare_after_launch() {
     );
 }
 
-/// Holds every connection while another Commander owns the service.
+/// Holds every connection while another Conn owns the service.
 pub fn hold() {
     runtime().hold();
 }
@@ -1425,7 +1425,7 @@ pub fn shutdown_if_started() {
 // The session ledger
 // ---------------------------------------------------------------------------------------------
 
-/// Which bridge session each panel owns, so the next Commander can attach to them by id. It
+/// Which bridge session each panel owns, so the next Conn can attach to them by id. It
 /// holds no secret: the service hands an attaching shell the session's port and token.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionLedger {
@@ -1494,7 +1494,7 @@ impl SessionLedger {
 // Host compatibility and reattachment
 // ---------------------------------------------------------------------------------------------
 
-/// Everything that decides whether a panel's host page can be kept across a Commander restart:
+/// Everything that decides whether a panel's host page can be kept across a Conn restart:
 /// every axis of [`crate::addons::PanelAddon::same_host`], with the entry resolved against the
 /// bridge origin that survives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1634,7 +1634,7 @@ impl HostCompatInputs {
     }
 }
 
-/// A panel this Commander shows or keeps parked, as recovery sees it.
+/// A panel this Conn shows or keeps parked, as recovery sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoverablePanel {
     /// The panel's owner key.

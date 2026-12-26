@@ -1,5 +1,5 @@
 //! `POST /seed-archives`: takes a seed archive, an Incus export of a container that becomes a Project's default
-//! (`seed_archive` on `POST /instances`), and keeps it in the Gateway's own `<prefix>-seed-archives` bucket, which no
+//! (`seed_archive` on `POST /instances`), and keeps it in the Hub's own `<prefix>-seed-archives` bucket, which no
 //! node may read. The create copies it into its node's own bucket ([`crate::objects`]), where that node's agent reads
 //! it. The body is the archive itself; the answer is its name, SHA-256 and size. The archive leaves the store once a
 //! create imported it, or after a day.

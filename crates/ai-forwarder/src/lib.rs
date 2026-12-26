@@ -1,4 +1,4 @@
-//! Bridge-side model and annotation forwarding and the Gateway's typed guard protocol.
+//! Bridge-side model and annotation forwarding and the Hub's typed guard protocol.
 
 mod files;
 mod http;
@@ -38,12 +38,12 @@ pub use watch::{Connection, PermissionRefresh, connection_options, follow, track
 
 /// Fixed port on the private Instance bridge gateway.
 pub const PORT: u16 = 8319;
-/// Prefix of the internal Gateway HTTP route that injects the `CLIProxyAPI` credential.
+/// Prefix of the internal Hub HTTP route that injects the `CLIProxyAPI` credential.
 pub const RELAY_PATH: &str = "/__orbit/ai-router";
 /// Authentication header set only by the node forwarder.
 pub const NODE_PROOF: &str = "x-orbit-model-forwarder";
 
-/// The Gateway-owned guards bucket.
+/// The Hub-owned guards bucket.
 pub fn bucket(prefix: &str) -> String {
     format!("{prefix}_ai_router_guards")
 }
@@ -63,7 +63,7 @@ pub fn activation_subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.model_forwarding")
 }
 
-/// The Gateway notification that agents should re-read model forwarding activation.
+/// The Hub notification that agents should re-read model forwarding activation.
 pub fn activation_changed(prefix: &str) -> String {
     format!("{prefix}.model_forwarding.changed")
 }
@@ -72,7 +72,7 @@ pub fn activation_changed(prefix: &str) -> String {
 /// Keys are container identities. An absent policy allows all models, and an empty set denies all.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Guards {
-    /// Revision assigned by the Gateway when it stores the replacement.
+    /// Revision assigned by the Hub when it stores the replacement.
     pub revision: u64,
     /// Exact model IDs each restricted development Instance or task container can use.
     pub models: BTreeMap<String, BTreeSet<String>>,
@@ -101,7 +101,7 @@ pub struct Snapshot {
     /// The Hub serves Instance credential requests for this node.
     #[serde(default)]
     pub hub_credentials: bool,
-    /// The Gateway's private HTTP origin. None until the Gateway has a serving address.
+    /// The Hub's private HTTP origin. None until the Hub has a serving address.
     pub origin: Option<std::net::SocketAddr>,
     /// Current policy for the requesting node.
     pub guards: Guards,

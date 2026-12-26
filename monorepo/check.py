@@ -8,7 +8,7 @@
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift [--catalogue F]   # conn-hub-api's operations and pin against Orbit's
-                                              # docs/openapi.json, then the Gateway inventory's counts (F: the router export)
+                                              # docs/openapi.json, then the Hub inventory's counts (F: the router export)
     python3 monorepo/check.py prose P...      # links in exempt standalone prose (what a prose-only change runs)
     python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
 
@@ -347,7 +347,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += cargo_group("conn-desktop", "conn/apps/gpui", None, False)
     if sel.server:
         # The groups CI runs (conn-server-checks.yml): fmt, clippy, tests, decode-check,
-        # gateway-api --check, cargo-deny, the sealed runner; then the release-build flows.
+        # hub-api --check, cargo-deny, the sealed runner; then the release-build flows.
         for group in ("rust", "flows"):
             env = conn_cargo_env()
             if group == "rust":
@@ -366,7 +366,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         else:
             steps.append(Step("conn-server", "musl release build", "conn/apps/server", ["cargo", "build-musl-release"],
                               needs="linux (x86_64 musl production build)", kind="platform"))
-    if sel.gateway_api:
+    if sel.hub_api:
         # The full local check, negative proofs included; hosted CI runs it with --no-negative.
         steps += [
             Step("api-contract", "operations against docs/openapi.json", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "api-drift"]),
@@ -377,7 +377,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         ]
     if sel.contracts:
         steps += cargo_group("contracts", "contracts", None, True)
-        if not sel.gateway_api:
+        if not sel.hub_api:
             # CI's contracts job runs the exporter's shape proofs; the full local
             # check-hub-api.sh (above) already runs them as its step 5g.
             steps += [
@@ -426,15 +426,15 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("conn-ios", "UniFFI bindings current", "conn", ["apps/ios/scripts/ios-bindings.sh", "--check"], conn_cargo_env()),
             Step("conn-ios", "ConnCore.xcframework", "conn", ["apps/ios/scripts/build-core.sh"], needs=mac, kind="platform"),
         ]
-    if sel.gateway_inventory:
+    if sel.hub_inventory:
         # CI's tooling step: the static inventory, the caller scan and the gate scripts' test names. No
         # build and no catalogue; the API steps above join the real router's.
         steps += [
-            Step("gateway-inventory", "callers", ".", [sys.executable, "-I", "contracts/hub-inventory/callers.py", "check"]),
-            Step("gateway-inventory", "inventory (no catalogue)", ".",
+            Step("hub-inventory", "callers", ".", [sys.executable, "-I", "contracts/hub-inventory/callers.py", "check"]),
+            Step("hub-inventory", "inventory (no catalogue)", ".",
                  [sys.executable, "-I", "contracts/hub_inventory.py", "check", "--require-callers"]),
-            Step("gateway-inventory", "gate test names", ".", [sys.executable, "-I", "tools/ci-plan/gate_names.py", "check"]),
-            Step("gateway-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_hub_inventory.py",
+            Step("hub-inventory", "gate test names", ".", [sys.executable, "-I", "tools/ci-plan/gate_names.py", "check"]),
+            Step("hub-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_hub_inventory.py",
                                                           "contracts/hub-inventory/test_callers.py",
                                                           "contracts/hub-inventory/test_production_hub.py"]),
         ]
@@ -659,8 +659,8 @@ def static_step(s: Step) -> bool:
     return (s.group, s.label) in {
         ("api-contract", "operations against docs/openapi.json"),
         ("orbit-docs", "flows check"), ("orbit-swamp", "proof coverage"),
-        ("gateway-inventory", "callers"), ("gateway-inventory", "inventory (no catalogue)"),
-        ("gateway-inventory", "gate test names"), ("tooling", "actionlint"),
+        ("hub-inventory", "callers"), ("hub-inventory", "inventory (no catalogue)"),
+        ("hub-inventory", "gate test names"), ("tooling", "actionlint"),
     }
 
 
@@ -897,7 +897,7 @@ def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_p
 
 
 PROVIDER_PROOF_SUITES = ("ai-router-release", "managed-cli")
-GENERATED_API = {f"{surfaces.GATEWAY_API}/{name}" for name in
+GENERATED_API = {f"{surfaces.HUB_API}/{name}" for name in
                  ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")}
 
 
@@ -930,8 +930,8 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
     if not sel.ios_rust:
         steps = [s for s in steps if s.deferred or (s.group, s.label) != ("conn-ios", "UniFFI bindings current")]
     tools = {
-        ("gateway-inventory", "unit tests"): "tools/ci-plan/gate_names.py" in trusted or any(
-            surfaces.match(p, pattern) for p in paths for pattern in surfaces.GATEWAY_INVENTORY_TOOLS),
+        ("hub-inventory", "unit tests"): "tools/ci-plan/gate_names.py" in trusted or any(
+            surfaces.match(p, pattern) for p in paths for pattern in surfaces.HUB_INVENTORY_TOOLS),
         ("orbit-docs", "flows unit tests"): any(p.startswith("docs/flows/") and p.endswith(".py") for p in paths),
         ("orbit-docs", "flow renderer test"): any(
             p.startswith("tools/sequence-diagram/") or p in surfaces.CONN_RENDERER_FILES
@@ -984,8 +984,8 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
             and ("conn-server-release-tools", "release tools") not in scoped):
         kept.append(release_tools_step())
     groups = {"tooling"}
-    if any(surfaces.gateway_inventory_input(p, ROOT) or p == "tools/ci-plan/gate_names.py" for p in paths):
-        groups.add("gateway-inventory")
+    if any(surfaces.hub_inventory_input(p, ROOT) or p == "tools/ci-plan/gate_names.py" for p in paths):
+        groups.add("hub-inventory")
     if any(surfaces.proofs_offline_input(p) for p in paths):
         groups.add("proofs")
     # List the local checks first so the receipt cap doesn't hide them behind deferred steps.
@@ -1003,7 +1003,7 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
     """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators local and
-    defer heavy Rust test suites, flows, musl release builds, and gateway-api negative proofs to Hosted CI.
+    defer heavy Rust test suites, flows, musl release builds, and hub-api negative proofs to Hosted CI.
     On a Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
     step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
     extra_deferred: list[Step] = []
@@ -1144,10 +1144,10 @@ def load_inventory_module():
 
 
 def cmd_api_drift(catalogue: Path | None = None) -> int:
-    """conn-hub-api's operation list against the document Orbit's Gateway serves, docs/openapi.json.
+    """conn-hub-api's operation list against the document Orbit's Hub serves, docs/openapi.json.
 
     Generated and `contract` ids must be served, and `unsupported` ids must not be. Nothing pins the
-    whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/hub-shared-operations (the Gateway answers
+    whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/hub-shared-operations (the Hub answers
     from it and the exporter writes it into the document), so its definition must name that id. contracts/check-hub-api.sh proves the same
     from the served bytes; the generator checks each contract's method and path."""
     api = ROOT / "conn/apps/server/crates/conn-hub-api"
@@ -1187,9 +1187,9 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     problems += [f"contract but not served: {o}" for o in contract if o not in orbit]
     problems += [f"contract but not defined in {SHARED_OPERATIONS}: {o}" for o in contract if o not in defined]
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
-    # The joined inventory of every Gateway operation (contracts/hub_inventory.py): counts here, the full JSON from
+    # The joined inventory of every Hub operation (contracts/hub_inventory.py): counts here, the full JSON from
     # its `report`. Without a catalogue it checks the document against the registering source; with the one the
-    # Gateway's route export test wrote, against the real router too.
+    # Hub's route export test wrote, against the real router too.
     inventory = load_inventory_module()
     try:
         joined, inventory_problems = inventory.build(ROOT, document, catalogue, False)
@@ -1302,7 +1302,7 @@ def main() -> int:
     sub.add_parser("verify-import")
     ad = sub.add_parser("api-drift")
     ad.add_argument("--catalogue", type=Path,
-                    help="the route catalogue the Gateway's export test wrote ($ORBIT_ROUTE_EXPORT), to join the real router")
+                    help="the route catalogue the Hub's export test wrote ($ORBIT_ROUTE_EXPORT), to join the real router")
     pr = sub.add_parser("prose", help="links in exempt standalone prose (a prose-only change's check)")
     pr.add_argument("paths", nargs="*")
     bv = sub.add_parser("bun-version")

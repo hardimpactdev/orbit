@@ -32,12 +32,12 @@ import {
   allVolumes,
   attachPool,
   createPool,
-  installedStation,
+  installedConnServer,
   maskApparmor,
   nestedSetting,
   prepareApp,
-  resolveStation,
-  stageStation,
+  resolveConnServer,
+  stageConnServer,
 } from "./apps";
 import { api, get, observe, Events, uuid } from "./api";
 import { phpPackages } from "./fixture";
@@ -50,10 +50,10 @@ import { appNodes, databaseNodes, devNodes, hosts, rolesOf, spec, subnet, type N
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
 export const root = "/opt/orbit-hub";
-const gatewayDir = (w: World) => (w.release ? root + "/current/bin" : runtime);
+const hubDir = (w: World) => (w.release ? root + "/current/bin" : runtime);
 const services = (w: World) =>
   [
-    ["gateway", "orbit-hub", gatewayDir(w)],
+    ["gateway", "orbit-hub", hubDir(w)],
     ...appNodes(w).map((node) => [node, "orbit-agent", agent] as const),
   ] as const;
 export function verifyProcess(expected: string, before: string, after: string, hashes: string[]) {
@@ -138,7 +138,7 @@ export function layout(w: Pick<World, "build_sha" | "release" | "candidates">) {
 }
 
 // Incus writes into a stopped guest's root as readily as a running one. A cold
-// world stages the Gateway and lets enrollment install the Agents. A clone also
+// world stages the Hub and lets enrollment install the Agents. A clone also
 // gets its Agents replaced, before anything in it can run an older candidate.
 async function stageCandidates(w: World, guests: readonly Guest[]) {
   const push = (guest: Guest, source: string, target: string) =>
@@ -171,7 +171,7 @@ async function stageCandidates(w: World, guests: readonly Guest[]) {
 }
 
 // Where every Gateway looks for GitHub, so that none can reach the real one. Nothing listens
-// there until a proof starts proofs/fixtures/outside.py or github_app.py. A managed Gateway
+// there until a proof starts proofs/fixtures/outside.py or github_app.py. A managed Hub
 // also publishes its own downloads.
 const github = "ORBIT_GITHUB_API_URL=http://127.0.0.1:8099";
 const external = (ip: string) => `ORBIT_HUB_RELEASE_URL=https://${ip}:8445
@@ -184,7 +184,7 @@ const vault = () => `ORBIT_BW_PATH=${bw}
 ORBIT_BW_SHA256=${hash("proofs/fixtures/vault.py")}`;
 
 async function configure(w: World, cidr: string) {
-  const gateway = gatewayDir(w);
+  const gateway = hubDir(w);
   const unit = readFileSync("crates/agent/assets/systemd/nats-server.service", "utf8");
   const managed = !!w.release;
   const ip = w.ips.gateway;
@@ -202,7 +202,7 @@ ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/hub
   );
   await stageCandidates(w, ["gateway"]);
   const pub = exec(w, "gateway", ["cat", "/etc/orbit/ssh/hub.pub"]);
-  // A managed Gateway can adopt its own host, and a proof can enroll the plain peer.
+  // A managed Hub can adopt its own host, and a proof can enroll the plain peer.
   // Both admit the Hub's key as well.
   for (const node of [...appNodes(w), ...(managed ? (["gateway", "denied"] as const) : [])]) {
     script(w, node, "install -d -m700 /root/.ssh; ssh-keygen -A; systemctl enable --now ssh");
@@ -273,7 +273,7 @@ systemctl enable --now nats-server orbit-hub events
 }
 
 async function ready(w: World, enrolled: boolean) {
-  await until("Gateway readiness", 90, () => api(w, "/realtime").status === 200, true);
+  await until("Hub readiness", 90, () => api(w, "/realtime").status === 200, true);
   if (enrolled)
     for (const name of appNodes(w))
       await until(name + " online", 120, () => {
@@ -553,9 +553,9 @@ async function enrolledWorld(w: World) {
   await timed(w, "guests", () => createGuests(w));
   if (hosts(w)) {
     await originServer(w);
-    for (const node of devNodes(w)) stageStation(w, node);
+    for (const node of devNodes(w)) stageConnServer(w, node);
   }
-  console.error("Configuring Gateway and NATS");
+  console.error("Configuring Hub and NATS");
   // A managed world keeps its bridge a small part of the WireGuard network, so that a
   // Node's address on the tunnel can differ from the one on the bridge.
   const [a, b, c] = w.ips.gateway.split(".");
@@ -598,9 +598,9 @@ async function images(w: World) {
 async function provision(w: World) {
   createNetwork(w);
   if (nested(w)) maskApparmor(w);
-  const station = nested(w) && devNodes(w).length > 0;
+  const connServer = nested(w) && devNodes(w).length > 0;
   if (!w.cidr) {
-    if (station) w.station = resolveStation();
+    if (connServer) w.connServer = resolveConnServer();
     await enrolledWorld(w);
     await timed(w, "snapshot", () => disks(w, false));
     return;
@@ -611,10 +611,10 @@ async function provision(w: World) {
     return golden.complete(w, found);
   };
   const warm =
-    station && !process.env.WORLD_STATION_COMMIT
-      ? golden.stations(w, found).some((pin) => ((w.station = pin), usable()))
+    connServer && !process.env.WORLD_CONN_SERVER_COMMIT
+      ? golden.connServers(w, found).some((pin) => ((w.connServer = pin), usable()))
       : false;
-  if (!warm && station) w.station = resolveStation();
+  if (!warm && connServer) w.connServer = resolveConnServer();
   if (!warm && !usable())
     await timed(w, "bake", async () => {
       await enrolledWorld(w);
@@ -636,7 +636,7 @@ async function resume(w: World) {
     w.commits = await originRepository(w);
   });
   for (const node of devNodes(w))
-    if (installedStation(w, node) !== w.station!.sha256) throw Error("Station install mismatch");
+    if (installedConnServer(w, node) !== w.connServer!.sha256) throw Error("Conn Server install mismatch");
 }
 
 // Listing loop devices needs no root, but the tool lives in sbin, which a service's

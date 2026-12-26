@@ -24,7 +24,7 @@ export const SCENARIOS: ScenarioMeta[] = [
     id: "enroll-unknown-ip",
     label: "Enroll (Unknown IP)",
     short: "Unknown IP",
-    description: "On Orbit network, but this Mac's IP is not registered on the Gateway yet.",
+    description: "On Orbit network, but this Mac's IP is not registered on the Hub yet.",
   },
   {
     id: "enroll-off-net",

@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_titles_as_the_t3_server() {
+    fn sanitizes_titles_as_the_upstream_server() {
         assert_eq!(
             sanitize_thread_title("  \"Fix   login\"\nmore"),
             "Fix login"

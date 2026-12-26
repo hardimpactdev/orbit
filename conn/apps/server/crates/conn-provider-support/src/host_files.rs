@@ -1,4 +1,4 @@
-//! A [`ProviderHost`] that serves an agent's file callbacks inside a session's roots, as T3's
+//! A [`ProviderHost`] that serves an agent's file callbacks inside a session's roots, as upstream's
 //! `AntigravityClientFiles.ts` does: every symlink resolved before the containment check, text
 //! files of at most 8 MiB, UTF-8 without NUL bytes, ACP's 1-based `line` and `limit` in lines.
 //! Terminals are not offered. Blocking file work runs on `spawn_blocking`.

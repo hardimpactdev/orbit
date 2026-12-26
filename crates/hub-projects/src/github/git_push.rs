@@ -1,4 +1,4 @@
-//! Pushes the reviewed objects from a private bare repository on the Gateway.
+//! Pushes the reviewed objects from a private bare repository on the Hub.
 
 use std::{path::Path, process::Stdio, time::Duration};
 
@@ -9,12 +9,12 @@ use tokio::process::Command;
 use zeroize::Zeroizing;
 
 // The one isolation recipe for Git on untrusted repositories lives in `orbit-git`. That crate needs the Node's Incus, so the
-// Gateway compiles the same dependency-free file instead of depending on it.
+// Hub compiles the same dependency-free file instead of depending on it.
 #[path = "../../../git/src/hardened.rs"]
 #[allow(
     dead_code,
     unreachable_pub,
-    reason = "the shared file also serves guest scripts, which the Gateway has none of"
+    reason = "the shared file also serves guest scripts, which the Hub has none of"
 )]
 mod hardened;
 use hardened::HardenedGit;

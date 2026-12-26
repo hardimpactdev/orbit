@@ -29,7 +29,7 @@ use crate::lines::{Line, read_lines, read_lines_keeping_last};
 
 const STDERR_TAIL_BYTES: usize = 4096;
 /// The longest stderr line an observer reads whole: Antigravity's sign-in URL may be 16,384
-/// characters (T3's `maxAuthorizationUrlLength`) behind its marker. The tail keeps its 4 KiB.
+/// characters (upstream's `maxAuthorizationUrlLength`) behind its marker. The tail keeps its 4 KiB.
 const OBSERVED_STDERR_LINE_BYTES: usize = 16_384 + 1024;
 /// How long a closed stdin may take to end the CLI before it is killed.
 pub const CLOSE_GRACE: Duration = Duration::from_secs(3);
@@ -259,7 +259,7 @@ impl Process {
 
     /// [`Process::spawn_observing_stderr`] for a launch an [`AgentScope`] wrapped: once the
     /// child has exited, the scope reaps what it left in its systemd scope
-    /// ([`AgentScope::stop`]), as T3's finalizers do.
+    /// ([`AgentScope::stop`]), as upstream's finalizers do.
     ///
     /// [`AgentScope`]: crate::agent_scope::AgentScope
     /// [`AgentScope::stop`]: crate::agent_scope::AgentScope::stop
@@ -416,7 +416,7 @@ impl Process {
 
 impl Process {
     /// Ends input and waits up to `wait` until the writer task closed stdin (once no clone
-    /// from `writer()` / `stdin_writer()` is left). T3's ACP runtime ends an agent's stdin as its
+    /// from `writer()` / `stdin_writer()` is left). Upstream's ACP runtime ends an agent's stdin as its
     /// writer stream completes, just before the scope's SIGKILL to the group.
     pub async fn end_input(&mut self, wait: Duration) {
         self.close_writers();
@@ -426,7 +426,7 @@ impl Process {
     }
 
     /// Ends input, then sends SIGTERM to the process group, and SIGKILL after `grace` when
-    /// the child still runs. Returns once the child is reaped. This is how the T3 server stops
+    /// the child still runs. Returns once the child is reaped. This is how the upstream server stops
     /// a CLI (Effect's spawner with `forceKillAfter`).
     pub async fn terminate(mut self, grace: Duration) {
         // As in `shutdown`: dropping our sender lets the writer task end stdin. `self` stays

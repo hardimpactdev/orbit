@@ -1,4 +1,4 @@
-//! The lifecycle of one JetStream pull delivery, shared by the Gateway and the agents.
+//! The lifecycle of one JetStream pull delivery, shared by the Hub and the agents.
 //!
 //! A consumer redelivers a message whose acknowledgement wait passes without an answer. Work that can outlast the wait
 //! runs inside [`with_progress_ack`], which tells JetStream the work goes on. When the work ends, [`settle`] answers
@@ -113,7 +113,7 @@ pub async fn with_progress_ack<F: Future>(
 
 /// The headers of a receipt for `order`. Only the first answer to an order (`fresh`) carries the order id as its
 /// `Nats-Msg-Id`. A later answer, from a journal or to a resent order, has none: JetStream would otherwise drop it as a
-/// duplicate inside the stream's duplicate window, and the Gateway would wait for a receipt it never gets.
+/// duplicate inside the stream's duplicate window, and the Hub would wait for a receipt it never gets.
 pub fn receipt_headers(order: &str, fresh: bool) -> Option<HeaderMap> {
     fresh.then(|| {
         let mut headers = HeaderMap::new();

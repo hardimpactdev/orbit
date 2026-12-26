@@ -2,7 +2,7 @@
 //! it prepares the target, commits the handoff, then retires the source; on a failure before the handoff it rolls the
 //! target back. Each movable role adds a [`Playbook`] in its own file and one line in [`PLAYBOOKS`]; the engine calls
 //! its hooks at fixed points. The cutover is recorded with its database changes, and agent orders have stable IDs
-//! across a Gateway restart.
+//! across a Hub restart.
 //!
 //! Recorded steps, in order: `target.preparing`, the playbook's own steps, `cutover` (or `target.rollback` when the
 //! preparation failed), the playbook's fence steps, then `source.removed`.
@@ -63,7 +63,7 @@ const REMOVED: &str = "source.removed";
 /// The engine runs, in order: [`Self::admit`] at the request; `role.add` on the target, then [`Self::transfer`] and
 /// [`Self::verify`]; [`Self::cutover`] inside the cutover transaction; then [`Self::retire`], which runs
 /// [`Self::fence`] before it removes the role from the source. A failure before the cutover runs [`Self::rollback`]
-/// before the role leaves the target. Each hook may run again after a Gateway restart, so it records its own steps and
+/// before the role leaves the target. Each hook may run again after a Hub restart, so it records its own steps and
 /// sends orders with stable step names.
 pub(crate) trait Playbook: Sync {
     /// The role this playbook moves.
@@ -172,7 +172,7 @@ pub(crate) trait Playbook: Sync {
 }
 
 /// Hub (`gateway`) stays on its serving host: no new request moves it. A relocation admitted before Hub moves were
-/// refused still finishes its handoff after a Gateway restart instead of failing mid-cutover.
+/// refused still finishes its handoff after a Hub restart instead of failing mid-cutover.
 struct Hub;
 
 impl Playbook for Hub {
@@ -278,7 +278,7 @@ pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
 pub async fn job(state: AppState, op: Operation) -> JobResult {
     let movement = Movement::of(state, &op)?;
     // A queued relocation defers recording `continued` or marking the target role `pending` until
-    // exclusive Hub FIFO ownership is acquired (both on initial wait and after a Gateway restart). A playbook that
+    // exclusive Hub FIFO ownership is acquired (both on initial wait and after a Hub restart). A playbook that
     // moves the role's one row at the cutover ([`Playbook::moves_row`]) gives the target no `pending` row.
     if load_step(CUTOVER).await?.is_none() && load_step(ROLLBACK).await?.is_none() {
         if op.input["continued"] == Value::Bool(true) {

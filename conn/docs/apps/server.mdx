@@ -3,7 +3,7 @@ title: "Conn Server"
 description: "Headless Rust WebSocket, event-store, provider, and MCP server designed for both local Macs and low-memory Orbit Linux containers."
 ---
 
-`apps/server` is Conn's headless Rust backend. It serves the canonical client contract over `/ws`, runs an embedded SQLite event store in `conn-engine`, hosts the `/mcp` tool server for agents and Orbit automation, and supervises coding-agent providers — all inside a **single-threaded Tokio runtime** that idles around **4.5 MiB RSS** (versus ~300 MiB for the legacy TypeScript T3 server).
+`apps/server` is Conn's headless Rust backend. It serves the canonical client contract over `/ws`, runs an embedded SQLite event store in `conn-engine`, hosts the `/mcp` tool server for agents and Orbit automation, and supervises coding-agent providers — all inside a **single-threaded Tokio runtime** that idles around **4.5 MiB RSS** (versus ~300 MiB for the legacy TypeScript upstream server).
 
 ## Design constraints
 

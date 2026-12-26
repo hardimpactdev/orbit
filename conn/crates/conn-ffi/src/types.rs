@@ -201,7 +201,7 @@ pub struct FfiThreadSummary {
     /// under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
     pub agents: Vec<FfiActiveAgent>,
     /// The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
-    /// the session's Hub identity covers the thread's environment, else Station's slug. `None`
+    /// the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
     /// when the thread is not filed.
     #[uniffi(default)]
     pub orbit_project_label: Option<String>,
@@ -700,7 +700,7 @@ pub enum FfiOrbitErrorReason {
     InvalidResponse,
     VersionConflict,
     Unsupported,
-    Gateway,
+    Hub,
 }
 
 impl From<conn_orbit::OrbitErrorReason> for FfiOrbitErrorReason {
@@ -714,7 +714,7 @@ impl From<conn_orbit::OrbitErrorReason> for FfiOrbitErrorReason {
             conn_orbit::OrbitErrorReason::InvalidResponse => Self::InvalidResponse,
             conn_orbit::OrbitErrorReason::VersionConflict => Self::VersionConflict,
             conn_orbit::OrbitErrorReason::Unsupported => Self::Unsupported,
-            conn_orbit::OrbitErrorReason::Gateway => Self::Gateway,
+            conn_orbit::OrbitErrorReason::Hub => Self::Hub,
         }
     }
 }
@@ -763,10 +763,10 @@ impl From<conn_orbit::ProfileError> for FfiError {
     }
 }
 
-impl From<conn_orbit::GatewayError> for FfiError {
-    fn from(err: conn_orbit::GatewayError) -> Self {
+impl From<conn_orbit::HubError> for FfiError {
+    fn from(err: conn_orbit::HubError) -> Self {
         match err {
-            conn_orbit::GatewayError::InvalidRequest(message) => Self::InvalidUrl { message },
+            conn_orbit::HubError::InvalidRequest(message) => Self::InvalidUrl { message },
             other => Self::Orbit {
                 message: other.to_string(),
                 reason: FfiOrbitErrorReason::Unreachable,

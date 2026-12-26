@@ -198,7 +198,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decides_like_t3() {
+    fn decides_like_upstream() {
         assert_eq!(
             decide("/api/devices", "GET", false),
             Decision::Forward { operate: false },

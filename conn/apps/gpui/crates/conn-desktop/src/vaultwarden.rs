@@ -284,7 +284,7 @@ impl SystemKeychain {
 /// previous one.
 ///
 /// A read that finds nothing under `current` copies the `previous` item there. The previous item
-/// stays, so a Commander still running, or rolled back to, keeps its connection; only
+/// stays, so a Conn still running, or rolled back to, keeps its connection; only
 /// disconnecting deletes both, or the old item would bring the connection back.
 struct MigratingKeychain<K> {
     current: K,
@@ -1380,7 +1380,7 @@ mod tests {
         assert_eq!(
             keychain.previous.stored().as_deref(),
             Some("synthetic-old"),
-            "a running or rolled back Commander keeps its connection"
+            "a running or rolled back Conn keeps its connection"
         );
 
         // A newer save wins over the previous item.
@@ -1766,7 +1766,7 @@ mod tests {
                 "clientSecret": account.client_secret,
                 "masterPassword": account.master_password,
             }),
-            "Keychain payload must store camelCase account JSON matching T3 Conn"
+            "Keychain payload must store camelCase account JSON matching upstream"
         );
 
         let status = f.service.status().await?;
@@ -2193,7 +2193,7 @@ mod tests {
                 server: "https://vault.example".to_owned(),
                 collection: fixture_collection(),
             }),
-            "GPUI must read connections saved by T3 Conn's Electron Keychain schema"
+            "GPUI must read connections saved by upstream's Electron Keychain schema"
         );
         Ok(())
     }

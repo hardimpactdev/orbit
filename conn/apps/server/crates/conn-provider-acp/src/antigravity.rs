@@ -1,4 +1,4 @@
-//! Google Antigravity: the `agy` CLI serving ACP (`agy acp`), as T3's Antigravity driver runs
+//! Google Antigravity: the `agy` CLI serving ACP (`agy acp`), as upstream's Antigravity driver runs
 //! it (`apps/server/src/provider/Drivers/AntigravityDriver.ts`, `antigravityAuthSupport.ts`,
 //! `acp/AntigravityAcpSupport.ts`, `orchestration-v2/Adapters/AntigravityAdapterV2.ts`).
 //!
@@ -178,9 +178,9 @@ impl AntigravitySettings {
 // ---- the executable -----------------------------------------------------------------------
 
 /// `AntigravityInstallation.resolve` for an agent this server did not install: the configured
-/// path, or `agy` on `PATH`. Only the `agy` CLI (`agy acp`) is supported; T3's managed
-/// runtime with its `localharness_external` sibling is installed by T3 itself, and this
-/// server installs nothing (Nick, 2026-11-14). A custom path is looked up as T3's
+/// path, or `agy` on `PATH`. Only the `agy` CLI (`agy acp`) is supported; upstream's managed
+/// runtime with its `localharness_external` sibling is installed by upstream itself, and this
+/// server installs nothing (Nick, 2026-11-14). A custom path is looked up as upstream's
 /// `resolveProviderCliOnPath` does (`resolveCommandPath`): any executable file, whatever its
 /// name, so a wrapper such as `agy-router` works. Blocking: call it off the runtime thread.
 pub(crate) fn resolve_executable(
@@ -211,11 +211,11 @@ const EXECUTABLE_MISSING: &str =
 /// opened in `cwd`. The unique temporary `cwd` in the session's `.meta` proves the session is
 /// ours; any other session stays. Blocking: call it off the runtime thread.
 ///
-/// Beyond T3: `antigravity-acp` must be a real folder inside the profile, not a symlink; the
+/// Beyond upstream: `antigravity-acp` must be a real folder inside the profile, not a symlink; the
 /// `conversations` and `brain` folders are resolved once, before anything is removed, and must
 /// lie inside it; a `.meta` that is a symlink proves nothing; and the files go only while the
 /// checked `.meta` is still the same file in the same folder. Removal stops at the first error, as in
-/// T3, and `.meta` goes last, so an incomplete cleanup keeps its ownership marker.
+/// Upstream, and `.meta` goes last, so an incomplete cleanup keeps its ownership marker.
 pub(crate) fn remove_session_files(profile: &Path, session_id: &str, cwd: &str) {
     if !is_native_session_id(session_id) {
         return;
@@ -319,7 +319,7 @@ fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 }
 
 /// The sessions whose `.meta` names `cwd`: what a check left behind when it ended with its
-/// `session/new` sent and unanswered, so no id names the session. Beyond T3, which keeps those
+/// `session/new` sent and unanswered, so no id names the session. Beyond upstream, which keeps those
 /// files. Each `.meta` is read, so call it only then.
 pub(crate) fn remove_sessions_in(profile: &Path, cwd: &str) {
     let conversations = profile.join("antigravity-acp").join("conversations");
@@ -412,9 +412,9 @@ pub(crate) fn directories(state_dir: &Path, instance_id: &str) -> Directories {
 }
 
 /// `prepareAntigravityProfile`: the profile folders (0700) and `antigravity-acp/settings.json`
-/// with the sign-in method (never a credential). Blocking. The browser check T3 runs (its
+/// with the sign-in method (never a credential). Blocking. The browser check upstream runs (its
 /// Node helper) is not needed: our helper is this server's own executable.
-/// The error is T3's text; T3 raises it as a transport error (`authSupportError`), not a
+/// The error is upstream's text; upstream raises it as a transport error (`authSupportError`), not a
 /// setup error, so a check shows its own fixed text instead.
 pub(crate) fn prepare_profile(
     dirs: &Directories,
@@ -455,7 +455,7 @@ fn read_enabled_mcp_names(config_file: &Path) -> Vec<String> {
     let Some(servers) = config["mcpServers"].as_object() else {
         return Vec::new();
     };
-    // T3's schema rejects the whole file when an entry's `disabled` is not a boolean.
+    // Upstream's schema rejects the whole file when an entry's `disabled` is not a boolean.
     if servers
         .values()
         .any(|s| !s.is_object() || !(s["disabled"].is_null() || s["disabled"].is_boolean()))
@@ -557,7 +557,7 @@ pub(crate) fn profile_mcp_servers(profile: &Path) -> Vec<String> {
     names
 }
 
-/// T3's `profileMcpLogFile`: `antigravity-acp/log/acp-server-t3-<uuid>.log` in the profile, one
+/// Upstream's `profileMcpLogFile`: `antigravity-acp/log/acp-server-t3-<uuid>.log` in the profile, one
 /// per `agy acp` process. The spawner passes it as `--log-file` when the profile lists enabled
 /// MCP servers, so the first prompt can ask that process which of them have settled.
 pub(crate) fn profile_mcp_log_file(profile: &Path) -> PathBuf {
@@ -593,7 +593,7 @@ impl Drop for LiveLog {
 }
 
 /// The loopback HTTP port of the agy process that wrote `log`: the first line that matches
-/// T3's `^I.* server\.go:\d+\] Language server listening on random port at (\d+) for HTTP\r?$`.
+/// Upstream's `^I.* server\.go:\d+\] Language server listening on random port at (\d+) for HTTP\r?$`.
 pub(crate) fn language_server_port(log: &str) -> Option<u16> {
     static PATTERN: std::sync::LazyLock<Option<regex_automata::meta::Regex>> =
         std::sync::LazyLock::new(|| {
@@ -608,7 +608,7 @@ pub(crate) fn language_server_port(log: &str) -> Option<u16> {
     let mut captures = pattern.create_captures();
     pattern.captures(log, &mut captures);
     let digits = log.get(captures.get_group(1)?.range())?;
-    // T3: `Number(...)`, an integer from 1 to 65535.
+    // Upstream: `Number(...)`, an integer from 1 to 65535.
     digits.parse::<u16>().ok().filter(|port| *port > 0)
 }
 
@@ -620,7 +620,7 @@ const TERMINAL_PROFILE_MCP_STATUSES: [&str; 3] = [
 ];
 
 /// Whether a `GetMcpServerStates` reply shows every one of `names` in a terminal state. A body
-/// that does not decode counts as settled, as T3's `Effect.orElseSucceed(() => true)`.
+/// that does not decode counts as settled, as upstream's `Effect.orElseSucceed(() => true)`.
 pub(crate) fn profile_mcp_servers_settled(body: &[u8], names: &[String]) -> bool {
     let Ok(reply) = serde_json::from_slice::<Value>(body) else {
         return true;
@@ -635,7 +635,7 @@ pub(crate) fn profile_mcp_servers_settled(body: &[u8], names: &[String]) -> bool
     };
     let mut complete = std::collections::HashSet::new();
     for state in states {
-        // T3's schema: `{spec: {serverName: string}, status: string}`; one bad entry fails all.
+        // Upstream's schema: `{spec: {serverName: string}, status: string}`; one bad entry fails all.
         let (Some(name), Some(status)) = (
             state["spec"]["serverName"].as_str(),
             state["status"].as_str(),
@@ -649,9 +649,9 @@ pub(crate) fn profile_mcp_servers_settled(body: &[u8], names: &[String]) -> bool
     names.iter().all(|name| complete.contains(name.as_str()))
 }
 
-/// `GetMcpServerStates` on agy's own language server at `127.0.0.1:<port>`, as T3 posts it
+/// `GetMcpServerStates` on agy's own language server at `127.0.0.1:<port>`, as upstream posts it
 /// (Connect protocol, JSON, `{}`). Loopback only, to the agy process this session started.
-/// `true` when every one of `names` has settled, or when the call fails (T3 then stops
+/// `true` when every one of `names` has settled, or when the call fails (upstream then stops
 /// waiting). The caller bounds the time.
 pub(crate) async fn profile_mcp_servers_ready(port: u16, names: &[String]) -> bool {
     match get_mcp_server_states(port).await {
@@ -660,7 +660,7 @@ pub(crate) async fn profile_mcp_servers_ready(port: u16, names: &[String]) -> bo
     }
 }
 
-/// The reply body of a 2xx answer; `None` for any failure, other status or a redirect (T3's
+/// The reply body of a 2xx answer; `None` for any failure, other status or a redirect (upstream's
 /// fetch uses `redirect: "error"`).
 async fn get_mcp_server_states(port: u16) -> Option<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -748,7 +748,7 @@ fn link_user_configuration(profile: &Path, gemini: &Path) {
         "AGENTS.md",
         "GEMINI.md",
         "config/skills.json",
-        // T3 #47994: the global MCP servers; the private GEMINI_HOME still isolates hooks.
+        // Upstream #47994: the global MCP servers; the private GEMINI_HOME still isolates hooks.
         "config/mcp_config.json",
     ] {
         let target = gemini.join(relative);
@@ -814,13 +814,13 @@ pub(crate) fn quote(value: &str) -> String {
 /// --app-data-dir <app_data> [--log-file <log>]`, the inherited environment without the keys the driver owns
 /// (`removedEnvironmentKeys`), then its own. `TMPDIR` is the process's own temp folder.
 /// One accepted difference: `BROWSER` runs this server (`<self> antigravity-browser -- %s`),
-/// where T3 runs its Node with an inline script; both only report the sign-in URL.
-/// Another: T3 passes `antigravity-acp` to every process; Conn passes the process's slot
+/// where upstream runs its Node with an inline script; both only report the sign-in URL.
+/// Another: upstream passes `antigravity-acp` to every process; Conn passes the process's slot
 /// (`threads/<key>` or `disposable/<uuid>`, `antigravity_slot`), so a boot resumes only its
 /// own thread's conversations.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the launch input T3 builds from these parts"
+    reason = "the launch input upstream builds from these parts"
 )]
 pub(crate) fn launch(
     executable: &Path,
@@ -912,7 +912,7 @@ fn ca_bundle(base_env: &[(String, String)]) -> Option<String> {
 }
 
 /// `conn-server antigravity-browser -- <url>`: the stand-in browser. It reports the URL on
-/// stderr with T3's marker and exits 0, so the agent never opens a real browser.
+/// stderr with upstream's marker and exits 0, so the agent never opens a real browser.
 pub fn browser_main(args: &[String]) -> i32 {
     use std::io::Write;
     let url = args
@@ -922,7 +922,7 @@ pub fn browser_main(args: &[String]) -> i32 {
         .cloned()
         .unwrap_or_default();
     let line = format!("{AUTH_BROWSER_MARKER}{}\n", json!(url));
-    // A closed stderr means the client went away; T3's helper exits 0 then too.
+    // A closed stderr means the client went away; upstream's helper exits 0 then too.
     let _ = std::io::stderr().write_all(line.as_bytes());
     0
 }
@@ -977,7 +977,7 @@ fn session_meta(initialize: &Value, servers: &[conn_provider::McpServer]) -> Opt
 /// eagerly and ignore the key; it is sent from this release on (and to an unknown version).
 const EAGER_MCP_RELEASE: [u64; 3] = [1, 5, 26];
 
-/// `antigravitySessionMeta`. Conn's own deviation from T3: `eagerMcpServers` names every
+/// `antigravitySessionMeta`. Conn's own deviation from upstream: `eagerMcpServers` names every
 /// server the session passes (they are all Conn's own), so its tools stay in the prompt
 /// rather than behind tool search, as they were before agy 1.5.26.
 pub(crate) fn setup_meta(
@@ -1556,7 +1556,7 @@ pub static ANTIGRAVITY: Flavor = Flavor {
         subagent,
     }),
     tool_outlives_prompt: Some(tool_outlives_prompt),
-    // T3 sends Conn's server as HTTP with the bearer in `headers` when agy offers HTTP
+    // Upstream sends Conn's server as HTTP with the bearer in `headers` when agy offers HTTP
     // (1.5.26+). Conn keeps agy on the stdio bridge with no bearer in the entry: agy 1.5.25
     // persists entry `env` per conversation and resumes other threads' conversations on boot,
     // so a persisted entry could win the process-wide `conn` name. The bridge inherits the
@@ -1713,7 +1713,7 @@ pub(crate) fn is_wake(params: &Value) -> bool {
 
 /// `ProviderError::Failed` operation of an error reply that asks for a Google sign-in.
 pub(crate) const SIGN_IN_REQUIRED: &str = "sign-in-required";
-/// `ProviderError::Failed` operation of an error reply whose details T3 shows.
+/// `ProviderError::Failed` operation of an error reply whose details upstream shows.
 pub(crate) const RECEIVE_RESPONSE: &str = "receive-response";
 /// `AntigravityDriver.ts`'s `PYTHON_SOCKS_REQUIRED`, copied by hand.
 pub(crate) const PYTHON_SOCKS_REQUIRED: &str = "python-socks is required to use a SOCKS proxy";
@@ -1721,7 +1721,7 @@ pub(crate) const PYTHON_SOCKS_REQUIRED: &str = "python-socks is required to use 
 const NO_BROWSER_PREFIX: &str = "No browser is available here";
 
 /// `isAntigravitySignInRequiredError` for an error reply (auth required, or the native CLI's
-/// browser sign-in that cannot open), and the `python-socks` details T3 passes on. The other
+/// browser sign-in that cannot open), and the `python-socks` details upstream passes on. The other
 /// replies keep the generic failure.
 fn rpc_failure(error: &crate::protocol::RpcError) -> Option<conn_provider::ProviderError> {
     let detail = conn_provider_support::redact::redact(&error.message);
@@ -1753,7 +1753,7 @@ fn rpc_failure(error: &crate::protocol::RpcError) -> Option<conn_provider::Provi
 pub(crate) struct Observed {
     pub installed: bool,
     pub version: Option<String>,
-    /// `null` until checked; then T3's status of the last check or session.
+    /// `null` until checked; then upstream's status of the last check or session.
     pub status: Option<&'static str>,
     pub authenticated: bool,
     /// The agent asked for a sign-in (`onAuthRequired`): the entry says so, and health checks
@@ -1761,7 +1761,7 @@ pub(crate) struct Observed {
     pub signed_out: bool,
     pub message: Option<String>,
     pub models: Vec<Value>,
-    /// The thinking option each model reported while selected (T3's `thinkingLevels`);
+    /// The thinking option each model reported while selected (upstream's `thinkingLevels`);
     /// `None`: it has none. One entry per listed model at most; cleared on sign-out.
     pub thinking_levels: std::collections::BTreeMap<String, Option<Value>>,
     /// The agent's commands (`onAvailableCommands`), machine-wide.
@@ -1854,7 +1854,7 @@ pub(crate) fn entry(
     } else {
         json!({"status": "unknown", "type": settings.auth_method})
     };
-    // T3's sign-out is Google's; credentials leave through the settings. Without this the
+    // Upstream's sign-out is Google's; credentials leave through the settings. Without this the
     // clients fall back to `setup.canAuthenticate` and offer a sign-out this server refuses.
     if settings.uses_credentials() {
         auth["canLogout"] = json!(false);
@@ -1895,8 +1895,8 @@ pub(crate) fn entry(
     );
     entry.insert("skills".into(), json!([]));
     // Orbit installs and updates every provider CLI and owns `PATH`; this server installs
-    // nothing (Nick, 2026-11-20). T3 says `canInstall: true` for its managed runtime.
-    // T3 always says `canAuthenticate: true`. This server serves only the credential check
+    // nothing (Nick, 2026-11-20). Upstream says `canInstall: true` for its managed runtime.
+    // Upstream always says `canAuthenticate: true`. This server serves only the credential check
     // (an API key or Agent Platform), not Google sign-in: providers sign in through Orbit's
     // AI router (Nick, 2026-11-20).
     entry.insert(
@@ -2040,7 +2040,7 @@ fn merge_live_thinking_config(existing: Option<&Value>, next: Option<Value>) -> 
 }
 
 /// `observeThinkingLevels`: the thinking option the selected model reports. Levels stay until
-/// sign-out, also for a model the agent no longer lists, as T3 keeps them.
+/// sign-out, also for a model the agent no longer lists, as upstream keeps them.
 /// When `authoritative` is false (live session updates), `currentValue` is stripped for
 /// previously unobserved models and cached defaults are preserved.
 fn observe_thinking_levels(
@@ -2186,7 +2186,7 @@ fn bounded_text(value: &Value, max: usize) -> String {
         .collect()
 }
 
-/// `choiceId`: the empty value as T3's placeholder, else a value without outer spaces.
+/// `choiceId`: the empty value as upstream's placeholder, else a value without outer spaces.
 fn choice_id(value: &str) -> Option<String> {
     if value.is_empty() {
         return Some("_t3/empty".to_owned());
@@ -2525,7 +2525,7 @@ pub(crate) enum SteerUpdateAction {
 
 /// Antigravity ends each model reply with `usage_update`. When a prompt-steer arrives while a
 /// reply is in flight, `agy acp` can finish that reply first and then handle the steer in a
-/// follow-up reply within the same turn (T3 #49057).
+/// follow-up reply within the same turn (upstream #49057).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PromptSteerBoundary {
     reply_open: bool,
@@ -2818,7 +2818,7 @@ mod tests {
         }
     }
 
-    /// T3's `resolveCommandPath`: a custom path is any executable file, whatever its name, so
+    /// Upstream's `resolveCommandPath`: a custom path is any executable file, whatever its name, so
     /// a wrapper such as `agy-router` works by path and on `PATH`.
     #[cfg(unix)]
     #[test]
@@ -3006,7 +3006,7 @@ mod tests {
 
     /// agy 1.5.26 loads client MCP servers lazily behind `call_mcp_tool`; the session names
     /// Conn's own servers in `eagerMcpServers` so their tools stay in the prompt. Earlier
-    /// releases get T3's meta unchanged.
+    /// releases get upstream's meta unchanged.
     #[test]
     fn session_meta_loads_conn_mcp_servers_eagerly_from_1_5_26() {
         let conn = conn_provider::McpServer {
@@ -3054,7 +3054,7 @@ mod tests {
         assert!(setup_meta(&json!({"agentInfo": {"version": "1.5.26"}}), false, &[]).is_none());
     }
 
-    /// T3 #47994 and #48019: the global `mcp_config.json` is linked into the private profile
+    /// Upstream #47994 and #48019: the global `mcp_config.json` is linked into the private profile
     /// (replacing the CLI's 0-byte placeholder, never a file with content), and the first
     /// prompt waits for its enabled servers.
     #[cfg(unix)]
@@ -3086,7 +3086,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// T3 #51392 and #51783: plugin MCP servers are reported as `<plugin>_<server>`, and plugins
+    /// Upstream #51392 and #51783: plugin MCP servers are reported as `<plugin>_<server>`, and plugins
     /// that `agy` skips (no manifest, unparseable first manifest, disabled without override, or
     /// disabled in `config.json`) are excluded.
     #[test]
@@ -3181,8 +3181,8 @@ mod tests {
 
     // ---- ports of `AntigravityProvider.test.ts` ------------------------------------------
 
-    /// T3's `commands` and `expectedCommands`.
-    fn t3_commands() -> (Value, Value) {
+    /// Upstream's `commands` and `expectedCommands`.
+    fn upstream_commands() -> (Value, Value) {
         (
             json!([{"name": "plan", "description": "Create a plan",
                     "input": {"type": "text", "hint": "What to plan"}},
@@ -3245,7 +3245,7 @@ mod tests {
     /// "publishes session metadata and native commands without another health probe".
     #[test]
     fn publishes_session_metadata_and_native_commands() {
-        let (commands, expected) = t3_commands();
+        let (commands, expected) = upstream_commands();
         let ready = signed_in("/workspace");
         let next = available_commands(
             &ready,
@@ -3262,7 +3262,7 @@ mod tests {
     /// "keeps a workspace's native commands when the catalog reports its own".
     #[test]
     fn keeps_a_workspaces_native_commands_when_the_catalog_reports_its_own() {
-        let (commands, expected) = t3_commands();
+        let (commands, expected) = upstream_commands();
         let ready = signed_in("/workspace");
         let next = available_commands(
             &ready,
@@ -3286,7 +3286,7 @@ mod tests {
     fn clears_all_account_metadata_on_authentication_failure() {
         let settings = AntigravitySettings::from_instance(Some(&json!({"enabled": true,
             "config": {"authMethod": "gemini-api-key", "apiKey": "k"}})));
-        let (commands, _) = t3_commands();
+        let (commands, _) = upstream_commands();
         let ready = available_commands(
             &signed_in("/workspace"),
             &commands,
@@ -3346,7 +3346,7 @@ mod tests {
         assert!(!needs_session(&checked));
     }
 
-    /// T3's `observeThinkingLevels` keeps what each model reported until sign-out, also for
+    /// Upstream's `observeThinkingLevels` keeps what each model reported until sign-out, also for
     /// a model a later full model list no longer offers.
     #[test]
     fn thinking_levels_stay_until_sign_out() {
@@ -3445,7 +3445,7 @@ mod tests {
         // A server agy has not listed yet is not settled.
         assert!(!profile_mcp_servers_settled(b"{}", &names));
         assert!(!profile_mcp_servers_settled(br#"{"states":[]}"#, &names));
-        // A reply that does not decode ends the wait, as T3's `orElseSucceed(() => true)`.
+        // A reply that does not decode ends the wait, as upstream's `orElseSucceed(() => true)`.
         for broken in [
             &b"nope"[..],
             b"[]",

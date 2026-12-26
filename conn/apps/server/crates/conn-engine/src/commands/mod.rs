@@ -102,7 +102,7 @@ pub(crate) enum Effect {
     #[serde(rename = "provider-turn.interrupt")]
     Interrupt { thread_id: String, run_id: String },
     /// Stop ended the run before the provider accepted its turn: the start still in flight is
-    /// abandoned (T3 cancels `provider-turn.start`). Runs at once, outside the lane.
+    /// abandoned (upstream cancels `provider-turn.start`). Runs at once, outside the lane.
     #[serde(rename = "provider-turn.abandon-start")]
     AbandonStart { thread_id: String, run_id: String },
     /// Stop on a thread whose latest run settled while its background work still runs: the
@@ -113,7 +113,7 @@ pub(crate) enum Effect {
     Respond { thread_id: String, request: Value },
     /// Ends the provider session; a workspace move does this too. Its MCP credential is
     /// revoked when the process ends, and kept for the thread's next session while a shared
-    /// process (Codex's `app-server`) still runs, as T3 does.
+    /// process (Codex's `app-server`) still runs, as upstream does.
     #[serde(rename = "provider-session.detach")]
     CloseSession { thread_id: String },
     /// Ends every provider session of a deleted or settled thread, the ones a fresh run moved
@@ -128,7 +128,7 @@ pub(crate) enum Effect {
     /// Its outbox row outlives a server update, so each field a later build adds takes
     /// `#[serde(default)]`: a row stored before the field existed still decodes.
     /// `ids`: HTML renders as (owner thread, id). `attachment_ids`: files a queued edit
-    /// dropped, removed unless the thread still names them (T3's `skipReferenced`).
+    /// dropped, removed unless the thread still names them (upstream's `skipReferenced`).
     #[serde(rename = "attachment.cleanup")]
     CleanupAttachments {
         thread_id: String,
@@ -138,7 +138,7 @@ pub(crate) enum Effect {
         attachment_ids: Vec<String>,
     },
     /// Tells the host a remote task of `thread_id` now owes its thread there a stop, so its
-    /// follower runs again (T3's `RemoteDelegation.start` stream of `subagent.updated`).
+    /// follower runs again (upstream's `RemoteDelegation.start` stream of `subagent.updated`).
     #[serde(rename = "delegated-task.remote-changed")]
     RemoteTaskChanged { thread_id: String, task_id: String },
     /// Has the host disable the scheduled tasks bound to a settled thread. It runs beside the
@@ -177,7 +177,7 @@ fn close_reason<'de, D: serde::Deserializer<'de>>(
 pub(crate) enum CommandError {
     /// The client asked for something this state does not allow. A typed `Fail`.
     Rejected(String),
-    /// A send to an archived thread: T3 `ThreadManagementThreadArchivedError`, with its message.
+    /// A send to an archived thread: upstream `ThreadManagementThreadArchivedError`, with its message.
     ThreadArchived(String),
     /// The provider admission hook refused a selection ([`admit_selection`]). Never recorded.
     SelectionRefused(SelectionRefusal),
@@ -276,7 +276,7 @@ pub(super) fn decode<T: for<'de> Deserialize<'de>>(command: Value) -> Result<T, 
     serde_json::from_value(command).or_else(|e| reject(format!("invalid command: {e}")))
 }
 
-/// T3's `ModelSelection` decodes legacy provider names and MCP's option map before storage.
+/// Upstream's `ModelSelection` decodes legacy provider names and MCP's option map before storage.
 pub(crate) fn normalize_model_selection(selection: &Value) -> Value {
     let mut out = selection.clone();
     if out["instanceId"].is_null() && out["provider"].is_string() {
@@ -457,7 +457,7 @@ pub(super) fn thread_patch(
     let mut thread = live_thread(tx, &thread_id)?;
     let now = tx.now().to_owned();
     patch(&mut thread, &now)?;
-    // T3's `dispatchThreadMutation` records the event even when nothing changed (a re-pin keeps
+    // Upstream's `dispatchThreadMutation` records the event even when nothing changed (a re-pin keeps
     // `updatedAt`); a retry of the same command id is answered by its receipt instead.
     let cid = command["commandId"].as_str().map(str::to_owned);
     tx.append(
@@ -468,7 +468,7 @@ pub(super) fn thread_patch(
     Ok(vec![])
 }
 
-/// T3's `dispatchThreadMutation` refuses settle, unsettle, snooze, unsnooze, auto-settle,
+/// Upstream's `dispatchThreadMutation` refuses settle, unsettle, snooze, unsnooze, auto-settle,
 /// pin, unpin and both reorders on an archived thread before any other check of its own.
 pub(super) fn refuse_archived(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
     let thread_id = command["threadId"].as_str().unwrap_or_default();

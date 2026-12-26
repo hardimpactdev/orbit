@@ -1,9 +1,9 @@
-//! Buffered delivery of streamed assistant text, as T3's `assistantStreaming.ts` and
+//! Buffered delivery of streamed assistant text, as upstream's `assistantStreaming.ts` and
 //! `RunExecutionService` do it.
 //!
 //! - A running `assistant_message` node is never stored or shown.
 //! - A streaming assistant message, or a streaming `assistant_message` or `reasoning` turn
-//!   item, is stored only when this filter lets it through. In `paragraph` mode (T3's
+//!   item, is stored only when this filter lets it through. In `paragraph` mode (upstream's
 //!   default) that is at a Markdown boundary, at most every 400 ms, with the text cut at the
 //!   boundary; a held snapshot is stored whole once its message has been idle for 800 ms. In
 //!   `turn` mode no streaming snapshot is stored.
@@ -24,14 +24,14 @@ use crate::store::Draft;
 pub enum ResponseStreamingMode {
     /// Only the final text of a message is stored.
     Turn,
-    /// Text is delivered at Markdown boundaries (T3's default).
+    /// Text is delivered at Markdown boundaries (upstream's default).
     #[default]
     Paragraph,
 }
 
 impl ResponseStreamingMode {
     /// The settings value; anything but `"turn"` (also the retired `"token"`) is `paragraph`,
-    /// as the T3 server decodes it with its default.
+    /// as the upstream server decodes it with its default.
     pub fn from_setting(value: Option<&str>) -> Self {
         match value {
             Some("turn") => Self::Turn,
@@ -41,15 +41,15 @@ impl ResponseStreamingMode {
 }
 
 /// Long enough to ride out normal gaps between chunks; short enough that text written before a
-/// long tool call does not look lost (T3's `ASSISTANT_IDLE_FLUSH_MS`).
+/// long tool call does not look lost (upstream's `ASSISTANT_IDLE_FLUSH_MS`).
 pub(crate) const IDLE_FLUSH_MS: u64 = 800;
-/// At most one delivery per message in this window (T3's throttle).
+/// At most one delivery per message in this window (upstream's throttle).
 const THROTTLE_MS: u64 = 400;
 /// Open streamed messages tracked at once. A provider that never finishes a message cannot
 /// grow the list: the oldest track goes.
 pub(crate) const MAX_TRACKS: usize = 64;
 
-/// Where the scan of a message's terminated lines stands (T3's `AssistantTextScan`).
+/// Where the scan of a message's terminated lines stands (upstream's `AssistantTextScan`).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Scan {
     text: String,
@@ -141,7 +141,7 @@ fn section_title(line: &str) -> bool {
     close > 0 && matches!(inner.get(close + 2..), Some(b"" | b":"))
 }
 
-/// T3's `advanceScan`: scans the terminated lines of `text`, resuming after `previous` when
+/// Upstream's `advanceScan`: scans the terminated lines of `text`, resuming after `previous` when
 /// `text` extends it.
 fn advance(previous: &Scan, text: &str) -> Scan {
     let resumed = text.starts_with(previous.text.as_str());
@@ -206,7 +206,7 @@ fn advance(previous: &Scan, text: &str) -> Scan {
     }
 }
 
-/// T3's `readyBoundary`: the partial line may still change, so its list item start is
+/// Upstream's `readyBoundary`: the partial line may still change, so its list item start is
 /// checked here, not kept in the scan.
 fn ready_boundary(scan: &Scan) -> Option<usize> {
     if scan.open_fence.is_none() && scan.line_start > 0 && !scan.title_awaiting_content {
@@ -229,7 +229,7 @@ fn ready_boundary(scan: &Scan) -> Option<usize> {
     scan.boundary
 }
 
-/// T3's `splitBufferedAssistantText`: the part that may be shown, and the rest.
+/// Upstream's `splitBufferedAssistantText`: the part that may be shown, and the rest.
 #[cfg(test)]
 fn split(text: &str) -> (&str, &str) {
     match ready_boundary(&advance(&Scan::default(), text)) {
@@ -283,7 +283,7 @@ fn with_text(mut draft: Draft, text: &str) -> Draft {
     draft
 }
 
-/// The filter T3's `makeAssistantStreamingFilter` makes, one per provider session's event
+/// The filter upstream's `makeAssistantStreamingFilter` makes, one per provider session's event
 /// pump. Times are milliseconds by the engine's clock.
 pub(crate) struct AssistantStreaming {
     mode: ResponseStreamingMode,
@@ -308,7 +308,7 @@ impl AssistantStreaming {
         }
     }
 
-    /// The mode for the next snapshots (T3 reads it at each run start).
+    /// The mode for the next snapshots (upstream reads it at each run start).
     pub(crate) fn set_mode(&mut self, mode: ResponseStreamingMode) {
         self.mode = mode;
     }
@@ -463,7 +463,7 @@ impl AssistantStreaming {
     }
 
     /// The root run of `thread_id` settled: its messages are closed, nothing of it is flushed
-    /// later (T3 skips the root thread's idle flushes once the run is finalized).
+    /// later (upstream skips the root thread's idle flushes once the run is finalized).
     pub(crate) fn forget_thread(&mut self, thread_id: &str) {
         self.tracks.retain(|t| t.thread_id != thread_id);
     }
@@ -558,7 +558,7 @@ mod tests {
 
     const P: ResponseStreamingMode = ResponseStreamingMode::Paragraph;
 
-    // The cases of T3's `assistantStreaming.test.ts`, "paragraph streaming holds and
+    // The cases of upstream's `assistantStreaming.test.ts`, "paragraph streaming holds and
     // idle-delivers".
     #[test]
     fn an_unfinished_code_fence() {

@@ -120,7 +120,7 @@ test(
         await power(copy.id, "sleep");
         // The visitor who opens the page wakes it.
         expect(marks(copy.domain)).toBe("AB");
-        await until("the Gateway to hear of it", 20, () => show(copy.id).power === "awake");
+        await until("the Hub to hear of it", 20, () => show(copy.id).power === "awake");
         slots(1);
         facts.push({ hub: await restartHub(w) });
         await steps.online(node);
@@ -149,7 +149,7 @@ test(
         await until("the second Finish", 30, () => (again = api(w, at + "/finish", "POST")).code !== "extension.busy");
         expect([again!.status, again!.data.kind]).toEqual([202, "tasks.finish"]);
         expect(await wait(again!.data.id)).toMatchObject({ status: "succeeded", result: { candidate_commit: candidate, already_finishing: true } });
-        // This Gateway has no GitHub App any more, so the publication ends there and says so.
+        // This Hub has no GitHub App any more, so the publication ends there and says so.
         await until("the end of the publication", 30, () => kinds("tasks.publish").length > 0 && kinds("tasks.publish").every((op) => op.status !== "running"));
         matches(kinds("tasks.publish")[0], { status: "failed", error: expect.stringContaining("no GitHub App") });
         const reviewed = task(web);

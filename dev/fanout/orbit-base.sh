@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Keep the Orbit fan-out base current: one command brings the stopped base to orbit's main head, builds and installs the
-# runtime in its inner fleet, checks the inner Gateway, and snapshots it, so every new clone starts current.
+# runtime in its inner fleet, checks the inner Hub, and snapshots it, so every new clone starts current.
 #
 # Commands:
 #   seed       Beast only, once: make the standalone base `orbit-base` from a full copy of a standalone Ubuntu 26.04
@@ -10,12 +10,12 @@
 #              DNAT (10.232.2.1:3128 -> host bridge), resets nested Incus and bootstraps fresh Ubuntu 26.04 inner guests
 #              (`gateway`, `app-dev`, `app-prod`), then refreshes (or snapshots with --no-refresh).
 #   refresh    skip it all when idle: stopped, and the newest snapshot's record names main's head, these scripts, the
-#              inner base snapshots, a runtime and a healthy Gateway. Otherwise: set the base's memory limit, start it
+#              inner base snapshots, a runtime and a healthy Hub. Otherwise: set the base's memory limit, start it
 #              (capacity rule and guard), keep the inner hub.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=test, WSS realtime),
 #              its egress proxy drop-in (<prefix>-egress-proxy.conf), and the inner guests' limits, bring /srv/workspace
 #              to main at origin/main, ensure the container-local Rust toolchain, build the runtime (gateway and agent,
 #              release, under the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it
-#              (orbit-runtime-refresh), trust the Fleet Root CA in gateway, check the inner Gateway, keep the inner fleet
+#              (orbit-runtime-refresh), trust the Fleet Root CA in gateway, check the inner Hub, keep the inner fleet
 #              joined (fanout-fleet.py join), converge both nodes in full, retake the inner guests' `base` snapshots,
 #              stop cleanly, snapshot the container and its inner volume as base-<YYYYMMDD-HHMM>-<orbit sha12>, record
 #              it and prune.
@@ -172,7 +172,7 @@ idle_reason() { # idle_reason <orbit-head>
 bring_current() {
   local t timings=()
   wait_outer_systemd "$BASE"
-  if ! cx "$BASE" incus info "$INNER_GATEWAY" >/dev/null 2>&1; then
+  if ! cx "$BASE" incus info "$INNER_HUB" >/dev/null 2>&1; then
     tooling_push "$BASE"
     t=$SECONDS; cx "$BASE" /root/inner-setup.sh || die "inner-setup.sh failed in $BASE"; timings+=("inner-setup $((SECONDS - t))s")
   fi
@@ -183,9 +183,9 @@ bring_current() {
   else
     say "$BASE: no runtime installed yet (initial seed); skipping pre-build gateway health check"
   fi
-  gateway_unit_fix "$BASE"
-  gateway_env_ensure "$BASE"
-  gateway_proxy_ensure "$BASE"
+  hub_unit_fix "$BASE"
+  hub_env_ensure "$BASE"
+  hub_proxy_ensure "$BASE"
   inner_limits "$BASE"
   guard_phase
   t=$SECONDS; sync_workspace "$BASE"; timings+=("sources $((SECONDS - t))s")
@@ -194,7 +194,7 @@ bring_current() {
   t=$SECONDS; runtime_install "$BASE" "$FORCE"; timings+=("runtime $((SECONDS - t))s")
   RUNTIME_ID=$(runtime_id "$BASE") RUNTIME_COMMIT=$(runtime_commit "$BASE")
   wait_fleet "$BASE" 120
-  gateway_ca_trust "$BASE"
+  hub_ca_trust "$BASE"
   HEALTH=ok
   t=$SECONDS; fleet_join "$BASE"; timings+=("fleet $((SECONDS - t))s")
   t=$SECONDS; fleet_converge "$BASE"; timings+=("converge $((SECONDS - t))s")
@@ -220,12 +220,12 @@ cmd_refresh() {
   say "refresh needed: $idle"
   if [ "$DRY_RUN" = 1 ]; then
     cat <<EOF
-  1. limits.memory $BASE_MEMORY on $BASE; start it (capacity rule and guard); wait for the inner Gateway's health;
+  1. limits.memory $BASE_MEMORY on $BASE; start it (capacity rule and guard); wait for the inner Hub's health;
      hub.env (ORBIT_DOMAIN_SUFFIX=$INNER_DOMAIN_SUFFIX, WSS realtime); <prefix>-egress-proxy.conf drop-in on the inner
-     Gateway (proxy from the inner fleet, NO_PROXY $INNER_NO_PROXY); the inner guests' limits (inner-setup.sh limits)
+     Hub (proxy from the inner fleet, NO_PROXY $INNER_NO_PROXY); the inner guests' limits (inner-setup.sh limits)
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files); container-local Rust toolchain
   3. cargo build --locked --release -p orbit-hub -p orbit-agent as agent, when the runtime does not fit HEAD; orbit-runtime-refresh
-  4. the inner Gateway's health + Fleet Root CA trust; the inner fleet joined (fanout-fleet.py join: node:add only when needed,
+  4. the inner Hub's health + Fleet Root CA trust; the inner fleet joined (fanout-fleet.py join: node:add only when needed,
      the agent, every role active); one full node.converge of app-dev and app-prod (fanout-fleet.py converge), which must succeed;
      stop ${INNER_GUESTS[*]} and retake their base snapshots
   5. stop $BASE; snapshot it and its inner volume as base-<YYYYMMDD-HHMM>-${head:0:12}; record; prune to $KEEP
@@ -309,7 +309,7 @@ cmd_seed() {
   1. create fresh btrfs custom volume $POOL/inner-$BASE ($INNER_VOLUME_SIZE, zfs.block_mode=true, security.shifted=true)
   2. incus copy $SOURCE_INSTANCE --instance-only -> $STAGE_POOL (full) -> $BASE on $POOL (root $BASE_ROOT_SIZE); delete stage container
   3. unset volatile MAC and ID map keys; ACL $BASE for $bridge_ip/32; eth0 on $NETWORK ($address, ACL $PROXY_ACL,$BASE);
-     explicit proxy env vars for $bridge_ip:3128; fence T3 and GitHub token timer at $FENCE_MARKER
+     explicit proxy env vars for $bridge_ip:3128; fence upstream and GitHub token timer at $FENCE_MARKER
   4. boot $BASE, remove stale files, rebind outer proxy files + DNAT ($INNER_PROXY:3128 -> $bridge_ip:3128),
      reset nested Incus cleanly, run inner-setup.sh to bootstrap fresh Ubuntu 26.04 gateway, app-dev and app-prod
   5. refresh (or snapshot with --no-refresh)

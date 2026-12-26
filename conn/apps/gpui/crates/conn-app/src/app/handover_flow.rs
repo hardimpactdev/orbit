@@ -12,7 +12,7 @@ use conn_panel_browser::handover_observer::{
 use conn_panel_browser::handover_queue;
 use gpui_kit::{AsyncWindowContext, Context, Task, WeakEntity, Window};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::auto_reload::{self, AutoRestore, PreGo};
 use crate::handover::cutover::{
     self, ClientPages, CommitStep, CutoverResult, HostIncarnation, Offer, OutgoingEnd,
@@ -217,7 +217,7 @@ fn launch_prewarm(_bundle: &Path, _args: &[String]) -> std::io::Result<()> {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// The sidebar update button: hands over to the new version, after an agent request ends
     /// unless the user clicks again. Only an exclusive app hands over: a guest (pre-warmed or
     /// not) never starts a nested one.
@@ -2115,7 +2115,7 @@ impl ConnApp {
     reason = "the click's whole state, moved into its task"
 )]
 async fn hand_over_ready(
-    this: WeakEntity<ConnApp>,
+    this: WeakEntity<ConnMacApp>,
     cx: &mut AsyncWindowContext,
     dir: PathBuf,
     started: Option<Started>,
@@ -2386,7 +2386,7 @@ fn quiesce(dir: &Path) {
 }
 
 /// Subscribes `connection` to agent panel requests, unless this copy still waits for the old
-/// process: it subscribes then ([`ConnApp::start_exclusive`]).
+/// process: it subscribes then ([`ConnMacApp::start_exclusive`]).
 pub(super) fn serve_agent_panels(connection: &conn_client::Connection, device: String) {
     if handover::outgoing_alive() {
         return;
@@ -2398,7 +2398,7 @@ pub(super) fn serve_agent_panels(connection: &conn_client::Connection, device: S
 
 /// The final admission gate before GO: refuses new agent calls, then waits for every admitted
 /// one to finish, its server reply included, up to [`handover::AGENT_DRAIN_TIMEOUT`]. Returns
-/// whether none is left; when one is, the handover is called off ([`ConnApp::fail_handover`]
+/// whether none is left; when one is, the handover is called off ([`ConnMacApp::fail_handover`]
 /// admits calls again).
 pub(super) async fn drain_agent_calls(executor: &gpui_kit::BackgroundExecutor) -> bool {
     handover::drain_agent_calls();

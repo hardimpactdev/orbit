@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Creates Orbit's standing fixture Project on an inner fleet through the Gateway's API only, and brings it to its
+# Creates Orbit's standing fixture Project on an inner fleet through the Hub's API only, and brings it to its
 # wanted state. Safe to run again: each step checks what exists and changes only what differs.
 #
 #   dev/fixture/fixture-setup.sh                          # the fleet in fan-out clone orbit-fixture (run on its host)
@@ -14,7 +14,7 @@
 #   fixture.test (instance:clone of the default, release containers), each with its own database and websocket app.
 #   The default deploys the branch head; the production Instance gets its first release when it has none.
 #
-# Needs: app-dev with app-dev, database and websocket active; app-prod with app-prod active; the Gateway's domain suffix
+# Needs: app-dev with app-dev, database and websocket active; app-prod with app-prod active; the Hub's domain suffix
 # `test` (ORBIT_DOMAIN_SUFFIX), so both domains are private Routes.
 
 set -euo pipefail
@@ -197,6 +197,6 @@ fx_log "production Instance $prod at https://$FIXTURE_PROD_DOMAIN, live $live"
 
 for domain in "$FIXTURE_DEV_DOMAIN" "$FIXTURE_PROD_DOMAIN"; do
 	publication=$(fx_api GET "/routes?limit=100" | fx_json "next((r['publication'] for r in d['data'] if r['domain'] == '$domain'), None)")
-	[[ $publication == private ]] || fx_die "Route $domain is ${publication:-missing}, not private: set ORBIT_DOMAIN_SUFFIX=test for the Gateway"
+	[[ $publication == private ]] || fx_die "Route $domain is ${publication:-missing}, not private: set ORBIT_DOMAIN_SUFFIX=test for the Hub"
 done
 fx_log "ready: run dev/fixture/fixture-proof.sh"

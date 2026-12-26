@@ -16,7 +16,7 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::review_threads::{CurrentRevision, PullRequestThreadsStation, ReviewThreadFuture};
+use crate::review_threads::{CurrentRevision, PullRequestThreadsConnServer, ReviewThreadFuture};
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -25,7 +25,7 @@ const MOVED: &str = "cccccccccccccccccccccccccccccccccccccccc";
 pub(crate) fn source() -> PullRequestDiffSource {
     PullRequestDiffSource {
         environment_id: "env-1".to_owned(),
-        project_id: "station-project-7".to_owned(),
+        project_id: "conn-server-project-7".to_owned(),
         host: "github.com".to_owned(),
         expected_account_id: Some("acct-1".to_owned()),
         repository: "nckrtl/conn".to_owned(),
@@ -336,16 +336,16 @@ fn drafts_whose_line_went_away_are_kept_and_block_submission() {
     assert!(drafts.begin_submit(&moved, ReviewVerdict::Comment).is_ok());
 }
 
-/// Station's revision, with every call recorded.
+/// Conn Server's revision, with every call recorded.
 #[derive(Default)]
-struct Station {
+struct ConnServer {
     head: RefCell<Option<String>>,
     calls: RefCell<Vec<&'static str>>,
 }
 
-struct StationThreads(Rc<Station>);
+struct ConnServerThreads(Rc<ConnServer>);
 
-impl PullRequestThreadsStation for StationThreads {
+impl PullRequestThreadsConnServer for ConnServerThreads {
     fn revision(&self, input: PullRequestRef) -> ReviewThreadFuture<CurrentRevision> {
         assert_eq!(input.allow_stale, Some(false));
         self.0.calls.borrow_mut().push("detail");
@@ -442,8 +442,8 @@ fn approval() -> ReviewSubmission {
 
 #[test]
 fn a_review_goes_to_the_resolved_hub_project_after_the_revision_check() {
-    let station = Rc::new(Station::default());
-    let threads = PullRequestThreadsLoader::new(StationThreads(Rc::clone(&station)));
+    let conn_server = Rc::new(ConnServer::default());
+    let threads = PullRequestThreadsLoader::new(ConnServerThreads(Rc::clone(&conn_server)));
     let hub = Rc::new(Hub::default());
     let client = PullRequestReviewClient::new(HubClient(Rc::clone(&hub)));
     let outcome = block_on(client.submit(&threads, &source(), Some(&file()), &approval()));
@@ -462,12 +462,12 @@ fn a_review_goes_to_the_resolved_hub_project_after_the_revision_check() {
     );
     let reviews = hub.reviews.borrow();
     let (project, number, payload) = &reviews[0];
-    // Hub's slug, never the Station project ID.
+    // Hub's slug, never the Conn Server project ID.
     assert_eq!((project.as_str(), *number), ("conn", 715));
-    assert_ne!(project, "station-project-7");
+    assert_ne!(project, "conn-server-project-7");
     assert_eq!(payload["commitId"], json!(HEAD));
     assert_eq!(
-        *station.calls.borrow(),
+        *conn_server.calls.borrow(),
         ["detail", "detail", "activity", "detail"],
         "the revision is checked first, then the threads refresh"
     );
@@ -475,9 +475,9 @@ fn a_review_goes_to_the_resolved_hub_project_after_the_revision_check() {
 
 #[test]
 fn nothing_is_sent_when_the_pinned_revision_changed() {
-    let station = Rc::new(Station::default());
-    *station.head.borrow_mut() = Some(MOVED.to_owned());
-    let threads = PullRequestThreadsLoader::new(StationThreads(Rc::clone(&station)));
+    let conn_server = Rc::new(ConnServer::default());
+    *conn_server.head.borrow_mut() = Some(MOVED.to_owned());
+    let threads = PullRequestThreadsLoader::new(ConnServerThreads(Rc::clone(&conn_server)));
     let hub = Rc::new(Hub::default());
     let client = PullRequestReviewClient::new(HubClient(Rc::clone(&hub)));
     let outcome = block_on(client.submit(&threads, &source(), Some(&file()), &approval()));
@@ -492,7 +492,7 @@ fn nothing_is_sent_when_the_pinned_revision_changed() {
     assert!(hub.reviews.borrow().is_empty());
 
     // A submission pinned to another revision than the shown one is stale before any call.
-    *station.head.borrow_mut() = None;
+    *conn_server.head.borrow_mut() = None;
     let outcome = block_on(client.submit(&threads, &moved(), Some(&file()), &approval()));
     assert_eq!(
         outcome,

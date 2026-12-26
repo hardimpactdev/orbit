@@ -1,6 +1,6 @@
 //! Typed preview session and desktop tab relay RPCs (`preview.*`, `subscribePreviewEvents`).
 //!
-//! Mirrors T3 Conn's `apps/web/src/rpc/desktopTabRelay.ts` and
+//! Mirrors upstream's `apps/web/src/rpc/desktopTabRelay.ts` and
 //! `packages/client-runtime/src/state/preview.ts` against `conn-server`'s typed contract in
 //! `conn_contract::rpc::preview`.
 

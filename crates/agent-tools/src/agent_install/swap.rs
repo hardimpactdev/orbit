@@ -203,7 +203,7 @@ pub fn run(plan: &Plan, host: &mut impl Host) -> std::io::Result<InstallRecord> 
     retry_record_write(|| host.write_record(&path, &swapping))?;
     let (outcome, error) = swap(plan, host);
     if outcome == InstallOutcome::Installed {
-        // Prune before storing `Installed` so the Gateway still holds the node lock and no
+        // Prune before storing `Installed` so the Hub still holds the node lock and no
         // follow-up upgrade can stage a newer version while superseded folders are swept.
         prune_old_versions(plan, host);
     }
@@ -445,7 +445,7 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
 
 /// Restores `plan.previous` in `plan.previous_mode` and restarts the previous agent (and any
 /// restarted managed proxy). Always tries to bring the previous agent back even when the proxy
-/// rollback fails so the node can report `RollbackFailed` to the Gateway.
+/// rollback fails so the node can report `RollbackFailed` to the Hub.
 fn rollback(
     plan: &Plan,
     host: &mut impl Host,

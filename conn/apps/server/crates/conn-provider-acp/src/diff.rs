@@ -1,8 +1,8 @@
-//! The unified diff T3 shows for an ACP `diff` tool content (`acpToolCallDiffPatch` in
+//! The unified diff upstream shows for an ACP `diff` tool content (`acpToolCallDiffPatch` in
 //! `adapter.ts`, which uses jsdiff's `structuredPatch` with 3 lines of context and
 //! `formatPatch(…, FILE_HEADERS_ONLY)`).
 //!
-//! The line diff is Myers' algorithm, bounded like T3's call: at most 1,000 edits when both
+//! The line diff is Myers' algorithm, bounded like upstream's call: at most 1,000 edits when both
 //! sides have text (no preview past that); when one side is empty, the other side is the one
 //! hunk. The search keeps only the diagonals each step reads, so its memory grows with the
 //! square of the edits, never of the line count. Where several

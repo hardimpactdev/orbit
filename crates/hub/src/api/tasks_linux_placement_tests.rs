@@ -731,7 +731,7 @@ pub(super) async fn waiting_task(project: i64, instance: i64) -> i64 {
     task
 }
 
-/// The deploy order of a release: the Gateway restarts first and its startup pass meets the node's old agent, which
+/// The deploy order of a release: the Hub restarts first and its startup pass meets the node's old agent, which
 /// refuses the freeze-only sleep; the waiting task stays awake on its slot. When the node's agent comes back on the new
 /// release, the waiting task parks, and the start queued for its slot is admitted.
 #[laravel::test(app = linux_updating_agent_app)]
@@ -773,7 +773,7 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
         panic!("expected {count} freeze-only sleeps, saw {}", sleeps());
     };
 
-    // The Gateway's startup pass: the old agent refuses, and the task stays awake on its slot.
+    // The Hub's startup pass: the old agent refuses, and the task stays awake on its slot.
     crate::extensions::reconcile_runtime("tasks").await;
     settle_sleeps(1).await;
     assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "awake");
@@ -826,7 +826,7 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
     assert_eq!(sleeps(), 2);
 }
 
-/// A node whose agent is offline at the Gateway's start: the startup pass's sleep fails on the offline node, and the
+/// A node whose agent is offline at the Hub's start: the startup pass's sleep fails on the offline node, and the
 /// waiting task parks once the node comes online.
 #[laravel::test(app = linux_app)]
 async fn linux_task_waiting_task_parks_when_its_offline_node_comes_online(app: Application) {
@@ -876,7 +876,7 @@ async fn linux_task_waiting_task_parks_when_its_offline_node_comes_online(app: A
 /// 4. Node `task_instances`/`task_slots` enable/raise,
 /// 5. Failed create release (`status -> failed`),
 /// 6. Node came online (`presence::test_come_online`),
-/// 7. Gateway startup recovery (`reconcile_runtime`).
+/// 7. Hub startup recovery (`reconcile_runtime`).
 #[laravel::test(app = linux_app)]
 async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_online_and_restart(
     app: Application,
@@ -1022,7 +1022,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
     let created = wait_create_for(&s, c_online.id).await;
     assert_eq!(created["status"], "succeeded", "{created}");
 
-    // Wakeup 6: Gateway restart recovery (`reconcile_runtime`).
+    // Wakeup 6: Hub restart recovery (`reconcile_runtime`).
     // Insert a persisted Linux FIFO waiting task directly (simulating a wait that survived restart
     // while a slot freed up during downtime) and call `reconcile_runtime("tasks")`.
     let t_restart = todo_task(&s, project).await;
@@ -1848,7 +1848,7 @@ async fn incoming_task_transfer_blocks_placement_and_pinned_retry_until_failure_
 }
 
 /// Every way into `todo` starts the task without `task:start` (`task:create`, `task:update` from `backlog`, and a
-/// Factory maintenance round's `create_ready`): on a full fleet each waits in the Linux FIFO queue in the order it
+/// Tasks maintenance round's `create_ready`): on a full fleet each waits in the Linux FIFO queue in the order it
 /// entered. `task:start` on a waiting task keeps its place and its one reservation. Cancelling the task whose copy
 /// holds the slot frees it, and the oldest waiter is admitted at once.
 #[laravel::test(app = linux_app)]
@@ -1886,7 +1886,7 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
     let op = super::auto_start(&app).await;
     assert_eq!(op.result.unwrap()["task_id"], moved);
 
-    // A Factory maintenance round's ready task, inside the caller's transaction.
+    // A Tasks maintenance round's ready task, inside the caller's transaction.
     let groups = app.resolve::<dyn TaskGroups>().await;
     let factory = orbit_extension::transaction(
         |_| orbit_extension::Refusal::new(500, "internal", "no transaction"),
@@ -1961,11 +1961,11 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
     }
 }
 
-/// The Gateway's start queues every `todo` task whose start is not queued yet (one that entered `todo` just before a
+/// The Hub's start queues every `todo` task whose start is not queued yet (one that entered `todo` just before a
 /// restart) and starts it, oldest ready first, and skips a flagged one: on a full fleet both wait in the Linux queue in
 /// that order. A second start queues nothing twice.
 #[laravel::test(app = linux_app)]
-async fn the_gateway_start_queues_unqueued_todo_tasks_once(app: Application) {
+async fn the_hub_start_queues_unqueued_todo_tasks_once(app: Application) {
     let (s, project) = ready(&app).await;
     add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
     let default_id = add_default(project, "beast").await;
@@ -2052,7 +2052,7 @@ async fn a_resumed_start_whose_copy_holds_the_last_slot_replays_it_before_the_qu
     add_default(project, "beast").await;
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
 
-    // The copy is made and takes the slot; the start ends before the task records it (this Gateway has no AI Router
+    // The copy is made and takes the slot; the start ends before the task records it (this Hub has no AI Router
     // guard), and the restart finds the request still open.
     let host = app.resolve::<dyn orbit_extension::Host>().await;
     let cut = todo_task(&s, project).await;

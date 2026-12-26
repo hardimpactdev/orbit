@@ -1,5 +1,5 @@
 //! A task agent shown inline in place of the add-on page that opened it (`openTaskAgent`):
-//! a Back strip (`Tasks / #id / agent`) over Commander's read-only [`ChatView`], Hub's history
+//! a Back strip (`Tasks / #id / agent`) over Conn's read-only [`ChatView`], Hub's history
 //! notice or the refusal that ended it. The page stays mounted and hidden underneath, so its
 //! route is still there on the way back.
 
@@ -24,7 +24,7 @@ const BAR_HEIGHT_PX: f32 = 44.0;
 /// A task agent shown inline in place of the add-on page that opened it.
 ///
 /// The panel writes it `Resolving` when the page opens an agent and clears it on every close;
-/// `ConnApp` writes every later phase through [`super::RightPanel::set_task_agent_presentation`],
+/// `ConnMacApp` writes every later phase through [`super::RightPanel::set_task_agent_presentation`],
 /// keyed on `(task_id, thread_id)`, so a reply for a closed or replaced request changes nothing.
 #[derive(Clone)]
 pub(crate) struct TaskAgentPresentation {
@@ -47,7 +47,7 @@ pub(crate) struct TaskAgentPresentation {
 /// What the panel shows of a task agent.
 #[derive(Clone)]
 pub(crate) enum TaskAgentPresentationPhase {
-    /// Hub is being asked: a loading indicator, no conversation, no Station contact.
+    /// Hub is being asked: a loading indicator, no conversation, no Conn Server contact.
     Resolving,
     /// A live agent the user only watches, in its own read-only chat.
     ReadOnly(Entity<ChatView>),

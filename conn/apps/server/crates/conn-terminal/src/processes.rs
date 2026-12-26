@@ -129,7 +129,7 @@ mod tests {
 
     /// `Manager.test.ts`'s `deriveSubprocessInspectResult` cases.
     #[test]
-    fn running_subprocess_follows_t3() {
+    fn running_subprocess_follows_upstream() {
         let table = ProcessTable::parse(
             "  10     1 /bin/bash\n  11    10 node\n  20     1 zsh\n  21    20 zsh\n\
                30     1 bash\n  31    30 bash\n  32    31 git\n  40     1 node\n\

@@ -1286,7 +1286,7 @@ export function DevicesPanel() {
                   <input className="dev-input" defaultValue="Simlock Lab" />
                 </label>
                 <label className="dev-field">
-                  Gateway URL
+                  Hub URL
                   <input
                     className="dev-input dev-mono"
                     defaultValue="https://gateway.example.ts.net:4700"

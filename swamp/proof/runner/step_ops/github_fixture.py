@@ -1,9 +1,9 @@
-"""A synthetic GitHub App on the disposable clone, and signed webhook deliveries to its Gateway.
+"""A synthetic GitHub App on the disposable clone, and signed webhook deliveries to its Hub.
 
 `github_app_fixture` serves the recorded GitHub answers of swamp/proof/github/app_fixture_proof.py on 127.0.0.1:18787 in
-the `gateway` guest, points the clone Gateway at them with ORBIT_GITHUB_API_URL, restarts it and adopts the synthetic App
+the `gateway` guest, points the clone Hub at them with ORBIT_GITHUB_API_URL, restarts it and adopts the synthetic App
 with the throwaway test key and a fixture webhook secret. At cleanup it removes the App, the server and the setting and
-restarts the Gateway again. No request reaches github.com.
+restarts the Hub again. No request reaches github.com.
 
 `github_signed_delivery` posts one GitHub event to POST /api/v1/github/webhook, signed with that fixture secret, unsigned,
 or signed over another body, and checks the answer like an `api` step.
@@ -28,7 +28,7 @@ WEBHOOK_SECRET = 'whsec-fixture-0123456789abcdef'
 FIXTURE_URL = 'http://127.0.0.1:18787'
 GUEST_DIR = '/run/orbit-proof-github'
 UNIT = 'orbit-proof-github'
-GATEWAY_ENV = '/etc/orbit/hub.env'
+HUB_ENV = '/etc/orbit/hub.env'
 SIGNATURES = ('valid', 'none', 'other_body')
 
 
@@ -36,21 +36,21 @@ def signature(raw):
     return 'sha256=' + hmac.new(WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
 
 
-def restart_gateway(run):
+def restart_hub(run):
     done = run.fleet.sh('gateway', 'systemctl restart orbit-hub.service', timeout=60)
     if done.returncode:
         return f'gateway restart failed: {done.stderr.strip()[-240:]}'
-    run.fleet.wait_gateway_ready()
+    run.fleet.wait_hub_ready()
     return None
 
 
 def unset_command():
     return (f'systemctl stop {UNIT}.service 2>/dev/null; systemctl reset-failed {UNIT}.service 2>/dev/null; '
-            f"sed -i '/^ORBIT_GITHUB_API_URL=/d' {GATEWAY_ENV}; rm -rf {GUEST_DIR}; true")
+            f"sed -i '/^ORBIT_GITHUB_API_URL=/d' {HUB_ENV}; rm -rf {GUEST_DIR}; true")
 
 
 class GitHubAppCleanup:
-    """Remove the synthetic App, its answers and the Gateway setting, whatever state the case left."""
+    """Remove the synthetic App, its answers and the Hub setting, whatever state the case left."""
 
     def __init__(self, run):
         self.run = run
@@ -59,14 +59,14 @@ class GitHubAppCleanup:
         reply = self.run.fleet.api({'method': 'DELETE', 'path': '/api/v1/github/app'})
         steps.record_evidence(self.run, 'github-app-fixture-cleanup', {'method': 'DELETE', 'path': '/api/v1/github/app'}, reply)
         self.run.fleet.sh('gateway', unset_command(), timeout=60)
-        problem = restart_gateway(self.run)
+        problem = restart_hub(self.run)
         if problem:
             raise steps.Infra(f'github_app_fixture cleanup: {problem}')
 
 
 @registry.step('github_app_fixture', ('setup',), set(), set(), lock='global')
 def github_app_fixture(run, args):
-    """Adopt the synthetic GitHub App on the clone Gateway, served from recorded answers."""
+    """Adopt the synthetic GitHub App on the clone Hub, served from recorded answers."""
     with open(FIXTURE_SCRIPT) as script, open(FIXTURE_KEY) as key:
         files = {'app_fixture_proof.py': script.read(), 'test_app_key.pem': key.read()}
     for name, text in files.items():
@@ -77,14 +77,14 @@ def github_app_fixture(run, args):
     run.background.append(GitHubAppCleanup(run))
     serve = shlex.join(['systemd-run', f'--unit={UNIT}', '--collect', 'python3', '-I', f'{GUEST_DIR}/app_fixture_proof.py',
                         '--serve', '--key', f'{GUEST_DIR}/test_app_key.pem'])
-    command = (f"{serve} && sed -i '/^ORBIT_GITHUB_API_URL=/d' {GATEWAY_ENV} && "
-               f'echo ORBIT_GITHUB_API_URL={FIXTURE_URL} >> {GATEWAY_ENV} && '
+    command = (f"{serve} && sed -i '/^ORBIT_GITHUB_API_URL=/d' {HUB_ENV} && "
+               f'echo ORBIT_GITHUB_API_URL={FIXTURE_URL} >> {HUB_ENV} && '
                f'for i in $(seq 50); do python3 -c "import socket; socket.create_connection((\'127.0.0.1\', 18787), 1)" '
                f'2>/dev/null && exit 0; sleep 0.2; done; exit 1')
     done = run.fleet.sh('gateway', command, timeout=60)
     if done.returncode:
         return [f'github_app_fixture: serve the recorded answers: {done.stderr.strip()[-240:]}']
-    problem = restart_gateway(run)
+    problem = restart_hub(run)
     if problem:
         return [f'github_app_fixture: {problem}']
     request = {'method': 'POST', 'path': '/api/v1/github/app/adopt',

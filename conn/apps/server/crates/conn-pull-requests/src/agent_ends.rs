@@ -1,4 +1,4 @@
-//! Which pull requests a thread's own agent is merging or closing (T3's `agentEnds` in
+//! Which pull requests a thread's own agent is merging or closing (upstream's `agentEnds` in
 //! `PullRequestWatchReactor`). The command feed and the MCP merge tool update it the moment an
 //! event arrives, apart from the watch loop's host reads, so a slow read can neither miss an
 //! agent's merge nor keep counting a merge command that failed. Each command is an entry of its
@@ -17,7 +17,7 @@ struct Command {
     item_id: String,
     closed: ClosedBy,
     /// `host/repository`, lowercase, when the command names it (the MCP tool). A shell
-    /// command names numbers only, as T3 reads it.
+    /// command names numbers only, as upstream reads it.
     repository: Option<String>,
     finished: bool,
 }
@@ -42,7 +42,7 @@ impl AgentEnds {
     }
 
     /// A close command's state: `None` while it runs, then whether it succeeded. A failed
-    /// command ended nothing itself, so it drops its entry (T3's `done` before the read). An
+    /// command ended nothing itself, so it drops its entry (upstream's `done` before the read). An
     /// ended command asks for one read of its thread's watches.
     pub(super) fn command(
         &self,

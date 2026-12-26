@@ -58,7 +58,7 @@ pub(super) const TEMPLATE_ID: &str = "conn-passkeys";
 
 /// The passkey shim as the host injects it: in every HTTPS main-frame document before its own
 /// scripts, with a fresh token of that document's own in place of the placeholder. The host hands
-/// the token to Commander alone (`DocumentToken`) and forgets it at the next commit; a document
+/// the token to Conn alone (`DocumentToken`) and forgets it at the next commit; a document
 /// that is not HTTPS gets neither shim nor token.
 pub(super) fn script_template() -> conn_web_proto::ScriptTokenTemplate {
     conn_web_proto::ScriptTokenTemplate {

@@ -65,7 +65,7 @@ fn unavailable() -> Value {
 }
 
 impl Cx<'_> {
-    /// One panel operation; a missing panel answers as T3 does when no host can be read.
+    /// One panel operation; a missing panel answers as upstream does when no host can be read.
     async fn forge_call(&self, operation: &'static str, input: Value) -> Result<Value, ToolError> {
         self.pull_request_host(operation, input)
             .await
@@ -907,7 +907,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conversation_pages_as_t3_does() {
+    fn conversation_pages_as_upstream_does() {
         let thread = |id: &str, resolved: bool| {
             json!({"id": id, "path": "a", "line": 1, "isResolved": resolved, "isOutdated": false,
                 "comments": [{"author": null, "body": "x".repeat(20_000), "createdAt": "t"}]})

@@ -113,7 +113,7 @@ pub(crate) fn mount(
     cx: &mut TestAppContext,
     remote: bool,
     local: bool,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -395,7 +395,7 @@ fn render_details_agents_screenshots() {
                 cx,
                 |window, cx| {
                     let tokens = tokens.clone();
-                    cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                    cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
                 },
             )
             .expect("a window")
@@ -788,7 +788,7 @@ fn render_remote_subagent_icon_screenshot() {
             cx,
             |window, cx| {
                 let tokens = tokens.clone();
-                cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
             },
         )
         .expect("a window")

@@ -482,7 +482,7 @@ test("signed intake stages the app only when both Linux files match the build", 
 // access only where the pair is published or pruned, and the consumer's job name.
 
 const ROOT_WORKFLOWS = NodePath.resolve(here, "../../../../../.github/workflows");
-const stationFile = (name) => NodeFS.readFileSync(NodePath.join(ROOT_WORKFLOWS, name), "utf8");
+const connServerFile = (name) => NodeFS.readFileSync(NodePath.join(ROOT_WORKFLOWS, name), "utf8");
 
 /** `{ job: its block }` of a workflow's `jobs:`, by two-space indentation. */
 function jobBlocks(text) {
@@ -502,8 +502,8 @@ function jobBlocks(text) {
 const envValue = (text, key) => new RegExp(`^ {2}${key}: "([^"]+)"`, "m").exec(text)?.[1];
 
 test("station: the shared build reuses the release Linux job's pins and locked steps", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
-  const build = stationFile("conn-server-linux-build.yml");
-  const release = stationFile("conn-server-release.yml");
+  const build = connServerFile("conn-server-linux-build.yml");
+  const release = connServerFile("conn-server-release.yml");
   NodeAssert.equal(envValue(build, "RUST_TOOLCHAIN"), "1.99.1");
   NodeAssert.equal(envValue(build, "RUST_TOOLCHAIN"), envValue(release, "RUST_TOOLCHAIN"));
   NodeAssert.match(NodeFS.readFileSync(NodePath.join(here, "../../rust-toolchain.toml"), "utf8"), /channel = "1\.99\.1"/);
@@ -541,7 +541,7 @@ test("station: the shared build reuses the release Linux job's pins and locked s
 
 test("station: hosted runners, pinned actions, no persisted credentials, writes only to publish and prune", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
   for (const name of ["conn-server-linux.yml", "conn-server-linux-build.yml"]) {
-    const text = stationFile(name);
+    const text = connServerFile(name);
     NodeAssert.doesNotMatch(text, /self-hosted|orbit-nick|orbit-mini|secrets\./, name);
     for (const runsOn of text.matchAll(/runs-on: (.+)/g)) NodeAssert.equal(runsOn[1].trim(), "ubuntu-24.04", name);
     for (const uses of text.matchAll(/uses: (\S+)/g)) {
@@ -552,16 +552,16 @@ test("station: hosted runners, pinned actions, no persisted credentials, writes 
     NodeAssert.ok(checkouts > 0);
     NodeAssert.equal([...text.matchAll(/persist-credentials: false/g)].length, checkouts, name);
   }
-  const station = stationFile("conn-server-linux.yml");
+  const station = connServerFile("conn-server-linux.yml");
   const jobs = jobBlocks(station);
   NodeAssert.deepEqual(Object.keys(jobs), ["plan", "checks", "build", "publish", "verify", "prune"]);
-  NodeAssert.match(jobs.checks, /github\.py station-checks "\$GITHUB_SHA"/);
+  NodeAssert.match(jobs.checks, /github\.py conn-server-checks "\$GITHUB_SHA"/);
   NodeAssert.doesNotMatch(jobs.checks, /contents: write/);
   NodeAssert.match(station, /^permissions: \{\}$/m);
   for (const [job, block] of Object.entries(jobs)) {
     NodeAssert.equal(/contents: write/.test(block), job === "publish" || job === "prune", job);
   }
-  NodeAssert.doesNotMatch(stationFile("conn-server-linux-build.yml"), /contents: write/);
+  NodeAssert.doesNotMatch(connServerFile("conn-server-linux-build.yml"), /contents: write/);
   NodeAssert.match(jobs.verify, /^ {4}name: Verify Linux Conn Server archive$/m);
   NodeAssert.doesNotMatch(jobs.verify, /GH_TOKEN|github\.token/);
   NodeAssert.match(jobs.verify, /releases\/download\/builds-main\/\$name/);

@@ -34,7 +34,7 @@ export function builtCandidates(dir: string, cargoOutput: string) {
   return binaryHashes(dir);
 }
 
-export function builtGateway(dir: string, cargoOutput: string) {
+export function builtHub(dir: string, cargoOutput: string) {
   artifacts(dir, cargoOutput, ["orbit-hub"]);
   return hash(dir + "/orbit-hub");
 }
@@ -63,12 +63,12 @@ export function checkRelease(
     command([gateway, "--version"]) !== "orbit-hub " + build_sha ||
     command([gateway + "-b", "--version"]) !== "orbit-hub " + release.commit
   )
-    throw Error("invalid Gateway release pair");
+    throw Error("invalid Hub release pair");
   return release;
 }
 
 // The build is the only producer of expected hashes. Never learn them from
-// the files present at provisioning time, even if Gateway reports HEAD.
+// the files present at provisioning time, even if Hub reports HEAD.
 export function verifiedBuild(dir = bin, managed = false) {
   if (!existsSync(dir + "/" + manifest))
     throw Error("missing candidate manifest, run bun proofs/build.ts first");
@@ -85,6 +85,6 @@ export function verifiedBuild(dir = bin, managed = false) {
       release: checkRelease(dir, { build_sha, candidates, release }),
     };
   if (command([dir + "/orbit-hub", "--version"]) !== "orbit-hub " + build_sha)
-    throw Error("Gateway version does not match HEAD");
+    throw Error("Hub version does not match HEAD");
   return { build_sha, candidates: actual };
 }

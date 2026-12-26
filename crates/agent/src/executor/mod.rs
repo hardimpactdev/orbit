@@ -1,4 +1,4 @@
-//! Carries out the orders the Gateway sends on `<prefix>.agent.<node>.orders` ([`bus`]) and answers its calls on
+//! Carries out the orders the Hub sends on `<prefix>.agent.<node>.orders` ([`bus`]) and answers its calls on
 //! `<prefix>.agent.<node>.rpc` ([`calls`]).
 //!
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
@@ -85,7 +85,7 @@ pub struct Context {
     pub hibernation: crate::wake::idle::Settings,
     /// Shared recent active-use tracker (visit wakes, explicit wakes, and observed Caddy HTTP growth).
     pub recent_use: std::sync::Arc<crate::wake::idle::RecentUse>,
-    /// Containers whose Conn Server Station restart was deferred due to active turns, swept
+    /// Containers whose Conn Server restart was deferred due to active turns, swept
     /// lazily once idle.
     pub deferred_conn_servers: std::sync::Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
     /// Wakes the event-driven WireGuard LAN peer controller after `node.wireguard_converge`.
@@ -383,8 +383,8 @@ pub(crate) mod tests {
                 release_pool_size: None,
                 role_settings: None,
                 runtimes: None,
-                station: None,
-                station_url: roles::EphemeralUrl::none(),
+                conn_server: None,
+                conn_server_url: roles::EphemeralUrl::none(),
                 provider_clis: None,
                 broker: None,
                 pki: None,
@@ -646,7 +646,7 @@ pub(crate) mod tests {
         let marks = ctx.roles.role_marks();
         std::fs::create_dir_all(&marks).unwrap();
         std::fs::write(format!("{marks}/dns"), b"").unwrap();
-        // No orbit-dns build is staged: the zone is saved for the service, and the Technician never serves it.
+        // No orbit-dns build is staged: the zone is saved for the service, and the Orbit Agent never serves it.
         let res = dispatch(&ctx, &req_with(action::DNS_CONVERGE, zone.clone()));
         assert!(
             res.error

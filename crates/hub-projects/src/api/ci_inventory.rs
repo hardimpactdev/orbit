@@ -3,7 +3,7 @@
 //! - `organizations`: each stored organization installation's self-hosted runners, read with an installation token
 //!   that holds only `organization_self_hosted_runners: read`. A suspended installation is listed without a GitHub
 //!   call.
-//! - `repositories`: each observed Actions source whose `owner/name` the Gateway knows, read with a token for that
+//! - `repositories`: each observed Actions source whose `owner/name` the Hub knows, read with a token for that
 //!   one repository ID that holds only `administration: read`. A repository whose installation is suspended is listed
 //!   without a GitHub call or a cached listing.
 //! - `scalesets`: the non-cleaned Linux Scale Set proofs and native macOS Scale Sets and assignments in SQLite.
@@ -13,7 +13,7 @@
 //! never costs the stored inventory. One organization or repository GitHub refuses carries its own status and never
 //! fails the read. Without a GitHub
 //! App the read still answers the SQLite parts. No token, JWT, session, order or JIT configuration is in the answer.
-//! The read starts no Operation and writes nothing; it is separate from Factory's `ci:runners`.
+//! The read starts no Operation and writes nothing; it is separate from Tasks' `ci:runners`.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -317,7 +317,7 @@ fn identifier_like(word: &str) -> bool {
     hyphenated_uuid || long_hex || dotted
 }
 
-/// The `owner/name` of each repository ID the Gateway knows: the approved Orbit repository, then each Scale Set
+/// The `owner/name` of each repository ID the Hub knows: the approved Orbit repository, then each Scale Set
 /// record's repository. A name that is not a plain `owner/name` is left out.
 fn repository_names<'a>(
     recorded: impl IntoIterator<Item = (i64, &'a str)>,

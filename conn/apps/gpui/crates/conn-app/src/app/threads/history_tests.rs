@@ -48,7 +48,7 @@ fn arrival(n: usize) -> ThreadStreamItem {
     .expect("live user message")
 }
 
-fn span(app: &ConnApp) -> std::ops::Range<usize> {
+fn span(app: &ConnMacApp) -> std::ops::Range<usize> {
     let ids = entry_ids(app, THREAD);
     assert!(!ids.is_empty(), "non-empty window");
     let start = ids[0][5..].parse::<usize>().expect("first ordinal");
@@ -66,9 +66,9 @@ fn span(app: &ConnApp) -> std::ops::Range<usize> {
 
 fn wait_until(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     what: &str,
-    mut ready: impl FnMut(&ConnApp, &gpui_kit::App) -> bool,
+    mut ready: impl FnMut(&ConnMacApp, &gpui_kit::App) -> bool,
 ) {
     // Under allow_parking(), cx.condition enforces a 3 s real-time deadline that flakes under
     // parallel SQLite load. Pump the parked scheduler up to 15 s and name the timed-out wait.
@@ -82,7 +82,7 @@ fn wait_until(
     panic!("timed out waiting for {what}");
 }
 
-async fn navigate(cx: &mut TestAppContext, app: &Entity<ConnApp>, action: HistoryAction) {
+async fn navigate(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, action: HistoryAction) {
     cx.update(|cx| app.update(cx, |app, cx| app.navigate_history(THREAD, &action, cx)));
     wait_until(cx, app, "history navigation to settle", |app, _| {
         app.selected_timeline()
@@ -94,7 +94,7 @@ async fn navigate(cx: &mut TestAppContext, app: &Entity<ConnApp>, action: Histor
 /// step that requested nothing returns at once.
 fn settle_requested_page(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     reads_before: usize,
 ) -> bool {
     let requested = cx.read(|cx| app.read(cx).threads.history.older_reads > reads_before);
@@ -376,7 +376,7 @@ fn mount_workgroup_thread(
     cx: &mut TestAppContext,
 ) -> (
     gpui_kit::AnyWindowHandle,
-    Entity<ConnApp>,
+    Entity<ConnMacApp>,
     tempfile::TempDir,
 ) {
     use gpui_kit::{AppContext as _, test::TestWindowExt as _};

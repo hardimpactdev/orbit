@@ -2,12 +2,12 @@ use serde_json::Value;
 
 use super::project_for_provider;
 
-/// T3's own function on the same inputs (recorded once from T3's code), after the
+/// Upstream's own function on the same inputs (recorded once from upstream's code), after the
 /// contract's record decoding.
 #[test]
 fn projection_matches_t3s() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("composer-context-cases.json")).expect("T3 cases");
+        serde_json::from_str(include_str!("composer-context-cases.json")).expect("Upstream cases");
     assert!(cases.len() > 20);
     for case in cases {
         let records = case["records"].as_array().cloned().unwrap_or_default();

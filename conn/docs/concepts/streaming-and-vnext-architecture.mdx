@@ -9,7 +9,7 @@ Conn runs coding-agent threads across a native macOS desktop app (`conn-app`, Ru
 
 ## 1. Why Conn felt slower than direct CLIs
 
-Early versions of Conn inherited T3 Code's TypeScript/browser event-sourced pipeline and added client-side SQLite caching on top. Direct CLIs (`claude`, `codex`, `agy`) felt noticeably snappier for seven compounding reasons:
+Early versions of Conn inherited upstream's TypeScript/browser event-sourced pipeline and added client-side SQLite caching on top. Direct CLIs (`claude`, `codex`, `agy`) felt noticeably snappier for seven compounding reasons:
 
 1. **Paragraph-buffered durable writes on the streaming hot path:** Every streaming token waited for provider flush timers (50 ms), `AssistantStreaming` paragraph/fence buffering (up to ~770 ms freeze inside fenced code blocks), a full SQLite transaction commit, and JSON event fan-out before reaching the UI.
 2. **Nagle's algorithm (`TCP_NODELAY` unset):** Small RPC frames and WebSocket `Ack` / delta packets stalled waiting on TCP delayed ACK timers.
@@ -31,13 +31,13 @@ Every design choice in this document obeys five hard constraints:
 
 ## 3. Architectural decisions & review rationale
 
-Before writing code, we ran a first-principles comparison against T3 Code and had independent architecture reviews from **Astra 6.3 High** and **Fable 5.2 High**. Those reviews drove four core decisions:
+Before writing code, we ran a first-principles comparison against upstream and had independent architecture reviews from **Astra 6.3 High** and **Fable 5.2 High**. Those reviews drove four core decisions:
 
 ### Decision A: Two-lane streaming instead of SQLite-first streaming or direct JSONL tailing
 
 | Option considered | Verdict | Why |
 | --- | --- | --- |
-| Keep T3 Code's SQLite-first streaming | Rejected | Couples visual smoothness to disk commits and paragraph buffering (~180–770 ms stalls). |
+| Keep upstream's SQLite-first streaming | Rejected | Couples visual smoothness to disk commits and paragraph buffering (~180–770 ms stalls). |
 | Stream provider CLI JSONL directly to clients / drop SQLite | Rejected | Breaks multi-device sync, offline/instant cold opens, crash recovery, subagent orchestration, and remote Orbit containers over WireGuard. |
 | **Two-lane architecture: bounded in-memory `LivePreviewHub` + durable SQLite authority** | **Chosen** | Delivers 2–6 ms TTFT and 16 ms burst-paced UTF-8 offset deltas while keeping SQLite as the durable source of truth and 100% wire compatibility for legacy clients. |
 
@@ -51,7 +51,7 @@ Before writing code, we ran a first-principles comparison against T3 Code and ha
 Reviewers highlighted that combining protocol rewrites with immediate latency fixes would delay user-visible wins and complicate debugging. We therefore split execution into two clean tracks:
 
 - **Track 0 + Track 1 (zero breaking wire changes, shipped first):** Fixes daily pain points (M0.1 upward-scroll snap-back) and eliminates every measurable server, IPC, and client hot-path bottleneck (M1.1–M1.5) while keeping `orchestrationProtocol=2` untouched.
-- **Track 2 (dual-protocol Rust-native vNext, stacked behind negotiation):** Sheds the remaining TypeScript/browser abstractions inherited from T3 Code (26k-line JSON contract DOMs, TCP head-of-line blocking over WireGuard, multi-table per-token event-sourcing) in two cleanly isolated phases: **Track 2A (wire & transport)** followed by **Track 2B (server & client turn-blob storage)**.
+- **Track 2 (dual-protocol Rust-native vNext, stacked behind negotiation):** Sheds the remaining TypeScript/browser abstractions inherited from upstream (26k-line JSON contract DOMs, TCP head-of-line blocking over WireGuard, multi-table per-token event-sourcing) in two cleanly isolated phases: **Track 2A (wire & transport)** followed by **Track 2B (server & client turn-blob storage)**.
 
 ### Decision C: Why Track 1 chose these exact five server/client speedups
 

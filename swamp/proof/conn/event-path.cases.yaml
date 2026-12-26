@@ -49,7 +49,7 @@
 #
 # Run it on a disposable clone (the case enrolls its own nodes, so it needs no batch setup):
 #   dev/fanout/fanout-proof.sh --host <host> --reset <clone> proof-conn-event-path -- \
-#     python3 swamp/proof/runner/runner.py case station-technician-hub-event-path --file swamp/proof/conn/event-path.cases.yaml
+#     python3 swamp/proof/runner/runner.py case conn-server-agent-hub-event-path --file swamp/proof/conn/event-path.cases.yaml
 #
 # Teardown: the task is cancelled and its copy removed in the last stage, and the case's cleanup cancels the task,
 # removes the Project with its Instances, the scripted provider, the candidate Conn Server mount and the relay cut, also
@@ -62,7 +62,7 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: station-technician-hub-event-path
+  - id: conn-server-agent-hub-event-path
     batch: fresh-fleet
     exclusive: true
     fails_on_base: true
@@ -162,7 +162,7 @@ cases:
                   - {path: data.needs_attention, equals: true}
                   - {path: data.attention.reason, equals: approval}
         expect:
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               thread: "${thread}"
               save: {pending_question: question, pending_approval: approval}
@@ -193,14 +193,14 @@ cases:
                 - {path: rows.0.attention, equals: approval}
       # Filing and rename: the Conn Server records both, and Hub receives nothing new.
       - act:
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               tool: conn_thread_update
               arguments: {threadId: "${thread}", action: rename, title: Proof event path renamed}
               expect:
                 - {path: is_error, equals: false}
                 - {path: result.title, equals: Proof event path renamed}
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               tool: conn_thread_organize
               arguments:
@@ -210,7 +210,7 @@ cases:
               expect:
                 - {path: is_error, equals: false}
         expect:
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               thread: "${thread}"
               expect:
@@ -234,7 +234,7 @@ cases:
       # The relay disconnects, and the hidden question is answered in the Conn Server meanwhile.
       - act:
           - relay_cut: {on: app-dev, instance: "${copy_id}", cut: true}
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               tool: conn_pending_request
               arguments:
@@ -244,7 +244,7 @@ cases:
                 answers: {"Proceed with the event path proof?": "Yes"}
               expect:
                 - {path: is_error, equals: false}
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               thread: "${thread}"
               until_seconds: 120
@@ -297,7 +297,7 @@ cases:
                 json:
                   - {path: data.needs_attention, equals: true}
                   - {path: data.attention.reason, equals: approval}
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               thread: "${thread}"
               expect:
@@ -305,7 +305,7 @@ cases:
                 - {path: pending_approval, equals: "${approval}"}
       # Stop the turn: the approval resolves once, and Hub holds no open request.
       - act:
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               tool: conn_thread_interrupt
               arguments: {threadId: "${thread}"}

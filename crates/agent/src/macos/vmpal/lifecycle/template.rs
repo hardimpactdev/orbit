@@ -1,6 +1,6 @@
 //! An admitted maintenance operation owns one stopped disk and at most
 //! one running VM. Keep its UUIDs beyond the lifetime of the order worker.
-//! The Gateway releases the pool only after a fenced inventory readback.
+//! The Hub releases the pool only after a fenced inventory readback.
 
 use chrono::{DateTime, Utc};
 use orbit_agent::provider_cli::Target;

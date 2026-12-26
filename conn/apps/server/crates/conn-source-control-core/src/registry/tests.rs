@@ -1,4 +1,4 @@
-//! Cases from T3's `definition.test.ts` files.
+//! Cases from upstream's `definition.test.ts` files.
 
 use super::thread_keys::{
     KeySource, legacy_thread_pull_request_key, normalize_thread_pull_request_key,

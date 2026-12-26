@@ -272,8 +272,8 @@ async fn never_overwrites_a_database_or_its_wal_or_shm() {
 
 #[tokio::test]
 async fn restores_under_either_database_name_but_never_beside_the_other() {
-    let [gateway, hub] = orbit_hub_core::state::DATABASE_NAMES;
-    for (name, other) in [(gateway, hub), (hub, gateway)] {
+    let [former, hub] = orbit_hub_core::state::DATABASE_NAMES;
+    for (name, other) in [(former, hub), (hub, former)] {
         let (bucket, _) = bucket_with(1, None).await;
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join(name);
@@ -422,7 +422,7 @@ async fn rewrites_the_serving_identity_only_when_named() {
     let (bucket, _) = bucket_with(1, Some(identity(OLD_NODE, OLD_ADDRESS))).await;
     let new_host = HostIdentity(Some(identity(NEW_NODE, NEW_ADDRESS)));
 
-    // The host's Gateway is set up as hub-2, the backup's serving host is hub-1: refuse.
+    // The host's Hub is set up as hub-2, the backup's serving host is hub-1: refuse.
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("orbit.db");
     let err = restore(&bucket, &args("latest", &database, None), &new_host)
@@ -482,7 +482,7 @@ async fn rewrites_the_serving_identity_only_when_named() {
     );
     assert_eq!(query(&database, "SELECT v FROM restore_marker"), [MARKER]);
 
-    // The Gateway's startup check accepts the new host and still refuses any other identity.
+    // The Hub's startup check accepts the new host and still refuses any other identity.
     let app = app::tool(
         database.to_str().unwrap(),
         Some(WireGuardNetwork::testing()),
@@ -732,7 +732,7 @@ async fn an_earlier_backup_restores_and_starts_under_the_present_names() {
         ] {
             db::sql(statement)?.statement().await?;
         }
-        crate::gateway_release::backup::vacuum(&copy).await.unwrap();
+        crate::hub_release::backup::vacuum(&copy).await.unwrap();
         laravel::db::default_connection()?.close().await;
         Ok::<_, laravel::Error>(())
     })

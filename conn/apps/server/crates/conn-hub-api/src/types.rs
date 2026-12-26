@@ -5,11 +5,11 @@
 ///`ConnEnvironmentRegisterRequest`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ConnEnvironmentRegisterRequest {
-    ///Bearer token of an Orbit Gateway CLI admin session on this host Conn Server.
+    ///Bearer token of an Orbit Hub CLI admin session on this host Conn Server.
     pub admin_session: ::std::string::String,
     ///Environment ID from /.well-known/conn/environment.
     pub environment_id: ::std::string::String,
-    ///Optional flag marking this host Node as the primary agent entry point. Making a node the primary agent requires Gateway authority (`403 node_access.required`).
+    ///Optional flag marking this host Node as the primary agent entry point. Making a node the primary agent requires Hub authority (`403 node_access.required`).
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub is_primary_agent: ::std::option::Option<bool>,
     ///Display label for the host Conn Server.
@@ -37,7 +37,7 @@ pub struct ConnEnvironmentRegisterResponseData {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ConnEnvironmentUnregisterRequest {
-    ///Drop the record and its held sessions without contacting the server. Requires Gateway authority.
+    ///Drop the record and its held sessions without contacting the server. Requires Hub authority.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub force: ::std::option::Option<bool>,
 }
@@ -54,7 +54,7 @@ pub struct ConnEnvironmentUnregisterResponseData {
 ///`ConnMeProfileRequest`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ConnMeProfileRequest {
-    ///The node to bind. Defaults to the calling node; another node needs Gateway authority.
+    ///The node to bind. Defaults to the calling node; another node needs Hub authority.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub node: ::std::option::Option<::std::string::String>,
     pub profile_id: i64,
@@ -142,7 +142,7 @@ pub struct ConnProfileSettingsPatchResponseData {
     >,
     /**The settings document: workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels and devices.<type>.
 
-TODO(6200): an untyped object in the Gateway document; typed once Orbit group 6200 documents it.*/
+TODO(6200): an untyped object in the Hub document; typed once Orbit group 6200 documents it.*/
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub settings: ::std::option::Option<::serde_json::Value>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -177,7 +177,7 @@ pub struct ConnProfileSettingsShowResponseData {
     >,
     /**The settings document: workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels and devices.<type>.
 
-TODO(6200): an untyped object in the Gateway document; typed once Orbit group 6200 documents it.*/
+TODO(6200): an untyped object in the Hub document; typed once Orbit group 6200 documents it.*/
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub settings: ::std::option::Option<::serde_json::Value>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -277,7 +277,7 @@ pub struct DeviceToken {
 pub struct DevicesNodeTokenResponse {
     pub data: DeviceToken,
 }
-///The Gateway's error body, `{"error": {...}}`.
+///The Hub's error body, `{"error": {...}}`.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ErrorResponse {
     pub error: ErrorResponseError,
@@ -313,7 +313,7 @@ pub struct NestedFleet {
     #[serde(default = "defaults::nested_fleet_swap")]
     pub swap: ::std::string::String,
 }
-///An Operation as the Gateway shows it, with its redacted public input.
+///An Operation as the Hub shows it, with its redacted public input.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct Operation {
     ///UTC timestamp when the Operation was created.
@@ -1033,7 +1033,7 @@ pub struct TaskInsights {
     ///The last 12 whole UTC weeks, each from Monday 00:00 UTC, oldest first and the current one last, whatever the period.
     pub weekly: ::std::vec::Vec<TaskInsightsWeeklyItem>,
 }
-///The needs_attention flags of top-level tasks raised in the period, by reason: still open, cleared since (by a clear, another reason or the task's end), and both. Absent from older Gateways.
+///The needs_attention flags of top-level tasks raised in the period, by reason: still open, cleared since (by a clear, another reason or the task's end), and both. Absent from older Hubs.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsAttentionCauses {
     pub active: ::std::collections::HashMap<::std::string::String, i64>,
@@ -1059,7 +1059,7 @@ pub struct TaskInsightsBreakdownsModelItem {
     pub tasks: i64,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///As the summary's touchless_share, over the model's rows. Absent from older Gateways.
+    ///As the summary's touchless_share, over the model's rows. Absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
     ///Share of the rows that merged.
@@ -1125,7 +1125,7 @@ pub struct TaskInsightsDailyItem {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways.
+    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
@@ -1191,14 +1191,14 @@ pub struct TaskInsightsHourlyItem {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways.
+    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub wasted_share: ::std::option::Option<f64>,
 }
-///The top-level tasks that have not ended and are out of the backlog, as they are at the time of the read, whatever the period. Absent from older Gateways.
+///The top-level tasks that have not ended and are out of the backlog, as they are at the time of the read, whatever the period. Absent from older Hubs.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsOpen {
     ///Open tasks by status.
@@ -1306,7 +1306,7 @@ impl ::std::convert::TryFrom<::std::string::String> for TaskInsightsPeriod {
 pub struct TaskInsightsResponse {
     pub data: TaskInsights,
 }
-///The numbers of the rows in one window. Medians use the nearest rank. Older Gateways may omit the deploy counts, maintenance count and their shares.
+///The numbers of the rows in one window. Medians use the nearest rank. Older Hubs may omit the deploy counts, maintenance count and their shares.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsSummary {
     ///Rows whose task completed.
@@ -1363,7 +1363,7 @@ pub struct TaskInsightsSummary {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways.
+    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
@@ -1388,7 +1388,7 @@ pub struct TaskModels {
 ///`TaskModelsImplementer`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskModelsImplementer {
-    ///The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default.
+    ///The reasoning effort, passed to the Conn Server unchanged. Null or omitted uses the model's own default.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub effort: ::std::option::Option<::std::string::String>,
     ///The model ID, stored exactly as sent. Tiered IDs are not normalized.
@@ -1456,7 +1456,7 @@ impl ::std::convert::TryFrom<::std::string::String> for TaskModelsImplementerSou
 ///`TaskModelsReviewer`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskModelsReviewer {
-    ///The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default.
+    ///The reasoning effort, passed to the Conn Server unchanged. Null or omitted uses the model's own default.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub effort: ::std::option::Option<::std::string::String>,
     ///The model ID, stored exactly as sent. Tiered IDs are not normalized.
@@ -1521,10 +1521,10 @@ impl ::std::convert::TryFrom<::std::string::String> for TaskModelsReviewerSource
         value.parse()
     }
 }
-///A role's provider instance, model and effort. The Station translates the effort for its driver and refuses a model or effort it does not offer.
+///A role's provider instance, model and effort. The Conn Server translates the effort for its driver and refuses a model or effort it does not offer.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskRoleSelection {
-    ///The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default.
+    ///The reasoning effort, passed to the Conn Server unchanged. Null or omitted uses the model's own default.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub effort: ::std::option::Option<::std::string::String>,
     ///The model ID, stored exactly as sent. Tiered IDs are not normalized.

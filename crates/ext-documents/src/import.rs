@@ -27,7 +27,7 @@ use source::{Destination, Entry, Snapshot, Version};
     long_about = "Verify the Orbit SQLite snapshot against the private report produced by project-documents:cleanup:reconcile, then import into the existing ORBIT_DB (default orbit.db). Configure Documents storage for the same S3 destination first and supply its APP_KEY. Projects are matched by slug and version authors by node name."
 )]
 struct Args {
-    /// Path to a consistent SQLite snapshot of the old Orbit Gateway.
+    /// Path to a consistent SQLite snapshot of the old Orbit Hub.
     #[arg(long, value_name = "PATH")]
     source_db: PathBuf,
     /// Path to Orbit's complete orbit-document-inventory-v1 JSON report.

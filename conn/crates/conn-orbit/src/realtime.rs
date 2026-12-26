@@ -11,7 +11,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use url::Url;
 
 use super::client::{OrbitTasksClient, TasksInvalidation};
-use super::gateway::{GatewayRequest, GatewayTransport, platform_tls_config};
+use super::hub::{HubRequest, HubTransport, platform_tls_config};
 
 const BATCH: Duration = Duration::from_millis(250);
 const HANDSHAKE: Duration = Duration::from_secs(15);
@@ -28,7 +28,7 @@ pub enum TasksLiveStatus {
     Polling,
 }
 
-/// App-wide Orbit Gateway realtime notice delivered over Orbit NATS (`EVENTS`) so Nodes, Instances, and profiles stay fresh in the background without
+/// App-wide Orbit Hub realtime notice delivered over Orbit NATS (`EVENTS`) so Nodes, Instances, and profiles stay fresh in the background without
 /// polling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrbitRealtimeEvent {
@@ -177,7 +177,7 @@ impl TasksFollower {
         self.status.clone()
     }
 
-    /// Subscribes to app-wide Orbit Gateway notices (`FleetChanged`, `ProfileChanged`) arriving
+    /// Subscribes to app-wide Orbit Hub notices (`FleetChanged`, `ProfileChanged`) arriving
     /// over Orbit NATS.
     pub fn subscribe_events(&self) -> broadcast::Receiver<OrbitRealtimeEvent> {
         self.events.subscribe()
@@ -251,9 +251,9 @@ struct Replay {
     after: u64,
 }
 
-async fn get_config(transport: &dyn GatewayTransport) -> Option<Map<String, Value>> {
+async fn get_config(transport: &dyn HubTransport) -> Option<Map<String, Value>> {
     let response = transport
-        .send(GatewayRequest::get("/realtime").at_root())
+        .send(HubRequest::get("/realtime").at_root())
         .await
         .ok()?;
     if response.status != 200 {
@@ -269,7 +269,7 @@ enum GrantError {
 }
 
 async fn get_grant(
-    transport: &dyn GatewayTransport,
+    transport: &dyn HubTransport,
     profile: Option<i64>,
     after: Option<u64>,
 ) -> Result<Grant, GrantError> {
@@ -279,7 +279,7 @@ async fn get_grant(
     );
     let response = transport
         .send(
-            GatewayRequest::post("/realtime/auth")
+            HubRequest::post("/realtime/auth")
                 .at_root()
                 .with_body(body.to_string()),
         )
@@ -314,7 +314,7 @@ struct Live {
     refresh_at: Instant,
 }
 
-async fn open(transport: &dyn GatewayTransport, cursor: &mut Cursor) -> Option<Live> {
+async fn open(transport: &dyn HubTransport, cursor: &mut Cursor) -> Option<Live> {
     let config = get_config(transport).await?;
     if config.get("auth_endpoint")?.as_str()? != "/api/v1/realtime/auth" {
         return None;
@@ -646,20 +646,17 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayError, GatewayMethod, GatewayResponse};
+    use crate::hub::{BoxFuture, HubError, HubMethod, HubResponse};
 
-    struct Gateway(Mutex<Vec<GatewayRequest>>);
+    struct Hub(Mutex<Vec<HubRequest>>);
 
-    impl GatewayTransport for Gateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Hub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let mut requests = self.0.lock().unwrap();
             assert!(request.root);
             let result = match requests.len() {
                 0 => {
-                    assert_eq!(request.method, GatewayMethod::Get);
+                    assert_eq!(request.method, HubMethod::Get);
                     assert_eq!(request.path, "/realtime");
                     (
                         200,
@@ -670,7 +667,7 @@ mod tests {
                     )
                 }
                 1 | 2 => {
-                    assert_eq!(request.method, GatewayMethod::Post);
+                    assert_eq!(request.method, HubMethod::Post);
                     assert_eq!(request.path, "/realtime/auth");
                     let body: Value =
                         serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
@@ -691,7 +688,7 @@ mod tests {
             };
             requests.push(request);
             Box::pin(async move {
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status: result.0,
                     body: result.1.to_string(),
                 })
@@ -701,7 +698,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_scoped_cursor_is_replaced_through_the_grant_endpoint() {
-        let transport = Gateway(Mutex::new(Vec::new()));
+        let transport = Hub(Mutex::new(Vec::new()));
         let mut cursor = Cursor {
             scope: Some(("omega".to_owned(), 7)),
             after: Some(41),
@@ -840,17 +837,14 @@ mod tests {
     }
 
     /// Answers each realtime-auth request with the next `(status, body)` and records the request bodies.
-    struct GrantGateway(Mutex<Vec<(u16, Value)>>, Mutex<Vec<Value>>);
+    struct GrantHub(Mutex<Vec<(u16, Value)>>, Mutex<Vec<Value>>);
 
-    impl GatewayTransport for GrantGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for GrantHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             assert!(request.root);
             assert_eq!(
                 (request.method, request.path.as_str()),
-                (GatewayMethod::Post, "/realtime/auth")
+                (HubMethod::Post, "/realtime/auth")
             );
             self.1
                 .lock()
@@ -858,7 +852,7 @@ mod tests {
                 .push(serde_json::from_str(request.body.as_deref().unwrap()).unwrap());
             let (status, body) = self.0.lock().unwrap().remove(0);
             Box::pin(async move {
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status,
                     body: body.to_string(),
                 })
@@ -884,7 +878,7 @@ mod tests {
                 contract[case]["answer"].clone(),
             )
         });
-        let transport = GrantGateway(Mutex::new(answers.to_vec()), Mutex::new(Vec::new()));
+        let transport = GrantHub(Mutex::new(answers.to_vec()), Mutex::new(Vec::new()));
 
         let Ok(grant) = get_grant(&transport, Some(1), Some(41)).await else {
             panic!("the replay grant decodes");
@@ -923,8 +917,8 @@ mod tests {
     /// Never sent: the follower only reads `invalidate` broadcasts in these tests.
     struct Offline;
 
-    impl GatewayTransport for Offline {
-        fn send(&self, _: GatewayRequest) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Offline {
+        fn send(&self, _: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             panic!("offline")
         }
     }

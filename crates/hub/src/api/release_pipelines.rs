@@ -158,7 +158,7 @@ mod tests {
     use laravel::Application;
     use serde_json::{Value, json};
 
-    use crate::api::tests::{GatewayRequests, SERVING_IP, record_serving};
+    use crate::api::tests::{HubRequests, SERVING_IP, record_serving};
     use crate::db;
 
     const UNPRIVILEGED_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 51));
@@ -183,7 +183,7 @@ mod tests {
             .await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
-        // 1. Initial list is empty for an authorized Gateway caller.
+        // 1. Initial list is empty for an authorized Hub caller.
         let res = app
             .request(Method::GET, "/api/v1/release-pipelines")
             .with_ip(SERVING_IP)

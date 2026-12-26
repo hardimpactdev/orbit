@@ -50,7 +50,7 @@ the reason from `operations.txt`. `classified_non_calls` keeps the callers' non-
 bridge grants, fixtures, transports); `panel_bridge` names the grants that let an `api.send` panel forward
 any `/api/v1` request.
 
-The callers' `commander` decisions take part in the join. A Conn request that Hub does not
+The callers' `conn_client` decisions take part in the join. A Conn request that Hub does not
 serve and that has no valid decision fails `check` as a problem without an operation
 (`callers.md`, Conn decisions).
 

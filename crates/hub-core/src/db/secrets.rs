@@ -2,7 +2,7 @@
 //! the re-encryption a key rotation needs.
 //!
 //! A rotation sets a new `APP_KEY` and moves the old one to `APP_PREVIOUS_KEYS`. Values encrypted
-//! with the old key still read. When the Gateway starts, [`reencrypt`] writes each of them again
+//! with the old key still read. When the Hub starts, [`reencrypt`] writes each of them again
 //! under the current key; after that start the old key can leave `APP_PREVIOUS_KEYS`.
 
 use orbit_extension::{
@@ -132,7 +132,7 @@ mod tests {
     use super::*;
     use crate::db::{self, databases as ddb, instances as idb, processes as pdb, projects, sql};
 
-    /// Each secret column with a distinct plain value, written through the Gateway's own code.
+    /// Each secret column with a distinct plain value, written through the Hub's own code.
     const PLAIN: [&str; 6] = [
         "db-password-plain",
         "user-password-plain",
@@ -142,7 +142,7 @@ mod tests {
         "project-env-plain",
     ];
 
-    /// Writes one row per secret column through the Gateway's code. Answers the database slug.
+    /// Writes one row per secret column through the Hub's code. Answers the database slug.
     async fn write_secrets() {
         db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let server = ddb::upsert_server("pg", "pgsql", "n1", "17", 5433, Utc::now())
@@ -266,7 +266,7 @@ mod tests {
         out
     }
 
-    /// The plain values, read back through the Gateway's code.
+    /// The plain values, read back through the Hub's code.
     async fn read_back() -> Vec<String> {
         let d = ddb::get_database("shop").await.unwrap().unwrap();
         let user = ddb::list_users(d.id).await.unwrap().remove(0);
@@ -320,8 +320,8 @@ mod tests {
         }
     }
 
-    /// A Gateway on a database file with these keys.
-    fn gateway(path: &std::path::Path, key: &str, previous: Option<&str>) -> Application {
+    /// A Hub on a database file with these keys.
+    fn hub(path: &std::path::Path, key: &str, previous: Option<&str>) -> Application {
         let mut env = vec![("APP_KEY", key.to_owned())];
         if let Some(previous) = previous {
             env.push(("APP_PREVIOUS_KEYS", previous.to_owned()));
@@ -340,7 +340,7 @@ mod tests {
         let path = dir.path().join("gateway.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
-        let first = gateway(&path, &old, None);
+        let first = hub(&path, &old, None);
         let instance = laravel::testing::__run(first.scope(async || {
             crate::app::migrate().await.unwrap();
             let now = Utc::now();
@@ -360,13 +360,13 @@ mod tests {
             id
         }));
 
-        let rotated = gateway(&path, &new, Some(&old));
+        let rotated = hub(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
             assert_eq!(reencrypt().await.unwrap(), 2);
             assert_eq!(reencrypt().await.unwrap(), 0);
         }));
 
-        let after = gateway(&path, &new, None);
+        let after = hub(&path, &new, None);
         laravel::testing::__run(after.scope(async || {
             let held = db::conn::open(instance, "phone").await.unwrap().unwrap();
             assert_eq!(held.token.as_deref(), Some("conn-fixture-token"));
@@ -383,7 +383,7 @@ mod tests {
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
 
-        let first = gateway(&path, &old, None);
+        let first = hub(&path, &old, None);
         laravel::testing::__run(first.scope(async || {
             crate::app::migrate().await.unwrap();
             write_secrets().await;
@@ -427,13 +427,13 @@ mod tests {
         }));
 
         // The new key alone cannot read what the old key wrote.
-        let without_old = gateway(&path, &new, None);
+        let without_old = hub(&path, &new, None);
         laravel::testing::__run(without_old.scope(async || {
             assert!(ddb::get_database("shop").await.is_err());
         }));
 
         // With the old key in APP_PREVIOUS_KEYS every value reads, and start-up moves each one.
-        let rotated = gateway(&path, &new, Some(&old));
+        let rotated = hub(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
             assert_eq!(read_back().await, PLAIN);
             // Every column, the server's admin password and the GitHub App's key and webhook secret.
@@ -442,7 +442,7 @@ mod tests {
         }));
 
         // Now the new key alone reads everything.
-        let after = gateway(&path, &new, None);
+        let after = hub(&path, &new, None);
         laravel::testing::__run(after.scope(async || {
             assert_eq!(read_back().await, PLAIN);
             // A retry keeps the stored password.
@@ -467,7 +467,7 @@ mod tests {
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
 
-        let first = gateway(&path, &old, None);
+        let first = hub(&path, &old, None);
         laravel::testing::__run(first.scope(async || {
             crate::app::migrate().await.unwrap();
             db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
@@ -489,13 +489,13 @@ mod tests {
             assert!(!raw.contains("apt-secret-plain"));
         }));
 
-        let rotated = gateway(&path, &new, Some(&old));
+        let rotated = hub(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
             assert_eq!(reencrypt().await.unwrap(), 1);
             assert_eq!(reencrypt().await.unwrap(), 0);
         }));
 
-        let after = gateway(&path, &new, None);
+        let after = hub(&path, &new, None);
         laravel::testing::__run(after.scope(async || {
             let repo = db::tools::find_repository("n1", "private-apt")
                 .await
@@ -519,7 +519,7 @@ mod tests {
         let path = dir.join("gateway.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
-        let first = gateway(&path, &old, None);
+        let first = hub(&path, &old, None);
         laravel::testing::__run(first.scope(async || {
             crate::app::migrate().await.unwrap();
             let p = crate::db::instances::tests::project("shop").await;
@@ -582,11 +582,11 @@ mod tests {
             };
             sdb::save(&s).await.unwrap();
         }));
-        let rotated = gateway(&path, &new, Some(&old));
+        let rotated = hub(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
             assert_eq!(reencrypt().await.unwrap(), 5);
         }));
-        let after = gateway(&path, &new, None);
+        let after = hub(&path, &new, None);
         laravel::testing::__run(after.scope(async || {
             assert_eq!(sdb::get("s").await.unwrap().unwrap().command, "w");
             assert_eq!(steps::teardown_steps(1).await.unwrap()[0].command, "y");
@@ -606,7 +606,7 @@ mod tests {
         // `Encrypter::new(KEY, Cipher::Aes256Cbc).encrypt_string("stored-before-0.4.0")` in laravel-rust 0.3.0.
         const STORED: &str = "eyJpdiI6Ikx0eFhla3FmenlZeFplS0ZkT1dkUWc9PSIsInZhbHVlIjoiV2ttZXB4Y21tNlF1cWtmbmJVcVA0MzZEaFRyVThLaUQzOTg3N3R6YU1qWT0iLCJtYWMiOiI0MmRiMjQ5Y2IyYWViY2Y4ZDI3ZjAzZDA3ZWJhODE3MTgyNTU4YTJjOWVlZjJhZTM3MzAzMWYwYWMwZjNkMDEwIiwidGFnIjoiIn0=";
         let dir = tempfile::tempdir().unwrap();
-        let app = gateway(&dir.path().join("gateway.db"), KEY, None);
+        let app = hub(&dir.path().join("gateway.db"), KEY, None);
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             assert!(

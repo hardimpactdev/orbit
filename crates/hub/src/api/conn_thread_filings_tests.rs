@@ -8,7 +8,7 @@ use chrono::Utc;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use crate::api::tests::{GatewayRequests, SERVING_NODE, call, record_serving, state};
+use crate::api::tests::{HubRequests, SERVING_NODE, call, record_serving, state};
 use crate::db::{self, conn as cdb, thread_filings as fdb};
 
 const MAC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 20));
@@ -236,7 +236,7 @@ async fn thread_filing_refuses_callers_without_environment_or_project_access(app
             .id,
         shop
     );
-    // A Project that does not exist looks the same to a caller without Gateway authority.
+    // A Project that does not exist looks the same to a caller without Hub authority.
     let (status, body) = file(&app, MAC, "env-inst", "t1", 9999).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 
@@ -263,7 +263,7 @@ async fn thread_filing_refuses_a_nonexistent_environment_for_every_caller(app: A
     fleet().await;
     let s = state(&app).await;
     let shop = project_id("shop").await;
-    // The serving host has Gateway authority; the environment still does not exist.
+    // The serving host has Hub authority; the environment still does not exist.
     for (method, uri, body) in [
         (Method::GET, filings("env-none"), None),
         (
@@ -325,7 +325,7 @@ async fn thread_filing_rows_go_with_their_environment(app: Application) {
     file(&app, MAC, "env-inst", "t1", shop).await;
     file(&app, MAC, "env-host", "t1", shop).await;
 
-    // A forced unregistration (Gateway authority) drops the host environment's filings and nothing else.
+    // A forced unregistration (Hub authority) drops the host environment's filings and nothing else.
     let (status, body) = call(
         &s,
         Method::DELETE,

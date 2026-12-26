@@ -287,6 +287,6 @@ fn storage_error() -> Refusal {
     Refusal::new(
         500,
         "metrics.storage_failed",
-        "The Gateway could not read or write Metrics state.",
+        "The Hub could not read or write Metrics state.",
     )
 }

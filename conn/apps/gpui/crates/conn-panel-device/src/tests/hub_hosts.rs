@@ -76,8 +76,7 @@ fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
 )]
 async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
     use conn_orbit::{
-        GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleetClient,
-        gateway::BoxFuture,
+        HubError, HubRequest, HubResponse, HubTransport, OrbitFleetClient, hub::BoxFuture,
     };
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
@@ -86,24 +85,21 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
         requests: AtomicUsize,
     }
 
-    impl GatewayTransport for Hub {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Hub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             assert_eq!(
                 request,
-                GatewayRequest::post("/nodes/mini/remote-control/token").at_root()
+                HubRequest::post("/nodes/mini/remote-control/token").at_root()
             );
             let number = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
             let response = match number {
-                1 | 2 => GatewayResponse {
+                1 | 2 => HubResponse {
                     status: 200,
                     body: json!({"data":{"url":self.url, "token":format!("synthetic-{number}"),
                         "expires_at":2_000_000_000}})
                     .to_string(),
                 },
-                3 => GatewayResponse {
+                3 => HubResponse {
                     status: 403,
                     body: String::new(),
                 },

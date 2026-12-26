@@ -310,7 +310,7 @@ cases:
                 json:
                   - {path: data.status, equals: cancelled}
 
-  - id: wake-refuses-callers-without-gateway-access
+  - id: wake-refuses-callers-without-hub-access
     batch: no-grant
     exclusive: true
     covers:

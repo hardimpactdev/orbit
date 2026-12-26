@@ -10,7 +10,7 @@ Small helpers that more than one crate needs. Each exists once, here.
 - `fs`: a file write through a temp file and a rename.
 - `uuid_v4`: a random v4 id through the `uuid` crate.
 - `login_env`: the login shell's `PATH`, `__MISE_DIFF` and `JAVA_HOME` for child processes
-  (T3's `fixPath` and `refreshPathFromLoginShell`), kept beside the environment because
+  (upstream's `fixPath` and `refreshPathFromLoginShell`), kept beside the environment because
   `std::env::set_var` is unsafe once threads exist. Every spawn site adds `login_env::vars()`.
 - `git_guard`: what keeps a repository's own config from running programs through the
   server's `git`: the inherited `GIT_*` scrub, fixed command-scope settings, and overrides

@@ -1,5 +1,5 @@
 //! The extension boundary: each extension is its own crate (`crates/ext-<name>`). Core crates never depend on one.
-//! The Gateway is the one composition point: it names each extension crate on exactly one line,
+//! The Hub is the one composition point: it names each extension crate on exactly one line,
 //! `<crate>::register(&mut registry);` in `src/extensions.rs`, and nowhere else.
 
 use std::{
@@ -109,13 +109,13 @@ fn no_core_crate_depends_on_an_extension_crate() {
         let found = extension_dependencies(&manifest(&path));
         assert!(
             found.is_empty(),
-            "core crate {dir} depends on extension crates {found:?}; only the Gateway's registration point may"
+            "core crate {dir} depends on extension crates {found:?}; only the Hub's registration point may"
         );
     }
 }
 
 #[test]
-fn the_gateway_composes_every_extension_crate() {
+fn the_hub_composes_every_extension_crate() {
     let composed: Vec<_> = extension_dependencies(&manifest(Path::new(env!("CARGO_MANIFEST_DIR"))))
         .into_iter()
         .map(|(_, dir)| dir)
@@ -124,14 +124,14 @@ fn the_gateway_composes_every_extension_crate() {
         if is_extension(&dir) {
             assert!(
                 composed.contains(&dir),
-                "extension crate {dir} is not registered in the Gateway"
+                "extension crate {dir} is not registered in the Hub"
             );
         }
     }
 }
 
 #[test]
-fn the_gateway_names_each_extension_only_at_its_registration_line() {
+fn the_hub_names_each_extension_only_at_its_registration_line() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);

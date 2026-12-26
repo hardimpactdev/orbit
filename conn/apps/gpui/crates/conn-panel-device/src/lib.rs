@@ -254,7 +254,7 @@ impl Drop for DevicePanel {
 
 impl DevicePanel {
     /// Whether a device stream (simulator or emulator screen and input) or a Mac VM screen is
-    /// live. Commander's idle-gated auto-reload waits while this holds.
+    /// live. Conn's idle-gated auto-reload waits while this holds.
     #[must_use]
     pub fn has_active_stream(&self) -> bool {
         stream_live(
@@ -1904,10 +1904,10 @@ impl DevicePanel {
         };
         let (host_id, payload) = match &self.host_config {
             Some(HostConfigScreen::Simlock(form)) => {
-                let gw = form.gateway_url.read(cx).value().trim().to_owned();
+                let gw = form.hub_url.read(cx).value().trim().to_owned();
                 let entered = form.agent_token.read(cx).value().trim().to_owned();
                 let input = DeviceSimlockIdentityInput {
-                    gateway_url: (!gw.is_empty()).then_some(gw),
+                    hub_url: (!gw.is_empty()).then_some(gw),
                     host_id: (!form.is_new && entered.is_empty() && !form.token_cleared)
                         .then(|| form.id.clone()),
                     agent_token: (!entered.is_empty())

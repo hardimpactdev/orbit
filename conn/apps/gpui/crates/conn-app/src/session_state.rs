@@ -64,7 +64,7 @@ pub(crate) struct SavedWindowBounds {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SavedReadingPosition {
-    /// The thread's environment key (`ConnApp::thread_env`), empty for the primary fallback.
+    /// The thread's environment key (`ConnMacApp::thread_env`), empty for the primary fallback.
     pub(crate) environment: String,
     pub(crate) thread_id: String,
     pub(crate) item: String,

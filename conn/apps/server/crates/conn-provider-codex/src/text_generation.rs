@@ -13,7 +13,7 @@
 //! The environment is the server's, the instance's entries, and `CODEX_HOME` when a home is
 //! set, after the originator (`codexAppServerEnvironment`, #38464), which the server's or the
 //! instance's environment overrides. The schema and output
-//! files sit in their own temporary folders, named as T3 names them, and are removed after.
+//! files sit in their own temporary folders, named as upstream names them, and are removed after.
 
 use std::{
     path::{Path, PathBuf},
@@ -43,7 +43,7 @@ const NO_PLUGIN_ARGS: [&str; 4] = [
     "--config",
     "features.apps=false",
 ];
-/// The most of stdout or stderr kept from one CLI run; T3 keeps all of it.
+/// The most of stdout or stderr kept from one CLI run; upstream keeps all of it.
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 fn failed(detail: impl Into<String>) -> ProviderError {
@@ -186,7 +186,7 @@ pub(crate) fn disable_daybreak_for_exec(strict_config: bool, cli_version: Option
         })
 }
 
-#[expect(clippy::too_many_arguments, reason = "every input of T3's argv")]
+#[expect(clippy::too_many_arguments, reason = "every input of upstream's argv")]
 pub fn exec_args(
     launch_args: &str,
     enabled_mcp: &[String],
@@ -213,7 +213,7 @@ pub fn exec_args(
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "every input of T3's argv")]
+#[expect(clippy::too_many_arguments, reason = "every input of upstream's argv")]
 pub(crate) fn exec_args_with_daybreak(
     launch_args: &str,
     enabled_mcp: &[String],
@@ -703,7 +703,7 @@ echo "$step $PATH $CODEX_INTERNAL_ORIGINATOR_OVERRIDE" >> "$HOME/launches"
     }
 
     #[test]
-    fn launch_args_are_filtered_as_t3() {
+    fn launch_args_are_filtered_as_upstream() {
         let args = "--profile work -c a=1 --oss --search --enable x --config=b=2 --model y -p";
         assert_eq!(
             filter_launch_args(args, &EXEC_FILTER),
@@ -733,7 +733,7 @@ echo "$step $PATH $CODEX_INTERNAL_ORIGINATOR_OVERRIDE" >> "$HOME/launches"
     }
 
     #[test]
-    fn mcp_servers_are_turned_off_as_t3() {
+    fn mcp_servers_are_turned_off_as_upstream() {
         let names = ["conn".to_owned(), "a.b".to_owned()];
         assert_eq!(
             mcp_servers_off(&names).as_deref(),

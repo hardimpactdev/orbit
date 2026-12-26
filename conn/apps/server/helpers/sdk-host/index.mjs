@@ -1,4 +1,4 @@
-// The Conn Server's SDK host: runs vendor SDKs (now Claude's Agent SDK) as the T3 server runs
+// The Conn Server's SDK host: runs vendor SDKs (now Claude's Agent SDK) as the upstream server runs
 // them, and speaks JSON lines with the Rust server. One process serves every SDK driver and
 // every session. See PROTOCOL.md.
 //
@@ -140,7 +140,7 @@ function openSession(command) {
 
 /**
  * Aborts a session whose open the server gave up on (a Stop during the start). The driver's
- * `abort` tears it down as the T3 server's query runner does when the open is interrupted;
+ * `abort` tears it down as the upstream server's query runner does when the open is interrupted;
  * drivers without it close.
  */
 function abortSession(session) {

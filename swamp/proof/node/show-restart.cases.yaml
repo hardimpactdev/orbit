@@ -1,5 +1,5 @@
 # Slice 5 restart proof for `node:show`: verifies persisted `offline_since` survives an `orbit-hub` restart.
-# Kept outside node/show.cases.yaml because `gateway_restart` requires the disposable slice5 runner.
+# Kept outside node/show.cases.yaml because `hub_restart` requires the disposable slice5 runner.
 command: node:show:restart
 chart: node/show
 target: gateway
@@ -8,7 +8,7 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: agent-offline-since-survives-gateway-restart
+  - id: agent-offline-since-survives-hub-restart
     batch: enrolled-nodes
     exclusive: true
     covers: [liveness, offline, restart, persistence]
@@ -29,7 +29,7 @@ cases:
                   - {path: data.online, equals: false}
                   - {path: data.agent.state, equals: offline}
                   - {path: data.agent.since, type: string, min_len: 1}
-          - gateway_restart: {}
+          - hub_restart: {}
           - api:
               method: GET
               path: nodes/app-prod

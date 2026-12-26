@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use super::{TEST_WINDOW_HEIGHT, TEST_WINDOW_WIDTH};
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 use crate::theme::{apply_kit_theme, hsla};
 use crate::theme_boot::{BootTheme, startup_theme};
 
@@ -21,7 +21,7 @@ fn mount_with_boot(
     cx: &mut TestAppContext,
     boot: BootTheme,
     system: Option<Appearance>,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         let (theme, tokens) = startup_theme(&boot, None, system);
@@ -36,7 +36,7 @@ fn mount_with_boot(
             ..Default::default()
         };
         let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| ConnApp::new_with_boot_theme(theme.id, tokens, boot, None, window, cx))
+            cx.new(|cx| ConnMacApp::new_with_boot_theme(theme.id, tokens, boot, None, window, cx))
         }) else {
             panic!("failed to open headless test window");
         };
@@ -49,7 +49,7 @@ fn mount_with_boot(
 fn first_frame(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
 ) -> (String, Tokens, gpui_kit::Hsla) {
     let painted = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -63,7 +63,7 @@ fn first_frame(
     painted.unwrap_or_else(|err| panic!("failed to render the first frame: {err}"))
 }
 
-fn theme_changes(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> u64 {
+fn theme_changes(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> u64 {
     cx.update(|cx| app.read(cx).theme_changes_for_test())
 }
 

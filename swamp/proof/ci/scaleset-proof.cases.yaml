@@ -474,7 +474,7 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: refuses-private-scope-without-gateway-grant
+  - id: refuses-private-scope-without-hub-grant
     batch: no-grant
     exclusive: true
     covers:

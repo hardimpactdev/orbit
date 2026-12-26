@@ -1,8 +1,8 @@
-//! Per-node role settings shared by the Gateway and the agent.
+//! Per-node role settings shared by the Hub and the agent.
 //!
 //! These settings let a node customize the resources its roles create without colliding with
 //! another installation on the same host (such as Beast running alongside an existing Orbit) and
-//! let the Gateway name the ZFS parent dataset and ARC cap of an Instance host.
+//! let the Hub name the ZFS parent dataset and ARC cap of an Instance host.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,7 +72,7 @@ pub fn is_varnish_cookie_pattern(pattern: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Per-node role settings stored by the Gateway and delivered to the agent on `role.add` and
+/// Per-node role settings stored by the Hub and delivered to the agent on `role.add` and
 /// `node.converge`. Every field is optional; omitted fields keep the node's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleSettings {
@@ -103,7 +103,7 @@ pub struct RoleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_pool_size: Option<u64>,
     /// Retired: the ports of an `app-dev` node's own Mailpit from before the fleet one (`mail-dev`). Nothing sets,
-    /// checks or reads them any more. The Gateway only passes a stored value on, so an agent from before `mail-dev`
+    /// checks or reads them any more. The Hub only passes a stored value on, so an agent from before `mail-dev`
     /// keeps that Mailpit where the node's containers reach it, and drops it once the node has switched over. Not part
     /// of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,20 +152,20 @@ pub struct RoleSettings {
     /// nothing while [`RoleSettings::devices`] is off. The Mac ends agent sessions alone when it goes off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices_allow_agents: Option<bool>,
-    /// The most task VMs the Gateway runs at once on a macOS node (`1` or `2`, default `2`). The Gateway reads it when it
+    /// The most task VMs the Hub runs at once on a macOS node (`1` or `2`, default `2`). The Hub reads it when it
     /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_vms: Option<u8>,
-    /// Gateway-only Mac placement priority. Higher values fill first.
+    /// Hub-only Mac placement priority. Higher values fill first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_priority: Option<i32>,
     /// Whether this macOS or Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
-    /// disabled, `None` = unset). The Gateway reads it when admitting task Instances, so it takes effect without
+    /// disabled, `None` = unset). The Hub reads it when admitting task Instances, so it takes effect without
     /// `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_instances: Option<bool>,
     /// Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting
-    /// onto it (`1..=64`). Feature Instances, defaults and sleeping task Instances never count. The Gateway reads it on
+    /// onto it (`1..=64`). Feature Instances, defaults and sleeping task Instances never count. The Hub reads it on
     /// admission, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_slots: Option<u16>,
@@ -255,7 +255,7 @@ pub fn is_zfs_dataset(dataset: &str) -> bool {
 }
 
 impl RoleSettings {
-    /// These settings without the retired Mailpit ports: what the Gateway shows, and what it stores once the node's own
+    /// These settings without the retired Mailpit ports: what the Hub shows, and what it stores once the node's own
     /// Mailpit is gone.
     #[must_use]
     pub fn without_retired(&self) -> Self {
@@ -437,7 +437,7 @@ impl RoleSettings {
     /// Canonical SHA-256 hex digest of these non-secret settings, for converge drift comparison.
     #[must_use]
     pub fn digest(&self) -> String {
-        // The Gateway alone reads `task_priority`, `max_concurrent_vms`, `task_instances`, and `task_slots`, and
+        // The Hub alone reads `task_priority`, `max_concurrent_vms`, `task_instances`, and `task_slots`, and
         // nothing reads the retired Mailpit ports: changing them is never converge drift. A Mac applies the device
         // switches from their own order ([`RoleSettings::device_settings`]): in here they would set its screen up again.
         let held = Self {
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn priority_is_bounded_and_gateway_only() {
+    fn priority_is_bounded_and_hub_only() {
         for priority in [-1001, -1000, 0, 1000, 1001] {
             let settings = RoleSettings {
                 task_priority: Some(priority),

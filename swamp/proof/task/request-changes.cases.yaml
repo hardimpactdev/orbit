@@ -267,7 +267,7 @@ cases:
                   - {path: data.status, equals: cancelled}
                   - {path: data.corrections, equals: []}
 
-  - id: request-changes-refuses-callers-without-gateway-access
+  - id: request-changes-refuses-callers-without-hub-access
     batch: no-grant
     exclusive: true
     covers:

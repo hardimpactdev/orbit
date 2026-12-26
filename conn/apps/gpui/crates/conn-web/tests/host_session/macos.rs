@@ -129,7 +129,7 @@ const TESTS: &[(&str, fn())] = &[
     ),
     (
         "racing_commanders_share_one_host",
-        racing_commanders_share_one_host,
+        racing_conn_mac_share_one_host,
     ),
     (
         "a_lock_held_with_no_winner_is_waited_out_then_launched_again",
@@ -401,7 +401,7 @@ fn persistent_host(args: &[String], dir: &Path, archive: &str, channel: &str) ->
         dir.join(conn_web::ipc::SOCKET_FILE).display()
     ));
     if flag("--fake-final-hello") {
-        // The first Commander detaches. Its successor inherits this host, which says
+        // The first Conn detaches. Its successor inherits this host, which says
         // goodbye but still has one accept in flight, as older daemons sometimes do.
         let accept = || {
             let mut conn = server
@@ -731,7 +731,7 @@ fn a_peer_mismatch_fails_and_is_reaped() {
     assert_reaped(&err);
 }
 
-/// A freshly launched Release host must be exactly Commander's verified build: the launch keeps
+/// A freshly launched Release host must be exactly Conn's verified build: the launch keeps
 /// the pinned requirement (Developer ID and the host's code directory hash), even though an
 /// attach to a running host does not pin it. This ad-hoc test binary is never that build, even
 /// when the pin names its own hash, and is reaped.
@@ -1026,7 +1026,7 @@ fn connect_or_start_launches_then_attaches_and_drop_only_detaches() {
         "and still holds its directory"
     );
     let second = connect(&fx.command, &options).expect("attach");
-    assert!(second.is_attached(), "the next Commander attaches");
+    assert!(second.is_attached(), "the next Conn attaches");
     assert_eq!(second.pid(), pid, "to the same host");
     assert_eq!(
         second.state(),
@@ -1040,7 +1040,7 @@ fn connect_or_start_launches_then_attaches_and_drop_only_detaches() {
         !conn_web::ipc::host_lock_is_held(&options.socket_dir).expect("probe"),
         "the directory is free"
     );
-    assert!(options.socket_dir.is_dir(), "and no Commander removed it");
+    assert!(options.socket_dir.is_dir(), "and no Conn removed it");
 }
 
 fn idle_recovery_skips_the_departing_hosts_final_hello() {
@@ -1092,7 +1092,7 @@ fn idle_recovery_skips_the_departing_hosts_final_hello() {
     wait_reaped(new_pid, Duration::from_secs(5));
 }
 
-fn racing_commanders_share_one_host() {
+fn racing_conn_mac_share_one_host() {
     let fx = Arc::new(fixture());
     let markers = fx.root.path().join("markers");
     let marker_arg = markers.display().to_string();
@@ -1317,7 +1317,7 @@ fn a_hello_mismatch_is_replaced_by_a_new_host() {
     wait_reaped(pid, Duration::from_secs(5));
 }
 
-/// Starts a persistent fake host outside any session (as an earlier Commander left it) and
+/// Starts a persistent fake host outside any session (as an earlier Conn left it) and
 /// returns its pid once it serves.
 fn start_detached(fx: &Fixture, extra: &[&str]) -> u32 {
     start_detached_as(&std::env::current_exe().expect("exe"), fx, extra)
@@ -1448,7 +1448,7 @@ fn a_debug_build_with_its_own_cef_root_leaves_the_daily_host_alone() {
         let mut options = fx.persist(&[]);
         options.profile_dir = AppChannel::Dev.profile_dir_with(env).expect("profile");
         options.stage_dir = Some(AppChannel::Dev.staged_host_dir_with(env).expect("staging"));
-        options.socket_dir = conn_web::host_runtime::commander_socket_dir(
+        options.socket_dir = conn_web::host_runtime::conn_mac_socket_dir(
             AppChannel::Dev,
             root.path(),
             &options.profile_dir,
@@ -1552,7 +1552,7 @@ fn a_matching_successor_is_attached_during_the_mismatch_wait() {
             (session, started.elapsed())
         })
     };
-    // Once the old host let go of the directory (but still runs), another Commander starts a
+    // Once the old host let go of the directory (but still runs), another Conn starts a
     // matching successor.
     let deadline = Instant::now() + Duration::from_secs(10);
     while conn_web::ipc::host_lock_is_held(&dir).unwrap_or(true) {
@@ -1568,7 +1568,7 @@ fn a_matching_successor_is_attached_during_the_mismatch_wait() {
             successor.pid()
         )
     });
-    assert!(session.is_attached(), "the waiting Commander attached");
+    assert!(session.is_attached(), "the waiting Conn attached");
     assert_eq!(session.pid(), successor.pid(), "to the successor");
     assert!(
         took < Duration::from_secs(4),

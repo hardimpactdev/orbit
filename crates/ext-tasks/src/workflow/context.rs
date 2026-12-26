@@ -47,7 +47,7 @@ pub(super) struct Pins<'a> {
     pub conflict_scope: ConflictScope,
     /// The commit the reviewer last requested changes on in this piece of work.
     pub rejected: Option<&'a Commit>,
-    /// The Gateway's check of the candidate as it settles, before its row is kept. Without it, a review turn states
+    /// The Hub's check of the candidate as it settles, before its row is kept. Without it, a review turn states
     /// the kept check of the same piece of work and candidate.
     pub check: Option<&'a Observation>,
 }
@@ -68,7 +68,7 @@ pub(super) struct Facts {
     pub candidate: Option<Commit>,
     /// The last rejected commit and its blocking findings, on a re-review.
     pub rejected: Option<(Commit, Vec<Finding>)>,
-    /// What the Gateway's check verified on the candidate, on a review turn.
+    /// What the Hub's check verified on the candidate, on a review turn.
     pub check: Option<Observation>,
     pub round: bool,
     pub orbit: bool,
@@ -196,8 +196,7 @@ fn policy(facts: &Facts) -> String {
                 rules.push_str("Use the verified observations instead of re-running passing checks to transcribe their results. Verify uncovered objectives against the candidate and available evidence. ");
             }
             Some(check) if check.kind == Kind::Verification => {
-                rules
-                    .push_str("Check the objectives yourself because the Gateway ran no command. ");
+                rules.push_str("Check the objectives yourself because the Hub ran no command. ");
             }
             _ => {
                 if facts.task_check {
@@ -250,7 +249,7 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
     };
     let _ = writeln!(
         out,
-        "- Verified check observations (from the Gateway, for delivery handoff {} of {}):",
+        "- Verified check observations (from the Hub, for delivery handoff {} of {}):",
         check.handoff,
         check.commit.as_str()
     );
@@ -354,7 +353,7 @@ fn text(value: &impl serde::Serialize) -> String {
         .unwrap_or_else(|| "other".to_owned())
 }
 
-/// The application folder below the workspace, as the Gateway derives it from the effective web root: the root
+/// The application folder below the workspace, as the Hub derives it from the effective web root: the root
 /// without its last `public` segment. `None` when that is the workspace itself.
 fn application(root: &str) -> Option<&str> {
     let root = root.trim_matches('/');

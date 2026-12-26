@@ -5,7 +5,7 @@ sides read it, so a change that breaks either side fails in this repository.
 
 | File | What it pins | Asserted by |
 | --- | --- | --- |
-| `../docs/openapi.json` | Orbit's Hub document. The Hub embeds and serves these bytes at `GET /api/v1/openapi.json`. `hub-openapi` writes its slots for the operations defined in `hub-shared-operations` and `hub-operations` (see [Hub operations defined in Rust](#hub-operations-defined-in-rust)); the rest is edited by hand. Conn's `conn-hub-api` generates from it, and the TypeScript bridge exports its panel-callable slice into `typescript/hub-bridge.export.ts`. Neither pins the whole document's sha256. | Exporter: `orbit-hub-openapi --check`. Orbit: `crates/hub/src/api/gateway.rs` (`served_openapi_is_the_checked_in_document`). Conn: `conn-hub-api` `--check`, `tests/pin.rs` and `tests/contract.rs`. All of them, end to end: `check-hub-api.sh`. |
+| `../docs/openapi.json` | Orbit's Hub document. The Hub embeds and serves these bytes at `GET /api/v1/openapi.json`. `hub-openapi` writes its slots for the operations defined in `hub-shared-operations` and `hub-operations` (see [Hub operations defined in Rust](#hub-operations-defined-in-rust)); the rest is edited by hand. Conn's `conn-hub-api` generates from it, and the TypeScript bridge exports its panel-callable slice into `typescript/hub-bridge.export.ts`. Neither pins the whole document's sha256. | Exporter: `orbit-hub-openapi --check`. Orbit: `crates/hub/src/api/hub.rs` (`served_openapi_is_the_checked_in_document`). Conn: `conn-hub-api` `--check`, `tests/pin.rs` and `tests/contract.rs`. All of them, end to end: `check-hub-api.sh`. |
 | `conn-me.json` | The unbound and bound answers of `GET /api/v1/conn/me` (the bound one is also the answer of `PUT /api/v1/conn/me/profile`). | Orbit: `crates/hub/src/api/conn_profiles_tests.rs` (`conn_me_answers_match_the_shared_contract_fixture`) and `wake_and_me_tests.rs` (`conn_me_answers_and_refuses_alike_over_http_and_mcp`). Definition: `hub-shared-operations` `tests/write_extension_contract.rs` (`conn_me_reads_the_shared_fixture`). Conn: `conn-hub-api` `tests/pin.rs` (the `conn_me` definition for GET bound and unbound, the generated `ConnMeProfile` for PUT), `tests/contract.rs` (`published_conn_me_schema_matches_the_rust_wire_type`) and `conn/crates/conn-orbit/src/profile.rs` (`OrbitProfileClient::me`, `bind_profile`). |
 | `conn-profiles.json` | Requests and answers of `POST`/`GET /api/v1/conn/profiles` and `GET`/`PATCH /api/v1/conn/profiles/{profile}/settings`, with the 409 `conn.settings_version_conflict`. | Orbit: `conn_profile_answers_match_the_shared_contract_fixture` (same file). Conn: `tests/pin.rs` (`profile_operations_decode_the_shared_contract`) and `OrbitProfileClient` (`profile_client_decodes_the_shared_profiles_contract`). |
 | `conn-session.json` | The answers of `GET /api/v1/conn/environments/{environment}/session` (held, `202` pending `conn.session_hold`, 409 `conn.session_pending`, `conn.environment_unavailable`, `conn.admin_session_expired`, 502 `conn.session_failed`), the succeeded and failed `conn.session_hold` from `GET /api/v1/operations/{id}` (with `error_code`), and the 409 `conn.session_pending` and 502 `conn.revoke_failed` of `DELETE /api/v1/conn/environments/{environment}`. `docs/openapi.json` carries the same answers as its examples. | Orbit: `crates/hub/src/api/conn_client_tests.rs` (`held_session_answers_match_the_shared_contract_fixture` against both an Instance's and a host Node's Conn Server, `openapi_examples_are_the_shared_session_contract`, `openapi_describes_the_held_session_contract`, `defined_operations_are_the_published_ones`). Exporter: the examples are read from this file. Conn: `tests/pin.rs` (`conn_environment_session_decodes_the_held_and_operation_contract`, `conn_environment_session_decodes_every_documented_failure`), `tests/held_session.rs` and `conn-orbit`'s held-session tests. |
@@ -21,11 +21,11 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 ## Retired names
 
-`check_naming_audit.py` reads every tracked path and text file. It refuses a retired product name (Gateway, Station, Commander, Technician, Factory, T3 and the identifiers made from them), and it fails when a current Orbit Agent or Conn identifier disappears from the file that defines it. CI's `lint` job runs it on every pull request, whatever the change selects.
+`check_naming_audit.py` checks every tracked path, symbolic links included, and the text of every tracked file. It refuses a retired product name (Gateway, Station, Commander, Technician, Factory, T3 and the identifiers made from them), and it fails when the product stops defining or writing a current Orbit Agent or Conn identifier. CI's `lint` job runs it on every pull request, whatever the change selects.
 
 - **A refused name:** use the current one from [AGENTS.md](../AGENTS.md#names).
-- **`ALLOWED`** in the script is permanent: another meaning of the word, a record that must not change, or a former name that is still read on purpose. Name exact files or an exact symbol, and give the reason. An entry that matches nothing fails.
-- **`naming-audit-debt.json`** is temporary. It lists each file that still has internal former names, with the exact symbols. After you rename some, run `python3 contracts/check_naming_audit.py --shrink`; it only removes entries. When you move a listed file, move its key by hand. The check does not count uses, so another use of a listed symbol in the same file passes.
+- **`ALLOWED`** in the script holds what is true wherever it appears, such as HTTP 502, as whole identifiers, and files that are a record as a whole, such as the migrations that ran before the names changed. That list of migrations does not grow.
+- **`naming-exceptions.json`** holds every other use that stays: per reason, each file with the exact symbols and how often it has them. One use more fails, in a listed file as in a new one. When you remove some, run `python3 contracts/check_naming_audit.py --shrink`, which only lowers counts. When you move a listed file, move its key by hand. Raise a count by hand only when the use belongs under that reason.
 
 [naming-handoff.md](naming-handoff.md) has the fallbacks that wait for the fleet and the documents outside this repository.
 
@@ -167,7 +167,7 @@ Each crate builds from its own directory, so its `rust-toolchain.toml` and `Carg
 The Hub uses Orbit's toolchain. The exporter (`contracts/`), `conn-orbit` and
 `conn-hub-api` use 1.99.1. Every build is `--locked`. With `CI=true` the script calls `cargo`
 directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo from downloading.
-`CHECK_GATEWAY_API_CARGO` overrides the cargo command.
+`CHECK_HUB_API_CARGO` overrides the cargo command.
 
 0. Fetches the contracts workspace's locked crates, then runs the exporter offline before
    anything builds the Hub. With `CARGO_NET_OFFLINE=true` it fetches nothing, and the crates
@@ -226,7 +226,7 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
 
    `conn-orbit`'s hand-written clients, its wake and its held-session read decode the fixtures. The
    iPhone app's Hub mock answers `conn-session.json` (the one comparison test of
-   `conn/apps/ios/scripts/thread-inventory-gateway.test.mjs`, on the `node` on `PATH`). The step
+   `conn/apps/ios/scripts/thread-inventory-hub.test.mjs`, on the `node` on `PATH`). The step
    prints how many ids are generated, defined in Rust and unsupported, checks that the `contract`
    ids are the four above, and counts and lists the historical GAP ids: release 2214 ids that
    are unsupported and that Conn code still calls (0 at this tree, counted from `operations.txt`;
@@ -276,7 +276,7 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    manifests, the server crates they reach by path, `contracts/` and the document (about 8 MB, no
    dependencies or targets), or for m of the caller gate's scanned roots. A previous revision is
    read with `git archive`, never checked out. Every negative build (5a to 5f, 5h, 5i and j to o)
-   goes to its own folder under `target/gateway-negative/` (`CHECK_GATEWAY_NEGATIVE_TARGET` moves
+   goes to its own folder under `target/hub-negative/` (`CHECK_HUB_NEGATIVE_TARGET` moves
    it; a folder inside the checkout that Git does not ignore is refused), never to the checkout's
    targets: cargo hashes a path crate by its place in its workspace, so a copy built in the
    checkout's target would be taken for the checkout's crate. Nothing in the checkout is edited,

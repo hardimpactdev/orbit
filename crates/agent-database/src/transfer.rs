@@ -5,8 +5,8 @@
 //! PostgreSQL, MySQL and Valkey servers share one layout: one container and one data volume. A stopped container is
 //! the consistent write boundary for all three, so one path moves them all and no engine dumps SQL. The source takes
 //! the server off its active servers file, stops the container and archives the stopped volume; the agent writes the
-//! archive into its own out-bucket. The Gateway checks it and copies it into the destination's in-bucket; the
-//! destination reads it back through the Gateway's object relay, checks the same SHA-256 and size, restores the volume
+//! archive into its own out-bucket. The Hub checks it and copies it into the destination's in-bucket; the
+//! destination reads it back through the Hub's object relay, checks the same SHA-256 and size, restores the volume
 //! and runs the server as `database_server.create` does on a kept volume. The object I/O is the agent's: these actions
 //! take it as closures.
 //!
@@ -485,7 +485,7 @@ mod tests {
     }
 
     /// Every engine leaves its active entry before its container stops, and its stopped volume
-    /// `<prefix>-<slug>-data` is archived and sent with the digest and size the Gateway checks; the file goes.
+    /// `<prefix>-<slug>-data` is archived and sent with the digest and size the Hub checks; the file goes.
     #[test]
     fn export_stops_the_server_before_it_archives_its_volume() {
         for (driver, slug) in [

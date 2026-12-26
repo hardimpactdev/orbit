@@ -47,7 +47,7 @@ fn set_lan(
 }
 
 /// `database_server.transfer_export`: the archive goes into this node's out-bucket `bucket` (publish only), which the
-/// Gateway made, as object `transfer`.
+/// Hub made, as object `transfer`.
 pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
     let bucket = params["bucket"].as_str().unwrap_or_default();
     if bucket != orbit_proto::object::out_bucket(&ctx.subject_prefix, &ctx.node) {
@@ -82,7 +82,7 @@ pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, St
     })
 }
 
-/// `database_server.transfer_import`: the archive comes from this node's in-bucket through the Gateway's object relay.
+/// `database_server.transfer_import`: the archive comes from this node's in-bucket through the Hub's object relay.
 pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let nats = ctx
         .nats
@@ -109,8 +109,8 @@ pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, St
     )
 }
 
-/// The node refusals of `database_server.transfer_import` the Gateway and its clients branch on: a slug the node already
-/// holds, which the Gateway's rollback must leave alone, and an archive that is not the one sent.
+/// The node refusals of `database_server.transfer_import` the Hub and its clients branch on: a slug the node already
+/// holds, which the Hub's rollback must leave alone, and an archive that is not the one sent.
 const TRANSFER_IMPORT_CODES: &[&str] = &[
     "database.server_transfer_destination_exists",
     "database.server_transfer_archive_mismatch",
@@ -145,7 +145,7 @@ pub fn server_transfer_restore(ctx: &Context, params: &Value) -> Result<Value, S
     )
 }
 
-/// Reads object `transfer` through the Gateway's object relay into the new private file `file`, at most
+/// Reads object `transfer` through the Hub's object relay into the new private file `file`, at most
 /// [`orbit_proto::database_limits::SERVER_TRANSFER_BYTES`], and answers its SHA-256 and size.
 async fn receive(
     ctx: &Context,

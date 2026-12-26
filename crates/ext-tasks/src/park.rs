@@ -4,7 +4,7 @@
 //!
 //! Nothing polls and no timer runs. The extension looks at parking after each step that can leave a task only
 //! waiting: a publication or republication that ends ([`crate::publish::schedule`]), the end of a wake
-//! ([`crate::wake`]), a merge round refused because its base was already tried, and once per open task at Gateway
+//! ([`crate::wake`]), a merge round refused because its base was already tried, and once per open task at Hub
 //! start. A step that is still running ends at one of these.
 //!
 //! Core stops a Mac VM. On Linux, freeze-only `instance.sleep` freezes the container or leaves it running, so the
@@ -52,7 +52,7 @@ pub(crate) async fn pending_follow_up() -> impl Drop {
     Pending::enter(state().await)
 }
 
-/// Waits until every park [`schedule`] started so far has ended. Tests use it; the Gateway never waits for a park.
+/// Waits until every park [`schedule`] started so far has ended. Tests use it; the Hub never waits for a park.
 pub(crate) async fn settled() {
     let state = state().await;
     let _ = state
@@ -122,7 +122,7 @@ const SLEEP_WAIT: Duration = Duration::from_secs(6 * 60 + 30);
 /// sleep Operation, which holds the task instance from then on; then it lets go of the task lock and waits for the
 /// sleep without it, as no step waits on a node while it holds a task. A step that comes meanwhile finds the task
 /// instance held and goes through the wake (`tasks.wake` waits for the sleep, then wakes it). Answers whether it parked.
-/// Errors are the Gateway database's only: a sleep that does not happen changes nothing.
+/// Errors are the Hub database's only: a sleep that does not happen changes nothing.
 pub(crate) async fn consider(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
     match begin(host, task).await? {
         Some((instance, operation)) => finish(host, task, instance, operation).await,

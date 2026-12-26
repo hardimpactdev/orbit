@@ -27,7 +27,7 @@ final class OrbitState {
     var processes: [ProcessItem] = []
     var updatesCheckedAt: String?
     var whoami: WhoAmIData?
-    var gatewayReachable: Bool?
+    var hubReachable: Bool?
     var checkError: String?
     var lastError: String?
     private(set) var upgradeError: String?
@@ -56,13 +56,13 @@ final class OrbitState {
     var showFlyout: Bool { (isEnrolled || hasBeenEnrolled) && !showingOnboardingDone }
     var autoMaintain: Bool { status?.autoMaintain ?? true }
     /// The tools this app can update. Orbit updates its own apps, so they always stay in `installedTools`.
-    var outdatedTools: [ToolItem] { tools.filter { $0.outdated && !$0.isOrbitApp } }
-    var installedTools: [ToolItem] { tools.filter { !$0.outdated || $0.isOrbitApp } }
+    var outdatedTools: [ToolItem] { tools.filter { $0.outdated && !$0.isOrbitPackage } }
+    var installedTools: [ToolItem] { tools.filter { !$0.outdated || $0.isOrbitPackage } }
     var activeNetwork: NetworkProfile? { status?.networks.first(where: \.active) }
 
     var conflictingToolIDs: Set<String> {
         // An Orbit app can share its name with an unrelated package.
-        let packages = Dictionary(grouping: tools.filter { !$0.isOrbitApp }) { $0.package ?? $0.name }
+        let packages = Dictionary(grouping: tools.filter { !$0.isOrbitPackage }) { $0.package ?? $0.name }
         let conflicts = packages.values.filter { Set($0.map(\.kind)).count > 1 }
         return Set(conflicts.joined().map(\.id))
     }
@@ -128,18 +128,18 @@ final class OrbitState {
         }
     }
 
-    func checkGateway() async {
+    func checkHub() async {
         do {
             whoami = try await client.whoami()
-            gatewayReachable = true
+            hubReachable = true
             checkError = nil
         } catch AgentClientError.endpointUnavailable {
             whoami = nil
-            gatewayReachable = true
+            hubReachable = true
             checkError = "The Hub doesn't support /nodes/whoami yet"
         } catch AgentClientError.unrecognizedIP(let msg) {
             whoami = nil
-            gatewayReachable = true
+            hubReachable = true
             if let ip = status?.ip {
                 checkError = "No node matches \(ip)"
             } else {
@@ -147,7 +147,7 @@ final class OrbitState {
             }
         } catch {
             whoami = nil
-            gatewayReachable = false
+            hubReachable = false
             checkError = error.localizedDescription
         }
     }

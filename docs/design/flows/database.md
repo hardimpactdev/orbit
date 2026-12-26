@@ -17,7 +17,7 @@ Orbit sources read:
 - `apps/agent` on main: `docker.*` and `postgres.*` primitives
 - `/Users/nckrtl/apps/orbit-omega-panel-old/charts/target/instance/database-add.mmd`
 
-Secrets rule, kept from Orbit: a password never travels in argv, a file or a log. Gateway-rust seals each credential to the
+Secrets rule, kept from Orbit: a password never travels in argv, a file or a log. Hub-rust seals each credential to the
 receiving node per order. Omega has no sealing yet; see open question 4.
 
 ## Server create
@@ -178,12 +178,12 @@ Production Instances get the keys at their next deploy (the release plan renders
 1. Main's `create.mmd` and the branch version both draw no container access step: a dev container needs an ACL rule to reach
    the server, which shows up only as an admission refusal in `create-default.mmd`. The attach chart should draw it.
 2. Main's `server-create.mmd` says "a rerun keeps an existing container and continues from it" but never checks that the kept
-   container runs the recorded image and volume; a foreign container of the same name passes. Gateway-rust's
+   container runs the recorded image and volume; a foreign container of the same name passes. Hub-rust's
    `source-evidence.md` says the same for databases: a matching name or count must never authorize adoption.
-3. Gateway-rust's `create-r2.mmd` proposes a Swamp fallback and per-resource orders (`postgres.database.ensure`, a separate
+3. Hub-rust's `create-r2.mmd` proposes a Swamp fallback and per-resource orders (`postgres.database.ensure`, a separate
    SCRAM order); the code refuses without an executor (`database.executor_unavailable`) and uses composite owner and schema
    orders. The chart and code disagree; the code is the simpler, proven shape.
-4. Gateway-rust's server-create chart proposes `docker.image.ensure` and a dedicated volume step; the code uses
+4. Hub-rust's server-create chart proposes `docker.image.ensure` and a dedicated volume step; the code uses
    `docker.image.pull` and no volume step. The chart should match the code.
 5. Main's `user-create.mmd` says nothing about restoring the old password on a failed rotation; the branch chart adds it.
 

@@ -1,7 +1,7 @@
 //! Orbit-hosted web panel descriptors synced through a Conn profile's `panels` section.
 //!
 //! Lets Conn clients load Orbit-hosted chromeless web panels without hardcoding URLs or tool
-//! schemas in `ConnApp`. A panel is desktop-only unless its row opts in to `mobile` and names the
+//! schemas in `ConnMacApp`. A panel is desktop-only unless its row opts in to `mobile` and names the
 //! numeric `orbitProjectId` of its source Orbit Project.
 
 pub mod bridge_guard;
@@ -108,7 +108,7 @@ pub struct OrbitPanelDescriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub orbit_project: Option<String>,
-    /// Numeric ID of the source Orbit Project. The Gateway checks it names the same Project as
+    /// Numeric ID of the source Orbit Project. The Hub checks it names the same Project as
     /// `orbit_project`; a panel needs it before it can be offered on mobile.
     #[serde(
         default,
@@ -300,7 +300,7 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
     })
 }
 
-/// Serializes one [`OrbitPanelDescriptor`] into the canonical camelCase Gateway wire shape
+/// Serializes one [`OrbitPanelDescriptor`] into the canonical camelCase Hub wire shape
 /// expected by `PATCH /api/v1/conn/profiles/{id}/settings` (`sections.panels.value.items[*]`).
 #[must_use]
 pub fn panel_to_wire(panel: &OrbitPanelDescriptor) -> Value {

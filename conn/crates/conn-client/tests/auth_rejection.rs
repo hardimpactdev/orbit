@@ -210,16 +210,16 @@ async fn the_bearer_goes_only_to_the_expected_environment() {
     conn.close();
 }
 
-// Withdrawal on Tokio's paused clock, against a scripted fake Station ([`station`]). Each test
+// Withdrawal on Tokio's paused clock, against a scripted fake Conn Server ([`conn_server`]). Each test
 // runs on one current-thread runtime, so the station, the client and the clock move in a fixed
 // order, and "no further attempt" is checked across ten minutes of fake time.
 
-#[path = "support/station.rs"]
-mod station;
+#[path = "support/conn_server.rs"]
+mod conn_server;
 
 use conn_client::{ClientError, ProtocolPreference};
+use conn_server::{ACCESS_REVOKED, ConnServer, NODE_ACCESS_REQUIRED, PROBE, UNAUTHORIZED, Visit};
 use serde_json::json;
-use station::{ACCESS_REVOKED, NODE_ACCESS_REQUIRED, PROBE, Station, UNAUTHORIZED, Visit};
 
 /// Longer than any reconnect backoff many times over.
 const QUIET: Duration = Duration::from_secs(600);
@@ -236,13 +236,13 @@ fn orbit_options() -> StartOptions {
 }
 
 fn start(
-    station: &Station,
+    conn_server: &ConnServer,
     bearer: &str,
     options: StartOptions,
 ) -> (Connection, mpsc::Receiver<ClientEvent>) {
     Connection::start_with_options(
         ServerConfig {
-            http_base_url: station.url.clone(),
+            http_base_url: conn_server.url.clone(),
             credential: Credential::Bearer(bearer.to_owned()),
         },
         &tokio::runtime::Handle::current(),
@@ -293,10 +293,10 @@ fn dispatch(conn: &Connection) -> tokio::task::JoinHandle<Result<serde_json::Val
 }
 
 /// Lets fake time pass and checks the station saw no further connection.
-async fn stays_quiet(station: &Station, visits: usize) {
+async fn stays_quiet(conn_server: &ConnServer, visits: usize) {
     tokio::time::sleep(QUIET).await;
     assert_eq!(
-        station.visits(),
+        conn_server.visits(),
         visits,
         "no connection attempt in {QUIET:?} of fake time"
     );
@@ -304,11 +304,11 @@ async fn stays_quiet(station: &Station, visits: usize) {
 
 #[tokio::test(start_paused = true)]
 async fn access_revoked_close_ends_a_live_orbit_session_for_good() {
-    let station = Station::start([ACCESS_REVOKED, Visit::Serve]).await;
-    let (conn, mut events) = start(&station, "bearer", orbit_options());
+    let conn_server = ConnServer::start([ACCESS_REVOKED, Visit::Serve]).await;
+    let (conn, mut events) = start(&conn_server, "bearer", orbit_options());
     status_until(&mut events, connected).await;
 
-    // A resendable send is in flight when Station withdraws access.
+    // A resendable send is in flight when Conn Server withdraws access.
     let in_flight = dispatch(&conn);
     assert_eq!(
         status_until(&mut events, |s| !matches!(s, ConnectionStatus::Connecting)).await,
@@ -323,8 +323,8 @@ async fn access_revoked_close_ends_a_live_orbit_session_for_good() {
         ),
         "the send in flight fails with the rejection instead of waiting for a resend"
     );
-    stays_quiet(&station, 1).await;
-    assert_eq!(station.left(), 1, "the next visit was never used");
+    stays_quiet(&conn_server, 1).await;
+    assert_eq!(conn_server.left(), 1, "the next visit was never used");
     assert!(
         conn.call_json(PROBE, json!({})).await.is_err(),
         "a later call is not queued for a session that cannot come back"
@@ -337,8 +337,8 @@ async fn another_policy_close_is_an_ordinary_drop() {
         Visit::CloseOnRequest(1008, "message too big"),
         Visit::CloseOnRequest(1000, "access revoked"),
     ] {
-        let station = Station::start([close.clone(), Visit::Serve]).await;
-        let (conn, mut events) = start(&station, "bearer", orbit_options());
+        let conn_server = ConnServer::start([close.clone(), Visit::Serve]).await;
+        let (conn, mut events) = start(&conn_server, "bearer", orbit_options());
         status_until(&mut events, connected).await;
         let in_flight = dispatch(&conn);
         status_until(&mut events, reconnecting).await;
@@ -348,16 +348,16 @@ async fn another_policy_close_is_an_ordinary_drop() {
             "{close:?}: the send is resent on the next session and answered"
         );
         assert!(!conn.auth_rejected(), "{close:?} is not a rejection");
-        assert_eq!(station.visits(), 2);
+        assert_eq!(conn_server.visits(), 2);
         conn.close();
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn without_the_option_access_revoked_is_recorded_and_retried() {
-    let station = Station::start([ACCESS_REVOKED, Visit::Serve]).await;
+    let conn_server = ConnServer::start([ACCESS_REVOKED, Visit::Serve]).await;
     let (conn, mut events) = start(
-        &station,
+        &conn_server,
         "bearer",
         StartOptions {
             protocol: ProtocolPreference::JsonWsV2,
@@ -378,8 +378,9 @@ async fn withdrawal_during_retry_backoff_stops_the_retries() {
     // The network drops; Hub withdraws access while the client waits to retry. Withdrawal shows
     // up as a 403 handshake, or as a 1008 close on the session the retry opens.
     for withdrawn in [NODE_ACCESS_REQUIRED, ACCESS_REVOKED] {
-        let station = Station::start([Visit::DropOnRequest, withdrawn.clone(), Visit::Serve]).await;
-        let (conn, mut events) = start(&station, "bearer", orbit_options());
+        let conn_server =
+            ConnServer::start([Visit::DropOnRequest, withdrawn.clone(), Visit::Serve]).await;
+        let (conn, mut events) = start(&conn_server, "bearer", orbit_options());
         status_until(&mut events, connected).await;
         // The resendable send is still in flight across the drop; on the 1008 session it is
         // the request that meets the close.
@@ -394,9 +395,9 @@ async fn withdrawal_during_retry_backoff_stops_the_retries() {
             matches!(in_flight.await.expect("joins"), Err(ClientError::Auth(_))),
             "{withdrawn:?}: the send is dropped, not resent"
         );
-        stays_quiet(&station, 2).await;
+        stays_quiet(&conn_server, 2).await;
         assert_eq!(
-            station.answered(),
+            conn_server.answered(),
             0,
             "nothing reached a session after withdrawal"
         );
@@ -404,12 +405,13 @@ async fn withdrawal_during_retry_backoff_stops_the_retries() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn repeated_401s_retry_until_the_station_knows_the_bearer() {
-    // Default client settings: Station refuses a bearer it does not hold yet a few times, then
+async fn repeated_401s_retry_until_the_conn_server_knows_the_bearer() {
+    // Default client settings: Conn Server refuses a bearer it does not hold yet a few times, then
     // accepts it. No call to `reconnect()` is needed.
-    let station = Station::start([UNAUTHORIZED, UNAUTHORIZED, UNAUTHORIZED, Visit::Serve]).await;
+    let conn_server =
+        ConnServer::start([UNAUTHORIZED, UNAUTHORIZED, UNAUTHORIZED, Visit::Serve]).await;
     let (conn, mut events) = start(
-        &station,
+        &conn_server,
         "bearer",
         StartOptions {
             protocol: ProtocolPreference::JsonWsV2,
@@ -421,7 +423,7 @@ async fn repeated_401s_retry_until_the_station_knows_the_bearer() {
         conn.call_json(PROBE, json!({})).await.is_ok(),
         "the session answers"
     );
-    assert_eq!(station.visits(), 4);
-    assert_eq!(station.bearers(), vec!["bearer"; 4]);
+    assert_eq!(conn_server.visits(), 4);
+    assert_eq!(conn_server.bearers(), vec!["bearer"; 4]);
     conn.close();
 }

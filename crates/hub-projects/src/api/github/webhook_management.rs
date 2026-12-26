@@ -68,7 +68,7 @@ async fn set_webhook(state: &AppState, body: SetBody) -> ApiResult<Response> {
     let app = stored_app().await?.ok_or_else(app_missing)?;
     validate_domain(state, &body.domain).await?;
     let node = ingress_node(state, body.node).await?;
-    let gateway = gateway_address(state).await?;
+    let app_state = hub_address(state).await?;
     let secret = match body.webhook_secret {
         Some(secret) if valid_webhook_secret(&secret) => secret,
         Some(_) => {
@@ -89,7 +89,7 @@ async fn set_webhook(state: &AppState, body: SetBody) -> ApiResult<Response> {
         id: route,
         operation,
         previous,
-    } = create(state, body.domain.clone(), node, gateway).await?;
+    } = create(state, body.domain.clone(), node, app_state).await?;
     let new_route = app.webhook_route_id != Some(route);
     if let Some(operation) = operation {
         let settled =
@@ -144,7 +144,7 @@ async fn set_webhook(state: &AppState, body: SetBody) -> ApiResult<Response> {
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "github.unavailable",
-                "The Gateway could not update the App webhook on GitHub.",
+                "The Hub could not update the App webhook on GitHub.",
             ));
         }
         refresh_webhook_events(state, &credentials).await;
@@ -237,11 +237,11 @@ async fn ingress_node(state: &AppState, named: Option<String>) -> ApiResult<Stri
     Err(unavailable())
 }
 
-async fn gateway_address(state: &AppState) -> ApiResult<IpAddr> {
-    let node = access::gateway_node(state).await?;
+async fn hub_address(state: &AppState) -> ApiResult<IpAddr> {
+    let node = access::hub_node(state).await?;
     if let Some(node) = node
-        && let Some(gateway) = db::get_node(&node).await?
-        && let Some(ip) = gateway.wireguard_ip.as_deref()
+        && let Some(app_state) = db::get_node(&node).await?
+        && let Some(ip) = app_state.wireguard_ip.as_deref()
         && let Some(address) = access::WireGuardNetwork::configured().address(ip)
     {
         return Ok(address);
@@ -256,7 +256,7 @@ fn route_unavailable() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "github.webhook_route_unavailable",
-        "The Gateway cannot manage the App webhook Route.",
+        "The Hub cannot manage the App webhook Route.",
     )
 }
 
@@ -345,7 +345,7 @@ pub async fn observe_webhook_events(state: AppState) {
     }
 }
 
-/// Catches up once in the application context, without delaying Gateway startup or the presence watch.
+/// Catches up once in the application context, without delaying Hub startup or the presence watch.
 pub fn spawn_webhook_catchup(state: AppState) {
     let Ok(mut requested) = state.github_webhook_replays.clone().try_lock_owned() else {
         return;
@@ -383,7 +383,7 @@ fn catchup_unavailable(_: crate::github::GitHubError) -> ApiError {
     ApiError::new(
         StatusCode::BAD_GATEWAY,
         "github.unavailable",
-        "The Gateway could not catch up on App webhook deliveries from GitHub.",
+        "The Hub could not catch up on App webhook deliveries from GitHub.",
     )
 }
 

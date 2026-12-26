@@ -14,7 +14,7 @@ type Expected = {
 
 // The steps every lifecycle proof repeats: admit an Operation and follow it to its end,
 // refuse a request and show that nothing was recorded, and keep both as evidence.
-// `automatic` names the kind of Operation the Gateway may start by itself at any moment.
+// `automatic` names the kind of Operation the Hub may start by itself at any moment.
 export function lifecycle(w: World, { facts, outcomes }: Observations, automatic?: string) {
   const operations = () => {
     const page = api(w, "/operations?limit=200");
@@ -123,9 +123,9 @@ export async function restartHub(w: World) {
   const pid = () => exec(w, "gateway", ["systemctl", "show", "orbit-hub", "-p", "MainPID", "--value"]);
   const before = pid();
   script(w, "gateway", "systemctl restart orbit-hub", 60);
-  await until("Gateway restart", 60, () => api(w, "/hub/status").data?.nats_connected === true, true);
+  await until("Hub restart", 60, () => api(w, "/hub/status").data?.nats_connected === true, true);
   const after = pid();
-  if (before === after || !/^[1-9]\d*$/.test(after)) throw Error("the Gateway did not restart");
+  if (before === after || !/^[1-9]\d*$/.test(after)) throw Error("the Hub did not restart");
   return { before: Number(before), after: Number(after) };
 }
 

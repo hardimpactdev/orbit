@@ -120,8 +120,8 @@ try {
         if (!entry.isFile()) fail(`${entry.name}: not a regular file in ${dir}`);
         files.set(entry.name, NodeFS.readFileSync(NodePath.join(dir, entry.name)));
       }
-      const problems = Release.stationProblems(files, { sha: need("sha"), version: need("version"), expectSha256: options.sha256 });
-      const { archive } = Release.stationNames(need("sha"));
+      const problems = Release.connServerProblems(files, { sha: need("sha"), version: need("version"), expectSha256: options.sha256 });
+      const { archive } = Release.connServerNames(need("sha"));
       report(problems, problems.length ? "" : `ok ${archive}: sha256 ${Release.sha256(files.get(archive))}`);
       break;
     }

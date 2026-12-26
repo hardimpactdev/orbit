@@ -1,6 +1,6 @@
 //! Full keyboard capture for the Mac screen view, through `conn_video::event_tap`.
 //!
-//! While Commander is the active app, the viewport has focus in the key window, the helper
+//! While Conn is the active app, the viewport has focus in the key window, the helper
 //! reports `raw_input` and this Mac grants Accessibility, an active event tap takes every
 //! hardware key from this Mac and the view sends it as `raw_key`: Cmd+Space, Cmd+Tab,
 //! Mission Control keys and lone modifiers act on the viewed Mac only. Capture first starts
@@ -437,7 +437,7 @@ impl DevicePanel {
         cx.notify();
     }
 
-    /// Reads Accessibility and Input Monitoring again, as Commander becomes active.
+    /// Reads Accessibility and Input Monitoring again, as Conn becomes active.
     /// A change ends capture and drops the tap, so the next capture asks macOS for a new one
     /// with what is granted now.
     pub(super) fn vm_refresh_permission(&mut self) {
@@ -467,7 +467,7 @@ impl DevicePanel {
     }
 
     /// Opens the System Settings page for what is missing. The first click asks for
-    /// Accessibility too, so Commander appears in its list.
+    /// Accessibility too, so Conn appears in its list.
     pub(super) fn vm_open_capture_settings(&mut self, cx: &mut Context<'_, Self>) {
         let permission = self.vm.capture.permission;
         if !permission.accessibility && !self.vm.capture.prompted {

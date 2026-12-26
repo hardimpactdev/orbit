@@ -296,7 +296,7 @@ fn the_state_folder_follows_the_servers_own_precedence() {
     };
     let bin = "/opt/conn-server";
     let one = |dir: &str| Some(vec![PathBuf::from(dir)]);
-    // Nothing names a folder: the Conn default, then the T3 one a Conn Server from before the rename runs on.
+    // Nothing names a folder: the Conn default, then the upstream one a Conn Server from before the rename runs on.
     assert_eq!(
         host(&[bin, "serve"], &[]).1,
         Some(vec![
@@ -343,7 +343,7 @@ fn the_state_folder_follows_the_servers_own_precedence() {
 }
 
 #[test]
-fn a_service_without_a_named_folder_prefers_the_conn_default_over_the_t3_one() {
+fn a_service_without_a_named_folder_prefers_the_conn_default_over_the_upstream_one() {
     let mut host = mac_host();
     let found = |host: &FakeHost| discover(host).unwrap().unwrap();
     assert_eq!(

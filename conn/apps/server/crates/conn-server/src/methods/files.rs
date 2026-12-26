@@ -36,7 +36,7 @@ const PATH_MAX_LENGTH: usize = 512;
 
 /// A contract string limit the generated types do not check: 1 to `max` UTF-16 units, after
 /// trimming when the schema is `TrimmedNonEmptyString`. A breach is a defect, as a decode
-/// failure is on the T3 server.
+/// failure is on the upstream server.
 fn check_length(value: &str, trimmed: bool, max: usize, field: &str) -> Result<(), Failure> {
     let value = if trimmed { value.trim() } else { value };
     let n = value.encode_utf16().count();

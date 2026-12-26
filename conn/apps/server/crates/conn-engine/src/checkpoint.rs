@@ -1,4 +1,4 @@
-//! Git checkpoints per turn, as the T3 server takes them (`CheckpointService.ts`,
+//! Git checkpoints per turn, as the upstream server takes them (`CheckpointService.ts`,
 //! `CheckpointCaptureService.ts`, `RunExecutionService.ts` `captureBaseline`,
 //! `checkpointing/CheckpointDiffQuery.ts`). The git side is `conn_vcs::checkpoint`.
 //!
@@ -6,7 +6,7 @@
 //!   when its first run starts (`checkpoint-scope.created`) in the run's folder; the run's root
 //!   node names it (`checkpointScopeId`). A run in another folder or on another provider
 //!   thread rebuilds it from that run. Earlier checkpoints keep their refs: a moved thread's
-//!   next turn diff compares with the previous checkout's state, as on T3.
+//!   next turn diff compares with the previous checkout's state, as on upstream.
 //! - **Baseline.** Before the provider gets the message, the workspace is captured as ordinal
 //!   `run - 1` unless that ref exists (5 s budget; a failure starts the turn without one).
 //! - **Capture.** A provider turn that completes leaves the run `waiting`; the capture then
@@ -34,7 +34,7 @@ use crate::store::{Draft, StoreResult, Tx};
 
 /// `BASELINE_CAPTURE_BUDGET`.
 const BASELINE_BUDGET: Duration = Duration::from_secs(5);
-/// `MAX_WIRE_CHECKPOINT_FILES` (`WireProjection.ts`). T3 caps the files on the wire; this
+/// `MAX_WIRE_CHECKPOINT_FILES` (`WireProjection.ts`). Upstream caps the files on the wire; this
 /// server stores the capped list, so a checkpoint never holds more.
 const MAX_WIRE_FILES: usize = 200;
 /// `MAX_PATHSPEC_CHARS` (`CheckpointDiffQuery.ts`).
@@ -55,7 +55,7 @@ pub(crate) fn checkpoint_id(scope_id: &str, ordinal: u64) -> String {
 
 /// Where the run's checkpoints go: the scope id and folder, naming the scope on the node.
 /// Runs in the write that starts the run. A scope that names another provider thread or
-/// folder is rebuilt from this run, as T3 builds it for every run
+/// folder is rebuilt from this run, as upstream builds it for every run
 /// (`CheckpointService.makeRootRunScope`), so a thread moved to another checkout captures there.
 pub(crate) fn ensure_scope(
     tx: &mut Tx<'_>,
@@ -131,7 +131,7 @@ struct CaptureContext {
     bound: bool,
 }
 
-/// `files` capped as on the T3 wire, with `filesTotal` when cut.
+/// `files` capped as on the upstream wire, with `filesTotal` when cut.
 fn capped(files: Vec<Value>) -> (Vec<Value>, Option<Value>) {
     if files.len() <= MAX_WIRE_FILES {
         return (files, None);
@@ -992,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn files_are_capped_as_on_the_t3_wire() {
+    fn files_are_capped_as_on_the_upstream_wire() {
         let files: Vec<Value> = (0..201)
             .map(|i| json!({"path": format!("f{i}"), "kind": "modified", "additions": 2, "deletions": 1}))
             .collect();

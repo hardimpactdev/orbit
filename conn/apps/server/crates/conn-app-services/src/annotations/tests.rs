@@ -881,9 +881,9 @@ fn only_contract_ids_name_files() {
     }
 }
 
-/// The T3 server's files are read as they are: a record it wrote loads here.
+/// The upstream server's files are read as they are: a record it wrote loads here.
 #[tokio::test(flavor = "current_thread")]
-async fn reads_the_t3_servers_files() {
+async fn reads_the_upstream_servers_files() {
     let dir = Dir::new("t3-files");
     let folder = dir.0.join("annotations").join("project_annotations");
     std::fs::create_dir_all(&folder).expect("dir");
@@ -897,7 +897,7 @@ async fn reads_the_t3_servers_files() {
         folder.join("t3.json"),
         json!({
             "id": "t3",
-            "comment": "From T3",
+            "comment": "From upstream",
             "projectId": PROJECT,
             "number": 4,
             "revision": 9,
@@ -920,7 +920,7 @@ async fn reads_the_t3_servers_files() {
     app.shutdown().await;
 }
 
-/// T3's disk decoder (`Schema.fromJsonString(AnnotationRecord)`): a record the schema refuses
+/// Upstream's disk decoder (`Schema.fromJsonString(AnnotationRecord)`): a record the schema refuses
 /// is skipped like unreadable JSON, so the healthy notes still decode as one
 /// `AnnotationList`. Its file stays, and it counts toward no number or revision. A healthy
 /// record is listed as decoded: unknown fields go, `null` in an `unknown` field stays.
@@ -1157,10 +1157,10 @@ async fn a_screenshot_over_the_cap_is_refused() {
 }
 
 /// Finding 10: tombstones keep at most `MAX_TOMBSTONES` ids, the oldest go first; a
-/// longer legacy `_deleted.json` the T3 server wrote still loads, and every id in it stays
+/// longer legacy `_deleted.json` the upstream server wrote still loads, and every id in it stays
 /// refused until a removal here trims it.
 #[tokio::test(flavor = "current_thread")]
-async fn removed_ids_are_bounded_and_a_longer_t3_file_loads() {
+async fn removed_ids_are_bounded_and_a_longer_upstream_file_loads() {
     let dir = Dir::new("tombstones");
     let folder = dir.0.join("annotations").join("project_annotations");
     std::fs::create_dir_all(&folder).expect("dir");

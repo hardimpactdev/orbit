@@ -1,4 +1,4 @@
-//! Conn MCP tool results kept for providers that drop them (T3 `McpProviderSessions` tool
+//! Conn MCP tool results kept for providers that drop them (upstream `McpProviderSessions` tool
 //! results). An ACP agent may omit or summarize a completed MCP call's result although `/mcp`
 //! ran the tool; `/mcp` records each thread call's compact result here, and the provider
 //! takes it back when the agent's report lacks it.

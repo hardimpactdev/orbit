@@ -190,7 +190,7 @@ sequenceDiagram
       opt app-dev converged or was already in sync
         Note over N: Reconcile Conn before reporting Node state
         %%> - Skip busy Instances without waiting. Queue Conn Server work and include deferred Conn work in the role's problems and persistent drift.
-        %%> - An idle, up-to-date Instance loses what a T3 server left in it: `t3.service` is stopped, disabled and removed, then `/home/agent/.t3` and `/home/agent/.config/t3` go. This needs an active `conn-server.service` on the Instance's own `/home/agent/.conn/instance-<id>`. A busy or unprobed Instance keeps them until a later converge.
+        %%> - An idle, up-to-date Instance loses what an upstream server left in it: `t3.service` is stopped, disabled and removed, then `/home/agent/.t3` and `/home/agent/.config/t3` go. This needs an active `conn-server.service` on the Instance's own `/home/agent/.conn/instance-<id>`. A busy or unprobed Instance keeps them until a later converge.
       end
       opt The running host Conn Server needs the Linux pin
         Note over N: Verify and stage the host release independently

@@ -1,5 +1,5 @@
 //! The shared VM queue of macOS task starts: `max_concurrent_vms` slots per node, a FIFO queue when none is free, and the
-//! event-driven wakes (a cancel, a failed clone, a raised cap, a Gateway start) that start the oldest queued start. No
+//! event-driven wakes (a cancel, a failed clone, a raised cap, a Hub start) that start the oldest queued start. No
 //! timer retries a start, so each test sends the event and waits for the queue to settle.
 
 use std::sync::{
@@ -93,7 +93,7 @@ fn recovering_app() -> Application {
     })
 }
 
-/// A Gateway with the macOS node `nick` and a Project whose runner is `mac-base` on it.
+/// A Hub with the macOS node `nick` and a Project whose runner is `mac-base` on it.
 async fn fixture(app: &Application) -> (TestState, i64) {
     let (s, project) = ready(app).await;
     branch_from_main().await;
@@ -121,7 +121,7 @@ async fn begin(app: &Application, s: &TestState, task: &Value) -> db::Operation 
     db::get_operation(done.id).await.unwrap().unwrap()
 }
 
-/// A task whose clone is already running on the host and holds one of its slots. The test Gateway has no NATS server,
+/// A task whose clone is already running on the host and holds one of its slots. The test Hub has no NATS server,
 /// so a clone it admits never finishes provisioning (the AI Router guard write waits); this is the state a finished
 /// start leaves.
 async fn running(s: &TestState, task: &Value, instance: i64) {
@@ -356,7 +356,7 @@ async fn tasks_a_host_at_its_own_vm_limit_requeues_at_the_original_place(app: Ap
     queued_at(&s, &limited, 1).await;
     assert_eq!(slots().await, 1);
 
-    // The Gateway starting drains every host's queue once, so a wake a restart lost still runs.
+    // The Hub starting drains every host's queue once, so a wake a restart lost still runs.
     orbit_hub_core::extensions::reconcile_enabled_runtimes().await;
     created(&s, 4).await;
     provision_ended(&app, 4).await;

@@ -1,4 +1,4 @@
-//! A Browser tab's DevTools, in a window of Commander's own.
+//! A Browser tab's DevTools, in a window of Conn's own.
 //!
 //! The persistent CEF host shows no windows: it renders a page's DevTools frontend offscreen as a
 //! companion page and announces it (`DevToolsAttached`). This window draws the companion's frames

@@ -225,7 +225,7 @@ async fn continues(
 
 /// A relocation's source is a managed Linux node. A playbook that runs the source's side in-process
 /// ([`relocate::Playbook::local_agentless_source`]) also takes the local agentless serving Hub, and refuses any other
-/// agentless source with `422 role.relocate_agentless_remote`: no Technician there could carry out its side.
+/// agentless source with `422 role.relocate_agentless_remote`: no Orbit Agent there could carry out its side.
 fn check_source(
     playbook: &'static dyn relocate::Playbook,
     state: &AppState,
@@ -244,7 +244,7 @@ fn check_source(
         StatusCode::UNPROCESSABLE_ENTITY,
         "role.relocate_agentless_remote",
         format!(
-            "Node [{}] runs no Technician and is not the serving Hub; only the local serving Hub can be an agentless source.",
+            "Node [{}] runs no Orbit Agent and is not the serving Hub; only the local serving Hub can be an agentless source.",
             source.name
         ),
     ))

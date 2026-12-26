@@ -223,7 +223,7 @@ pub fn create_annotation(project_id: &str, annotation: AnnotationCapture) -> Que
 pub enum AnnotationSource {
     /// Sent as `sourceThreadId`.
     Thread(String),
-    /// Sent as `sourceDraftId`. Station moves the pin onto the thread launched with the
+    /// Sent as `sourceDraftId`. Conn Server moves the pin onto the thread launched with the
     /// same `sourceDraftId`.
     Draft(String),
 }

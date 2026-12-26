@@ -1,11 +1,11 @@
-// Typed calls to the Orbit Gateway through Conn's Desktop bridge (`api.send`): a
+// Typed calls to the Orbit Hub through Conn's Desktop bridge (`api.send`): a
 // panel posts `POST <bridge>/api/send` with its bearer, and the desktop relays the request to
 // `https://gateway.orbit/api/v1/*` (stripping routing headers for `gateway.orbit`). Only
 // operations in `scope.eligible` can be called; a denied or unknown operation is refused here
 // before any request is made.
 //
 // The bridge's own envelope (`ApiRequest`/`ApiResponse` in conn/crates/conn-api-client) is not in
-// the Gateway document. The two interfaces below name only the fields this module reads or sends.
+// the Hub document. The two interfaces below name only the fields this module reads or sends.
 import { scope } from "../hub-bridge.export.ts";
 import {
   answerSchemas,
@@ -66,7 +66,7 @@ export interface CallOptions {
   readonly fetch?: typeof fetch;
 }
 
-/** The Gateway URL of an eligible operation with its path parameters filled in. */
+/** The Hub URL of an eligible operation with its path parameters filled in. */
 export function gatewayUrl<Id extends EligibleOperationId>(id: Id, params: PathParams<Id>): string {
   const route = scope.eligible[id];
   const values = params as Record<string, unknown>;
@@ -89,7 +89,7 @@ function refuseOutOfScope(id: string): never {
 }
 
 /**
- * Calls an eligible Gateway operation through the scoped bridge and returns its documented
+ * Calls an eligible Hub operation through the scoped bridge and returns its documented
  * answer, checked against the exported schema. Throws `BridgeError` otherwise.
  */
 export async function call<Id extends EligibleOperationId>(
@@ -123,9 +123,9 @@ export async function call<Id extends EligibleOperationId>(
   }
   if (!reply.ok) throw new BridgeError("bridge_failed", `the bridge answered HTTP ${reply.status}`);
   const forwarded = (await reply.json()) as BridgeResponse;
-  if (forwarded.error) throw new BridgeError("bridge_failed", `${id}: no answer from the Gateway`);
+  if (forwarded.error) throw new BridgeError("bridge_failed", `${id}: no answer from the Hub`);
   if (forwarded.truncated || forwarded.bodyEncoding !== "text") {
-    throw new BridgeError("bridge_failed", `${id}: the Gateway answer was truncated or not text`);
+    throw new BridgeError("bridge_failed", `${id}: the Hub answer was truncated or not text`);
   }
   const schemas = answerSchemas(id);
   if (!schemas.has(forwarded.status)) {

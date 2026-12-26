@@ -1,4 +1,4 @@
-//! What a Gateway restart does to an Operation it does not resume.
+//! What a Hub restart does to an Operation it does not resume.
 //!
 //! Only durable jobs resume ([`super::DURABLE`]). Every other Operation is short: it runs in its task, holds any
 //! secret only there, and a restart ends it `failed` with [`ERROR`], so its caller runs it again. Its records then take
@@ -17,30 +17,30 @@ use crate::db::{
     schedules as sdb, tools as tdb,
 };
 
-/// The error code of an Operation a Gateway restart ended.
+/// The error code of an Operation a Hub restart ended.
 pub const CODE: &str = "operation.interrupted";
 
-/// The error of an Operation a Gateway restart ended.
+/// The error of an Operation a Hub restart ended.
 pub const ERROR: &str =
-    "operation.interrupted: the Gateway restarted while this Operation ran; run it again";
+    "operation.interrupted: the Hub restarted while this Operation ran; run it again";
 
-/// The error of an Operation a Gateway restart ended. A task's Operation (`tasks.*`, its input naming `task_id`) is
+/// The error of an Operation a Hub restart ended. A task's Operation (`tasks.*`, its input naming `task_id`) is
 /// not run again blindly: the tasks extension reconciles the task itself at the restart (it resends a saved turn,
 /// resumes a requested start or flags the task), so the error names the task and points at its state.
 pub fn error(op: &Operation) -> String {
     match op.input["task_id"].as_i64() {
         Some(task) if op.kind.starts_with("tasks.") => format!(
-            "{CODE}: the Gateway restarted while this Operation ran for task {task}; Orbit reconciles the task on its own, so check it with task:show before you run this again"
+            "{CODE}: the Hub restarted while this Operation ran for task {task}; Orbit reconciles the task on its own, so check it with task:show before you run this again"
         ),
         _ => ERROR.to_owned(),
     }
 }
 
-/// The error code of an Operation a Gateway database restore ended: the snapshot held it running, and no restored
-/// Gateway replays it.
+/// The error code of an Operation a Hub database restore ended: the snapshot held it running, and no restored
+/// Hub replays it.
 pub const RESTORE_CODE: &str = "operation.interrupted_by_database_restore";
 
-/// After a Gateway database restore: the records each Operation the restore ended had captured (a Route `removing`, a
+/// After a Hub database restore: the records each Operation the restore ended had captured (a Route `removing`, a
 /// role `pending`) take the state its failure path leaves, as after a restart, so none stays busy. Runs once per
 /// Operation: the restore leaves its `finished_at` empty, and this records it.
 pub async fn release_restored() -> db::Result<()> {

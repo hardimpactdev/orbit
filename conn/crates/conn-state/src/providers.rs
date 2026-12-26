@@ -2133,7 +2133,7 @@ impl ServerConfigState {
         self.orbit_project_id.filter(|id| *id > 0)
     }
 
-    /// `ServerConfig.cwd`: the folder this server serves. Station keeps the annotations of the
+    /// `ServerConfig.cwd`: the folder this server serves. Conn Server keeps the annotations of the
     /// project at this folder in the Orbit Hub when [`Self::orbit_project_id`] names a Project.
     #[must_use]
     pub fn cwd(&self) -> Option<&str> {

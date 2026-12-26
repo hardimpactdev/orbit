@@ -489,7 +489,7 @@ impl ChatView {
     /// Follow the shell independently of timeline updates, including in the read-only task chat.
     pub(crate) fn bind_badges(
         &mut self,
-        app: &gpui_kit::Entity<crate::app::ConnApp>,
+        app: &gpui_kit::Entity<crate::app::ConnMacApp>,
         slots: crate::turning::TurningSlots,
         cx: &mut Context<'_, Self>,
     ) {

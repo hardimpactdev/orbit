@@ -37,7 +37,7 @@ export function buildConnServer() {
   const built = sources();
   rmSync(folder, { recursive: true, force: true });
   mkdirSync(folder, { recursive: true });
-  // Its own target folder: the server has another toolchain and lockfile than the Gateway.
+  // Its own target folder: the server has another toolchain and lockfile than the Hub.
   const env = { ...process.env, CARGO_TARGET_DIR: resolve(target, "conn-server-build") };
   const run = Bun.spawnSync(["timeout", "-k", "15", "60m", "node", "conn/apps/server/tools/release-tarball.mjs", "--out", folder], {
     env,
@@ -77,13 +77,13 @@ const releases = "/opt/orbit-runtime/conn-server";
 const root = "/opt/proof-conn-server";
 
 // Every Instance on the Node runs the candidate from its first start, a task's copy included.
-// The Agent downloads and checks the release its Gateway promoted, and the candidate is mounted
+// The Agent downloads and checks the release its Hub promoted, and the candidate is mounted
 // over that in the containers only. So the Agent still finds the release it installed, and takes
 // the server that runs for it: one of another name would be started again at every wake.
 export async function candidateConnServer(w: World, node: Node, instances: Record<string, { driver: "codex" | "claudeAgent" }> = {}) {
   const build = verifiedConnServer();
   const promoted = JSON.parse(exec(w, node, ["cat", "/var/lib/orbit/agent/conn-server.json"]));
-  if (promoted.sha256 !== w.station?.sha256) throw Error("the Node runs another Conn Server than its world was made with");
+  if (promoted.sha256 !== w.connServer?.sha256) throw Error("the Node runs another Conn Server than its world was made with");
   if (promoted.sha256 === build.sha256) throw Error("the candidate is the promoted release, so it proves nothing");
   script(w, node, `install -d -m755 ${root}`);
   const archive = `${root}/${build.sha256}.tar.gz`;

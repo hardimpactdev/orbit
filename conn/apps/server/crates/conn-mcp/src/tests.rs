@@ -553,7 +553,7 @@ fn forwarded_results_must_match_their_tool() {
         "conn_thread_organize",
         &json!({"sequence": 3})
     ));
-    // T3 decodes `1.0` as the integer 1; a string past `maxLength` is refused.
+    // Upstream decodes `1.0` as the integer 1; a string past `maxLength` is refused.
     assert!(crate::tool_result_matches(
         "conn_thread_organize",
         &json!({"sequence": 3.0})
@@ -1117,7 +1117,7 @@ fn credentials_expire_when_idle_and_stay_bounded() {
 }
 
 /// Orbit freezes a container: on wake the wall clock jumped and the monotonic clock may not
-/// have moved. Idle time on either clock counts, as T3's `idleMs` (`McpSessionRegistry.ts`).
+/// have moved. Idle time on either clock counts, as upstream's `idleMs` (`McpSessionRegistry.ts`).
 #[test]
 fn a_credential_counts_idle_time_the_wall_clock_shows_after_a_freeze() {
     let mut credentials = crate::credentials::Credentials::default();
@@ -1200,7 +1200,7 @@ async fn a_run_reports_the_model_its_provider_turn_ran() {
     );
 }
 
-/// T3's ModelSelection decoder accepts MCP's object map and stores an array for providers.
+/// Upstream's ModelSelection decoder accepts MCP's object map and stores an array for providers.
 #[tokio::test(flavor = "current_thread")]
 async fn object_model_options_survive_launch_configure_and_the_next_turn() {
     let codex = || FakeProvider::new("codex").with_driver("codex");
@@ -1381,7 +1381,7 @@ async fn writes_need_a_live_caller_within_the_target_limits() {
         agent.ok("task_cancel", json!({"taskId": task_id})).await["status"],
         "cancel_requested"
     );
-    // T3 refuses to archive a thread with running delegated tasks: the stop ends first.
+    // Upstream refuses to archive a thread with running delegated tasks: the stop ends first.
     swamp
         .ok(
             "conn_thread_wait",
@@ -1480,7 +1480,7 @@ impl conn_engine::EngineHost for WorktreeHost {
 }
 
 /// `conn_thread_launch` with `workspaceStrategy: {type: "worktree"}` goes to the engine's
-/// worktree launch, as the T3 server's does; the result has the same shape as a root launch.
+/// worktree launch, as the upstream server's does; the result has the same shape as a root launch.
 #[tokio::test(flavor = "current_thread")]
 async fn launch_prepares_a_worktree() {
     let host = Arc::new(WorktreeHost::default());
@@ -1780,7 +1780,7 @@ async fn until_provider_turn(f: &Fixture, thread_id: &str) {
 /// Waits until background task `task_id` shows on a provider thread's roster of the thread,
 /// marked `awaited` or not as asked, and returns its entry. The provider reports its roster
 /// as events (`provider_thread.updated`) that reach the projection after
-/// `conn_background_wait` or the turn's start answers, as in T3.
+/// `conn_background_wait` or the turn's start answers, as in upstream.
 async fn until_background_task(
     f: &Fixture,
     thread_id: &str,
@@ -1988,7 +1988,7 @@ async fn codex_background_wait_membership_does_not_count_as_work_progress() {
 }
 
 /// `conn_background_wait` (`toolkits/orchestrator`): `actsAsCaller`; the calling thread's live
-/// session marks the ids it runs, the rest come back unmatched; T3's codes and messages.
+/// session marks the ids it runs, the rest come back unmatched; upstream's codes and messages.
 #[tokio::test(flavor = "current_thread")]
 async fn background_wait_marks_the_callers_tasks() {
     let f = fixture("background-wait");
@@ -2062,7 +2062,7 @@ async fn background_wait_marks_the_callers_tasks() {
     assert_eq!(code, "parent_not_active");
 }
 
-/// A provider without a background roster (Grok) answers `invalid_request`, as T3's
+/// A provider without a background roster (Grok) answers `invalid_request`, as upstream's
 /// `unsupported` reason.
 #[tokio::test(flavor = "current_thread")]
 async fn background_wait_on_a_provider_without_a_roster() {
@@ -2574,7 +2574,7 @@ async fn search_puts_titles_first_and_keeps_slots_for_messages() {
     assert_eq!(rows.len(), 7, "{found}");
     assert!(rows[..6].iter().all(|(_, source)| *source == "title"));
     // The message hit comes from the index, with a snippet and the time. The engine takes
-    // each thread's newest hit (the fake's echo); T3 ranks by match quality and then prefers
+    // each thread's newest hit (the fake's echo); upstream ranks by match quality and then prefers
     // the user's words (`compareHits`): a known gap in the engine's search, not in this tool.
     assert_eq!(rows[6], (by_message.as_str(), "assistant"));
     let hit = &found["matches"][6];
@@ -2995,7 +2995,7 @@ async fn an_agent_schedules_edits_and_a_client_runs_and_deletes_a_task() {
     );
 }
 
-/// Own finding A: a task bound to a thread whose read fails is refused, as T3's
+/// Own finding A: a task bound to a thread whose read fails is refused, as upstream's
 /// `scheduledTaskRunModes` fails on a read error; only a missing or deleted thread is skipped.
 #[tokio::test(flavor = "current_thread")]
 async fn a_task_whose_bound_thread_cannot_be_read_is_refused() {
@@ -3446,7 +3446,7 @@ mod thread_wait;
 mod threads_handoff;
 
 #[tokio::test(flavor = "current_thread")]
-async fn workflow_stop_reports_the_same_failure_and_write_guards_as_t3() {
+async fn workflow_stop_reports_the_same_failure_and_write_guards_as_upstream() {
     let f = fixture("workflow-stop");
     let mut c = Client::open(&f.service, client(true)).await;
     assert_eq!(
@@ -4504,7 +4504,7 @@ async fn html_preview_validates_before_launch_and_reads_without_a_live_turn() {
 }
 
 #[tokio::test]
-async fn browser_tools_share_t3_empty_results_and_failures_without_launching_chrome() {
+async fn browser_tools_share_upstream_empty_results_and_failures_without_launching_chrome() {
     let f = fixture("browser-tools");
     let mut client = Client::open(&f.service, client(true)).await;
     let launched=client.ok("conn_thread_launch",json!({"projectId":project_id(),"message":"hang","title":"Preview tools","runtimeMode":"full-access"})).await;
@@ -4991,7 +4991,7 @@ fn forge_tools_are_hidden_only_without_a_forge() {
 }
 
 /// `conn_project_create`, `conn_project_update` and `conn_project_delete` on the engine; the scratch
-/// project is refused as T3's `isScratchProject` refuses it.
+/// project is refused as upstream's `isScratchProject` refuses it.
 #[tokio::test(flavor = "current_thread")]
 async fn project_writes_create_update_delete_and_keep_scratch() {
     let f = fixture("project-writes");
@@ -5142,7 +5142,7 @@ async fn thread_transfer_forks_and_reports_status() {
 }
 
 /// `fill_credential` for an agent: an unknown login, then a saved one with no tab open. Only a
-/// status and T3's message come back.
+/// status and upstream's message come back.
 #[tokio::test(flavor = "current_thread")]
 async fn fill_credential_answers_with_a_status_only() {
     let f = fixture("fill-credential");
@@ -5202,7 +5202,7 @@ async fn parent_with_agent(f: &Fixture) -> (String, Client<'_>, Client<'_>) {
     (parent, operator, agent)
 }
 
-/// T3 `resolveTarget` (`OrchestratorMcpService.ts:1576`): an explicit `driverKind` with no
+/// Upstream `resolveTarget` (`OrchestratorMcpService.ts:1576`): an explicit `driverKind` with no
 /// instance of that driver fails before any work starts; it never falls back to the parent's.
 #[tokio::test(flavor = "current_thread")]
 async fn delegate_task_with_an_absent_driver_fails_before_it_runs() {
@@ -5301,7 +5301,7 @@ fn codex_fixture(
     (f, sessions)
 }
 
-/// T3 `resolveTarget` (`OrchestratorMcpService.ts:1598`): a driver resolves to a healthy
+/// Upstream `resolveTarget` (`OrchestratorMcpService.ts:1598`): a driver resolves to a healthy
 /// instance this project enables, skipping one it disables; with none enabled it fails before
 /// any work starts.
 #[tokio::test(flavor = "current_thread")]
@@ -5348,7 +5348,7 @@ async fn delegate_task_picks_a_driver_instance_the_project_enables() {
     assert_eq!((count(0), count(1)), (0, 1), "no new child session");
 }
 
-/// T3 `resolveTarget` (`OrchestratorMcpService.ts:1634`): a named instance passes the same
+/// Upstream `resolveTarget` (`OrchestratorMcpService.ts:1634`): a named instance passes the same
 /// health check as a resolved one, so an unauthenticated one runs nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn delegate_task_refuses_a_named_unhealthy_instance() {
@@ -5390,7 +5390,7 @@ async fn projection_of(f: &Fixture, thread: &str) -> Value {
         .unwrap()
 }
 
-/// T3 `readTask` and `finalizeAppOwnedSubagent` (`OrchestratorMcpService.test.ts:231`): a
+/// Upstream `readTask` and `finalizeAppOwnedSubagent` (`OrchestratorMcpService.test.ts:231`): a
 /// child whose own turn ended while its delegate still runs is `waiting_for_children`; no
 /// result reaches the parent until that work ends.
 #[tokio::test(flavor = "current_thread")]
@@ -5475,7 +5475,7 @@ async fn a_child_waiting_on_its_own_delegate_holds_its_result() {
     assert_eq!(wakes, 1, "one final result reaches the parent");
 }
 
-/// T3 `recordSubagentFollowup` (`Orchestrator.ts:9794`): a send to a finished child is a new
+/// Upstream `recordSubagentFollowup` (`Orchestrator.ts:9794`): a send to a finished child is a new
 /// task bound to the new run; the original task keeps its own result.
 #[tokio::test(flavor = "current_thread")]
 async fn a_follow_up_to_a_finished_child_is_its_own_task() {
@@ -5578,7 +5578,7 @@ async fn a_follow_up_to_a_finished_child_is_its_own_task() {
     assert_eq!(second["summary"], "echo: followup", "{second}");
 }
 
-/// T3 `readTask` acknowledges a terminal result it returns (`OrchestratorMcpService.ts:1902`):
+/// Upstream `readTask` acknowledges a terminal result it returns (`OrchestratorMcpService.ts:1902`):
 /// the parent that waited for it is not woken with it again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_result_returned_by_a_blocking_delegate_does_not_wake_the_parent_again() {
@@ -7101,9 +7101,9 @@ fn listing(instance: &str, driver: &str, auth: &str, models: Value) -> Value {
     })
 }
 
-/// T3 "rechecks a delegated model that is %s" (`OrchestratorMcpService.test.ts:2340`): a named
+/// Upstream "rechecks a delegated model that is %s" (`OrchestratorMcpService.test.ts:2340`): a named
 /// or inherited instance whose snapshot refuses the target is refreshed once and resolved
-/// again; a driver-only target is not, as T3 `resolveTargetRechecking`.
+/// again; a driver-only target is not, as upstream `resolveTargetRechecking`.
 #[tokio::test(flavor = "current_thread")]
 async fn delegate_task_rechecks_a_stale_provider_snapshot() {
     use std::sync::Mutex;
@@ -7246,7 +7246,7 @@ async fn delegate_task_rechecks_a_stale_provider_snapshot() {
     }
 }
 
-/// T3 "old Ultracode effort level" (`OrchestratorMcpService.test.ts:4251`): `effort:
+/// Upstream "old Ultracode effort level" (`OrchestratorMcpService.test.ts:4251`): `effort:
 /// "ultracode"` becomes `effort: "xhigh"` plus `ultracode: true` on a model that advertises the
 /// boolean, for requested options and for options the child inherits.
 #[tokio::test(flavor = "current_thread")]
@@ -7325,7 +7325,7 @@ async fn delegate_task_converts_the_old_ultracode_effort() {
 
 /// An Antigravity ID that ends in a thinking level is a model of its own: one the instance
 /// lists runs under that ID, and one it does not list is refused, whatever options come with
-/// it. Unlike T3, no other model stands in.
+/// it. Unlike upstream, no other model stands in.
 #[tokio::test(flavor = "current_thread")]
 async fn delegates_take_a_tiered_antigravity_id_only_as_it_is_listed() {
     let descriptors = json!([{"id": "thought_level", "role": "reasoning", "label": "Thinking",
@@ -7391,7 +7391,7 @@ async fn delegates_take_a_tiered_antigravity_id_only_as_it_is_listed() {
     );
 }
 
-/// T3 `resolveRuntimeMode` (`OrchestratorMcpService.test.ts:4554`): a child inherits the
+/// Upstream `resolveRuntimeMode` (`OrchestratorMcpService.test.ts:4554`): a child inherits the
 /// broadest mode its provider offers, and an explicit mode the provider lacks is refused.
 #[tokio::test(flavor = "current_thread")]
 async fn delegate_task_fits_the_runtime_mode_to_the_target_provider() {
@@ -7525,7 +7525,7 @@ impl conn_engine::Engine for ArchiveBeforeDispatch {
     }
 }
 
-/// `conn_thread_send` answers `thread_not_sendable` (T3 `ThreadManagementThreadArchivedError`,
+/// `conn_thread_send` answers `thread_not_sendable` (upstream `ThreadManagementThreadArchivedError`,
 /// `OrchestratorMcpService.ts:256`) both when its own read finds the thread archived and when
 /// the archive lands between that read and the dispatch, which the engine refuses.
 #[tokio::test(flavor = "current_thread")]
@@ -7644,7 +7644,7 @@ fn desktop_binding(environment: &str, thread: &str, tab: &str) -> Value {
     })
 }
 
-/// Conn's deliberate divergence from T3: the desktop's browser is the agent's default. The
+/// Conn's deliberate divergence from upstream: the desktop's browser is the agent's default. The
 /// server's own browser serves only a thread without a desktop, or an explicit server tab.
 #[tokio::test]
 async fn browser_calls_default_to_the_desktop_and_leave_it_only_for_a_named_server_tab() {
@@ -8093,7 +8093,7 @@ async fn a_desktop_with_a_registered_tab_serves_the_call_without_a_panel_request
     assert!(electron.try_recv().is_err(), "no panel request was needed");
 }
 
-/// The Electron desktop (no tab hosting) runs T3's `open` for `preview_open`; only a desktop that
+/// The Electron desktop (no tab hosting) runs upstream's `open` for `preview_open`; only a desktop that
 /// hosts agent tabs (GPUI, whose runner has no `open`) gets it as a `navigate`.
 #[tokio::test]
 async fn preview_open_sends_t3s_open_to_a_desktop_that_does_not_host_tabs() {
@@ -8651,7 +8651,7 @@ async fn recordings_without_a_tab_go_to_the_server_browser_with_a_desktop_tab_re
 }
 
 /// `preview_cdp_endpoint` never defaults to a desktop tab, whose endpoint the server-side agent
-/// cannot reach. A named desktop tab answers T3's "Not supported on desktop tabs" error.
+/// cannot reach. A named desktop tab answers upstream's "Not supported on desktop tabs" error.
 #[tokio::test]
 async fn cdp_endpoint_never_defaults_to_a_desktop_tab() {
     let rig = desktop_rig("desktop-cdp").await;

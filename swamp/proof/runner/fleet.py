@@ -1,6 +1,6 @@
 """Orbit inner-fleet transport for the proof runner.
 
-Drives the Gateway -> NATS -> agent inner fleet inside a fan-out clone
+Drives the Hub -> NATS -> agent inner fleet inside a fan-out clone
 (gateway 10.232.2.11, app-dev 10.232.2.12, app-prod 10.232.2.13).
 
 Request bodies and headers travel on stdin to the source guest.
@@ -17,14 +17,14 @@ from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parents[3]
 ROLES = ('gateway', 'app-dev', 'app-prod')
-DEFAULT_GATEWAY_URL = 'http://10.232.2.11:8080'
+DEFAULT_HUB_URL = 'http://10.232.2.11:8080'
 TERMINAL_STATUSES = ('succeeded', 'failed', 'cancelled')
 READY_SECONDS = 120
 OPERATION_SECONDS = 180
 INNER_POOL = 'inner'
-GATEWAY_UNIT = 'orbit-hub.service'
+HUB_UNIT = 'orbit-hub.service'
 AGENT_UNIT = 'orbit-agent.service'
-GATEWAY_STAGED = '/opt/orbit-runtime/current/bin/orbit-hub'
+HUB_STAGED = '/opt/orbit-runtime/current/bin/orbit-hub'
 AGENT_STAGED = '/opt/orbit-agent/current/bin/orbit-agent'
 SHA256 = re.compile(r'[0-9a-f]{64}')
 READ_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
@@ -35,7 +35,7 @@ MUTATING_GETS = (
     re.compile(r'/api/v1/github/token'),
 )
 
-# Run inside the selected guest so the Gateway sees that guest's source address.
+# Run inside the selected guest so the Hub sees that guest's source address.
 GUEST_HTTP_HELPER = r"""
 import base64, http.client, json, sys, time, urllib.parse
 req = json.load(sys.stdin)
@@ -77,7 +77,7 @@ class ReadOnlyViolation(FleetError):
 
 
 def api_path(path):
-    """A step's request path as the Gateway routes it: `/api/v1/` prefixed when relative, decoded and normalized."""
+    """A step's request path as the Hub routes it: `/api/v1/` prefixed when relative, decoded and normalized."""
     path = urllib.parse.unquote(str(path).split('?', 1)[0].split('#', 1)[0])
     if not path.startswith('/'):
         path = '/api/v1/' + path
@@ -160,7 +160,7 @@ class Fleet:
 
     def __init__(self, nodes, gateway_url=None, incus_project=None, outer_clone=None, outer_project=None):
         self.nodes = nodes
-        self.gateway_url = (gateway_url or os.environ.get('ORBIT_PROOF_GATEWAY_URL') or DEFAULT_GATEWAY_URL).rstrip('/')
+        self.gateway_url = (gateway_url or os.environ.get('ORBIT_PROOF_HUB_URL') or DEFAULT_HUB_URL).rstrip('/')
         self.incus_project = incus_project or os.environ.get('ORBIT_PROOF_INCUS_PROJECT') or None
         self.outer_clone = outer_clone if outer_clone is not None else (os.environ.get('ORBIT_PROOF_CLONE') or None)
         self.outer_project = outer_project or os.environ.get('ORBIT_PROOF_CLONE_PROJECT') or 'orbit-instances-nested'
@@ -296,14 +296,14 @@ class Fleet:
                 )
         return answer
 
-    def follow_operation(self, op_id, seconds=OPERATION_SECONDS, source=None, gateway_restart=False):
+    def follow_operation(self, op_id, seconds=OPERATION_SECONDS, source=None, hub_restart=False):
         deadline = time.monotonic() + seconds
         last = None
         while True:
             try:
-                reply = self.api({'method': 'GET', 'path': f'/api/v1/operations/{op_id}', 'as': source}, timeout=5 if gateway_restart else 30)
+                reply = self.api({'method': 'GET', 'path': f'/api/v1/operations/{op_id}', 'as': source}, timeout=5 if hub_restart else 30)
             except FleetError:
-                if not gateway_restart or time.monotonic() >= deadline:
+                if not hub_restart or time.monotonic() >= deadline:
                     raise
                 time.sleep(2)
                 continue
@@ -325,7 +325,7 @@ class Fleet:
             raise FleetError(f'GET /api/v1/operations returned HTTP {reply["status"]}')
         return doc['data']
 
-    def wait_gateway_ready(self, seconds=READY_SECONDS):
+    def wait_hub_ready(self, seconds=READY_SECONDS):
         deadline = time.monotonic() + seconds
         last_err = 'not tried'
         while time.monotonic() < deadline:
@@ -342,7 +342,7 @@ class Fleet:
             except FleetError as err:
                 last_err = str(err)
             time.sleep(1.0)
-        raise FleetError(f'inner Gateway did not become ready within {seconds}s ({last_err})')
+        raise FleetError(f'inner Hub did not become ready within {seconds}s ({last_err})')
 
     def wait_nodes_online(self, seconds=60):
         """Wait for any nodes already recorded in the base snapshot to deliver a post-reset heartbeat."""
@@ -373,7 +373,7 @@ class Fleet:
         return [line.strip() for line in done.stdout.splitlines() if line.strip()]
 
     def reset(self, snapshot='base', ready_seconds=READY_SECONDS):
-        """Restore inner guests and their Instance pools to `base` and wait for Gateway, NATS, and enrolled nodes."""
+        """Restore inner guests and their Instance pools to `base` and wait for Hub, NATS, and enrolled nodes."""
         self.refuse_write('a fleet reset')
         started = time.monotonic()
         for role in ROLES:
@@ -394,7 +394,7 @@ class Fleet:
             done = subprocess.run(self._incus_cmd('start', guest), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             if done.returncode != 0:
                 raise FleetError(f'incus start {guest}: {done.stderr.strip()}')
-        status = self.wait_gateway_ready(seconds=ready_seconds)
+        status = self.wait_hub_ready(seconds=ready_seconds)
         remaining = max(15, int(ready_seconds - (time.monotonic() - started)))
         self.wait_nodes_online(seconds=min(60, remaining))
         return {'snapshot': snapshot, 'secs': round(time.monotonic() - started, 1), 'gateway': status}
@@ -517,8 +517,8 @@ class Fleet:
         """Running-binary and role-placement evidence of the inner fleet, taken immediately before cases run.
 
         Hashes /proc/<MainPID>/exe of the Hub (orbit-hub.service in `gateway`) against the staged
-        orbit-runtime build, and of orbit-agent.service on each participating node (every app guest the Gateway
-        lists with an agent, as `dev/fanout/fanout-fleet.py attest` does) against the agent build the Gateway stages. Records the active roles of every node.
+        orbit-runtime build, and of orbit-agent.service on each participating node (every app guest the Hub
+        lists with an agent, as `dev/fanout/fanout-fleet.py attest` does) against the agent build the Hub stages. Records the active roles of every node.
         A stale binary or any unobservable evidence leaves `ok` false with an infrastructure `failure`.
         """
         problems = []
@@ -544,9 +544,9 @@ class Fleet:
                     problems.append(f'participating node {name} is offline')
         participating.sort()
 
-        targets = [('gateway', 'hub', GATEWAY_UNIT, GATEWAY_STAGED)]
+        targets = [('gateway', 'hub', HUB_UNIT, HUB_STAGED)]
         targets += [(name, 'technician', AGENT_UNIT, AGENT_STAGED) for name in participating]
-        expected = {staged: self.staged_digest('gateway', staged) for staged in (GATEWAY_STAGED, AGENT_STAGED)}
+        expected = {staged: self.staged_digest('gateway', staged) for staged in (HUB_STAGED, AGENT_STAGED)}
         processes = []
         for node, kind, unit, staged in targets:
             running = self.running_binary(node, unit)
@@ -615,7 +615,7 @@ def discover(incus_project=None, outer_clone=None, outer_project=None):
         if not ipv4:
             raise FleetError(f'inner container {role!r} has no IPv4 address')
         nodes[role] = {'instance': role, 'name': role, 'ip': ipv4}
-    gateway_url = os.environ.get('ORBIT_PROOF_GATEWAY_URL') or f"http://{nodes['gateway']['ip']}:8080"
+    gateway_url = os.environ.get('ORBIT_PROOF_HUB_URL') or f"http://{nodes['gateway']['ip']}:8080"
     return Fleet(nodes, gateway_url=gateway_url, incus_project=incus_project, outer_clone=clone, outer_project=clone_proj)
 
 

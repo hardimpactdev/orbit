@@ -2,7 +2,7 @@
 //!
 //! `conn_hub_api::held_session::HeldSessionFlow` decides every step: which request, which
 //! wait, and when the read ends. This module only carries those steps out over a
-//! [`GatewayTransport`] on Tokio's monotonic clock, then applies the native checks to the held
+//! [`HubTransport`] on Tokio's monotonic clock, then applies the native checks to the held
 //! session it returns:
 //!
 //! - Each request goes through the transport's allowlist, as `GET /environments/{id}/session`
@@ -21,15 +21,13 @@ use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use conn_hub_api::held_session::{
-    GatewayRequest as FlowRequest, HeldSession, HeldSessionFlow, HoldError, HoldTarget, Step,
+    HeldSession, HeldSessionFlow, HoldError, HoldTarget, HubRequest as FlowRequest, Step,
 };
 use conn_hub_api::{AuthKind, Method};
 use tokio::time::Instant;
 
 use super::fleet::OrbitHeldSession;
-use super::gateway::{
-    GatewayError, GatewayRequest, GatewayTransport, has_unsafe_segment, is_allowed_conn_method,
-};
+use super::hub::{HubError, HubRequest, HubTransport, has_unsafe_segment, is_allowed_conn_method};
 use super::profile::ProfileError;
 
 pub use conn_hub_api::held_session::{
@@ -47,7 +45,7 @@ const CANCELLED_STATUS: u16 = 499;
 /// What a held-session read targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSessionRequest {
-    /// The Gateway's environment id (`server_id`).
+    /// The Hub's environment id (`server_id`).
     pub environment_id: String,
     /// The Instance that serves the environment, when the caller knows it. A hold Operation must
     /// then name this Instance.
@@ -85,7 +83,7 @@ impl HeldSessionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HeldSessionError {
     /// The shared machine ended the read. `status` is the HTTP status of the last answer the
-    /// Gateway gave in this read, if any.
+    /// Hub gave in this read, if any.
     #[error("{error}")]
     Hold {
         error: HoldError,
@@ -93,7 +91,7 @@ pub enum HeldSessionError {
     },
     /// The request never got an answer: the allowlist refused it, or the network failed.
     #[error("{0}")]
-    Transport(GatewayError),
+    Transport(HubError),
     /// The held session's URL is not a usable Conn Server origin.
     #[error("The held session names an unusable Conn Server URL.")]
     Destination { status: u16 },
@@ -109,7 +107,7 @@ pub enum HeldSessionError {
 }
 
 impl HeldSessionError {
-    /// The HTTP status of the last Gateway answer this read got, if any.
+    /// The HTTP status of the last Hub answer this read got, if any.
     #[must_use]
     pub fn status(&self) -> Option<u16> {
         match self {
@@ -121,7 +119,7 @@ impl HeldSessionError {
         }
     }
 
-    /// A stable code: the Gateway's own code for a refusal, else one of ours.
+    /// A stable code: the Hub's own code for a refusal, else one of ours.
     #[must_use]
     pub fn code(&self) -> &str {
         match self {
@@ -149,7 +147,7 @@ impl HeldSessionError {
 }
 
 impl From<HeldSessionError> for ProfileError {
-    /// Keeps the old shapes: a transport failure is `Unreachable`, a refusal keeps the Gateway's
+    /// Keeps the old shapes: a transport failure is `Unreachable`, a refusal keeps the Hub's
     /// status and code, and a timeout is `conn.session_timeout` with status 504. Every other end
     /// keeps the status of the answer that caused it, with its own code.
     fn from(error: HeldSessionError) -> Self {
@@ -170,7 +168,7 @@ impl From<HeldSessionError> for ProfileError {
             HeldSessionError::Cancelled => CANCELLED_STATUS,
             other => other.status().unwrap_or(0),
         };
-        ProfileError::Gateway {
+        ProfileError::Hub {
             code,
             message,
             status,
@@ -180,7 +178,7 @@ impl From<HeldSessionError> for ProfileError {
 
 /// Reads `request`'s held session through `transport`, until it ends or `cancel` completes.
 pub async fn read_held_session<C>(
-    transport: &(impl GatewayTransport + ?Sized),
+    transport: &(impl HubTransport + ?Sized),
     request: &HeldSessionRequest,
     cancel: C,
 ) -> Result<OrbitHeldSession, HeldSessionError>
@@ -195,11 +193,11 @@ where
 }
 
 async fn drive(
-    transport: &(impl GatewayTransport + ?Sized),
+    transport: &(impl HubTransport + ?Sized),
     request: &HeldSessionRequest,
 ) -> Result<OrbitHeldSession, HeldSessionError> {
     let Some(mut target) = HoldTarget::new(request.environment_id.as_str()) else {
-        return Err(HeldSessionError::Transport(GatewayError::PathNotAllowed));
+        return Err(HeldSessionError::Transport(HubError::PathNotAllowed));
     };
     if let Some(instance_id) = request.instance_id {
         target = target.with_instance_id(instance_id);
@@ -218,7 +216,7 @@ async fn drive(
                         last_status = Some(response.status);
                         flow.on_response(now(), response.status, response.body.as_bytes())
                     }
-                    Ok(Err(GatewayError::Timeout)) | Err(_) => flow.on_timed_out(now()),
+                    Ok(Err(HubError::Timeout)) | Err(_) => flow.on_timed_out(now()),
                     Ok(Err(error)) => return Err(HeldSessionError::Transport(error)),
                 }
             }
@@ -253,20 +251,20 @@ fn unix_now() -> i64 {
 }
 
 /// The native request for one of the machine's reads, still subject to the allowlist.
-fn native_request(sent: &FlowRequest) -> Result<GatewayRequest, GatewayError> {
+fn native_request(sent: &FlowRequest) -> Result<HubRequest, HubError> {
     if sent.method != Method::Get || sent.auth != AuthKind::WireGuardPeer {
-        return Err(GatewayError::PathNotAllowed);
+        return Err(HubError::PathNotAllowed);
     }
     let request = if let Some(path) = sent.path_and_query.strip_prefix("/api/v1/conn/") {
-        GatewayRequest::get(format!("/{path}"))
+        HubRequest::get(format!("/{path}"))
     } else if let Some(path) = sent.path_and_query.strip_prefix("/api/v1/operations/") {
-        GatewayRequest::get(format!("/operations/{path}")).at_root()
+        HubRequest::get(format!("/operations/{path}")).at_root()
     } else {
-        return Err(GatewayError::PathNotAllowed);
+        return Err(HubError::PathNotAllowed);
     };
     // Refuse here what the transport would refuse, so nothing outside the allowlist is sent.
     if !is_allowed_conn_method(&request) || has_unsafe_segment(&request.path) {
-        return Err(GatewayError::PathNotAllowed);
+        return Err(HubError::PathNotAllowed);
     }
     let timeout = sent.timeout.clamp(MIN_TRANSPORT_TIMEOUT, MAX_DEADLINE);
     Ok(request.with_timeout(timeout))

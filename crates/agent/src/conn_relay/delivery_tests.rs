@@ -21,12 +21,12 @@ fn delivery() -> AnnotationDeliver {
     }
 }
 
-struct Station {
+struct ConnServer {
     origin: String,
     posts: Arc<AtomicUsize>,
 }
 
-impl Station {
+impl ConnServer {
     fn prompt(&self) -> Result<Session, String> {
         conn_guest::relay_session(
             &|args| {
@@ -45,14 +45,14 @@ impl Station {
     }
 }
 
-impl AnnotationSessions for Station {
+impl AnnotationSessions for ConnServer {
     async fn annotation_session(&self, id: u64) -> Result<Session, String> {
         assert_eq!(id, 7);
         self.prompt()
     }
 }
 
-async fn station(status: StatusCode, body: Value) -> Station {
+async fn conn_server(status: StatusCode, body: Value) -> ConnServer {
     let posts = Arc::new(AtomicUsize::new(0));
     let count = posts.clone();
     let environment = |headers: HeaderMap| async move {
@@ -79,7 +79,7 @@ async fn station(status: StatusCode, body: Value) -> Station {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Station { origin, posts }
+    ConnServer { origin, posts }
 }
 
 fn no_host(_: &str) -> Result<Session, String> {
@@ -87,7 +87,7 @@ fn no_host(_: &str) -> Result<Session, String> {
 }
 
 async fn deliver(status: StatusCode, body: Value) -> Result<AnnotationDeliverReply, String> {
-    Relay::new(station(status, body).await, "/srv/workspace")
+    Relay::new(conn_server(status, body).await, "/srv/workspace")
         .unwrap()
         .annotation_deliver(delivery(), no_host)
         .await
@@ -104,8 +104,8 @@ async fn annotation_deliver_instance_posts_and_returns_posted() {
 }
 
 #[tokio::test]
-async fn annotation_deliver_host_station_posts_without_instance_facts() {
-    let host = station(StatusCode::OK, json!({"posted":true})).await;
+async fn annotation_deliver_host_conn_server_posts_without_instance_facts() {
+    let host = conn_server(StatusCode::OK, json!({"posted":true})).await;
     let relay = Relay::new(Absent, "/srv/workspace").unwrap();
     let call = AnnotationDeliver {
         instance_id: None,
@@ -126,7 +126,7 @@ async fn annotation_deliver_host_station_posts_without_instance_facts() {
 #[tokio::test]
 async fn annotation_deliver_repeat_returns_posted_false() {
     let relay = Relay::new(
-        station(StatusCode::OK, json!({"posted":true})).await,
+        conn_server(StatusCode::OK, json!({"posted":true})).await,
         "/srv/workspace",
     )
     .unwrap();
@@ -156,7 +156,7 @@ async fn annotation_deliver_annotation_not_found_is_annotation_missing() {
 
 #[tokio::test]
 async fn annotation_deliver_environment_mismatch_is_refused_before_calling() {
-    let server = station(StatusCode::OK, json!({"posted":true})).await;
+    let server = conn_server(StatusCode::OK, json!({"posted":true})).await;
     let posts = server.posts.clone();
     let relay = Relay::new(server, "/srv/workspace").unwrap();
     let call = AnnotationDeliver {
@@ -282,7 +282,7 @@ fn model_family_relay_reads_optional_fields_and_refuses_unknown_ones() {
     assert!(serde_json::from_value::<orbit_proto::rpc::ModelCatalogDeliver>(unknown).is_err());
 }
 
-async fn catalog_server(status: StatusCode, body: Value) -> Station {
+async fn catalog_server(status: StatusCode, body: Value) -> ConnServer {
     let posts = Arc::new(AtomicUsize::new(0));
     let count = posts.clone();
     let router = Router::new()
@@ -310,11 +310,11 @@ async fn catalog_server(status: StatusCode, body: Value) -> Station {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Station { origin, posts }
+    ConnServer { origin, posts }
 }
 
 #[tokio::test]
-async fn host_station_replay_authenticated_endpoint_rejects_stale_and_transient_errors() {
+async fn host_conn_server_replay_authenticated_endpoint_rejects_stale_and_transient_errors() {
     let relay = Relay::new(Absent, "/srv/workspace").unwrap();
     for status in [
         StatusCode::NOT_FOUND,
@@ -440,7 +440,7 @@ async fn a_rollout_message_tells_a_failed_reply_from_one_never_sent() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let host = Station {
+        let host = ConnServer {
             origin,
             posts: Arc::default(),
         };

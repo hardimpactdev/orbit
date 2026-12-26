@@ -296,7 +296,7 @@ pub async fn create_worktree_claiming(
 }
 
 /// `t3.json` at `rev` as `parseT3ProjectFile` reads it: lenient JSON that decodes as a whole,
-/// else `None` (T3 then checks out every file and initializes submodules recursively).
+/// else `None` (upstream then checks out every file and initializes submodules recursively).
 async fn project_file(cwd: &Path, rev: &str) -> Option<ProjectFile> {
     let spec = format!("{rev}:t3.json");
     let text = repo::optional_text(git(OPERATION, cwd, ["show", spec.as_str()]))
@@ -308,7 +308,7 @@ async fn project_file(cwd: &Path, rev: &str) -> Option<ProjectFile> {
 }
 
 /// `T3ProjectFile`. Fields Conn does not use are decoded only so an invalid one rejects the
-/// file, as in T3; unknown keys are ignored.
+/// file, as in upstream; unknown keys are ignored.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[expect(dead_code, reason = "decoded only to validate the file")]
@@ -515,7 +515,7 @@ pub async fn submodule_mode(
 }
 
 /// [`submodule_mode`], then [`update_submodules`]: what a new worktree outside thread setup
-/// does with its submodules. A failure is logged and the worktree kept, as in T3.
+/// does with its submodules. A failure is logged and the worktree kept, as in upstream.
 pub async fn populate_submodules(worktree: &Path, setting: Option<&str>) {
     if let Some((mode, _)) = submodule_mode(worktree, setting).await
         && let Err(error) = update_submodules(worktree, mode).await
@@ -527,7 +527,7 @@ pub async fn populate_submodules(worktree: &Path, setting: Option<&str>) {
 }
 
 /// Initializes and checks out a new worktree's submodules. A failure leaves the worktree, as
-/// T3 does: the caller reports it, and the submodules that did clone are checked out anyway.
+/// Upstream does: the caller reports it, and the submodules that did clone are checked out anyway.
 pub async fn update_submodules(worktree: &Path, mode: Submodules) -> VcsResult<()> {
     let update = |paths: Vec<String>| async move {
         let mut args = vec!["submodule".to_owned(), "update".into(), "--init".into()];
@@ -610,7 +610,7 @@ pub async fn update_submodules(worktree: &Path, mode: Submodules) -> VcsResult<(
 /// (`LEFTOVER_WORKTREE_ENTRIES`).
 const LEFTOVER_ENTRIES: [&str; 2] = ["node_modules", ".next"];
 
-/// `restoreMissingWorktree` (T3 `workspace/restoreMissingWorktree.ts`): checks `branch` out
+/// `restoreMissingWorktree` (upstream `workspace/restoreMissingWorktree.ts`): checks `branch` out
 /// again at `path` when the folder is gone or holds only leftover dependency folders, which
 /// are cleared first. Returns whether it recreated the checkout. The caller decides that
 /// `path` is a managed worktree of `project_root`.
@@ -631,9 +631,9 @@ pub async fn restore_missing_worktree(
     Ok(true)
 }
 
-/// Whether `path` needs a checkout, by T3's rule in `restoreMissingWorktree`: it does not
+/// Whether `path` needs a checkout, by upstream's rule in `restoreMissingWorktree`: it does not
 /// exist, or it holds no `.git` and only leftover folders. A folder that cannot be read counts
-/// as present, as T3's `exists` does on an error. Off the runtime thread.
+/// as present, as upstream's `exists` does on an error. Off the runtime thread.
 pub async fn needs_checkout(path: &Path) -> bool {
     let folder = path.to_owned();
     tokio::task::spawn_blocking(move || leftover_entries(&folder).is_some())

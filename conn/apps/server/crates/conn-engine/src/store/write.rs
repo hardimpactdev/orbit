@@ -184,7 +184,7 @@ impl Tx<'_> {
         self.now_ms
     }
 
-    /// Whether a queued run may start on `instance` in `project`, by T3's queue rule (the
+    /// Whether a queued run may start on `instance` in `project`, by upstream's queue rule (the
     /// server's settings; all, without a host).
     pub(crate) fn queue_enabled(&self, project: Option<&str>, instance: &str) -> bool {
         self.host
@@ -192,7 +192,7 @@ impl Tx<'_> {
             .is_none_or(|host| host.queue_instance_enabled(project, instance))
     }
 
-    /// Milliseconds since the epoch of a command's time string, as T3's `DateTime.make`.
+    /// Milliseconds since the epoch of a command's time string, as upstream's `DateTime.make`.
     pub(crate) fn date_input_millis(&self, text: &str) -> Option<i64> {
         crate::time::date_input_millis(text, &self.zone)
     }
@@ -612,7 +612,7 @@ impl Tx<'_> {
                 ])
                 .map_err(err)?;
         } else if event_type.starts_with("thread.") {
-            // A visit carries only the read mark; T3's projection applies it to the thread
+            // A visit carries only the read mark; upstream's projection applies it to the thread
             // (`applyOrchestrationV2ThreadVisit`).
             let applied;
             let thread_row = if event_type == "thread.visit-recorded" {
@@ -647,7 +647,7 @@ impl Tx<'_> {
                 .unwrap_or_default()
                 .to_owned();
             let deleted = event_type == "thread.deleted";
-            // T3's `ProjectionStore.ts`: a thread event writes its payload's `updatedAt`.
+            // Upstream's `ProjectionStore.ts`: a thread event writes its payload's `updatedAt`.
             let updated_at = match thread_row["updatedAt"].as_str() {
                 Some(at) if payload_sets_updated_at => at.to_owned(),
                 _ => self.now.clone(),
@@ -753,7 +753,7 @@ impl Tx<'_> {
             self.appended.push(thread_id.clone());
         }
         // Every other event moves the thread's `updatedAt` to its time, in the row and in the
-        // stored thread, as T3's `writeThreadTouches`.
+        // stored thread, as upstream's `writeThreadTouches`.
         let row = &event["payload"];
         if event_type == "provider-thread.updated"
             && row["appThreadId"] == thread_id
@@ -815,7 +815,7 @@ impl Tx<'_> {
     }
 
     /// Takes the next turn item position for an item whose text is held and not stored yet
-    /// (T3's `TurnItemPositionStore.allocate`). The item gets it when it is written; nothing
+    /// (upstream's `TurnItemPositionStore.allocate`). The item gets it when it is written; nothing
     /// changes when the item has a position already. Returns the reserved or existing ordinal.
     pub(crate) fn reserve_turn_item_position(
         &mut self,
@@ -877,7 +877,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Older and imported forks use the rollback timestamp, as in T3's getForkSourceRunIds.
+    /// Older and imported forks use the rollback timestamp, as in upstream's getForkSourceRunIds.
     pub(crate) fn fork_run_ids(
         &self,
         fork: &Value,
@@ -967,7 +967,7 @@ impl Tx<'_> {
             self.shell_written = true;
         }
         let high = self.next_seq - 1;
-        // A command that wrote nothing answers its own thread's latest sequence, as T3's
+        // A command that wrote nothing answers its own thread's latest sequence, as upstream's
         // `eventSink.latestSequence({ threadId })`, not whatever another thread wrote last.
         let mut answer = high;
         if let Some(key) = receipt {
@@ -1111,7 +1111,7 @@ pub(crate) struct Draft {
     pub reposition_ordinal: bool,
 }
 
-/// The envelope's top-level `providerInstanceId`. T3 sets it on most events: on a run's events
+/// The envelope's top-level `providerInstanceId`. Upstream sets it on most events: on a run's events
 /// the run's instance, which is the default here. Some flows name another instance, and some
 /// leave it out (a runtime request answered by message, a closed link request, the remote
 /// delegation rows); those drafts say so.
@@ -1144,7 +1144,7 @@ impl Draft {
         self
     }
 
-    /// The envelope names this instance, as T3 does for this flow; `None` leaves it out.
+    /// The envelope names this instance, as upstream does for this flow; `None` leaves it out.
     pub(crate) fn provider_instance(mut self, id: Option<&str>) -> Self {
         self.provider_instance = id.map_or(Instance::Absent, |id| Instance::Given(id.to_owned()));
         self
@@ -1165,7 +1165,7 @@ impl Draft {
         self.provider_instance(id.as_deref())
     }
 
-    /// The envelope leaves the instance out, as T3 does for this flow.
+    /// The envelope leaves the instance out, as upstream does for this flow.
     pub(crate) fn without_instance(mut self) -> Self {
         self.provider_instance = Instance::Absent;
         self

@@ -1,16 +1,16 @@
-//! `checkpoint.rollback`, as the T3 server runs it (`Orchestrator.ts`
+//! `checkpoint.rollback`, as the upstream server runs it (`Orchestrator.ts`
 //! `dispatchCheckpointRollback`, `CheckpointRollbackService.ts`, `CheckpointRestoreSafety.ts`).
 //!
 //! Admission checks the target and records the request on the thread
-//! (`rollbackRequestId`, `checkpoint.rollback-requested`). The effect then, in T3's order:
+//! (`rollbackRequestId`, `checkpoint.rollback-requested`). The effect then, in upstream's order:
 //! rolls the provider's native thread back (`Session::rollback_thread`, only when runs follow
 //! the target), restores the files (unless `restoreFiles: false`), deletes the refs of the
 //! checkpoints it makes stale, and writes the result in one commit: the provider thread, the
 //! stale checkpoints, and every later run and its root node `rolled_back`. A failure at any of
 //! the three steps writes nothing of that and sets `rollbackFailure` on the thread
-//! (`checkpoint.rollback.fail`), after T3's effect worker's retries (up to 5 attempts). A retry
+//! (`checkpoint.rollback.fail`), after upstream's effect worker's retries (up to 5 attempts). A retry
 //! repeats only the step that failed: the provider rollback is sent once per request, and the
-//! live session moves to the rolled-back thread only after the commit (T3 repeats every step;
+//! live session moves to the rolled-back thread only after the commit (upstream repeats every step;
 //! see `RollbackProgress`).
 
 use std::{
@@ -33,10 +33,10 @@ pub(crate) const ROLLBACK_FAILED_MESSAGE: &str = "The provider could not roll ba
 /// `SHARED_WORKSPACE_RESTORE_MESSAGE`.
 pub(crate) const SHARED_WORKSPACE_RESTORE_MESSAGE: &str = "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need.";
 
-/// Not in T3, which restores a checkpoint into the scope's folder whichever checkout took it.
+/// Not in upstream, which restores a checkpoint into the scope's folder whichever checkout took it.
 pub(crate) const OTHER_CHECKOUT_RESTORE_MESSAGE: &str = "File restore needs the checkout this checkpoint was taken in, and the thread has moved to another checkout since. Rewind the conversation without restoring files instead.";
 
-/// Not in T3: a thread bound to its own folder (`folderPath`) never restores files there or in
+/// Not in upstream: a thread bound to its own folder (`folderPath`) never restores files there or in
 /// the checkout around it. Its conversation can still be rewound.
 pub(crate) const BOUND_FOLDER_RESTORE_MESSAGE: &str = "File restore is not available for a thread bound to its own folder. Rewind the conversation without restoring files instead.";
 
@@ -402,7 +402,7 @@ pub(crate) struct RollbackRequest {
 /// cut its conversation again.
 pub(crate) const ROLLBACK_INTERRUPTED_MESSAGE: &str = "The server stopped during this rollback, after it asked the provider to roll back. The provider's conversation may already be rolled back, while the files and the turns here are not. Check the conversation before you try again.";
 
-/// What a restart does with a rollback a previous process left unsettled (T3 requeues
+/// What a restart does with a rollback a previous process left unsettled (upstream requeues
 /// `provider-thread.rollback` after a process loss, `EffectOutbox.reconcileAfterProcessLoss`).
 /// Before the provider rollback was sent, and after its answer was stored, the row runs again
 /// from that point (the worker hands it the stored answer). In between, sending it again could
@@ -474,7 +474,7 @@ struct RollbackContext {
 }
 
 enum RollbackFailure {
-    /// The target is incomplete or the thread moved on; T3's ids are in the log line.
+    /// The target is incomplete or the thread moved on; upstream's ids are in the log line.
     Invalid(&'static str),
     Shared,
     Failed(String),
@@ -587,17 +587,17 @@ fn read_context(
     }))
 }
 
-/// T3's `maxAttempts` for an effect.
+/// Upstream's `maxAttempts` for an effect.
 const ROLLBACK_ATTEMPTS: u32 = 5;
 
-/// T3's retry delay after the `attempt`-th failure: `min(30 s, 100 ms * 2^(attempt - 1))`.
+/// Upstream's retry delay after the `attempt`-th failure: `min(30 s, 100 ms * 2^(attempt - 1))`.
 fn retry_delay(attempt: u32) -> std::time::Duration {
     let factor = 2u64.saturating_pow(attempt.saturating_sub(1));
     std::time::Duration::from_millis(100u64.saturating_mul(factor).min(30_000))
 }
 
 /// What one rollback request has done so far, kept across its attempts: a retry repeats only
-/// the step that failed. T3 runs every step again on each attempt
+/// the step that failed. Upstream runs every step again on each attempt
 /// (`CheckpointRollbackService.execute` under `EffectWorker`'s retries), so a Codex thread is
 /// cut again on each retry; this server sends the provider rollback once per request.
 #[derive(Default)]
@@ -629,7 +629,7 @@ impl RollbackFailure {
 
 impl Inner {
     /// Runs a rollback the command admitted. Never fails: a failure is recorded on the thread.
-    /// As T3's effect worker: up to [`ROLLBACK_ATTEMPTS`] attempts, 100 ms after the first
+    /// As upstream's effect worker: up to [`ROLLBACK_ATTEMPTS`] attempts, 100 ms after the first
     /// failure and twice as long after each next one (at most 30 s); only the last failure is
     /// recorded. The effect holds its thread's lane meanwhile, so no turn starts in between.
     pub(crate) async fn rollback(self: &Arc<Self>, request: RollbackRequest) {
@@ -785,7 +785,7 @@ impl Inner {
                 if live.has_background_work() {
                     return Err(RollbackFailure::Invalid(ACTIVE_BACKGROUND));
                 }
-                // T3 #51292: if the live session supports in-process fresh-session reset (ACP),
+                // Upstream #51292: if the live session supports in-process fresh-session reset (ACP),
                 // open a fresh native session on the existing connection so any dev servers the
                 // agent started stay running, while preserving `connRestoreKeptHistory: true`.
                 if let Ok(provider_thread) = from_json(context.provider_thread.clone())

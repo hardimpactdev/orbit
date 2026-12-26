@@ -37,7 +37,7 @@ pub struct Session {
 pub struct HostStatus {
     pub status: String,
     pub detail: Option<String>,
-    /// T3 sends `detail: null` when the status it set named a detail without a value.
+    /// Upstream sends `detail: null` when the status it set named a detail without a value.
     pub detail_null: bool,
     pub android_incomplete: bool,
     pub incomplete_platforms: Vec<String>,
@@ -141,12 +141,12 @@ impl HostSummary {
 pub struct State {
     pub hosts: Vec<HostSummary>,
     pub host_status: String,
-    /// `None`: no key. `Some(None)`: `null`, as T3 sends once it set the local host's detail.
+    /// `None`: no key. `Some(None)`: `null`, as upstream sends once it set the local host's detail.
     pub host_status_detail: Option<Option<String>>,
     pub host_statuses: BTreeMap<String, HostStatus>,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
-    /// `None` until the first boot, as T3 leaves the key out until then.
+    /// `None` until the first boot, as upstream leaves the key out until then.
     pub booting: Option<Vec<(Device, String)>>,
     pub onboarding_completed: bool,
     pub agent_access_enabled: bool,

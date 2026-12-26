@@ -2,7 +2,7 @@
 //! `apps/agent/src/commands/wireguard_peer.rs` (`prepare_key`, `validate`, `render`, `activate`).
 //!
 //! The node keeps its private key. A node whose key file is missing gets a new key pair here and reports only the
-//! public key (this replaces Orbit's `node:agent:rekey`); the Gateway then sends the hub the new key. The tunnel is the
+//! public key (this replaces Orbit's `node:agent:rekey`); the Hub then sends the hub the new key. The tunnel is the
 //! kernel's WireGuard interface, changed in place over netlink, so neither a converge nor an agent restart drops it.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,6 +1,6 @@
 //! `instance.sync_environment`: the Instance's stored `.env` values, written into its `.env` (`env:update`, `env:sync`).
 //!
-//! Each key's line gets the Gateway's value through Orbit's `.env` editor ([`orbit_host::dotenv_edit`]); every other line,
+//! Each key's line gets the Hub's value through Orbit's `.env` editor ([`orbit_host::dotenv_edit`]); every other line,
 //! comment and blank line stays byte for byte, so a key someone added by hand survives. A missing `.env` is made, as the
 //! create makes it (`agent`, group 33, 0640). A link or any other entry that is not a regular file is refused. After a
 //! change, Laravel's cached configuration goes and the Instance's running units restart, so the app reads the new value.

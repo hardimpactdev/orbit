@@ -1,4 +1,4 @@
-//! The Tool family: optional packages the Gateway manages per node, the signed apt repositories
+//! The Tool family: optional packages the Hub manages per node, the signed apt repositories
 //! they come from, and the agent Tool every node has. Ported from Orbit's `routes/api/tool.php`,
 //! its requests (`StoreToolRequest`, `UpdateToolRequest`, `AdoptToolRequest`,
 //! `AptRepositoryRules`) and `StartToolOperationAction`'s admission; Tool versions live only in the
@@ -317,7 +317,7 @@ fn valid_https(url: &str) -> bool {
         && !url.contains(|c: char| c.is_whitespace() || c == '?' || c == '#')
 }
 
-/// An agent pin may also name the configured Gateway origin's own agent-asset download, with its
+/// An agent pin may also name the configured Hub origin's own agent-asset download, with its
 /// `platform` query. Any other host admits no query.
 fn valid_agent_url(url: &str) -> bool {
     valid_https(url)
@@ -330,7 +330,7 @@ fn check_release(release: &Release, core: bool) -> ApiResult<()> {
     let bad = |what: &str| Err(invalid("tool.release_invalid", format!("release: {what}")));
     if core && !valid_agent_url(&release.url) {
         return bad(
-            "url must be https, without a login, query or fragment, or a Gateway agent-asset download",
+            "url must be https, without a login, query or fragment, or a Hub agent-asset download",
         );
     }
     if !core && !valid_https(&release.url) {
@@ -427,7 +427,7 @@ fn check_pin(
 }
 
 /// Enforces that a macOS core `orbit-agent` Tool pin passes verified retained signed Darwin
-/// Technician validation ([`jobs::verify_darwin_pin`]).
+/// Orbit Agent validation ([`jobs::verify_darwin_pin`]).
 async fn check_darwin_agent_pin(
     state: &AppState,
     node: &db::Node,
@@ -666,8 +666,8 @@ async fn pin(state: Inject<AppState>, Path(raw): Path<String>, bytes: Bytes) -> 
                 .as_ref()
                 .map(|node| node.platform.as_str())
             {
-                Some(platform) if is_ios_platform(platform) => Some(OrbitAppPlatform::Ios),
-                Some("macos") => Some(OrbitAppPlatform::Macos),
+                Some(platform) if is_ios_platform(platform) => Some(CommitPlatform::Ios),
+                Some("macos") => Some(CommitPlatform::Macos),
                 _ => None,
             }
         } else {
@@ -676,8 +676,8 @@ async fn pin(state: Inject<AppState>, Path(raw): Path<String>, bytes: Bytes) -> 
         (tool, wake_platform)
     };
     match wake_platform {
-        Some(OrbitAppPlatform::Ios) => state.wake_orbit_ios_delivery(None),
-        Some(OrbitAppPlatform::Macos) => state.wake_orbit_app_delivery(false),
+        Some(CommitPlatform::Ios) => state.wake_orbit_ios_delivery(None),
+        Some(CommitPlatform::Macos) => state.wake_orbit_app_delivery(false),
         None => {}
     }
     Ok(data(view(&tool)))
@@ -791,12 +791,12 @@ fn check_new(node: &db::Node, manager: &str, package: &str) -> ApiResult<()> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OrbitAppPlatform {
+enum CommitPlatform {
     Macos,
     Ios,
 }
 
-impl OrbitAppPlatform {
+impl CommitPlatform {
     const fn label(self) -> &'static str {
         match self {
             Self::Macos => "macOS",
@@ -812,7 +812,7 @@ impl OrbitAppPlatform {
     }
 }
 
-struct ResolvedOrbitApp {
+struct ResolvedOrbitMacApp {
     package: String,
     display_name: Option<String>,
 }
@@ -827,7 +827,7 @@ fn builtin_orbit_macos_app_display_name(slug: &str) -> Option<&'static str> {
     }
 }
 
-async fn resolve_orbit_macos_app(package: &str) -> ApiResult<ResolvedOrbitApp> {
+async fn resolve_orbit_macos_app(package: &str) -> ApiResult<ResolvedOrbitMacApp> {
     let pipelines = orbit_hub_core::release_pipelines::list_enabled_release_pipelines()
         .await
         .map_err(|err| ApiError::from(laravel::Error::msg(err.to_string())))?;
@@ -855,13 +855,13 @@ async fn resolve_orbit_macos_app(package: &str) -> ApiResult<ResolvedOrbitApp> {
         let display_name = pipeline
             .display_name
             .or_else(|| builtin_orbit_macos_app_display_name(&canonical).map(str::to_owned));
-        return Ok(ResolvedOrbitApp {
+        return Ok(ResolvedOrbitMacApp {
             package: canonical,
             display_name,
         });
     }
     if let Some(display_name) = builtin_orbit_macos_app_display_name(package) {
-        return Ok(ResolvedOrbitApp {
+        return Ok(ResolvedOrbitMacApp {
             package: package.to_owned(),
             display_name: Some(display_name.to_owned()),
         });
@@ -874,7 +874,7 @@ async fn resolve_orbit_macos_app(package: &str) -> ApiResult<ResolvedOrbitApp> {
     ))
 }
 
-async fn resolve_orbit_ios_app(package: &str) -> ApiResult<ResolvedOrbitApp> {
+async fn resolve_orbit_ios_app(package: &str) -> ApiResult<ResolvedOrbitMacApp> {
     let pipelines = orbit_hub_core::release_pipelines::list_enabled_release_pipelines()
         .await
         .map_err(|err| ApiError::from(laravel::Error::msg(err.to_string())))?;
@@ -893,7 +893,7 @@ async fn resolve_orbit_ios_app(package: &str) -> ApiResult<ResolvedOrbitApp> {
             continue;
         }
         let canonical = pipeline.effective_package().to_owned();
-        return Ok(ResolvedOrbitApp {
+        return Ok(ResolvedOrbitMacApp {
             package: canonical,
             display_name: pipeline.display_name,
         });
@@ -910,7 +910,7 @@ async fn install_orbit_app(
     state: &AppState,
     node: &db::Node,
     b: &InstallBody,
-    platform: OrbitAppPlatform,
+    platform: CommitPlatform,
 ) -> ApiResult<Response> {
     let label = platform.label();
     if b.desired_version.is_some() {
@@ -940,8 +940,8 @@ async fn install_orbit_app(
         ));
     }
     let resolved = match platform {
-        OrbitAppPlatform::Macos => resolve_orbit_macos_app(&b.package).await?,
-        OrbitAppPlatform::Ios => resolve_orbit_ios_app(&b.package).await?,
+        CommitPlatform::Macos => resolve_orbit_macos_app(&b.package).await?,
+        CommitPlatform::Ios => resolve_orbit_ios_app(&b.package).await?,
     };
     let now = Utc::now();
     let (status_code, tool, force_ios_retry) = super::transaction(async || {
@@ -984,8 +984,8 @@ async fn install_orbit_app(
     })
     .await?;
     let force_tool_id = match platform {
-        OrbitAppPlatform::Macos => Some(tool.id),
-        OrbitAppPlatform::Ios => force_ios_retry.then_some(tool.id),
+        CommitPlatform::Macos => Some(tool.id),
+        CommitPlatform::Ios => force_ios_retry.then_some(tool.id),
     };
     platform.wake(state, force_tool_id);
     Ok((status_code, data(view(&tool))).into_response())
@@ -996,7 +996,7 @@ async fn update_orbit_app(
     raw: &str,
     tool: &Tool,
     b: &UpdateBody,
-    platform: OrbitAppPlatform,
+    platform: CommitPlatform,
 ) -> ApiResult<Response> {
     let label = platform.label();
     if b.desired_version.as_ref().is_some_and(Option::is_some) {
@@ -1127,13 +1127,13 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
             return Err(invalid("tool.package_invalid", "package"));
         }
         check_enabled(&manager, &b.package, b.enabled)?;
-        return install_orbit_app(&state, &node, &b, OrbitAppPlatform::Ios).await;
+        return install_orbit_app(&state, &node, &b, CommitPlatform::Ios).await;
     }
     check_new(&node, &manager, &b.package)?;
     check_enabled(&manager, &b.package, b.enabled)?;
     if manager == tdb::ORBIT_MANAGER && b.package != tdb::AGENT_PACKAGE && node.platform == "macos"
     {
-        return install_orbit_app(&state, &node, &b, OrbitAppPlatform::Macos).await;
+        return install_orbit_app(&state, &node, &b, CommitPlatform::Macos).await;
     }
     check_pin(
         &manager,
@@ -1327,11 +1327,11 @@ async fn update(
     check_enabled(&tool.manager, &tool.package, b.enabled)?;
     let node = require_node(&tool.node).await?;
     if tool.is_orbit_app() && is_ios_platform(&node.platform) {
-        return update_orbit_app(&state, &raw, &tool, &b, OrbitAppPlatform::Ios).await;
+        return update_orbit_app(&state, &raw, &tool, &b, CommitPlatform::Ios).await;
     }
     check_manager(&node, &tool.manager)?;
     if tool.is_orbit_app() && node.platform == "macos" {
-        return update_orbit_app(&state, &raw, &tool, &b, OrbitAppPlatform::Macos).await;
+        return update_orbit_app(&state, &raw, &tool, &b, CommitPlatform::Macos).await;
     }
     Ok(accepted(start_update(&state, &node, &raw, b).await?))
 }

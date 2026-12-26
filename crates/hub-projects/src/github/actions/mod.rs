@@ -4,7 +4,7 @@
 //!
 //! A source is one repository of one installation, both by ID, so a rename changes nothing. Every read uses an
 //! installation token minted for that one repository ID with only `actions: read` (GitHub adds `metadata: read`),
-//! kept in the Gateway's read cache and never logged or returned. Each read ends in one [`ReadError`] or a complete
+//! kept in the Hub's read cache and never logged or returned. Each read ends in one [`ReadError`] or a complete
 //! answer: a page set that runs out early, changes while it is read or passes the page bound is
 //! [`ReadError::Incomplete`], never a shorter full answer.
 
@@ -81,7 +81,7 @@ pub enum Incomplete {
 /// What GitHub refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denial {
-    /// The Gateway has no GitHub App, or its stored key cannot sign.
+    /// The Hub has no GitHub App, or its stored key cannot sign.
     NoApp,
     /// `401`: the App JWT or the token was not accepted.
     Unauthenticated,

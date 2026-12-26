@@ -1,14 +1,14 @@
-//! MCP elicitations as approval prompts (`CodexMcpElicitation.ts` in T3's `apps/server`).
+//! MCP elicitations as approval prompts (`CodexMcpElicitation.ts` in upstream's `apps/server`).
 //!
 //! Codex asks the client through `mcpServer/elicitation/request` when an MCP server needs the
-//! user, for example to let an app use a connector. T3 shows a form elicitation as an approval
+//! user, for example to let an app use a connector. Upstream shows a form elicitation as an approval
 //! with the app's name and the persistence choices the server offers, and answers with the
 //! form's matching option. A URL elicitation, or a form whose required fields an approval
 //! cannot fill, is declined. The functions here read the request params as Codex sends them.
 
 use serde_json::{Map, Value, json};
 
-/// T3's `describeMcpElicitation`: the app name and the approval options to show.
+/// Upstream's `describeMcpElicitation`: the app name and the approval options to show.
 pub fn describe(params: &Value) -> (String, Vec<Value>) {
     let meta = metadata(&params["_meta"]);
     let field = |value: &Value| value.as_str().map(str::to_owned);
@@ -93,12 +93,12 @@ pub fn describe(params: &Value) -> (String, Vec<Value>) {
     (app_name, options)
 }
 
-/// T3's `toMcpElicitationResponse`: the reply for an approval decision.
+/// Upstream's `toMcpElicitationResponse`: the reply for an approval decision.
 pub fn response(params: &Value, decision: &str) -> Value {
     if decision == "decline" || decision == "cancel" {
         return json!({ "action": decision });
     }
-    // T3 cannot answer these itself. `decline` reads as the user's refusal, and Codex's browser
+    // Upstream cannot answer these itself. `decline` reads as the user's refusal, and Codex's browser
     // plugin saves it as a thread-wide site denial; `cancel` leaves no saved decision.
     if params["mode"] == "url" {
         return json!({"action": "cancel"});
@@ -261,7 +261,7 @@ fn nullable_strings(value: Option<&Value>) -> bool {
         .is_none_or(|v| v.is_null() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
 }
 
-/// `_meta` when it has T3's metadata shape; a field of another type makes T3 ignore all of it.
+/// `_meta` when it has upstream's metadata shape; a field of another type makes upstream ignore all of it.
 fn metadata(meta: &Value) -> Option<&Value> {
     let object = meta.as_object()?;
     let strings = [
@@ -294,7 +294,7 @@ fn metadata(meta: &Value) -> Option<&Value> {
     .then_some(meta)
 }
 
-/// The requested form when it has T3's form shape and the mode is not `url`.
+/// The requested form when it has upstream's form shape and the mode is not `url`.
 fn form(params: &Value) -> Option<&Value> {
     if params["mode"] == "url" {
         return None;
@@ -329,7 +329,7 @@ fn form(params: &Value) -> Option<&Value> {
 
 #[cfg(test)]
 mod tests {
-    //! T3's `CodexMcpElicitation.test.ts`, case for case.
+    //! Upstream's `CodexMcpElicitation.test.ts`, case for case.
     use super::*;
 
     fn request() -> Value {

@@ -1,6 +1,6 @@
 //! The private route of each clone's Conn Server: the Mac counterpart of the Linux Instance's `conn` proxy device.
 //!
-//! The Gateway advertises an Instance's Conn Server at `conn.listen:conn.port`, the node's private Orbit address and the
+//! The Hub advertises an Instance's Conn Server at `conn.listen:conn.port`, the node's private Orbit address and the
 //! port it reserved. On a Mac, VMPal's forward binds that port on loopback only (`127.0.0.1` and `::1`) and carries it to
 //! the guest's 3773; the agent's own relay and turns use that forward. A [`Routes`] entry listens on the private address
 //! at the same port and copies every connection's bytes to the forward and back, as the Incus proxy device does on
@@ -2753,7 +2753,7 @@ mod tests {
                 "env-rc-8",
                 &[TOKEN],
             );
-            // The Instance's Conn route (Factory's route) is open on the same address beside it.
+            // The Instance's Conn route (Conn Server's route) is open on the same address beside it.
             let (_conn7, conn7_at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
 
             let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN)?;

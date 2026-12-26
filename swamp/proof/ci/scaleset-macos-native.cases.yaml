@@ -200,7 +200,7 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: refuses-without-gateway-grant
+  - id: refuses-without-hub-grant
     batch: no-grant
     exclusive: true
     covers:

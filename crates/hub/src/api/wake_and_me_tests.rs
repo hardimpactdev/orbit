@@ -1,4 +1,4 @@
-//! `instance:wake` and `conn:me` through the Gateway's real router, over HTTP and over MCP, read with the shared
+//! `instance:wake` and `conn:me` through the Hub's real router, over HTTP and over MCP, read with the shared
 //! decoders in `orbit-hub-shared-operations` and compared with the published document and frozen data.
 //!
 //! Both operations keep their pre-definition behavior: who may call them, every answer and code, the optional
@@ -16,7 +16,7 @@ use orbit_hub_shared_operations::{
 use serde_json::{Value, json};
 
 use super::idempotency::{ENDPOINTS, normalize};
-use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count, settle, state};
+use super::tests::{HubRequests, SERVING_NODE, instance_on, operation_count, settle, state};
 use crate::db::{self, activities, instances as idb};
 
 const PHONE: &str = "phone";
@@ -60,7 +60,7 @@ fn frozen_me_tool() -> Value {
     })
 }
 
-/// The keys of a `202` wake answer's Operation before the definition, in the order the Gateway wrote them: the full
+/// The keys of a `202` wake answer's Operation before the definition, in the order the Hub wrote them: the full
 /// public input and no `progress`.
 const FROZEN_ACCEPTED_KEYS: &[&str] = &[
     "id",
@@ -117,7 +117,7 @@ async fn http(
 }
 
 /// One MCP `tools/call`: a tool result (whether it is an error, and the API text it carries), or the `/mcp`
-/// endpoint's own refusal before any tool runs. `/mcp` admits only callers with Gateway authority.
+/// endpoint's own refusal before any tool runs. `/mcp` admits only callers with Hub authority.
 #[derive(Debug)]
 enum Mcp {
     Result(bool, Value),
@@ -213,7 +213,7 @@ fn same_refusal(http: &Http, mcp: &(bool, Value)) {
     );
 }
 
-/// `/mcp` refuses a caller without Gateway authority itself, with the HTTP refusal's status and code, before any tool
+/// `/mcp` refuses a caller without Hub authority itself, with the HTTP refusal's status and code, before any tool
 /// (and so any inner admission) runs.
 fn refused_at_mcp(http: &Http, mcp: &Mcp) {
     let Mcp::Refused(status, body) = mcp else {
@@ -246,7 +246,7 @@ fn accepted_wake(answer: &Http, instance: i64) -> instance_wake::Answer {
     op
 }
 
-/// An active development Instance on node `dev`, and the peers: `phone` with Gateway authority (a grant to the
+/// An active development Instance on node `dev`, and the peers: `phone` with Hub authority (a grant to the
 /// serving node, which MCP needs), `tablet` with a grant to `dev` only, `laptop` with a grant to another node only.
 async fn wake_fixture() -> i64 {
     db::insert_node("dev", "10.0.0.9", &["app-dev".into()], Utc::now())
@@ -276,7 +276,7 @@ async fn settle_all(app: &Application) {
     }
 }
 
-/// The definitions name the routes the Gateway registered before: same method, path and tool, `conn:me` behind the
+/// The definitions name the routes the Hub registered before: same method, path and tool, `conn:me` behind the
 /// `conn` switch, and the wake still an Operation start the idempotency middleware covers, beside instance:sleep.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn wake_and_me_registrations_keep_their_routes_tools_and_switch(_app: Application) {
@@ -416,7 +416,7 @@ async fn instance_wake_answers_and_replays_alike_over_http_and_mcp(app: Applicat
     );
     assert_eq!(operation_count().await, 1);
 
-    // A grant to the Instance's node does not reach /mcp, which needs Gateway authority.
+    // A grant to the Instance's node does not reach /mcp, which needs Hub authority.
     refused_at_mcp(
         &Http {
             status: StatusCode::FORBIDDEN,
@@ -579,8 +579,8 @@ async fn instance_wake_answers_and_replays_alike_over_http_and_mcp(app: Applicat
 }
 
 /// Who may wake: an unknown address, a peer without a grant to the Instance's node, and (for an Instance that does not
-/// exist) a peer without Gateway authority are refused before anything starts. Over MCP such a peer is refused with
-/// the same status and code by `/mcp` itself, which needs Gateway authority. A caller with Gateway authority reads the
+/// exist) a peer without Hub authority are refused before anything starts. Over MCP such a peer is refused with
+/// the same status and code by `/mcp` itself, which needs Hub authority. A caller with Hub authority reads the
 /// 404 over both.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn instance_wake_refuses_the_same_callers_over_http_and_mcp(app: Application) {
@@ -819,7 +819,7 @@ async fn conn_me_answers_and_refuses_alike_over_http_and_mcp(app: Application) {
         &mcp_call(&app, LAPTOP_IP, &[], "conn-me", json!({})).await,
     );
 
-    // Any one grant admits a device to its own conn:me over HTTP; /mcp still needs Gateway authority.
+    // Any one grant admits a device to its own conn:me over HTTP; /mcp still needs Hub authority.
     let tablet = http(&app, Method::GET, "/api/v1/conn/me", TABLET_IP, &[]).await;
     assert_eq!(tablet.status, StatusCode::OK, "{}", tablet.json);
     assert_eq!(

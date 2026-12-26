@@ -146,7 +146,7 @@ impl Preview {
                 ));
             }
             let start = tab.cast.is_none();
-            // T3 captures once per viewer; sharing keeps Chromium's encoders bounded per tab.
+            // Upstream captures once per viewer; sharing keeps Chromium's encoders bounded per tab.
             if start {
                 tab.cast = Some(crate::screencast::Screencast::start(
                     tab.browser.clone(),

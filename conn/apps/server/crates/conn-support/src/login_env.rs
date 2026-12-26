@@ -1,7 +1,7 @@
 //! The login shell's `PATH` for child processes, without changing the server's own
 //! environment.
 //!
-//! The T3 server reads `PATH`, `__MISE_DIFF` and `JAVA_HOME` from the user's login shell at
+//! The upstream server reads `PATH`, `__MISE_DIFF` and `JAVA_HOME` from the user's login shell at
 //! start (`fixPath`) and again before each source control discovery (`refreshPathFromLoginShell`,
 //! at most every 10 s), and writes them into `process.env`, so every later child sees them.
 //! Rust makes `std::env::set_var` unsafe once threads exist, and this workspace forbids
@@ -312,7 +312,7 @@ pub fn refresh(shell: &str, timeout: Duration) -> bool {
 pub const SLOW_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// `fixPath`'s POSIX part, at start: `$SHELL`, then the platform's shell, until one prints a
-/// `PATH`; after the first timeout, one more try with [`SLOW_TIMEOUT`]. Unlike T3 it does not
+/// `PATH`; after the first timeout, one more try with [`SLOW_TIMEOUT`]. Unlike upstream it does not
 /// read the account's shell from the user database nor ask `launchctl` on macOS. Blocking.
 pub fn hydrate() -> bool {
     hydrate_from(std::env::var_os("SHELL").as_deref())
@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_the_capture_command_t3_builds() {
+    fn builds_the_capture_command_upstream_builds() {
         assert_eq!(
             capture_command("/bin/zsh").as_deref(),
             Some(

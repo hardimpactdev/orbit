@@ -2,7 +2,7 @@ use super::*;
 use crate::db::broker::BrokerSettings;
 use base64::Engine as _;
 
-const GATEWAY_NODE: &str = "hub";
+const HUB_NODE: &str = "hub";
 const NATS_NODE: &str = "broker-1";
 
 fn keys() -> Keys {
@@ -33,12 +33,12 @@ fn hub_env() -> EffectiveBroker {
 
 fn fleet(nats: &[&str]) -> Fleet {
     let mut seal_keys = BTreeMap::new();
-    for node in nats.iter().chain([&GATEWAY_NODE]) {
+    for node in nats.iter().chain([&HUB_NODE]) {
         seal_keys.insert((*node).to_owned(), format!("seal-{node}"));
     }
     Fleet {
         nats: nats.iter().map(|n| (*n).to_owned()).collect(),
-        gateway: vec![GATEWAY_NODE.into()],
+        hub: vec![HUB_NODE.into()],
         seal_keys,
     }
 }
@@ -177,13 +177,10 @@ fn owner_refuses_a_missing_foreign_or_duplicate_holder_and_a_wrong_owner() {
 }
 
 #[test]
-fn legacy_colocated_adoption_targets_the_gateway_node_only_when_no_node_holds_nats() {
+fn legacy_colocated_adoption_targets_the_hub_node_only_when_no_node_holds_nats() {
     let (check, target) = check_owner(&hub_env(), &fleet(&[]), &Target::LegacyColocated);
     assert_eq!(check.status, Status::Passed, "{check:?}");
-    assert_eq!(
-        target,
-        Some((GATEWAY_NODE.into(), format!("seal-{GATEWAY_NODE}")))
-    );
+    assert_eq!(target, Some((HUB_NODE.into(), format!("seal-{HUB_NODE}"))));
 
     let (check, target) = check_owner(&hub_env(), &fleet(&[NATS_NODE]), &Target::LegacyColocated);
     assert_eq!(codes(&check), vec!["owner.nats_holder_present"]);
@@ -193,7 +190,7 @@ fn legacy_colocated_adoption_targets_the_gateway_node_only_when_no_node_holds_na
     assert_eq!(codes(&check), vec!["owner.mismatch"]);
 
     let mut two = fleet(&[]);
-    two.gateway.push("hub-2".into());
+    two.hub.push("hub-2".into());
     let (check, target) = check_owner(&hub_env(), &two, &Target::LegacyColocated);
     assert_eq!(codes(&check), vec!["owner.no_single_hub"]);
     assert_eq!(target, None);
@@ -226,7 +223,7 @@ fn read_fleet_reads_holders_and_leaves_the_database_untouched() {
     let fleet = read_fleet(&path).unwrap();
     // Every `nats` row counts, a failed one on a node that never checked in too: the singleton index keeps one.
     assert_eq!(fleet.nats, vec!["broker-1".to_owned(), "ghost".to_owned()]);
-    assert_eq!(fleet.gateway, vec!["hub".to_owned()]);
+    assert_eq!(fleet.hub, vec!["hub".to_owned()]);
     assert_eq!(
         fleet.seal_keys.get("broker-1").map(String::as_str),
         Some("seal-b")
@@ -454,13 +451,13 @@ fn jetstream_needs_the_role_store_and_persistent_streams() {
 #[test]
 fn a_failed_check_skips_the_rest_and_the_report_never_prints_secrets() {
     let seed = "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_owned();
-    let gateway_seed = keys().connect_seed();
+    let hub_seed = keys().connect_seed();
     let check = Check::new(
         "owner",
         vec![fail(
             "owner.unreadable",
             format!(
-                "leaked {seed} and {gateway_seed} and -----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"
+                "leaked {seed} and {hub_seed} and -----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"
             ),
         )],
         BTreeMap::new(),
@@ -475,8 +472,8 @@ fn a_failed_check_skips_the_rest_and_the_report_never_prints_secrets() {
             .all(|c| c.status == Status::Skipped)
     );
 
-    let text = report.render(&[seed.clone(), gateway_seed.clone()]);
-    for secret in [seed.as_str(), gateway_seed.as_str(), "PRIVATE KEY", "AAAA"] {
+    let text = report.render(&[seed.clone(), hub_seed.clone()]);
+    for secret in [seed.as_str(), hub_seed.as_str(), "PRIVATE KEY", "AAAA"] {
         assert!(!text.contains(secret), "{secret} printed: {text}");
     }
     let parsed: Value = serde_json::from_str(&text).unwrap();
@@ -527,7 +524,7 @@ fn adoption_owner_needs_no_other_nats_holder_and_a_readable_host() {
         check_adoption_owner(&fleet(&[NATS_NODE]), &adoption(NATS_NODE, false)).passed(),
         "adopting the node's own placement again"
     );
-    assert!(check_adoption_owner(&fleet(&[]), &adoption(GATEWAY_NODE, true)).passed());
+    assert!(check_adoption_owner(&fleet(&[]), &adoption(HUB_NODE, true)).passed());
     let other = check_adoption_owner(&fleet(&["broker-2"]), &adoption(NATS_NODE, false));
     assert_eq!(codes(&other), vec!["owner.other_nats_holder"]);
     let mut unsealed = adoption(NATS_NODE, false);
@@ -586,8 +583,8 @@ fn adoption_database(dir: &tempfile::TempDir, nats: &[&str]) -> std::path::PathB
     path
 }
 
-/// The serving Hub's broker is read in this process, never through a Technician, and only after the Hub's URL
-/// admitted the Gateway: an unreachable broker fails before the host is read.
+/// The serving Hub's broker is read in this process, never through an Orbit Agent, and only after the Hub's URL
+/// admitted the Hub: an unreachable broker fails before the host is read.
 #[test]
 fn adoption_probe_reads_the_serving_hub_locally_and_stops_at_an_unreachable_broker() {
     let dir = tempfile::tempdir().unwrap();
@@ -601,14 +598,10 @@ fn adoption_probe_reads_the_serving_hub_locally_and_stops_at_an_unreachable_brok
         root_certificate: None,
     };
     let read: &LocalRead =
-        &|_: &BrokerInspect| panic!("the host is read only after the endpoint admits the Gateway");
-    let report = block_on(run_adoption(
-        &inputs,
-        &adoption(GATEWAY_NODE, true),
-        Some(read),
-    ));
+        &|_: &BrokerInspect| panic!("the host is read only after the endpoint admits the Hub");
+    let report = block_on(run_adoption(&inputs, &adoption(HUB_NODE, true), Some(read)));
     assert!(!report.passed);
-    assert_eq!(report.node.as_deref(), Some(GATEWAY_NODE));
+    assert_eq!(report.node.as_deref(), Some(HUB_NODE));
     assert!(report.checks[0].passed());
     assert_eq!(codes(&report.checks[1]), vec!["service.unreachable"]);
     assert!(
@@ -623,18 +616,14 @@ fn adoption_probe_reads_the_serving_hub_locally_and_stops_at_an_unreachable_brok
         db_path: held,
         ..inputs
     };
-    let report = block_on(run_adoption(
-        &inputs,
-        &adoption(GATEWAY_NODE, true),
-        Some(read),
-    ));
+    let report = block_on(run_adoption(&inputs, &adoption(HUB_NODE, true), Some(read)));
     assert_eq!(
         codes(&report.checks[0]),
         vec!["owner.other_nats_holder"],
         "a failed nats row elsewhere blocks adoption"
     );
 
-    let report = block_on(run_adoption(&inputs, &adoption(GATEWAY_NODE, true), None));
+    let report = block_on(run_adoption(&inputs, &adoption(HUB_NODE, true), None));
     assert!(!report.passed);
 }
 

@@ -1,7 +1,7 @@
 # The server area: `server.*` methods
 
 This map lists every `server.*` method of the contract (`crates/conn-contract/methods.json`,
-Conn `b12470dcad`): whether this server serves it, what the T3 server does, where the state
+Conn `b12470dcad`): whether this server serves it, what the upstream server does, where the state
 lives, the scope, and what the method needs from outside. Paths are in the Conn monorepo;
 `S` is `apps/server/src`, `C` is `packages/contracts/src`. The handlers are in `S/ws.ts`
 (lines 2330 to 2705); the scopes are in `S/auth/RpcAuthorization.ts` and
@@ -110,7 +110,7 @@ The small leftovers were done instead (see the end).
 ### Changes software, or needs a supervisor
 
 - **`server.updateProvider`**: not served, by decision (Nick, 2026-11-20): Orbit installs and
-  updates every provider CLI. T3's version, for reference: `S/provider/providerMaintenanceRunner.ts` (424 to 723). Finds
+  updates every provider CLI. Upstream's version, for reference: `S/provider/providerMaintenanceRunner.ts` (424 to 723). Finds
   the latest version (`registry.npmjs.org`, `downloads.claude.ai/claude-code-releases`),
   checks a compatibility manifest, then runs the install command the CLI was installed with
   (`npm i -g`, `pnpm add -g`, `bun i -g`, `yarn global add`, `volta install`, `brew upgrade`,
@@ -120,7 +120,7 @@ The small leftovers were done instead (see the end).
   checksum, runs a preflight on the database, and asks the launcher or the desktop to switch.
 - **`server.commitDesktopUpdate`**: asks the desktop over its control channel; fails without
   one.
-- **`server.restart`**: `S/serverRestart.ts`. T3 acknowledges the request, then exits so its
+- **`server.restart`**: `S/serverRestart.ts`. Upstream acknowledges the request, then exits so its
   supervisor starts it again. This server serves and advertises it only when systemd's
   `conn-server.service` owns this process and has `Restart=always` or `Restart=on-failure`.
 
@@ -129,7 +129,7 @@ The small leftovers were done instead (see the end).
 These are `provider.*` methods, outside `server.*`, but they decide the same rule: only the
 official binary or SDK touches a credential.
 
-| Provider | What the T3 server does | Stores | Official way |
+| Provider | What the upstream server does | Stores | Official way |
 | --- | --- | --- | --- |
 | Claude | No sign-in method. The user signs in with the CLI. | nothing | `claude` itself (`/login` in the CLI) |
 | Codex (standard) | No sign-in method; watches `auth.json` for changes. | nothing | `codex login`, `codex logout` |
@@ -145,7 +145,7 @@ id or `~/.claude.json`'s user id. This server sends no analytics.
 
 ## What `ServerConfig` and the capabilities advertise
 
-The T3 server builds `ServerConfig` in `S/ws.ts` (1806 to 1920) and the capabilities in
+The upstream server builds `ServerConfig` in `S/ws.ts` (1806 to 1920) and the capabilities in
 `S/environment/ServerEnvironment.ts` (226 to 306). It advertises these for this area:
 `storageCleanup`, `storageCleanupRun`, `databaseStorage`, `otlpEndpointCheck`,
 `secretSourceCheck`, `triage`, `npmReleaseLookup`, `usagePriceOverrides`, `usageModelAliases`,
@@ -166,12 +166,12 @@ that list.
 ## Decisions for Nick
 
 1. **Text generator models** (`listTextGeneratorModels`): decided by Nick on 2026-11-14, serve
-   them as the T3 server does. Served (see "Text generators" below).
+   them as the upstream server does. Served (see "Text generators" below).
 2. **Usage figures** (`getUsageSummary`). Options: read provider transcripts locally and
-   report prices `unavailable`; also fetch LiteLLM's price table as the T3 server does; or
+   report prices `unavailable`; also fetch LiteLLM's price table as the upstream server does; or
    leave it.
-3. **Sign-in and install.** The T3 server holds tokens only for managed ChatGPT (its own
-   OAuth) and Cursor (what the SDK returns). `provider.auth.*` is served as T3 serves it for
+3. **Sign-in and install.** The upstream server holds tokens only for managed ChatGPT (its own
+   OAuth) and Cursor (what the SDK returns). `provider.auth.*` is served as upstream serves it for
    Claude, Codex and Grok: a `ProviderSetupError`, and users run `codex login` and the
    `claude` CLI (status.md, "Provider sign-in"). Open: run the Cursor sign-in in the SDK
    host, where only the SDK touches the credential.
@@ -190,7 +190,7 @@ that list.
   `terminal.open` and `terminal.attach`, from the schema AST (hand-owned since upstream
   `05e3674636`). A terminal env entry with a bad key (`1FOO`) is dropped, as
   Effect's `Record` decode drops it; more than 128 entries, a key over 128 or a value over
-  8,192 UTF-16 units fail. Proof: `tools/limits-cases.json` (43 cases) through the T3
+  8,192 UTF-16 units fail. Proof: `tools/limits-cases.json` (43 cases) through the upstream
   contract's decode (checked once, when generated) and through `limits::check` (a test).
   Add a method tag to `LIMITED_METHODS` to cover it. The hand limits in `methods/files.rs`
   could move to this table. Difference left: Effect trims a `TrimmedNonEmptyString` before it
@@ -222,21 +222,21 @@ that list.
   `Provider::generate_text`. Codex runs `codex mcp list --json` before `codex exec`.
   Claude uses its CLI. Grok and Antigravity use ACP. If the provider cannot generate
   text, the first title keeps its seed and a manual regeneration reports an error.
-- **The key.** In the T3 server's secret store, `<state>/secrets/text-generator-<b64url
+- **The key.** In the upstream server's secret store, `<state>/secrets/text-generator-<b64url
   id>-<b64url "apiKey">.bin`, as every settings secret (see `docs/conn-only-areas.md`,
   "Settings secrets"). A secret provider reference cannot be read (no secret provider here)
-  and fails with T3's `SettingsSecretUnresolvedError` text. Only the request header holds the
+  and fails with upstream's `SettingsSecretUnresolvedError` text. Only the request header holds the
   key (`conn_source_control::Secret`); no `Debug`, error or log shows it.
 - **Tests.** `cargo test -p conn-text-generation` exercises the request shapes on a loopback
   stub, title retries on a paused clock and the project override.
-- **Headers.** Each request carries what Node's fetch adds for the T3 server: `accept: */*`,
+- **Headers.** Each request carries what Node's fetch adds for the upstream server: `accept: */*`,
   `accept-language: *`, `sec-fetch-mode: cors`, `user-agent: node`, `accept-encoding: gzip,
   deflate`, `connection: keep-alive` (this client still opens one connection per request).
   A gzip or deflate answer (zlib or raw) is decoded off the runtime thread; more than 8 MiB
   after decoding reads as an answer it could not read.
 - **Title context.** Assistant quotes (`[Assistant quote](conn-citation://v1/...)`) become their
   text and comment (`assistantCitationsToPlainText`, `text_generation/citations.rs`).
-- **Fallback.** None is needed here: T3 falls back to another model only when the chosen
+- **Fallback.** None is needed here: upstream falls back to another model only when the chosen
   title model is an agent provider that cannot run, and its fallbacks are agent providers.
   A chosen text generator is always used as it is, in both servers.
 - **Differences left on purpose.** No managed policy, so no allow-list refusal. The model
@@ -244,17 +244,17 @@ that list.
   chain with run ordinals, `ThreadTitleRegenerationService.forkSource`), no linked pull
   request or issue context (`ThreadTitleLinks.ts`: needs the source control link lookup of
   each host, which `conn-source-control` does not have yet).
-- **Managed policy (mapped, not built).** The T3 server reads `/etc/t3code/policy.json` on
-  Linux (`/Library/Application Support/T3Code/policy.json` on macOS; the Windows registry),
+- **Managed policy (mapped, not built).** The upstream server reads `/etc/t3code/policy.json` on
+  Linux (`/Library/Application Support/Upstream/policy.json` on macOS; the Windows registry),
   `apps/server/src/policy/` (about 2,900 lines with tests): locked settings, provider allow
   lists and limits, a runtime-mode ceiling, update rules and `limits.webhookTasks`. It applies
   in a container when the image has that file. Not built: it is not small, and whether Orbit
   images will carry one is Nick's call.
-- **Stricter than the T3 server, on purpose** (security faults T3 also has; see
-  `docs/status.md`, "Faults found in the T3 server"):
+- **Stricter than the upstream server, on purpose** (security faults upstream also has; see
+  `docs/status.md`, "Faults found in the upstream server"):
   - *The saved key and the marker.* An unsaved config whose key is the redaction marker gets
     the saved key only when the caller holds `providers:manage`; otherwise no key is sent
-    (`methods/text_generation.rs`). T3 fills it in for any `settings:write` caller, to any
+    (`methods/text_generation.rs`). Upstream fills it in for any `settings:write` caller, to any
     host. A legitimate user loses nothing: only the generator edit form sends the marker, and
     saving that form needs `providers:manage`.
   - *Link-local hosts.* A base URL whose host resolves to a link-local address
@@ -264,7 +264,7 @@ that list.
     reach …". Loopback and private ranges stay open for Ollama, LM Studio and similar. A user
     loses only a model server on a link-local address.
 
-### Other uses of text generation in the T3 server
+### Other uses of text generation in the upstream server
 
 | Use | Source | Here |
 | --- | --- | --- |
@@ -272,5 +272,5 @@ that list.
 | Commit messages | `git/GitManager.ts:2210` (`generateCommitMessage`) | not built: needs the `git.*` stacked actions (source control worker) |
 | Pull request title and body | `git/GitManager.ts:2438` (`generatePrContent`) | not built: needs pull request creation |
 | Worktree branch names | `orchestration-v2/ThreadLaunchService.ts:475` (`generateBranchName`) | not built: needs prepared runs (worktree preparation is not built) |
-| Review guides | `pullRequest/PullRequestReviewGuideService.ts` | never through a text generator: T3 requires Codex or Claude |
+| Review guides | `pullRequest/PullRequestReviewGuideService.ts` | never through a text generator: upstream requires Codex or Claude |
 | Transcript cleanup | `speech/postProcessing.ts` | not built: no speech methods |

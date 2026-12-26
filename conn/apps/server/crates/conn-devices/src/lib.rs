@@ -1,4 +1,4 @@
-//! Device hosts for the Device panel and the device tools (`apps/server/src/device` in T3):
+//! Device hosts for the Device panel and the device tools (`apps/server/src/device` in upstream):
 //! iOS Simulators and Android Emulators on this machine, or on a Mac over SSH, which is the
 //! main path for a server in a Linux container. `README.md` lists what is served and how it is
 //! proven.

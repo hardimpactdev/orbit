@@ -54,7 +54,7 @@ test -z "$(ss -Htn state established dst "$ip" dport = "$port")"`,
 }
 export const relayIsCut = (w: World, node: Node) => script(w, node, `nft list table ${table} >/dev/null 2>&1 && echo cut || echo whole`) === "cut";
 
-// ---- what the Gateway received ----
+// ---- what the Hub received ----
 export type Received = { event_id: string; type: string; thread_id?: string | null };
 export type Wanted = { id: string; type: string };
 const TYPES: Record<string, string[]> = {

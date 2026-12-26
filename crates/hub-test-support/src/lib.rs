@@ -1,4 +1,4 @@
-//! Shared Gateway test fixtures available to resource crates.
+//! Shared Hub test fixtures available to resource crates.
 
 #![cfg_attr(
     not(test),

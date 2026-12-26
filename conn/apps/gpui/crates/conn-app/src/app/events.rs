@@ -4,7 +4,7 @@ use conn_client::{ClientEvent, ConnectionStatus};
 use conn_state::thread_details::{ThreadFolder, thread_root};
 use gpui_kit::{Context, Window};
 
-use super::{ConnApp, PanelOrigin, PanelReply, thread_stream_item_kind};
+use super::{ConnMacApp, PanelOrigin, PanelReply, thread_stream_item_kind};
 
 /// The shortest gap between two batches of primary connection events on the main thread. An event
 /// that arrives after a quiet spell applies at once; a streaming flood waits out the rest of the
@@ -16,7 +16,7 @@ const PRIMARY_BATCH_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 #[cfg(test)]
 const PRIMARY_BATCH_INTERVAL: std::time::Duration = std::time::Duration::ZERO;
 
-impl ConnApp {
+impl ConnMacApp {
     /// The child thread of each subagent card of `thread` (open as `selected`), from the shell,
     /// with the catalog of the environment it runs on. A local child lives on the parent's
     /// environment; a remote child on its own.
@@ -424,7 +424,7 @@ impl ConnApp {
         .detach();
     }
 
-    /// Snapshot of the selected thread's fields that [`ConnApp`] itself renders in window chrome
+    /// Snapshot of the selected thread's fields that [`ConnMacApp`] itself renders in window chrome
     /// (sidebar badges, header status). When these are unchanged by a batch of selected-thread
     /// streaming events, only the `ChatView` entity needs to redraw — not the whole shell.
     fn selected_chrome_fingerprint(&self) -> Option<(bool, bool, bool, usize, usize)> {

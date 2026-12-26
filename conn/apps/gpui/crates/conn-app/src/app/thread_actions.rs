@@ -9,9 +9,9 @@ use gpui_kit::{Context, Window};
 use crate::header::details_card::thread_cwd;
 use crate::sidebar::thread_menu::ThreadMenuAction;
 
-use super::{ConnApp, ThreadUndoKind, settle_facts};
+use super::{ConnMacApp, ThreadUndoKind, settle_facts};
 
-impl ConnApp {
+impl ConnMacApp {
     /// Moves `thread_id` into (`settled = true`) or out of (`settled = false`) the Settled shelf.
     pub(crate) fn settle_thread(
         &mut self,
@@ -425,7 +425,7 @@ impl ConnApp {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Toggles the selected thread's settled state (`thread.settle` / `thread.unsettle`).
     pub(super) fn toggle_selected_thread_settled(&mut self, cx: &mut Context<'_, Self>) {
         let Some(thread_id) = self.layout.selected_thread_id.clone() else {

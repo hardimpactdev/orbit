@@ -5,9 +5,9 @@ use conn_state::{PanelOwner, PanelSurface, RightPanelTab, RightPanelTabs, Thread
 use conn_theme::Tokens;
 use gpui_kit::{App, Context, Entity, Window};
 
-use super::{ConnApp, PanelOrigin, PanelReply};
+use super::{ConnMacApp, PanelOrigin, PanelReply};
 
-impl ConnApp {
+impl ConnMacApp {
     pub(crate) fn open_draft_id_for_test(&self) -> Option<String> {
         self.draft.as_ref().map(|d| d.draft_id.clone())
     }

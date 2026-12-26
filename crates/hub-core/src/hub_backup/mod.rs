@@ -302,19 +302,19 @@ pub struct Manifest {
     #[serde(alias = "gateway_version")]
     pub hub_version: String,
     /// The serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`) the snapshot was taken
-    /// on, so a restore compares it with the new host instead of guessing. `None` when the Gateway
+    /// on, so a restore compares it with the new host instead of guessing. `None` when the Hub
     /// had no serving host, or in a manifest written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serving: Option<ServingIdentity>,
 }
 
-/// The serving host's node name and WireGuard address, as the Gateway records them in `nodes`.
+/// The serving host's node name and WireGuard address, as the Hub records them in `nodes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServingIdentity {
     /// `ORBIT_SERVING_NODE`.
     pub node: String,
-    /// `ORBIT_SERVING_ADDRESS`, in the form the Gateway stores in `nodes.wireguard_ip`.
+    /// `ORBIT_SERVING_ADDRESS`, in the form the Hub stores in `nodes.wireguard_ip`.
     pub address: String,
 }
 

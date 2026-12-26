@@ -1,4 +1,4 @@
-//! The Gateway's OpenAPI 3.1 document: the operations defined in `orbit-hub-shared-operations` and
+//! The Hub's OpenAPI 3.1 document: the operations defined in `orbit-hub-shared-operations` and
 //! `orbit-hub-operations` and the component schemas their wire types derive, written into
 //! `docs/openapi.json`.
 //!

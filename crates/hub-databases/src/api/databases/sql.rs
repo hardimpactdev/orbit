@@ -3,7 +3,7 @@
 //!
 //! A read (`tables`, or `query` without `write`) is a call to the agent over request/reply ([`orbit_proto::rpc`]) and
 //! answers `200 OK` with the result, with no Operation. A write starts a `database.write` Operation (`202 Accepted`) and
-//! holds the server fence while it runs. The SQL is the caller's: the Gateway only passes it to the agent, which holds
+//! holds the server fence while it runs. The SQL is the caller's: the Hub only passes it to the agent, which holds
 //! every SQL rule (`database.sql_multiple_statements`, `database.write_required`, the read allowlist, the size limits).
 //! The SQL is never stored: a write's Operation input names the database and the kind of call only, as Orbit keeps
 //! `sql` out of the recorded input.
@@ -220,7 +220,7 @@ pub(super) mod tests {
         db::{self, databases as ddb},
     };
 
-    /// The test Gateway's fake agent: tables `orders`, a schema of `orders`, query rows with a Sanctum token, and a
+    /// The test Hub's fake agent: tables `orders`, a schema of `orders`, query rows with a Sanctum token, and a
     /// refused read for SQL that names `refused`.
     fn reading_agent() -> Application {
         crate::app::testing_with(|s| set_reading_agent(s, std::time::Duration::ZERO))

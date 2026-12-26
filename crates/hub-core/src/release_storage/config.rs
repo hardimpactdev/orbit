@@ -651,11 +651,11 @@ impl PublicationRecord {
         }
     }
 
-    /// Builds a validated [`orbit_proto::station::StationIdentity`] from this publication row, or
+    /// Builds a validated [`orbit_proto::conn_server::ConnServerIdentity`] from this publication row, or
     /// `None` if any field is invalid.
     #[must_use]
-    pub fn station_identity(&self) -> Option<orbit_proto::station::StationIdentity> {
-        let identity = orbit_proto::station::StationIdentity {
+    pub fn conn_server_identity(&self) -> Option<orbit_proto::conn_server::ConnServerIdentity> {
+        let identity = orbit_proto::conn_server::ConnServerIdentity {
             commit: self.revision.clone(),
             sha256: self.archive_sha256.clone(),
             bytes: self.archive_bytes,

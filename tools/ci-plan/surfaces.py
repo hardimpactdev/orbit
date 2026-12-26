@@ -103,11 +103,11 @@ TRUSTED_PROSE = ("monorepo/README.md",)
 # Schema inputs: Orbit's API document, the shared fixtures both products decode, and the checker
 # that proves them from served bytes to generated client (contracts/check-hub-api.sh).
 SCHEMAS = ("docs/openapi.json",)
-# With the gate scripts (contracts/check-hub-{api,negative,lib}.sh) and the Gateway inventory,
+# With the gate scripts (contracts/check-hub-{api,negative,lib}.sh) and the Hub inventory,
 # whose join of the real router's catalogue and negative proofs l and m run in the API job.
-GATEWAY_INVENTORY_TOOLS = ("contracts/hub_inventory.py", "contracts/test_hub_inventory.py",
+HUB_INVENTORY_TOOLS = ("contracts/hub_inventory.py", "contracts/test_hub_inventory.py",
                            "contracts/hub-inventory/**")
-GATEWAY_API_INPUTS = ("contracts/*.json", "contracts/check-hub-*.sh", *GATEWAY_INVENTORY_TOOLS)
+HUB_API_INPUTS = ("contracts/*.json", "contracts/check-hub-*.sh", *HUB_INVENTORY_TOOLS)
 # The Orbit test that exports the real router's catalogue for that join (ORBIT_ROUTE_EXPORT).
 CATALOGUE_EXPORT = "crates/hub/src/api/tests/route_inventory_tests.rs"
 # contracts/ is its own Cargo workspace of wire crates (consumed by path from Conn's workspaces),
@@ -122,12 +122,12 @@ TYPESCRIPT = "contracts/typescript/"
 # package's test or release input (plan.py), so a contract crate's provenance releases nothing.
 # The naming audit's list and handoff are the same: the always-on lint job reads the list on every change.
 CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/hub-inventory/*.md",
-                   "contracts/naming-audit-debt.json", "contracts/naming-handoff.md")
+                   "contracts/naming-exceptions.json", "contracts/naming-handoff.md")
 # The crates the document's derived slots come from: the definitions (hub-shared-operations, which Conn
 # shares, and hub-operations, which only Orbit uses) and the offline exporter (hub-openapi) that
 # writes them into docs/openapi.json. A change to either
 # can change what the document must hold, so it runs every check of the document's consumers, not
-# only their Cargo users: the Gateway API contract (step 0 exports twice and compares, then the
+# only their Cargo users: the Hub API contract (step 0 exports twice and compares, then the
 # served bytes and their digest header, Orbit's fixture answers and conn-hub-api regenerated, and the
 # exporter's check-shape.sh) and the TypeScript bridge's check. The exporter is in no product's
 # Cargo graph, so it builds and releases nothing else.
@@ -144,8 +144,8 @@ TYPESCRIPT_INPUTS = ("docs/openapi.json", "contracts/conn-session.json")
 # src/ is in the same diff. The document alone selects conn-hub-api's own contract checks
 # (`conn-checks / api`) without fanning out to GPUI, iOS, or Conn Server. Any change to `src/`,
 # `operations.txt`, `Cargo.toml`, etc. still seeds dependents.
-GATEWAY_API = "conn/apps/server/crates/conn-hub-api"
-GATEWAY_API_DOCUMENT = "docs/openapi.json"
+HUB_API = "conn/apps/server/crates/conn-hub-api"
+HUB_API_DOCUMENT = "docs/openapi.json"
 # Swift-only and Python-script-only paths under conn/apps/ios/ that never require rebuilding
 # conn-ffi Rust bindings or the iOS XCFramework (swiftc typechecks against ConnCore/Generated).
 IOS_SWIFT_ONLY_PREFIXES = (
@@ -155,12 +155,12 @@ IOS_SWIFT_ONLY_PREFIXES = (
 )
 IOS_SCRIPT_ONLY_FILES = (
     "conn/apps/ios/scripts/check_project.py",
-    "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs",
+    "conn/apps/ios/scripts/thread-inventory-hub.test.mjs",
 )
 
-# The static Gateway inventory: cheap Python, no build, so it runs on every change that can move a
-# documented operation, a registered route or a Gateway call (tooling's "Gateway inventory" step).
-# - contracts/hub-inventory/callers.py scans `roots` in its callers.json for Gateway calls (Rust,
+# The static Hub inventory: cheap Python, no build, so it runs on every change that can move a
+# documented operation, a registered route or a Hub call (tooling's "Hub inventory" step).
+# - contracts/hub-inventory/callers.py scans `roots` in its callers.json for Hub calls (Rust,
 #   Swift, TypeScript, scripts, panel manifests), every Conn Rust file for a classified non-call's
 #   symbol, and the files its rows name;
 # - contracts/hub_inventory.py joins docs/openapi.json, the registering `crates/*/src` calls, the
@@ -176,7 +176,7 @@ INVENTORY_INPUTS = (
     "contracts/hub-operations/src/**", "contracts/*.json", "contracts/hub-shared-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
     "conn/apps/server/crates/conn-hub-api/operations.txt",
     "conn/apps/server/crates/conn-hub-api/tests/release-2214.txt",
-    "contracts/check-hub-*.sh", *GATEWAY_INVENTORY_TOOLS,
+    "contracts/check-hub-*.sh", *HUB_INVENTORY_TOOLS,
 )
 # The files the caller scan opens below its roots (callers.py SUFFIXES and SKIP_DIRS; monorepo/test_check.py
 # keeps them equal): code and scripts, extensionless scripts, and panel manifests, never prose or assets.
@@ -193,13 +193,13 @@ GATE_CRATES = ("crates/hub", "crates/hub-core", "contracts/hub-shared-operations
 # check compares with this list. Committed, so a change that renames or removes a name in one of them
 # selects that check by its path alone.
 GATE_TEST_FILES = (
-    "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs",
+    "conn/apps/ios/scripts/thread-inventory-hub.test.mjs",
     "conn/apps/server/crates/conn-hub-api/src/held_session.rs",
     "conn/apps/server/crates/conn-hub-api/tests/contract.rs",
     "conn/apps/server/crates/conn-hub-api/tests/held_session.rs",
     "conn/apps/server/crates/conn-hub-api/tests/pin.rs",
     "conn/crates/conn-orbit/src/fleet.rs",
-    "conn/crates/conn-orbit/src/gateway.rs",
+    "conn/crates/conn-orbit/src/hub.rs",
     "conn/crates/conn-orbit/src/held_session/tests.rs",
     "conn/crates/conn-orbit/src/profile.rs",
     "conn/crates/conn-orbit/src/realtime.rs",
@@ -210,7 +210,7 @@ GATE_TEST_FILES = (
     "crates/hub-core/src/realtime/replay.rs",
     "crates/hub/src/api/conn_client_tests.rs",
     "crates/hub/src/api/conn_profiles_tests.rs",
-    "crates/hub/src/api/gateway.rs",
+    "crates/hub/src/api/hub.rs",
     "crates/hub/src/api/realtime.rs",
     "crates/hub/src/api/tests/route_inventory_tests.rs",
     "crates/hub/src/api/wake_and_me_tests.rs",
@@ -219,12 +219,12 @@ GATE_TEST_FILES = (
 # j, k, n and o) build and run in copies, and the tests they run: the conn-me and profile client
 # (profile.rs, j), the fleet client and its wake (fleet.rs, k), the held-session machine with no legacy
 # fallback and its tests (held_session.rs and held_session/, n and o), the realtime grant read the
-# proofs also run (realtime.rs) and the transport all of them read through (gateway.rs). A change to
+# proofs also run (realtime.rs) and the transport all of them read through (hub.rs). A change to
 # one, even one that only adds a fallback and renames nothing, runs those proofs (the API job), not
 # only the name check. The rest of conn-orbit selects its own checks alone. monorepo/test_check.py
 # checks this list against the script's tests and conn-orbit's real module files.
 NEGATIVE_PROOF_READERS = tuple(f"conn/crates/conn-orbit/src/{name}" for name in (
-    "fleet.rs", "gateway.rs", "held_session.rs", "held_session/", "profile.rs", "realtime.rs"))
+    "fleet.rs", "held_session.rs", "held_session/", "hub.rs", "profile.rs", "realtime.rs"))
 
 
 def negative_proof_reader(path: str) -> bool:
@@ -245,7 +245,7 @@ def caller_roots(root: Path) -> tuple[str, ...]:
     return _CALLER_ROOTS[key]
 
 
-def gateway_inventory_input(path: str, root: Path) -> bool:
+def hub_inventory_input(path: str, root: Path) -> bool:
     """Whether the static inventory, the caller scan or the gate name check reads `path` (or would,
     for a new file there). Inventory prose is read by none of them."""
     if any(match(path, pattern) for pattern in CONTRACTS_INERT):
@@ -687,7 +687,7 @@ class Selection:
     server: bool = False  # tools/check.sh groups lint, test and flows
     server_packages: set[str] = field(default_factory=set)  # conn/apps/server members; "" = whole workspace
     server_release: bool = False  # the production musl build
-    gateway_api: bool = False  # contracts/check-hub-api.sh: served document to generated client
+    hub_api: bool = False  # contracts/check-hub-api.sh: served document to generated client
     contracts: bool = False  # contracts/ workspace fmt/clippy/test and the Cargo boundary check
     typescript: bool = False  # contracts/typescript/check.sh, in the panels lane (Node and Bun)
     decode_check: bool = False  # standalone; the server checks already run it
@@ -698,8 +698,8 @@ class Selection:
     ios: bool = False  # bindings on Linux, core and DesignKit-free Swift on hosted/self-hosted macOS
     ios_rust: bool = False  # rebuild conn-ffi Rust bindings & XCFramework (false for Swift-only edits)
     tooling: bool = False  # ci-plan and monorepo tests, verify-import, actionlint
-    # The static Gateway inventory, caller scan and gate test names (Python, no build), in tooling.
-    gateway_inventory: bool = False
+    # The static Hub inventory, caller scan and gate test names (Python, no build), in tooling.
+    hub_inventory: bool = False
     release_tools: bool = False  # Conn Server's release-tool Node suite (in tooling unless the server checks run)
     macos_ipc: bool = False  # Orbit's macOS app: OrbitCore IPC tests and the onboarding state
     remote_control: bool = False
@@ -721,12 +721,12 @@ class Selection:
         return {
             "conn_core": bool(self.core),
             "conn_core_packages": core,
-            "conn_gpui_macos": self.gpui,
-            "conn_gpui_scripts": self.gpui_scripts or self.gpui,
+            "conn_mac_macos": self.gpui,
+            "conn_mac_scripts": self.gpui_scripts or self.gpui,
             "conn_server": self.server,
             "conn_server_packages": server_pkgs,
             "conn_server_release": self.server_release,
-            "conn_hub_api": self.gateway_api,
+            "conn_hub_api": self.hub_api,
             "conn_contracts": self.contracts,
             "conn_typescript": self.typescript,
             "conn_decode_check": self.decode_check,
@@ -740,7 +740,7 @@ class Selection:
             "static_php": self.static_php,
             "provider_proofs": self.provider_proofs,
             "proofs_offline": self.proofs_offline,
-            "gateway_inventory": self.gateway_inventory,
+            "hub_inventory": self.hub_inventory,
             # The tooling job's own checks (actionlint, the ci-plan and monorepo tests, verify-import),
             # which run whenever the job did before the inventory step joined it.
             "tooling_checks": self.tooling_checks(),
@@ -751,7 +751,7 @@ class Selection:
 
     def jobs(self) -> set[str]:
         jobs = set()
-        if self.tooling_checks() or self.gateway_inventory or self.provider_proofs:
+        if self.tooling_checks() or self.hub_inventory or self.provider_proofs:
             jobs.add("tooling")
         if self.macos_ipc:
             jobs.add("macos-ipc")
@@ -765,7 +765,7 @@ class Selection:
             jobs.add("conn-server-checks")
         if self.server_release:
             jobs.add("conn-server-ci")
-        if (self.gateway_api or self.contracts or self.typescript or self.decode_check or self.panels
+        if (self.hub_api or self.contracts or self.typescript or self.decode_check or self.panels
                 or self.panel_starter or self.overlay or self.conn_docs):
             jobs.add("conn-checks")
         if self.ios:
@@ -783,9 +783,9 @@ def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
     """Every check: the reference that a selection is compared with."""
     return Selection(
         orbit_paths=set(), core={""}, gpui=True, gpui_scripts=True, server=True, server_packages={""},
-        server_release=True, gateway_api=True, contracts=True, typescript=True, decode_check=False,
+        server_release=True, hub_api=True, contracts=True, typescript=True, decode_check=False,
         panels=set(panel_folders(root)), panel_starter=True, overlay=True, conn_docs=True,
-        ios=True, ios_rust=True, tooling=True, macos_ipc=True, remote_control=True, static_php=True, gateway_inventory=True,
+        ios=True, ios_rust=True, tooling=True, macos_ipc=True, remote_control=True, static_php=True, hub_inventory=True,
         provider_proofs=True, proofs_offline=True,
         screen_helper=True, full=[reason], clean=clean,
     )
@@ -815,10 +815,10 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
     surfaced: list[str] = []  # paths that matched a rule which must select a check
 
     for path in sorted(paths):
-        if gateway_inventory_input(path, root):
+        if hub_inventory_input(path, root):
             # Read by the static inventory, the caller scan or the gate name check: those run too,
             # whatever else the path selects (no other rule sees a renamed test or a new call).
-            result.gateway_inventory = True
+            result.hub_inventory = True
         if path in SCOPED_WORKFLOWS:
             scope = SCOPED_WORKFLOWS[path]
             result.tooling = True
@@ -834,7 +834,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
                 result.gpui = True
                 result.gpui_scripts = True
             elif scope == "conn-checks":
-                result.gateway_api = result.contracts = result.typescript = result.decode_check = True
+                result.hub_api = result.contracts = result.typescript = result.decode_check = True
                 result.panel_starter = result.overlay = result.conn_docs = True
                 result.panels.update(panel_folders(root))
             elif scope == "conn-ios":
@@ -887,20 +887,20 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
                 result.screen_helper = True
             api_input = not inert and (
                 any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS)
-                or any(match(path, pattern) for pattern in GATEWAY_API_INPUTS))
+                or any(match(path, pattern) for pattern in HUB_API_INPUTS))
             if path == CATALOGUE_EXPORT:
                 # The router's catalogue export: the API job joins what it writes.
                 api_input = True
                 surfaced.append(path)
             if api_input:
-                result.gateway_api = True
-                if path == GATEWAY_API_DOCUMENT:
+                result.hub_api = True
+                if path == HUB_API_DOCUMENT:
                     # A document-only edit checks conn-hub-api's own generation & contract tests
                     # without fanning out to GPUI/iOS/Server unless generated src/ also changes.
-                    own.add(GATEWAY_API)
+                    own.add(HUB_API)
                     surfaced.append(path)
             if path.startswith(DOCUMENT_SOURCES) and not inert:
-                result.contracts = result.gateway_api = result.typescript = True
+                result.contracts = result.hub_api = result.typescript = True
                 surfaced.append(path)
             if path in TYPESCRIPT_INPUTS or path.startswith(TYPESCRIPT):
                 # No Cargo package: its own check only, never the contracts workspace's.
@@ -987,11 +987,11 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path.startswith("conn/apps/server/fixtures/sessions/"):
             result.decode_check = True
             hit = True
-        if path.startswith(GATEWAY_API + "/"):
-            result.gateway_api = True
+        if path.startswith(HUB_API + "/"):
+            result.hub_api = True
         if negative_proof_reader(path):
             # conn-orbit's readers that the negative proofs build and run: their own check runs too.
-            result.gateway_api = True
+            result.hub_api = True
             surfaced.append(path)
         if path in SERVER_RELEASE_WORKFLOWS:
             hit = True
@@ -1078,7 +1078,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if srv_own:
             result.server = True
             result.server_packages |= srv_own
-        result.gateway_api |= bool(own & set(g.members["conn-hub-api"]))
+        result.hub_api |= bool(own & set(g.members["conn-hub-api"]))
         result.decode_check |= bool(own & set(g.members["conn-decode-check"]))
     if seeds or whole:
         g = graph()
@@ -1102,7 +1102,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             if srv_affected:
                 result.server = True
                 result.server_packages |= srv_affected
-        result.gateway_api |= bool(affected & set(g.members["conn-hub-api"]))
+        result.hub_api |= bool(affected & set(g.members["conn-hub-api"]))
         result.decode_check |= bool(affected & set(g.members["conn-decode-check"]))
         # The committed Swift bindings are generated from conn-ffi's build, not its tests.
         built = g.built(seeds | {f for key in whole for f in g.members[key]})

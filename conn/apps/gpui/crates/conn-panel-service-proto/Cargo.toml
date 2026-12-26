@@ -1,6 +1,6 @@
 [package]
 name = "conn-panel-service-proto"
-description = "Desktop-private wire protocol between Commander and the persistent web-panel service."
+description = "Desktop-private wire protocol between Conn and the persistent web-panel service."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

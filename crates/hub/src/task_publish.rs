@@ -243,10 +243,7 @@ pub(crate) async fn ready(
 ) -> HostResult<PublishedPullRequest> {
     let target = target(id, review.commit.clone()).await?;
     let app = gdb::app().await.map_err(ApiError::from)?.ok_or_else(|| {
-        Refusal::conflict(
-            "tasks.github_app_required",
-            "The Gateway has no GitHub App.",
-        )
+        Refusal::conflict("tasks.github_app_required", "The Hub has no GitHub App.")
     })?;
     task_pr::with_token(&state.github_api, &target.repository, async |token| {
         let branch = task_pr::Branch {

@@ -425,7 +425,7 @@ impl Files {
             },
             // Tool output images live in turn items this server does not record yet.
             AssetResource::ToolOutputImage(_) => return Err(not_found(resource, None)),
-            // The id names a file in the themes folder; T3's decoder refuses any other.
+            // The id names a file in the themes folder; upstream's decoder refuses any other.
             AssetResource::EnvironmentThemeBackground(background) => {
                 if !crate::themes::is_theme_id(&background.theme_id) {
                     return Err(not_found(resource, None));
@@ -775,7 +775,7 @@ impl Files {
                 crate::themes::is_theme_id(&theme_id).then_some(())?;
                 let (path, _) = crate::themes::find_background(&dir, &theme_id, None)?;
                 // The route serves only the file it opens with this device and inode, so a link
-                // swapped in after the check is refused, as T3 serves from its no-follow handle.
+                // swapped in after the check is refused, as upstream serves from its no-follow handle.
                 let meta = fs::symlink_metadata(&path)
                     .ok()
                     .filter(fs::Metadata::is_file)?;
@@ -844,7 +844,7 @@ impl Files {
                 };
                 let root = Path::new(&workspace_root);
                 let real = canonical_workspace_file(root, &joined, &self.internal)?;
-                // An alias may point at a hidden or non-asset file; T3 checks the target.
+                // An alias may point at a hidden or non-asset file; upstream checks the target.
                 let relative = real.strip_prefix(fs::canonicalize(root).ok()?).ok()?;
                 is_preview_dependency(relative.to_str()?).then(|| file(real))
             }

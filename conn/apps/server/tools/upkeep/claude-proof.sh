@@ -34,16 +34,16 @@ input=$stage/input
 
 fetch_from_observations() {
   local parsed_file=$stage/observations.tsv
-  local station_bin=$1
+  local conn_server_bin=$1
   shift
-  [[ -f $station_bin && ! -L $station_bin ]] || { echo "Expected regular Station binary" >&2; exit 2; }
+  [[ -f $conn_server_bin && ! -L $conn_server_bin ]] || { echo "Expected regular Conn Server binary" >&2; exit 2; }
   /usr/bin/env -i HOME=/nonexistent PATH=/bin /opt/orbit-runtime/bin/node \
     "$server/tools/upkeep/claude-proof.mjs" --parse-observations "$@" > "$parsed_file"
 
   local downloads=$stage/downloads
   /usr/bin/mkdir "$downloads"
   declare -A downloaded=()
-  local -a parsed_args=(./station)
+  local -a parsed_args=(./conn-server)
   local role ver integrity url dest
   while IFS=$'\t' read -r role ver integrity url; do
     [[ -n $role && -n $ver && -n $integrity && -n $url ]] || { echo "Malformed observation entry" >&2; exit 2; }
@@ -59,7 +59,7 @@ fetch_from_observations() {
     parsed_args+=("$ver" "$integrity" "$role.tgz")
   done < "$parsed_file"
   [[ ${#parsed_args[@]} == 13 ]] || { echo "Expected 4 observation entries" >&2; exit 2; }
-  /usr/bin/install -m 700 -- "$station_bin" "$input/station"
+  /usr/bin/install -m 700 -- "$conn_server_bin" "$input/conn-server"
   args=("${parsed_args[@]}")
 }
 
@@ -80,22 +80,22 @@ elif [[ ${1-} == --model && ${3-} == --efforts && ${5-} == --default-effort && $
   for file in "$7" "${10}" "${13}"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
   done
-  /usr/bin/install -m 700 -- "$7" "$input/station"
+  /usr/bin/install -m 700 -- "$7" "$input/conn-server"
   /usr/bin/install -m 600 -- "${10}" "$input/cli.tgz"
   /usr/bin/install -m 600 -- "${13}" "$input/sdk.tgz"
   mode=(--model "$2" "$4" "$6")
-  args=(./station "$8" "$9" cli.tgz "${11}" "${12}" sdk.tgz)
+  args=(./conn-server "$8" "$9" cli.tgz "${11}" "${12}" sdk.tgz)
 elif [[ $# == 13 ]]; then
   for file in "$1" "$4" "$7" "${10}" "${13}"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
   done
-  /usr/bin/install -m 700 -- "$1" "$input/station"
+  /usr/bin/install -m 700 -- "$1" "$input/conn-server"
   /usr/bin/install -m 600 -- "$4" "$input/cli-control.tgz"
   /usr/bin/install -m 600 -- "$7" "$input/cli-candidate.tgz"
   /usr/bin/install -m 600 -- "${10}" "$input/sdk-control.tgz"
   /usr/bin/install -m 600 -- "${13}" "$input/sdk-candidate.tgz"
   args=(
-    ./station
+    ./conn-server
     "$2" "$3" cli-control.tgz
     "$5" "$6" cli-candidate.tgz
     "$8" "$9" sdk-control.tgz

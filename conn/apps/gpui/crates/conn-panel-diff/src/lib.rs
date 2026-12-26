@@ -69,7 +69,7 @@ pub use review_submit::{
 };
 use review_threads::ThreadsLoad;
 pub use review_threads::{
-    PullRequestThreadsLoader, PullRequestThreadsStation, ReviewThreadError, ReviewThreadLayout,
+    PullRequestThreadsConnServer, PullRequestThreadsLoader, ReviewThreadError, ReviewThreadLayout,
     ReviewThreadsState,
 };
 
@@ -904,12 +904,12 @@ impl DiffPanel {
         Ok(())
     }
 
-    /// [`Self::open_pull_request_diff`] through the authorized environment's Station connection.
+    /// [`Self::open_pull_request_diff`] through the authorized environment's Conn Server connection.
     ///
     /// # Errors
     ///
     /// As [`Self::open_pull_request_diff`].
-    pub fn open_station_pull_request_diff(
+    pub fn open_conn_server_pull_request_diff(
         &mut self,
         source: PullRequestDiffSource,
         connection: Connection,
@@ -917,8 +917,8 @@ impl DiffPanel {
     ) -> Result<(), InvalidPullRequestSource> {
         self.open_pull_request_review(
             source,
-            PullRequestContentsLoader::station(connection.clone()),
-            Some(PullRequestThreadsLoader::station(connection)),
+            PullRequestContentsLoader::conn_server(connection.clone()),
+            Some(PullRequestThreadsLoader::conn_server(connection)),
             cx,
         )
     }
@@ -3390,7 +3390,7 @@ diff --git a/package.json b/package.json
 
     /// A contents reader the test answers by hand, recording every request.
     #[derive(Default)]
-    struct FakeStation {
+    struct FakeConnServer {
         requests: std::cell::RefCell<Vec<conn_contract::PullRequestDiffFileContentsInput>>,
         replies: std::cell::RefCell<
             Vec<
@@ -3401,13 +3401,13 @@ diff --git a/package.json b/package.json
         >,
     }
 
-    impl FakeStation {
+    impl FakeConnServer {
         fn loader(self: &Rc<Self>) -> PullRequestContentsLoader {
-            let station = Rc::clone(self);
+            let conn_server = Rc::clone(self);
             PullRequestContentsLoader::new(move |input| {
-                station.requests.borrow_mut().push(input);
+                conn_server.requests.borrow_mut().push(input);
                 let (tx, rx) = futures::channel::oneshot::channel();
-                station.replies.borrow_mut().push(tx);
+                conn_server.replies.borrow_mut().push(tx);
                 Box::pin(async move {
                     rx.await
                         .unwrap_or_else(|_| Err(PullRequestDiffError::Failed("dropped".into())))
@@ -3442,7 +3442,7 @@ diff --git a/package.json b/package.json
 
     fn pr_source() -> PullRequestDiffSource {
         PullRequestDiffSource {
-            environment_id: "env-station".to_owned(),
+            environment_id: "env-conn-server".to_owned(),
             project_id: "project-conn".to_owned(),
             host: "github.com".to_owned(),
             expected_account_id: Some("acct-1".to_owned()),
@@ -3481,19 +3481,19 @@ diff --git a/package.json b/package.json
     fn open_pull_request_code_loads_without_a_thread_workspace_or_connection(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let station = Rc::new(FakeStation::default());
+        let conn_server = Rc::new(FakeConnServer::default());
         // No thread, no workspace and no thread connection: the local guard would show Empty.
         let panel = active_panel(cx);
         panel
             .update(cx, |panel, cx| {
-                panel.open_pull_request_diff(pr_source(), station.loader(), cx)
+                panel.open_pull_request_diff(pr_source(), conn_server.loader(), cx)
             })
             .expect("a full revision pair opens");
         assert!(matches!(
             panel.read_with(cx, |panel, _| panel.state.clone()),
             DiffLoadState::Loading
         ));
-        let request = station.requests.borrow()[0].clone();
+        let request = conn_server.requests.borrow()[0].clone();
         assert_eq!(request.base_sha.as_deref(), Some("1".repeat(40).as_str()));
         assert_eq!(request.head_sha.as_deref(), Some("2".repeat(40).as_str()));
         assert_eq!(request.project_id, "project-conn");
@@ -3501,7 +3501,7 @@ diff --git a/package.json b/package.json
         assert_eq!(request.number, 715);
         assert_eq!(request.allow_stale, Some(false));
 
-        station.answer(0, Ok(contents("keep\nold\n", "keep\nnew\n")));
+        conn_server.answer(0, Ok(contents("keep\nold\n", "keep\nnew\n")));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             let files = loaded_files(panel).expect("loaded");
@@ -3532,7 +3532,7 @@ diff --git a/package.json b/package.json
     #[gpui_kit::test]
     fn pull_request_diff_renders_in_a_window_in_both_views(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::test::TestWindowExt as _;
-        let station = Rc::new(FakeStation::default());
+        let conn_server = Rc::new(FakeConnServer::default());
         let (window, entity) = cx.update(|cx| {
             gpui_kit::init(cx);
             let theme = conn_theme::theme_by_id("dark-ocean").expect("dark-ocean is built in");
@@ -3545,10 +3545,10 @@ diff --git a/package.json b/package.json
         entity.update(cx, |panel, cx| {
             panel.set_active(true, cx);
             panel
-                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .open_pull_request_diff(pr_source(), conn_server.loader(), cx)
                 .expect("opens");
         });
-        station.answer(0, Ok(contents("fn a() {}\n", "fn b() {}\n")));
+        conn_server.answer(0, Ok(contents("fn a() {}\n", "fn b() {}\n")));
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| window.render_frame(cx))
             .expect("renders");
@@ -3562,25 +3562,25 @@ diff --git a/package.json b/package.json
 
     #[gpui_kit::test]
     fn a_stale_pull_request_reply_never_replaces_a_newer_one(cx: &mut gpui_kit::TestAppContext) {
-        let station = Rc::new(FakeStation::default());
+        let conn_server = Rc::new(FakeConnServer::default());
         let panel = active_panel(cx);
         let first = pr_source();
         let mut moved = pr_source();
         moved.head_sha = "3".repeat(40);
         panel.update(cx, |panel, cx| {
             panel
-                .open_pull_request_diff(first, station.loader(), cx)
+                .open_pull_request_diff(first, conn_server.loader(), cx)
                 .expect("opens");
             // The caller retargets to the pull request's newer revision before the reply.
             panel
-                .open_pull_request_diff(moved.clone(), station.loader(), cx)
+                .open_pull_request_diff(moved.clone(), conn_server.loader(), cx)
                 .expect("opens");
         });
-        assert_eq!(station.request_count(), 2);
-        station.answer(1, Ok(contents("a\n", "newest\n")));
+        assert_eq!(conn_server.request_count(), 2);
+        conn_server.answer(1, Ok(contents("a\n", "newest\n")));
         cx.run_until_parked();
         // The first revision's late reply is dropped.
-        station.answer(0, Ok(contents("a\n", "stale\n")));
+        conn_server.answer(0, Ok(contents("a\n", "stale\n")));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             let files = loaded_files(panel).expect("loaded");
@@ -3599,9 +3599,9 @@ diff --git a/package.json b/package.json
         // A refresh's older reply is dropped too, even for the same comparison.
         panel.update(cx, |panel, cx| panel.reload(cx));
         panel.update(cx, |panel, cx| panel.reload(cx));
-        station.answer(3, Ok(contents("a\n", "fresh\n")));
+        conn_server.answer(3, Ok(contents("a\n", "fresh\n")));
         cx.run_until_parked();
-        station.answer(2, Ok(contents("a\n", "older\n")));
+        conn_server.answer(2, Ok(contents("a\n", "older\n")));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             let files = loaded_files(panel).expect("loaded");
@@ -3614,7 +3614,7 @@ diff --git a/package.json b/package.json
 
     #[gpui_kit::test]
     fn changed_revisions_and_partial_pairs_are_refused(cx: &mut gpui_kit::TestAppContext) {
-        let station = Rc::new(FakeStation::default());
+        let conn_server = Rc::new(FakeConnServer::default());
         let panel = active_panel(cx);
         for edit in [
             (|s: &mut PullRequestDiffSource| s.head_sha = "abc1234".to_owned())
@@ -3625,20 +3625,20 @@ diff --git a/package.json b/package.json
             let mut source = pr_source();
             edit(&mut source);
             let refused = panel.update(cx, |panel, cx| {
-                panel.open_pull_request_diff(source, station.loader(), cx)
+                panel.open_pull_request_diff(source, conn_server.loader(), cx)
             });
             assert!(refused.is_err());
         }
-        assert_eq!(station.request_count(), 0, "nothing was read");
+        assert_eq!(conn_server.request_count(), 0, "nothing was read");
         assert!(panel.read_with(cx, |panel, _| panel.pull_request_source().is_none()));
 
-        // Station reports that the pull request moved past the bound pair.
+        // Conn Server reports that the pull request moved past the bound pair.
         panel.update(cx, |panel, cx| {
             panel
-                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .open_pull_request_diff(pr_source(), conn_server.loader(), cx)
                 .expect("opens");
         });
-        station.answer(
+        conn_server.answer(
             0,
             Err(PullRequestDiffError::RevisionChanged(
                 "The pull request changed. Reload it first.".into(),
@@ -3653,11 +3653,11 @@ diff --git a/package.json b/package.json
 
     #[gpui_kit::test]
     fn access_denial_shows_an_error_and_no_contents(cx: &mut gpui_kit::TestAppContext) {
-        let station = Rc::new(FakeStation::default());
+        let conn_server = Rc::new(FakeConnServer::default());
         let panel = active_panel(cx);
         panel.update(cx, |panel, cx| {
             panel
-                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .open_pull_request_diff(pr_source(), conn_server.loader(), cx)
                 .expect("opens");
         });
         let denied = PullRequestDiffError::from_client(&conn_client::ClientError::Rpc(json!([{
@@ -3668,7 +3668,7 @@ diff --git a/package.json b/package.json
                 "requiredScope": "read",
             },
         }])));
-        station.answer(0, Err(denied));
+        conn_server.answer(0, Err(denied));
         cx.run_until_parked();
         let err = panel
             .read_with(cx, |panel, _| error_text(panel))
@@ -3679,16 +3679,16 @@ diff --git a/package.json b/package.json
 
     #[gpui_kit::test]
     fn removed_renamed_and_binary_files_keep_their_states(cx: &mut gpui_kit::TestAppContext) {
-        let station = Rc::new(FakeStation::default());
+        let conn_server = Rc::new(FakeConnServer::default());
         let panel = active_panel(cx);
 
         // A file no longer in the pull request.
         panel.update(cx, |panel, cx| {
             panel
-                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .open_pull_request_diff(pr_source(), conn_server.loader(), cx)
                 .expect("opens");
         });
-        station.answer(
+        conn_server.answer(
             0,
             Err(PullRequestDiffError::FileNotFound(
                 "This file is not part of the change request.".into(),
@@ -3707,10 +3707,10 @@ diff --git a/package.json b/package.json
         rename.new_path = "src/moved.rs".to_owned();
         panel.update(cx, |panel, cx| {
             panel
-                .open_pull_request_diff(rename, station.loader(), cx)
+                .open_pull_request_diff(rename, conn_server.loader(), cx)
                 .expect("opens");
         });
-        station.answer(1, Ok(contents("same\n", "same\n")));
+        conn_server.answer(1, Ok(contents("same\n", "same\n")));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             let files = loaded_files(panel).expect("loaded");
@@ -3727,10 +3727,10 @@ diff --git a/package.json b/package.json
         deleted.new_path = String::new();
         panel.update(cx, |panel, cx| {
             panel
-                .open_pull_request_diff(deleted, station.loader(), cx)
+                .open_pull_request_diff(deleted, conn_server.loader(), cx)
                 .expect("opens");
         });
-        station.answer(2, Ok(contents("gone\n", "")));
+        conn_server.answer(2, Ok(contents("gone\n", "")));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             let files = loaded_files(panel).expect("loaded");
@@ -3745,10 +3745,10 @@ diff --git a/package.json b/package.json
         binary.binary = true;
         panel.update(cx, |panel, cx| {
             panel
-                .open_pull_request_diff(binary, station.loader(), cx)
+                .open_pull_request_diff(binary, conn_server.loader(), cx)
                 .expect("opens");
         });
-        assert_eq!(station.request_count(), 3);
+        assert_eq!(conn_server.request_count(), 3);
         panel.read_with(cx, |panel, _| {
             assert!(panel.rows.contains(&DiffRow::Notice {
                 file: 0,
@@ -3759,15 +3759,15 @@ diff --git a/package.json b/package.json
 
     #[gpui_kit::test]
     fn closing_the_pull_request_restores_the_local_scopes(cx: &mut gpui_kit::TestAppContext) {
-        let station = Rc::new(FakeStation::default());
+        let conn_server = Rc::new(FakeConnServer::default());
         let panel = active_panel(cx);
         panel.update(cx, |panel, cx| {
             panel.set_thread(Some("thread-1".to_owned()), cx);
             panel
-                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .open_pull_request_diff(pr_source(), conn_server.loader(), cx)
                 .expect("opens");
         });
-        station.answer(0, Ok(contents("a\n", "b\n")));
+        conn_server.answer(0, Ok(contents("a\n", "b\n")));
         cx.run_until_parked();
         // Selecting another thread does not silently retarget the pull request.
         panel.update(cx, |panel, cx| {
@@ -3779,7 +3779,7 @@ diff --git a/package.json b/package.json
             assert!(loaded_files(panel).is_some());
             assert_eq!(panel.scope_label(), "PR #715");
         });
-        assert_eq!(station.request_count(), 1);
+        assert_eq!(conn_server.request_count(), 1);
 
         panel.update(cx, |panel, cx| panel.close_pull_request_diff(cx));
         panel.read_with(cx, |panel, _| {
@@ -3794,7 +3794,7 @@ diff --git a/package.json b/package.json
         // A turn request also leaves the pull request.
         panel.update(cx, |panel, cx| {
             panel
-                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .open_pull_request_diff(pr_source(), conn_server.loader(), cx)
                 .expect("opens");
             panel.open_turn_diff(Some(1), None, cx);
         });

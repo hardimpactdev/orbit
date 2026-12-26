@@ -264,7 +264,7 @@ pub async fn published_branch_remote(cwd: &Path, branch: &str) -> VcsResult<Opti
         .filter_map(|n| oid_of(&format!("refs/remotes/{n}/{branch}")).map(|o| (n, o)))
         .collect();
     let Some(local) = oid_of(&local_ref) else {
-        // No local branch (deleted after the push): the one remote that tracks it, as T3's
+        // No local branch (deleted after the push): the one remote that tracks it, as upstream's
         // `branchPullRequest.remoteTrackingRefs`. Several are ambiguous.
         let [(name, _)] = remote_refs.as_slice() else {
             return Ok(None);

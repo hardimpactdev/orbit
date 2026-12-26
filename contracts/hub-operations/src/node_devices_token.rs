@@ -33,7 +33,7 @@ pub const OPERATION: Operation = Operation {
     method: Method::Post,
     path: "/api/v1/nodes/{node}/devices/token",
     summary: "Issue a device token for a Mac",
-    description: "Requires a grant to the node or Gateway authority. The Hub signs single-use Ed25519 claims with `v` 2, `target_node`, viewer `node` and `wireguard_ip`, the requested `scope`, `iat`, `exp` 60 seconds later and a random `jti`. A Remote Control token does not work for devices, nor a device token for Remote Control. Connect at `http://<node wireguard_ip>:3790`. The Hub checks the `devices` setting and that the Mac is online, not the last platform report. `agent` is refused with `403 devices.agent_refused`: it is reserved for authenticated Instances. No request body, Operation or node contact.",
+    description: "Requires a grant to the node or Hub authority. The Hub signs single-use Ed25519 claims with `v` 2, `target_node`, viewer `node` and `wireguard_ip`, the requested `scope`, `iat`, `exp` 60 seconds later and a random `jti`. A Remote Control token does not work for devices, nor a device token for Remote Control. Connect at `http://<node wireguard_ip>:3790`. The Hub checks the `devices` setting and that the Mac is online, not the last platform report. `agent` is refused with `403 devices.agent_refused`: it is reserved for authenticated Instances. No request body, Operation or node contact.",
     tags: &["Nodes"],
     auth: screen::OPERATION.auth,
     parameters: &[

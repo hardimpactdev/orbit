@@ -1,6 +1,6 @@
 //! The GitHub App family against recorded GitHub answers (laravel-rust's HTTP fake): no request leaves the test.
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use axum::http::{Method, StatusCode};
 use laravel::Application;
 use laravel::http::client;
@@ -217,7 +217,7 @@ async fn webhook_ingress() {
 }
 
 #[test]
-fn managed_webhook_targets_the_agentless_gateway_serving_node() {
+fn managed_webhook_targets_the_agentless_hub_serving_node() {
     use crate::api::tests::{SERVING_IP, SERVING_NODE};
     use crate::bus::fake::Agent;
     use laravel::crypt::{Cipher, Encrypter};
@@ -235,8 +235,8 @@ fn managed_webhook_targets_the_agentless_gateway_serving_node() {
         db::record_seal_key("edge", &agent.seal_key("edge"))
             .await
             .unwrap();
-        let gateway = db::get_node(SERVING_NODE).await.unwrap().unwrap();
-        assert!(!gateway.agent && gateway.roles.is_empty());
+        let hub = db::get_node(SERVING_NODE).await.unwrap().unwrap();
+        assert!(!hub.agent && hub.roles.is_empty());
 
         let (status, body) = call(
             &s,
@@ -264,24 +264,24 @@ fn managed_webhook_targets_the_agentless_gateway_serving_node() {
     }));
 }
 
-const GATEWAY_WITHOUT_ADDRESS: &str = "gateway";
+const HUB_WITHOUT_ADDRESS: &str = "gateway";
 
-fn gateway_without_address() -> Application {
-    crate::app::testing_with(|state| state.serving_node = Some(GATEWAY_WITHOUT_ADDRESS.into()))
+fn hub_without_address() -> Application {
+    crate::app::testing_with(|state| state.serving_node = Some(HUB_WITHOUT_ADDRESS.into()))
 }
 
-#[laravel::test(app = gateway_without_address)]
-async fn managed_webhook_requires_a_gateway_wireguard_address(app: Application) {
+#[laravel::test(app = hub_without_address)]
+async fn managed_webhook_requires_a_hub_wireguard_address(app: Application) {
     use crate::api::tests::SERVING_NODE;
 
     let s = state(&app).await;
     store_app_with_secret(TEST_KEY, None).await;
     webhook_ingress().await;
     let now = chrono::Utc::now();
-    db::insert_node(GATEWAY_WITHOUT_ADDRESS, "192.0.2.2", &[], now)
+    db::insert_node(HUB_WITHOUT_ADDRESS, "192.0.2.2", &[], now)
         .await
         .unwrap();
-    db::access::add_grant(SERVING_NODE, GATEWAY_WITHOUT_ADDRESS, now)
+    db::access::add_grant(SERVING_NODE, HUB_WITHOUT_ADDRESS, now)
         .await
         .unwrap();
 

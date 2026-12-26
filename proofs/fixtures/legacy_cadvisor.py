@@ -4,7 +4,7 @@ That release ran it without `--docker_only=true` and with the image's own health
 managed Process back to such a state, so a proof edits its own world's record and container:
 
 - `record DATABASE ENV PROCESS`, on the gateway, takes both settings out of the Process's stored spec. The spec is
-  encrypted with the Gateway's APP_KEY, which is read from ENV and never printed;
+  encrypted with the Hub's APP_KEY, which is read from ENV and never printed;
 - `container NAME`, on the Node, replaces the container by one without them and prints the new container's ID.
 
 usage: legacy_cadvisor.py record DATABASE ENV PROCESS | container NAME
@@ -51,7 +51,7 @@ def aes(key, iv, data, encrypt):
 
 
 def seal(key, value):
-    """Laravel's encrypted string, as the Gateway stores it."""
+    """Laravel's encrypted string, as the Hub stores it."""
     iv = os.urandom(16)
     payload = {'iv': base64.b64encode(iv).decode(), 'value': base64.b64encode(aes(key, iv, value, True)).decode()}
     payload['mac'] = hmac.new(key, (payload['iv'] + payload['value']).encode(), hashlib.sha256).hexdigest()

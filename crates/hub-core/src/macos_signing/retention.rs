@@ -27,7 +27,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use data_encoding::HEXLOWER;
 use orbit_proto::macos_signing::{
     APP_RECEIPT_FIELDS, BINARY_RECEIPT_FIELDS, CHROMIUM_RECEIPT_FIELDS,
-    COMMANDER_APP_RECEIPT_FIELDS, SIGNED_CEF_RUNTIME_BINDING_FIELDS, Sha256Hex, SignReceipt,
+    CONN_MAC_APP_RECEIPT_FIELDS, SIGNED_CEF_RUNTIME_BINDING_FIELDS, Sha256Hex, SignReceipt,
     SignedCefRuntimeBinding, is_valid_target_id,
 };
 use serde::{Deserialize, Serialize};
@@ -77,12 +77,12 @@ impl RetainedTarget {
     }
 
     #[must_use]
-    pub(super) fn agent_station() -> Self {
+    pub(super) fn conn_server() -> Self {
         Self("agent-station".to_owned())
     }
 
     #[must_use]
-    pub(super) fn commander() -> Self {
+    pub(super) fn conn_mac() -> Self {
         Self("commander".to_owned())
     }
 
@@ -97,7 +97,7 @@ impl RetainedTarget {
     }
 
     #[must_use]
-    pub(super) fn darwin_technician() -> Self {
+    pub(super) fn darwin_agent() -> Self {
         Self("darwin-technician".to_owned())
     }
 
@@ -660,7 +660,7 @@ fn validate_binding_receipt_keys(
     let allowed = match expected_receipt {
         SignReceipt::App(_) => {
             if requires_cef {
-                COMMANDER_APP_RECEIPT_FIELDS
+                CONN_MAC_APP_RECEIPT_FIELDS
             } else {
                 APP_RECEIPT_FIELDS
             }

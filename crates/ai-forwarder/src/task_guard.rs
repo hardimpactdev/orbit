@@ -45,7 +45,7 @@ pub struct TaskGuardRequest {
     pub model: Option<String>,
 }
 
-/// Gateway decision sent to the node before it starts a model request.
+/// Hub decision sent to the node before it starts a model request.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -63,11 +63,11 @@ pub enum TaskGuardDecision {
     QuotaExceeded,
     /// The Instance does not belong to this node or has been removed.
     InstanceDenied,
-    /// The Gateway could not verify the guard or reserve quota.
+    /// The Hub could not verify the guard or reserve quota.
     Unavailable,
 }
 
-/// The node's authenticated connection to the Gateway's task guard responder.
+/// The node's authenticated connection to the Hub's task guard responder.
 #[derive(Debug)]
 pub struct TaskGuardClient {
     client: async_nats::Client,

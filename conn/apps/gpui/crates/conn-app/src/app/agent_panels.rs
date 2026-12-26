@@ -3,9 +3,9 @@
 use conn_state::{PanelOwner, PanelSurface};
 use gpui_kit::{Context, Window};
 
-use super::{ConnApp, PanelOrigin, PanelReply, agent_panel_tab};
+use super::{ConnMacApp, PanelOrigin, PanelReply, agent_panel_tab};
 
-impl ConnApp {
+impl ConnMacApp {
     /// Dispatches one agent panel request received on `conn-client`'s auto-resubscribed
     /// `panels.requests` stream (`panel_open`, `database_query`, `mcp_connect`, `mcp_call`) and
     /// replies via `panels.respond`.
@@ -20,7 +20,7 @@ impl ConnApp {
         reply: PanelReply,
         cx: &mut Context<'_, Self>,
     ) {
-        const NOT_ON_THREAD: &str = "The user is looking at another thread, so Commander did not run this. Ask them to open your thread, then try again.";
+        const NOT_ON_THREAD: &str = "The user is looking at another thread, so Conn did not run this. Ask them to open your thread, then try again.";
 
         let device_name = self.device_name();
         // Counted until it replies, so an update click waits for it. While an update hands over
@@ -35,7 +35,7 @@ impl ConnApp {
                 Err(conn_panel_browser::agent_calls::DRAINING_MESSAGE.to_owned())
             } else {
                 this.read_with(cx, |app, _| app.request_owner(&origin, &thread))
-                    .map_err(|_| "Commander window closed.".to_owned())
+                    .map_err(|_| "Conn window closed.".to_owned())
                     .and_then(|owner| owner)
             };
             let owner = match owner {
@@ -138,8 +138,7 @@ impl ConnApp {
                         })
                         .map_err(|e| e.to_string())??;
                     result.await.map_err(|_| {
-                        "The file or window changed before Commander could reveal the range."
-                            .to_string()
+                        "The file or window changed before Conn could reveal the range.".to_string()
                     })??;
                 }
             }
@@ -263,7 +262,7 @@ impl ConnApp {
                 Ok(value) => resp.addon_result = Some(value),
                 Err(_) => {
                     resp.ok = false;
-                    resp.error = Some("Commander window closed.".to_owned());
+                    resp.error = Some("Conn window closed.".to_owned());
                 }
             }
             return resp;
@@ -295,7 +294,7 @@ impl ConnApp {
             let task = this.update(cx, |app, cx| app.set_panel_route(&addon_id, next_url, cx));
             let result = match task {
                 Ok(task) => task.await,
-                Err(_) => Err("Commander window closed.".to_owned()),
+                Err(_) => Err("Conn window closed.".to_owned()),
             };
             match result {
                 Ok(value) => {
@@ -335,7 +334,7 @@ impl ConnApp {
             .ok()
         else {
             resp.ok = false;
-            resp.error = Some("Commander window closed.".to_owned());
+            resp.error = Some("Conn window closed.".to_owned());
             return resp;
         };
 
@@ -363,7 +362,7 @@ impl ConnApp {
         if !on_thread {
             let Some(window_handle) = window_handle else {
                 resp.ok = false;
-                resp.error = Some("Commander window closed.".to_owned());
+                resp.error = Some("Conn window closed.".to_owned());
                 return resp;
             };
             let result = window_handle.update(cx, |_, window, cx| {
@@ -443,7 +442,7 @@ impl ConnApp {
         if let Some(action) = action {
             let Some(window_handle) = window_handle else {
                 resp.ok = false;
-                resp.error = Some("Commander window closed.".to_owned());
+                resp.error = Some("Conn window closed.".to_owned());
                 return resp;
             };
             let dispatched = window_handle.update(cx, |_, window, cx| {
@@ -472,7 +471,7 @@ impl ConnApp {
                 },
                 _ => {
                     resp.ok = false;
-                    resp.error = Some("Commander window closed.".to_owned());
+                    resp.error = Some("Conn window closed.".to_owned());
                 }
             }
         }
@@ -522,7 +521,7 @@ impl ConnApp {
 
         let Some(window_handle) = window_handle else {
             resp.ok = false;
-            resp.error = Some("Commander window closed.".into());
+            resp.error = Some("Conn window closed.".into());
             return resp;
         };
         let started = window_handle.update(cx, |_, window, cx| {
@@ -535,7 +534,7 @@ impl ConnApp {
                 .await
                 .unwrap_or_else(|_| Err("Panel tool call cancelled.".into())),
             Ok(Ok(Err(e))) => Err(e),
-            _ => Err("Commander window closed.".into()),
+            _ => Err("Conn window closed.".into()),
         };
         match result {
             Ok(value) => resp.addon_result = Some(value),
@@ -778,7 +777,7 @@ impl ConnApp {
         };
         let Some(window_handle) = window_handle else {
             resp.ok = false;
-            resp.error = Some("Commander window closed.".to_owned());
+            resp.error = Some("Conn window closed.".to_owned());
             return resp;
         };
         let started = window_handle.update(cx, |_, window, cx| {
@@ -889,7 +888,7 @@ impl ConnApp {
             }
             _ => {
                 resp.ok = false;
-                resp.error = Some("Commander window closed.".to_owned());
+                resp.error = Some("Conn window closed.".to_owned());
                 return resp;
             }
         };
@@ -1007,7 +1006,7 @@ impl ConnApp {
         let workspace_root = folder.root_or_else(|| thread.worktree_path.clone().or(project_root));
         // Every bridged host takes this MCP scope from its owner, whatever its panel id. It is
         // the project's MCP configuration, so it holds only an unbound local project thread's
-        // workspace, never a bound folder: a binding widens no write scope. The Station checks
+        // workspace, never a bound folder: a binding widens no write scope. The Conn Server checks
         // a bound thread's folder for the MCP path tools itself.
         let mcp = crate::panels::web_panel::WebPanelMcpScope {
             project_key: (!thread.project_id.trim().is_empty())
@@ -1086,7 +1085,7 @@ impl ConnApp {
 }
 
 /// Thread and project context from the requesting environment.
-impl ConnApp {
+impl ConnMacApp {
     /// Mounts the panels whose service sessions a recovery pass found (owner keys
     /// `"<environment>:<thread>\u{1f}<panel id>"`): the shown owner's in the foreground, every
     /// other owner's parked, each with its owner's real context so the recorded session still
@@ -1203,7 +1202,7 @@ fn remote_scratch_thread_finds_unowned_legacy_bucket() {
     use crate::panels::McpEditorScope;
     let raw = "project:2841f20a820e72ff";
     let env = "19d47977";
-    let McpEditorScope::Scratch(key) = ConnApp::mcp_scope(Some(env), Some(raw), |_| true) else {
+    let McpEditorScope::Scratch(key) = ConnMacApp::mcp_scope(Some(env), Some(raw), |_| true) else {
         panic!("remote scratch lost its project");
     };
     let mut store = conn_mcp_client::store::McpServerStore::default();

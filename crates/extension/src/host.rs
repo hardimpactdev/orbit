@@ -1,4 +1,4 @@
-//! Typed access to the Gateway services that extensions build on.
+//! Typed access to the Hub services that extensions build on.
 
 use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 
@@ -220,7 +220,7 @@ pub struct TaskPageFacts {
 /// Access to the GitHub merge queue for one Project's source repository.
 #[derive(Debug)]
 pub struct GitHubQueueAccess {
-    /// The Gateway's GitHub API base.
+    /// The Hub's GitHub API base.
     pub api: String,
     /// The Project's GitHub repository in owner/name form.
     pub repository: String,
@@ -230,10 +230,10 @@ pub struct GitHubQueueAccess {
     pub token: Secret,
 }
 
-/// Read-only access to one Project's source repository through the Gateway's GitHub App.
+/// Read-only access to one Project's source repository through the Hub's GitHub App.
 #[derive(Debug)]
 pub struct GitHubContentsAccess {
-    /// The Gateway's GitHub API base.
+    /// The Hub's GitHub API base.
     pub api: String,
     /// The Project's GitHub repository in owner/name form.
     pub repository: String,
@@ -488,7 +488,7 @@ pub struct RouteFacts {
 pub struct PrivateRouteTls {
     /// The address to dial while using the Route domain for TLS verification.
     pub destination: std::net::SocketAddr,
-    /// The Gateway `WireGuard` address to dial from.
+    /// The Hub `WireGuard` address to dial from.
     pub source: std::net::IpAddr,
     /// The public Fleet Root CA certificate in PEM format.
     pub certificate: String,
@@ -551,7 +551,7 @@ pub struct RouteCreate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OperationStatus {
-    /// The Gateway is still running the job.
+    /// The Hub is still running the job.
     Running,
     /// The job finished successfully.
     Succeeded,
@@ -614,14 +614,14 @@ pub struct HostLock {
 }
 
 impl HostLock {
-    /// Wraps the Gateway's lock guard and takes ownership of its lifetime.
+    /// Wraps the Hub's lock guard and takes ownership of its lifetime.
     pub fn new(guard: impl Send + Sync + 'static) -> Self {
         Self {
             guard: Box::new(guard),
         }
     }
 
-    /// Extracts the concrete host guard if it matches `T`, allowing the Gateway to
+    /// Extracts the concrete host guard if it matches `T`, allowing the Hub to
     /// bind an extension claim's release atomically to an Operation's terminal commit.
     ///
     /// # Errors
@@ -693,7 +693,7 @@ pub struct TaskPullRequest {
     pub commit: orbit_proto::instance_check::Commit,
 }
 
-/// A pull request the Gateway opened or updated for a task, with the repository GitHub reported it in.
+/// A pull request the Hub opened or updated for a task, with the repository GitHub reported it in.
 #[derive(Debug, Clone)]
 pub struct PublishedPullRequest {
     /// The pull request Tasks records.
@@ -702,7 +702,7 @@ pub struct PublishedPullRequest {
     pub repository_id: Option<i64>,
 }
 
-/// Opens the Gateway's SQLite transactions. The Gateway database has one connection, so the Host marks each open
+/// Opens the Hub's SQLite transactions. The Hub database has one connection, so the Host marks each open
 /// transaction: a [`Host`] call that waits for a lock, NATS or an Operation refuses inside it instead of holding the
 /// connection. Extensions call [`crate::transaction`], which resolves this from the container.
 pub trait Transactions: Send + Sync + 'static {
@@ -733,35 +733,35 @@ impl fmt::Debug for CheckCommands {
     }
 }
 
-/// The Gateway services available through HTTP injection and MCP tool calls.
+/// The Hub services available through HTTP injection and MCP tool calls.
 ///
 /// Route and Process mutations run the core family's admission and start its usual Operation.
 /// Run mutations and NATS I/O outside SQLite transactions. Open a transaction with
 /// [`crate::transaction`] so these calls can tell. Use [`crate::live::publish`] within a
 /// transaction to enqueue a client event for its commit.
 pub trait Host: Transactions {
-    /// The Gateway database, joining the caller's transaction. Query only extension-owned tables. Open
+    /// The Hub database, joining the caller's transaction. Query only extension-owned tables. Open
     /// transactions with [`crate::transaction`], never on this connection.
     ///
     /// # Errors
     ///
-    /// Returns a refusal if the Gateway database is unavailable.
+    /// Returns a refusal if the Hub database is unavailable.
     fn database(&self) -> HostResult<Connection>;
-    /// The Gateway's NATS client for extension-owned subjects and KV.
+    /// The Hub's NATS client for extension-owned subjects and KV.
     ///
     /// # Errors
     ///
-    /// Refuses while a Gateway database transaction is open.
+    /// Refuses while a Hub database transaction is open.
     fn nats(&self) -> HostResult<async_nats::Client>;
-    /// The Gateway HTTP address on the private fleet network, when configured.
+    /// The Hub HTTP address on the private fleet network, when configured.
     fn node_http_address(&self) -> Option<std::net::SocketAddr>;
     /// Resolves an original `WireGuard` peer address attested by a private Route's serving node.
     fn wireguard_caller(
         &self,
         address: std::net::IpAddr,
     ) -> BoxFuture<'_, HostResult<Option<crate::Caller>>>;
-    /// Checks the same Gateway authority used to admit operator API calls.
-    fn gateway_access<'a>(&'a self, caller: &'a crate::Caller) -> BoxFuture<'a, HostResult<bool>>;
+    /// Checks the same Hub authority used to admit operator API calls.
+    fn hub_access<'a>(&'a self, caller: &'a crate::Caller) -> BoxFuture<'a, HostResult<bool>>;
     /// Finds the private Route's HTTPS listener, selecting its Cluster Router when applicable.
     fn private_route_tls<'a>(&'a self, node: &'a str)
     -> BoxFuture<'a, HostResult<PrivateRouteTls>>;
@@ -802,9 +802,9 @@ pub trait Host: Transactions {
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
     /// A Project by its stable ID.
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
-    /// Returns the Gateway's shared rate-limit-aware GitHub API service when available so extension
+    /// Returns the Hub's shared rate-limit-aware GitHub API service when available so extension
     /// callers share the same installation quota ledger, priority reservation, and conditional `ETag`
-    /// cache as core Gateway GitHub callers.
+    /// cache as core Hub GitHub callers.
     fn github_api(&self) -> Option<orbit_github_api::GitHubApi> {
         None
     }
@@ -823,7 +823,7 @@ pub trait Host: Transactions {
         &self,
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>>;
-    /// Read hosted evidence for the checked commit with Gateway-only Actions access.
+    /// Read hosted evidence for the checked commit with Hub-only Actions access.
     fn github_review_evidence(
         &self,
         _project: i64,
@@ -856,10 +856,10 @@ pub trait Host: Transactions {
         ancestor: &'a str,
         descendant: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<bool>>>;
-    /// The Projects on the Gateway's configured release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`): their live
-    /// release is the Gateway itself, so a `hub.release`, not their default Instance, deploys their commits.
-    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
-    /// The settled live releases a reader replays after a restart, per source (the Gateway, and each Project's live
+    /// The Projects on the Hub's configured release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`): their live
+    /// release is the Hub itself, so a `hub.release`, not their default Instance, deploys their commits.
+    fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
+    /// The settled live releases a reader replays after a restart, per source (the Hub, and each Project's live
     /// Instance; see [`crate::DeploymentSource`]) in the order they settled: its latest verified deploy, every rollback
     /// after it, and the latest failed deploy after it.
     fn recent_settled_deployments(
@@ -946,8 +946,8 @@ pub trait Host: Transactions {
         &self,
         call: orbit_proto::rpc::TaskReceipt,
     ) -> BoxFuture<'_, HostResult<orbit_proto::conn::ReceiptFile>>;
-    /// Reads Station's unsaved-work snapshot (`GET /api/orbit/work`) of an awake restricted Instance, from its node.
-    /// Never wakes the Instance. Fails when the node or Station does not answer, so the caller never mistakes that for
+    /// Reads Conn Server's unsaved-work snapshot (`GET /api/orbit/work`) of an awake restricted Instance, from its node.
+    /// Never wakes the Instance. Fails when the node or Conn Server does not answer, so the caller never mistakes that for
     /// clean work.
     fn task_work(
         &self,
@@ -1076,7 +1076,7 @@ pub trait Host: Transactions {
     fn route_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// Looks up an Operation.
     fn operation(&self, id: Uuid) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
-    /// Starts a Gateway-local Operation and returns its standard HTTP 202 response.
+    /// Starts a Hub-local Operation and returns its standard HTTP 202 response.
     /// The job stays in memory. Its refusal code and message must be safe to publish.
     fn start_operation(
         &self,
@@ -1090,7 +1090,7 @@ pub trait Host: Transactions {
             Box::pin(async move { job.await.map(|()| OperationOutput::default()) }),
         )
     }
-    /// Starts a Gateway-local Operation whose successful result is returned by operation:show.
+    /// Starts a Hub-local Operation whose successful result is returned by operation:show.
     fn start_operation_with_output(
         &self,
         kind: &'static str,
@@ -1109,7 +1109,7 @@ pub trait Host: Transactions {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
-    /// Records a Gateway-local Operation, lets `admit` commit the work that names it while the caller still holds `lock`,
+    /// Records a Hub-local Operation, lets `admit` commit the work that names it while the caller still holds `lock`,
     /// then runs `job` and returns the standard HTTP 202 response. When `admit` refuses, the Operation settles failed
     /// with that refusal, `job` never runs and the refusal is returned.
     fn start_admitted_operation(
@@ -1207,7 +1207,7 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<()>>;
     /// Requests cancellation of a running internal Operation.
     fn cancel_operation(&self, id: Uuid);
-    /// Waits on the Gateway's completion notification until the Operation settles or the deadline expires.
+    /// Waits on the Hub's completion notification until the Operation settles or the deadline expires.
     fn wait_operation(
         &self,
         id: Uuid,
@@ -1239,17 +1239,17 @@ pub trait Host: Transactions {
     ///
     /// # Errors
     ///
-    /// Returns a refusal if the Gateway database is unavailable.
+    /// Returns a refusal if the Hub database is unavailable.
     fn purge_archived_annotations<'a>(
         &'a self,
         task_ids: &'a [i64],
     ) -> BoxFuture<'a, HostResult<()>>;
     /// Unlinks the screenshot files queued by [`Self::purge_archived_annotations`] and answers how many went. Call it
     /// right after the archive commits. A file that cannot be unlinked stays queued and is retried at the next drain
-    /// and at Gateway startup, so a caller may log a refusal and carry on.
+    /// and at Hub startup, so a caller may log a refusal and carry on.
     ///
     /// # Errors
     ///
-    /// Refuses while a Gateway database transaction is open, or if the Gateway database is unavailable.
+    /// Refuses while a Hub database transaction is open, or if the Hub database is unavailable.
     fn drain_annotation_purge(&self) -> BoxFuture<'_, HostResult<usize>>;
 }

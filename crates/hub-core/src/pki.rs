@@ -1,15 +1,15 @@
 //! The Fleet Root CA and each node's intermediate CA.
 //!
-//! The Gateway holds one Fleet Root CA, its key encrypted with `APP_KEY` in SQLite. It makes one when it first needs
+//! The Hub holds one Fleet Root CA, its key encrypted with `APP_KEY` in SQLite. It makes one when it first needs
 //! one ([`root`]), or an operator gives it one: `orbit-hub fleet-ca generate` or `orbit-hub fleet-ca import`
 //! ([`generate`], [`import`]). An imported root is any CA certificate with its private key, such as an RSA-4096 root
 //! that devices already trust.
 //!
 //! Each node that serves sites gets its own intermediate CA ([`for_node`]): ECDSA P-256, path length 0, valid for
-//! [`INTERMEDIATE_DAYS`] days and only for names under the fleet's private domain. The Gateway sends it with the root in
+//! [`INTERMEDIATE_DAYS`] days and only for names under the fleet's private domain. The Hub sends it with the root in
 //! the sealed params of `role.add` and `node.converge`; the node's Caddy issues its private sites' certificates with
 //! it. A converge reissues it when fewer than [`RENEW_DAYS`] days are left, when the root changed, or when the domain
-//! changed. Without a converge, the Gateway renews it on its own when fewer than [`RENEW_DAYS`] days are left
+//! changed. Without a converge, the Hub renews it on its own when fewer than [`RENEW_DAYS`] days are left
 //! ([`renewal`]).
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -30,7 +30,7 @@ pub mod renewal;
 pub const ROOT_DAYS: i64 = 3650;
 /// A node intermediate's validity.
 pub const INTERMEDIATE_DAYS: i64 = 365;
-/// A converge reissues, and the Gateway renews, an intermediate with fewer days left than this.
+/// A converge reissues, and the Hub renews, an intermediate with fewer days left than this.
 pub const RENEW_DAYS: i64 = 90;
 /// Certificates start this long before they are made, so a node's clock a little behind still accepts them.
 const BACKDATE: TimeDelta = TimeDelta::hours(1);
@@ -419,7 +419,7 @@ async fn stored_root() -> Result<Option<(Authority, String)>, Error> {
     }))
 }
 
-/// The Fleet Root CA; the first call on a Gateway without one makes it.
+/// The Fleet Root CA; the first call on a Hub without one makes it.
 pub async fn root() -> Result<Authority, Error> {
     if let Some((root, _)) = stored_root().await? {
         return Ok(root);
@@ -564,7 +564,7 @@ async fn fresh(
     Ok((pki, record))
 }
 
-/// When the Gateway renews an intermediate that ends at `not_after`.
+/// When the Hub renews an intermediate that ends at `not_after`.
 pub fn renew_at(not_after: DateTime<Utc>) -> DateTime<Utc> {
     not_after - TimeDelta::days(RENEW_DAYS)
 }

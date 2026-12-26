@@ -888,7 +888,7 @@ fn readback_fails_agent() -> Application {
 }
 
 /// When a production deploy succeeds on the node and only readback fails (`deployment.selection_unconfirmed`),
-/// the Gateway still records the agent's Process result in one transaction.
+/// the Hub still records the agent's Process result in one transaction.
 #[laravel::test(app = readback_fails_agent)]
 async fn a_succeeded_release_whose_readback_fails_still_records_processes(app: Application) {
     use crate::db::{processes as pdb, routes as rdb};

@@ -1,6 +1,6 @@
 # Automated Conn iOS Signing and Polar In-Place Release
 
-This folder owns the standalone Python 3 stdlib signing and Polar delivery script embedded and invoked by the trusted `nick` Technician (`crates/agent/src/macos/polar_release.rs`):
+This folder owns the standalone Python 3 stdlib signing and Polar delivery script embedded and invoked by the trusted `nick` Orbit Agent (`crates/agent/src/macos/polar_release.rs`):
 
 | Script | Runs where | Embedded & invoked as |
 | --- | --- | --- |
@@ -11,11 +11,11 @@ No untrusted script from a checkout or build artifact is ever executed on physic
 ## End-to-End CI-Artifact Flow (Zero VMPal VMs)
 
 1. **CI Build, Attest & Verify (`.github/workflows/apple-signing-inputs.yml`)**: on a green `push` to protected `refs/heads/main` on `hardimpactdev/orbit`, `Build iOS unsigned (ios-arm64)` compiles `ConnCore.xcframework` and unsigned Release `Conn.app` (`CODE_SIGNING_ALLOWED=NO`, `OrbitAppCommit` stamped to `$GITHUB_SHA`), `Attest iOS unsigned provenance` attests the archive on GitHub-hosted Ubuntu, and `Verify iOS unsigned provenance` verifies the attestation, bundle layout, `Info.plist`, and thin arm64 iOS Mach-O before uploading `apple-signing-verified-commander-ios-arm64-<run_id>-<run_attempt>`.
-2. **Hub Discovery & Staging (`crates/gateway/src/gateway_release/polar.rs`)**: reuses the single `SigningInspection` from `signing.rs`, gates dispatch on `nick` advertising `macos.polar_release.ci_artifact`, downloads the verified outer ZIP (checking GitHub's immutable `sha256:` digest), extracts the single inner `conn-<ver>-ios-arm64-unsigned.zip`, stages it into `nick`'s JetStream in-bucket (`<prefix>-in-nick`), dispatches `PolarOrder::Prepare`, and deletes the staged object on every exit path.
+2. **Hub Discovery & Staging (`crates/hub/src/hub_release/polar.rs`)**: reuses the single `SigningInspection` from `signing.rs`, gates dispatch on `nick` advertising `macos.polar_release.ci_artifact`, downloads the verified outer ZIP (checking GitHub's immutable `sha256:` digest), extracts the single inner `conn-<ver>-ios-arm64-unsigned.zip`, stages it into `nick`'s JetStream in-bucket (`<prefix>-in-nick`), dispatches `PolarOrder::Prepare`, and deletes the staged object on every exit path.
 3. **Host Prepare on `nick` (`crates/agent/src/macos/polar_release.rs`)**: streams the unsigned ZIP from `nick`'s JetStream in-bucket, verifies `(sha256, bytes)`, inspects ZIP members + `Info.plist` (`OrbitAppCommit == source_commit`) + thin arm64 iOS Mach-O, reads live Polar installed build and ledger high-water via `ios_release.py status`, allocates a strictly monotonic decimal `CFBundleVersion` (`> max(installed_polar, 144, local_high_water)`), extracts with `/usr/bin/ditto`, stamps ONLY `CFBundleVersion` into `Conn.app/Info.plist` via `/usr/bin/plutil`, repacks with `/usr/bin/ditto`, verifies all non-`Info.plist` files are byte-identical and all other `Info.plist` keys are unchanged, assembles immutable v2 `evidence.json` (`conn-ios-unsigned-release-evidence/2`), and privately retains `(unsigned.zip, evidence.json)`.
 4. **Host Sign & Deliver on `nick` (`ios_release.py release`)**: revalidates the retained bundle and v2 evidence, signs with `Conn-Release.xcent` and pinned `conn.mobileprovision`, performs strict post-sign verification (certificate chain, entitlements, profile, non-executable file byte equality, stripped Mach-O equality), retains the signed archive privately, and installs in-place onto `Polar` (`app_launched: false`).
 
-## Exact Technician Worker Contract
+## Exact Orbit Agent Worker Contract
 
 ### 1. Host Status & High-Water Read (`ios_release.py status`)
 

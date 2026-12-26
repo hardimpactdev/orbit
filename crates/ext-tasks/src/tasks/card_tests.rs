@@ -94,7 +94,7 @@ async fn every_create_path_takes_the_next_number(_app: Application) {
 #[laravel::test(app = app)]
 #[expect(
     clippy::disallowed_methods,
-    reason = "migration tests need the SQLite transaction handle and run without a Gateway lock map"
+    reason = "migration tests need the SQLite transaction handle and run without a Hub lock map"
 )]
 async fn the_migration_numbers_existing_tasks_in_creation_order(_app: Application) {
     projects().await;

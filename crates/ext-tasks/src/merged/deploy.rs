@@ -12,12 +12,12 @@
 //! - `rolled_back` from `B` to `T`: each merged task whose commit `B` contains and `T` does not clears `deployed_at`
 //!   and records `deploy_outcome = rolled_back` with `deploy_commit = B`. A later verified release verifies it again.
 //!
-//! A compare GitHub could not answer changes nothing. A Project on the Gateway's release repository (Orbit itself)
-//! deploys through `hub.release`, so only Gateway releases verify its tasks, never its default Instance; every
+//! A compare GitHub could not answer changes nothing. A Project on the Hub's release repository (Orbit itself)
+//! deploys through `hub.release`, so only Hub releases verify its tasks, never its default Instance; every
 //! other Project follows its production Instance, or its default when it has none. A task merged before
 //! `merge_commit_sha` was recorded is never looked at.
 //!
-//! The signal can be lost to a Gateway restart, and `hub.release` restarts the Gateway itself, so Gateway start
+//! The signal can be lost to a Hub restart, and `hub.release` restarts the Hub itself, so Hub start
 //! replays the latest settled releases ([`reconcile_deployments`]); so does a newly recorded merge for its Project
 //! ([`after_merge`]), in case its release settled before the merge webhook arrived. A release reads every merged task
 //! it may concern, page by page, however old; a rollback asks GitHub only about tasks whose verified release the restored
@@ -46,7 +46,7 @@ pub(crate) async fn settled(host: &dyn Host, event: &DeploymentSettled) -> HostR
     apply(host, event, None).await
 }
 
-/// At Gateway start: the releases that decide what serves now apply again in the order they settled, as their signal may
+/// At Hub start: the releases that decide what serves now apply again in the order they settled, as their signal may
 /// have been lost.
 pub(crate) async fn reconcile_deployments(host: &dyn Host) -> HostResult<()> {
     let _serial = APPLY.lock().await;
@@ -86,9 +86,9 @@ async fn apply_paged(
     only: Option<i64>,
     page: i64,
 ) -> HostResult<()> {
-    let release_projects = host.gateway_release_projects().await?;
+    let release_projects = host.hub_release_projects().await?;
     let projects = match event.source {
-        DeploymentSource::GatewayRelease => release_projects,
+        DeploymentSource::HubRelease => release_projects,
         DeploymentSource::InstanceDeploy => event
             .project_id
             .filter(|project| !release_projects.contains(project))
@@ -120,7 +120,7 @@ struct Merged {
 }
 
 /// Whether `recorded`, the release whose outcome a task carries, is a later release of the same kind than `release`:
-/// replayed at Gateway start, an older release never undoes a newer one's outcome.
+/// replayed at Hub start, an older release never undoes a newer one's outcome.
 fn superseded(recorded: Option<&str>, release: &str) -> bool {
     let parse = |id: &str| {
         id.split_once(':')

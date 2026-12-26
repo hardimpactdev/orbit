@@ -38,7 +38,7 @@ pub(crate) enum Launch {
     /// rejected bearer): the first Orbit fetch may still connect a Hub-confirmed Node.
     DemoUntilOrbit,
     /// Empty and unconnected until the first Orbit fetch confirms the saved session with the
-    /// Hub (`ConnApp::finish_orbit_fetch`).
+    /// Hub (`ConnMacApp::finish_orbit_fetch`).
     AwaitOrbit,
 }
 

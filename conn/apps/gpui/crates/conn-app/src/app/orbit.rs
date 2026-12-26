@@ -2,14 +2,14 @@
 
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::orbit_sync::{ProfileFetchDone, ProfileRequest, ProfileTrigger};
 
 /// How often the Hub's `project-sync` snapshot is read again between other triggers.
 const PROJECT_SYNC_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
-impl ConnApp {
-    /// Listens to app-wide Orbit Gateway NATS notices (`FleetChanged`, `ProfileChanged`) on
+impl ConnMacApp {
+    /// Listens to app-wide Orbit Hub NATS notices (`FleetChanged`, `ProfileChanged`) on
     /// the shared `private-orbit` WebSocket so Nodes, Instances, and profiles refresh live.
     pub(super) fn pump_orbit_realtime(
         mut events: tokio::sync::broadcast::Receiver<conn_desktop::orbit::OrbitRealtimeEvent>,
@@ -53,7 +53,7 @@ impl ConnApp {
                         // Bridged web panels receive `orbit.pull_requests.invalidation` directly over SSE.
                     }
                     conn_desktop::orbit::OrbitRealtimeEvent::AnnotationsInvalidated => {
-                        // Commander annotation views subscribe in a later slice (8D-1b).
+                        // Conn annotation views subscribe in a later slice (8D-1b).
                     }
                 });
                 if alive.is_err() {
@@ -213,7 +213,7 @@ impl ConnApp {
 
     /// Background refresh of the Orbit Nodes & Instances fleet triggered by Orbit NATS notices.
     pub(super) fn refresh_orbit_fleet(&mut self, cx: &mut Context<'_, Self>) {
-        // Tests count the request instead: the Gateway is not there, and a Tokio task finishing
+        // Tests count the request instead: the Hub is not there, and a Tokio task finishing
         // after a `#[gpui::test]` trips the next test's `TestScheduler`.
         #[cfg(test)]
         if conn_ui::in_test() && self.orbit.fleet_client.is_none() {
@@ -333,7 +333,7 @@ impl ConnApp {
         }
     }
 
-    /// Syncs workspaces, appearance, and desktop settings from Orbit Gateway on `live::RT`. One
+    /// Syncs workspaces, appearance, and desktop settings from Orbit Hub on `live::RT`. One
     /// read runs at a time: a request while one runs is read once right after it
     /// ([`crate::orbit_sync::ProfileFetches`]).
     pub(crate) fn sync_orbit_profile(
@@ -817,26 +817,26 @@ pub(crate) mod project_sync_tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use conn_desktop::orbit::{GatewayError, GatewayRequest, GatewayResponse, GatewayTransport};
+    use conn_desktop::orbit::{HubError, HubRequest, HubResponse, HubTransport};
 
-    /// A Gateway that answers each read with the next scripted response, and each Project icon
+    /// A Hub that answers each read with the next scripted response, and each Project icon
     /// write with the next scripted write answer, recording the writes it was sent.
     #[derive(Default)]
     pub(crate) struct ScriptedHub {
-        responses: Mutex<VecDeque<Result<GatewayResponse, GatewayError>>>,
-        write_responses: Mutex<VecDeque<GatewayResponse>>,
+        responses: Mutex<VecDeque<Result<HubResponse, HubError>>>,
+        write_responses: Mutex<VecDeque<HubResponse>>,
         writes: Mutex<Vec<(String, serde_json::Value)>>,
     }
 
     impl ScriptedHub {
         pub(crate) fn push_json(&self, body: &serde_json::Value) {
-            self.push(Ok(GatewayResponse {
+            self.push(Ok(HubResponse {
                 status: 200,
                 body: body.to_string(),
             }));
         }
 
-        pub(crate) fn push(&self, response: Result<GatewayResponse, GatewayError>) {
+        pub(crate) fn push(&self, response: Result<HubResponse, HubError>) {
             self.responses
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -848,7 +848,7 @@ pub(crate) mod project_sync_tests {
             self.write_responses
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push_back(GatewayResponse {
+                .push_back(HubResponse {
                     status,
                     body: body.to_string(),
                 });
@@ -863,14 +863,13 @@ pub(crate) mod project_sync_tests {
         }
     }
 
-    impl GatewayTransport for ScriptedHub {
+    impl HubTransport for ScriptedHub {
         fn send(
             &self,
-            request: GatewayRequest,
-        ) -> conn_desktop::orbit::gateway::BoxFuture<'_, Result<GatewayResponse, GatewayError>>
-        {
-            if request.method == conn_desktop::orbit::gateway::GatewayMethod::Patch {
-                assert!(request.root, "a Project write goes to the Gateway root");
+            request: HubRequest,
+        ) -> conn_desktop::orbit::hub::BoxFuture<'_, Result<HubResponse, HubError>> {
+            if request.method == conn_desktop::orbit::hub::HubMethod::Patch {
+                assert!(request.root, "a Project write goes to the Hub root");
                 assert!(request.path.starts_with("/projects/"), "{}", request.path);
                 let body = request
                     .body
@@ -886,7 +885,7 @@ pub(crate) mod project_sync_tests {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .pop_front()
-                    .ok_or_else(|| GatewayError::Network("no write script".to_owned()));
+                    .ok_or_else(|| HubError::Network("no write script".to_owned()));
                 return Box::pin(async move { next });
             }
             assert_eq!(
@@ -898,12 +897,12 @@ pub(crate) mod project_sync_tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .pop_front()
-                .unwrap_or_else(|| Err(GatewayError::Network("no script".to_owned())));
+                .unwrap_or_else(|| Err(HubError::Network("no script".to_owned())));
             Box::pin(async move { next })
         }
     }
 
-    impl super::ConnApp {
+    impl super::ConnMacApp {
         /// Reads through `hub` from now on, as a fresh Hub identity.
         pub(crate) fn install_project_sync_for_test(&mut self, hub: Arc<ScriptedHub>) {
             self.orbit.project_sync.install(hub);
@@ -951,7 +950,7 @@ pub(crate) mod project_sync_tests {
             cx: &mut gpui_kit::Context<'_, Self>,
         ) {
             self.finish_orbit_fetch(
-                Err(conn_desktop::orbit::ProfileError::Gateway {
+                Err(conn_desktop::orbit::ProfileError::Hub {
                     code: "unauthorized".to_owned(),
                     message: "refused".to_owned(),
                     status: 401,

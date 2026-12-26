@@ -1,6 +1,6 @@
 //! `pki.renew`: the node takes a new intermediate CA under the same Fleet Root CA before its old one runs out.
 //!
-//! The Gateway sends it on its own, when the stored intermediate has fewer than 90 days left. The agent writes the
+//! The Hub sends it on its own, when the stored intermediate has fewer than 90 days left. The agent writes the
 //! intermediate into Caddy's storage and has Caddy read it again ([`roles::caddy::renew`]), the same steps a converge
 //! runs, and records it in `<state>/pki.json` only once Caddy took it. Nothing else on the node changes. A role whose
 //! mark said it was in sync before stays in sync: its mark takes the digest of its steps with the new PKI. A role that

@@ -133,7 +133,7 @@ impl StoreRead<'_> {
         self.visibility(id, &runs, &attempts)
     }
 
-    /// Index rows with their stored items in place (T3's `materializeHistoryRows`).
+    /// Index rows with their stored items in place (upstream's `materializeHistoryRows`).
     fn materialize_rows(&self, rows: Vec<Value>) -> StoreResult<Vec<Value>> {
         let mut stmt = self
             .conn
@@ -945,10 +945,10 @@ impl StoreRead<'_> {
     /// `GET /api/orchestration/threads/:threadId/transcript`, encoded: the thread's visible
     /// turn items read one at a time in timeline order, written straight into the JSON body.
     /// It stops at the first row that would make the file the client builds (the header line
-    /// plus one line per item, T3's `getThreadTranscript`) pass `limit` bytes, so a long
+    /// plus one line per item, upstream's `getThreadTranscript`) pass `limit` bytes, so a long
     /// thread never sits in memory whole. Only runs and attempts are read as a whole.
     ///
-    /// A run fork that is not a side chat starts with the history it inherits, as T3's
+    /// A run fork that is not a side chat starts with the history it inherits, as upstream's
     /// `buildVisibleTurnItems`: the source's rows through the fork run (recursively for a fork
     /// of a fork), then the synthetic fork marker, then its own rows.
     pub(crate) fn thread_transcript(
@@ -1098,7 +1098,7 @@ impl StoreRead<'_> {
     }
 
     /// `visibleTurnItemsThroughRun`: what a fork of `source` at `run_id`, made at
-    /// `fork_created_at`, inherits. `seen` guards against a cycle, as T3's `seenThreadIds`.
+    /// `fork_created_at`, inherits. `seen` guards against a cycle, as upstream's `seenThreadIds`.
     fn transcript_inherited(
         &self,
         source_id: &str,
@@ -1107,7 +1107,7 @@ impl StoreRead<'_> {
         seen: &mut Vec<String>,
         out: &mut Vec<Segment>,
     ) -> StoreResult<()> {
-        // A deleted source keeps its rows, and T3 still shows them in the fork.
+        // A deleted source keeps its rows, and upstream still shows them in the fork.
         let Some(source) = self.stored_thread(source_id)? else {
             return Ok(());
         };

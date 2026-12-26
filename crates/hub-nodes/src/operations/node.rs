@@ -13,7 +13,7 @@ use uuid::Uuid;
 /// node.add: bootstraps the node over SSH (NATS key, login user, agent unit), waits for the agent's first heartbeat
 /// with its seal key, sends `node.setup`, then `role.add` for each role not yet active. It is one whole action in
 /// steps, as Orbit's enrollment: the bootstrap and `node.setup` are recorded when they finish, and a node.add that
-/// runs again after a Gateway restart skips them. So it never logs in over SSH again once the bootstrap finished (after
+/// runs again after a Hub restart skips them. So it never logs in over SSH again once the bootstrap finished (after
 /// `node.setup` with `harden_ssh` root may no longer log in), never replaces the NATS key the agent runs with, and
 /// waits for the role install in flight under the order id it had. When it fails, every role it did not install is
 /// marked `failed`. A failure before check-in also revokes the node's NATS and WireGuard keys. The recorded seal key or a finished
@@ -341,7 +341,7 @@ async fn register_agent_tool(node: &str, output: &Value) -> Result<(), JobError>
     .map_err(|error| db_err(error).into())
 }
 
-/// Builds `node.setup` params with the Gateway's SSH login key and stored Fleet Root CA PEM.
+/// Builds `node.setup` params with the Hub's SSH login key and stored Fleet Root CA PEM.
 pub async fn node_setup_params(
     login_user: &str,
     login_key: &str,
@@ -799,7 +799,7 @@ async fn remove_online_node(
             out
         }
     };
-    // Roles deleted before a Gateway restart are no longer in `node_roles`, so include any role
+    // Roles deleted before a Hub restart are no longer in `node_roles`, so include any role
     // whose `role.remove.<role>` step is recorded on this Operation.
     let roles_removed = match operation {
         Some(op) => {
@@ -834,7 +834,7 @@ async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), 
     }
 }
 
-/// `node.agent_remove`: contacts Technician on the serving host with `node.remove`
+/// `node.agent_remove`: contacts Orbit Agent on the serving host with `node.remove`
 /// (`remove_firewall: true`) so it stops itself, removes its unit/env/nkey/state and deletes its
 /// `inet <prefix>_firewall` table, then returns the serving host's record to agentless while
 /// keeping its WireGuard key/IP, roles, and access grants intact.
@@ -842,7 +842,7 @@ pub async fn node_agent_remove(state: AppState, node: String) -> JobResult {
     if !state.is_serving_node(&node) {
         return Err(JobError::coded(
             "node.not_serving_host",
-            "Only the Gateway's serving host can return to agentless; use node:remove for other Nodes.",
+            "Only the Hub's serving host can return to agentless; use node:remove for other Nodes.",
         ));
     }
     let Some(record) = load_node(&node).await? else {

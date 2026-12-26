@@ -139,7 +139,7 @@ impl<H: Host> NativeRunner<H> {
         state.snapshot()
     }
 
-    /// Returns whether startup recovery should run for this Technician instance (either native
+    /// Returns whether startup recovery should run for this Orbit Agent instance (either native
     /// execution is explicitly opted in, or durable slot state exists on disk from a prior run).
     #[must_use]
     pub fn should_recover_on_startup(&self) -> bool {
@@ -1274,7 +1274,7 @@ impl<H: Host> NativeRunner<H> {
                     action_id,
                     ActionError::coded(
                         TARGET_MISMATCH_CODE,
-                        "ci.scaleset_run target 'linux_incus' is not supported on a native macOS Technician",
+                        "ci.scaleset_run target 'linux_incus' is not supported on a native macOS Orbit Agent",
                     ),
                 );
             }

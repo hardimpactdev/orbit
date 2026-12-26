@@ -8,7 +8,7 @@ use orbit_proto::action;
 use serde_json::{Value, json};
 
 use crate::{
-    api::tests::{GatewayRequests, assert_operations_hold_none_of, record_serving, state},
+    api::tests::{HubRequests, assert_operations_hold_none_of, record_serving, state},
     bus::{Bus, fake::Agent},
     db,
 };

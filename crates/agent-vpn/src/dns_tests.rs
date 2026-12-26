@@ -144,7 +144,7 @@ fn an_invalid_saved_zone_is_refused_and_left_on_disk() {
     assert!(err.contains("vpn.dns_zone_invalid"), "{err}");
     assert!(err.contains("dns.json"), "names the file: {err}");
     assert_eq!(fs::read(file.path()).unwrap(), invalid);
-    // A valid zone from the Gateway replaces it.
+    // A valid zone from the Hub replaces it.
     assert_eq!(
         file.apply(published("127.0.0.1", zone())).unwrap()["changed"],
         true

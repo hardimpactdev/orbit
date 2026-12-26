@@ -8,9 +8,9 @@
 //! its own line there.
 //!
 //! Sign-in (`provider.auth.*`): see `provider_auth`. Claude, Codex (`setupMode` other than
-//! `managed`) and Grok are CLI-owned in T3 too: their instances carry no
+//! `managed`) and Grok are CLI-owned in upstream too: their instances carry no
 //! `ProviderAuthController`, their entries say `setup.canAuthenticate: false`, and every
-//! `provider.auth.*` call for them answers T3's `ProviderSetupError`. No CLI starts.
+//! `provider.auth.*` call for them answers upstream's `ProviderSetupError`. No CLI starts.
 //!
 //! Install and update (`provider.install.*`, `server.updateProvider`): not served, by
 //! decision (Nick, 2026-11-20). Orbit installs and updates every provider CLI and owns
@@ -46,14 +46,14 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
     super::provider_auth::register(table, deps);
 }
 
-/// Tells config streams that a provider entry changed (T3's `ProviderRegistry.streamChanges`),
+/// Tells config streams that a provider entry changed (upstream's `ProviderRegistry.streamChanges`),
 /// and holds the clients' activity leases that let the periodic probe run
 /// (`BackgroundPolicy`: `reportClientActivity`, `shouldRunScopeWork`).
 #[derive(Clone, Debug, Default)]
 pub struct ProviderStatus {
     revision: conn_provider::StatusNotifier,
     leases: Arc<std::sync::Mutex<Vec<Lease>>>,
-    /// The full probe pass in flight (T3's `refreshAllInFlightRef`): later callers wait for it.
+    /// The full probe pass in flight (upstream's `refreshAllInFlightRef`): later callers wait for it.
     pass: Arc<std::sync::Mutex<Option<watch::Receiver<bool>>>>,
 }
 
@@ -61,7 +61,7 @@ pub struct ProviderStatus {
 #[derive(Clone, Debug)]
 struct Lease {
     client_id: String,
-    /// When it was taken, on both clocks: T3 expires leases by the wall clock
+    /// When it was taken, on both clocks: upstream expires leases by the wall clock
     /// (`isLeaseActive`), so a lease taken before a container froze ends on wake.
     since: Mark,
     ttl: Duration,
@@ -164,8 +164,8 @@ impl ProviderStatus {
     }
 
     /// `shouldRunOpportunisticWork`: an active foreground lease from a client that is not
-    /// held back by its low power mode. T3 also pauses for host power (locked, low power,
-    /// battery, heat); this server reads no host power state, as T3 with a stale snapshot.
+    /// held back by its low power mode. Upstream also pauses for host power (locked, low power,
+    /// battery, heat); this server reads no host power state, as upstream with a stale snapshot.
     pub fn opportunistic(&self, settings: &serde_json::Map<String, Value>) -> bool {
         self.opportunistic_at(pause_when_client_low_power(settings), &Mark::now())
     }
@@ -305,7 +305,7 @@ async fn discover_on_refresh(deps: &Deps) {
     }
 }
 
-/// T3's `refreshAll`: one full pass at a time, which every caller joins. The pass runs on its
+/// Upstream's `refreshAll`: one full pass at a time, which every caller joins. The pass runs on its
 /// own task, so a caller that goes away (a closed connection) does not stop it for the
 /// others. It probes the instances at once.
 pub async fn refresh_all(deps: &Deps) {
@@ -346,7 +346,7 @@ pub async fn refresh_all(deps: &Deps) {
 
 /// The model refresh of `server.refreshProviders` with `refreshModels`, after the probe: each
 /// provider (all, or the one named) that has one, and whose entry is enabled and installed,
-/// lists its models again and is probed once more. The first failure answers T3's
+/// lists its models again and is probed once more. The first failure answers upstream's
 /// `ProviderSetupError` with operation `refresh-models`.
 pub async fn refresh_models(deps: &Deps, only: Option<&str>) -> Result<(), Failure> {
     let checked_at = conn_support::time::iso_from_ms(conn_support::time::now_ms());
@@ -449,9 +449,9 @@ async fn refresh_on_interval(deps: &Deps, recheck: bool) -> bool {
     again
 }
 
-/// T3's managed provider loop: probe once the server listens, again when an instance's
+/// Upstream's managed provider loop: probe once the server listens, again when an instance's
 /// settings entry changes, and every `providerHealthRefreshInterval` (5 minutes by default)
-/// while a client in the foreground asks for provider status (T3's `BackgroundPolicy`
+/// while a client in the foreground asks for provider status (upstream's `BackgroundPolicy`
 /// demand gate, with leases from `server.reportClientActivity`). A failed periodic check over
 /// a ready provider is rechecked after 30 s before it shows (`FAILED_CHECK_RECHECK_DELAY`),
 /// and a disabled instance is not probed on the interval. Not ported: host power and client
@@ -882,7 +882,7 @@ mod tests {
         assert!(status.leases().len() <= MAX_LEASES);
     }
 
-    /// T3's default `grok` instance: listed, off, and probed with nothing until settings
+    /// Upstream's default `grok` instance: listed, off, and probed with nothing until settings
     /// enable it. A refresh tells the config streams.
     #[tokio::test]
     async fn the_default_grok_instance_is_listed_disabled() {
@@ -915,7 +915,7 @@ mod tests {
                "scopes": [{"type": "provider-status"}]})
     }
 
-    /// A lease taken before Orbit froze the container ends on wake by the wall clock, as T3's
+    /// A lease taken before Orbit froze the container ends on wake by the wall clock, as upstream's
     /// `isLeaseActive` (`BackgroundPolicy.ts`), whether or not the monotonic clock moved. A
     /// wall clock stepped back does not keep it alive.
     #[test]
@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     /// A thaw after a long freeze in which the monotonic clock ran on: the 5-minute interval
-    /// fires once, not once per missed interval, as T3's `Effect.sleep` loop
+    /// fires once, not once per missed interval, as upstream's `Effect.sleep` loop
     /// (`managedProvider.ts`). The lease here is renewed on wake.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn the_probe_interval_fires_once_after_a_long_freeze() {

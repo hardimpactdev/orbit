@@ -1,6 +1,6 @@
 //! Background work of a flavor with `deferFinalizeForBackgroundWork` and
 //! `enablePostSettleContinuation` (Grok): background shell tasks and monitors outlive the
-//! prompt, the turn finalizes once they end (after T3's 3 s debounce), and the agent's own
+//! prompt, the turn finalizes once they end (after upstream's 3 s debounce), and the agent's own
 //! wake turn after the settle is buffered and replayed by a continuation turn that sends no
 //! prompt. The rules follow `makeAcpAdapterV2` (`adapter.ts`): `emitTool`'s background part,
 //! `hasDeferredBackgroundWork`, `scheduleDeferredFinalize`, `bufferPostSettleWake`,
@@ -9,9 +9,9 @@
 //! `startTurnUnlocked`.
 //!
 //! Bounds: per turn, the maps hold one entry per background tool of the turn and go with it.
-//! Per session, the task id sets hold at most [`TASK_IDS_KEPT`] ids (T3: no bound), the ended
-//! tombstones [`ENDED_TASKS_KEPT`] (as T3), and the wake buffer [`WAKE_FRAMES_KEPT`] frames
-//! (T3: no bound); a frame past the bound is dropped and logged.
+//! Per session, the task id sets hold at most [`TASK_IDS_KEPT`] ids (upstream: no bound), the ended
+//! tombstones [`ENDED_TASKS_KEPT`] (as upstream), and the wake buffer [`WAKE_FRAMES_KEPT`] frames
+//! (upstream: no bound); a frame past the bound is dropped and logged.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -478,7 +478,7 @@ impl<E: Env> Mapper<E> {
                     t.bg.prompt_settled_status
                         .clone()
                         .unwrap_or_else(|| "completed".into());
-                // The 50 ms text flush is due long before the 3 s debounce; T3's test clock
+                // The 50 ms text flush is due long before the 3 s debounce; upstream's test clock
                 // fires it on the same advance.
                 out = self.flush_text();
                 // So is the 400 ms subagent flush.
@@ -1134,7 +1134,7 @@ impl<E: Env> Mapper<E> {
                 );
             }
         }
-        // T3 also records the text in its loaded history snapshot; this server keeps none.
+        // Upstream also records the text in its loaded history snapshot; this server keeps none.
     }
 
     /// The post-settle wake check of `handleSessionUpdate`. Returns `true` when the

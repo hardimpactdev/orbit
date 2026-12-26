@@ -110,7 +110,7 @@ impl AssignmentPhase {
         )
     }
 
-    /// Whether Hub may have already dispatched `ci.scaleset_run` to the Technician.
+    /// Whether Hub may have already dispatched `ci.scaleset_run` to the Orbit Agent.
     #[must_use]
     pub const fn may_have_dispatched_order(self) -> bool {
         matches!(
@@ -187,7 +187,7 @@ pub struct AssignmentRecord {
     pub runner_name: Option<String>,
     pub runner_id: Option<i64>,
     pub order_id: Option<String>,
-    pub technician_slot: Option<String>,
+    pub agent_slot: Option<String>,
     pub phase: AssignmentPhase,
     pub hub_cleanup_verified: bool,
     pub agent_cleanup_verified: bool,
@@ -335,7 +335,7 @@ fn decode_assignment(r: &Row) -> Result<AssignmentRecord> {
         runner_name: r.try_get(22)?,
         runner_id: r.try_get(23)?,
         order_id: r.try_get(24)?,
-        technician_slot: r.try_get(25)?,
+        agent_slot: r.try_get(25)?,
         phase,
         hub_cleanup_verified: r.try_get::<i64>(27)? != 0,
         agent_cleanup_verified: r.try_get::<i64>(28)? != 0,
@@ -827,16 +827,16 @@ pub async fn record_dispatching_order(
     Ok(())
 }
 
-/// Records that Technician slot cleanup has been verified (and optional Technician slot label).
+/// Records that Orbit Agent slot cleanup has been verified (and optional Orbit Agent slot label).
 pub async fn mark_agent_cleanup_verified(
     operation_id: Uuid,
-    technician_slot: Option<&str>,
+    agent_slot: Option<&str>,
     next_phase: Option<AssignmentPhase>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let op_id = operation_id.to_string();
     let now = ts(now);
-    match (technician_slot, next_phase) {
+    match (agent_slot, next_phase) {
         (Some(slot), Some(phase)) => {
             sql("UPDATE ci_scaleset_macos_assignments
                  SET agent_cleanup_verified = 1, technician_slot = ?2, phase = ?3, updated_at = ?4
@@ -896,7 +896,7 @@ pub async fn set_assignment_phase(
     Ok(())
 }
 
-/// Marks the assignment cleaned on BOTH Hub and Technician, releasing its `host_slot` and label.
+/// Marks the assignment cleaned on BOTH Hub and Orbit Agent, releasing its `host_slot` and label.
 pub async fn mark_assignment_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE ci_scaleset_macos_assignments
          SET phase = ?2, hub_cleanup_verified = 1, agent_cleanup_verified = 1,
@@ -986,7 +986,7 @@ pub struct SetSummary {
 }
 
 /// One non-cleaned native macOS assignment as `ci:inventory` lists it. It never reads the order,
-/// queue job, request or Technician slot.
+/// queue job, request or Orbit Agent slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssignmentSummary {
     pub operation_id: Uuid,

@@ -18,7 +18,7 @@
 //!   first release.
 //! - `instance.deploy` and `instance.rollback`: one release, phase by phase ([`flow`]).
 //! - `instance.release_read`: what serves, checked against the link and Caddy's upstream.
-//! - `instance.capacity_read`: the figures the Gateway's capacity check needs.
+//! - `instance.capacity_read`: the figures the Hub's capacity check needs.
 //! - `instance.destroy` (`"flavor": "production"`): every release container, the volume and the node's files.
 //! - `instance.transfer_export`, `instance.transfer_import` and `instance.transfer_restore` (`"flavor": "production"`):
 //!   the live release, the volume and the release state move to another node, or serve again on this one ([`transfer`]).
@@ -57,7 +57,7 @@ pub struct ReleaseParams {
     flavor: String,
     pub instance_id: u64,
     pub instance_name: String,
-    /// The Gateway's Operation id: names the seal and the journal.
+    /// The Hub's Operation id: names the seal and the journal.
     pub operation: String,
     pub commit: String,
     #[serde(default)]
@@ -76,7 +76,7 @@ pub struct ReleaseParams {
     /// Workspace paths that live on the shared volume (Orbit's default: the application's `storage`).
     #[serde(default)]
     pub shared_paths: Vec<String>,
-    /// The `.env` the Gateway rendered. A secret.
+    /// The `.env` the Hub rendered. A secret.
     pub environment: String,
     #[serde(default)]
     pub steps: Vec<Step>,
@@ -314,7 +314,7 @@ struct EnvironmentParams {
     role: ReleaseRole,
     instance_id: u64,
     application: String,
-    /// The `.env` the Gateway rendered. A secret.
+    /// The `.env` the Hub rendered. A secret.
     environment: String,
     /// The Processes to restart when they run, `{process_id, name}`.
     #[serde(default)]
@@ -327,7 +327,7 @@ struct ProcessRef {
     name: String,
 }
 
-/// `instance.release_environment`: Orbit's production `env:sync`. The live release gets the Gateway's `.env`, its
+/// `instance.release_environment`: Orbit's production `env:sync`. The live release gets the Hub's `.env`, its
 /// configuration cache again when it has one, a web server reload and the restart of its running Processes in
 /// `restart`. Answers `{live, runtime, restarted}`.
 pub fn release_environment(ctx: &Context, params: &Value) -> Result<Value, ActionError> {

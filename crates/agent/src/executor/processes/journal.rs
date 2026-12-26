@@ -18,7 +18,7 @@ use std::{
 /// systemd's `journalctl`, present on every supported Ubuntu node.
 pub const JOURNALCTL: &str = "/usr/bin/journalctl";
 /// How long one `journalctl` read may take before the agent kills it and fails the read.
-/// Stays below the Gateway's 30-second `process.logs` order timeout.
+/// Stays below the Hub's 30-second `process.logs` order timeout.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(25);
 /// One text format for bounded journal reads.
 pub const TEXT_FORMAT: [&str; 2] = ["--output=short-iso", "--utc"];

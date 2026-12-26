@@ -26,7 +26,7 @@ use crate::release_storage::{ArtifactKey, MAX_RELEASES_PER_ARTIFACT_LIMIT};
 /// Supported schema version for `release-pipelines.toml`.
 pub const RELEASE_PIPELINES_SCHEMA_VERSION: u32 = 1;
 
-/// Optional environment variable pointing at a TOML file to idempotently import on Gateway boot.
+/// Optional environment variable pointing at a TOML file to idempotently import on Hub boot.
 pub const ENV_RELEASE_PIPELINES_CONFIG: &str = "ORBIT_RELEASE_PIPELINES_CONFIG";
 
 /// Maximum accepted TOML file size for startup or API import (512 KiB).
@@ -1180,7 +1180,7 @@ pub async fn delivery_target_artifact_key(
 }
 
 /// Reads an optional `ORBIT_RELEASE_PIPELINES_CONFIG` file path and idempotently imports any
-/// declared release pipelines into SQLite on Gateway startup. Never panics or logs secrets.
+/// declared release pipelines into SQLite on Hub startup. Never panics or logs secrets.
 pub async fn import_configured_file_on_startup() {
     let Ok(raw_path) = std::env::var(ENV_RELEASE_PIPELINES_CONFIG) else {
         return;

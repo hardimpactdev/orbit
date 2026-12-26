@@ -104,7 +104,7 @@ pub fn project(s: &Settings, flavor: Flavor) -> String {
 
 /// Whether the node's settings name `nested_fleet`.
 pub fn hosts_nested(s: &Settings) -> bool {
-    // The persisted Gateway settings, as [`project`] reads them: an action's settings may not carry them loaded.
+    // The persisted Hub settings, as [`project`] reads them: an action's settings may not carry them loaded.
     let read;
     let rs = match &s.role_settings {
         Some(rs) => Some(rs),
@@ -1734,7 +1734,7 @@ pub struct Host {
     pub pkg_cache_volume: String,
     /// The folder on the node's btrfs root a nested node's pool lives in.
     pub nested_source: String,
-    /// Parent ZFS dataset from the Gateway on which a missing pool creates `<parent>/<pool>`.
+    /// Parent ZFS dataset from the Hub on which a missing pool creates `<parent>/<pool>`.
     pub zfs_parent_dataset: Option<String>,
     /// Explicit ZFS ARC cap in bytes; when `None`, Orbit's default applies on ZFS pools.
     pub zfs_arc_max: Option<u64>,
@@ -2147,7 +2147,7 @@ pub fn converge_zfs_arc(
 /// Converges the pool ([`pool_order`]), the ZFS ARC cap (on ZFS pools), the bridge, the egress
 /// proxy, the guard ACL, the project, its default profile, and the existing containers
 /// ([`converge_existing_instances`]). Answers whether anything changed.
-/// `dev_addresses` are the Gateway's recorded development container addresses by container name;
+/// `dev_addresses` are the Hub's recorded development container addresses by container name;
 /// with them, each running container whose NIC reserves no address is pinned
 /// ([`pin_running_addresses`]). Answers whether anything changed and each container left unpinned, as a problem that
 /// names it.
@@ -2557,7 +2557,7 @@ struct Pins {
 /// address on its NIC), so a reboot past its lease cannot hand it another and Caddy keeps reaching it. Create, sleep,
 /// a booting wake and a transfer pin too; this covers containers made before that, which never sleep.
 ///
-/// `recorded` is the Gateway's recorded address by container name, the upstream Caddy routes to. A container it does
+/// `recorded` is the Hub's recorded address by container name, the upstream Caddy routes to. A container it does
 /// not name, a stopped one, or one whose NIC already reserves an address is left as it is. The container's current
 /// address (`read_address`) is pinned (`pin`) only when it is the recorded one. A container that holds no address yet
 /// is booting or going to sleep: it is skipped, since its create, wake or sleep pins it. A container that holds another
@@ -2613,12 +2613,12 @@ where
                     continue;
                 }
                 Ok(Some(other)) => format!(
-                    "{project}/{name}: instance.address_changed: eth0 reserves {other}, the Gateway records {want}"
+                    "{project}/{name}: instance.address_changed: eth0 reserves {other}, the Hub records {want}"
                 ),
                 Err(err) => format!("{project}/{name}: pin {want}: {err}"),
             },
             Ok(Some(got)) => format!(
-                "{project}/{name}: instance.address_changed: the container holds {got}, the Gateway records {want}; not pinned"
+                "{project}/{name}: instance.address_changed: the container holds {got}, the Hub records {want}; not pinned"
             ),
             Ok(None) => {
                 tracing::info!(%project, container = %name, "the container holds no address yet; its pin waits");
@@ -4668,9 +4668,9 @@ mod tests {
         assert!(!prof.devices[RUNTIME_DEVICE].contains_key("security.shifted"));
     }
 
-    /// The build scrubs nothing T3 left behind because no step of it may write any.
+    /// The build scrubs nothing upstream left behind because no step of it may write any.
     #[test]
-    fn no_image_carries_a_t3_artifact() {
+    fn no_image_carries_a_upstream_artifact() {
         let s = settings("orbit");
         for flavor in [Flavor::Development, Flavor::Production] {
             let text = recipe_text(&recipe(&s, flavor)).to_ascii_lowercase();
@@ -4911,7 +4911,7 @@ mod tests {
         assert!(!config.contains_key("restricted.containers.nesting"));
     }
 
-    /// An action's settings carry no Gateway settings loaded; the node still hosts nested fleets when its persisted
+    /// An action's settings carry no Hub settings loaded; the node still hosts nested fleets when its persisted
     /// settings name `nested_fleet`, so a nested Instance's Processes and files are found in the nested project.
     #[test]
     fn hosts_nested_reads_the_persisted_settings() {

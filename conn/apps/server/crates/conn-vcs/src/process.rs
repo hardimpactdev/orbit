@@ -253,7 +253,7 @@ impl Drop for GroupKill {
 }
 
 /// The code in [`ProcessError::Exit`] for a child that a signal ended (`ExitStatus::code` is
-/// `None`). T3 fails such a command before a caller sees an exit code.
+/// `None`). Upstream fails such a command before a caller sees an exit code.
 pub const SIGNALLED: i32 = -1;
 
 async fn run(command: GitCommand, scan: Option<Scanner<'_>>) -> Result<GitOutput, ProcessError> {

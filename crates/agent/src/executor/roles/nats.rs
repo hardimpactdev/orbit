@@ -51,7 +51,7 @@ const UNIT_TEMPLATE: &str = include_str!(concat!(
     "/assets/systemd/nats-server.service"
 ));
 
-// The broker's names, its paths and the handoff primitives live in the agent library, so the Gateway runs the same code
+// The broker's names, its paths and the handoff primitives live in the agent library, so the Hub runs the same code
 // in-process for a local agentless Hub.
 #[cfg(test)]
 pub(crate) use orbit_agent::broker_handoff::{
@@ -813,7 +813,7 @@ pub(crate) mod tests {
             authorization: Authorization {
                 issuer: "AISSUER".into(),
                 hub: Some("UGATEWAY".into()),
-                gateway: None,
+                former: None,
             },
             websocket: websocket.then(|| Websocket {
                 listen: "10.44.0.9:4223".parse().unwrap(),
@@ -1243,7 +1243,7 @@ pub(crate) mod tests {
         let (b, mut host) = adopted(dir.path(), &legacy);
         let before = fs::read_to_string(&b.paths.config).unwrap();
         let mut both = legacy.clone();
-        both.authorization.gateway = both.authorization.hub.replace("UHUB".into());
+        both.authorization.former = both.authorization.hub.replace("UHUB".into());
         let b = Broker {
             config: Some(both.clone()),
             ..b
@@ -1275,7 +1275,7 @@ pub(crate) mod tests {
 
         // Retiring the former user restarts it once more. A broker that admits none of the Hub's users is not its own.
         let mut hub = both;
-        hub.authorization.gateway = None;
+        hub.authorization.former = None;
         let mut o = running(&hub);
         o.config = Some(text);
         let paths = Paths::default();
@@ -2033,8 +2033,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut c = config(true);
-        let gateway = "UA6KOMQ67XOE3FHE37W4OXADVXVYISBNLTBUT2LSY5VFKAIJ7CRDR2RZ";
-        c.authorization.hub = Some(gateway.into());
+        let former = "UA6KOMQ67XOE3FHE37W4OXADVXVYISBNLTBUT2LSY5VFKAIJ7CRDR2RZ";
+        c.authorization.hub = Some(former.into());
         fs::write(
             &conf,
             config_text(&c, pem.to_str().unwrap(), Some("hub-broker")),
@@ -2076,7 +2076,7 @@ pub(crate) mod tests {
         assert!(got.jetstream);
         assert_eq!(got.store_dir.as_deref(), Some(STORE_DIR));
         assert_eq!(got.issuer.as_deref(), Some("AISSUER"));
-        assert_eq!(got.users, vec![gateway.to_owned()]);
+        assert_eq!(got.users, vec![former.to_owned()]);
         assert_eq!(got.websocket_cert_file.as_deref(), pem.to_str());
         assert_eq!(
             got.websocket_certificate_sha256,

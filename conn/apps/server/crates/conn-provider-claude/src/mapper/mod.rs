@@ -1434,7 +1434,7 @@ impl<E: Env> Mapper<E> {
             "compact_boundary" => {
                 let id = msg.uuid.unwrap_or_default();
                 let meta = msg.compact_metadata.unwrap_or(Value::Null);
-                // T3 takes the turn's compaction row whatever its status.
+                // Upstream takes the turn's compaction row whatever its status.
                 let mut item = match turn.compaction.take() {
                     Some(existing) => existing,
                     None => {
@@ -1634,7 +1634,7 @@ impl<E: Env> Mapper<E> {
             let failure = (status == TurnStatus::Failed).then(|| {
                 let mut failure = notices::result_failure(&msg, hint.as_deref(), usage_limited)
                     .unwrap_or_else(|| notices::failure("provider_error", "", None, None));
-                // T3's `ClaudeConversationNotFoundError`, not the CLI's text.
+                // Upstream's `ClaudeConversationNotFoundError`, not the CLI's text.
                 if msg.conversation_not_found() {
                     failure["message"] = json!(crate::protocol::CONVERSATION_NOT_FOUND_DETAIL);
                 }
@@ -1688,7 +1688,7 @@ impl<E: Env> Mapper<E> {
 
     /// The start found its native session gone (`session/resume`), and the engine recovers the
     /// run in a fresh session. The turn opened for it closes without a terminal, which would
-    /// end the run, and its prompt counts as dropped. T3 opens no turn before the query.
+    /// end the run, and its prompt counts as dropped. Upstream opens no turn before the query.
     pub fn withdraw_start(&mut self) -> Vec<Out> {
         self.drop_prompt();
         let mut out = Vec::new();
@@ -2088,7 +2088,7 @@ impl<E: Env> Mapper<E> {
     fn on_control_request(&mut self, cli_id: String, request: ControlRequest, out: &mut Vec<Out>) {
         match request {
             ControlRequest::CanUseTool(req) => self.on_can_use_tool(cli_id, *req, out),
-            // T3 registers no hooks without device tools; answer like an empty hook.
+            // Upstream registers no hooks without device tools; answer like an empty hook.
             ControlRequest::HookCallback { .. } => {
                 out.push(Out::Write(control_success(&cli_id, json!({}))))
             }
@@ -3034,7 +3034,7 @@ const TAIL_CAP: usize = 8;
 
 impl<E: Env> Mapper<E> {
     /// `task_started` of a foreground `local_bash` task for a command row of this turn: tail
-    /// its output file (T3 checks `is_backgrounded !== true`).
+    /// its output file (upstream checks `is_backgrounded !== true`).
     pub(super) fn tail_bash_task(&mut self, msg: &SystemMsg, out: &mut Vec<Out>) {
         let (Some(task_id), Some(tool_use_id), Some(session_id)) =
             (&msg.task_id, &msg.tool_use_id, &msg.session_id)
@@ -4114,7 +4114,7 @@ impl<E: Env> Mapper<E> {
         self.latest_todo = Some(plan);
     }
 
-    /// `TaskCreate`, `TaskUpdate`, `TaskList` results update the session's task list. T3
+    /// `TaskCreate`, `TaskUpdate`, `TaskList` results update the session's task list. Upstream
     /// first reads the list Claude saved on disk; this mapper starts from the tools it saw.
     fn apply_task_tool(&mut self, tool: &str, input: &Value, result: &Value, out: &mut Vec<Out>) {
         let current = self.task_list.clone().unwrap_or_default();

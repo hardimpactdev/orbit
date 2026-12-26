@@ -16,7 +16,7 @@ use laravel::Application;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 
 use super::{
     API_KEY, CREDENTIALS, NODE, STACK, authorized, db, mock_plausible, record_serving,

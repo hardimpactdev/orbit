@@ -1,4 +1,4 @@
-//! SQLite state (WAL mode) and the queries the Gateway runs, on laravel-rust's default
+//! SQLite state (WAL mode) and the queries the Hub runs, on laravel-rust's default
 //! connection. Every function joins the caller's [`transaction`] when there is one.
 
 use chrono::{DateTime, Utc};
@@ -57,7 +57,7 @@ pub mod websockets;
 pub type Result<T> = laravel::Result<T>;
 
 /// Runs `callback` in a transaction on the default connection, marked as open for the lock map: a lock wait inside it
-/// panics ([`crate::locks`]), since the transaction holds the Gateway's only database connection. Every transaction
+/// panics ([`crate::locks`]), since the transaction holds the Hub's only database connection. Every transaction
 /// goes through here, extension transactions included (`orbit_extension::transaction`), and `clippy.toml` refuses the
 /// untracked `laravel::db` transaction functions and `Connection` methods.
 #[allow(clippy::disallowed_methods)]
@@ -194,7 +194,7 @@ impl Node {
             && !self.roles.iter().any(|r| r.status == "active")
     }
 
-    /// Whether `node:add` may adopt Technician onto the serving host's existing agentless record.
+    /// Whether `node:add` may adopt Orbit Agent onto the serving host's existing agentless record.
     pub fn can_adopt_serving(&self) -> bool {
         !self.agent && !self.has_checked_in() && self.platform == "linux"
     }
@@ -482,7 +482,7 @@ pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
     .await
 }
 
-/// Prepares the serving host's existing agentless record for Technician adoption in place: keeps
+/// Prepares the serving host's existing agentless record for Orbit Agent adoption in place: keeps
 /// its name, host, WireGuard address and public key, `agent = 0`, and existing roles, clears any
 /// stale NATS key, applies non-empty settings, and queues any requested non-active roles.
 pub async fn prepare_serving_adoption(
@@ -527,7 +527,7 @@ pub async fn prepare_serving_adoption(
     .await
 }
 
-/// Marks an adopted serving host as running Technician (`agent = 1`) and ensures its core
+/// Marks an adopted serving host as running Orbit Agent (`agent = 1`) and ensures its core
 /// `orbit-agent` Tool row exists. Keeps its recorded NATS key, seal key, WireGuard identity, and
 /// roles untouched.
 pub async fn activate_adopted_agent(name: &str) -> Result<bool> {
@@ -610,7 +610,7 @@ pub async fn revoke_unjoined_serving_node(name: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// The node the Gateway issued `nats_key` to.
+/// The node the Hub issued `nats_key` to.
 pub async fn node_by_nats_key(nats_key: &str) -> Result<Option<String>> {
     sql("SELECT name FROM nodes WHERE nats_key = ?1")?
         .bind(nats_key)
@@ -790,8 +790,8 @@ pub async fn has_open_apt_repository_operation(repo_id: i64) -> Result<bool> {
     .is_some())
 }
 
-/// Whether a Gateway self-update (`hub.release`) Operation is currently queued or running.
-pub async fn has_running_gateway_release() -> Result<bool> {
+/// Whether a Hub self-update (`hub.release`) Operation is currently queued or running.
+pub async fn has_running_hub_release() -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations
          WHERE kind = ?1
            AND status IN ('queued', 'running')
@@ -1232,8 +1232,8 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             .filter_map(|i| (i.is_default() && nodes.contains(&i.node.as_str())).then_some(i.id));
         instances.extend(defaults);
     }
-    let gateway_release = op.kind == crate::operations::kinds::HUB_RELEASE;
-    let auto_handover_pending = if gateway_release
+    let hub_release = op.kind == crate::operations::kinds::HUB_RELEASE;
+    let auto_handover_pending = if hub_release
         && op.status == Status::Succeeded
         && op.input["trigger"].as_str() == Some("auto")
     {
@@ -1252,7 +1252,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     } else {
         false
     };
-    let retry_deferred_replicas = gateway_release && !auto_handover_pending;
+    let retry_deferred_replicas = hub_release && !auto_handover_pending;
     let wake_reason = if matches!(
         op.kind.as_str(),
         crate::operations::kinds::instances::DEPLOY | crate::operations::kinds::INSTANCE_ROLLBACK
@@ -1291,7 +1291,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     };
     // A live release that settled: its record is already filled in, by the deploy or rollback job before it returned
     // (`deployments::finish`, or `interrupt::release` for a rollback a restart ended) or earlier in this transaction by
-    // the release's settle hook (`gateway_release::records::finish`). Tell the extensions once it commits.
+    // the release's settle hook (`hub_release::records::finish`). Tell the extensions once it commits.
     let transfer = matches!(
         op.kind.as_str(),
         crate::operations::kinds::INSTANCE_TRANSFER | crate::operations::kinds::ROLE_RELOCATE
@@ -1561,7 +1561,7 @@ pub async fn running_operations() -> Result<Vec<Operation>> {
         .collect())
 }
 
-/// Operations a Gateway database restore ended (`failed` with `code`) whose records no startup has released yet: the
+/// Operations a Hub database restore ended (`failed` with `code`) whose records no startup has released yet: the
 /// restore leaves their `finished_at` empty until then.
 pub async fn unreleased_restored_operations(code: &str) -> Result<Vec<Operation>> {
     sql(

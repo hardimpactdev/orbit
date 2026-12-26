@@ -669,7 +669,7 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
         denied(&app, &github, task, "tasks.pr_merge.failed_check").await;
 
         approve(task, MOVED).await;
-        // The push has landed. Exercise the Gateway's publication step for both draft and ready PRs.
+        // The push has landed. Exercise the Hub's publication step for both draft and ready PRs.
         let host = app.resolve::<dyn Host>().await;
         for draft in [true, false] {
             let reads = {

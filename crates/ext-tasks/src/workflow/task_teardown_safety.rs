@@ -1,4 +1,4 @@
-//! A merged, parked task normally skips the work read. Other ends check Station's work snapshot,
+//! A merged, parked task normally skips the work read. Other ends check Conn Server's work snapshot,
 //! with one safety wake if needed. Unsaved or unknown work holds the end unless forced.
 
 use super::*;
@@ -76,12 +76,12 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
     let cases: Vec<(&str, orbit_proto::conn::Work, &str)> = vec![
         (
             "dirty",
-            station_work("dirty", &[checkout_row(WORKSPACE, &["src/lib.rs"], 0, 0)]),
+            conn_server_work("dirty", &[checkout_row(WORKSPACE, &["src/lib.rs"], 0, 0)]),
             "1 uncommitted or untracked file(s) (src/lib.rs)",
         ),
         (
             "untracked",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[checkout_row(WORKSPACE, &["notes.txt", "new/"], 0, 0)],
             ),
@@ -89,18 +89,18 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
         ),
         (
             "unpushed",
-            station_work("dirty", &[checkout_row(WORKSPACE, &[], 3, 0)]),
+            conn_server_work("dirty", &[checkout_row(WORKSPACE, &[], 3, 0)]),
             "3 unpushed commit(s)",
         ),
         (
             "stashed",
-            station_work("dirty", &[checkout_row(WORKSPACE, &[], 0, 1)]),
+            conn_server_work("dirty", &[checkout_row(WORKSPACE, &[], 0, 1)]),
             "1 stash(es)",
         ),
         (
-            // Station reads a checkout that is not a repository as clean overall.
+            // Conn Server reads a checkout that is not a repository as clean overall.
             "not_a_repository",
-            station_work(
+            conn_server_work(
                 "clean",
                 &[
                     json!({"path": WORKSPACE, "projectId": "p1", "threadIds": [],
@@ -111,7 +111,7 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
         ),
         (
             "git_failed",
-            station_work(
+            conn_server_work(
                 "unknown",
                 &[
                     json!({"path": WORKSPACE, "projectId": "p1", "threadIds": [],
@@ -121,14 +121,14 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
             "could not be read (git_failed)",
         ),
         (
-            // Station reads an empty list as clean overall.
+            // Conn Server reads an empty list as clean overall.
             "missing binding",
-            station_work("clean", &[]),
+            conn_server_work("clean", &[]),
             "did not report the task checkout /srv/workspace",
         ),
         (
             "another checkout",
-            station_work("clean", &[checkout_row("/srv/other", &[], 0, 0)]),
+            conn_server_work("clean", &[checkout_row("/srv/other", &[], 0, 0)]),
             "did not report the task checkout",
         ),
         (
@@ -138,12 +138,12 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
         ),
         (
             "unknown summary",
-            station_work("something_new", &[checkout_row(WORKSPACE, &[], 0, 0)]),
-            "Station reported the work as unknown",
+            conn_server_work("something_new", &[checkout_row(WORKSPACE, &[], 0, 0)]),
+            "Conn Server reported the work as unknown",
         ),
         (
             "a thread worktree holds work",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[
                     checkout_row(WORKSPACE, &[], 0, 0),
@@ -154,7 +154,7 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
         ),
         (
             "a checkout state Hub does not know",
-            station_work(
+            conn_server_work(
                 "clean",
                 &[{
                     let mut row = checkout_row(WORKSPACE, &[], 0, 0);
@@ -166,7 +166,7 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
         ),
         (
             "a clean state that lists work",
-            station_work(
+            conn_server_work(
                 "clean",
                 &[{
                     let mut row = checkout_row(WORKSPACE, &["x"], 0, 0);
@@ -188,7 +188,7 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
 
 #[test]
 fn task_teardown_safety_a_macos_checkout_may_be_named_by_its_canonical_path() {
-    let work = station_work(
+    let work = conn_server_work(
         "clean",
         &[checkout_row("/Users/Shared/srv/workspace", &[], 0, 0)],
     );
@@ -212,8 +212,8 @@ fn saved() -> Commit {
     Commit::parse(HEAD).unwrap()
 }
 
-/// A checkout at `path` on branch `task-1` at [`HEAD`] whose `unpushed` commits are all HEAD's, as Station reads a task
-/// branch Orbit pushed from Gateway: dirty, as the guest has no remote-tracking ref for it.
+/// A checkout at `path` on branch `task-1` at [`HEAD`] whose `unpushed` commits are all HEAD's, as Conn Server reads a task
+/// branch Orbit pushed from Hub: dirty, as the guest has no remote-tracking ref for it.
 fn published_row(path: &str, unpushed: u64) -> serde_json::Value {
     let mut row = checkout_row(path, &[], unpushed, 0);
     row["work"]["unpushed"]["branches"] = json!([{"name": "task-1", "count": unpushed}]);
@@ -226,7 +226,7 @@ fn task_teardown_safety_published_commits_on_linux_and_macos_are_saved() {
         (WORKSPACE, expected()),
         (MACOS_WORKSPACE, vec![vec![WORKSPACE, MACOS_WORKSPACE]]),
     ] {
-        let work = station_work("dirty", &[published_row(path, 4)]);
+        let work = conn_server_work("dirty", &[published_row(path, 4)]);
         assert_eq!(
             teardown::problems(&work, &expected, Some(&saved())),
             Vec::<String>::new(),
@@ -239,17 +239,17 @@ fn task_teardown_safety_published_commits_on_linux_and_macos_are_saved() {
             "{path}: {problems:?}"
         );
     }
-    // Station may name the commit in upper case.
+    // Conn Server may name the commit in upper case.
     let mut row = published_row(WORKSPACE, 2);
     row["work"]["headCommit"] = json!(HEAD.to_ascii_uppercase());
-    let work = station_work("dirty", &[row]);
+    let work = conn_server_work("dirty", &[row]);
     assert_eq!(
         teardown::problems(&work, &expected(), Some(&saved())),
         Vec::<String>::new()
     );
 }
 
-/// `n` of HEAD's unpushed commits, as Station lists them.
+/// `n` of HEAD's unpushed commits, as Conn Server lists them.
 fn listed_commits(n: usize) -> serde_json::Value {
     json!(
         (0..n)
@@ -259,12 +259,12 @@ fn listed_commits(n: usize) -> serde_json::Value {
 }
 
 #[test]
-fn task_teardown_safety_a_long_published_branch_is_saved_although_station_truncates_it() {
+fn task_teardown_safety_a_long_published_branch_is_saved_although_conn_server_truncates_it() {
     let mut row = published_row(WORKSPACE, 27);
-    // Station lists HEAD's newest 20 commits.
+    // Conn Server lists HEAD's newest 20 commits.
     row["work"]["unpushed"]["commits"] = listed_commits(20);
     row["work"]["unpushed"]["truncated"] = json!(true);
-    let work = station_work("dirty", &[row]);
+    let work = conn_server_work("dirty", &[row]);
     assert_eq!(
         teardown::problems(&work, &expected(), Some(&saved())),
         Vec::<String>::new()
@@ -281,7 +281,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
     let cases: Vec<(&str, orbit_proto::conn::Work, &str)> = vec![
         (
             "a commit after the publication",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[with(&|row| {
                     row["work"]["headCommit"] = json!("89abcdef0123456789abcdef0123456789abcdef");
@@ -291,7 +291,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "uncommitted files",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[with(&|row| {
                     row["work"]["uncommitted"]["files"] = json!(1);
@@ -302,7 +302,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "uncommitted files beyond the list",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[with(&|row| {
                     row["work"]["uncommitted"]["truncated"] = json!(true);
@@ -312,12 +312,12 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "a stash",
-            station_work("dirty", &[with(&|row| row["work"]["stashes"] = json!(1))]),
+            conn_server_work("dirty", &[with(&|row| row["work"]["stashes"] = json!(1))]),
             "1 stash(es)",
         ),
         (
             "another branch with an unpushed commit",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[with(&|row| {
                     row["work"]["unpushed"]["count"] = json!(5);
@@ -329,12 +329,12 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "a detached HEAD",
-            station_work("dirty", &[with(&|row| row["work"]["branch"] = json!(null))]),
+            conn_server_work("dirty", &[with(&|row| row["work"]["branch"] = json!(null))]),
             "4 unpushed commit(s)",
         ),
         (
-            "a branch Station does not list",
-            station_work(
+            "a branch Conn Server does not list",
+            conn_server_work(
                 "dirty",
                 &[with(&|row| {
                     row["work"]["unpushed"]["branches"] = json!([]);
@@ -345,7 +345,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "a branch listed with another count",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[with(&|row| {
                     row["work"]["unpushed"]["branches"] = json!([{"name": "task-1", "count": 3}]);
@@ -354,9 +354,9 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
             "4 unpushed commit(s)",
         ),
         (
-            // The aggregate count fell back to HEAD's, but Station lists another branch with unpushed commits.
+            // The aggregate count fell back to HEAD's, but Conn Server lists another branch with unpushed commits.
             "a second branch listed although the counts agree",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[with(&|row| {
                     row["work"]["unpushed"]["branches"] =
@@ -368,7 +368,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         (
             // Every one of HEAD's commits is listed, so the truncation hides branches, not HEAD's commits.
             "a truncated branch list",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[with(&|row| {
                     row["work"]["unpushed"]["commits"] = listed_commits(4);
@@ -379,7 +379,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "a thread worktree with unpushed commits",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[
                     published_row(WORKSPACE, 4),
@@ -390,7 +390,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "an unknown checkout state",
-            station_work(
+            conn_server_work(
                 "dirty",
                 &[with(&|row| row["work"]["state"] = json!("conflicted"))],
             ),
@@ -398,8 +398,8 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "an unknown summary",
-            station_work("something_new", &[published_row(WORKSPACE, 4)]),
-            "Station reported the work as unknown",
+            conn_server_work("something_new", &[published_row(WORKSPACE, 4)]),
+            "Conn Server reported the work as unknown",
         ),
         (
             "unread checkouts",
@@ -408,7 +408,7 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
         ),
         (
             "a missing task checkout",
-            station_work("dirty", &[published_row("/srv/other", 4)]),
+            conn_server_work("dirty", &[published_row("/srv/other", 4)]),
             "did not report the task checkout",
         ),
     ];
@@ -488,25 +488,28 @@ async fn task_teardown_safety_unsaved_or_unknown_work_keeps_the_task_instance(_a
     merge(group.id).await;
     let replies: Vec<(HostResult<orbit_proto::conn::Work>, &str)> = vec![
         (
-            Ok(station_work(
+            Ok(conn_server_work(
                 "dirty",
                 &[checkout_row(WORKSPACE, &["src/lib.rs"], 0, 0)],
             )),
             "uncommitted or untracked",
         ),
         (
-            Ok(station_work(
+            Ok(conn_server_work(
                 "dirty",
                 &[checkout_row(WORKSPACE, &["untracked.txt"], 0, 0)],
             )),
             "untracked.txt",
         ),
         (
-            Ok(station_work("dirty", &[checkout_row(WORKSPACE, &[], 2, 0)])),
+            Ok(conn_server_work(
+                "dirty",
+                &[checkout_row(WORKSPACE, &[], 2, 0)],
+            )),
             "2 unpushed commit(s)",
         ),
         (
-            Ok(station_work(
+            Ok(conn_server_work(
                 "clean",
                 &[
                     json!({"path": WORKSPACE, "projectId": null, "threadIds": [],
@@ -516,7 +519,7 @@ async fn task_teardown_safety_unsaved_or_unknown_work_keeps_the_task_instance(_a
             "not_a_repository",
         ),
         (
-            Ok(station_work("clean", &[])),
+            Ok(conn_server_work("clean", &[])),
             "did not report the task checkout",
         ),
         (
@@ -581,9 +584,11 @@ async fn task_teardown_safety_unsaved_or_unknown_work_keeps_the_task_instance(_a
 async fn task_teardown_safety_a_merged_task_at_its_published_commit_is_removed(_app: Application) {
     let (group, fake) = waiting("awake").await;
     merge(group.id).await;
-    // Orbit pushed the task branch from Gateway: Station counts its four commits as unpushed and the checkout as dirty.
-    *fake.work_reply.lock().unwrap() =
-        Some(Ok(station_work("dirty", &[published_row(WORKSPACE, 4)])));
+    // Orbit pushed the task branch from Hub: Conn Server counts its four commits as unpushed and the checkout as dirty.
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
+        "dirty",
+        &[published_row(WORKSPACE, 4)],
+    )));
     lifecycle::close(
         &fake.host(),
         group.id,
@@ -605,7 +610,7 @@ async fn task_teardown_safety_a_commit_after_the_publication_keeps_the_task_inst
     merge(group.id).await;
     let mut row = published_row(WORKSPACE, 5);
     row["work"]["headCommit"] = json!("89abcdef0123456789abcdef0123456789abcdef");
-    *fake.work_reply.lock().unwrap() = Some(Ok(station_work("dirty", &[row])));
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work("dirty", &[row])));
     let refused = lifecycle::close(
         &fake.host(),
         group.id,
@@ -629,8 +634,10 @@ async fn task_teardown_safety_unpushed_commits_of_an_unpublished_task_keep_the_t
         .statement()
         .await
         .unwrap();
-    *fake.work_reply.lock().unwrap() =
-        Some(Ok(station_work("dirty", &[published_row(WORKSPACE, 4)])));
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
+        "dirty",
+        &[published_row(WORKSPACE, 4)],
+    )));
     let refused = lifecycle::close(
         &fake.host(),
         group.id,
@@ -646,7 +653,7 @@ async fn task_teardown_safety_unpushed_commits_of_an_unpublished_task_keep_the_t
 #[laravel::test(app = app)]
 async fn task_teardown_safety_an_empty_body_end_runs_the_check_as_before(_app: Application) {
     let (group, fake) = waiting("awake").await;
-    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
         "dirty",
         &[checkout_row(WORKSPACE, &[], 1, 0)],
     )));
@@ -670,7 +677,7 @@ async fn task_teardown_safety_force_removes_unsaved_work_with_a_recorded_warning
     _app: Application,
 ) {
     let (group, fake) = waiting("awake").await;
-    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
         "dirty",
         &[checkout_row(WORKSPACE, &["src/lib.rs"], 4, 0)],
     )));
@@ -962,7 +969,7 @@ async fn task_teardown_safety_a_cancelled_parked_task_with_unsaved_work_is_kept_
     _app: Application,
 ) {
     let (group, fake) = waiting("asleep").await;
-    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
         "dirty",
         &[checkout_row(WORKSPACE, &["wip.rs"], 0, 0)],
     )));
@@ -1000,7 +1007,7 @@ async fn mac_safety_wake_waits_for_its_host_then_checks_work(_app: Application) 
     let (group, fake) = waiting("asleep").await;
     mac_vm(&fake, group.id).await;
     *fake.node_offline.lock().unwrap() = true;
-    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
         "dirty",
         &[checkout_row(WORKSPACE, &["wip.rs"], 0, 0)],
     )));
@@ -1245,7 +1252,7 @@ async fn task_teardown_safety_failed_wake_allows_completion_once_awake(_app: App
 async fn task_teardown_safety_resumed_completion_keeps_unsaved_work(_app: Application) {
     let (task, fake) = pending_completion().await;
     *fake.work_failure.lock().unwrap() = Some(not_ready());
-    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
         "dirty",
         &[checkout_row(WORKSPACE, &["wip.rs"], 0, 0)],
     )));

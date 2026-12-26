@@ -86,7 +86,7 @@ class PlannerTests(unittest.TestCase):
                 if package == "orbit-dns":
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
 
-    def test_former_gateway_assets_and_planner_tokens_count_as_the_hub(self):
+    def test_former_hub_assets_and_planner_tokens_count_as_the_hub(self):
         old_agent = pair(AGENT, OLD)
         for tokens, expected in [([], {}), ([GATEWAY], {GATEWAY: 2}), ([FORMER], {GATEWAY: 2}),
                                  (["orbit-dns"], {})]:
@@ -380,7 +380,7 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_supplement_plan_recovers_stale_agent_after_earlier_failed_push(self):
-        # Gateway already matches HEAD, DNS matches OLD with no changes, Agent at OLD is stale.
+        # Hub already matches HEAD, DNS matches OLD with no changes, Agent at OLD is stale.
         dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
                     for ext in ("", ".sha256")]
         assets = pair(GATEWAY, HEAD) + pair(AGENT, OLD) + dns_pair

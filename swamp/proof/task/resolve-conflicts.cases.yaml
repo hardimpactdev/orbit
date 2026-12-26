@@ -298,7 +298,7 @@ cases:
         expect:
           - api: {method: GET, path: "instances/${task_instance}", expect: {status: 404}}
 
-  - id: resolve-conflicts-refuses-callers-without-gateway-access
+  - id: resolve-conflicts-refuses-callers-without-hub-access
     batch: no-grant
     exclusive: true
     covers:

@@ -181,7 +181,7 @@ fn a_release_command_pins_its_launch_and_not_its_attach() {
     assert_eq!(
         *command.attach_requirement(),
         PeerRequirement::developer_id(CEF_HOST_SIGNING_ID),
-        "a running host may be any build of Commander's Developer ID host"
+        "a running host may be any build of Conn's Developer ID host"
     );
     // Development keeps one requirement for both.
     let dev = HostCommand::development(PathBuf::from("/tmp/conn-cef-host"));
@@ -205,7 +205,7 @@ fn a_release_peer_that_fails_the_attach_requirement_is_an_imposter() {
     assert_eq!(
         *tried.borrow(),
         vec![PeerRequirement::developer_id(CEF_HOST_SIGNING_ID)],
-        "only Commander's Developer ID host requirement, never the pinned build"
+        "only Conn's Developer ID host requirement, never the pinned build"
     );
 }
 

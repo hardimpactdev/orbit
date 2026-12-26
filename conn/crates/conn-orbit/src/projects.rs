@@ -1,7 +1,7 @@
 //! First-party Orbit Projects client (`GET /api/v1/projects`).
 //!
 //! Orbit owns Projects as the single source of truth (`docs/scope.md` §5). This module provides a
-//! GPUI-free, leniently parsed client over [`GatewayTransport`] so both `conn-gpui` and future
+//! GPUI-free, leniently parsed client over [`HubTransport`] so both `conn-gpui` and future
 //! SwiftUI iOS targets can discover and resolve Orbit Projects without maintaining a separate
 //! Conn-only project registry.
 
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitGateway};
+use super::hub::{HubError, HubRequest, HubTransport, OrbitHub};
 use super::profile::{ProfileError, ProfileResult};
 
 /// One active Orbit Instance route belonging to an Orbit Project (`GET /api/v1/instances`).
@@ -35,7 +35,7 @@ impl OrbitInstanceRoute {
     }
 }
 
-/// A first-party Orbit Project returned by Orbit Gateway (`GET /api/v1/projects`).
+/// A first-party Orbit Project returned by Orbit Hub (`GET /api/v1/projects`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrbitProject {
     pub id: i64,
@@ -103,10 +103,10 @@ pub fn find_project<'a>(
         .or_else(|| find_project_by_name(projects, slug_or_name))
 }
 
-/// Client for reading first-party Orbit Projects over [`GatewayTransport`].
+/// Client for reading first-party Orbit Projects over [`HubTransport`].
 #[derive(Clone)]
 pub struct OrbitProjectsClient {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
 }
 
 const _: () = {
@@ -122,28 +122,28 @@ impl std::fmt::Debug for OrbitProjectsClient {
 }
 
 impl OrbitProjectsClient {
-    /// Builds a projects client backed by the live macOS [`OrbitGateway`].
+    /// Builds a projects client backed by the live macOS [`OrbitHub`].
     ///
     /// # Errors
-    /// Returns [`GatewayError`] if the underlying HTTP client cannot be constructed.
-    pub fn live() -> Result<Self, GatewayError> {
-        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
+    /// Returns [`HubError`] if the underlying HTTP client cannot be constructed.
+    pub fn live() -> Result<Self, HubError> {
+        Ok(Self::new(Arc::new(OrbitHub::new()?)))
     }
 
-    /// Builds a projects client backed by an arbitrary [`GatewayTransport`] (live or mock).
+    /// Builds a projects client backed by an arbitrary [`HubTransport`] (live or mock).
     #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         Self { transport }
     }
 
     /// Lists all Orbit Projects visible to this Node (`GET /api/v1/projects`).
     ///
     /// # Errors
-    /// Returns [`ProfileError::Unreachable`] on network failures, [`ProfileError::Gateway`] on
+    /// Returns [`ProfileError::Unreachable`] on network failures, [`ProfileError::Hub`] on
     /// non-2xx HTTP statuses, or [`ProfileError::InvalidResponse`] if the payload envelope is
     /// unrecognized.
     pub async fn list_projects(&self) -> ProfileResult<Vec<OrbitProject>> {
-        let rows = list_rows(&*self.transport, GatewayRequest::get("/projects").at_root()).await?;
+        let rows = list_rows(&*self.transport, HubRequest::get("/projects").at_root()).await?;
         Ok(rows.iter().filter_map(decode_project).collect())
     }
 
@@ -160,13 +160,13 @@ impl OrbitProjectsClient {
     /// sorted with `default` first followed alphabetically by instance name.
     ///
     /// # Errors
-    /// Returns [`ProfileError::Unreachable`], [`ProfileError::Gateway`], or
+    /// Returns [`ProfileError::Unreachable`], [`ProfileError::Hub`], or
     /// [`ProfileError::InvalidResponse`] on transport, HTTP, or envelope errors.
     pub async fn list_project_instances(
         &self,
         project_slug: &str,
     ) -> ProfileResult<Vec<OrbitInstanceRoute>> {
-        let request = GatewayRequest::get("/instances")
+        let request = HubRequest::get("/instances")
             .at_root()
             .with_query("project", project_slug);
         let rows = list_rows(&*self.transport, request).await?;
@@ -180,8 +180,8 @@ impl OrbitProjectsClient {
 
 /// Follows Omega's opaque cursors through an entire core registry.
 pub(crate) async fn list_rows(
-    transport: &dyn GatewayTransport,
-    mut request: GatewayRequest,
+    transport: &dyn HubTransport,
+    mut request: HubRequest,
 ) -> ProfileResult<Vec<Value>> {
     let mut all = Vec::new();
     let mut cursors = std::collections::HashSet::new();
@@ -281,7 +281,7 @@ fn decode_instance_route(value: &Value, target_project_slug: &str) -> Option<Orb
     })
 }
 
-/// Leniently decodes a Gateway projects response envelope.
+/// Leniently decodes a Hub projects response envelope.
 ///
 /// Accepts:
 /// - `{ "data": [ ... ] }`
@@ -350,7 +350,7 @@ fn decode_project(value: &Value) -> Option<OrbitProject> {
     })
 }
 
-/// The Gateway path of the bulk Project, icon and filing snapshot (`project:sync`).
+/// The Hub path of the bulk Project, icon and filing snapshot (`project:sync`).
 pub const PROJECT_SYNC_PATH: &str = "/project-sync";
 
 /// A Project's shared icon, exactly as `project:update` writes it and `project:sync` returns it.
@@ -394,7 +394,7 @@ pub struct ProjectSyncFiling {
     pub updated_at: String,
 }
 
-/// The row caps the Gateway read the snapshot under.
+/// The row caps the Hub read the snapshot under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSyncLimits {
     pub projects: usize,
@@ -733,11 +733,11 @@ pub struct ProjectSyncOutcome {
 /// Bulk Project, icon and filing sync over `GET /api/v1/project-sync`.
 ///
 /// Each [`Self::sync`] sends exactly one request, never one per thread or Project, and follows no
-/// cursor. It applies a snapshot only once the whole response validated; on a transport, Gateway
+/// cursor. It applies a snapshot only once the whole response validated; on a transport, Hub
 /// or decode error it keeps the last valid snapshot.
 #[derive(Clone)]
 pub struct OrbitProjectSync {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
     /// One sync at a time, so an older response never replaces a newer snapshot.
     in_flight: Arc<tokio::sync::Mutex<()>>,
     last: Arc<std::sync::Mutex<Option<Arc<ProjectSyncSnapshot>>>>,
@@ -752,7 +752,7 @@ impl std::fmt::Debug for OrbitProjectSync {
 impl OrbitProjectSync {
     /// Builds a sync reader over `transport`, with no snapshot yet.
     #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         Self {
             transport,
             in_flight: Arc::default(),
@@ -772,14 +772,14 @@ impl OrbitProjectSync {
     /// Reads one snapshot, validates it whole, applies it and reports what changed.
     ///
     /// # Errors
-    /// Returns [`ProfileError::Unreachable`] on transport failures, [`ProfileError::Gateway`] on a
+    /// Returns [`ProfileError::Unreachable`] on transport failures, [`ProfileError::Hub`] on a
     /// non-2xx status (such as `422 project_sync.too_large`), or [`ProfileError::InvalidResponse`]
     /// when the response is not a valid snapshot. The last snapshot stays applied in every case.
     pub async fn sync(&self) -> ProfileResult<ProjectSyncOutcome> {
         let _in_flight = self.in_flight.lock().await;
         let response = self
             .transport
-            .send(GatewayRequest::get("/project-sync").at_root())
+            .send(HubRequest::get("/project-sync").at_root())
             .await
             .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
         let envelope = super::thread_start::parse_response_envelope(PROJECT_SYNC_PATH, response)?;
@@ -820,7 +820,7 @@ impl OrbitProjectSync {
     }
 }
 
-/// The Gateway error code of an icon write that named a stale `expected_icon_revision`.
+/// The Hub error code of an icon write that named a stale `expected_icon_revision`.
 pub const ICON_REVISION_CONFLICT: &str = "project.icon_revision_conflict";
 
 /// A Project's icon after an accepted write, as `PATCH /api/v1/projects/{project}` returned it.
@@ -839,8 +839,8 @@ pub enum ProjectIconWriteError {
     /// The revision is not one Orbit ever issues.
     #[error("A Project icon revision is a non-negative integer, not {0}.")]
     InvalidRevision(i64),
-    /// The Project slug cannot be a single Gateway path segment.
-    #[error("That Project cannot be addressed on the Orbit Gateway.")]
+    /// The Project slug cannot be a single Hub path segment.
+    #[error("That Project cannot be addressed on the Orbit Hub.")]
     InvalidProject,
     /// `409 project.icon_revision_conflict`: the icon changed since the revision the write named.
     /// Refresh from Orbit and let the user retry deliberately; never resend with
@@ -850,9 +850,9 @@ pub enum ProjectIconWriteError {
         /// The revision Orbit holds now, when its answer named one.
         current_revision: Option<i64>,
     },
-    /// Any other transport, Gateway or response error.
+    /// Any other transport, Hub or response error.
     #[error(transparent)]
-    Gateway(#[from] ProfileError),
+    Hub(#[from] ProfileError),
 }
 
 impl OrbitProjectsClient {
@@ -881,7 +881,7 @@ impl OrbitProjectsClient {
     /// [`ProjectIconWriteError::MissingRevision`], [`ProjectIconWriteError::InvalidRevision`] or
     /// [`ProjectIconWriteError::InvalidProject`] before any request;
     /// [`ProjectIconWriteError::Conflict`] on `409 project.icon_revision_conflict`; otherwise
-    /// [`ProjectIconWriteError::Gateway`] with the transport, HTTP or response error.
+    /// [`ProjectIconWriteError::Hub`] with the transport, HTTP or response error.
     pub async fn write_project_icon(
         &self,
         slug: &str,
@@ -910,7 +910,7 @@ fn project_icon_request(
     slug: &str,
     icon: Option<&OrbitProjectIcon>,
     expected_icon_revision: Option<i64>,
-) -> Result<GatewayRequest, ProjectIconWriteError> {
+) -> Result<HubRequest, ProjectIconWriteError> {
     let revision = expected_icon_revision.ok_or(ProjectIconWriteError::MissingRevision)?;
     if revision < 0 {
         return Err(ProjectIconWriteError::InvalidRevision(revision));
@@ -924,7 +924,7 @@ fn project_icon_request(
         return Err(ProjectIconWriteError::InvalidProject);
     }
     let body = serde_json::json!({ "icon": icon, "expected_icon_revision": revision });
-    Ok(GatewayRequest::patch(format!("/projects/{slug}"))
+    Ok(HubRequest::patch(format!("/projects/{slug}"))
         .at_root()
         .with_body(body.to_string()))
 }
@@ -961,16 +961,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayMethod, GatewayResponse};
+    use crate::hub::{BoxFuture, HubMethod, HubResponse};
 
-    struct MockGateway {
-        handler:
-            Mutex<Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>>,
+    struct MockHub {
+        handler: Mutex<Box<dyn FnMut(HubRequest) -> Result<HubResponse, HubError> + Send>>,
     }
 
-    impl MockGateway {
+    impl MockHub {
         fn new(
-            f: impl FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send + 'static,
+            f: impl FnMut(HubRequest) -> Result<HubResponse, HubError> + Send + 'static,
         ) -> Arc<Self> {
             Arc::new(Self {
                 handler: Mutex::new(Box::new(f)),
@@ -978,11 +977,8 @@ mod tests {
         }
     }
 
-    impl GatewayTransport for MockGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for MockHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let res = (self.handler.lock().expect("mock gateway lock poisoned"))(request);
             Box::pin(async move { res })
         }
@@ -1005,7 +1001,7 @@ mod tests {
                 {
                     "id": 33,
                     "slug": "conn-gpui",
-                    "name": "Conn GPUI",
+                    "name": "Conn for Mac",
                     "repository": "git@github.com:nckrtl/conn-gpui.git",
                     "node_name": "mini",
                     "instances": [{ "id": 1 }, { "id": 2 }]
@@ -1014,11 +1010,11 @@ mod tests {
         })
         .to_string();
 
-        let transport = MockGateway::new(move |req| {
-            assert_eq!(req.method, GatewayMethod::Get);
+        let transport = MockHub::new(move |req| {
+            assert_eq!(req.method, HubMethod::Get);
             assert!(req.root);
             assert_eq!(req.path, "/projects");
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: body.clone(),
             })
@@ -1042,7 +1038,7 @@ mod tests {
 
         assert_eq!(projects[1].id, 33);
         assert_eq!(projects[1].slug, "conn-gpui");
-        assert_eq!(projects[1].name, "Conn GPUI");
+        assert_eq!(projects[1].name, "Conn for Mac");
         assert_eq!(
             projects[1].repository.as_deref(),
             Some("git@github.com:nckrtl/conn-gpui.git")
@@ -1083,8 +1079,8 @@ mod tests {
         })
         .to_string();
 
-        let transport = MockGateway::new(move |_| {
-            Ok(GatewayResponse {
+        let transport = MockHub::new(move |_| {
+            Ok(HubResponse {
                 status: 200,
                 body: body.clone(),
             })
@@ -1150,8 +1146,8 @@ mod tests {
         })
         .to_string();
 
-        let transport = MockGateway::new(move |_| {
-            Ok(GatewayResponse {
+        let transport = MockHub::new(move |_| {
+            Ok(HubResponse {
                 status: 200,
                 body: body.clone(),
             })
@@ -1191,9 +1187,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_gateway_and_transport_errors() {
-        let err_transport = MockGateway::new(|_| {
-            Ok(GatewayResponse {
+    async fn reports_hub_and_transport_errors() {
+        let err_transport = MockHub::new(|_| {
+            Ok(HubResponse {
                 status: 403,
                 body: json!({
                     "error": { "code": "peer.identity_unknown", "message": "Not an Orbit Node." }
@@ -1207,14 +1203,14 @@ mod tests {
             .expect_err("expected gateway error");
         assert_eq!(
             err,
-            ProfileError::Gateway {
+            ProfileError::Hub {
                 code: "peer.identity_unknown".to_owned(),
                 message: "Not an Orbit Node.".to_owned(),
                 status: 403,
             }
         );
 
-        let down_transport = MockGateway::new(|_| Err(GatewayError::Timeout));
+        let down_transport = MockHub::new(|_| Err(HubError::Timeout));
         let err = OrbitProjectsClient::new(down_transport)
             .list_projects()
             .await
@@ -1273,11 +1269,11 @@ mod tests {
         })
         .to_string();
 
-        let transport = MockGateway::new(move |req| {
-            assert_eq!(req.method, GatewayMethod::Get);
+        let transport = MockHub::new(move |req| {
+            assert_eq!(req.method, HubMethod::Get);
             assert!(req.root);
             assert_eq!(req.path, "/instances");
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: body.clone(),
             })
@@ -1329,20 +1325,20 @@ mod tests {
 
     /// A mock that answers each request with the next queued reply and counts the requests.
     fn queued(
-        replies: Vec<Result<GatewayResponse, GatewayError>>,
-    ) -> (Arc<MockGateway>, Arc<Mutex<Vec<GatewayRequest>>>) {
+        replies: Vec<Result<HubResponse, HubError>>,
+    ) -> (Arc<MockHub>, Arc<Mutex<Vec<HubRequest>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         let mut replies = replies.into_iter();
-        let transport = MockGateway::new(move |req| {
+        let transport = MockHub::new(move |req| {
             log.lock().expect("log").push(req);
             replies.next().expect("an unexpected extra request")
         });
         (transport, seen)
     }
 
-    fn ok(body: &Value) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    fn ok(body: &Value) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status: 200,
             body: body.to_string(),
         })
@@ -1517,15 +1513,15 @@ mod tests {
         moved["data"]["filings"][0]["project_id"] = json!(2);
         let (transport, seen) = queued(vec![
             ok(&base_sync()),
-            Err(GatewayError::Timeout),
+            Err(HubError::Timeout),
             ok(&invalid),
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 422,
                 body:
                     json!({ "error": { "code": "project_sync.too_large", "message": "too large" } })
                         .to_string(),
             }),
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: "{not json".to_owned(),
             }),
@@ -1550,7 +1546,7 @@ mod tests {
         );
         assert!(matches!(
             sync.sync().await,
-            Err(ProfileError::Gateway { status: 422, ref code, .. }) if code == "project_sync.too_large"
+            Err(ProfileError::Hub { status: 422, ref code, .. }) if code == "project_sync.too_large"
         ));
         assert!(matches!(
             sync.sync().await,
@@ -1568,12 +1564,12 @@ mod tests {
         let seen = seen.lock().expect("log");
         assert_eq!(seen.len(), 6, "one request per sync, none per thread");
         for request in seen.iter() {
-            assert_eq!(request.method, GatewayMethod::Get);
+            assert_eq!(request.method, HubMethod::Get);
             assert!(request.root);
             assert_eq!(request.path, PROJECT_SYNC_PATH);
             assert!(request.query.is_empty());
             assert!(
-                crate::gateway::resolve_root_url_with_base(
+                crate::hub::resolve_root_url_with_base(
                     &url::Url::parse("https://hub.orbit").expect("url"),
                     request
                 )
@@ -1582,8 +1578,8 @@ mod tests {
         }
     }
 
-    fn conflict(revision: Value) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    fn conflict(revision: Value) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status: 409,
             body: json!({ "error": {
                 "code": ICON_REVISION_CONFLICT,
@@ -1594,12 +1590,12 @@ mod tests {
         })
     }
 
-    fn written(icon: Value, revision: i64) -> Result<GatewayResponse, GatewayError> {
+    fn written(icon: Value, revision: i64) -> Result<HubResponse, HubError> {
         ok(&json!({ "data": { "id": 1, "slug": "acme", "name": "Acme",
                               "icon": icon, "icon_revision": revision } }))
     }
 
-    fn body_of(request: &GatewayRequest) -> Value {
+    fn body_of(request: &HubRequest) -> Value {
         serde_json::from_str(request.body.as_deref().expect("a body")).expect("json body")
     }
 
@@ -1628,7 +1624,7 @@ mod tests {
         let seen = seen.lock().expect("log");
         assert_eq!(seen.len(), 1);
         let request = &seen[0];
-        assert_eq!(request.method, GatewayMethod::Patch);
+        assert_eq!(request.method, HubMethod::Patch);
         assert!(request.root);
         assert_eq!(request.path, "/projects/acme");
         assert!(request.query.is_empty());
@@ -1639,7 +1635,7 @@ mod tests {
                 "expected_icon_revision": 3
             })
         );
-        let url = crate::gateway::resolve_root_url_with_base(
+        let url = crate::hub::resolve_root_url_with_base(
             &url::Url::parse("https://hub.orbit").expect("url"),
             request,
         )
@@ -1748,23 +1744,23 @@ mod tests {
         let (transport, seen) = queued(vec![
             conflict(json!(4)),
             conflict(Value::Null),
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 409,
                 body: json!({ "error": { "code": "project.slug_conflict", "message": "taken" } })
                     .to_string(),
             }),
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 422,
                 body: json!({ "error": { "code": "validation_failed", "message": "bad icon" } })
                     .to_string(),
             }),
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 404,
                 body:
                     json!({ "error": { "code": "not_found", "message": "project acme not found" } })
                         .to_string(),
             }),
-            Err(GatewayError::Timeout),
+            Err(HubError::Timeout),
             ok(&json!({ "data": { "id": 1, "slug": "acme" } })),
         ]);
         let client = OrbitProjectsClient::new(transport);
@@ -1783,31 +1779,29 @@ mod tests {
         );
         assert!(matches!(
             write().await,
-            Err(ProjectIconWriteError::Gateway(ProfileError::Gateway { status: 409, ref code, .. }))
+            Err(ProjectIconWriteError::Hub(ProfileError::Hub { status: 409, ref code, .. }))
                 if code == "project.slug_conflict"
         ));
         assert!(matches!(
             write().await,
-            Err(ProjectIconWriteError::Gateway(ProfileError::Gateway {
+            Err(ProjectIconWriteError::Hub(ProfileError::Hub {
                 status: 422,
                 ..
             }))
         ));
         assert!(matches!(
             write().await,
-            Err(ProjectIconWriteError::Gateway(ref e)) if e.reason() == crate::OrbitErrorReason::NotFound
+            Err(ProjectIconWriteError::Hub(ref e)) if e.reason() == crate::OrbitErrorReason::NotFound
         ));
         assert!(matches!(
             write().await,
-            Err(ProjectIconWriteError::Gateway(ProfileError::Unreachable(_)))
+            Err(ProjectIconWriteError::Hub(ProfileError::Unreachable(_)))
         ));
         assert_eq!(
             write().await,
-            Err(ProjectIconWriteError::Gateway(
-                ProfileError::InvalidResponse {
-                    path: "/projects/acme".to_owned()
-                }
-            ))
+            Err(ProjectIconWriteError::Hub(ProfileError::InvalidResponse {
+                path: "/projects/acme".to_owned()
+            }))
         );
         assert_eq!(
             seen.lock().expect("log").len(),
@@ -1820,17 +1814,17 @@ mod tests {
     fn projects_icon_write_is_the_only_project_patch_the_allowlist_admits() {
         let base = url::Url::parse("https://hub.orbit").expect("url");
         let request = project_icon_request("acme", None, Some(0)).expect("request");
-        assert!(crate::gateway::checked_url_with_base(&base, &request).is_ok());
+        assert!(crate::hub::checked_url_with_base(&base, &request).is_ok());
         for denied in [
-            GatewayRequest::patch("/projects/acme/processes").at_root(),
-            GatewayRequest::patch("/projects").at_root(),
-            GatewayRequest::put("/projects/acme").at_root(),
-            GatewayRequest::delete("/projects/acme").at_root(),
-            GatewayRequest::patch("/projects/acme"),
+            HubRequest::patch("/projects/acme/processes").at_root(),
+            HubRequest::patch("/projects").at_root(),
+            HubRequest::put("/projects/acme").at_root(),
+            HubRequest::delete("/projects/acme").at_root(),
+            HubRequest::patch("/projects/acme"),
         ] {
             assert_eq!(
-                crate::gateway::checked_url_with_base(&base, &denied),
-                Err(GatewayError::PathNotAllowed),
+                crate::hub::checked_url_with_base(&base, &denied),
+                Err(HubError::PathNotAllowed),
                 "{denied:?}"
             );
         }

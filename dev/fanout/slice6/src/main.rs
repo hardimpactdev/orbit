@@ -145,7 +145,7 @@ impl Fleet {
             "connect": "tcp:10.232.2.11:8080"
         });
         if let Some(device) = devices.pointer("/devices/slice6-proof-api") {
-            ensure!(*device == proxy, "unexpected existing Gateway proof proxy");
+            ensure!(*device == proxy, "unexpected existing Hub proof proxy");
         } else {
             incus(&[
                 "config",
@@ -169,7 +169,7 @@ impl Fleet {
         let status = fleet.get("hub/status").await?;
         ensure!(
             status["database_ok"] == true && status["nats_connected"] == true,
-            "isolated Gateway is not ready"
+            "isolated Hub is not ready"
         );
         Ok(fleet)
     }

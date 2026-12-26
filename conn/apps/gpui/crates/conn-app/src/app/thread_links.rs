@@ -7,7 +7,7 @@
 
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::brief_submit::SubmissionScope;
 use crate::chat::thread_links::{
     ThreadDirectory, ThreadLink, copied_thread_link, fingerprint, parse_thread_link,
@@ -24,7 +24,7 @@ pub(super) enum LinkEnvironment {
     Unknown,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// The ids the primary server goes by in a thread link: the environment id its config names
     /// (the one the Conn Server writes into its own links), and the id the app knows it by.
     fn primary_link_environments(&self) -> Vec<String> {

@@ -1,6 +1,6 @@
 # Live proofs
 
-These tests drive a real Gateway and real Agents in disposable Incus guests. They cover what a simulation cannot: nftables, systemd, Docker, nested Incus, Btrfs, binary swaps, a moving broker and live HTTPS.
+These tests drive a real Hub and real Agents in disposable Incus guests. They cover what a simulation cannot: nftables, systemd, Docker, nested Incus, Btrfs, binary swaps, a moving broker and live HTTPS.
 
 ```sh
 bun proofs/run.ts                              # every topology, side by side
@@ -15,7 +15,7 @@ python3 -m unittest discover -s proofs/offline # the Python fixtures' own checks
 
 | World | Topology | Proofs |
 | --- | --- | --- |
-| a | `control` | Nodes, roles, VPN, firewall rules, Gateway releases, Routes and Clusters, realtime and the broker, Tools, Processes |
+| a | `control` | Nodes, roles, VPN, firewall rules, Hub releases, Routes and Clusters, realtime and the broker, Tools, Processes |
 | b | `app` | development Instances and what they run on, production deploys, databases, Schedules, Project Processes and egress, and every extension a Project uses: WebSocket apps, Metrics, Conn, tasks, the AI Router, documents and the vault |
 | c | `transfer-dev`, `transfer-prod` | Instance transfers |
 
@@ -23,7 +23,7 @@ Filters combine: `--world a --only firewall --shard 1/1`. Shards are the same on
 
 `run.ts` builds the candidates for `HEAD` if needed, and this checkout's Conn Server only when a chosen proof runs an agent (`conn` in [run.ts](run.ts)). That build is kept until a file in `conn/` or `contracts/` changes. It then brings up its worlds side by side, runs the proofs of each with a reset between them, binds each receipt to the running build, and always tears down. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
 
-Every receipt lists its `operations` in the order they were asked for: how long the Gateway took to admit each (`admission_ms`) and to finish it (`terminal_ms`), both from the start of the request, and how many steps it reported about itself (`steps`, `null` when its kind reports none). One that the Gateway started by itself, such as a rollout, was not asked for and stands under `automatic`, without an admission. The shared helper records them, so a proof does nothing for it.
+Every receipt lists its `operations` in the order they were asked for: how long the Hub took to admit each (`admission_ms`) and to finish it (`terminal_ms`), both from the start of the request, and how many steps it reported about itself (`steps`, `null` when its kind reports none). One that the Hub started by itself, such as a rollout, was not asked for and stands under `automatic`, without an admission. The shared helper records them, so a proof does nothing for it.
 
 ## Slots
 
@@ -31,7 +31,7 @@ A topology with many proofs runs on several worlds at once. `control` and `app` 
 
 Slots number from `--slot`, 0 unless given, up to 9. Each slot has its own subnet, template, Btrfs pool and guests, so nothing is shared between worlds but the host. The bridge claims the slot: a second run that wants the same one stops before it touches anything. So a run beside another needs a base above the other's last slot, for example `--slot 5`.
 
-A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. On 16 cores a warm run of `app` takes about nine minutes on its four slots: 40 seconds to bring them up, then 1,670 seconds of proofs, of which `ai-router/provider-rollout` alone takes 350. That one follows the Gateway's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
+A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. On 16 cores a warm run of `app` takes about nine minutes on its four slots: 40 seconds to bring them up, then 1,670 seconds of proofs, of which `ai-router/provider-rollout` alone takes 350. That one follows the Hub's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
 
 The world takes its `nats-server` from `ORBIT_TEST_NATS_SERVER`, else from `/opt/orbit-runtime/bin`, else from `PATH`, and refuses any other release than the one Orbit pins.
 
@@ -62,12 +62,12 @@ Incus 7.0.2 has a race that takes down its whole daemon, and with it the session
 
 ## The control world
 
-`control` is a managed Gateway (2 GiB), `node-a` without a role, `node-b` serving production (2 GiB each) and two plain peers, `allowed` and `denied`. Both Nodes carry the packages of every role, Docker and Varnish included but switched off. A proof can enroll, break or remove any of them, because the reset after it takes about six seconds.
+`control` is a managed Hub (2 GiB), `node-a` without a role, `node-b` serving production (2 GiB each) and two plain peers, `allowed` and `denied`. Both Nodes carry the packages of every role, Docker and Varnish included but switched off. A proof can enroll, break or remove any of them, because the reset after it takes about six seconds.
 
 Two parts of it are off until a proof wants them:
 
 - `machine` is a small virtual machine. Growing a mounted Btrfs filesystem needs `CAP_SYS_ADMIN` in the host's user namespace, which an unprivileged container never has, so `node:pool:expand` needs a kernel of its own. Its disk lives on the topology's Btrfs pool. The host needs `/dev/kvm`.
-- [fixtures/outside.py](fixtures/outside.py) stands in for what a Gateway uses outside its fleet: GitHub's REST API, an S3 bucket and the TLS front that names the calling peer. Everything inside the fleet stays real.
+- [fixtures/outside.py](fixtures/outside.py) stands in for what a Hub uses outside its fleet: GitHub's REST API, an S3 bucket and the TLS front that names the calling peer. Everything inside the fleet stays real.
 
 Its Nodes meet on a plain bridge. A proof that needs the tunnel, private names or a Cluster Router builds one with `startVpn` in [lib/vpn.ts](lib/vpn.ts), which takes about 40 seconds.
 
@@ -75,7 +75,7 @@ The other [fixtures](fixtures) are small services a proof starts in a guest: a c
 
 ## The app world
 
-`app` is an ordinary Gateway (2 GiB) with the world's own Git origin, three Nodes and two plain peers, `allowed` and `denied`:
+`app` is an ordinary Hub (2 GiB) with the world's own Git origin, three Nodes and two plain peers, `allowed` and `denied`:
 
 | Node | Roles | For |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ The other [fixtures](fixtures) are small services a proof starts in a guest: a c
 
 Baking it downloads what its proofs would otherwise wait for: the database and Metrics images by the digests Orbit pins, and the Composer packages of the two PHP applications in [fixtures/php-bridge](fixtures/php-bridge). Inside a proof Composer runs without a network. The downloads left are the Agent's own: the pinned Mailpit release when a Node takes `mail-dev`, `prometheus-node-exporter` from Ubuntu's archive, and the two earlier releases a rollout of provider versions starts from, Grok and CLIProxyAPI, which an Agent takes from their vendors only.
 
-Its Nodes enroll by their bridge address, so none has a WireGuard interface. The fleet's mail is only served on one, and `tunnel` in [lib/tunnel.ts](lib/tunnel.ts) gives two Nodes a real tunnel that holds their addresses. A receipt names the processes of the Gateway and the Agents, so a proof leaves them running. One that needs an Agent away for a moment stops it with `SIGSTOP` (`agentAway` in [lib/lifecycle.ts](lib/lifecycle.ts)). One whose product flow restarts a service says so with `restarts`, and its receipt then names the last processes. Every binary is hashed again either way.
+Its Nodes enroll by their bridge address, so none has a WireGuard interface. The fleet's mail is only served on one, and `tunnel` in [lib/tunnel.ts](lib/tunnel.ts) gives two Nodes a real tunnel that holds their addresses. A receipt names the processes of the Hub and the Agents, so a proof leaves them running. One that needs an Agent away for a moment stops it with `SIGSTOP` (`agentAway` in [lib/lifecycle.ts](lib/lifecycle.ts)). One whose product flow restarts a service says so with `restarts`, and its receipt then names the last processes. Every binary is hashed again either way.
 
 | Proof | What it proves | Warm |
 | --- | --- | --- |
@@ -106,9 +106,9 @@ Its Nodes enroll by their bridge address, so none has a WireGuard interface. The
 Nothing here asks a real model, GitHub, S3 or Vaultwarden:
 
 - [scripted_model.py](fixtures/scripted_model.py) answers the agents, by the rules in [scripted_rules.json](fixtures/scripted_rules.json), and names the model and effort of each call. The pinned Claude and Codex, the forwarder and the Conn Server between them are real.
-- [github_app.py](fixtures/github_app.py) is GitHub for one synthetic App. Every Gateway in a proof world is started with GitHub's address on its own loopback, so none can reach the real one.
+- [github_app.py](fixtures/github_app.py) is GitHub for one synthetic App. Every Hub in a proof world is started with GitHub's address on its own loopback, so none can reach the real one.
 - [outside.py](fixtures/outside.py) also holds the documents' bucket. It checks the whole signature of every request.
-- [vault.py](fixtures/vault.py) is both the Bitwarden CLI and its server. Orbit pins no release of that CLI, so the world pins this file, and the proof covers all the Gateway does around it but not Bitwarden's encryption.
+- [vault.py](fixtures/vault.py) is both the Bitwarden CLI and its server. Orbit pins no release of that CLI, so the world pins this file, and the proof covers all the Hub does around it but not Bitwarden's encryption.
 - [stub.py](fixtures/stub.py) answers what a proof tells it to, for everything smaller.
 
 An Instance runs the Conn Server its Node was given. `candidateConnServer` in [lib/conn-server.ts](lib/conn-server.ts) mounts this checkout's over it, in the containers only, before the first Instance exists. Such a server files its threads over the fleet's tunnel, at `hub.orbit`. This world has neither, so a proof files them through the API.
@@ -119,9 +119,9 @@ The Nodes run Incus 7.0.2 too, with the same race. Reach into an Instance's cont
 
 A golden world is one enrolled world per topology and slot, stopped and snapshotted. `up` clones it, replaces every candidate binary while the clones are stopped, and starts them. `attest` then hashes each staged and running binary against `proof-build.json`, so a run always proves `HEAD`.
 
-What a golden world does reuse is the result of enrollment by an earlier candidate. Its recipe key therefore covers the topology, base image, Station, subnet and the sources that shape enrollment (`inputs` in [lib/golden.ts](lib/golden.ts)). A change to any of them, or seven days of age, bakes a new one. If you change enrollment code outside that list, add it there, or run once without `ORBIT_PROOF_GOLDEN`.
+What a golden world does reuse is the result of enrollment by an earlier candidate. Its recipe key therefore covers the topology, base image, Conn Server, subnet and the sources that shape enrollment (`inputs` in [lib/golden.ts](lib/golden.ts)). A change to any of them, or seven days of age, bakes a new one. If you change enrollment code outside that list, add it there, or run once without `ORBIT_PROOF_GOLDEN`.
 
-A golden world keeps the Station it was baked with, because every Conn merge publishes a new one. Set `WORLD_STATION_COMMIT` and `WORLD_STATION_SHA256` to choose another.
+A golden world keeps the Conn Server it was baked with, because every Conn merge publishes a new one. Set `WORLD_CONN_SERVER_COMMIT` and `WORLD_CONN_SERVER_SHA256` to choose another.
 
 The nested pools need Btrfs. A golden topology therefore keeps one loop-file Btrfs pool per slot, `golden-<topology>-<slot>`, where clones and resets are subvolume snapshots. Do not replace them with block volumes on the ZFS pool. OpenZFS handles every zvol change of a zpool in one thread, which waits without a limit when a zvol it must remove is in use again. Parallel worlds then stall for minutes, and so does every other Incus project on that zpool.
 

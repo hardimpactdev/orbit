@@ -214,7 +214,7 @@ impl Git {
                 }
                 self.verify(&serde_json::from_value(params.clone()).unwrap())
             }
-            // `{}` is no `task.work` reply, so the fake answers Station's clean read of the task checkout.
+            // `{}` is no `task.work` reply, so the fake answers Conn Server's clean read of the task checkout.
             action::INSTANCE_DESTROY
             | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
             | rpc::kind::TASK_WORK => Ok(json!({})),
@@ -563,7 +563,7 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     let git = Git::new();
     let (github, api) = GitHub::start(Arc::clone(&git)).await;
-    let nats = live.gateway.clone();
+    let nats = live.hub.clone();
     let app = crate::app::testing_mcp_with({
         let git = Arc::clone(&git);
         move |state| {

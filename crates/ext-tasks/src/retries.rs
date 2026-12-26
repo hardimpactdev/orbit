@@ -578,7 +578,7 @@ pub(crate) async fn run(
             crate::merged::retry_cleanup(id);
         }
         RetryKind::Probe => {}
-        // These run under the task lock, as the Gateway's start runs them.
+        // These run under the task lock, as the Hub's start runs them.
         RetryKind::TurnDispatch => {
             workflow::dispatch_with_host(host, id).await?;
             settle(id, retry.kind).await?;
@@ -619,7 +619,7 @@ async fn claim(retry: &Retry, now: DateTime<Utc>) -> HostResult<bool> {
     Ok(claimed == 1)
 }
 
-/// What the Gateway's start does with a correction delivery whose check never started.
+/// What the Hub's start does with a correction delivery whose check never started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CheckStart {
     /// Start it now: no retry waits, or a due one was claimed.
@@ -631,7 +631,7 @@ pub(crate) enum CheckStart {
 }
 
 /// Claims the start of `task`'s correction check through its `check_start` retry, under the caller's task lock, so a
-/// Gateway restart keeps the retry's backoff and budget.
+/// Hub restart keeps the retry's backoff and budget.
 pub(crate) async fn claim_check_start(task: &Row, now: DateTime<Utc>) -> HostResult<CheckStart> {
     let kind = RetryKind::CheckStart;
     if get(task.id, kind).await?.is_none() {

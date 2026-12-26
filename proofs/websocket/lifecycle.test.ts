@@ -244,7 +244,7 @@ test(
           [409, "websocket.runtime_unavailable", "POST", apps, { name: "proof-nowhere" }],
           [409, "websocket.runtime_unavailable", "POST", "/websocket-sync"],
         ]);
-        // The apps are the Gateway's. A server that comes back serves every one of them.
+        // The apps are the Hub's. A server that comes back serves every one of them.
         await run("POST", `/nodes/${node}/roles`, { role: "websocket" }, { kind: "node.role_add", node, seconds: 300 });
         for (const name of ["proof-chat", "proof-late", "proof-other"]) await serves(show(name));
         for (const name of ["proof-chat", "proof-late", "proof-other"]) await remove(name);

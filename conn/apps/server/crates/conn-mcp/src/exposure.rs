@@ -102,7 +102,7 @@ impl Exposure {
 mod tests {
     use super::*;
     #[test]
-    fn search_matches_t3_ordering_and_direct_tool_visibility() {
+    fn search_matches_upstream_ordering_and_direct_tool_visibility() {
         let reference: Value =
             serde_json::from_str(include_str!("../fixtures/tool-search.json")).unwrap();
         let mut exposure = Exposure::default();

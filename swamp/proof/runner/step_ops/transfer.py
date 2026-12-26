@@ -35,7 +35,7 @@ registry.register(
     lock='global')
 registry.register(
     # Makes the next production transfer fail at `at` (`export` on the source, `import` or `readiness` on the
-    # destination) and undoes it when the case ends. With `restart_gateway: rollback`, also restarts the
-    # Gateway once the Operation records its first rollback step, so the resumed job finishes the rollback.
-    'transfer_fault', None, ('setup', 'act'), {'on', 'at'}, {'restart_gateway'},
+    # destination) and undoes it when the case ends. With `restart_hub: rollback`, also restarts the
+    # Hub once the Operation records its first rollback step, so the resumed job finishes the rollback.
+    'transfer_fault', None, ('setup', 'act'), {'on', 'at'}, {'restart_hub'},
     lock='global', names_node=True)
