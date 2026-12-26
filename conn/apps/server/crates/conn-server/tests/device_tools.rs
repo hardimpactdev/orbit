@@ -63,6 +63,10 @@ struct DoorState {
     asked: Vec<(String, Value)>,
     /// While set, opening a session waits for it.
     hold: Option<Arc<Notify>>,
+    /// The next device list after a session opened answers this.
+    after_boot: Option<(u16, &'static str)>,
+    /// While set, the Hub gives no answer for a close.
+    close_fails: bool,
 }
 
 #[derive(Clone, Default)]
@@ -120,6 +124,18 @@ async fn door_operation(
                 state.sessions.retain(|_, on| *on != mac);
             }
             return door_error(status, code);
+        }
+        if let (Request::Inventory {}, true) =
+            (&request, state.sessions.values().any(|m| *m == mac))
+            && let Some((status, code)) = state.after_boot.take()
+        {
+            if status != 502 {
+                state.sessions.retain(|_, on| *on != mac);
+            }
+            return door_error(status, code);
+        }
+        if state.close_fails && matches!(request, Request::Close { .. }) {
+            return door_error(502, "devices.hub_unavailable");
         }
         state.hold.clone()
     };
@@ -247,6 +263,12 @@ impl conn_devices::SettingsAccess for Settings {
     }
 }
 
+#[derive(PartialEq)]
+enum Reach {
+    Macs,
+    Nothing,
+}
+
 struct Server {
     dir: PathBuf,
     door: Door,
@@ -267,14 +289,10 @@ impl Drop for Server {
 
 impl Server {
     async fn start() -> Self {
-        Self::with_door(true).await
+        Self::build(Reach::Macs, FakeProvider::new("claudeAgent")).await
     }
 
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "one test starts without a door"
-    )]
-    async fn with_door(reaches_macs: bool) -> Self {
+    async fn build(reach: Reach, fake: FakeProvider) -> Self {
         let (door, url) = Door::start().await;
         let dir = std::env::temp_dir().join(format!("conn-devices-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -288,7 +306,6 @@ impl Server {
         ));
         let root = dir.to_string_lossy().into_owned();
         let project = SqliteEngine::project_id_for(&root);
-        let fake = FakeProvider::new("claudeAgent");
         let servers = fake.mcp_servers.clone();
         let mut config = EngineConfig::new(dir.join("engine.sqlite"));
         config.projects = vec![ProjectConfig {
@@ -304,7 +321,7 @@ impl Server {
             cwd: dir.clone(),
             environment_id: environment.environment_id().to_owned(),
             settings: Arc::new(Settings(environment.clone())),
-            macs: reaches_macs.then(|| MacAccess {
+            macs: (reach == Reach::Macs).then(|| MacAccess {
                 door: url,
                 credential: CREDENTIAL.into(),
                 program: env!("CARGO_BIN_EXE_conn-server").into(),
@@ -367,26 +384,37 @@ impl Server {
             }))
             .await
             .unwrap();
-        let bearer = until(|| {
-            let servers = self.servers.lock().unwrap();
-            let (_, value) = servers.first()?.headers.first()?;
-            Some(value.strip_prefix("Bearer ")?.to_owned())
-        })
-        .await;
+        let (bearer, credential) = until(|| self.granted()).await;
         let caller = self.mcp.resolve_thread_token(&bearer).unwrap();
         let wanted = if message == "hang" {
             "running"
         } else {
             "completed"
         };
+        self.run_is(thread, 0, wanted).await;
+        let mut agent = Agent::open(self, Caller::Thread(caller)).await;
+        agent.credential = credential;
+        agent
+    }
+
+    async fn run_is(&self, thread: &str, run: usize, wanted: &str) {
         for _ in 0..500 {
             let projection = self.engine.get_thread_projection(thread.into()).await;
-            if projection.unwrap()["runs"][0]["status"] == wanted {
-                return Agent::open(self, Caller::Thread(caller)).await;
+            if projection.unwrap()["runs"][run]["status"] == wanted {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("the run of {thread} never was {wanted}");
+        panic!("run {run} of {thread} never was {wanted}");
+    }
+
+    /// The `/mcp` bearer the newest provider session got, and the device credential a provider
+    /// puts in its environment for it.
+    fn granted(&self) -> Option<(String, Option<String>)> {
+        let servers = self.servers.lock().unwrap();
+        let (_, value) = servers.first()?.headers.first()?;
+        let bearer = value.strip_prefix("Bearer ")?.to_owned();
+        Some((bearer, conn_provider::session_device_credential(&servers)))
     }
 
     /// Everything the server wrote, for a search.
@@ -408,8 +436,8 @@ impl Server {
     }
 
     /// `POST /api/device-command` as a program other than the command would send it.
-    async fn post(&self, handle: &str, body: Value) -> (u16, String) {
-        let bearer = format!("Bearer {handle}");
+    async fn post(&self, credential: &str, body: Value) -> (u16, String) {
+        let bearer = format!("Bearer {credential}");
         let answer = conn_devices::http::fetch(
             "POST",
             &format!("{}/api/device-command", self.origin),
@@ -439,6 +467,8 @@ struct Agent<'a> {
     server: &'a Server,
     caller: Caller,
     session: String,
+    /// `CONN_DEVICE_CREDENTIAL` in this agent's shells.
+    credential: Option<String>,
 }
 
 impl<'a> Agent<'a> {
@@ -447,6 +477,7 @@ impl<'a> Agent<'a> {
             server,
             caller,
             session: String::new(),
+            credential: None,
         };
         let body = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {},
@@ -486,7 +517,7 @@ impl<'a> Agent<'a> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let reply = self.send(&body).await;
         let text = reply.body.unwrap();
-        for secret in [CREDENTIAL, LEAK, "door-session"] {
+        for secret in [CREDENTIAL, LEAK, "door-session", "conn-device-"] {
             assert!(!text.contains(secret), "{secret} reached the agent: {text}");
         }
         serde_json::from_str(&text).unwrap()
@@ -542,23 +573,39 @@ impl<'a> Agent<'a> {
     }
 }
 
-/// Runs a command as `thread`'s shell would, and returns whether it worked and what it printed.
-async fn shell(command: &str, arguments: &str, thread: &str) -> (bool, String) {
-    let output = tokio::process::Command::new("sh")
+/// Runs a command in a shell of `agent` that names `thread` as its own, and returns whether it
+/// worked and what it printed.
+async fn shell_as(
+    command: &str,
+    arguments: &str,
+    agent: &Agent<'_>,
+    thread: &str,
+) -> (bool, String) {
+    let mut shell = tokio::process::Command::new("sh");
+    shell
         .args(["-c", &format!("{command} {arguments}")])
         .env("CONN_THREAD_ID", thread)
-        .output()
-        .await
-        .unwrap();
+        .env_remove(conn_provider::DEVICE_CREDENTIAL_ENV);
+    if let Some(credential) = &agent.credential {
+        shell.env(conn_provider::DEVICE_CREDENTIAL_ENV, credential);
+    }
+    let output = shell.output().await.unwrap();
     let mut text = String::from_utf8(output.stdout).unwrap();
     text.push_str(&String::from_utf8(output.stderr).unwrap());
-    for secret in [CREDENTIAL, LEAK, "door-session"] {
+    for secret in [CREDENTIAL, LEAK, "door-session", "conn-device-"] {
         assert!(!text.contains(secret), "{secret} was printed: {text}");
     }
     (output.status.success(), text)
 }
 
-fn handle(command: &str) -> &str {
+async fn shell(command: &str, arguments: &str, agent: &Agent<'_>) -> (bool, String) {
+    let Caller::Thread(caller) = &agent.caller else {
+        panic!("not a thread");
+    };
+    shell_as(command, arguments, agent, &caller.thread_id).await
+}
+
+fn command_id(command: &str) -> &str {
     command.rsplit(' ').next().unwrap()
 }
 
@@ -728,7 +775,7 @@ async fn device_session_ends_when_the_hub_refuses_the_mac() {
         .error("device_screenshot", json!({"hostId": "mini"}))
         .await;
     assert!(error.contains("No device is open"), "{error}");
-    let (ran, text) = shell(&command, "tap 1 2", "t1").await;
+    let (ran, text) = shell(&command, "tap 1 2", &agent).await;
     assert!(!ran && text.contains("has ended"), "{text}");
 
     // Offline is not refused.
@@ -765,7 +812,7 @@ async fn device_session_ends_with_its_thread() {
     server.door.refuse("mini", 502, "devices.hub_unavailable");
     let close = || server.host.thread_closed("t1", ThreadClose::Archived);
     assert!(close().await.is_err());
-    let (ran, text) = shell(&command, "tap 1 2", "t1").await;
+    let (ran, text) = shell(&command, "tap 1 2", &agent).await;
     assert!(!ran && text.contains("has ended"), "{text}");
     server.door.allow("mini");
     server.door.asked();
@@ -807,6 +854,81 @@ async fn device_session_ends_with_its_thread() {
     server.engine.shutdown().await;
 }
 
+/// Settling is the usual end of a thread: no archive or deletion follows.
+#[tokio::test(flavor = "current_thread")]
+async fn device_session_ends_when_its_thread_settles() {
+    let server = Server::start().await;
+    let agent = server.agent("t1", "hang").await;
+    let other = server.agent("t2", "hang").await;
+    agent.device("mini", "SAME").await;
+    agent.device("studio", "SAME").await;
+    other.device("mini", "SAME").await;
+    server.door.asked();
+    let dispatch = async |command: Value| {
+        let command = conn_contract::from_json(command).unwrap();
+        server.engine.dispatch(command).await.unwrap();
+    };
+    let run = json!({"type": "run.interrupt", "commandId": "stop", "threadId": "t1", "runId": "run:t1:1"});
+    dispatch(run).await;
+    server.run_is("t1", 0, "interrupted").await;
+    assert_eq!(server.door.asked(), [], "a stopped run keeps its devices");
+    dispatch(json!({"type": "thread.settle", "commandId": "settle", "threadId": "t1"})).await;
+    until(|| (server.door.state().sessions.len() == 1).then_some(())).await;
+    let mut closed = server.door.asked();
+    closed.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        closed,
+        [
+            (
+                "mini".to_owned(),
+                json!({"op": "close", "session_id": "door-session-1"})
+            ),
+            (
+                "studio".to_owned(),
+                json!({"op": "close", "session_id": "door-session-2"})
+            ),
+        ]
+    );
+    other.ok("device_screenshot", json!({})).await;
+    server.engine.shutdown().await;
+}
+
+/// A started emulator has another ID. Unless that is known, no session or command is given.
+#[tokio::test(flavor = "current_thread")]
+async fn device_session_needs_the_started_emulators_id() {
+    for (close_fails, status, code, says) in [
+        (false, 502, "devices.hub_unavailable", "Try again"),
+        (true, 502, "devices.hub_unavailable", "Try again"),
+        (false, 403, "devices.agents_not_allowed", "Access denied"),
+    ] {
+        let server = Server::start().await;
+        let agent = server.agent("t1", "hang").await;
+        server.door.state().after_boot = Some((status, code));
+        server.door.state().close_fails = close_fails;
+        let stopped = json!({"hostId": "mini", "deviceId": "Pixel_9"});
+        let error = agent.error("device_open", stopped).await;
+        assert!(error.contains(says), "{error}");
+        let left = server.door.state().sessions.len();
+        assert_eq!(left, usize::from(close_fails), "{code}");
+        server.door.state().close_fails = false;
+
+        // The next listing names it by serial. One command drives it, and closing it ends that.
+        let command = agent.device("mini", "emulator-5554").await;
+        assert!(shell(&command, "tap 1 2", &agent).await.0);
+        agent
+            .ok(
+                "device_close",
+                json!({"hostId": "mini", "deviceId": "emulator-5554"}),
+            )
+            .await;
+        let (ran, text) = shell(&command, "tap 1 2", &agent).await;
+        assert!(!ran && text.contains("has ended"), "{text}");
+        agent.ok("device_close", json!({})).await;
+        assert_eq!(server.door.state().sessions.len(), 0, "{code}");
+        server.engine.shutdown().await;
+    }
+}
+
 // ---------------------------------------------------------------- command
 
 #[tokio::test(flavor = "current_thread")]
@@ -822,7 +944,7 @@ async fn device_command_forwards_typed_actions_of_its_own_session_only() {
         format!(
             "{program} device-command {} {}",
             server.origin,
-            handle(&command)
+            command_id(&command)
         ),
         "it names no Mac, device or credential"
     );
@@ -844,7 +966,7 @@ async fn device_command_forwards_typed_actions_of_its_own_session_only() {
             json!({"type": "swipe", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "duration_ms": 50}),
         ),
     ] {
-        let (ran, text) = shell(&command, arguments, "t1").await;
+        let (ran, text) = shell(&command, arguments, &agent).await;
         assert!(ran, "{arguments}: {text}");
         let sent = json!({"op": "action", "session_id": "door-session-2", "action": action});
         assert_eq!(server.door.asked(), [("mini".to_owned(), sent)]);
@@ -857,32 +979,56 @@ async fn device_command_forwards_typed_actions_of_its_own_session_only() {
         "shell id",
         "screenshot",
     ] {
-        let (ran, text) = shell(&command, arguments, "t1").await;
+        let (ran, text) = shell(&command, arguments, &agent).await;
         assert!(!ran && text.contains("Actions:"), "{arguments}: {text}");
     }
     let tap = json!({"type": "tap", "x": 1, "y": 2});
+    let own = agent.credential.as_deref().unwrap();
+    let id = command_id(&command);
     for body in [
-        json!({"threadId": "t1", "action": tap, "hostId": "node:studio"}),
-        json!({"threadId": "t1", "action": tap, "session_id": "door-session-1"}),
-        json!({"threadId": "t1", "action": {"type": "tap", "x": 1, "y": 2, "device_id": "x"}}),
-        json!({"threadId": "t1", "action": {"type": "shell", "command": "id"}}),
-        json!({"threadId": "t1", "op": "inventory"}),
+        json!({"command": id, "action": tap, "hostId": "node:studio"}),
+        json!({"command": id, "action": tap, "session_id": "door-session-1"}),
+        json!({"command": id, "action": tap, "threadId": "t1"}),
+        json!({"command": id, "action": {"type": "tap", "x": 1, "y": 2, "device_id": "x"}}),
+        json!({"command": id, "action": {"type": "shell", "command": "id"}}),
+        json!({"command": id, "op": "inventory"}),
         json!({"action": tap}),
     ] {
-        assert_eq!(
-            server.post(handle(&command), body.clone()).await.0,
-            400,
-            "{body}"
-        );
+        assert_eq!(server.post(own, body.clone()).await.0, 400, "{body}");
     }
-    let body = json!({"threadId": "t1", "action": tap});
-    assert_eq!(server.post("no-such-handle", body.clone()).await.0, 410);
+    let unknown = json!({"command": "no-such-command", "action": tap});
+    assert_eq!(server.post(own, unknown).await.0, 410);
+    let body = json!({"command": id, "action": tap});
 
-    // Another thread gets nothing from it, also with a device of its own.
+    // The command's text is all another thread can read of it. With that, and the owner's thread
+    // named as its own, another agent still answers as itself, also with a device of its own.
     other.device("mini", "SAME").await;
     server.door.asked();
-    let (ran, text) = shell(&command, "tap 1 2", "t2").await;
+    let (ran, text) = shell_as(&command, "tap 1 2", &other, "t1").await;
     assert!(!ran && text.contains("belongs to another thread"), "{text}");
+    // A caller without devices, such as a delegated child, is refused with its own credential
+    // and without one.
+    let child = server.mcp.issue_thread_credential(ThreadCredentialRequest {
+        thread_id: "t1".into(),
+        provider_instance_id: "claudeAgent".into(),
+        preview: false,
+        device: false,
+        subagent: true,
+    });
+    let bearer = child.authorization.strip_prefix("Bearer ").unwrap();
+    let caller = server.mcp.resolve_thread_token(bearer).unwrap();
+    let mut child = Agent::open(&server, Caller::Thread(caller)).await;
+    let (ran, text) = shell(&command, "tap 1 2", &child).await;
+    assert!(!ran && text.contains("no live agent session"), "{text}");
+    child.credential = Some(conn_provider::device_credential(bearer));
+    let (ran, text) = shell(&command, "tap 1 2", &child).await;
+    assert!(!ran && text.contains("no device access"), "{text}");
+    // Neither the command's ID nor the `/mcp` bearer is a credential here, and the device
+    // credential is none for `/mcp`.
+    for credential in [command_id(&command), bearer, CREDENTIAL] {
+        assert_eq!(server.post(credential, body.clone()).await.0, 401);
+    }
+    assert!(server.mcp.resolve_thread_token(own).is_none());
     assert_eq!(
         server.door.asked(),
         [],
@@ -897,7 +1043,7 @@ async fn device_command_ends_with_its_session() {
     let agent = server.agent("t1", "hang").await;
     let ended = async |command: &str| {
         server.door.asked();
-        let (ran, text) = shell(command, "tap 1 2", "t1").await;
+        let (ran, text) = shell(command, "tap 1 2", &agent).await;
         assert!(!ran && text.contains("has ended"), "{text}");
         assert_eq!(server.door.asked(), [], "an ended command asks nobody");
     };
@@ -911,7 +1057,7 @@ async fn device_command_ends_with_its_session() {
         "the first session was closed"
     );
     ended(&first).await;
-    assert!(shell(&second, "tap 1 2", "t1").await.0);
+    assert!(shell(&second, "tap 1 2", &agent).await.0);
 
     agent.ok("device_close", json!({})).await;
     ended(&second).await;
@@ -921,7 +1067,7 @@ async fn device_command_ends_with_its_session() {
     server
         .door
         .refuse("mini", 403, "devices.agents_not_allowed");
-    let (ran, text) = shell(&third, "tap 1 2", "t1").await;
+    let (ran, text) = shell(&third, "tap 1 2", &agent).await;
     assert!(
         !ran && text.contains("Access denied: agents may not use devices on mini"),
         "{text}"
@@ -929,14 +1075,76 @@ async fn device_command_ends_with_its_session() {
     server.door.allow("mini");
     ended(&third).await;
 
-    // It belongs to the agent session that opened it.
+    // A revoked credential runs nothing.
     let fourth = agent.device("mini", "SAME").await;
     server.host.session_closed(agent.provider_session());
-    ended(&fourth).await;
+    server.door.asked();
+    let (ran, text) = shell(&fourth, "tap 1 2", &agent).await;
+    assert!(!ran && text.contains("no live agent session"), "{text}");
+    assert_eq!(server.door.asked(), []);
     let written = server.written();
     for command in [&first, &second, &third, &fourth] {
-        assert!(!written.contains(handle(command)), "a handle was written");
+        assert!(
+            !written.contains(command_id(command)),
+            "a command was written"
+        );
     }
+    server.engine.shutdown().await;
+}
+
+/// A shared process (Codex's `app-server`) keeps a thread's credential through a worktree handoff
+/// and gives it to the thread's next session. The command stays with the session that got it.
+#[tokio::test(flavor = "current_thread")]
+async fn device_command_ends_when_a_shared_runtime_replaces_its_session() {
+    let fake = FakeProvider::new("claudeAgent").with_shared_runtime();
+    let server = Server::build(Reach::Macs, fake).await;
+    for args in [
+        ["init", "-q", "-b", "main", "."].as_slice(),
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(&server.dir).args(args);
+        conn_support::git_guard::scrub_inherited_env(&mut git);
+        assert!(git.output().unwrap().status.success());
+    }
+    let agent = server.agent("t1", "hang").await;
+    let command = agent.device("mini", "SAME").await;
+    assert!(shell(&command, "tap 1 2", &agent).await.0);
+    let before = server.granted();
+
+    let moved = agent
+        .ok(
+            "conn_worktree_handoff",
+            json!({"branch": "feature/devices", "startFromOrigin": false, "continuationPrompt": "hang"}),
+        )
+        .await;
+    assert_eq!(moved["continuation"]["status"], "scheduled", "{moved}");
+    server.run_is("t1", 1, "running").await;
+    assert_eq!(
+        server.granted(),
+        before,
+        "the next session holds the same credential"
+    );
+    server.door.asked();
+    let (ran, text) = shell(&command, "tap 1 2", &agent).await;
+    assert!(!ran && text.contains("has ended"), "{text}");
+    assert_eq!(server.door.asked(), []);
+    // The device session is the thread's, and the next session opens a command of its own.
+    agent.ok("device_screenshot", json!({})).await;
+    let next = agent.device("mini", "SAME").await;
+    assert!(shell(&next, "tap 1 2", &agent).await.0);
     server.engine.shutdown().await;
 }
 
@@ -1074,7 +1282,7 @@ async fn device_callers_without_a_thread_capability_or_live_run_are_refused() {
 /// A server that reaches no Mac offers no device tool, whatever its old settings say.
 #[tokio::test(flavor = "current_thread")]
 async fn device_callers_get_no_tools_from_a_server_without_a_door() {
-    let server = Server::with_door(false).await;
+    let server = Server::build(Reach::Nothing, FakeProvider::new("claudeAgent")).await;
     let settings = json!({"enableDeviceSupport": true, "enableAgentDeviceAccess": true});
     server.environment.settings.update(settings, None).unwrap();
     let agent = server.agent("t1", "hang").await;

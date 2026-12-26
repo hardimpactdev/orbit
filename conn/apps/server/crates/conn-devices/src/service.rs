@@ -923,12 +923,26 @@ impl Devices {
                 failed.get_or_insert(error);
             }
         }
-        if let Some(macs) = self.macs()
-            && let Err(error) = macs.cleanup_thread(thread_id).await
-        {
+        if let Err(error) = self.close_macs(thread_id).await {
             failed.get_or_insert(error);
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Closes the thread's sessions on Macs. An error means some are still open.
+    pub async fn close_macs(&self, thread_id: &str) -> Result<(), DeviceError> {
+        match self.macs() {
+            Some(macs) => macs.cleanup_thread(thread_id).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Ends the commands of an agent session that is over. Its credential may live on for the
+    /// thread's next session, and the device sessions stay the thread's.
+    pub fn end_commands(&self, provider_session_id: &str) {
+        if let Some(macs) = self.macs() {
+            macs.end_commands(provider_session_id);
+        }
     }
 
     pub(crate) fn macs(&self) -> Option<&Arc<Macs>> {
@@ -941,16 +955,15 @@ impl Devices {
         self.macs().is_some()
     }
 
-    /// Whom the command with this handle answers to; `None` once it ended.
-    pub fn command_owner(&self, handle: &str) -> Option<CommandOwner> {
-        self.macs()?.command_owner(handle)
+    /// Whom the command `id` answers to; `None` once it ended.
+    pub fn command_owner(&self, id: &str) -> Option<CommandOwner> {
+        self.macs()?.command_owner(id)
     }
 
-    /// Runs one action of the command with this handle on its device. The caller has checked its
-    /// owner.
-    pub async fn run_command(&self, handle: &str, action: Action) -> Result<(), DeviceError> {
+    /// Runs one action of the command `id` on its device. The caller has checked its owner.
+    pub async fn run_command(&self, id: &str, action: Action) -> Result<(), DeviceError> {
         match self.macs() {
-            Some(macs) => macs.act(handle, action).await,
+            Some(macs) => macs.act(id, action).await,
             None => Err(DeviceError::tool(crate::command::ENDED)),
         }
     }

@@ -33,18 +33,26 @@ The server side: `conn-server/src/methods/devices.rs` (the methods) and
    `node:<name>`. Nothing is kept for the next call.
 2. `device_open` opens a session on the Mac and keeps it for the thread, Mac and device. Opening the
    same device again replaces the session.
-3. It returns `<conn-server> device-command <server> <handle>`. The handle is random, lives in
-   memory only, and stands for that session and the agent session that opened it. The command
-   turns its arguments into one typed action and posts it to `/api/device-command`.
-4. The server runs it only for this machine, the same thread (`CONN_THREAD_ID`), a live agent
-   session with device access, and a thread that may act now.
+3. It returns `<conn-server> device-command <server> <id>`. The ID names that session and the agent
+   session that opened it, and grants nothing: activity records command lines, and other threads
+   can read those. The command turns its arguments into one typed action and posts it to
+   `/api/device-command` with the credential in `CONN_DEVICE_CREDENTIAL`.
+4. That credential says who calls. Each provider puts its own session's into the environment of the
+   agent's shells, only with device tools. It is derived one way from the session's `/mcp` bearer and
+   works nowhere else. The server then runs the action only on this machine, for the agent
+   session that opened the device, while it is live, has device access and may act.
 
 A session and its command end on `device_close`, on another `device_open` of the device, when the Hub
-refuses the Mac, and when the thread or the server ends. The command also ends with the agent
-session. Permission that comes back revives neither.
+refuses the Mac, when the thread settles, is archived or is deleted, and when the server ends. The
+command also ends with the agent session, also where a shared process (Codex's `app-server`) keeps
+the credential for the thread's next one. Permission that comes back revives neither.
 
-`CONN_THREAD_ID` and the handle keep threads apart that behave. They are no boundary between
-processes of one user in one Instance, which can read each other's memory and environment.
+A started emulator changes its ID from its name to its serial. `device_open` gives out the session
+only once it knows the new ID, and closes it otherwise.
+
+Processes of one user in one Instance can read each other's environment, so this keeps agents
+apart, not hostile programs. A credential an agent prints is redacted where other threads read its
+activity (`conn-mcp/src/view.rs`).
 
 Without `ORBIT_SERVICES_URL` and `ORBIT_MODEL_KEY`, and on macOS, agents get no device tools.
 

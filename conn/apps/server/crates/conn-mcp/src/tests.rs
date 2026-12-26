@@ -238,6 +238,9 @@ impl conn_engine::EngineHost for ListingHost {
     fn session_closed(&self, key: &str) {
         self.inner.session_closed(key);
     }
+    fn session_ended(&self, key: &str) {
+        self.inner.session_ended(key);
+    }
     fn session_released(&self) {
         self.inner.session_released();
     }

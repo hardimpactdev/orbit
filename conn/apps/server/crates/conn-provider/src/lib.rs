@@ -544,6 +544,52 @@ pub enum DesktopAccess {
     Unavailable,
 }
 
+/// The variable an agent's processes carry their thread's device credential in. The command
+/// `device_open` returns authenticates with it, so the command's text holds no secret.
+pub const DEVICE_CREDENTIAL_ENV: &str = "CONN_DEVICE_CREDENTIAL";
+const DEVICE_CREDENTIAL_PREFIX: &str = "conn-device-";
+const DEVICE_CREDENTIAL_DIGITS: usize = 64;
+
+/// The device credential of the agent session that holds `bearer` for `/mcp`. It leads to no
+/// other tool: `/mcp` does not take it, and the bearer cannot be read back from it.
+pub fn device_credential(bearer: &str) -> String {
+    let digest = conn_support::hmac::hmac_sha256(bearer.as_bytes(), b"conn device command");
+    format!(
+        "{DEVICE_CREDENTIAL_PREFIX}{}",
+        conn_support::hex::hex(&digest)
+    )
+}
+
+/// The value of [`DEVICE_CREDENTIAL_ENV`] for a session with `servers`; `None` without device
+/// tools.
+pub fn session_device_credential(servers: &[McpServer]) -> Option<String> {
+    let server = servers.iter().find(|server| server.device_tools)?;
+    let (_, value) = server
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))?;
+    value.strip_prefix("Bearer ").map(device_credential)
+}
+
+/// `text` without the device credentials an agent printed, for a reader in another thread.
+pub fn redact_device_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(DEVICE_CREDENTIAL_PREFIX) {
+        out.push_str(before);
+        let digits = after.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if digits >= DEVICE_CREDENTIAL_DIGITS {
+            out.push_str("[REDACTED]");
+            rest = after.get(digits..).unwrap_or_default();
+        } else {
+            out.push_str(DEVICE_CREDENTIAL_PREFIX);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// One MCP server a session passes to its agent (`McpServerConfig`, HTTP transport).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServer {
@@ -1397,6 +1443,30 @@ mod tests {
     use serde_json::json;
 
     const NOW: &str = "2026-11-13T00:00:00.000Z";
+
+    #[test]
+    fn device_command_credential_is_the_sessions_own_and_never_read_elsewhere() {
+        let server = |device_tools| McpServer {
+            name: "conn".into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: vec![("authorization".into(), "Bearer synthetic".into())],
+            desktop: DesktopAccess::default(),
+            device_tools,
+        };
+        assert_eq!(
+            session_device_credential(&[server(false)]),
+            None,
+            "no devices"
+        );
+        let credential = session_device_credential(&[server(true)]).unwrap();
+        assert_eq!(credential, device_credential("synthetic"));
+        assert_ne!(credential, device_credential("other"));
+        assert!(!credential.contains("synthetic"));
+        assert_eq!(
+            redact_device_credentials(&format!("é{credential}\nA={credential} conn-device-x é")),
+            "é[REDACTED]\nA=[REDACTED] conn-device-x é"
+        );
+    }
 
     /// The orchestration text sends agents to a linked environment's `environmentId`; Conn
     /// opens Orbit sessions itself, so it names no Orbit tool that would hand a model a

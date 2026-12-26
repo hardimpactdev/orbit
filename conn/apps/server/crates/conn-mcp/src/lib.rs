@@ -620,8 +620,8 @@ impl McpService {
         self.lock_credentials().resolve(token)
     }
 
-    pub(crate) fn live_thread_caller(&self, provider_session_id: &str) -> Option<ThreadCaller> {
-        self.lock_credentials().live(provider_session_id)
+    pub(crate) fn resolve_device_credential(&self, credential: &str) -> Option<ThreadCaller> {
+        self.lock_credentials().resolve_device(credential)
     }
 
     /// The device service, when `caller` may use the device tools at all.
@@ -647,15 +647,14 @@ impl McpService {
         ip.is_loopback() || ip == self.config.listen_address.ip().to_canonical()
     }
 
-    /// Runs one action of the command `device_open` returned under `handle`, for a process of
-    /// `thread_id`.
+    /// Runs one action of the device command `id` for the agent session that holds `credential`.
     pub async fn run_device_command(
         self: &Arc<Self>,
-        handle: &str,
-        thread_id: &str,
+        credential: &str,
+        id: &str,
         action: conn_devices::Action,
     ) -> Result<(), DeviceCommandError> {
-        tools::devices::run_command(self, handle, thread_id, action).await
+        tools::devices::run_command(self, credential, id, action).await
     }
 
     /// Keeps a thread's tokens alive while its provider still runs turns.

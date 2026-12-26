@@ -37,11 +37,11 @@ An agent in a **Linux Orbit Instance** uses the simulators and emulators of the 
 
 1. **`device_list`:** Lists the permitted Macs (`hostId` is `node:<name>`), what each can run, their devices, and what is open in this thread. A Mac that is offline, starting or refused says so.
 2. **`device_open(hostId, deviceId)`:** Boots the device if needed, opens a session for this thread and returns a command bound to it.
-3. **The command:** `launch`, `tap`, `swipe`, `text` and `button`. It runs only in the thread and agent session that opened the device and takes no other target.
+3. **The command:** `launch`, `tap`, `swipe`, `text` and `button`. It runs only in the agent session that opened the device, which proves itself with a credential from its environment, and takes no other target.
 4. **`device_screenshot`:** Returns the screen as a PNG. Its pixels are the command's coordinates.
 5. **`device_close`:** Ends the session and its command. The device keeps running.
 
-The command also ends when the device is opened again, when the user turns access off, and when the thread ends or Conn Server restarts.
+The command also ends when the device is opened again, when the user turns access off, when the agent session or the thread ends, settling included, and when Conn Server restarts.
 
 The Device panel keeps its own hosts, this machine and Macs over SSH. It does not show the devices agents open.
 

@@ -29,8 +29,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   switch (cmd.t) {
     case "open":
       sessions.set(cmd.sessionId, { driver: cmd.driver, instanceId: cmd.instanceId, sessionId: cmd.sessionId });
-      if (cmd.options.systemPrompt?.append?.includes("DEVICE_TEST_INSTRUCTIONS"))
+      if (cmd.options.systemPrompt?.append?.includes("DEVICE_TEST_INSTRUCTIONS")) {
         log(`device prompt; child context=${cmd.subagentStartContext ?? "absent"}`);
+        log(`device credential ${cmd.options.env?.CONN_DEVICE_CREDENTIAL}`);
+      }
       log(`open resume=${cmd.options.resume ?? "-"}`);
       if (fs.existsSync(LOG + ".resolved")) log(`requested ${cmd.options.permissionMode}`);
       // A resume Claude Code reports gone while the query still boots.
@@ -451,7 +453,7 @@ async fn main_device_prompt_is_not_sent_as_subagent_start_context() {
             device_tools: true,
             name: "conn".into(),
             url: "http://127.0.0.1:9/mcp".into(),
-            headers: vec![],
+            headers: vec![("Authorization".into(), "Bearer synthetic".into())],
         }],
         Default::default(),
     );
@@ -461,12 +463,11 @@ async fn main_device_prompt_is_not_sent_as_subagent_start_context() {
         .start_turn(turn(1, &thread, "one", "full-access", &cwd))
         .await
         .unwrap();
-    assert!(
-        std::fs::read_to_string(log)
-            .unwrap()
-            .lines()
-            .any(|line| line == "device prompt; child context=absent")
-    );
+    let log = std::fs::read_to_string(log).unwrap();
+    let logged = |wanted: &str| log.lines().any(|line| line == wanted);
+    assert!(logged("device prompt; child context=absent"));
+    let credential = conn_provider::device_credential("synthetic");
+    assert!(logged(&format!("device credential {credential}")));
     session.close().await;
 }
 

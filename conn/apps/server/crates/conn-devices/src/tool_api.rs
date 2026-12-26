@@ -206,17 +206,18 @@ pub async fn device_open(
     args: &Value,
 ) -> Result<Value, DeviceError> {
     let macs = macs(devices)?;
+    let ticket = macs.ticket(owner);
     let listing = listing(macs, str_arg(args, "hostId")).await?;
     let device = listing.pick(str_arg(args, "deviceId"), str_arg(args, "platform"))?;
     let Some(mac) = listing.mac(&device.host_id) else {
         return Err(DeviceError::tool(NO_MACS));
     };
-    let open = macs.open(owner, &mac.name, device).await?;
+    let open = macs.open(ticket, &mac.name, device).await?;
     let command = format!(
         "{} {} {server} {}",
         shell_word(&macs.program().display().to_string()),
         crate::command::SUBCOMMAND,
-        open.handle()
+        open.command_id()
     );
     Ok(json!({
         "device": open.device,

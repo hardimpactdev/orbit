@@ -29,6 +29,8 @@ pub struct ThreadCredentialRequest {
 
 struct Record {
     caller: ThreadCaller,
+    /// The hash of the token's device credential (`conn_provider::device_credential`).
+    device_credential: [u8; 32],
     /// A shared provider process still holds the grants it was configured with.
     downgraded: bool,
     /// The main thread's device access a downgrade took, so a promote can give it back.
@@ -73,6 +75,7 @@ impl Credentials {
             hash(&token),
             Record {
                 caller: caller.clone(),
+                device_credential: hash(&conn_provider::device_credential(&token)),
                 downgraded: false,
                 main_device: None,
                 last_alive: Mark::now(),
@@ -120,13 +123,13 @@ impl Credentials {
         })
     }
 
-    /// The caller of `provider_session_id` while its token still resolves.
-    pub(crate) fn live(&self, provider_session_id: &str) -> Option<ThreadCaller> {
-        let now = Mark::now();
+    /// The caller that holds the device `credential`, while its token still resolves.
+    pub(crate) fn resolve_device(&self, credential: &str) -> Option<ThreadCaller> {
+        let (now, credential) = (Mark::now(), hash(credential));
         self.records
             .values()
             .find(|record| {
-                record.caller.provider_session_id == provider_session_id
+                record.device_credential == credential
                     && !record.expired
                     && record.last_alive.elapsed_to(&now) <= LIVENESS
             })

@@ -3360,7 +3360,14 @@ impl Inner {
         }
         // Either way its folder may be free now.
         if (removed || left_detached) && !self.shutting_down() {
+            self.session_ended(&live);
             self.session_released();
+        }
+    }
+
+    fn session_ended(&self, live: &LiveThread) {
+        if let (Some(host), Some(tools)) = (&self.host, &live.tools) {
+            host.session_ended(&tools.key);
         }
     }
 
@@ -4679,6 +4686,8 @@ impl Inner {
         // says so (`TerminalCause::SessionClosed`), so it detaches the run instead of
         // ending it as a Stop; a Stop the provider confirmed before keeps its status.
         let closed = live.session.close().await;
+        // Before the tools are kept: the thread's next session may get the same ones.
+        self.session_ended(&live);
         let instance = self
             .providers
             .resolve(&live.instance)

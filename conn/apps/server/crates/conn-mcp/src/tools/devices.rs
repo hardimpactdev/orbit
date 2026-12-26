@@ -68,11 +68,13 @@ fn denied(name: &str) -> ToolError {
 /// Why a device command did not run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceCommandError {
-    /// Its session, or the agent session that opened it, is over.
+    /// The caller proved no live agent session.
+    Unauthenticated,
+    /// The command's device session, or the agent session that opened it, is over.
     Ended,
-    /// Another thread ran it.
+    /// Another thread's agent called it.
     OtherThread,
-    /// The thread may not act now.
+    /// The caller may not act now.
     Refused(String),
     /// The Mac, or Orbit for it, did not run the action.
     Failed(String),
@@ -81,6 +83,7 @@ pub enum DeviceCommandError {
 impl DeviceCommandError {
     pub fn message(&self) -> &str {
         match self {
+            Self::Unauthenticated => command::UNAUTHENTICATED,
             Self::Ended => command::ENDED,
             Self::OtherThread => {
                 "This device command belongs to another thread. Call device_open in this thread."
@@ -90,27 +93,27 @@ impl DeviceCommandError {
     }
 }
 
-/// Runs one action of the command `handle` for `thread_id`. It answers to the agent session that
-/// opened it only, with the checks `device_open` made then.
+/// Runs one action of the command `id`. The credential says who calls; the command's owner is only
+/// compared with that. Then the caller passes the checks `device_open` makes.
 pub(crate) async fn run_command(
     service: &Arc<McpService>,
-    handle: &str,
-    thread_id: &str,
+    credential: &str,
+    id: &str,
     action: Action,
 ) -> Result<(), DeviceCommandError> {
-    let devices = service.config.features.devices.as_ref();
-    let owner = devices
-        .and_then(|devices| devices.command_owner(handle))
-        .ok_or(DeviceCommandError::Ended)?;
-    if owner.thread_id != thread_id {
-        return Err(DeviceCommandError::OtherThread);
-    }
     let caller = service
-        .live_thread_caller(&owner.provider_session_id)
-        .ok_or(DeviceCommandError::Ended)?;
+        .resolve_device_credential(credential)
+        .ok_or(DeviceCommandError::Unauthenticated)?;
     let Some(devices) = service.devices_for(&caller) else {
         return Err(DeviceCommandError::Refused(tool_api::ACCESS_OFF.into()));
     };
+    let owner = devices.command_owner(id).ok_or(DeviceCommandError::Ended)?;
+    if owner.thread_id != caller.thread_id {
+        return Err(DeviceCommandError::OtherThread);
+    }
+    if owner.provider_session_id != caller.provider_session_id {
+        return Err(DeviceCommandError::Ended);
+    }
     let caller = Caller::Thread(caller);
     let cx = Cx {
         service,
@@ -124,7 +127,7 @@ pub(crate) async fn run_command(
         }));
     }
     devices
-        .run_command(handle, action)
+        .run_command(id, action)
         .await
         .map_err(|error| DeviceCommandError::Failed(error.message()))
 }

@@ -6,8 +6,8 @@
 //! with it.
 //!
 //! A session belongs to one thread, Mac and device. Its command also belongs to the provider
-//! session that opened it, and names nothing but a random handle: the Mac, the device and the
-//! host's session ID stay here. These sessions are not in the Device panel's published state,
+//! session that opened it, and names nothing but a random ID, which grants nothing by itself: the
+//! Mac, the device and the host's session ID stay here. These sessions are not in the Device panel's published state,
 //! whose hosts installed clients could not decode.
 
 use std::{
@@ -55,6 +55,8 @@ impl std::fmt::Debug for MacAccess {
             .finish_non_exhaustive()
     }
 }
+
+const CLOSED_MEANWHILE: &str = "The device was closed while device_open was preparing it, or the agent session ended. Call device_open again only if you still need it.";
 
 /// Whom a command answers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,14 +242,15 @@ pub(crate) struct MacSession {
     id: String,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    /// The handle of the session's command and its owner. `None` once the session is closing.
+    /// The ID of the session's command and its owner. `None` once the command ended, which can be
+    /// before the session does.
     command: Option<(String, CommandOwner)>,
     used: Instant,
 }
 
 impl MacSession {
-    pub(crate) fn handle(&self) -> &str {
-        self.command.as_ref().map_or("", |(handle, _)| handle)
+    pub(crate) fn command_id(&self) -> &str {
+        self.command.as_ref().map_or("", |(id, _)| id)
     }
 
     fn close(&self) -> Request {
@@ -271,10 +274,63 @@ fn selects(
 #[derive(Default)]
 struct Table {
     open: Vec<MacSession>,
-    /// Sessions being opened, by ticket. A close takes the ticket, and the opener then closes
-    /// what it opened.
-    opening: Vec<(u64, Session)>,
+    /// The `device_open` calls that run. A close, or the end of the agent session, takes the
+    /// entry, and the call then closes what it opened.
+    opening: Vec<Opening>,
     next: u64,
+}
+
+struct Opening {
+    ticket: u64,
+    owner: CommandOwner,
+    /// What it opens, once that is known.
+    session: Option<Session>,
+}
+
+/// A running `device_open`. It starts before the call first asks anyone, so nothing that ends
+/// the thread or the agent session meanwhile is missed. Dropping it ends the entry.
+pub(crate) struct Ticket {
+    macs: Arc<Macs>,
+    id: u64,
+    owner: CommandOwner,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        crate::lock(&self.macs.table).take(self.id);
+    }
+}
+
+impl Table {
+    /// Ends the commands of the sessions that match, and returns those sessions.
+    fn end_matching(
+        &mut self,
+        thread_id: &str,
+        host_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Vec<MacSession> {
+        self.open
+            .iter_mut()
+            .filter(|open| selects(&open.session, thread_id, host_id, device_id))
+            .map(|open| {
+                open.command = None;
+                open.clone()
+            })
+            .collect()
+    }
+
+    /// Notes what `ticket` opens; `false` when its entry was taken.
+    fn choose(&mut self, ticket: u64, session: &Session) -> bool {
+        let opening = self.opening.iter_mut().find(|o| o.ticket == ticket);
+        opening.is_some_and(|opening| opening.session.insert(session.clone()) == session)
+    }
+
+    /// Takes the entry of `ticket`; `false` when a close or the session's end took it before.
+    fn take(&mut self, ticket: u64) -> bool {
+        let before = self.opening.len();
+        self.opening.retain(|opening| opening.ticket != ticket);
+        self.opening.len() < before
+    }
 }
 
 pub(crate) struct Macs {
@@ -427,125 +483,151 @@ impl Macs {
         }
     }
 
-    /// Opens `device` for `owner`, replacing the thread's earlier session on it. It runs to its
-    /// end when the caller stops waiting, so no session is left without a thread.
+    pub(crate) fn ticket(self: &Arc<Self>, owner: CommandOwner) -> Ticket {
+        let mut table = crate::lock(&self.table);
+        table.open.retain(|open| open.used.elapsed() < IDLE);
+        table.next += 1;
+        let id = table.next;
+        table.opening.push(Opening {
+            ticket: id,
+            owner: owner.clone(),
+            session: None,
+        });
+        Ticket {
+            macs: self.clone(),
+            id,
+            owner,
+        }
+    }
+
+    /// Opens `device` for the ticket's owner, replacing the thread's earlier session on it. It
+    /// runs to its end when the caller stops waiting, so no session is left without a thread.
     pub(crate) async fn open(
         self: &Arc<Self>,
-        owner: CommandOwner,
+        ticket: Ticket,
         mac: &str,
         device: Device,
     ) -> Result<MacSession, DeviceError> {
         let session = Session {
-            thread_id: owner.thread_id.clone(),
+            thread_id: ticket.owner.thread_id.clone(),
             host_id: device.host_id.clone(),
             device_id: device.id.clone(),
             platform: device.platform.clone(),
             opened_at: conn_support::time::now_iso(),
         };
-        let ticket = {
-            let mut table = crate::lock(&self.table);
-            table.open.retain(|open| open.used.elapsed() < IDLE);
-            table.next += 1;
-            let ticket = table.next;
-            table.opening.push((ticket, session.clone()));
-            ticket
-        };
+        if !crate::lock(&self.table).choose(ticket.id, &session) {
+            return Err(DeviceError::tool(CLOSED_MEANWHILE));
+        }
         let (this, mac) = (self.clone(), mac.to_owned());
-        tokio::spawn(async move { this.finish_open(ticket, session, owner, mac, device).await })
+        tokio::spawn(async move { this.finish_open(ticket, session, mac, device).await })
             .await
             .unwrap_or_else(|_| Err(DeviceError::tool("Opening the device stopped.")))
     }
 
     async fn finish_open(
         &self,
-        ticket: u64,
-        mut session: Session,
-        owner: CommandOwner,
+        ticket: Ticket,
+        session: Session,
         mac: String,
-        mut device: Device,
+        device: Device,
     ) -> Result<MacSession, DeviceError> {
         let request = Request::Session {
             device_id: device.id.clone(),
             start: true,
         };
-        let reply = self.ask(&mac, &request, OPEN_TIMEOUT).await;
-        // A stopped emulator goes by its name and a running one by its serial, so the device this
-        // started can have another ID now.
-        if matches!(reply, Ok(Reply::Session { .. }))
-            && !device.booted
-            && let Ok(devices) = self.inventory(&mac).await
-        {
-            let mut started = devices
-                .into_iter()
-                .filter(|d| d.booted && d.platform == device.platform && d.name == device.name);
-            if let (Some(only), None) = (started.next(), started.next()) {
-                session.device_id.clone_from(&only.id);
-                device = only;
-            }
-        }
-        device.booted = true;
-        // Whether a close took the ticket meanwhile.
-        let taken = |table: &mut Table| {
-            let at = table.opening.iter().position(|(id, _)| *id == ticket);
-            at.map(|at| table.opening.remove(at)).is_none()
-        };
-        let (id, width, height) = match reply {
+        let (id, width, height) = match self.ask(&mac, &request, OPEN_TIMEOUT).await {
             Ok(Reply::Session {
                 session_id,
                 width,
                 height,
             }) => (session_id, width, height),
-            other => {
-                taken(&mut crate::lock(&self.table));
-                return Err(match other {
-                    Ok(Reply::Error { error }) => refusal(&mac, error),
-                    Ok(_) => DeviceError::tool(Denied::Unavailable.text(&mac)),
-                    Err(denied) => {
-                        self.follow(&mac, denied);
-                        DeviceError::tool(denied.text(&mac))
-                    }
-                });
+            Ok(Reply::Error { error }) => return Err(refusal(&mac, error)),
+            Ok(_) => return Err(DeviceError::tool(Denied::Unavailable.text(&mac))),
+            Err(denied) => {
+                self.follow(&mac, denied);
+                return Err(DeviceError::tool(denied.text(&mac)));
             }
         };
-        let opened = MacSession {
+        let started = !device.booted;
+        let mut opened = MacSession {
             session,
-            device,
+            device: Device {
+                booted: true,
+                ..device
+            },
             mac,
             id,
             width,
             height,
-            command: Some((conn_support::uuid_v4(), owner)),
+            command: None,
             used: Instant::now(),
         };
-        let (closed, replaced) = {
-            let mut table = crate::lock(&self.table);
-            if taken(&mut table) {
-                (true, vec![opened.clone()])
-            } else {
-                let s = &opened.session;
-                let (replaced, kept) = std::mem::take(&mut table.open).into_iter().partition(|o| {
-                    selects(
-                        &o.session,
-                        &s.thread_id,
-                        Some(&s.host_id),
-                        Some(&s.device_id),
-                    )
-                });
-                table.open = kept;
-                table.open.push(opened.clone());
-                (false, replaced)
-            }
+        // Without its current ID a later open or close would miss this session.
+        let identified = if started && opened.device.platform == "android" {
+            self.identify(&mut opened).await
+        } else {
+            Ok(())
         };
-        for old in &replaced {
-            // It is nobody's any more. If this fails, the door ends it once it is idle.
-            let _ = self.ask(&old.mac, &old.close(), REPLY_TIMEOUT).await;
+        let (result, ending) = {
+            let mut table = crate::lock(&self.table);
+            let wanted = table.take(ticket.id);
+            let result = match identified {
+                Err(error) => Err(error),
+                Ok(()) if !wanted => Err(DeviceError::tool(CLOSED_MEANWHILE)),
+                Ok(()) => Ok(()),
+            };
+            // What ends stays listed without a command until the door has closed it.
+            let ending = if result.is_ok() {
+                let s = &opened.session;
+                let (host, device) = (Some(s.host_id.as_str()), Some(s.device_id.as_str()));
+                let replaced = table.end_matching(&s.thread_id, host, device);
+                opened.command = Some((conn_support::uuid_v4(), ticket.owner.clone()));
+                replaced
+            } else {
+                vec![opened.clone()]
+            };
+            table.open.push(opened.clone());
+            (result, ending)
+        };
+        for old in ending {
+            // One that cannot be closed now is closed with the thread, or once it is idle.
+            let _ = self.end(&old).await;
         }
-        if closed {
-            return Err(DeviceError::tool(
-                "The device was closed while device_open was preparing it. Call device_open again only if you still need it.",
-            ));
+        result.map(|()| opened)
+    }
+
+    /// Finds the ID of the emulator this session started: a stopped one goes by its name, a
+    /// running one by its serial.
+    async fn identify(&self, opened: &mut MacSession) -> Result<(), DeviceError> {
+        let devices = self
+            .inventory(&opened.mac)
+            .await
+            .map_err(|denied| DeviceError::tool(denied.text(&opened.mac)))?;
+        let mut running = devices.into_iter().filter(|d| {
+            d.booted && d.platform == opened.device.platform && d.name == opened.device.name
+        });
+        let (Some(only), None) = (running.next(), running.next()) else {
+            return Err(DeviceError::tool(format!(
+                "{} was started on {}, but the Mac does not list it as one running device. Call device_list and open it by its current id.",
+                opened.device.name, opened.mac
+            )));
+        };
+        opened.session.device_id.clone_from(&only.id);
+        opened.device = only;
+        Ok(())
+    }
+
+    /// Ends the commands `provider_session_id` opened, and its `device_open` calls that run. The
+    /// sessions stay the thread's.
+    pub(crate) fn end_commands(&self, provider_session_id: &str) {
+        let mut table = crate::lock(&self.table);
+        table
+            .opening
+            .retain(|opening| opening.owner.provider_session_id != provider_session_id);
+        for open in &mut table.open {
+            open.command
+                .take_if(|(_, owner)| owner.provider_session_id == provider_session_id);
         }
-        Ok(opened)
     }
 
     /// The thread's open sessions, oldest first.
@@ -558,22 +640,22 @@ impl Macs {
             .collect()
     }
 
-    fn by_handle(&self, handle: &str) -> Option<MacSession> {
+    fn by_command(&self, id: &str) -> Option<MacSession> {
         crate::lock(&self.table)
             .open
             .iter()
-            .find(|open| open.command.as_ref().is_some_and(|(h, _)| h == handle))
+            .find(|open| open.command.as_ref().is_some_and(|(own, _)| own == id))
             .cloned()
     }
 
-    pub(crate) fn command_owner(&self, handle: &str) -> Option<CommandOwner> {
-        let (_, owner) = self.by_handle(handle)?.command?;
+    pub(crate) fn command_owner(&self, id: &str) -> Option<CommandOwner> {
+        let (_, owner) = self.by_command(id)?.command?;
         Some(owner)
     }
 
-    /// Runs one input of the command `handle`.
-    pub(crate) async fn act(&self, handle: &str, action: Action) -> Result<(), DeviceError> {
-        let Some(open) = self.by_handle(handle) else {
+    /// Runs one input of the command `id`.
+    pub(crate) async fn act(&self, id: &str, action: Action) -> Result<(), DeviceError> {
+        let Some(open) = self.by_command(id) else {
             return Err(DeviceError::tool(crate::command::ENDED));
         };
         let request = Request::Action {
@@ -648,35 +730,39 @@ impl Macs {
         host_id: Option<&str>,
         device_id: Option<&str>,
     ) -> Result<(), DeviceError> {
-        let closing: Vec<MacSession> = {
+        let closing = {
             let mut table = crate::lock(&self.table);
-            table
-                .opening
-                .retain(|(_, s)| !selects(s, thread_id, host_id, device_id));
-            table
-                .open
-                .iter_mut()
-                .filter(|open| selects(&open.session, thread_id, host_id, device_id))
-                .map(|open| {
-                    open.command = None;
-                    open.clone()
-                })
-                .collect()
+            table.opening.retain(|opening| match &opening.session {
+                Some(session) => !selects(session, thread_id, host_id, device_id),
+                // It has not chosen a device yet: only closing all of the thread's ends it.
+                None => {
+                    opening.owner.thread_id != thread_id || host_id.is_some() || device_id.is_some()
+                }
+            });
+            table.end_matching(thread_id, host_id, device_id)
         };
         let mut failed = None;
         for open in closing {
-            match self.on_session(&open, &open.close()).await {
-                Ok(_) => self.forget(&open.id),
-                // Ended before, which is what a close asks for.
-                Err(
-                    Failure::Device(RelayError::SessionNotFound) | Failure::Access(Denied::Lost),
-                ) => {}
-                Err(error) => {
-                    failed.get_or_insert(error.on(&open.mac));
-                }
+            if let Err(error) = self.end(&open).await {
+                failed.get_or_insert(error);
             }
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Asks the door to close a session and forgets it once it has ended.
+    async fn end(&self, open: &MacSession) -> Result<(), DeviceError> {
+        match self.on_session(open, &open.close()).await {
+            Ok(_) => {
+                self.forget(&open.id);
+                Ok(())
+            }
+            // Ended before, which is what a close asks for.
+            Err(Failure::Device(RelayError::SessionNotFound) | Failure::Access(Denied::Lost)) => {
+                Ok(())
+            }
+            Err(error) => Err(error.on(&open.mac)),
+        }
     }
 
     /// Closes what an ended thread still has open. An error means some of it is.

@@ -1,8 +1,10 @@
-//! The command `device_open` returns: `conn-server device-command <server> <handle> <action>`.
+//! The command `device_open` returns: `conn-server device-command <server> <id> <action>`.
 //!
-//! It turns its arguments into one typed action and sends it to this machine's Conn Server with
-//! the handle and the thread it runs in. The server decides everything else, so there is no
-//! option for a device, a Mac or a session, and nothing is installed or stored for it.
+//! It turns its arguments into one typed action and sends it to this machine's Conn Server. The
+//! calling agent session's credential comes from the environment, so the command line, which
+//! activity records, holds no secret: the ID alone opens nothing. The server decides everything
+//! else, so there is no option for a device, a Mac or a session, and nothing is installed or
+//! stored for it.
 
 use std::time::Duration;
 
@@ -14,13 +16,14 @@ use crate::http;
 pub const SUBCOMMAND: &str = "device-command";
 /// Where Conn Server takes the command's actions.
 pub const PATH: &str = "/api/device-command";
-/// The variable an agent's processes carry their thread in (`AGENT_THREAD_ENV`).
-const THREAD_VARIABLE: &str = "CONN_THREAD_ID";
 /// Above the server's own wait for the Mac.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What an ended command answers.
 pub const ENDED: &str = "This device command has ended: its device was closed or opened again, access was turned off, or the agent session that opened it is over. Call device_open again if you still need the device.";
+
+/// What a caller without a live agent session's credential gets.
+pub const UNAUTHENTICATED: &str = "This shell belongs to no live agent session with device access. Run the command from the agent session that opened the device, or call device_open again.";
 
 pub(crate) const USAGE: &str = "Actions:
   launch <bundle-or-package-id>
@@ -30,7 +33,7 @@ pub(crate) const USAGE: &str = "Actions:
   button home|back|lock
 Coordinates are pixels of device_screenshot. The command is bound to one device and takes no options.";
 
-/// Reads the arguments after the handle.
+/// Reads the arguments after the ID.
 pub fn parse_action(args: &[String]) -> Result<Action, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let number = |word: &str| {
@@ -68,9 +71,10 @@ pub fn parse_action(args: &[String]) -> Result<Action, String> {
     }
 }
 
-/// Runs the command with the arguments after [`SUBCOMMAND`] and returns its exit code.
-pub fn main(args: &[String]) -> i32 {
-    match run(args) {
+/// Runs the command with the arguments after [`SUBCOMMAND`] and the credential from the
+/// environment, and returns its exit code.
+pub fn main(args: &[String], credential: Option<&str>) -> i32 {
+    match run(args, credential) {
         Ok(()) => {
             println!("done");
             0
@@ -82,13 +86,12 @@ pub fn main(args: &[String]) -> i32 {
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    let [server, handle, action @ ..] = args else {
+fn run(args: &[String], credential: Option<&str>) -> Result<(), String> {
+    let [server, id, action @ ..] = args else {
         return Err("Run the command device_open returned, as it is.".into());
     };
     let action = parse_action(action)?;
-    let thread = std::env::var(THREAD_VARIABLE)
-        .map_err(|_| "This command runs only in a shell of the thread that opened the device.")?;
+    let credential = credential.ok_or(UNAUTHENTICATED)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -97,8 +100,8 @@ fn run(args: &[String]) -> Result<(), String> {
         .block_on(http::fetch(
             "POST",
             &format!("{server}{PATH}"),
-            &[("authorization", &format!("Bearer {handle}"))],
-            Some(&json!({ "threadId": thread, "action": action })),
+            &[("authorization", &format!("Bearer {credential}"))],
+            Some(&json!({ "command": id, "action": action })),
             TIMEOUT,
             http::MAX_JSON_BYTES,
         ))

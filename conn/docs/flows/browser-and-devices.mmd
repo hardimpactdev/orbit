@@ -45,10 +45,11 @@ sequenceDiagram
       Agent->>Server: Run one typed action<br/>POST /api/device-command
       %%> What it takes:
       %%> - `launch`, `tap`, `swipe`, `text` or `button`; a target, a session or another operation is refused
-      %%> - another thread, an ended session or a revoked agent session is refused before the host is asked
+      %%> - the caller proves its agent session with `CONN_DEVICE_CREDENTIAL`; the command line holds no secret
+      %%> - another thread, an ended session or an ended agent session is refused before the host is asked
       Server->>DeviceHost: Send the action to the session's device
       Agent->>Server: Look or finish<br/>device_screenshot · device_close
       Server->>DeviceHost: Read the screen or close the session
-      %%> - the device keeps running; ending the thread closes its sessions too
+      %%> - the device keeps running; settling, archiving or deleting the thread closes its sessions too
     end
   end

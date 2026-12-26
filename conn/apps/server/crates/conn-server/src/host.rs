@@ -404,6 +404,12 @@ impl EngineHost for Host {
         }
     }
 
+    fn session_ended(&self, key: &str) {
+        if let Some(devices) = self.features().and_then(|f| f.devices.as_ref()) {
+            devices.end_commands(key);
+        }
+    }
+
     fn session_released(&self) {
         if let Some(cleanup) = self.worktree_cleanup() {
             cleanup.session_closed();
@@ -705,17 +711,17 @@ impl EngineHost for Host {
             // transition to settled.
             ThreadClose::Settled { settled_at } => {
                 self.clean_up_settled(thread_id, Some(settled_at.clone()), true);
-                return Box::pin(std::future::ready(Ok(())));
+                return self.release_settled_devices(thread_id, Some(settled_at.clone()));
             }
             ThreadClose::SettledAgain { settled_at } => {
                 self.clean_up_settled(thread_id, Some(settled_at.clone()), false);
-                return Box::pin(std::future::ready(Ok(())));
+                return self.release_settled_devices(thread_id, Some(settled_at.clone()));
             }
             // Its settle script may have run already: the terminals close for the thread's
             // current settlement, and no script runs.
             ThreadClose::SettledUnnamed => {
                 self.clean_up_settled(thread_id, None, false);
-                return Box::pin(std::future::ready(Ok(())));
+                return self.release_settled_devices(thread_id, None);
             }
             ThreadClose::Archived | ThreadClose::Deleted => {
                 // A closed thread compacts nothing: its waiting timer ends now.
@@ -782,22 +788,10 @@ impl EngineHost for Host {
             {
                 errors.push(format!("releasing the thread's annotations: {e}"));
             }
-            if let Some(devices) = devices {
-                match tokio::time::timeout(
-                    DEVICE_RELEASE_DEADLINE,
-                    devices.cleanup_thread(&thread_id),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        errors.push(format!("releasing the thread's devices: {}", e.message()));
-                    }
-                    Err(_) => errors.push(format!(
-                        "releasing the thread's devices took over {} s",
-                        DEVICE_RELEASE_DEADLINE.as_secs()
-                    )),
-                }
+            if let Some(devices) = devices
+                && let Err(e) = released(devices.cleanup_thread(&thread_id)).await
+            {
+                errors.push(e);
             }
             // A deleted thread resumes no conversation: its Antigravity folders go. While its
             // agent is still stopping they are in use; after the last try the retention sweep
@@ -826,7 +820,43 @@ impl EngineHost for Host {
 /// reclaim its slot from an effect after 30 s.
 const DEVICE_RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A closed thread's device release within [`DEVICE_RELEASE_DEADLINE`].
+async fn released(
+    release: impl Future<Output = Result<(), conn_devices::DeviceError>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(DEVICE_RELEASE_DEADLINE, release).await {
+        Ok(done) => done.map_err(|e| format!("releasing the thread's devices: {}", e.message())),
+        Err(_) => Err(format!(
+            "releasing the thread's devices took over {} s",
+            DEVICE_RELEASE_DEADLINE.as_secs()
+        )),
+    }
+}
+
 impl Host {
+    /// Closes the settled thread's sessions on Macs, which hold places other threads need. A
+    /// failure is the effect's, so it is tried again. A thread that is active again keeps them,
+    /// and the Device panel's own sessions stay.
+    fn release_settled_devices(
+        &self,
+        thread_id: &str,
+        settled_at: Option<String>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        let Some(devices) = self.features().and_then(|f| f.devices.clone()) else {
+            return Box::pin(std::future::ready(Ok(())));
+        };
+        let (mcp, thread_id) = (self.mcp().cloned(), thread_id.to_owned());
+        Box::pin(async move {
+            if let Some(mcp) = mcp {
+                let current = mcp.current_settlement(&thread_id).await;
+                if current.is_none() || settled_at.is_some_and(|at| current != Some(at)) {
+                    return Ok(());
+                }
+            }
+            released(devices.close_macs(&thread_id)).await
+        })
+    }
+
     /// `cleanUpSettledThread` (`ThreadSettlementService.ts:700`) for the committed settlement
     /// named by `settled_at`, one cleanup at a time. While that settlement is still the
     /// thread's, `closeOnSettle` closes its `stopOnSettle` terminals and then every idle one;

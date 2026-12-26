@@ -1,8 +1,8 @@
 //! `POST /api/device-command`: one typed action of the command `device_open` gave an agent
-//! (`conn_devices::command`). The bearer is the command's handle, not a session: it names one
-//! device session of one thread and works only from this machine, while the agent session that
-//! opened it lives. The Mac, the device and the session are the server's to know; a body that
-//! names one is refused.
+//! (`conn_devices::command`). The bearer is the calling agent session's own device credential,
+//! from its environment; it works only from this machine, and only here. The body names the
+//! command, which grants nothing: the caller must be the session that opened it. The thread, the
+//! Mac, the device and the session are the server's to know; a body that names one is refused.
 
 use std::net::SocketAddr;
 
@@ -32,9 +32,9 @@ pub(super) fn router() -> Router<AppState> {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct Command {
-    thread_id: String,
+    command: String,
     action: Action,
 }
 
@@ -63,19 +63,24 @@ async fn run(
             "A device command runs only on the machine that opened the device.",
         );
     }
-    let Some(handle) = super::mcp::bearer(&headers) else {
-        return answer(StatusCode::UNAUTHORIZED, command::ENDED);
+    let Some(credential) = super::mcp::bearer(&headers) else {
+        return answer(StatusCode::UNAUTHORIZED, command::UNAUTHENTICATED);
     };
-    let Ok(Command { thread_id, action }) = serde_json::from_slice(&body) else {
+    let Ok(Command {
+        command: id,
+        action,
+    }) = serde_json::from_slice(&body)
+    else {
         return answer(
             StatusCode::BAD_REQUEST,
             "Not an action of a device command.",
         );
     };
-    match service.run_device_command(handle, &thread_id, action).await {
+    match service.run_device_command(credential, &id, action).await {
         Ok(()) => answer(StatusCode::OK, "done"),
         Err(error) => answer(
             match error {
+                DeviceCommandError::Unauthenticated => StatusCode::UNAUTHORIZED,
                 DeviceCommandError::Ended => StatusCode::GONE,
                 DeviceCommandError::OtherThread | DeviceCommandError::Refused(_) => {
                     StatusCode::FORBIDDEN

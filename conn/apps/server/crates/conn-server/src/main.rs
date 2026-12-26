@@ -24,7 +24,8 @@ fn main() -> ExitCode {
             .skip(2)
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        std::process::exit(conn_devices::command::main(&args));
+        let credential = std::env::var(conn_provider::DEVICE_CREDENTIAL_ENV).ok();
+        std::process::exit(conn_devices::command::main(&args, credential.as_deref()));
     }
     // Antigravity's `PreInvocation` hook: ends a goal turn that waits for delegated work.
     if std::env::args_os().nth(1).as_deref()
