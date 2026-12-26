@@ -4,8 +4,8 @@
 //! 1. `database_server.transfer_export` on the source: the server leaves the node's active servers file and its
 //!    container stops, the write boundary for PostgreSQL, MySQL and Valkey alike. The archive of the stopped volume is
 //!    staged there, immutable. The Gateway signs a ticket for exactly that archive and has the source offer it
-//!    (`bulk.offer`, [`crate::bulk`]). `bulk.fetch` has the destination read it from the source, directly or through a
-//!    relay; then `bulk.release` drops the source's copy.
+//!    (`bulk.offer`, [`crate::bulk`]). `bulk.fetch` has the destination read it from the source;
+//!    then `bulk.release` drops the source's copy.
 //! 2. `database_server.transfer_import` on the destination: the archive it holds becomes the data volume and the server
 //!    runs there as `database_server.create` runs it, admin login and version verified.
 //! 3. The ownership switch: the server records the destination's node and addresses and its previous status, in one

@@ -134,10 +134,10 @@ pub struct Lane {
     identity: tokio::sync::Mutex<Option<(Identity, Instant)>>,
     out: Shelf,
     incoming: Shelf,
-    /// Answers the peers that dial in and the ones met at a relay, so one limit holds for both.
+    /// Answers the peers that dial in.
     server: Arc<Server>,
-    /// The tasks of each offered artifact: its waits at relays and its end.
-    offers: Mutex<HashMap<String, Vec<AbortHandle>>>,
+    /// The end of each offered artifact.
+    offers: Mutex<HashMap<String, AbortHandle>>,
 }
 
 impl Lane {
@@ -418,43 +418,29 @@ impl Lane {
         Ok(ticket)
     }
 
-    /// Waits at the ticket's relays for its destination, and runs `ended` once the ticket expires.
-    pub fn offer(self: &Arc<Self>, ticket: &Verified, ended: impl FnOnce() + Send + 'static) {
+    /// Runs `ended` once the ticket expires. Until then its destination may dial in.
+    pub fn offer(&self, ticket: &Verified, ended: impl FnOnce() + Send + 'static) {
         let left = u64::try_from(ticket.expires_at - orbit_bulk::now()).unwrap_or(0);
-        let mut tasks: Vec<AbortHandle> = ticket
-            .relay_endpoints
-            .iter()
-            .map(|&relay| {
-                let (server, ticket, lane) =
-                    (Arc::clone(&self.server), ticket.clone(), Arc::clone(self));
-                let wait = server.wait_at_relay(relay, ticket, move || {
-                    let lane = Arc::clone(&lane);
-                    async move { lane.identity().await }
-                });
-                orbit_bulk::runtime().spawn(wait).abort_handle()
-            })
-            .collect();
         let end = orbit_bulk::runtime().spawn(async move {
             tokio::time::sleep(Duration::from_secs(left)).await;
             let _ = tokio::task::spawn_blocking(ended).await;
         });
-        tasks.push(end.abort_handle());
         self.stop_offer(&ticket.artifact_id);
         self.offers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(ticket.artifact_id.clone(), tasks);
+            .insert(ticket.artifact_id.clone(), end.abort_handle());
     }
 
-    /// Ends the waits of an offered artifact. A transfer that runs goes on.
+    /// Forgets the end of an offered artifact. A transfer that runs goes on.
     pub fn stop_offer(&self, artifact: &str) {
-        let tasks = self
+        let end = self
             .offers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(artifact);
-        for task in tasks.into_iter().flatten() {
-            task.abort();
+        if let Some(end) = end {
+            end.abort();
         }
     }
 
@@ -536,12 +522,11 @@ mod tests {
             issued_at: now,
             expires_at: now + 60,
             peer_endpoints: Vec::new(),
-            relay_endpoints: Vec::new(),
         }
     }
 
     /// The import that follows a `bulk.fetch` uses the artifact this node holds: the source released its copy, and no
-    /// Hub, relay or source answers here. A power cut may have torn the checkpoints.
+    /// Hub or source answers here. A power cut may have torn the checkpoints.
     #[test]
     fn a_fetched_artifact_is_received_again_without_any_connection() {
         let dir = tempfile::tempdir().unwrap();
@@ -596,24 +581,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), Some(code::TOO_LARGE));
         assert!(lane.out.names().unwrap().is_empty());
-    }
-
-    /// Every offer waits at its relays with the server that also answers the bulk port: they share its transfer slots.
-    #[test]
-    fn relayed_offers_use_the_listener_s_server() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_runtime, lane, hub) = lane(dir.path());
-        let stored = Stored {
-            sha256: "a".repeat(64),
-            bytes: 9,
-        };
-        let mut ticket = ticket(&stored);
-        ticket.relay_endpoints = vec!["127.0.0.1:1".parse().unwrap(); 2];
-        let key = hub.verifying_key().to_bytes();
-        let ticket = Verified::check(&ticket.sign(&hub), &key, orbit_bulk::now()).unwrap();
-        lane.offer(&ticket, || {});
-        assert_eq!(Arc::strong_count(&lane.server), 3);
-        lane.stop_offer("transfer-1");
     }
 
     #[test]

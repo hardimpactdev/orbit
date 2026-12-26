@@ -1,19 +1,19 @@
 //! The client of Orbit's message bus.
 //!
-//! - [`client`]: [`Client`] keeps one connection to the bus, over QUIC when UDP gets through and over WSS when it does
-//!   not. It connects again on its own and then opens again what was open.
-//! - [`link`]: one connection with its streams, the same over both transports. The server uses it too.
+//! - [`client`]: [`Client`] keeps one QUIC connection to the bus. It connects again on its own and then opens again what
+//!   was open.
+//! - [`link`]: one connection with its streams. The server uses it too.
 //! - [`tls`]: who is at the other end. Only a certificate the Fleet Root CA signed itself counts.
+//!
+//! Nothing here logs or shows a payload: it may hold passwords. What holds one shows its length.
 
 pub mod client;
 pub mod link;
 pub mod tls;
-mod wss;
 
 pub use client::{Client, Config, Credentials};
 pub use orbit_bus_proto as proto;
 
-use orbit_bus_proto::stream::Generation;
 use orbit_bus_proto::{FrameError, Id, Refusal};
 
 /// Why something on the bus did not work.
@@ -21,8 +21,6 @@ use orbit_bus_proto::{FrameError, Id, Refusal};
 pub enum Error {
     /// The bus, or the client that serves the subject, said no.
     Refused(Refusal),
-    /// A newer writer owns the retained document. Nothing was written.
-    Fenced(Generation),
     /// The connection or the stream ended.
     Lost(String),
     /// A frame could not be read or written.
@@ -48,11 +46,6 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(refusal) => refusal.fmt(f),
-            Self::Fenced(current) => write!(
-                f,
-                "bus.fenced: writer {} of epoch {} owns the document",
-                current.writer, current.fleet_epoch
-            ),
             Self::Lost(why) => write!(f, "bus.lost: {why}"),
             Self::Frame(error) => write!(f, "bus.protocol: {error}"),
         }

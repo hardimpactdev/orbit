@@ -1,4 +1,4 @@
-//! The client and listener of the bulk lane: picks a path to the other end, resumes over new connections, and serves
+//! The client and listener of the bulk lane: picks an address of the other end, resumes over new connections, and serves
 //! this end's artifacts. All of it runs on its own small runtime ([`runtime`]), so a transfer at full speed never
 //! holds up the control plane's tasks.
 
@@ -13,8 +13,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::identity::{Identity, Principal};
-use crate::net::{self, BoxIo, Io, accept_secure, secure};
-use crate::rendezvous::{MEET, Side, join};
+use crate::net::{self, BoxIo, Io, accept_secure};
 use crate::session::{self, Depot, Sink};
 use crate::staging::Stored;
 use crate::ticket::{Mode, Verified};
@@ -24,7 +23,7 @@ use crate::{Error, code};
 const TRANSFERS: usize = 8;
 /// How many connections a listener holds, the ones that have not proved who they are included.
 const CONNECTIONS: usize = 64;
-/// How long a transfer may go without one new checkpoint, across every path and retry, before it fails.
+/// How long a transfer may go without one new checkpoint, across every address and retry, before it fails.
 const NO_PROGRESS: Duration = Duration::from_secs(120);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(5);
@@ -61,54 +60,24 @@ pub async fn keep_swept(sweep: impl Fn() + Clone + Send + 'static) {
 /// How a transfer went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
-    /// The path of the connection that finished it.
-    pub path: Path,
+    /// The source's or the Hub's address of the connection that finished it.
+    pub endpoint: SocketAddr,
     /// The offset each connection continued from; more than one entry when it resumed.
     pub offsets: Vec<u64>,
 }
 
-/// How the two ends reached each other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Path {
-    Direct(SocketAddr),
-    Relay(SocketAddr),
-}
-
-impl std::fmt::Display for Path {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Direct(at) => write!(f, "direct {at}"),
-            Self::Relay(at) => write!(f, "relay {at}"),
-        }
-    }
-}
-
-/// A connection to `peer` for `ticket`: each peer endpoint in the ticket's order, then each relay.
+/// A connection to `peer` for `ticket`, at the first of the ticket's endpoints where it is, and that endpoint.
 async fn reach(
     ticket: &Verified,
     peer: &Principal,
     identity: &Identity,
-) -> Result<(BoxIo, Path), Error> {
+) -> Result<(BoxIo, SocketAddr), Error> {
     let mut last = Error::Transport("the ticket names no endpoint".into());
     for &endpoint in &ticket.peer_endpoints {
         match net::dial(endpoint, peer, identity).await {
-            Ok(io) => return Ok((io, Path::Direct(endpoint))),
+            Ok(io) => return Ok((io, endpoint)),
             Err(error) => {
                 tracing::debug!(%endpoint, %error, "bulk endpoint not reachable");
-                last = error;
-            }
-        }
-    }
-    for &relay in &ticket.relay_endpoints {
-        let joined = async {
-            let io = join(relay, ticket, Side::Dest, identity, MEET).await?;
-            // The relay only copies bytes: the source proves itself through it.
-            Ok::<_, Error>(Box::new(secure(io, peer, identity).await?) as BoxIo)
-        };
-        match joined.await {
-            Ok(io) => return Ok((io, Path::Relay(relay))),
-            Err(error) => {
-                tracing::debug!(%relay, %error, "bulk relay not reachable");
                 last = error;
             }
         }
@@ -182,22 +151,22 @@ pub async fn pull<S: Sink>(
         let offset = sink.offset();
         let error = match reach(ticket, &ticket.source, identity).await {
             Err(error) => error,
-            Ok((mut io, path)) => {
-                tracing::info!(artifact = %ticket.artifact_id, %path, offset, bytes = expected.bytes, "bulk download");
+            Ok((mut io, endpoint)) => {
+                tracing::info!(artifact = %ticket.artifact_id, %endpoint, offset, bytes = expected.bytes, "bulk download");
                 offsets.push(offset);
                 let (back, result) = session::pull(&mut *io, ticket, expected, sink).await;
                 sink = match (back, result) {
                     (Some(sink), Ok(())) => {
                         let seconds = started.elapsed().as_secs_f64();
                         tracing::info!(
-                            artifact = %ticket.artifact_id, %path, seconds,
+                            artifact = %ticket.artifact_id, %endpoint, seconds,
                             connections = offsets.len(), "bulk download done"
                         );
-                        return Ok((sink, Report { path, offsets }));
+                        return Ok((sink, Report { endpoint, offsets }));
                     }
                     (Some(sink), Err(error)) => {
                         tracing::warn!(
-                            artifact = %ticket.artifact_id, %path, %error,
+                            artifact = %ticket.artifact_id, %endpoint, %error,
                             offset = sink.offset(), "bulk download interrupted"
                         );
                         let progressed = sink.offset() > offset;
@@ -238,11 +207,11 @@ pub async fn push(
     let mut patience = Patience::new();
     loop {
         let attempt = async {
-            let (mut io, path) = reach(ticket, &ticket.dest, identity).await?;
+            let (mut io, endpoint) = reach(ticket, &ticket.dest, identity).await?;
             let file = open().map_err(|e| Error::Local(format!("open the artifact: {e}")))?;
             let offset = session::push(&mut *io, ticket, artifact, file).await?;
             Ok::<_, Error>(Report {
-                path,
+                endpoint,
                 offsets: vec![offset],
             })
         };
@@ -285,7 +254,7 @@ impl Server {
         })
     }
 
-    /// Answers one connection, direct or through a relay: mutual TLS as the server, then one transfer.
+    /// Answers one connection: mutual TLS as the server, then one transfer.
     async fn answer(&self, stream: impl Io, identity: &Identity) -> Result<(), Error> {
         let hub_key = (self.hub_key)()
             .ok_or_else(|| Error::refused(code::TICKET_INVALID, "no Hub key is pinned"))?;
@@ -322,43 +291,6 @@ impl Server {
             }
         })
         .await;
-    }
-
-    /// Waits at `relay` for the destination of `ticket` and serves it there, again and again until the ticket expires: a
-    /// destination that lost its connection finds the source waiting.
-    pub async fn wait_at_relay<F>(
-        self: Arc<Self>,
-        relay: SocketAddr,
-        ticket: Verified,
-        identity: impl Fn() -> F + Send,
-    ) where
-        F: Future<Output = Result<Identity, String>> + Send,
-    {
-        let mut delay = FIRST_RETRY;
-        loop {
-            let left = u64::try_from(ticket.expires_at - crate::now()).unwrap_or(0);
-            if left == 0 {
-                return;
-            }
-            let joined = async {
-                let identity = identity().await.map_err(Error::Transport)?;
-                let wait = Duration::from_secs(left);
-                let io = join(relay, &ticket, Side::Source, &identity, wait).await?;
-                Ok::<_, Error>((io, identity))
-            };
-            match joined.await {
-                Ok((io, identity)) => {
-                    delay = FIRST_RETRY;
-                    let server = Arc::clone(&self);
-                    tokio::spawn(async move { server.note(server.answer(io, &identity).await) });
-                }
-                Err(error) => {
-                    tracing::debug!(%relay, %error, "bulk relay not reachable");
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(LAST_RETRY);
-                }
-            }
-        }
     }
 }
 

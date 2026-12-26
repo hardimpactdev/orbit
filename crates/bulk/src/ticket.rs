@@ -1,5 +1,5 @@
 //! Transfer tickets: what the Hub allows one transfer to move, signed with the Hub's ed25519 key. Every node holds the
-//! public half in its configuration, so each end and the relay check a ticket offline, also while the Hub restarts.
+//! public half in its configuration, so each end checks a ticket offline, also while the Hub restarts.
 //!
 //! `base64url(ticket JSON) "." base64url(signature)`. The signature covers [`CONTEXT`] and the first part's bytes: the
 //! same key signs other Hub messages, and none of them can pass for a ticket.
@@ -15,7 +15,7 @@ use crate::{Error, code, identity::Principal, valid_artifact, valid_sha256};
 
 const CONTEXT: &[u8] = b"orbit-transfer-ticket:v1\0";
 const VERSION: u8 = 1;
-/// The longest ticket text read: a relay parses it before it knows the signer.
+/// The longest ticket text read. It is parsed before the signer is known.
 pub const MAX_LEN: usize = 8 * 1024;
 /// How far this host's clock may run ahead of the Hub's.
 const CLOCK_SKEW_SECS: i64 = 60;
@@ -53,7 +53,7 @@ impl Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// The destination node reads from the source node, directly or through a relay.
+    /// The destination node reads from the source node.
     PeerPull,
     /// The destination node reads from the Hub.
     HubDownload,
@@ -82,8 +82,6 @@ pub struct Ticket {
     pub expires_at: i64,
     /// Where to dial the end that listens, best first: its LAN address, then its WireGuard address.
     pub peer_endpoints: Vec<SocketAddr>,
-    /// The relays both ends dial when no peer endpoint answers.
-    pub relay_endpoints: Vec<SocketAddr>,
 }
 
 impl Ticket {
@@ -230,7 +228,6 @@ pub(crate) mod tests {
             issued_at: now,
             expires_at: now + 60,
             peer_endpoints: Vec::new(),
-            relay_endpoints: Vec::new(),
         }
     }
 

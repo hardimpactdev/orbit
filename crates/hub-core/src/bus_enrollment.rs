@@ -76,7 +76,7 @@ pub struct Enrolled {
     pub certificate: String,
     /// The Fleet Root CA certificate, PEM.
     pub root: String,
-    /// Every address of the bus, for QUIC and for WSS.
+    /// Every address of the bus.
     pub endpoints: Vec<Endpoint>,
 }
 
@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     fn endpoints() -> Vec<Endpoint> {
-        ["quic://203.0.113.7:4470", "wss://bus.example.com:4470"]
+        ["quic://10.6.0.1:4470", "quic://bus.example.com:4470"]
             .map(|text| text.parse().unwrap())
             .into()
     }
@@ -206,27 +206,17 @@ mod tests {
         };
         let hosts = ["bus.example.com", "10.6.0.1", "127.0.0.1", "localhost"];
         let (certificate, key) = certified(Principal::Bus("one".into()), &hosts);
-        let dir = tempfile::tempdir().unwrap();
         let config = orbit_bus::Config {
             certificate,
             key,
             root: root.certificate.clone(),
-            quic: "127.0.0.1:0".parse().unwrap(),
-            wss: "127.0.0.1:0".parse().unwrap(),
-            state_dir: dir.path().to_owned(),
-            relay: None,
+            listen: "127.0.0.1:0".parse().unwrap(),
         };
-        let bus = orbit_bus::Bus::start(config, orbit_bus::Limits::default())
-            .await
-            .unwrap();
-        let endpoints = vec![
-            format!("quic://127.0.0.1:{}", bus.quic.port())
-                .parse()
-                .unwrap(),
-            format!("wss://localhost:{}", bus.wss.port())
-                .parse()
-                .unwrap(),
-        ];
+        let bus = orbit_bus::Bus::start(&config, orbit_bus::Limits::default()).unwrap();
+        let port = bus.address.port();
+        let endpoints: Vec<Endpoint> = ["127.0.0.1", "localhost"]
+            .map(|host| format!("quic://{host}:{port}").parse().unwrap())
+            .into();
         let connect = async |certificate, key, root, endpoints| {
             let client = Client::start(Config {
                 endpoints,

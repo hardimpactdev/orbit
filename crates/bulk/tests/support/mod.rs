@@ -109,7 +109,6 @@ impl Fleet {
             issued_at: now,
             expires_at: now + 600,
             peer_endpoints: Vec::new(),
-            relay_endpoints: Vec::new(),
         }
     }
 

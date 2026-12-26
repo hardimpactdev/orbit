@@ -3,7 +3,7 @@
 //!
 //! 1. `instance.transfer_export` on the source: the container stops and its export is staged there, immutable. The
 //!    Gateway signs a ticket for exactly that export and has the source offer it (`bulk.offer`, [`crate::bulk`]).
-//!    `bulk.fetch` has the destination read it from the source, directly or through a relay, resuming at its last
+//!    `bulk.fetch` has the destination read it from the source, resuming at its last
 //!    checkpoint; then `bulk.release` drops the source's copy, before the import needs room for the container. The
 //!    bytes never pass through the Gateway.
 //! 2. `instance.transfer_import` on the destination: the export it holds becomes a started container.

@@ -1,9 +1,10 @@
 //! The directory: who may connect and what each may do. The Hub owns it and gives the bus every version. The bus keeps
-//! the last one on disk and decides with it alone, also while the Hub is away.
+//! the last one in memory and decides with it alone, also while the Hub is away. A bus that starts has none and lets
+//! only the Hub in.
 //!
-//! A [`Stamp`] names one version. Versions only go up, and one version has one content. The Hub sends either the whole
-//! directory or the [`Changes`] since the version the bus holds ([`Update`], in postcard, as the payload of
-//! [`Open::SyncDirectory`](crate::stream::Open::SyncDirectory)). A bus that misses a version asks for the whole one.
+//! A [`Stamp`] names one version. On its first connection the Hub sends the whole directory, which replaces whatever the
+//! bus holds. From then on it sends the [`Changes`], and its versions only go up ([`Update`], in postcard, as the payload
+//! of [`Open::SyncDirectory`](crate::stream::Open::SyncDirectory)). A bus that misses a version asks for the whole one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,31 +18,21 @@ pub type CertificateDigest = [u8; 32];
 /// An Ed25519 public key.
 pub type PublicKey = [u8; 32];
 
-/// One version of the directory. They compare by epoch, then version; the digest tells whether two are the same.
+/// One version of the directory. The digest tells whether two are the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
-    /// Grows when the Hub is restored from a backup, so no version of before counts.
-    pub fleet_epoch: u64,
-    /// Grows with every change.
+    /// Grows with every change that one run of the Hub makes.
     pub version: u64,
     /// SHA-256 of the directory's content.
     pub sha256: [u8; 32],
 }
 
-impl Stamp {
-    /// What orders two stamps.
-    #[must_use]
-    pub const fn order(&self) -> (u64, u64) {
-        (self.fleet_epoch, self.version)
-    }
-}
-
-/// What a principal may do, as patterns of subjects. The keys of retained documents are subjects too.
+/// What a principal may do, as patterns of subjects.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acl {
-    /// The subjects it may publish to, call and open logs on, and the documents it may write.
+    /// The subjects it may publish to, call and open logs on.
     pub publish: Vec<String>,
-    /// The subjects it may subscribe to and serve, and the documents it may read. [`PRESENCE`] lets it watch the nodes.
+    /// The subjects it may subscribe to and serve. [`PRESENCE`] lets it watch the nodes.
     pub subscribe: Vec<String>,
 }
 
@@ -67,8 +58,6 @@ impl Acl {
 /// Everybody the bus knows, besides the Hub.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Directory {
-    /// See [`Stamp::fleet_epoch`].
-    pub fleet_epoch: u64,
     /// See [`Stamp::version`].
     pub version: u64,
     /// Who may connect. Who is not here is revoked.
@@ -126,7 +115,6 @@ impl Directory {
         // The maps are sorted, so one content has one encoding. Encoding into memory cannot fail.
         let content = postcard::to_allocvec(self).unwrap_or_default();
         Stamp {
-            fleet_epoch: self.fleet_epoch,
             version: self.version,
             sha256: Sha256::new()
                 .chain_update(b"orbit-bus-directory:v1\0")
@@ -137,7 +125,7 @@ impl Directory {
     }
 }
 
-/// Reads a value of this crate that travels in a payload or a file.
+/// Reads a value of this crate that travels in a payload.
 ///
 /// # Errors
 /// [`FrameError::Malformed`](crate::FrameError::Malformed).
@@ -145,7 +133,7 @@ pub fn from_bytes<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, cra
     postcard::from_bytes(bytes).map_err(|_| crate::FrameError::Malformed)
 }
 
-/// Writes a value of this crate that travels in a payload or a file.
+/// Writes a value of this crate that travels in a payload.
 ///
 /// # Errors
 /// [`FrameError::Malformed`](crate::FrameError::Malformed).
@@ -161,7 +149,6 @@ mod tests {
     fn changes_make_the_next_version_and_every_part_counts_in_the_digest() {
         let node = |name: &str| Principal::Node(name.into());
         let first = Directory {
-            fleet_epoch: 1,
             version: 4,
             principals: BTreeMap::from([(node("a"), Acl::default()), (node("b"), Acl::default())]),
             hub_keys: BTreeSet::from([[1; 32]]),
@@ -175,7 +162,7 @@ mod tests {
             hub_keys: None,
         };
         let next = first.with(changes);
-        assert_eq!(next.stamp().order(), (1, 5));
+        assert_eq!(next.stamp().version, 5);
         assert!(next.principals.keys().eq([&node("b"), &node("c")]));
         assert_eq!(next.hub_keys, first.hub_keys);
         let other = Directory {

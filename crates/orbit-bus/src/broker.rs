@@ -3,32 +3,26 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use bytes::Bytes;
-use orbit_bulk_relay::{Relay, Rules};
 use orbit_bus_client::link::Link;
 use orbit_bus_proto::control::{FromBus, HubPresence};
-use orbit_bus_proto::directory::{CertificateDigest, Directory, PublicKey, Update};
-use orbit_bus_proto::stream::{Answer, Generation, ServiceKind};
+use orbit_bus_proto::directory::{CertificateDigest, PublicKey, Update};
+use orbit_bus_proto::stream::{Answer, ServiceKind};
 use orbit_bus_proto::{Frame, Id, Principal, Refusal, Stamp, code, inspect, subject};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
-use crate::directory::{Held as HeldDirectory, Next, Store, next};
-use crate::quota::{Held, Kind, Usage, Waiting};
+use crate::directory::{Held as HeldDirectory, Next, next};
+use crate::quota::{Held, Usage, Waiting};
 use crate::{HANDSHAKES, Limits};
 
 /// What a waiting message costs besides its bytes.
 const MESSAGE_OVERHEAD: usize = 128;
-/// How long the bus remembers who removed a document, and how many removals of one principal. A write of an earlier
-/// writer is on its way for less.
-const REMOVED_FOR: Duration = Duration::from_hours(1);
-const REMOVED: usize = 4096;
 
 /// Which of its rights a principal uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +36,6 @@ pub(crate) enum Right {
 pub(crate) struct TicketTerm {
     pub(crate) expires_at: i64,
     pub(crate) signer: PublicKey,
-    pub(crate) fleet_epoch: u64,
 }
 
 /// One connection that was let in.
@@ -61,6 +54,8 @@ pub(crate) struct Session {
     pub(crate) usage: Arc<Usage>,
     pub(crate) notices: mpsc::Sender<FromBus>,
     pub(crate) closed: CancellationToken,
+    /// The directory ended the connection. The calls it made are cancelled then, not only left.
+    pub(crate) revoked: AtomicBool,
     /// Everything that runs for the connection. Once it is empty nothing of the connection goes on.
     pub(crate) tasks: TaskTracker,
     pub(crate) _connection: Held,
@@ -120,12 +115,10 @@ impl Subscription {
     }
 }
 
-/// A watch of documents or nodes: the names whose last value the watcher has not seen. However often one changes, it
+/// A watch of the nodes: the names of those whose last state the watcher has not seen. However often one changes, it
 /// waits once.
 #[derive(Debug)]
 pub(crate) struct Watch {
-    /// The documents' pattern; none for the nodes.
-    pattern: Option<String>,
     changed: Mutex<BTreeSet<String>>,
     pub(crate) arrived: Notify,
 }
@@ -160,22 +153,6 @@ pub(crate) struct Serving {
     _running: TaskTrackerToken,
 }
 
-#[derive(Debug)]
-struct Document {
-    generation: Generation,
-    payload: Bytes,
-    by: Principal,
-    bytes: Held,
-    _count: Held,
-}
-
-/// A document that was removed. An earlier writer cannot bring it back.
-#[derive(Debug)]
-struct Removed {
-    id: u64,
-    generation: Generation,
-}
-
 /// A node that counts as online.
 #[derive(Debug)]
 struct Node {
@@ -192,10 +169,6 @@ struct State {
     usages: HashMap<Principal, Arc<Usage>>,
     lasting: HashMap<u64, Lasting>,
     services: BTreeMap<u64, Service>,
-    documents: BTreeMap<String, Document>,
-    removed: HashMap<String, Removed>,
-    /// Each principal's removals, the oldest first.
-    removals: HashMap<Principal, VecDeque<(Instant, u64, String)>>,
     watches: HashMap<u64, Arc<Watch>>,
     nodes: BTreeMap<String, Node>,
     /// The connected Hub's connections, the newest last.
@@ -212,7 +185,6 @@ struct Counters {
     missed: AtomicU64,
     quota_refused: AtomicU64,
     forbidden: AtomicU64,
-    fenced: AtomicU64,
     refused_connections: AtomicU64,
     revoked_connections: AtomicU64,
 }
@@ -229,13 +201,10 @@ pub(crate) struct Broker {
     pub(crate) connections: Semaphore,
     pub(crate) handshakes: Arc<Semaphore>,
     pub(crate) unproven: Semaphore,
-    /// The bulk relay this server runs. It serves by the same directory.
-    relay: Option<Arc<Relay>>,
-    store: Store,
     state: Mutex<State>,
     /// Read on every message, so apart from the state.
     subscriptions: watch::Sender<Arc<[Arc<Subscription>]>>,
-    /// Orders the versions of the directory while one is written to disk.
+    /// One version of the directory is taken, and everything it forbids ended, before the next one.
     syncing: tokio::sync::Mutex<()>,
     pub(crate) hub: watch::Sender<HubPresence>,
     next_id: AtomicU64,
@@ -246,78 +215,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whom the relay serves by `directory`: nobody without one.
-fn relay_rules(directory: Option<&Directory>) -> Rules {
-    let nodes = directory.iter().flat_map(|d| d.principals.keys());
-    Rules {
-        nodes: Some(
-            nodes
-                .filter_map(|principal| match principal {
-                    Principal::Node(name) => Some(name.clone()),
-                    _ => None,
-                })
-                .collect(),
-        ),
-        hub_keys: directory.map_or_else(BTreeSet::new, |d| d.hub_keys.clone()),
-        revoked_certificates: directory
-            .map_or_else(BTreeSet::new, |d| d.revoked_certificates.clone()),
-    }
-}
-
 impl State {
-    fn epoch(&self) -> u64 {
-        self.directory
-            .as_ref()
-            .map_or(0, |held| held.content.fleet_epoch)
-    }
-
-    /// Remembers that `by` removed the document `key`.
-    fn remember(&mut self, by: &Principal, key: &str, generation: Generation, id: u64) {
-        self.removed
-            .insert(key.to_owned(), Removed { id, generation });
-        let all = self.removals.entry(by.clone()).or_default();
-        all.push_back((Instant::now(), id, key.to_owned()));
-        while all.len() > REMOVED
-            || all
-                .front()
-                .is_some_and(|(at, ..)| at.elapsed() > REMOVED_FOR)
-        {
-            let Some((_, id, key)) = all.pop_front() else {
-                break;
-            };
-            // The key may have been written, or removed again, since.
-            if self.removed.get(&key).is_some_and(|last| last.id == id) {
-                self.removed.remove(&key);
-            }
-        }
-    }
-
-    /// Drops what principals left behind that the directory does not name any more, so that they cost nothing.
-    fn forget_strangers(&mut self) {
-        let Some(directory) = self.directory.clone() else {
-            return;
-        };
-        let known = |principal: &Principal| {
-            matches!(principal, Principal::Hub)
-                || directory.content.principals.contains_key(principal)
-        };
-        self.removals.retain(|by, all| {
-            let known = known(by);
-            for (_, id, key) in all.iter().filter(|_| !known) {
-                if self.removed.get(key).is_some_and(|last| last.id == *id) {
-                    self.removed.remove(key);
-                }
-            }
-            known
-        });
-        let gone = self.documents.iter().filter(|(_, d)| !known(&d.by));
-        let gone: Vec<String> = gone.map(|(key, _)| key.clone()).collect();
-        for key in gone {
-            self.documents.remove(&key);
-            self.mark_document(&key);
-        }
-    }
-
     /// Whether `principal` may still be connected with this proof.
     fn admits(
         &self,
@@ -335,10 +233,7 @@ impl State {
             Principal::Hub | Principal::Bus(_) => true,
             Principal::Node(_) | Principal::ConnUser(_) => directory.is_some_and(|directory| {
                 directory.principals.contains_key(principal)
-                    && ticket.is_none_or(|ticket| {
-                        ticket.fleet_epoch == directory.fleet_epoch
-                            && directory.hub_keys.contains(&ticket.signer)
-                    })
+                    && ticket.is_none_or(|ticket| directory.hub_keys.contains(&ticket.signer))
             }),
         }
     }
@@ -361,7 +256,6 @@ impl State {
     fn hub_presence(&self) -> HubPresence {
         match self.hubs.last().and_then(|id| self.sessions.get(id)) {
             Some(hub) => HubPresence::Online {
-                fleet_epoch: self.epoch(),
                 hub_session_id: hub.client,
             },
             None => HubPresence::Offline,
@@ -370,42 +264,21 @@ impl State {
 
     /// Tells whoever watches the nodes that `name` changed.
     fn mark_node(&self, name: &str) {
-        for watch in self.watches.values().filter(|w| w.pattern.is_none()) {
-            watch.mark(name);
-        }
-    }
-
-    /// Tells whoever watches the document that it changed.
-    fn mark_document(&self, key: &str) {
         for watch in self.watches.values() {
-            if matches!(&watch.pattern, Some(pattern) if subject::covers(pattern, key)) {
-                watch.mark(key);
-            }
+            watch.mark(name);
         }
     }
 }
 
 impl Broker {
-    pub(crate) fn new(
-        bus_id: String,
-        limits: Limits,
-        store: Store,
-        relay: Option<Arc<Relay>>,
-    ) -> Result<Arc<Self>, String> {
-        let directory = store.load()?;
-        if let Some(relay) = &relay {
-            relay.enforce(relay_rules(directory.as_ref().map(|held| &held.content)));
-        }
-        Ok(Arc::new(Self {
+    pub(crate) fn new(bus_id: String, limits: Limits) -> Arc<Self> {
+        Arc::new(Self {
             bus_id,
             limits,
             connections: Semaphore::new(limits.connections),
             handshakes: Arc::new(Semaphore::new(HANDSHAKES)),
             unproven: Semaphore::new(limits.unproven),
-            relay,
-            store,
             state: Mutex::new(State {
-                directory,
                 hub_left: Some(Instant::now()),
                 ..State::default()
             }),
@@ -414,7 +287,7 @@ impl Broker {
             hub: watch::Sender::new(HubPresence::Offline),
             next_id: AtomicU64::new(1),
             counters: Counters::default(),
-        }))
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -479,6 +352,10 @@ impl Broker {
                 "this is another bus server",
             ));
         }
+        let vouched = matches!(session.principal, Principal::Hub | Principal::Bus(_));
+        if state.directory.is_none() && !vouched {
+            return Err(no_directory());
+        }
         if !state.admits(
             &session.principal,
             session.certificate.as_ref(),
@@ -536,7 +413,7 @@ impl Broker {
     pub(crate) fn renew(&self, session: &Session, ticket: TicketTerm) -> Result<(), Refusal> {
         let state = self.state();
         if !state.admits(&session.principal, None, Some(&ticket)) {
-            let gone = "the Hub's key, the user or the ticket's epoch is not the directory's";
+            let gone = "the Hub's key or the user is not in the directory";
             return Err(Refusal::new(code::TICKET_INVALID, gone));
         }
         session.ticket.send_replace(Some(ticket));
@@ -602,25 +479,14 @@ impl Broker {
         });
     }
 
-    /// Ends every connection, because the server stops, and answers them.
-    pub(crate) fn shut_down(&self) -> Vec<Link> {
-        if let Some(relay) = &self.relay {
-            relay.close();
-        }
+    /// Ends every connection, because the server stops.
+    pub(crate) fn shut_down(&self) {
         let mut state = self.state();
         state.stopped = true;
         let all: Vec<_> = state.sessions.values().cloned().collect();
         let stops = Refusal::new(code::SHUTDOWN, "the bus server stops");
         for session in &all {
             self.end(&mut state, session, &stops);
-        }
-        all.iter().map(|session| session.link.clone()).collect()
-    }
-
-    /// Waits until the bulk relay's connections are gone, after [`Self::shut_down`].
-    pub(crate) async fn relay_ended(&self) {
-        if let Some(relay) = &self.relay {
-            relay.ended().await;
         }
     }
 
@@ -801,82 +667,6 @@ impl Broker {
         })
     }
 
-    /// Writes a document, or removes it without a `payload`. The inner error is the newer writer's generation.
-    pub(crate) fn write_document(
-        &self,
-        session: &Session,
-        key: &str,
-        generation: Generation,
-        payload: Option<Bytes>,
-    ) -> Result<Result<(), Generation>, Refusal> {
-        let mut state = self.state();
-        Self::check(&state, &session.principal, Right::Publish, key)?;
-        let epoch = state.epoch();
-        if generation.fleet_epoch > epoch {
-            return Err(Refusal::new(
-                code::PROTOCOL,
-                format_args!("the bus's directory is at epoch {epoch}"),
-            ));
-        }
-        let written = state.documents.get(key).map(|document| document.generation);
-        let removed = state.removed.get(key).map(|removed| removed.generation);
-        let newest = written.max(removed).max(Some(Generation::new(epoch, 0)));
-        if let Some(newest) = newest.filter(|newest| generation < *newest) {
-            add(&self.counters.fenced);
-            return Ok(Err(newest));
-        }
-        if let Some(payload) = payload {
-            let size = payload.len() + key.len();
-            match state.documents.get_mut(key) {
-                Some(document) if document.by == session.principal => {
-                    document.bytes.resize(size)?;
-                    (document.generation, document.payload) = (generation, payload);
-                }
-                _ => {
-                    let document = Document {
-                        generation,
-                        payload,
-                        by: session.principal.clone(),
-                        bytes: session.usage.take(Kind::DocumentBytes, size)?,
-                        _count: session.usage.take(Kind::Documents, 1)?,
-                    };
-                    state.documents.insert(key.to_owned(), document);
-                }
-            }
-            state.removed.remove(key);
-        } else {
-            state.documents.remove(key);
-            state.remember(&session.principal, key, generation, self.number());
-        }
-        state.mark_document(key);
-        Ok(Ok(()))
-    }
-
-    /// A document's last value as an answer.
-    pub(crate) fn document(&self, key: &str) -> Frame<Answer> {
-        let key = key.to_owned();
-        match self.state().documents.get(&key) {
-            Some(document) => {
-                let generation = document.generation;
-                Frame::new(
-                    Answer::Document { key, generation },
-                    document.payload.clone(),
-                )
-            }
-            None => Answer::Absent { key }.into(),
-        }
-    }
-
-    /// Checks the right to read one document.
-    pub(crate) fn read_document(
-        &self,
-        principal: &Principal,
-        key: &str,
-    ) -> Result<Frame<Answer>, Refusal> {
-        Self::check(&self.state(), principal, Right::Subscribe, key)?;
-        Ok(self.document(key))
-    }
-
     /// Whether a node is there, as an answer.
     pub(crate) fn node(&self, name: &str) -> Frame<Answer> {
         Answer::Presence {
@@ -886,22 +676,12 @@ impl Broker {
         .into()
     }
 
-    /// Starts a watch of the documents `pattern` matches, or of the nodes. It begins with everything there is.
-    pub(crate) fn watch(&self, pattern: Option<String>) -> (u64, Arc<Watch>) {
+    /// Starts a watch of the nodes. It begins with every one that is online.
+    pub(crate) fn watch(&self) -> (u64, Arc<Watch>) {
         let id = self.number();
         let mut state = self.state();
-        let existing = match &pattern {
-            Some(pattern) => state
-                .documents
-                .keys()
-                .filter(|key| subject::covers(pattern, key))
-                .cloned()
-                .collect(),
-            None => state.nodes.keys().cloned().collect(),
-        };
         let watch = Arc::new(Watch {
-            pattern,
-            changed: Mutex::new(existing),
+            changed: Mutex::new(state.nodes.keys().cloned().collect()),
             arrived: Notify::new(),
         });
         state.watches.insert(id, Arc::clone(&watch));
@@ -912,29 +692,34 @@ impl Broker {
         self.state().watches.remove(&id);
     }
 
-    /// Takes the directory's next version. When it answers a stamp, the version is on disk, and every connection it
-    /// revokes and every stream it forbids is over.
-    pub(crate) async fn sync(&self, stamp: Stamp, update: Update) -> Result<Answer, Refusal> {
+    /// Takes the directory's next version from a connection of the Hub. When it answers a stamp, that version counts, and
+    /// every connection it revokes and every stream it forbids is over.
+    pub(crate) async fn sync(
+        &self,
+        hub: &Session,
+        stamp: Stamp,
+        update: Update,
+    ) -> Result<Answer, Refusal> {
         let _one_at_a_time = self.syncing.lock().await;
-        let current = self.state().directory.clone();
-        let taken = match next(current.as_deref(), stamp, update)? {
-            Next::Same => return Ok(Answer::Directory(stamp)),
-            Next::Resync => {
-                let have = current.map(|held| held.stamp);
-                return Ok(Answer::Resync { have });
+        let (revoked, forbidden) = {
+            let mut state = self.state();
+            // A Hub that was replaced may have sent this before, and it arrives only now.
+            if state.hubs.last() != Some(&hub.id) {
+                return Err(Refusal::new(
+                    code::DIRECTORY_STALE,
+                    "a newer connection of the Hub owns the directory",
+                ));
             }
-            Next::Take(taken) => taken,
+            let current = state.directory.clone();
+            match next(current.as_deref(), hub.client, stamp, update)? {
+                Next::Resync => {
+                    let have = current.map(|held| held.stamp);
+                    return Ok(Answer::Resync { have });
+                }
+                Next::Take(taken) => self.enforce(&mut state, taken),
+            }
         };
-        let (store, saved) = (self.store.clone(), Arc::clone(&taken));
-        tokio::task::spawn_blocking(move || store.save(&saved))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|saved| saved)
-            .map_err(|error| Refusal::new(code::INTERNAL, error))?;
-
-        let (revoked, forbidden) = self.enforce(taken);
         for session in revoked {
-            session.link.cut().await;
             session.tasks.close();
             session.tasks.wait().await;
         }
@@ -949,19 +734,9 @@ impl Broker {
     /// Makes `directory` count. Answers the connections it ended and the streams it told to end.
     fn enforce(
         &self,
+        state: &mut State,
         directory: Arc<HeldDirectory>,
     ) -> (Vec<Arc<Session>>, Vec<CancellationToken>) {
-        let mut state = self.state();
-        let transfers = self
-            .relay
-            .iter()
-            .flat_map(|relay| relay.enforce(relay_rules(Some(&directory.content))));
-        let transfers: Vec<_> = transfers.collect();
-        if directory.content.fleet_epoch > state.epoch() {
-            // The epoch alone fences the writers of before.
-            state.removed.clear();
-            state.removals.clear();
-        }
         state.directory = Some(directory);
         let revoked: Vec<_> = state
             .sessions
@@ -978,7 +753,8 @@ impl Broker {
             .collect();
         for session in &revoked {
             let reason = Refusal::new(code::REVOKED, "the directory revoked the principal");
-            self.end(&mut state, session, &reason);
+            session.revoked.store(true, Ordering::Release);
+            self.end(state, session, &reason);
             add(&self.counters.revoked_connections);
         }
         // A revoked node is not coming back: no grace time.
@@ -1000,10 +776,7 @@ impl Broker {
                 stream.end.cancel();
                 stream.ended.clone()
             })
-            .chain(transfers)
             .collect();
-        state.forget_strangers();
-        self.hub.send_replace(state.hub_presence());
         (revoked, forbidden)
     }
 
@@ -1020,7 +793,6 @@ impl Broker {
                 connection_id: session.id.to_string(),
                 session_id: session.client.to_string(),
                 principal: session.principal.to_string(),
-                transport: session.link.transport(),
                 remote: session.remote.to_string(),
                 connected_at: session.connected_at,
             })
@@ -1034,13 +806,12 @@ impl Broker {
                 .directory
                 .as_ref()
                 .map(|held| inspect::DirectoryReport {
-                    fleet_epoch: held.stamp.fleet_epoch,
                     version: held.stamp.version,
                     sha256: hex(&held.stamp.sha256),
                     principals: count(held.content.principals.len()),
                 }),
             hub_session_id: match state.hub_presence() {
-                HubPresence::Online { hub_session_id, .. } => Some(hub_session_id.to_string()),
+                HubPresence::Online { hub_session_id } => Some(hub_session_id.to_string()),
                 HubPresence::Offline => None,
             },
             connections,
@@ -1048,32 +819,24 @@ impl Broker {
             streams: count(state.lasting.len()),
             subscriptions: count(subscriptions + state.watches.len()),
             services: count(state.services.len()),
-            documents: count(state.documents.len()),
-            document_bytes: state
-                .documents
-                .values()
-                .map(|document| u64::try_from(document.payload.len()).unwrap_or(u64::MAX))
-                .sum(),
             counters: inspect::Counters {
                 delivered: read(&self.counters.delivered),
                 missed: read(&self.counters.missed),
                 quota_refused: read(&self.counters.quota_refused),
                 forbidden: read(&self.counters.forbidden),
-                fenced: read(&self.counters.fenced),
                 refused_connections: read(&self.counters.refused_connections),
                 revoked_connections: read(&self.counters.revoked_connections),
             },
-            relay: self.relay.as_ref().map(|relay| {
-                let now = relay.stats();
-                inspect::Relay {
-                    waiting: count(now.waiting),
-                    active: count(now.active),
-                    transfers: now.transfers,
-                    bytes: now.bytes,
-                }
-            }),
         }
     }
+}
+
+/// Why nobody but the Hub comes in yet.
+pub(crate) fn no_directory() -> Refusal {
+    Refusal::new(
+        code::HUB_OFFLINE,
+        "the Hub gave the bus no directory yet; try again",
+    )
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1087,30 +850,43 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use orbit_bus_client::link::Tuning;
-    use orbit_bus_proto::WSS_PATH;
+    use orbit_bus_client::link::{Tuning, dial, server};
+    use orbit_bus_client::tls;
     use orbit_bus_proto::directory::{Acl, Directory};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use tokio::time::timeout;
 
     use super::*;
-    use crate::support;
+    use crate::quota::Kind;
 
-    /// A WebSocket in memory.
+    /// The server's end of a connection on loopback.
     pub(crate) async fn link() -> Link {
-        let (near, far) = tokio::io::duplex(64 * 1024);
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = params.self_signed(&key).unwrap().pem();
+        let bus = Principal::Bus("one".into()).certificate_name().unwrap();
+        let own = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec![bus, "127.0.0.1".into()]).unwrap();
+        let leaf = leaf.signed_by(&own, &Issuer::new(params, key)).unwrap();
+        let identity = tls::Identity::from_pem(&leaf.pem(), &own.serialize_pem()).unwrap();
+        let tuning = Tuning::default();
+        let config = server(&tls::server(&root, &identity).unwrap(), tuning).unwrap();
+        let near = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = near.local_addr().unwrap();
+        let endpoint = format!("quic://{address}").parse().unwrap();
         tokio::spawn(async move {
-            let url = format!("ws://bus{WSS_PATH}");
-            let (_socket, _) = tokio_tungstenite::client_async(url, far).await.unwrap();
-            std::future::pending::<()>().await;
+            let client = tls::client(&root, None).unwrap();
+            let far = dial(&endpoint, &client, tuning).await.unwrap();
+            far.closed().await
         });
-        Link::accept_wss(near, Tuning::default()).await.unwrap()
+        Link::accepted(near.accept().await.unwrap().await.unwrap())
     }
 
     /// A connection of `principal`.
-    async fn session(broker: &Broker, principal: &Principal) -> Arc<Session> {
+    pub(crate) async fn session(broker: &Broker, principal: &Principal) -> Arc<Session> {
         let usage = broker.usage(principal);
         Arc::new(Session {
             id: orbit_bus_client::new_id().unwrap(),
@@ -1125,30 +901,34 @@ pub(crate) mod tests {
             usage,
             notices: mpsc::channel(1).0,
             closed: CancellationToken::new(),
+            revoked: AtomicBool::new(false),
             tasks: TaskTracker::new(),
         })
+    }
+
+    /// A broker with a connected Hub.
+    pub(crate) async fn broker() -> (Arc<Broker>, Arc<Session>) {
+        let broker = Broker::new("one".into(), Limits::default());
+        let hub = session(&broker, &Principal::Hub).await;
+        broker.join(&hub).unwrap();
+        (broker, hub)
     }
 
     /// The Hub hears that a directory holds only when nothing it forbids still runs, however long that takes to end.
     #[tokio::test]
     async fn the_answer_to_a_directory_waits_for_all_it_ends() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
-        let broker = Broker::new("one".into(), Limits::default(), store.clone(), None).unwrap();
+        let (broker, hub) = broker().await;
         let node = Principal::Node("a".into());
         let directory = |version, acls: &[Acl]| Directory {
-            fleet_epoch: 1,
             version,
-            principals: acls
-                .iter()
-                .map(|acl| (node.clone(), acl.clone()))
-                .collect::<BTreeMap<_, _>>(),
+            principals: acls.iter().map(|acl| (node.clone(), acl.clone())).collect(),
             ..Directory::default()
         };
         let sync = |directory: Directory| {
-            let broker = Arc::clone(&broker);
+            let (broker, hub) = (Arc::clone(&broker), Arc::clone(&hub));
             let stamp = directory.stamp();
-            let synced = async move { broker.sync(stamp, Update::Snapshot(directory)).await };
+            let update = Update::Snapshot(directory);
+            let synced = async move { broker.sync(&hub, stamp, update).await };
             (stamp, tokio::spawn(synced))
         };
         let reads = Acl {
@@ -1180,122 +960,8 @@ pub(crate) mod tests {
         let (stamp, mut synced) = sync(directory(3, &[]));
         assert!(timeout(short, &mut synced).await.is_err());
         assert!(session.closed.is_cancelled());
-        assert_eq!(broker.report().connections.len(), 0);
+        assert_eq!(broker.report().connections.len(), 1);
         drop(running);
         assert_eq!(synced.await.unwrap(), Ok(Answer::Directory(stamp)));
-        assert_eq!(store.load().unwrap().unwrap().stamp, stamp);
-    }
-    /// What the relay carries is among what a directory's answer waits for. On this one thread nothing runs between the
-    /// change and the first look.
-    #[tokio::test]
-    async fn the_answer_to_a_directory_waits_for_the_relay() {
-        use orbit_bulk::identity::Principal as End;
-        use orbit_bulk::rendezvous::{Side, join};
-        let bulk = support::Fleet::new();
-        let dir = tempfile::tempdir().unwrap();
-        let relay = Relay::new(Rules::default());
-        let store = Store::new(dir.path());
-        let limits = Limits::default();
-        let broker = Broker::new("one".into(), limits, store, Some(Arc::clone(&relay))).unwrap();
-        let directory = |version, names: &[&str]| {
-            let nodes = names.iter().map(|name| Principal::Node((*name).into()));
-            Directory {
-                version,
-                principals: nodes.map(|node| (node, Acl::default())).collect(),
-                hub_keys: [bulk.hub_key()].into(),
-                ..Directory::default()
-            }
-        };
-        let first = directory(1, &["a", "b"]);
-        let synced = broker.sync(first.stamp(), Update::Snapshot(first));
-        synced.await.unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(Arc::clone(&relay).listen(listener, bulk.identity(&End::Relay)));
-        let stored = support::stage(
-            &orbit_bulk::staging::Shelf::new(dir.path().join("a")),
-            "export-01",
-            b"abc",
-        );
-        let ticket = bulk.verified(&bulk.ticket("export-01", &stored));
-        let a = bulk.identity(&support::node("a"));
-        let limit = Duration::from_secs(10);
-        let source = tokio::spawn(async move {
-            let joined = join(address, &ticket, Side::Source, &a, limit).await;
-            joined.map(drop)
-        });
-        while relay.stats().waiting == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        let next = directory(2, &["a"]);
-        let stamp = next.stamp();
-        let held = HeldDirectory {
-            content: next,
-            stamp,
-        };
-        let (_, awaited) = broker.enforce(Arc::new(held));
-        assert_eq!(awaited.len(), 1);
-        assert!(!awaited[0].is_cancelled() && relay.stats().waiting == 1);
-        timeout(limit, awaited[0].cancelled()).await.unwrap();
-        assert_eq!(relay.stats().waiting, 0);
-        source.await.unwrap().unwrap_err();
-    }
-
-    /// Removals cost no quota, and nothing of a principal that is gone stays.
-    #[tokio::test]
-    async fn removed_documents_and_principals_leave_nothing_behind() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
-        let broker = Broker::new("one".into(), Limits::default(), store, None).unwrap();
-        let all = Acl {
-            publish: vec![">".into()],
-            subscribe: vec![">".into()],
-        };
-        let sync = async |version, names: &[&str]| {
-            let named = names.iter().map(|name| Principal::Node((*name).into()));
-            let directory = Directory {
-                fleet_epoch: 1,
-                version,
-                principals: named.map(|node| (node, all.clone())).collect(),
-                ..Directory::default()
-            };
-            let synced = broker.sync(directory.stamp(), Update::Snapshot(directory));
-            synced.await.unwrap();
-        };
-        sync(1, &["a", "b"]).await;
-        let [a, b] = ["a", "b"].map(|name| Principal::Node(name.into()));
-        let first = session(&broker, &a).await;
-        let other = session(&broker, &b).await;
-        broker.join(&first).unwrap();
-        broker.join(&other).unwrap();
-        let generation = Generation::new(1, 5);
-        let write = |by: &Session, key: &str, generation, payload| {
-            broker.write_document(by, key, generation, payload)
-        };
-        let some = || Some(Bytes::from_static(b"x"));
-        for n in 0..(REMOVED + 10) {
-            let key = format!("a.{n}");
-            write(&first, &key, generation, some()).unwrap().unwrap();
-            write(&first, &key, generation, None).unwrap().unwrap();
-        }
-        write(&other, "b.0", generation, None).unwrap().unwrap();
-        // One principal's removals push out its own oldest ones alone.
-        let earlier = Generation::new(1, 4);
-        assert_eq!(broker.state().removed.len(), REMOVED + 1);
-        for key in ["a.10", "a.200", "b.0"] {
-            assert_eq!(write(&other, key, earlier, some()), Ok(Err(generation)));
-        }
-        write(&first, "a.kept", generation, some())
-            .unwrap()
-            .unwrap();
-        assert_eq!(broker.report().documents, 1);
-
-        drop(first);
-        sync(2, &["b"]).await;
-        let state = broker.state();
-        assert!(!state.usages.contains_key(&a) && state.usages.contains_key(&b));
-        assert_eq!((state.documents.len(), state.removed.len()), (0, 1));
-        assert!(!state.removals.contains_key(&a));
     }
 }

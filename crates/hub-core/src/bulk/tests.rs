@@ -48,39 +48,23 @@ fn the_settings_name_the_hub_by_its_serving_address() {
     };
     let plain = vars(&[]).unwrap();
     assert_eq!(plain.endpoint, Some("10.0.0.1:4461".parse().unwrap()));
-    assert!(plain.relays.is_empty() && !plain.force_relay);
-    let set = vars(&[
-        ("ORBIT_BULK_LISTEN", "10.0.0.1:5000"),
-        ("ORBIT_BULK_RELAYS", "10.0.0.1:4462, 10.0.0.2:4462"),
-        ("ORBIT_BULK_FORCE_RELAY", "1"),
-    ])
-    .unwrap();
+    let set = vars(&[("ORBIT_BULK_LISTEN", "10.0.0.1:5000")]).unwrap();
     assert_eq!(set.endpoint, Some("10.0.0.1:5000".parse().unwrap()));
-    assert_eq!((set.relays.len(), set.force_relay), (2, true));
-    assert!(vars(&[("ORBIT_BULK_RELAYS", "relay")]).is_err());
-    assert!(vars(&[("ORBIT_BULK_FORCE_RELAY", "yes")]).is_err());
+    assert!(vars(&[("ORBIT_BULK_ENDPOINT", "hub")]).is_err());
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn a_peer_ticket_names_the_lan_before_wireguard_and_then_the_relay(
-    app: laravel::Application,
-) {
-    let mut state = (*crate::testing::state(&app).await).clone();
+async fn a_peer_ticket_names_the_lan_before_wireguard(app: laravel::Application) {
+    let state = (*crate::testing::state(&app).await).clone();
     node("a", "10.44.0.1", Some("192.168.6.1")).await;
     node("b", "10.44.0.2", Some("192.168.6.2")).await;
     node("far", "10.44.0.3", None).await;
-    let relay: SocketAddr = "10.44.0.9:4462".parse().unwrap();
-    state.bulk = Arc::new(Settings {
-        relays: vec![relay],
-        ..Settings::default()
-    });
     let offer = peer_offer(&state, artifact("a", "b"), "instance.transfer")
         .await
         .unwrap();
     let ticket = checked(&offer.ticket).await;
     let at = |ip: &str| format!("{ip}:4460").parse::<SocketAddr>().unwrap();
     assert_eq!(ticket.peer_endpoints, [at("192.168.6.1"), at("10.44.0.1")]);
-    assert_eq!(ticket.relay_endpoints, [relay]);
     assert_eq!(offer.from.len(), 2);
     assert_eq!(
         (&ticket.source, &ticket.dest),
@@ -110,21 +94,7 @@ async fn a_peer_ticket_names_the_lan_before_wireguard_and_then_the_relay(
     );
     assert!(addresses("a", "public").await.unwrap().is_empty());
 
-    state.bulk = Arc::new(Settings {
-        relays: vec![relay],
-        force_relay: true,
-        ..Settings::default()
-    });
-    let offer = peer_offer(&state, artifact("a", "b"), "instance.transfer")
-        .await
-        .unwrap();
-    assert!(checked(&offer.ticket).await.peer_endpoints.is_empty() && offer.from.is_empty());
-
-    state.bulk = Arc::new(Settings {
-        force_relay: true,
-        ..Settings::default()
-    });
-    let error = peer_offer(&state, artifact("a", "b"), "instance.transfer")
+    let error = peer_offer(&state, artifact("public", "a"), "instance.transfer")
         .await
         .unwrap_err();
     assert_eq!(error.code(), "bulk.no_path");

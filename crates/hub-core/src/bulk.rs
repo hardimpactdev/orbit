@@ -20,7 +20,7 @@ use crate::{AppState, db, lan, pki};
 const TICKET_LIFETIME: TimeDelta = TimeDelta::hours(3);
 /// How long a node's certificate lasts. Its agent asks for a new one well before.
 const NODE_CERTIFICATE: TimeDelta = TimeDelta::hours(24);
-/// How long the Hub's and a relay's certificate last. Each start of the Hub makes a new one for itself.
+/// How long the Hub's certificate lasts. Each start of the Hub makes a new one.
 const SERVICE_CERTIFICATE: TimeDelta = TimeDelta::days(365);
 
 /// Where the bulk lane listens and what tickets tell nodes to dial.
@@ -30,11 +30,6 @@ pub struct Settings {
     pub listen: SocketAddr,
     /// `ORBIT_BULK_ENDPOINT`: where nodes reach it; the serving address and the listen port by default.
     pub endpoint: Option<SocketAddr>,
-    /// `ORBIT_BULK_RELAYS`: the relays two nodes meet at when neither reaches the other.
-    pub relays: Vec<SocketAddr>,
-    /// `ORBIT_BULK_FORCE_RELAY=1`: tickets between nodes name no peer endpoint, so every transfer takes a relay. It
-    /// proves the relay path on a network where nothing blocks the direct one.
-    pub force_relay: bool,
 }
 
 impl Settings {
@@ -62,22 +57,7 @@ impl Settings {
             Some(text) => Some(address("ORBIT_BULK_ENDPOINT", &text)?),
             None => serving.map(|ip| SocketAddr::new(ip, listen.port())),
         };
-        let relays = var("ORBIT_BULK_RELAYS")
-            .iter()
-            .flat_map(|text| text.split(','))
-            .map(|text| address("ORBIT_BULK_RELAYS", text))
-            .collect::<Result<_, _>>()?;
-        let force_relay = match var("ORBIT_BULK_FORCE_RELAY").as_deref() {
-            None | Some("0") => false,
-            Some("1") => true,
-            Some(_) => anyhow::bail!("ORBIT_BULK_FORCE_RELAY must be 0 or 1"),
-        };
-        Ok(Self {
-            listen,
-            endpoint,
-            relays,
-            force_relay,
-        })
+        Ok(Self { listen, endpoint })
     }
 }
 
@@ -99,7 +79,6 @@ struct Grant<'a> {
     sha256: Option<String>,
     max_bytes: u64,
     peer_endpoints: Vec<SocketAddr>,
-    relay_endpoints: Vec<SocketAddr>,
 }
 
 async fn sign(grant: Grant<'_>) -> Result<String, Error> {
@@ -131,7 +110,6 @@ async fn sign(grant: Grant<'_>) -> Result<String, Error> {
         issued_at: now,
         expires_at: now + TICKET_LIFETIME.num_seconds(),
         peer_endpoints: grant.peer_endpoints,
-        relay_endpoints: grant.relay_endpoints,
     };
     Ok(ticket.sign(&key))
 }
@@ -185,42 +163,33 @@ async fn addresses(from: &str, to: &str) -> Result<Vec<Ipv4Addr>, String> {
 /// goes into the destination's order. `family` names the errors, such as `instance.transfer`.
 ///
 /// # Errors
-/// `<family>_too_large` when the source reports more than an artifact of its kind holds, or `bulk.no_path` when neither an
-/// address nor a relay joins the two.
+/// `<family>_too_large` when the source reports more than an artifact of its kind holds, or `bulk.no_path` when the
+/// source has no private address for the destination.
 pub async fn peer_offer(
     state: &AppState,
     artifact: PeerArtifact<'_>,
     family: &str,
 ) -> Result<Offer, JobError> {
-    let settings = &state.bulk;
     let port = state
         .firewall_ports
         .transport()
         .bulk
         .unwrap_or(BULK_PEER_PORT);
-    let peer_endpoints: Vec<SocketAddr> = if settings.force_relay {
-        Vec::new()
-    } else {
-        addresses(artifact.dest, artifact.source)
-            .await?
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip.into(), port.get()))
-            .collect()
-    };
-    if peer_endpoints.is_empty() && settings.relays.is_empty() {
+    let peer_endpoints: Vec<SocketAddr> = addresses(artifact.dest, artifact.source)
+        .await?
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip.into(), port.get()))
+        .collect();
+    if peer_endpoints.is_empty() {
         return Err(JobError::coded(
             "bulk.no_path",
             format_args!(
-                "node {} has no private address for node {}, and no relay is configured",
+                "node {} has no private address for node {}",
                 artifact.source, artifact.dest
             ),
         ));
     }
-    let from = if peer_endpoints.is_empty() {
-        Vec::new()
-    } else {
-        addresses(artifact.source, artifact.dest).await?
-    };
+    let from = addresses(artifact.source, artifact.dest).await?;
     let ticket = sign(Grant {
         artifact: artifact.name,
         kind: artifact.kind,
@@ -231,7 +200,6 @@ pub async fn peer_offer(
         sha256: Some(artifact.sha256.to_owned()),
         max_bytes: artifact.bytes,
         peer_endpoints,
-        relay_endpoints: settings.relays.clone(),
     })
     .await
     .map_err(|error| match error.code() {
@@ -364,7 +332,6 @@ async fn hub_ticket(
                 sha256: Some(stored.sha256),
                 max_bytes: stored.bytes,
                 peer_endpoints: vec![endpoint],
-                relay_endpoints: Vec::new(),
             }
         }
         Direction::Upload => {
@@ -379,7 +346,6 @@ async fn hub_ticket(
                 sha256: None,
                 max_bytes: limit,
                 peer_endpoints: vec![endpoint],
-                relay_endpoints: Vec::new(),
             }
         }
     };
@@ -429,28 +395,6 @@ pub async fn start(
             .await
             .unwrap_or_else(|error| format!("the bulk listener ended: {error}"))
     })
-}
-
-/// What `orbit-hub bulk-relay-config` prints: a new relay identity and the Hub's public key, as the relay's config file.
-///
-/// # Errors
-/// The Fleet Root CA or the signing key cannot be read.
-pub async fn relay_config() -> anyhow::Result<serde_json::Value> {
-    let pair = rcgen::KeyPair::generate()?;
-    let (certificate, root) = certify(
-        &Principal::Relay,
-        &pair.public_key_pem(),
-        SERVICE_CERTIFICATE,
-    )
-    .await?;
-    Ok(serde_json::json!({
-        "certificate": certificate,
-        "key": pair.serialize_pem(),
-        "root": root,
-        "hub_public_key": db::hub_key::public_key()
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
-    }))
 }
 
 /// Adds the Hub's public key to the orders that configure a node, which pins it.

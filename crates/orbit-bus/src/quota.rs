@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use orbit_bus_proto::{Principal, Refusal, code};
+use orbit_bus_proto::{MAX_FRAME, Principal, Refusal, code};
 
 /// The limits of one principal, over all its connections. What a connection has on its way is bounded apart from them, by
 /// its windows ([`Tuning`](orbit_bus_client::link::Tuning)).
@@ -15,12 +15,11 @@ pub struct Quota {
     pub streams: usize,
     /// Subscriptions, watches and services.
     pub subscriptions: usize,
-    /// Bytes that wait for the principal to read them. One sender may fill a quarter of it.
+    /// Bytes that wait for the principal to read them. One sender may fill a quarter of it, so a quarter has to hold the
+    /// largest frame.
     pub waiting_bytes: usize,
-    /// Retained documents it wrote last.
-    pub documents: usize,
-    /// Their bytes.
-    pub document_bytes: usize,
+    /// Bytes of the requests the bus takes from the principal at once. A request's room is taken before it is read.
+    pub request_bytes: usize,
 }
 
 impl Quota {
@@ -29,18 +28,16 @@ impl Quota {
         connections: 16,
         streams: 256,
         subscriptions: 128,
-        waiting_bytes: 16 << 20,
-        documents: 256,
-        document_bytes: 16 << 20,
+        waiting_bytes: 5 * MAX_FRAME,
+        request_bytes: 2 * MAX_FRAME,
     };
     /// The limits of the Hub, which talks to every node.
     pub const HUB: Self = Self {
         connections: 16,
         streams: 4096,
         subscriptions: 1024,
-        waiting_bytes: 256 << 20,
-        documents: 16 * 1024,
-        document_bytes: 256 << 20,
+        waiting_bytes: 16 * MAX_FRAME,
+        request_bytes: 16 * MAX_FRAME,
     };
 }
 
@@ -50,8 +47,7 @@ pub(crate) enum Kind {
     Connections,
     Streams,
     Subscriptions,
-    Documents,
-    DocumentBytes,
+    RequestBytes,
 }
 
 /// What one principal uses now.
@@ -101,23 +97,21 @@ impl Usage {
             Kind::Connections => self.quota.connections,
             Kind::Streams => self.quota.streams,
             Kind::Subscriptions => self.quota.subscriptions,
-            Kind::Documents => self.quota.documents,
-            Kind::DocumentBytes => self.quota.document_bytes,
+            Kind::RequestBytes => self.quota.request_bytes,
         }
     }
 
-    /// Changes a count by the difference of `to` and `from`, within the limit.
-    fn change(&self, kind: Kind, from: usize, to: usize) -> Result<(), Refusal> {
+    /// Takes `amount` of `kind`.
+    pub(crate) fn take(self: &Arc<Self>, kind: Kind, amount: usize) -> Result<Held, Refusal> {
         let mut used = self.used();
         let count = used.counts.entry(kind).or_default();
-        let next = count.saturating_sub(from).saturating_add(to);
-        if to > from && next > self.limit(kind) {
+        let next = count.saturating_add(amount);
+        if next > self.limit(kind) {
             let what = match kind {
                 Kind::Connections => "connections",
                 Kind::Streams => "open streams",
                 Kind::Subscriptions => "subscriptions",
-                Kind::Documents => "retained documents",
-                Kind::DocumentBytes => "bytes of retained documents",
+                Kind::RequestBytes => "bytes of requests",
             };
             let limit = self.limit(kind);
             return Err(Refusal::new(
@@ -126,12 +120,6 @@ impl Usage {
             ));
         }
         *count = next;
-        Ok(())
-    }
-
-    /// Takes `amount` of `kind`.
-    pub(crate) fn take(self: &Arc<Self>, kind: Kind, amount: usize) -> Result<Held, Refusal> {
-        self.change(kind, 0, amount)?;
         Ok(Held {
             usage: Arc::clone(self),
             kind,
@@ -165,19 +153,11 @@ impl Usage {
     }
 }
 
-impl Held {
-    /// Counts `amount` from now on. A refusal leaves the count as it was.
-    pub(crate) fn resize(&mut self, amount: usize) -> Result<(), Refusal> {
-        self.usage.change(self.kind, self.amount, amount)?;
-        self.amount = amount;
-        Ok(())
-    }
-}
-
 impl Drop for Held {
     fn drop(&mut self) {
-        // Counting down is always within the limit.
-        let _ = self.usage.change(self.kind, self.amount, 0);
+        if let Some(count) = self.usage.used().counts.get_mut(&self.kind) {
+            *count = count.saturating_sub(self.amount);
+        }
     }
 }
 
@@ -215,11 +195,16 @@ mod tests {
         drop(first);
         assert!(usage.wait(&node("noisy"), 25).is_ok());
 
-        let mut held = usage.take(Kind::Streams, 1).unwrap();
-        assert!(held.resize(3).is_err());
-        held.resize(2).unwrap();
+        let held = usage.take(Kind::Streams, 2).unwrap();
         assert_eq!(usage.take(Kind::Streams, 1).unwrap_err().code, code::QUOTA);
         drop(held);
         assert!(usage.take(Kind::Streams, 2).is_ok());
+    }
+
+    #[test]
+    fn a_quarter_of_what_waits_holds_the_largest_frame() {
+        for quota in [Quota::CLIENT, Quota::HUB] {
+            assert!(quota.waiting_bytes / 4 > MAX_FRAME && quota.request_bytes >= MAX_FRAME);
+        }
     }
 }

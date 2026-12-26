@@ -35,11 +35,11 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
-    let mut bus = Bus::start(config, Limits::default()).await?;
-    tracing::info!(quic = %bus.quic, wss = %bus.wss, relay = ?bus.relay, "orbit-bus started");
+    let mut bus = Bus::start(&config, Limits::default())?;
+    tracing::info!(address = %bus.address, "orbit-bus started");
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        () = bus.ended() => anyhow::bail!("a listener ended"),
+        () = bus.ended() => anyhow::bail!("the listener ended"),
         _ = terminate.recv() => {
             bus.stop().await;
             Ok(())

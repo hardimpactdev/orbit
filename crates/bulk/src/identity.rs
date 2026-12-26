@@ -24,7 +24,6 @@ pub type Certificate = CertificateDer<'static>;
 pub enum Principal {
     Node(String),
     Hub,
-    Relay,
 }
 
 impl std::fmt::Display for Principal {
@@ -32,7 +31,6 @@ impl std::fmt::Display for Principal {
         match self {
             Self::Node(name) => write!(f, "node {name}"),
             Self::Hub => f.write_str("the Hub"),
-            Self::Relay => f.write_str("the relay"),
         }
     }
 }
@@ -59,7 +57,6 @@ impl Principal {
     pub fn dns_name(&self) -> String {
         match self {
             Self::Hub => "hub.bulk.orbit.invalid".into(),
-            Self::Relay => "relay.bulk.orbit.invalid".into(),
             Self::Node(name) => {
                 let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
                 let labels: Vec<&str> = hex
@@ -176,10 +173,8 @@ impl Identity {
 }
 
 /// A key a node made for itself and asks the Hub to certify.
-#[cfg(feature = "transfer")]
 pub struct NodeKey(rcgen::KeyPair);
 
-#[cfg(feature = "transfer")]
 impl NodeKey {
     /// A fresh P-256 key.
     ///
@@ -215,7 +210,6 @@ mod tests {
         let long = "n".repeat(63);
         let names: std::collections::BTreeSet<String> = [
             Principal::Hub,
-            Principal::Relay,
             Principal::Node("hub".into()),
             Principal::Node("Web_1".into()),
             Principal::Node("web_1".into()),
@@ -227,7 +221,7 @@ mod tests {
             p.dns_name()
         })
         .collect();
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 5);
     }
 
     #[test]

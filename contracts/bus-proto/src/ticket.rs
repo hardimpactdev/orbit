@@ -20,9 +20,6 @@ pub struct Claims {
     pub id: crate::Id,
     /// The user it is for ([`Principal::ConnUser`](crate::Principal::ConnUser)).
     pub user: String,
-    /// The directory's epoch it was signed in. It counts in no other: a Hub that was restored from a backup may not know
-    /// whom it revoked before.
-    pub fleet_epoch: u64,
     /// When the Hub signed it.
     pub issued_at: i64,
     /// When it stops counting. A connection ends then, unless a newer ticket came.
@@ -99,7 +96,6 @@ mod tests {
         let claims = Claims {
             id: crate::Id([1; 16]),
             user: "42".into(),
-            fleet_epoch: 1,
             issued_at: 1000,
             expires_at: 1060,
         };

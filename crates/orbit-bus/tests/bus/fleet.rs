@@ -1,8 +1,8 @@
 //! A small fleet: a root CA, certificates and tickets as the Hub issues them, and running bus servers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::time::Duration;
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
@@ -12,14 +12,13 @@ use orbit_bus_client::link::Tuning;
 use orbit_bus_client::{Client, Credentials, Error};
 use orbit_bus_proto::directory::{Acl, Directory, Update};
 use orbit_bus_proto::ticket::Claims;
-use orbit_bus_proto::{Endpoint, Id, Principal, Transport};
+use orbit_bus_proto::{Endpoint, Id, Principal};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
 use rustls::pki_types::CertificateDer;
 
-pub const BOTH: [Transport; 2] = [Transport::Quic, Transport::Wss];
 pub const SOON: Duration = Duration::from_secs(10);
 
 pub struct Fleet {
@@ -52,7 +51,8 @@ pub fn user(name: &str) -> Principal {
 }
 
 pub fn now() -> i64 {
-    orbit_bulk::now()
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    since.as_secs().try_into().unwrap()
 }
 
 fn params(names: Vec<String>) -> CertificateParams {
@@ -121,7 +121,7 @@ impl Fleet {
     }
 
     pub fn ticket(&self, user: &str, seconds: i64) -> Vec<u8> {
-        ticket_by(&self.hub_key, user, 1, seconds)
+        ticket_by(&self.hub_key, user, seconds)
     }
 
     /// A directory that lets each of `principals` do everything.
@@ -131,7 +131,6 @@ impl Fleet {
             subscribe: vec![">".into()],
         };
         Directory {
-            fleet_epoch: 1,
             version,
             principals: principals
                 .iter()
@@ -142,19 +141,33 @@ impl Fleet {
         }
     }
 
-    pub async fn bus(&self, state_dir: &Path, limits: Limits) -> Bus {
-        let leaf = self.leaf(&Principal::Bus("one".into()));
+    pub fn bus(&self, limits: Limits) -> Bus {
         let any = "127.0.0.1:0".parse().unwrap();
-        let config = Config {
+        Bus::start(&self.config(any), limits).unwrap()
+    }
+
+    pub fn config(&self, listen: SocketAddr) -> Config {
+        let leaf = self.leaf(&Principal::Bus("one".into()));
+        Config {
             certificate: leaf.certificate,
             key: leaf.key,
             root: self.root.clone(),
-            quic: any,
-            wss: any,
-            state_dir: state_dir.to_owned(),
-            relay: None,
+            listen,
+        }
+    }
+
+    /// A server at `address`, where another one was until now.
+    pub async fn bus_again(&self, address: SocketAddr) -> Bus {
+        let started = async {
+            loop {
+                // The old server's socket may take a moment to go within this process.
+                match Bus::start(&self.config(address), limits()) {
+                    Ok(bus) => return bus,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
         };
-        Bus::start(config, limits).await.unwrap()
+        tokio::time::timeout(SOON, started).await.unwrap()
     }
 
     pub fn client(&self, credentials: Credentials, endpoints: Vec<Endpoint>) -> Client {
@@ -180,11 +193,10 @@ impl Fleet {
 }
 
 /// A ticket that `key` signs, the Hub's or a stranger's.
-pub fn ticket_by(key: &SigningKey, user: &str, fleet_epoch: u64, seconds: i64) -> Vec<u8> {
+pub fn ticket_by(key: &SigningKey, user: &str, seconds: i64) -> Vec<u8> {
     let claims = Claims {
         id: Id([1; 16]),
         user: user.into(),
-        fleet_epoch,
         issued_at: now() - 30,
         expires_at: now() + seconds,
     };
@@ -217,21 +229,12 @@ pub fn limits() -> Limits {
     }
 }
 
-/// The addresses of `bus` for one transport.
-pub fn over(bus: &Bus, transport: Transport) -> Vec<Endpoint> {
-    let address = match transport {
-        Transport::Quic => bus.quic,
-        Transport::Wss => bus.wss,
-    };
-    vec![Endpoint {
-        transport,
-        host: address.ip().to_string(),
-        port: address.port(),
-    }]
-}
-
+/// The addresses of `bus`.
 pub fn all(bus: &Bus) -> Vec<Endpoint> {
-    BOTH.into_iter().flat_map(|t| over(bus, t)).collect()
+    vec![Endpoint {
+        host: bus.address.ip().to_string(),
+        port: bus.address.port(),
+    }]
 }
 
 pub async fn connected(client: &Client) -> Connected {

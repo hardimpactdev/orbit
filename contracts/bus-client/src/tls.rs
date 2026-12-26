@@ -194,15 +194,6 @@ impl ClientCertVerifier for DirectClient {
     }
 }
 
-/// One TLS configuration per transport: they differ in the application protocol.
-#[derive(Debug, Clone)]
-pub struct PerTransport<C> {
-    /// For QUIC.
-    pub quic: Arc<C>,
-    /// For WSS.
-    pub wss: Arc<C>,
-}
-
 /// A client's TLS: it trusts `root` alone and presents `identity` when it has one.
 ///
 /// # Errors
@@ -210,7 +201,7 @@ pub struct PerTransport<C> {
 pub fn client(
     root: &str,
     identity: Option<&Identity>,
-) -> Result<PerTransport<rustls::ClientConfig>, String> {
+) -> Result<Arc<rustls::ClientConfig>, String> {
     let bad = |e: &dyn std::fmt::Display| format!("bus client TLS: {e}");
     let verifier = WebPkiServerVerifier::builder_with_provider(roots(root)?, provider())
         .build()
@@ -228,23 +219,15 @@ pub fn client(
     };
     // Every connection proves both ends again.
     config.resumption = rustls::client::Resumption::disabled();
-    let mut quic = config.clone();
-    quic.alpn_protocols = vec![ALPN.to_vec()];
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(PerTransport {
-        quic: Arc::new(quic),
-        wss: Arc::new(config),
-    })
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(Arc::new(config))
 }
 
 /// A bus server's TLS: it trusts `root` alone, presents `identity`, and asks for a client certificate.
 ///
 /// # Errors
 /// As [`client`].
-pub fn server(
-    root: &str,
-    identity: &Identity,
-) -> Result<PerTransport<rustls::ServerConfig>, String> {
+pub fn server(root: &str, identity: &Identity) -> Result<Arc<rustls::ServerConfig>, String> {
     let bad = |e: &dyn std::fmt::Display| format!("bus server TLS: {e}");
     let verifier = WebPkiClientVerifier::builder_with_provider(roots(root)?, provider())
         .allow_unauthenticated()
@@ -258,11 +241,6 @@ pub fn server(
         .map_err(|e| bad(&e))?;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
-    let mut quic = config.clone();
-    quic.alpn_protocols = vec![ALPN.to_vec()];
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(PerTransport {
-        quic: Arc::new(quic),
-        wss: Arc::new(config),
-    })
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(Arc::new(config))
 }

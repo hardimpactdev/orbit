@@ -35,7 +35,6 @@ fn ticket(id: &str, name: &str, write_once: bool) -> Verified {
         issued_at: now,
         expires_at: now + 60,
         peer_endpoints: Vec::new(),
-        relay_endpoints: Vec::new(),
     };
     Verified::check(&ticket.sign(&key), &key.verifying_key().to_bytes(), now).unwrap()
 }

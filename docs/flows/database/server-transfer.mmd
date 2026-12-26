@@ -1,7 +1,7 @@
 sequenceDiagram
   %% command: database:server:transfer
   %% kind: database_server.transfer
-  %% deviation: cold Docker volume export/import over the bulk lane (staged on the source, read by the destination with a signed ticket, directly or through a relay) moves PostgreSQL, MySQL, and Valkey servers in one path; no per-engine SQL dump
+  %% deviation: cold Docker volume export/import over the bulk lane (staged on the source, read by the destination with a signed ticket) moves PostgreSQL, MySQL, and Valkey servers in one path; no per-engine SQL dump
   %% deviation: whole-action orders over NATS JetStream (database_server.transfer_export, database_server.transfer_import, instance.connection_environment, database_server.transfer_retire, database_server.transfer_restore) with journaled receipts
   %% not built yet: hot replication transfer and whole database role relocation
   autonumber
@@ -40,11 +40,11 @@ sequenceDiagram
     %%> An archive the source reports as larger than 64 GiB gets no ticket (`database.server_transfer_too_large`).
     GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.0
     %%> What it does:
-    %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays
+    %%> - checks the ticket with the pinned Hub key, and admits the destination's addresses to the bulk port
     S-->>GW: Receipt
     GW->>D: bulk.fetch order<br/>orbit.agent.{dest}.orders · <op>.bulk.fetch.0
     %%> What it does:
-    %%> - reads the archive from the source over mutual TLS (LAN, then WireGuard, then a relay) with the ticket
+    %%> - reads the archive from the source over mutual TLS (LAN, then WireGuard) with the ticket
     %%> - syncs each 4 MiB block before its BLAKE3 checkpoint, and resumes there after a lost connection or an agent restart
     %%> - checks SHA-256 and byte length and holds the archive
     D-->>GW: Receipt

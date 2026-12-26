@@ -1,5 +1,4 @@
-//! The wire format of Orbit's message bus. `orbit-bus` serves it over QUIC and over binary WebSocket (WSS); the frames
-//! are the same on both.
+//! The wire format of Orbit's message bus, which `orbit-bus` serves over QUIC.
 //!
 //! A connection carries many two-way streams. A stream carries frames. A [`Frame`] is a head, one of the `serde` types
 //! here in postcard, followed by the payload's own bytes to the frame's end. The bus never looks into a payload.
@@ -8,9 +7,9 @@
 //!
 //! - The first stream is the control stream ([`control`]). The client says [`control::Hello`] and the bus answers
 //!   [`control::Welcome`]. Afterwards the client publishes on it, and the bus tells whether the Hub is connected.
-//! - Every other stream starts with one [`stream::Open`]: a subscription, a call, a log, a retained document, a presence
-//!   watch, a directory update or an inspection. Ending the stream ends what it opened: that is how a client
-//!   unsubscribes and how it cancels a call or a log.
+//! - Every other stream starts with one [`stream::Open`]: a subscription, a call, a log, a presence watch, a directory
+//!   update or an inspection. Ending the stream ends what it opened, except the work of a call, which only a
+//!   cancellation ends ([`stream::Open::Call`]).
 //! - The bus opens a stream to a client that serves a subject, for each call or log ([`stream::Incoming`]).
 //!
 //! What may be said is decided by the directory the Hub gives the bus ([`directory`]). A person's app proves itself with
@@ -29,20 +28,19 @@ pub mod subject;
 pub mod ticket;
 
 pub use directory::{Acl, Directory, Stamp};
-pub use endpoint::{Endpoint, Transport};
+pub use endpoint::Endpoint;
 pub use principal::Principal;
 
 /// The version both ends must speak. It is also in the TLS protocol name ([`ALPN`]).
 pub const VERSION: u16 = 1;
-/// The TLS application protocol of a QUIC connection.
+/// The TLS application protocol.
 pub const ALPN: &[u8] = b"orbit-bus/1";
-/// The path of the WebSocket.
-pub const WSS_PATH: &str = "/orbit-bus/1";
-/// The port the bus listens on: UDP for QUIC, TCP for WSS.
+/// The UDP port the bus listens on.
 pub const PORT: u16 = 4470;
 
-/// The most payload bytes in one frame.
-pub const MAX_PAYLOAD: usize = 1 << 20;
+/// The most payload bytes in one frame. A node's whole settings or state fit in one, and so does the largest lockfile the
+/// Hub reads from a node (8 MiB), also when JSON escapes it.
+pub const MAX_PAYLOAD: usize = 16 << 20;
 /// The most bytes in one frame, its head included.
 pub const MAX_FRAME: usize = MAX_PAYLOAD + 16 * 1024;
 
@@ -83,12 +81,22 @@ impl std::fmt::Display for FrameError {
 impl std::error::Error for FrameError {}
 
 /// One message on a stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Frame<H> {
     /// What the frame says.
     pub head: H,
     /// The sender's own bytes, as they are.
     pub payload: Bytes,
+}
+
+/// Shows how long the payload is, never what it says: it may hold passwords.
+impl<H: std::fmt::Debug> std::fmt::Debug for Frame<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("head", &self.head)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
 }
 
 impl<H> Frame<H> {
@@ -194,7 +202,7 @@ pub mod code {
     pub const TICKET_INVALID: &str = "bus.ticket_invalid";
     /// The ticket's time is over, or has not come.
     pub const TICKET_EXPIRED: &str = "bus.ticket_expired";
-    /// The Hub is away for too long to let another person's app in.
+    /// The Hub is away for too long to let another person's app in, or did not give the bus its directory yet.
     pub const HUB_OFFLINE: &str = "bus.hub_offline";
     /// The principal's rights do not cover the subject.
     pub const FORBIDDEN: &str = "bus.forbidden";
@@ -208,30 +216,33 @@ pub mod code {
     pub const SERVICE_LOST: &str = "bus.service_lost";
     /// The call took longer than the caller allowed.
     pub const TIMEOUT: &str = "bus.timeout";
+    /// The caller cancelled the call.
+    pub const CANCELLED: &str = "bus.cancelled";
     /// A newer connection of the same session took this one's place.
     pub const REPLACED: &str = "bus.replaced";
     /// The bus stops.
     pub const SHUTDOWN: &str = "bus.shutdown";
-    /// The directory is older than the one the bus holds.
+    /// The directory is older than the one the bus holds from the same Hub, or a newer connection of the Hub owns it.
     pub const DIRECTORY_STALE: &str = "bus.directory_stale";
     /// The directory has the version the bus holds and another content, or not the content its stamp names.
     pub const DIRECTORY_CONFLICT: &str = "bus.directory_conflict";
-    /// The bus could not do its own work, such as writing its directory.
+    /// The bus could not do its own work.
     pub const INTERNAL: &str = "bus.internal";
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::{Generation, Open};
+    use crate::stream::Open;
 
     #[test]
     fn a_frame_keeps_its_payload_byte_for_byte_and_shares_its_memory() {
-        let head = Open::PutRetained {
-            key: "state.mini".into(),
-            generation: Generation::new(3, 7),
+        let head = Open::Log {
+            subject: "node.mini.log".into(),
         };
         let sent = Frame::new(head, Bytes::from_static(b"\0opaque\xff"));
+        let shown = format!("{sent:?}");
+        assert!(shown.contains("node.mini.log") && !shown.contains("opaque"));
         let bytes = sent.encode().unwrap();
         let read = Frame::<Open>::decode(&bytes).unwrap();
         assert_eq!(read, sent);

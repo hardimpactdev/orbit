@@ -20,7 +20,7 @@ pub const HANDSHAKE: Duration = Duration::from_secs(10);
 /// The longest opening frame: a ticket and a few fields.
 const FRAME_MAX: usize = 16 * 1024;
 
-/// A connection's bytes, whether TCP, TLS or TLS inside a relayed TLS stream.
+/// A connection's bytes, whether TCP or TLS.
 pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 pub type BoxIo = Box<dyn Io>;
@@ -41,7 +41,7 @@ pub(crate) async fn within<T, E: std::fmt::Display>(
         .map_err(|e| Error::Transport(format!("{what}: {e}")))
 }
 
-/// A dead peer is noticed within a minute, and a NAT keeps the mapping of a connection parked at a relay.
+/// A dead peer is noticed within a minute.
 fn tune(stream: &TcpStream) {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))

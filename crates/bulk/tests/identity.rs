@@ -46,7 +46,7 @@ fn forged(fleet: &Fleet, principal: &Principal) -> (TlsConnector, TlsAcceptor) {
 #[tokio::test]
 async fn a_node_s_intermediate_ca_certifies_no_principal_on_either_side() {
     let fleet = Fleet::new();
-    for principal in [Principal::Hub, Principal::Relay, node("b")] {
+    for principal in [Principal::Hub, node("b")] {
         let (connector, acceptor) = forged(&fleet, &principal);
         let name = || principal.dns_name().try_into().unwrap();
 

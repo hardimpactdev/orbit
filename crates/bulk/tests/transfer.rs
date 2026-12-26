@@ -4,7 +4,7 @@ mod support;
 
 use orbit_bulk::code;
 use orbit_bulk::identity::Principal;
-use orbit_bulk::lane::{self, Path};
+use orbit_bulk::lane;
 use orbit_bulk::session::BLOCK;
 use orbit_bulk::staging::{Shelf, Stored};
 use orbit_bulk::ticket::{Mode, Verified};
@@ -31,7 +31,7 @@ async fn a_pull_resumes_at_its_checkpoint_when_the_connection_breaks() {
     )
     .await
     .unwrap();
-    assert_eq!(report.path, Path::Direct(broken));
+    assert_eq!(report.endpoint, broken);
     assert_eq!(report.offsets, [0, 2 * BLOCK as u64]);
     assert_eq!(std::fs::read(sink.path()).unwrap(), bytes);
     assert_eq!(target.get("export-01").unwrap(), Some(stored));
@@ -57,7 +57,7 @@ async fn a_dead_first_endpoint_falls_through_to_the_next() {
     )
     .await
     .unwrap();
-    assert_eq!(report.path, Path::Direct(good));
+    assert_eq!(report.endpoint, good);
 }
 
 #[tokio::test(flavor = "multi_thread")]

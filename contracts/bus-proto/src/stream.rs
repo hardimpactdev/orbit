@@ -1,29 +1,15 @@
 //! Every stream but the control stream.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Id, Principal, Refusal, directory::Stamp};
 
-/// Which writer of a retained document is newer. Each writer that takes over gets a higher one, so a write that an
-/// earlier writer sent late never replaces what the newer one wrote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Generation {
-    /// The directory's epoch the writer knows.
-    pub fleet_epoch: u64,
-    /// Grows within an epoch.
-    pub writer: u64,
-}
-
-impl Generation {
-    /// A generation.
-    #[must_use]
-    pub const fn new(fleet_epoch: u64, writer: u64) -> Self {
-        Self {
-            fleet_epoch,
-            writer,
-        }
-    }
-}
+/// The code a caller, and the bus for it, resets its half of a call's stream with to cancel the call.
+pub const CANCELLED: u32 = 1;
+/// The longest a call may take, such as a build.
+pub const LONGEST_CALL: Duration = Duration::from_hours(2);
 
 /// What a client serves on a subject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,8 +20,8 @@ pub enum ServiceKind {
     Log,
 }
 
-/// The first frame of a stream a client opens. The ones that last ([`Open::Subscribe`], [`Open::Serve`],
-/// [`Open::WatchRetained`] and [`Open::WatchPresence`]) are answered with [`Answer::Opened`] first.
+/// The first frame of a stream a client opens. The ones that last ([`Open::Subscribe`], [`Open::Serve`] and
+/// [`Open::WatchPresence`]) are answered with [`Answer::Opened`] first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Open {
     /// Every message from [`Answer::Opened`] on: [`Answer::Message`] and [`Answer::Missed`].
@@ -43,11 +29,13 @@ pub enum Open {
         /// A pattern of subjects.
         pattern: String,
     },
-    /// Calls whoever serves the subject, with the payload: [`Answer::Reply`] or [`Answer::Refused`].
+    /// Calls whoever serves the subject, with the payload: [`Answer::Reply`] or [`Answer::Refused`]. A caller that cancels
+    /// the call resets its half of the stream with [`CANCELLED`], and the call ends where it is served. One that leaves in
+    /// any other way gets no answer, and the work goes on.
     Call {
         /// The subject.
         subject: String,
-        /// How long the bus waits for the answer.
+        /// How long the bus waits for the answer, at most [`LONGEST_CALL`]. The call is cancelled then.
         timeout_ms: u32,
     },
     /// Opens a live log at whoever serves the subject: [`Answer::Chunk`]s until [`Answer::Done`] or
@@ -65,37 +53,12 @@ pub enum Open {
         /// What it serves there.
         kind: ServiceKind,
     },
-    /// Writes the payload as the document's last value: [`Answer::Done`] or [`Answer::Fenced`].
-    PutRetained {
-        /// The document's subject.
-        key: String,
-        /// The writer's.
-        generation: Generation,
-    },
-    /// Removes a document: [`Answer::Done`] or [`Answer::Fenced`].
-    DeleteRetained {
-        /// The document's subject.
-        key: String,
-        /// The writer's.
-        generation: Generation,
-    },
-    /// Reads a document: [`Answer::Document`] or [`Answer::Absent`].
-    GetRetained {
-        /// The document's subject.
-        key: String,
-    },
-    /// Reads every matching document, then [`Answer::Done`], then each new value. Between two reads only a document's
-    /// last value counts.
-    WatchRetained {
-        /// A pattern of subjects.
-        pattern: String,
-    },
     /// Every node that is online, then [`Answer::Done`], then each change: [`Answer::Presence`].
     WatchPresence,
     /// Continues the connection with the newer ticket in the payload: [`Answer::Done`].
     RefreshTicket,
     /// Hands over the directory's next version, an [`Update`](crate::directory::Update) in the payload. The Hub only:
-    /// [`Answer::Directory`] once it is on disk and everybody it revokes is cut off, or [`Answer::Resync`].
+    /// [`Answer::Directory`] once it counts and everybody it revokes is cut off, or [`Answer::Resync`].
     SyncDirectory {
         /// The stamp of the version that results.
         stamp: Stamp,
@@ -105,7 +68,8 @@ pub enum Open {
 }
 
 /// The first frame of a stream the bus opens to a client that serves the subject. The payload is the caller's. The
-/// client answers like the bus answers [`Open::Call`] or [`Open::Log`]. The stream's end means the caller left.
+/// client answers like the bus answers [`Open::Call`] or [`Open::Log`]. When the bus resets its half with [`CANCELLED`], the
+/// work ends. When its half ends in any other way the caller left: a log ends, and a call goes on without it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Incoming {
     /// The number the client gave its [`Open::Serve`].
@@ -143,23 +107,6 @@ pub enum Answer {
     Reply,
     /// The payload is the next part of a log.
     Chunk,
-    /// The payload is a document's last value.
-    Document {
-        /// Its subject.
-        key: String,
-        /// Its writer's.
-        generation: Generation,
-    },
-    /// The document does not exist, or no longer.
-    Absent {
-        /// Its subject.
-        key: String,
-    },
-    /// A newer writer owns the document. Nothing was written.
-    Fenced {
-        /// The newer writer's.
-        current: Generation,
-    },
     /// A node came, or was away for longer than the grace time.
     Presence {
         /// The node's id.

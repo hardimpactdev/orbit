@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use orbit_bus_client::client::{Event, Presence};
-use orbit_bus_proto::Principal;
 use orbit_bus_proto::control::HubPresence;
+use orbit_bus_proto::{Principal, code};
 
 use crate::fleet::*;
 
@@ -10,18 +10,15 @@ use crate::fleet::*;
 /// Hub is away.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_node_disconnects_when_the_hub_restarts() {
-    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
-    let bus = fleet.bus(dir.path(), limits()).await;
+    let fleet = Fleet::new();
+    let bus = fleet.bus(limits());
     let names = ["a", "b", "c", "d"].map(node);
     let mut hub = fleet.connect(&Principal::Hub, all(&bus)).await;
     sync(&hub, &fleet.directory(1, &names)).await;
-    // One node is on the fallback transport.
     let nodes = [
         fleet.connect(&names[0], all(&bus)).await,
         fleet.connect(&names[1], all(&bus)).await,
-        fleet
-            .connect(&names[2], over(&bus, orbit_bus_proto::Transport::Wss))
-            .await,
+        fleet.connect(&names[2], all(&bus)).await,
     ];
     let mut before = Vec::new();
     let mut signals = Vec::new();
@@ -35,14 +32,9 @@ async fn no_node_disconnects_when_the_hub_restarts() {
         for signal in &mut signals {
             let online = signal.wait_for(|hub| *hub != HubPresence::Offline);
             let online = *tokio::time::timeout(SOON, online).await.unwrap().unwrap();
-            let HubPresence::Online {
-                fleet_epoch,
-                hub_session_id,
-            } = online
-            else {
+            let HubPresence::Online { hub_session_id } = online else {
                 unreachable!()
             };
-            assert_eq!(fleet_epoch, 1);
             sessions.push(hub_session_id);
         }
         drop(hub);
@@ -81,9 +73,9 @@ async fn no_node_disconnects_when_the_hub_restarts() {
 /// A node that comes back within the grace time was never offline.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_is_offline_only_after_the_grace_time() {
-    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let fleet = Fleet::new();
     let limits = limits();
-    let bus = fleet.bus(dir.path(), limits).await;
+    let bus = fleet.bus(limits);
     let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
     sync(&hub, &fleet.directory(1, &[node("a")])).await;
     let mut presence = hub.watch_presence().await.unwrap();
@@ -119,8 +111,8 @@ async fn a_node_is_offline_only_after_the_grace_time() {
 /// A client whose bus restarts comes back on its own and goes on with what it had open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_goes_on_after_the_bus_restarts() {
-    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
-    let bus = fleet.bus(dir.path(), limits()).await;
+    let fleet = Fleet::new();
+    let bus = fleet.bus(limits());
     let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
     sync(&hub, &fleet.directory(1, &[node("a")])).await;
     let a = fleet.connect(&node("a"), all(&bus)).await;
@@ -130,29 +122,22 @@ async fn a_client_goes_on_after_the_bus_restarts() {
         .serve_calls("echo", async |request| Ok(request.payload))
         .await
         .unwrap();
-    let (quic, wss) = (bus.quic, bus.wss);
+    let address = bus.address;
     bus.stop().await;
 
-    let leaf = fleet.leaf(&Principal::Bus("one".into()));
-    let started = async {
-        loop {
-            let config = orbit_bus::Config {
-                certificate: leaf.certificate.clone(),
-                key: leaf.key.clone(),
-                root: fleet.root.clone(),
-                quic,
-                wss,
-                state_dir: dir.path().to_owned(),
-                relay: None,
-            };
-            // The old server's sockets may take a moment to go within this process.
-            match orbit_bus::Bus::start(config, limits()).await {
-                Ok(bus) => return bus,
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-    };
-    let _bus = tokio::time::timeout(SOON, started).await.unwrap();
+    // The bus kept nothing: nobody comes in before the Hub gave it a directory again.
+    let _bus = fleet.bus_again(address).await;
+    refused(&a, code::HUB_OFFLINE).await;
+    let returned = hub
+        .status()
+        .wait_for(|s| s.reconnect_count == 1)
+        .await
+        .is_ok();
+    assert!(returned);
+    connected(&hub).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.status().borrow().connected, None);
+    sync(&hub, &fleet.directory(1, &[node("a")])).await;
     let mut status = a.status();
     let back = status.wait_for(|status| status.reconnect_count == 1 && status.connected.is_some());
     let back = tokio::time::timeout(SOON, back).await.unwrap().unwrap();

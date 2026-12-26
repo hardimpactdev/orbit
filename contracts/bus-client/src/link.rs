@@ -1,21 +1,18 @@
-//! One connection with many two-way streams of frames, the same over QUIC and WSS.
+//! One QUIC connection with many two-way streams of frames.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use orbit_bus_proto::{ALPN, Endpoint, Frame, FrameError, MAX_FRAME, Refusal, Transport, WSS_PATH};
-use rustls::pki_types::ServerName;
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
+use orbit_bus_proto::stream::CANCELLED;
+use orbit_bus_proto::{ALPN, Endpoint, Frame, FrameError, MAX_FRAME, Refusal, code};
+use quinn::VarInt;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::StatusCode;
 
-use crate::{Error, tls, wss};
+use crate::Error;
 
 const PREFIX: usize = 4;
 
@@ -47,10 +44,8 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    /// The settings of a QUIC connection.
-    #[must_use]
-    pub fn quic(&self) -> Arc<quinn::TransportConfig> {
-        let size = |bytes: usize| quinn::VarInt::from_u32(u32::try_from(bytes).unwrap_or(u32::MAX));
+    fn quic(&self) -> Arc<quinn::TransportConfig> {
+        let size = |bytes: usize| VarInt::from_u32(u32::try_from(bytes).unwrap_or(u32::MAX));
         let mut config = quinn::TransportConfig::default();
         config
             .keep_alive_interval(Some(self.keep_alive))
@@ -65,66 +60,21 @@ impl Tuning {
     }
 }
 
-#[derive(Debug)]
-enum Kind {
-    Quic {
-        connection: quinn::Connection,
-        /// The socket of a connection this end dialed.
-        socket: Option<quinn::Endpoint>,
-    },
-    Wss(wss::Owned),
-}
-
 /// One connection. Its last copy closes it.
 #[derive(Debug, Clone)]
-pub struct Link(Arc<Kind>);
+pub struct Link {
+    connection: quinn::Connection,
+    /// The socket of a connection this end dialed.
+    socket: Option<quinn::Endpoint>,
+}
 
 impl Link {
-    /// The server's end of a QUIC connection.
+    /// The server's end of a connection.
     #[must_use]
-    pub fn accepted_quic(connection: quinn::Connection) -> Self {
-        let socket = None;
-        Self(Arc::new(Kind::Quic { connection, socket }))
-    }
-
-    /// The connection over a WebSocket whose handshake is done. `dialed` is true on the end that connected.
-    #[must_use]
-    fn wss<S>(socket: WebSocketStream<S>, dialed: bool, tuning: Tuning) -> Self
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let mux = wss::Mux::start(socket, dialed, tuning);
-        Self(Arc::new(Kind::Wss(wss::Owned(mux))))
-    }
-
-    /// The server's end of a WebSocket: answers the client's upgrade on `io`, whose TLS handshake is done.
-    ///
-    /// # Errors
-    /// [`Error::Lost`] when the client asks for something else.
-    pub async fn accept_wss<S>(io: S, tuning: Tuning) -> Result<Self, Error>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let path = |request: &Request, response: Response| {
-            if request.uri().path() == WSS_PATH {
-                return Ok(response);
-            }
-            let mut refused = ErrorResponse::new(None);
-            *refused.status_mut() = StatusCode::NOT_FOUND;
-            Err(refused)
-        };
-        let socket = tokio_tungstenite::accept_hdr_async_with_config(io, path, Some(wss::config()))
-            .await
-            .map_err(Error::lost)?;
-        Ok(Self::wss(socket, false, tuning))
-    }
-
-    /// How the ends are connected.
-    #[must_use]
-    pub fn transport(&self) -> Transport {
-        match &*self.0 {
-            Kind::Quic { .. } => Transport::Quic,
-            Kind::Wss(_) => Transport::Wss,
+    pub const fn accepted(connection: quinn::Connection) -> Self {
+        Self {
+            connection,
+            socket: None,
         }
     }
 
@@ -132,16 +82,10 @@ impl Link {
     /// tells whether an end refused to go on: here it is lost either way.
     ///
     /// # Errors
-    /// [`Error::Lost`], or [`code::QUOTA`] when too many are open.
+    /// [`Error::Lost`].
     pub async fn open(&self) -> Result<(Sender, Receiver), Error> {
-        match &*self.0 {
-            Kind::Quic { connection, .. } => connection
-                .open_bi()
-                .await
-                .map(|(send, recv)| quic_halves(send, recv))
-                .map_err(Error::lost),
-            Kind::Wss(mux) => mux.0.open().map(wss_halves),
-        }
+        let (send, recv) = self.connection.open_bi().await.map_err(Error::lost)?;
+        Ok(halves(send, recv))
     }
 
     /// The next stream the other end opened.
@@ -149,110 +93,57 @@ impl Link {
     /// # Errors
     /// [`Error::Lost`].
     pub async fn accept(&self) -> Result<(Sender, Receiver), Error> {
-        match &*self.0 {
-            Kind::Quic { connection, .. } => connection
-                .accept_bi()
-                .await
-                .map(|(send, recv)| quic_halves(send, recv))
-                .map_err(Error::lost),
-            Kind::Wss(mux) => mux.0.accept().await.map(wss_halves),
-        }
+        let (send, recv) = self.connection.accept_bi().await.map_err(Error::lost)?;
+        Ok(halves(send, recv))
     }
 
     /// Ends the connection now: what waits to be sent or read is void. The other end learns `reason`.
     pub fn close(&self, reason: &Refusal) {
-        match &*self.0 {
-            Kind::Quic { connection, .. } => {
-                connection.close(quinn::VarInt::from_u32(0), reason.to_string().as_bytes());
-            }
-            Kind::Wss(mux) => mux.0.close(reason),
-        }
+        self.connection
+            .close(VarInt::from_u32(0), reason.to_string().as_bytes());
     }
 
-    /// After [`Self::close`], waits until nothing that was queued can leave any more.
-    pub async fn cut(&self) {
-        match &*self.0 {
-            // Closing voided it.
-            Kind::Quic { .. } => {}
-            Kind::Wss(mux) => mux.0.cut().await,
-        }
-    }
-
-    /// After [`Self::close`], waits until the other end was told, or for a second. A program that ends at once would
-    /// leave it waiting for a sign of life.
+    /// After [`Self::close`] of a connection this end dialed, waits until the other end was told, or for a second. A
+    /// program that ends at once would leave it waiting for a sign of life.
     pub async fn flush(&self) {
-        let told = async {
-            match &*self.0 {
-                Kind::Quic { socket, .. } => {
-                    if let Some(socket) = socket {
-                        socket.wait_idle().await;
-                    }
-                }
-                Kind::Wss(mux) => mux.0.gone().await,
-            }
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
+        if let Some(socket) = &self.socket {
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.wait_idle()).await;
+        }
     }
 
     /// Waits for the connection's end and answers why it ended: [`Error::Refused`] when an end closed it with a reason,
     /// [`Error::Lost`] when the network did.
     pub async fn closed(&self) -> Error {
-        match &*self.0 {
-            Kind::Quic { connection, .. } => ended(&connection.closed().await),
-            Kind::Wss(mux) => {
-                mux.0.closed().await;
-                mux.0.reason()
+        match self.connection.closed().await {
+            quinn::ConnectionError::ApplicationClosed(close) if !close.reason.is_empty() => {
+                let Ok(refusal) = String::from_utf8_lossy(&close.reason).parse();
+                Error::Refused(refusal)
             }
+            other => Error::lost(other),
         }
     }
 }
 
-fn ended(error: &quinn::ConnectionError) -> Error {
-    match error {
-        quinn::ConnectionError::ApplicationClosed(close) if !close.reason.is_empty() => {
-            let Ok(refusal) = String::from_utf8_lossy(&close.reason).parse();
-            Error::Refused(refusal)
-        }
-        other => Error::lost(other),
-    }
-}
-
-fn quic_halves(send: quinn::SendStream, recv: quinn::RecvStream) -> (Sender, Receiver) {
-    let receiver = ReceiverKind::Quic {
+fn halves(stream: quinn::SendStream, recv: quinn::RecvStream) -> (Sender, Receiver) {
+    let sender = Sender {
+        stream,
+        ended: false,
+    };
+    let receiver = Receiver {
         stream: recv,
         buffer: BytesMut::new(),
     };
-    (Sender::new(SenderKind::Quic(send)), Receiver(receiver))
+    (sender, receiver)
 }
 
-fn wss_halves((send, recv): (wss::Sender, wss::Receiver)) -> (Sender, Receiver) {
-    (
-        Sender::new(SenderKind::Wss(send)),
-        Receiver(ReceiverKind::Wss(recv)),
-    )
-}
-
-#[derive(Debug)]
-enum SenderKind {
-    Quic(quinn::SendStream),
-    Wss(wss::Sender),
-}
-
-/// The sending half of a stream. Dropped before [`Sender::finish`], it tells the other end that the stream was given up.
+/// The sending half of a stream. Dropped before [`Sender::finish`], it tells the other end that this one left.
 #[derive(Debug)]
 pub struct Sender {
-    kind: SenderKind,
-    finished: bool,
+    stream: quinn::SendStream,
+    ended: bool,
 }
 
 impl Sender {
-    const fn new(kind: SenderKind) -> Self {
-        Self {
-            kind,
-            finished: false,
-        }
-    }
-
     /// Sends a frame, as soon as the other end has room for it. A send that is dropped halfway ends the stream's use:
     /// drop the sender too.
     ///
@@ -267,65 +158,59 @@ impl Sender {
     /// # Errors
     /// As [`Self::send`].
     pub async fn send_encoded(&mut self, frame: &Bytes) -> Result<(), Error> {
-        match &mut self.kind {
-            SenderKind::Quic(stream) => {
-                let length = u32::try_from(frame.len()).map_err(|_| FrameError::TooLarge)?;
-                let mut chunks = [Bytes::copy_from_slice(&length.to_be_bytes()), frame.clone()];
-                stream
-                    .write_all_chunks(&mut chunks)
-                    .await
-                    .map_err(Error::lost)
-            }
-            SenderKind::Wss(stream) => stream.send(frame).await,
-        }
+        let length = u32::try_from(frame.len()).map_err(|_| FrameError::TooLarge)?;
+        let mut chunks = [Bytes::copy_from_slice(&length.to_be_bytes()), frame.clone()];
+        self.stream
+            .write_all_chunks(&mut chunks)
+            .await
+            .map_err(Error::lost)
     }
 
     /// Ends the stream after everything that was sent.
     pub fn finish(mut self) {
-        self.finished = true;
-        match &mut self.kind {
-            SenderKind::Quic(stream) => {
-                let _ = stream.finish();
-            }
-            SenderKind::Wss(stream) => stream.end(true),
-        }
+        self.ended = true;
+        let _ = self.stream.finish();
+    }
+
+    /// Ends the stream now and tells the other end that its work is not wanted any more.
+    pub fn cancel(&mut self) {
+        self.ended = true;
+        let _ = self.stream.reset(VarInt::from_u32(CANCELLED));
     }
 }
 
 impl Drop for Sender {
     fn drop(&mut self) {
         // A reset would also take back what a finished stream did not deliver yet.
-        if self.finished {
-            return;
-        }
-        match &mut self.kind {
-            SenderKind::Quic(stream) => {
-                let _ = stream.reset(quinn::VarInt::from_u32(0));
-            }
-            SenderKind::Wss(stream) => stream.end(false),
+        if !self.ended {
+            let _ = self.stream.reset(VarInt::from_u32(0));
         }
     }
 }
 
-#[derive(Debug)]
-enum ReceiverKind {
-    Quic {
-        stream: quinn::RecvStream,
-        /// The start of the next frame. It is here so that a [`Receiver::recv`] that is dropped loses nothing.
-        buffer: BytesMut,
-    },
-    Wss(wss::Receiver),
+/// How the other end ended its half of a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// It cancelled what the stream is for.
+    Cancelled,
+    /// It finished or gave up its half, or the connection is lost.
+    Gone,
 }
 
 /// The receiving half of a stream. Dropped, it tells the other end to stop.
 #[derive(Debug)]
-pub struct Receiver(ReceiverKind);
+pub struct Receiver {
+    stream: quinn::RecvStream,
+    /// The start of the next frame. It is here so that a [`Receiver::recv`] that is dropped loses nothing.
+    buffer: BytesMut,
+}
 
 impl Receiver {
     /// The next frame; none at the stream's clean end. Dropping the future loses nothing.
     ///
     /// # Errors
-    /// [`Error::Lost`] when the stream was given up or the connection is over, or [`Error::Frame`].
+    /// [`Error::Lost`] when the stream was given up or the connection is over, [`code::CANCELLED`] when the other end
+    /// cancelled it, or [`Error::Frame`].
     pub async fn recv<H: DeserializeOwned>(&mut self) -> Result<Option<Frame<H>>, Error> {
         match self.recv_encoded().await? {
             Some(frame) => Ok(Some(Frame::decode(&frame)?)),
@@ -338,35 +223,68 @@ impl Receiver {
     /// # Errors
     /// As [`Self::recv`].
     pub async fn recv_encoded(&mut self) -> Result<Option<Bytes>, Error> {
-        let (stream, buffer) = match &mut self.0 {
-            ReceiverKind::Quic { stream, buffer } => (stream, buffer),
-            ReceiverKind::Wss(stream) => return stream.recv().await,
+        let Some(length) = self.next_length().await? else {
+            return Ok(None);
         };
-        loop {
-            if let Some(length) = buffer.first_chunk::<PREFIX>() {
-                let length = usize::try_from(u32::from_be_bytes(*length))
-                    .map_err(|_| FrameError::TooLarge)?;
-                if length > MAX_FRAME {
-                    return Err(FrameError::TooLarge.into());
+        if !self.fill(PREFIX + length).await? {
+            return Err(Error::lost("the stream ended inside a frame"));
+        }
+        let mut frame = self.buffer.split_to(PREFIX + length);
+        Ok(Some(frame.split_off(PREFIX).freeze()))
+    }
+
+    /// How long the next frame is, before any more of it is read; none at the stream's clean end. The caller can make
+    /// room for it, or not take it.
+    ///
+    /// # Errors
+    /// As [`Self::recv`].
+    pub async fn next_length(&mut self) -> Result<Option<usize>, Error> {
+        if !self.fill(PREFIX).await? {
+            return if self.buffer.is_empty() {
+                Ok(None)
+            } else {
+                Err(Error::lost("the stream ended inside a frame"))
+            };
+        }
+        let prefix = self.buffer.first_chunk::<PREFIX>();
+        let length = prefix.map_or(0, |prefix| u32::from_be_bytes(*prefix));
+        let length = usize::try_from(length).map_err(|_| FrameError::TooLarge)?;
+        if length > MAX_FRAME {
+            return Err(FrameError::TooLarge.into());
+        }
+        Ok(Some(length))
+    }
+
+    /// Reads until the buffer holds `length` bytes, and never more. False when the stream ended before.
+    async fn fill(&mut self, length: usize) -> Result<bool, Error> {
+        while let Some(missing) = length.checked_sub(self.buffer.len()).filter(|n| *n > 0) {
+            match self.stream.read_chunk(missing, true).await {
+                Ok(Some(chunk)) => self.buffer.extend_from_slice(&chunk.bytes),
+                Ok(None) => return Ok(false),
+                Err(error) if cancelled(&error) => {
+                    let why = Refusal::new(code::CANCELLED, "the other end cancelled it");
+                    return Err(why.into());
                 }
-                if buffer.len() >= PREFIX + length {
-                    let mut frame = buffer.split_to(PREFIX + length);
-                    return Ok(Some(frame.split_off(PREFIX).freeze()));
-                }
-            }
-            match stream.read_chunk(MAX_FRAME, true).await {
-                Ok(Some(chunk)) => buffer.extend_from_slice(&chunk.bytes),
-                Ok(None) if buffer.is_empty() => return Ok(None),
-                Ok(None) => return Err(Error::lost("the stream ended inside a frame")),
                 Err(error) => return Err(Error::lost(error)),
             }
         }
+        Ok(true)
     }
 
-    /// Waits until the other end leaves the stream: it ended, or gave up, its own half. Frames it still sends are void.
-    pub async fn left(&mut self) {
-        while let Ok(Some(_)) = self.recv_encoded().await {}
+    /// Waits until the other end ends its half of the stream, and answers how. What it still sends is void.
+    pub async fn left(&mut self) -> Left {
+        loop {
+            match self.stream.read_chunk(PREFIX * 1024, true).await {
+                Ok(Some(_)) => {}
+                Err(error) if cancelled(&error) => return Left::Cancelled,
+                Ok(None) | Err(_) => return Left::Gone,
+            }
+        }
     }
+}
+
+fn cancelled(error: &quinn::ReadError) -> bool {
+    matches!(error, quinn::ReadError::Reset(code) if *code == VarInt::from_u32(CANCELLED))
 }
 
 /// Connects to `endpoint`. The TLS handshake proves the server; who the client is comes after.
@@ -375,39 +293,44 @@ impl Receiver {
 /// [`Error::Lost`] says what failed.
 pub async fn dial(
     endpoint: &Endpoint,
-    tls: &tls::PerTransport<rustls::ClientConfig>,
+    tls: &Arc<rustls::ClientConfig>,
     tuning: Tuning,
 ) -> Result<Link, Error> {
     let connect = async {
-        let mut last = Error::lost("the name has no address");
         let addresses = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
             .await
             .map_err(Error::lost)?;
-        for address in addresses {
-            let dialed = match endpoint.transport {
-                Transport::Quic => dial_quic(address, endpoint, tls, tuning).await,
-                Transport::Wss => dial_wss(address, endpoint, tls, tuning).await,
-            };
-            match dialed {
-                Ok(link) => return Ok(link),
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
+        // All at once: nothing tells soon that nobody answers at one of them.
+        first(addresses.map(|address| dial_address(address, endpoint, tls, tuning))).await
     };
     connect
         .await
         .map_err(|error| Error::lost(format_args!("{endpoint}: {error}")))
 }
 
-async fn dial_quic(
+/// The first of `attempts` that connects, or why the last one did not.
+pub(crate) async fn first(
+    attempts: impl Iterator<Item = impl Future<Output = Result<Link, Error>>>,
+) -> Result<Link, Error> {
+    let mut attempts: FuturesUnordered<_> = attempts.collect();
+    let mut failed = Error::lost("there is no address to connect to");
+    while let Some(attempt) = attempts.next().await {
+        match attempt {
+            Ok(link) => return Ok(link),
+            Err(error) => failed = error,
+        }
+    }
+    Err(failed)
+}
+
+async fn dial_address(
     address: SocketAddr,
     endpoint: &Endpoint,
-    tls: &tls::PerTransport<rustls::ClientConfig>,
+    tls: &Arc<rustls::ClientConfig>,
     tuning: Tuning,
 ) -> Result<Link, Error> {
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::clone(&tls.quic))
-        .map_err(Error::lost)?;
+    let crypto =
+        quinn::crypto::rustls::QuicClientConfig::try_from(Arc::clone(tls)).map_err(Error::lost)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(tuning.quic());
     let local: SocketAddr = if address.is_ipv4() {
@@ -421,43 +344,22 @@ async fn dial_quic(
         .map_err(Error::lost)?
         .await
         .map_err(Error::lost)?;
-    let socket = Some(socket);
-    Ok(Link(Arc::new(Kind::Quic { connection, socket })))
+    Ok(Link {
+        connection,
+        socket: Some(socket),
+    })
 }
 
-async fn dial_wss(
-    address: SocketAddr,
-    endpoint: &Endpoint,
-    tls: &tls::PerTransport<rustls::ClientConfig>,
-    tuning: Tuning,
-) -> Result<Link, Error> {
-    let name = ServerName::try_from(endpoint.host.clone()).map_err(Error::lost)?;
-    let tcp = TcpStream::connect(address).await.map_err(Error::lost)?;
-    tcp.set_nodelay(true).map_err(Error::lost)?;
-    let io = TlsConnector::from(Arc::clone(&tls.wss))
-        .connect(name, tcp)
-        .await
-        .map_err(Error::lost)?;
-    let (socket, _) = tokio_tungstenite::client_async_with_config(
-        format!("{endpoint}{WSS_PATH}"),
-        io,
-        Some(wss::config()),
-    )
-    .await
-    .map_err(Error::lost)?;
-    Ok(Link::wss(socket, true, tuning))
-}
-
-/// The settings a bus server accepts QUIC connections with.
+/// The settings a bus server accepts connections with.
 ///
 /// # Errors
 /// The TLS settings do not fit QUIC.
-pub fn quic_server(
-    tls: &tls::PerTransport<rustls::ServerConfig>,
+pub fn server(
+    tls: &Arc<rustls::ServerConfig>,
     tuning: Tuning,
 ) -> Result<quinn::ServerConfig, String> {
-    debug_assert_eq!(tls.quic.alpn_protocols, [ALPN.to_vec()]);
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::clone(&tls.quic))
+    debug_assert_eq!(tls.alpn_protocols, [ALPN.to_vec()]);
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::clone(tls))
         .map_err(|e| format!("bus server TLS: {e}"))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(tuning.quic());

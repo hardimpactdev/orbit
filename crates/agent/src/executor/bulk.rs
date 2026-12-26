@@ -1,5 +1,6 @@
 //! `bulk.offer`, `bulk.fetch` and `bulk.release`: this node serves an artifact it staged to the one node the Hub's ticket
-//! names, or reads one as that node and holds it for the order that uses it. While an artifact is offered, the firewall admits that node's addresses to the bulk port, and the agent waits at the ticket's relays.
+//! names, or reads one as that node and holds it for the order that uses it. While an artifact is offered, the firewall
+//! admits that node's addresses to the bulk port.
 //! The offer is stored beside the artifact, so a restarted agent goes on with it.
 
 use std::net::Ipv4Addr;
@@ -142,7 +143,7 @@ pub fn release(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     Ok(json!({"artifact": release.artifact}))
 }
 
-/// Opens the bulk port. The agent works without it: a taken port leaves its peers the relay.
+/// Opens the bulk port. The agent works without it, and no peer reads from it then.
 pub fn bind(settings: &Settings) -> Option<std::net::TcpListener> {
     let port: NonZeroU16 = firewall::bulk_port(settings);
     let bound = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port.get()))
@@ -150,7 +151,7 @@ pub fn bind(settings: &Settings) -> Option<std::net::TcpListener> {
     match bound {
         Ok(listener) => Some(listener),
         Err(error) => {
-            tracing::error!(%port, %error, "cannot open the bulk port; peers can reach this node only through a relay");
+            tracing::error!(%port, %error, "cannot open the bulk port; no peer can read from this node");
             None
         }
     }

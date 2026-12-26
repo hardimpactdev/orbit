@@ -3,16 +3,17 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use orbit_bus_client::link::{Link, Receiver, Sender};
+use orbit_bus_client::link::{Left, Link, Receiver, Sender};
 use orbit_bus_client::{Error, new_id, tls};
 use orbit_bus_proto::control::{Auth, FromBus, FromClient, Hello, HubPresence, Welcome};
 use orbit_bus_proto::directory::{CertificateDigest, PRESENCE, from_bytes, to_bytes};
 use orbit_bus_proto::stream::{Answer, Incoming, Open, ServiceKind};
 use orbit_bus_proto::ticket::Claims;
-use orbit_bus_proto::{Frame, Principal, Refusal, VERSION, code};
+use orbit_bus_proto::{Frame, FrameError, Principal, Refusal, VERSION, code};
 use rustls_pki_types::CertificateDer;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, watch};
@@ -20,16 +21,22 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
-use crate::broker::{Broker, Right, Session, TicketTerm};
+use crate::broker::{Broker, Right, Session, TicketTerm, no_directory};
 use crate::quota::{Held, Kind};
 
 /// How long a client may take to say hello, and to open a stream it announced.
 const HELLO: Duration = Duration::from_secs(10);
+/// The longest hello, a ticket included. The bus reads no more from a client it does not know.
+const HELLO_BYTES: usize = 4096;
 /// Refused publications a client is told about before the next ones go unsaid.
 const NOTICES: usize = 16;
 
+/// The Unix time in seconds.
 fn now() -> i64 {
-    orbit_bulk::now()
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| {
+        i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+    })
 }
 
 fn protocol(error: impl std::fmt::Display) -> Refusal {
@@ -40,21 +47,15 @@ fn protocol(error: impl std::fmt::Display) -> Refusal {
 fn check_ticket(broker: &Broker, ticket: &[u8]) -> Result<(Principal, TicketTerm), Refusal> {
     let invalid = |why: &str| Refusal::new(code::TICKET_INVALID, why);
     let held = broker.directory();
-    let directory = &held
-        .ok_or_else(|| invalid("the bus has no directory"))?
-        .content;
+    let directory = &held.ok_or_else(no_directory)?.content;
     let (claims, signer) = Claims::verify(ticket, &directory.hub_keys, now())?;
     let user = Principal::ConnUser(claims.user);
     if !user.is_valid() {
         return Err(invalid("the user has no id"));
     }
-    if claims.fleet_epoch != directory.fleet_epoch {
-        return Err(invalid("the ticket is of another epoch"));
-    }
     let term = TicketTerm {
         expires_at: claims.expires_at,
         signer,
-        fleet_epoch: claims.fleet_epoch,
     };
     Ok((user, term))
 }
@@ -89,6 +90,9 @@ pub(crate) async fn serve(
         };
         let hello = async {
             let (sender, mut receiver) = link.accept().await?;
+            if receiver.next_length().await? > Some(HELLO_BYTES) {
+                return Err(FrameError::TooLarge.into());
+            }
             let hello = receiver.recv::<Hello>().await?;
             Ok::<_, Error>((sender, receiver, hello))
         };
@@ -110,7 +114,7 @@ pub(crate) async fn serve(
         }
     };
     let (session, hub, notices, running) = admitted;
-    tracing::info!(principal = %session.principal, connection = %session.id, transport = ?link.transport(), %remote, "a client connected");
+    tracing::info!(principal = %session.principal, connection = %session.id, %remote, "a client connected");
     let hub_changes = broker.hub.subscribe();
     let welcome = FromBus::Welcome(Welcome {
         bus_id: broker.bus_id.clone(),
@@ -194,6 +198,7 @@ fn admit(
         usage,
         notices,
         closed: CancellationToken::new(),
+        revoked: AtomicBool::new(false),
         tasks: TaskTracker::new(),
         _connection: connection,
     });
@@ -299,11 +304,12 @@ impl Request {
     async fn answer(self, mut sender: Sender, mut receiver: Receiver) {
         let work = async {
             let _stream = self.session.usage.take(Kind::Streams, 1)?;
-            let first = timeout(HELLO, receiver.recv::<Open>())
-                .await
-                .map_err(|_| Ended::Lost)??
-                .ok_or(Ended::Lost)?;
-            self.open(first, &mut sender, &mut receiver).await
+            let length = timeout(HELLO, receiver.next_length()).await;
+            let length = length.map_err(|_| Ended::Lost)??.ok_or(Ended::Lost)?;
+            // Before the bus reads the request, and until it was handed on.
+            let room = self.session.usage.take(Kind::RequestBytes, length)?;
+            let first = receiver.recv::<Open>().await?.ok_or(Ended::Lost)?;
+            self.open(first, room, &mut sender, &mut receiver).await
         };
         match work.await {
             Ok(()) => sender.finish(),
@@ -324,6 +330,7 @@ impl Request {
     async fn open(
         &self,
         frame: Frame<Open>,
+        room: Held,
         sender: &mut Sender,
         receiver: &mut Receiver,
     ) -> Result<(), Ended> {
@@ -338,17 +345,10 @@ impl Request {
                     })
                     .await;
             }
-            Open::WatchRetained { pattern } => {
-                return self
-                    .lasting(Right::Subscribe, &pattern, receiver, async {
-                        self.watch(Some(pattern.clone()), sender).await
-                    })
-                    .await;
-            }
             Open::WatchPresence => {
                 return self
                     .lasting(Right::Subscribe, PRESENCE, receiver, async {
-                        self.watch(None, sender).await
+                        self.watch(sender).await
                     })
                     .await;
             }
@@ -373,19 +373,14 @@ impl Request {
                 let limit =
                     Duration::from_millis(timeout_ms.into()).min(broker.limits.longest_call);
                 return self
-                    .forward(subject, payload, Some(limit), sender, receiver)
+                    .forward(subject, payload, room, Some(limit), sender, receiver)
                     .await;
             }
             Open::Log { subject } => {
-                return self.forward(subject, payload, None, sender, receiver).await;
+                return self
+                    .forward(subject, payload, room, None, sender, receiver)
+                    .await;
             }
-            Open::PutRetained { key, generation } => {
-                fenced(broker.write_document(session, &key, generation, Some(payload))?)
-            }
-            Open::DeleteRetained { key, generation } => {
-                fenced(broker.write_document(session, &key, generation, None)?)
-            }
-            Open::GetRetained { key } => broker.read_document(&session.principal, &key)?,
             Open::RefreshTicket => {
                 let (user, term) = check_ticket(broker, &payload)?;
                 if user != session.principal {
@@ -400,9 +395,9 @@ impl Request {
                     return Err(only_the_hub().into());
                 }
                 let update = from_bytes(&payload).map_err(protocol)?;
-                let broker = Arc::clone(broker);
-                // It goes on when the Hub's connection ends halfway: memory and disk stay the same.
-                let synced = tokio::spawn(async move { broker.sync(stamp, update).await });
+                let (broker, hub) = (Arc::clone(broker), Arc::clone(session));
+                // What it revokes ends, also when the Hub's connection does halfway.
+                let synced = tokio::spawn(async move { broker.sync(&hub, stamp, update).await });
                 let internal = |error| Refusal::new(code::INTERNAL, error);
                 synced.await.map_err(internal)??.into()
             }
@@ -430,7 +425,7 @@ impl Request {
         tokio::select! {
             biased;
             () = grant.end.cancelled() => Err(Ended::Lost),
-            () = receiver.left() => Err(Ended::Lost),
+            _ = receiver.left() => Err(Ended::Lost),
             worked = work => Ok(worked?),
         }
     }
@@ -455,20 +450,14 @@ impl Request {
         }
     }
 
-    async fn watch(&self, pattern: Option<String>, sender: &mut Sender) -> Result<(), Error> {
-        let documents = pattern.is_some();
-        let (id, watch) = self.broker.watch(pattern);
+    async fn watch(&self, sender: &mut Sender) -> Result<(), Error> {
+        let (id, watch) = self.broker.watch();
         let _registered = OnDrop(|| self.broker.unwatch(id));
         sender.send(Frame::from(Answer::Opened)).await?;
         let mut existing = true;
         loop {
             for name in watch.take() {
-                let value = if documents {
-                    self.broker.document(&name)
-                } else {
-                    self.broker.node(&name)
-                };
-                sender.send(value).await?;
+                sender.send(self.broker.node(&name)).await?;
             }
             if std::mem::take(&mut existing) {
                 sender.send(Frame::from(Answer::Done)).await?;
@@ -483,6 +472,7 @@ impl Request {
         &self,
         subject: String,
         payload: Bytes,
+        room: Held,
         limit: Option<Duration>,
         sender: &mut Sender,
         receiver: &mut Receiver,
@@ -503,64 +493,114 @@ impl Request {
             }
         };
         let mut deadline = std::pin::pin!(deadline);
-        let lost = || Refusal::new(code::SERVICE_LOST, "whoever served the subject went away");
 
         let waiting = theirs.usage.wait(from, payload.len())?;
-        let opened = async {
-            let (mut to, back) = theirs.link.open().await?;
-            let incoming = Incoming {
-                service: serving.service.number,
-                subject,
-                from: from.clone(),
-                kind,
-            };
-            to.send(Frame::new(incoming, payload)).await?;
-            Ok::<_, Error>((to, back))
+        let mut toward = Toward {
+            sender: None,
+            caller: &self.session,
+            right: &grant.end,
         };
-        // `_to` stays: dropped, it tells the client that serves that the caller left.
-        let (_to, mut back) = unless(&grant.end, receiver, async {
+        let mut back = unless(&grant.end, receiver, async {
+            let opened = async {
+                let (to, back) = theirs.link.open().await?;
+                let incoming = Incoming {
+                    service: serving.service.number,
+                    subject,
+                    from: from.clone(),
+                    kind,
+                };
+                let to = toward.sender.insert(to);
+                to.send(Frame::new(incoming, payload)).await?;
+                Ok::<_, Error>(back)
+            };
             tokio::select! {
                 () = gone.cancelled() => Err(lost()),
                 () = &mut deadline => Err(late()),
                 opened = opened => opened.map_err(|_| lost()),
             }
         })
-        .await??;
-        drop(waiting);
-        loop {
-            let frame = unless(&grant.end, receiver, async {
-                tokio::select! {
-                    () = gone.cancelled() => Err(lost()),
-                    () = &mut deadline => Err(late()),
-                    frame = back.recv_encoded() => frame.ok().flatten().ok_or_else(lost),
+        .await
+        .and_then(|opened| Ok(opened?))
+        .inspect_err(|ended| toward.ended(ended))?;
+        drop((waiting, room));
+        let relayed = async {
+            loop {
+                // The caller's room is taken before the answer is read, so nobody makes the bus hold more than that.
+                let next = async {
+                    let length = back.next_length().await.ok().flatten().ok_or_else(lost)?;
+                    let waiting = self.session.usage.wait(&theirs.principal, length)?;
+                    let frame = back.recv_encoded().await.ok().flatten();
+                    Ok::<_, Refusal>((frame.ok_or_else(lost)?, waiting))
+                };
+                let (frame, _waiting) = unless(&grant.end, receiver, async {
+                    tokio::select! {
+                        () = gone.cancelled() => Err(lost()),
+                        () = &mut deadline => Err(late()),
+                        next = next => next,
+                    }
+                })
+                .await??;
+                let head = Frame::<Answer>::decode(&frame).map_err(protocol)?.head;
+                let more = match (&head, kind) {
+                    (Answer::Chunk, ServiceKind::Log) => true,
+                    (Answer::Done, ServiceKind::Log)
+                    | (Answer::Reply, ServiceKind::Call)
+                    | (Answer::Refused(_), _) => false,
+                    _ => {
+                        let broken = "whoever serves the subject broke the protocol";
+                        return Err(Ended::from(protocol(broken)));
+                    }
+                };
+                unless(&grant.end, receiver, async {
+                    tokio::select! {
+                        // What a revoked client said does not go on.
+                        () = gone.cancelled() => Err(Ended::Lost),
+                        sent = sender.send_encoded(&frame) => Ok(sent?),
+                    }
+                })
+                .await??;
+                if !more {
+                    return Ok(());
                 }
-            })
-            .await??;
-            let head = Frame::<Answer>::decode(&frame).map_err(protocol)?.head;
-            let more = match (&head, kind) {
-                (Answer::Chunk, ServiceKind::Log) => true,
-                (Answer::Done, ServiceKind::Log)
-                | (Answer::Reply, ServiceKind::Call)
-                | (Answer::Refused(_), _) => false,
-                _ => return Err(protocol("whoever serves the subject broke the protocol").into()),
-            };
-            let _waiting = self.session.usage.wait(&theirs.principal, frame.len())?;
-            unless(&grant.end, receiver, async {
-                tokio::select! {
-                    // What a revoked client said does not go on.
-                    () = gone.cancelled() => Err(Ended::Lost),
-                    sent = sender.send_encoded(&frame) => Ok(sent?),
-                }
-            })
-            .await??;
-            if !more {
-                return Ok(());
             }
+        };
+        relayed.await.inspect_err(|ended| toward.ended(ended))
+    }
+}
+
+/// The caller's half of a call or a log, toward whoever serves it. Dropped, it tells them that the caller left, or that
+/// the call is cancelled when the caller may not ask any more.
+struct Toward<'a> {
+    sender: Option<Sender>,
+    caller: &'a Session,
+    right: &'a CancellationToken,
+}
+
+impl Toward<'_> {
+    /// A refusal ends the work: its time is over, or the caller cancelled it. A caller that only left does not.
+    fn ended(&mut self, ended: &Ended) {
+        if matches!(ended, Ended::Refused(_)) {
+            self.cancel();
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(mut sender) = self.sender.take() {
+            sender.cancel();
         }
     }
 }
 
-/// Runs `work` unless the caller leaves or loses its right.
+impl Drop for Toward<'_> {
+    fn drop(&mut self) {
+        let left = self.caller.closed.is_cancelled();
+        if self.caller.revoked.load(Ordering::Acquire) || (self.right.is_cancelled() && !left) {
+            self.cancel();
+        }
+    }
+}
+
+/// Runs `work` unless the caller leaves, cancels or loses its right.
 async fn unless<T>(
     end: &CancellationToken,
     caller: &mut Receiver,
@@ -569,7 +609,10 @@ async fn unless<T>(
     tokio::select! {
         biased;
         () = end.cancelled() => Err(Ended::Lost),
-        () = caller.left() => Err(Ended::Lost),
+        left = caller.left() => Err(match left {
+            Left::Cancelled => Refusal::new(code::CANCELLED, "the caller cancelled it").into(),
+            Left::Gone => Ended::Lost,
+        }),
         done = work => Ok(done),
     }
 }
@@ -578,14 +621,12 @@ fn only_the_hub() -> Refusal {
     Refusal::new(code::FORBIDDEN, "only the Hub may do this")
 }
 
-fn late() -> Refusal {
-    Refusal::new(code::TIMEOUT, "the call took too long")
+fn lost() -> Refusal {
+    Refusal::new(code::SERVICE_LOST, "whoever served the subject went away")
 }
 
-fn fenced(written: Result<(), orbit_bus_proto::stream::Generation>) -> Frame<Answer> {
-    written
-        .map_or_else(|current| Answer::Fenced { current }, |()| Answer::Done)
-        .into()
+fn late() -> Refusal {
+    Refusal::new(code::TIMEOUT, "the call took too long")
 }
 
 /// Undoes a registration, also when the stream's work is dropped halfway.
@@ -602,16 +643,12 @@ mod tests {
     use orbit_bus_proto::directory::{Acl, Directory, Update};
 
     use super::*;
-    use crate::Limits;
-    use crate::broker::tests::link;
-    use crate::directory::Store;
+    use crate::broker::tests::{broker, link};
 
     /// A revocation that comes right after a client was let in waits for the connection, which nothing serves yet.
     #[tokio::test]
     async fn a_revocation_never_overlooks_a_connection_that_just_came_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
-        let broker = Broker::new("one".into(), Limits::default(), store, None).unwrap();
+        let (broker, hub) = broker().await;
         let node = Principal::Node("a".into());
         let mut directory = Directory {
             version: 1,
@@ -619,7 +656,7 @@ mod tests {
             ..Directory::default()
         };
         let update = Update::Snapshot(directory.clone());
-        broker.sync(directory.stamp(), update).await.unwrap();
+        broker.sync(&hub, directory.stamp(), update).await.unwrap();
         let hello = Hello {
             version: VERSION,
             session_id: new_id().unwrap(),
@@ -643,7 +680,7 @@ mod tests {
         let syncing = Arc::clone(&broker);
         let mut synced = tokio::spawn(async move {
             let update = Update::Snapshot(directory);
-            syncing.sync(stamp, update).await
+            syncing.sync(&hub, stamp, update).await
         });
         let early = timeout(Duration::from_millis(100), &mut synced).await;
         assert!(early.is_err(), "it did not wait for the connection");

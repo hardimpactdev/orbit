@@ -9,14 +9,12 @@ use crate::fleet::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_lets_its_user_in_until_it_ends() {
-    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
-    let bus = fleet.bus(dir.path(), limits()).await;
+    let fleet = Fleet::new();
+    let bus = fleet.bus(limits());
     let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
     let mut directory = fleet.directory(1, &[user("7"), user("8"), node("a")]);
     sync(&hub, &directory).await;
-    let with = |ticket: Vec<u8>, transport| {
-        fleet.client(Credentials::Ticket(ticket), over(&bus, transport))
-    };
+    let with = |ticket: Vec<u8>| fleet.client(Credentials::Ticket(ticket), all(&bus));
     let good = fleet.ticket("7", 600);
     let mut tampered = good.clone();
     *tampered.last_mut().unwrap() ^= 1;
@@ -25,27 +23,20 @@ async fn a_ticket_lets_its_user_in_until_it_ends() {
     let transfer = [&b"orbit-transfer-ticket:v1\0"[..], claims].concat();
     let transfer = [&fleet.hub_key.sign(&transfer).to_bytes(), claims].concat();
     let stranger = SigningKey::from_bytes(&[9; 32]);
-    for transport in BOTH {
-        let app = with(good.clone(), transport);
-        let status = connected(&app).await;
-        assert_eq!((status.principal, status.transport), (user("7"), transport));
-        for (ticket, expected) in [
-            (fleet.ticket("7", -1), code::TICKET_EXPIRED),
-            (tampered.clone(), code::TICKET_INVALID),
-            (transfer.clone(), code::TICKET_INVALID),
-            (ticket_by(&stranger, "7", 1, 600), code::TICKET_INVALID),
-            (ticket_by(&fleet.hub_key, "7", 0, 600), code::TICKET_INVALID),
-            (ticket_by(&fleet.hub_key, "7", 2, 600), code::TICKET_INVALID),
-            (fleet.ticket("9", 600), code::UNKNOWN_PRINCIPAL),
-        ] {
-            refused(&with(ticket, transport), expected).await;
-        }
+    let app = with(good);
+    assert_eq!(connected(&app).await.principal, user("7"));
+    for (ticket, expected) in [
+        (fleet.ticket("7", -1), code::TICKET_EXPIRED),
+        (tampered, code::TICKET_INVALID),
+        (transfer, code::TICKET_INVALID),
+        (ticket_by(&stranger, "7", 600), code::TICKET_INVALID),
+        (fleet.ticket("9", 600), code::UNKNOWN_PRINCIPAL),
+    ] {
+        refused(&with(ticket), expected).await;
     }
 
     // A newer ticket keeps the same connection past the first one's end; without one the connection ends.
-    let quick: Vec<Client> = (0..2)
-        .map(|_| with(fleet.ticket("7", 3), BOTH[0]))
-        .collect();
+    let quick: Vec<Client> = (0..2).map(|_| with(fleet.ticket("7", 3))).collect();
     let before = connected(&quick[0]).await;
     connected(&quick[1]).await;
     let other = quick[0].refresh_ticket(fleet.ticket("8", 600)).await;
@@ -73,49 +64,15 @@ async fn a_ticket_lets_its_user_in_until_it_ends() {
     assert_eq!(report.connections.len(), 1);
 }
 
-/// A Hub that was restored from a backup may have forgotten whom it revoked, and still have its key. Its new epoch ends
-/// every ticket of before, also one that is in use.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_new_epoch_ends_the_tickets_of_the_one_before() {
-    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
-    let bus = fleet.bus(dir.path(), limits()).await;
-    let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
-    let mut directory = fleet.directory(1, &[user("7"), node("a")]);
-    sync(&hub, &directory).await;
-    let old = || Credentials::Ticket(fleet.ticket("7", 600));
-    let apps = BOTH.map(|transport| fleet.client(old(), over(&bus, transport)));
-    for app in &apps {
-        connected(app).await;
-    }
-    let a = fleet.connect(&node("a"), all(&bus)).await;
-    let before = connected(&a).await;
-
-    directory.fleet_epoch = 2;
-    sync(&hub, &directory).await;
-    let left = hub.inspect().await.unwrap().connections;
-    let left: Vec<_> = left.iter().map(|c| c.principal.as_str()).collect();
-    assert_eq!(left, ["hub", "node:a"]);
-    for app in &apps {
-        refused(app, code::TICKET_INVALID).await;
-    }
-    assert_eq!(connected(&a).await, before);
-
-    let new = ticket_by(&fleet.hub_key, "7", 2, 600);
-    let app = fleet.client(Credentials::Ticket(new), all(&bus));
-    connected(&app).await;
-    let renewed = app.refresh_ticket(fleet.ticket("7", 900)).await;
-    assert_eq!(code_of(renewed), code::TICKET_INVALID);
-}
-
 /// Without the Hub, people's apps stay connected and new ones come in only for a while. Nodes always do.
 #[tokio::test(flavor = "multi_thread")]
 async fn new_apps_wait_for_a_hub_that_is_away_for_long() {
-    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let fleet = Fleet::new();
     let limits = Limits {
         conn_offline_grace: Duration::from_secs(1),
         ..limits()
     };
-    let bus = fleet.bus(dir.path(), limits).await;
+    let bus = fleet.bus(limits);
     let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
     sync(&hub, &fleet.directory(1, &[user("7"), node("a")])).await;
     let app = || fleet.client(Credentials::Ticket(fleet.ticket("7", 600)), all(&bus));

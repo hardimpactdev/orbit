@@ -30,8 +30,6 @@ pub enum Auth {
 pub enum HubPresence {
     /// The Hub is connected.
     Online {
-        /// The directory's epoch.
-        fleet_epoch: u64,
         /// The Hub's session: another one means that the Hub restarted.
         hub_session_id: Id,
     },

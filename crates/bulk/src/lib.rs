@@ -3,32 +3,23 @@
 //!
 //! - [`ticket`]: what the Hub signs. A [`ticket::Verified`] ticket names the artifact, its two ends, the direction, the
 //!   size cap and the digest. Every end checks it before it reads or writes a byte.
-//! - [`identity`]: the certificate that proves which node, Hub or relay is at the other end.
-//! - [`rendezvous`]: how both ends of a transfer meet at a relay when neither reaches the other directly.
-//! - `session`, `staging`, `lane` (feature `transfer`): the block protocol with BLAKE3 checkpoints, the durable staged
-//!   and partial files behind it, and the client that picks a path and resumes.
+//! - [`identity`]: the certificate that proves which node or Hub is at the other end.
+//! - [`session`], [`staging`], [`lane`]: the block protocol with BLAKE3 checkpoints, the durable staged
+//!   and partial files behind it, and the client that picks an address and resumes.
 
 pub mod identity;
+pub mod lane;
 pub mod net;
-pub mod rendezvous;
+pub mod session;
+pub mod staging;
 pub mod ticket;
 
-#[cfg(feature = "transfer")]
-pub mod lane;
-#[cfg(feature = "transfer")]
-pub mod session;
-#[cfg(feature = "transfer")]
-pub mod staging;
-
-#[cfg(feature = "transfer")]
 pub use lane::runtime;
 
 /// The port a node's agent serves its staged artifacts to peers on.
 pub const PEER_PORT: u16 = 4460;
 /// The port the Hub serves and takes artifacts on.
 pub const HUB_PORT: u16 = 4461;
-/// The port a relay listens on.
-pub const RELAY_PORT: u16 = 4462;
 
 /// An artifact's name: 1 to 128 letters, digits, `-`, `_` or `.`, never starting with a dot. It names a folder.
 #[must_use]

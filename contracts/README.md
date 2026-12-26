@@ -21,7 +21,7 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 ## Message bus
 
-[bus-proto](bus-proto/src/lib.rs) defines the frames of Orbit's message bus, the same over QUIC and binary WebSocket: the control stream, calls, live logs, retained documents, presence, the directory of who may do what, and the tickets that let people's apps in. Only the Hub and the bus server build its `authority` feature, which signs and checks. [bus-client](bus-client/src/lib.rs) is the client with its TLS rules, and the connection code the server shares. The server is [`crates/orbit-bus`](../crates/orbit-bus/src/lib.rs). Nothing connects to it yet: the Hub, the agents and Conn still use NATS.
+[bus-proto](bus-proto/src/lib.rs) defines the frames of Orbit's message bus, over QUIC: notices, calls, live logs, presence, the directory of who may do what, and the tickets that let people's apps in. Only the Hub and the bus server build its `authority` feature, which signs and checks. [bus-client](bus-client/src/lib.rs) is the client with its TLS rules, and the connection code the server shares. No message is kept anywhere: a client that was away reads the current state from whoever owns it. The server is [`crates/orbit-bus`](../crates/orbit-bus/src/lib.rs). Nothing connects to it yet: the Hub, the agents and Conn still use NATS.
 
 ## Remote Control screen protocol
 

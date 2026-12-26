@@ -1,6 +1,6 @@
 [package]
 name = "orbit-bus-proto"
-description = "The wire format of Orbit's message bus (`orbit-bus`), the same over QUIC and binary WebSocket."
+description = "The wire format of Orbit's message bus (`orbit-bus`), over QUIC."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"

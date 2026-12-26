@@ -8,26 +8,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::StreamExt as _;
-use futures_util::stream::FuturesUnordered;
 use orbit_bus_proto::control::{Auth, FromBus, FromClient, Hello, HubPresence, Welcome};
 use orbit_bus_proto::directory::{Update, from_bytes, to_bytes};
 use orbit_bus_proto::inspect::Report;
-use orbit_bus_proto::stream::{Answer, Generation, Incoming, Open, ServiceKind};
-use orbit_bus_proto::{
-    Endpoint, Frame, FrameError, Id, Principal, Refusal, Stamp, Transport, VERSION, code,
-};
+use orbit_bus_proto::stream::{Answer, Incoming, Open, ServiceKind};
+use orbit_bus_proto::{Endpoint, Frame, FrameError, Id, Principal, Refusal, Stamp, VERSION, code};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::link::{Link, Receiver, Sender, Tuning, dial};
+use crate::link::{Left, Link, Receiver, Sender, Tuning, dial, first};
 use crate::{Error, new_id, tls};
 
-/// The head start of QUIC before WSS is tried too. A working network settles QUIC well within it, and one that drops
-/// UDP costs no more than this.
-pub const HEAD_START: Duration = Duration::from_millis(250);
 /// How long one attempt to connect may take.
 const CONNECT: Duration = Duration::from_secs(10);
 /// The first pause between two attempts to connect. It doubles up to the longest.
@@ -62,7 +55,7 @@ impl std::fmt::Debug for Credentials {
 /// Where and how to connect.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Every address of the bus. QUIC addresses are tried first.
+    /// Every address of the bus. The first that answers is used.
     pub endpoints: Vec<Endpoint>,
     /// The Fleet Root CA certificate, PEM.
     pub root: String,
@@ -77,8 +70,6 @@ pub struct Config {
 pub struct Connected {
     /// The connection's id. It changes only with a new connection.
     pub connection_id: Id,
-    /// How the client is connected.
-    pub transport: Transport,
     /// The bus server's id.
     pub bus_id: String,
     /// Who the bus takes the client for.
@@ -147,7 +138,7 @@ impl std::fmt::Debug for Client {
 }
 
 /// A call or a log that this client serves.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Request {
     /// The subject.
     pub subject: String,
@@ -155,6 +146,16 @@ pub struct Request {
     pub from: Principal,
     /// What it sent.
     pub payload: Bytes,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("subject", &self.subject)
+            .field("from", &self.from)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
 }
 
 /// Where a served log goes.
@@ -210,7 +211,7 @@ pub enum Event<T> {
 }
 
 /// What a subscription brings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Delivery {
     /// A message.
     Message {
@@ -225,23 +226,22 @@ pub enum Delivery {
     Missed(u64),
 }
 
-/// A retained document, or its end.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Document {
-    /// Its last value.
-    Value {
-        /// Its subject.
-        key: String,
-        /// Its writer's.
-        generation: Generation,
-        /// The writer's bytes.
-        payload: Bytes,
-    },
-    /// It does not exist, or no longer.
-    Absent {
-        /// Its subject.
-        key: String,
-    },
+impl std::fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message {
+                subject,
+                from,
+                payload,
+            } => f
+                .debug_struct("Message")
+                .field("subject", subject)
+                .field("from", from)
+                .field("payload_bytes", &payload.len())
+                .finish(),
+            Self::Missed(messages) => f.debug_tuple("Missed").field(messages).finish(),
+        }
+    }
 }
 
 /// Whether a node is there.
@@ -268,20 +268,6 @@ impl Item for Delivery {
                 payload: frame.payload,
             }),
             Answer::Missed { messages } => Some(Self::Missed(messages)),
-            _ => None,
-        }
-    }
-}
-
-impl Item for Document {
-    fn read(frame: Frame<Answer>) -> Option<Self> {
-        match frame.head {
-            Answer::Document { key, generation } => Some(Self::Value {
-                key,
-                generation,
-                payload: frame.payload,
-            }),
-            Answer::Absent { key } => Some(Self::Absent { key }),
             _ => None,
         }
     }
@@ -331,13 +317,13 @@ impl<T: Item> Feed<T> {
 /// What the bus did with a new version of its directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Synced {
-    /// It is on disk, and everybody it revokes is cut off.
+    /// It counts, and everybody it revokes is cut off.
     Holds(Stamp),
     /// The changes do not follow the version the bus holds: send the whole directory.
     Resync(Option<Stamp>),
 }
 
-/// Reads one answer. A refusal, a fence and the stream's end are errors.
+/// Reads one answer. A refusal and the stream's end are errors.
 async fn answer(receiver: &mut Receiver) -> Result<Frame<Answer>, Error> {
     let frame = receiver
         .recv::<Answer>()
@@ -345,8 +331,23 @@ async fn answer(receiver: &mut Receiver) -> Result<Frame<Answer>, Error> {
         .ok_or_else(|| Error::lost("the stream ended without an answer"))?;
     match frame.head {
         Answer::Refused(refusal) => Err(refusal.into()),
-        Answer::Fenced { current } => Err(Error::Fenced(current)),
         _ => Ok(frame),
+    }
+}
+
+/// Sends a request's first frame. The bus may refuse one before it read all of it: the refusal is the reason then, not
+/// that the bus took no more.
+async fn request(
+    sender: &mut Sender,
+    receiver: &mut Receiver,
+    frame: Frame<Open>,
+) -> Result<(), Error> {
+    match sender.send(frame).await {
+        Err(lost @ Error::Lost(_)) => match answer(receiver).await {
+            Err(refused @ Error::Refused(_)) => Err(refused),
+            _ => Err(lost),
+        },
+        sent => sent,
     }
 }
 
@@ -452,15 +453,6 @@ impl Client {
         self.feed(Open::Subscribe { pattern }).await
     }
 
-    /// Brings every retained document `pattern` matches, and each new value.
-    ///
-    /// # Errors
-    /// As [`Self::subscribe`].
-    pub async fn watch_retained(&self, pattern: &str) -> Result<Feed<Document>, Error> {
-        let pattern = pattern.to_owned();
-        self.feed(Open::WatchRetained { pattern }).await
-    }
-
     /// Brings every node that is online, and each change.
     ///
     /// # Errors
@@ -483,8 +475,11 @@ impl Client {
         })
     }
 
-    /// Calls whoever serves `subject` and waits for the answer, also for a connection when there is none yet. Dropping
-    /// the future cancels the call where it is served.
+    /// Calls whoever serves `subject` and waits for the answer, also for a connection when there is none yet. When the
+    /// future is dropped, or the connection is lost, the work goes on where it is served and only its answer is lost.
+    /// When `limit` is over the call is cancelled there. A `limit` past [`LONGEST_CALL`] counts as that.
+    ///
+    /// [`LONGEST_CALL`]: orbit_bus_proto::stream::LONGEST_CALL
     ///
     /// # Errors
     /// [`Error::Refused`] by the bus or by who serves it, [`code::TIMEOUT`] among them, or [`Error::Lost`].
@@ -494,12 +489,58 @@ impl Client {
         payload: Bytes,
         limit: Duration,
     ) -> Result<Bytes, Error> {
+        let never = CancellationToken::new();
+        self.call_until(subject, payload, limit, &never).await
+    }
+
+    /// [`Self::call`], and cancels the call where it is served once `cancel` is cancelled.
+    ///
+    /// # Errors
+    /// As [`Self::call`], and [`code::CANCELLED`]. An answer that was on its way already is still answered.
+    pub async fn call_until(
+        &self,
+        subject: &str,
+        payload: Bytes,
+        limit: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Bytes, Error> {
         let open = Open::Call {
             subject: subject.to_owned(),
             timeout_ms: u32::try_from(limit.as_millis()).unwrap_or(u32::MAX),
         };
-        let asked = timeout(limit, self.ask(open, payload)).await;
-        let frame = asked.map_err(|_| Refusal::new(code::TIMEOUT, "the call took too long"))??;
+        let late = || Refusal::new(code::TIMEOUT, "the call took too long");
+        let deadline = Instant::now() + limit;
+        let begin = async {
+            let session = self.shared.connection().await?;
+            let (mut sender, mut receiver) = session.link.open().await?;
+            request(&mut sender, &mut receiver, Frame::new(open, payload)).await?;
+            Ok::<_, Error>((sender, receiver))
+        };
+        let begun = tokio::select! {
+            biased;
+            // Whoever serves it did not get the whole call, so there is nothing to cancel.
+            () = cancel.cancelled() => {
+                return Err(Refusal::new(code::CANCELLED, "the call was cancelled").into());
+            }
+            begun = timeout_at(deadline, begin) => begun,
+        };
+        let (mut sender, mut receiver) = begun.map_err(|_| late())??;
+        let mut told = false;
+        let frame = loop {
+            tokio::select! {
+                biased;
+                frame = answer(&mut receiver) => break frame?,
+                () = cancel.cancelled(), if !told => {
+                    told = true;
+                    sender.cancel();
+                }
+                () = sleep_until(deadline) => {
+                    sender.cancel();
+                    return Err(late().into());
+                }
+            }
+        };
+        sender.finish();
         match frame.head {
             Answer::Reply => Ok(frame.payload),
             _ => unexpected(frame),
@@ -512,17 +553,18 @@ impl Client {
     /// As [`Self::call`]. A refusal comes with the first [`LogReader::next`].
     pub async fn open_log(&self, subject: &str, payload: Bytes) -> Result<LogReader, Error> {
         let subject = subject.to_owned();
-        let (mut sender, receiver) = self.shared.connection().await?.link.open().await?;
-        sender
-            .send(Frame::new(Open::Log { subject }, payload))
-            .await?;
+        let session = self.shared.connection().await?;
+        let (mut sender, mut receiver) = session.link.open().await?;
+        let open = Frame::new(Open::Log { subject }, payload);
+        request(&mut sender, &mut receiver, open).await?;
         Ok(LogReader {
             receiver,
             _sender: sender,
         })
     }
 
-    /// Answers the calls to the subjects `pattern` matches with `handler`. Its future is dropped when the caller leaves.
+    /// Answers the calls to the subjects `pattern` matches with `handler`. Its future is dropped when the call is
+    /// cancelled, or this client ends. A caller that only went away does not stop it.
     ///
     /// # Errors
     /// As [`Self::subscribe`].
@@ -595,7 +637,7 @@ impl Client {
     async fn ask(&self, open: Open, payload: Bytes) -> Result<Frame<Answer>, Error> {
         let session = self.shared.connection().await?;
         let (mut sender, mut receiver) = session.link.open().await?;
-        sender.send(Frame::new(open, payload)).await?;
+        request(&mut sender, &mut receiver, Frame::new(open, payload)).await?;
         let answered = answer(&mut receiver).await?;
         sender.finish();
         Ok(answered)
@@ -607,41 +649,6 @@ impl Client {
             Answer::Done => Ok(()),
             _ => unexpected(frame),
         }
-    }
-
-    /// Writes the retained document `key`.
-    ///
-    /// # Errors
-    /// [`Error::Fenced`] when a newer writer owns it, a refusal, or [`Error::Lost`].
-    pub async fn put_retained(
-        &self,
-        key: &str,
-        generation: Generation,
-        payload: Bytes,
-    ) -> Result<(), Error> {
-        let key = key.to_owned();
-        self.ask_done(Open::PutRetained { key, generation }, payload)
-            .await
-    }
-
-    /// Removes the retained document `key`.
-    ///
-    /// # Errors
-    /// As [`Self::put_retained`].
-    pub async fn delete_retained(&self, key: &str, generation: Generation) -> Result<(), Error> {
-        let key = key.to_owned();
-        self.ask_done(Open::DeleteRetained { key, generation }, Bytes::new())
-            .await
-    }
-
-    /// Reads the retained document `key`.
-    ///
-    /// # Errors
-    /// A refusal, or [`Error::Lost`].
-    pub async fn get_retained(&self, key: &str) -> Result<Document, Error> {
-        let key = key.to_owned();
-        let frame = self.ask(Open::GetRetained { key }, Bytes::new()).await?;
-        Document::read(frame).ok_or(Error::Frame(FrameError::Malformed))
     }
 
     /// Continues the session with a newer ticket, on this connection and on every later one.
@@ -699,27 +706,28 @@ impl Shared {
     async fn drive(
         self: Arc<Self>,
         endpoints: Vec<Endpoint>,
-        tls: tls::PerTransport<rustls::ClientConfig>,
+        tls: Arc<rustls::ClientConfig>,
         tuning: Tuning,
     ) {
         let mut before = false;
         let mut pause = FIRST_PAUSE;
         loop {
             let attempt = async {
-                let link = race(&endpoints, &tls, tuning).await?;
+                let dialed = endpoints
+                    .iter()
+                    .map(|endpoint| dial(endpoint, &tls, tuning));
+                let link = first(dialed).await?;
                 self.join(link).await
             };
             let ended = match timeout(CONNECT, attempt).await {
                 Ok(Ok((session, welcome, control))) => {
                     pause = FIRST_PAUSE;
-                    let transport = session.link.transport();
                     self.hub.send_replace(welcome.hub);
                     self.session.send_replace(Some(session.clone()));
                     self.status.send_modify(|status| {
                         status.reconnect_count += u64::from(before);
                         status.connected = Some(Connected {
                             connection_id: welcome.connection_id,
-                            transport,
                             bus_id: welcome.bus_id,
                             principal: welcome.principal,
                         });
@@ -812,11 +820,12 @@ impl Shared {
         }
     }
 
-    /// Answers one call or log. The caller leaves by ending its half of the stream.
+    /// Answers one call or log. A log ends when its reader leaves in any way, and a call only when it is cancelled.
     async fn answer_request(self: Arc<Self>, mut sender: Sender, mut receiver: Receiver) {
         let Ok(Some(frame)) = receiver.recv::<Incoming>().await else {
             return;
         };
+        let detached = frame.head.kind == ServiceKind::Call;
         let handler = lock(&self.services).1.get(&frame.head.service).cloned();
         let request = Request {
             subject: frame.head.subject,
@@ -858,9 +867,14 @@ impl Shared {
                 }
             }
         };
+        let ended = async {
+            if receiver.left().await == Left::Gone && detached {
+                std::future::pending::<()>().await;
+            }
+        };
         let answered = tokio::select! {
             answered = work => answered,
-            () = receiver.left() => return,
+            () = ended => return,
         };
         if answered.is_ok() {
             sender.finish();
@@ -934,52 +948,4 @@ fn jittered(pause: Duration) -> Duration {
     // Without randomness the whole pause is as good.
     let part = getrandom::fill(&mut byte).map_or(1.0, |()| f64::from(byte[0]) / 255.0);
     pause.mul_f64(0.5 + part / 2.0)
-}
-
-/// Connects to the first endpoint that answers. WSS starts [`HEAD_START`] after QUIC, or once every QUIC attempt failed.
-/// Both check the server's certificate alike, so an attacker who blocks UDP gains nothing.
-async fn race(
-    endpoints: &[Endpoint],
-    tls: &tls::PerTransport<rustls::ClientConfig>,
-    tuning: Tuning,
-) -> Result<Link, Error> {
-    let first = async |transport| {
-        let mut attempts: FuturesUnordered<_> = endpoints
-            .iter()
-            .filter(|endpoint| endpoint.transport == transport)
-            .map(|endpoint| dial(endpoint, tls, tuning))
-            .collect();
-        let mut failed = Error::lost("no endpoint");
-        while let Some(attempt) = attempts.next().await {
-            match attempt {
-                Ok(link) => return Ok(link),
-                Err(error) => failed = error,
-            }
-        }
-        Err(failed)
-    };
-    let mut quic = pin!(first(Transport::Quic));
-    let quic_failed = match timeout(HEAD_START, &mut quic).await {
-        Ok(Ok(link)) => return Ok(link),
-        Ok(Err(error)) => Some(error),
-        Err(_) => None,
-    };
-    let wss = first(Transport::Wss);
-    if let Some(quic) = quic_failed {
-        return wss
-            .await
-            .map_err(|wss| Error::lost(format_args!("{quic}; {wss}")));
-    }
-    let mut wss = pin!(wss);
-    tokio::select! {
-        biased;
-        quic = &mut quic => match quic {
-            Ok(link) => Ok(link),
-            Err(quic) => wss.await.map_err(|wss| Error::lost(format_args!("{quic}; {wss}"))),
-        },
-        wss = &mut wss => match wss {
-            Ok(link) => Ok(link),
-            Err(wss) => quic.await.map_err(|quic| Error::lost(format_args!("{quic}; {wss}"))),
-        },
-    }
 }
