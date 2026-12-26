@@ -115,9 +115,18 @@ pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
     Ok(out)
 }
 
-/// Includes the last confirmed repository so a write can move the package's apt pin.
+/// Whether the Mac postponed this Tool until its Orbit user logs in. It wrote nothing, so the record stays as it was.
+pub fn waits_for_login(result: &Value) -> bool {
+    result["status"] == "waiting"
+}
+
+/// Includes the last confirmed repository so a write can move the package's apt pin, and whether the Tool is there only
+/// for the Mac's Simulators.
 async fn write_input(tool: &Tool) -> Result<Value, String> {
     let mut params = input(tool, false).await?;
+    if tool.for_devices {
+        params["devices"] = json!(true);
+    }
     if let Some(previous) = tool.rollback_intent()
         && previous.apt_repository_id != tool.apt_repository_id
     {
@@ -452,6 +461,7 @@ pub async fn write_held(
         Err(e) => Err(e),
     };
     let res = match res {
+        Ok(out) if tool.for_devices && waits_for_login(&out) => return Ok(out),
         Ok(out) => settle_write(state, tool, out, verified_darwin.as_ref())
             .await
             .map_err(|failed| failed.error),
@@ -868,16 +878,22 @@ fn is_pending(tool: &Tool) -> bool {
     matches!(tool.status.as_str(), "installing" | "updating")
 }
 
-/// Takes back what this Operation's claim made pending of the Tools `waiting`.
-async fn release_waiting_tools(node: &str, waiting: &[i64]) -> Result<(), String> {
+/// Puts the Tools `waiting` back as they were before this Operation: what its claim made pending, or without a claim the
+/// status each had when it was sent.
+async fn release_waiting_tools(node: &str, waiting: &[&Tool]) -> Result<(), String> {
     let claim = load_step(STEP_DEVICE_TOOLS).await?;
-    let Some(claim) = claim.and_then(|c| serde_json::from_value(c).ok()) else {
-        return Ok(());
-    };
+    let claim = claim.and_then(|c| serde_json::from_value(c).ok());
+    let now = Utc::now();
     db::transaction(async |_| {
+        let Some(claim) = &claim else {
+            for tool in waiting {
+                tdb::set_status(tool.id, &tool.status, now).await?;
+            }
+            return Ok(());
+        };
         let mut records = tdb::list(node).await?;
-        records.retain(|t| waiting.contains(&t.id));
-        release_device_tools(&claim, &records, Utc::now()).await
+        records.retain(|t| waiting.iter().any(|w| w.id == t.id));
+        release_device_tools(claim, &records, now).await
     })
     .await
     .map_err(db_err)
@@ -966,7 +982,9 @@ async fn send_converge(
     };
     let mut params = converge_params(tools).await?;
     if devices {
-        params["devices"] = json!(true);
+        for tool in params["tools"].as_array_mut().into_iter().flatten() {
+            tool["devices"] = json!(true);
+        }
     }
     for t in tools {
         tdb::set_status(
@@ -1004,8 +1022,8 @@ async fn send_converge(
             let Some(tool) = tools.iter().find(|t| result["id"] == json!(t.id)) else {
                 continue;
             };
-            if devices && result["status"] == "waiting" {
-                waiting.push(tool.id);
+            if (devices || tool.for_devices) && waits_for_login(result) {
+                waiting.push(tool);
                 continue;
             }
             let (settled, busy_reason) = if result["status"] == "failed" {
@@ -1413,6 +1431,7 @@ mod tests {
             failed_operation: None,
             error_code: None,
             owned: true,
+            for_devices: false,
             resting: false,
             confirmed_intent: None,
             created_at: now,

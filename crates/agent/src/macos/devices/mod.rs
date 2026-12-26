@@ -52,6 +52,8 @@ struct Saved {
     order: DevicesOrder,
     /// Saved with the first order and moved by the Hub's Tool orders only.
     desired: Desired,
+    /// A Node update the Hub ordered while the `primary_user` was away. It runs once after the login.
+    node_update: bool,
     /// The user whose session may hold the services. Saved before they start and cleared after they stopped.
     owner: Option<u32>,
     running: Option<Running>,
@@ -262,6 +264,56 @@ impl Supervisor {
         self.may_write().then(|| self.host.write(tool))
     }
 
+    /// Keeps an update of Node that [`Self::write`] refused for the next login. The npm packages follow their versions.
+    pub(super) fn postpone_update(&self, tool: &ToolOrderParams) -> io::Result<()> {
+        let _progress = self.progress();
+        let node = Missing::node();
+        match self.load()? {
+            Some(mut saved)
+                if (tool.manager.as_str(), tool.package.as_str())
+                    == (node.manager, node.package)
+                    && saved.order.settings.enabled =>
+            {
+                saved.node_update = true;
+                self.save(&saved)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs a postponed update of Node, before the services start on it. A failed one is left to the next maintenance, so
+    /// it never keeps the devices down.
+    fn update_node(&self) -> io::Result<()> {
+        let due = |saved: &Saved| saved.node_update && self.session(&saved.order).is_some();
+        if !self.load()?.as_ref().is_some_and(due) {
+            return Ok(());
+        }
+        let writes = self.sync.mutation_lock();
+        let _writing = writes.blocking_lock();
+        {
+            let _progress = self.progress();
+            let Some(mut saved) = self.load()?.filter(due) else {
+                return Ok(());
+            };
+            self.stop(&mut saved)?;
+            saved.node_update = false;
+            self.save(&saved)?;
+        }
+        let node = Missing::node();
+        // Its owner may have pinned it meanwhile.
+        let managed = self.sync.managed_inventory().tools;
+        if managed.iter().any(|t| {
+            t.pinned && (t.manager.as_str(), t.package.as_str()) == (node.manager, node.package)
+        }) {
+            return Ok(());
+        }
+        self.starting(format!("updating {}", node.package));
+        if let Some(Err(err)) = self.write(&node.order()) {
+            tracing::warn!(code = err.code(), "could not run the postponed Node update");
+        }
+        Ok(())
+    }
+
     /// Whether Simulators are on and the `primary_user` owns the console. Every install for the devices asks this first.
     fn may_write(&self) -> bool {
         let _progress = self.progress();
@@ -378,6 +430,8 @@ impl Supervisor {
             (Ok(Some(saved)), None) => saved,
             (Ok(Some(mut saved)), Some(order)) => {
                 if saved.order != order {
+                    // Without Simulators nothing here updates Node.
+                    saved.node_update &= order.settings.enabled;
                     saved.order = order;
                     self.save(&saved)?;
                     *progress = Progress::default();
@@ -389,6 +443,7 @@ impl Supervisor {
                 let saved = Saved {
                     order,
                     desired: Desired::default(),
+                    node_update: false,
                     owner: self.host.primary().map(|user| user.uid),
                     running: None,
                 };
@@ -438,6 +493,9 @@ impl Supervisor {
 
     /// One pass: installs what is missing in order, then starts and probes the services.
     fn supervise(&self) {
+        if let Err(err) = self.update_node() {
+            tracing::warn!(%err, "could not prepare the postponed Node update");
+        }
         let mut installed = None;
         loop {
             let tool = match self.step() {

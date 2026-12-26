@@ -36972,6 +36972,7 @@
                     "skipped_pinned",
                     "skipped_core",
                     "skipped_removing",
+                    "waiting_for_login",
                     "failed"
                   ]
                 },

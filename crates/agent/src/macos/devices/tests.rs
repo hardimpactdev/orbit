@@ -637,10 +637,10 @@ fn tool_order(ctx: &nats::MacContext, driver_version: &str) -> Vec<Value> {
         .zip(versions)
         .enumerate()
         .map(|(id, (tool, version))| {
-            json!({"id": id, "manager": tool.manager, "package": tool.package, "desired_version": version})
+            json!({"id": id, "manager": tool.manager, "package": tool.package, "desired_version": version, "devices": true})
         })
         .collect();
-    let params = json!({"repositories": [], "tools": tools, "devices": true});
+    let params = json!({"repositories": [], "tools": tools});
     let result = nats::dispatch_order(ctx, action::TOOL_CONVERGE, &params);
     assert!(result.ok, "{:?}", result.error);
     result.output["tools"].as_array().unwrap().clone()
@@ -737,6 +737,83 @@ fn devices_lifecycle_keeps_the_hubs_versions_over_this_builds_pins() {
     restarted.supervise();
     assert!(installed().contains("0.99.2"));
     assert_eq!(statuses(&restarted), Some((Status::Ready, Status::Ready)));
+}
+
+#[test]
+fn devices_lifecycle_maintenance_updates_a_device_node_after_the_login() {
+    let mac = Mac::new();
+    let supervisor = mac.ready();
+    let ctx = agent(&supervisor);
+    let update = |params: Value| nats::dispatch_order(&ctx, action::TOOL_UPDATE, &params);
+    let device_node = json!({"id": 7, "manager": "brew", "package": "node", "devices": true});
+    let ready = Some((Status::Ready, Status::Ready));
+    let writes = || mac.counts().0;
+
+    // Logged in, it is written at once.
+    assert_eq!(update(device_node.clone()).output["status"], "installed");
+    assert_eq!(writes(), 4);
+
+    // At the login window and for another user it waits, also across an Agent restart, and then runs once.
+    for (other, total) in [(LOGIN_WINDOW, 5), (mac.uid + 1, 6)] {
+        mac.state().console = other;
+        for _ in 0..2 {
+            let waiting = update(device_node.clone());
+            assert!(waiting.ok);
+            assert_eq!(waiting.output["status"], "waiting");
+        }
+        supervisor.supervise();
+        assert_eq!(writes(), total - 1);
+        // A Node its caller owns does not wait. This order fails at its version, before Homebrew runs.
+        let owned = json!({"manager": "brew", "package": "node", "desired_version": "26"});
+        assert_eq!(
+            update(owned).error_code.as_deref(),
+            Some("validation.failed")
+        );
+
+        mac.state().console = mac.uid;
+        let restarted = mac.supervisor();
+        restarted.supervise();
+        assert_eq!(mac.state().installs.last().unwrap(), "brew node@any");
+        assert_eq!((writes(), statuses(&restarted)), (total, ready));
+        mac.pass(&restarted, 5);
+        assert_eq!(writes(), total);
+    }
+
+    // A failed one never keeps the devices down.
+    let postpone = || {
+        mac.state().console = LOGIN_WINDOW;
+        assert_eq!(update(device_node.clone()).output["status"], "waiting");
+        supervisor.supervise();
+    };
+    postpone();
+    mac.state().console = mac.uid;
+    mac.state().fail_install = true;
+    supervisor.supervise();
+    assert_eq!((writes(), statuses(&supervisor)), (7, ready));
+    mac.state().fail_install = false;
+
+    // A Node pinned meanwhile keeps its version, and Simulators that went off drop the update.
+    postpone();
+    let pinned = |pinned| orbit_proto::managed::Inventory {
+        tools: vec![orbit_proto::managed::Tool {
+            manager: "brew".into(),
+            package: "node".into(),
+            pinned,
+            ..Default::default()
+        }],
+        processes: Vec::new(),
+    };
+    supervisor.sync.set_managed(pinned(true));
+    mac.state().console = mac.uid;
+    supervisor.supervise();
+    assert_eq!((writes(), statuses(&supervisor)), (7, ready));
+    supervisor.sync.set_managed(pinned(false));
+    postpone();
+    supervisor.converge(order(false)).unwrap();
+    supervisor.converge(order(true)).unwrap();
+    mac.state().console = mac.uid;
+    supervisor.supervise();
+    assert_eq!((writes(), statuses(&supervisor)), (7, ready));
 }
 
 #[test]

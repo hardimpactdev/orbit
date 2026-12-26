@@ -625,6 +625,9 @@ pub(super) struct ToolOrderParams {
     /// For the `agent` manager: the pinned tarball `{url, sha256, source}` ([`orbit_agent_tools::tarball`]).
     #[serde(default)]
     pub(super) release: Option<Value>,
+    /// The Hub writes it only for the Mac's Simulators, not for a caller. It follows the console like the services do.
+    #[serde(default)]
+    pub(super) devices: bool,
 }
 
 fn owned_when_unset() -> bool {
@@ -635,9 +638,6 @@ fn owned_when_unset() -> bool {
 struct ConvergeParams {
     #[serde(default)]
     tools: Vec<ToolOrderParams>,
-    /// The Hub orders these for the Mac's Simulators, not for a caller. They follow the console like the services do.
-    #[serde(default)]
-    devices: bool,
 }
 
 /// One package manager write at a time: Homebrew and the registry managers hold their own locks, and a concurrent write
@@ -1037,12 +1037,6 @@ fn dispatch_order_with(
         },
         action::TOOL_CONVERGE => match serde_json::from_value::<ConvergeParams>(params.clone()) {
             Ok(p) => {
-                // Before the writes: the supervisor retries one that fails.
-                if p.devices
-                    && let Err(error) = ctx.devices.follow(&p.tools)
-                {
-                    return ActionResult::failure(run_id, device_setup_failure(&error));
-                }
                 let mut results = Vec::with_capacity(p.tools.len());
                 // The agent Tool comes last, so its swap, which starts after the answer, never cuts another Tool's
                 // write; a node has one agent Tool.
@@ -1058,8 +1052,6 @@ fn dispatch_order_with(
                             "tool.invalid",
                             "a node has one agent Tool; this converge names it twice",
                         ))
-                    } else if p.devices {
-                        device_write(ctx, tool)
                     } else {
                         tool_write(ctx, tool, false)
                     };
@@ -1375,6 +1367,8 @@ fn converge_receipt(
 fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Value, ActionError> {
     if is_agent_tool_order(p) {
         agent_write(ctx, p)
+    } else if p.devices && !ctx.awaiting_fixed_path {
+        device_write(ctx, p, update)
     } else if ctx.awaiting_fixed_path {
         Err(ActionError::coded(
             "tool.agent_migration_pending",
@@ -1395,23 +1389,30 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
     }
 }
 
-/// One Tool of the Hub's device order. While the `primary_user` does not own the console it writes nothing and answers
-/// `waiting`: the device supervisor installs the Tool after the login.
-fn device_write(ctx: &MacContext, p: &ToolOrderParams) -> Result<Value, ActionError> {
-    if ctx.awaiting_fixed_path {
-        return tool_write(ctx, p, false);
+/// A Tool the Hub writes only for the Mac's Simulators. While the `primary_user` does not own the console it writes
+/// nothing and answers `waiting`: the device supervisor installs or updates the Tool after the login.
+fn device_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Value, ActionError> {
+    // Before the write: the supervisor retries one that fails.
+    ctx.devices
+        .follow([p])
+        .map_err(|error| device_setup_failure(&error))?;
+    if let Some(written) = ctx.devices.write(p) {
+        return written;
     }
-    ctx.devices.write(p).unwrap_or_else(|| {
-        let mut out = json!({
-            "status": "waiting",
-            "manager": p.manager,
-            "package": p.package,
-        });
-        if let Some(id) = p.id {
-            out["id"] = json!(id);
-        }
-        Ok(out)
-    })
+    if update {
+        ctx.devices
+            .postpone_update(p)
+            .map_err(|error| device_setup_failure(&error))?;
+    }
+    let mut out = json!({
+        "status": "waiting",
+        "manager": p.manager,
+        "package": p.package,
+    });
+    if let Some(id) = p.id {
+        out["id"] = json!(id);
+    }
+    Ok(out)
 }
 
 fn device_setup_failure(error: &std::io::Error) -> ActionError {

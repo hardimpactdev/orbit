@@ -3,7 +3,7 @@
 use axum::{extract::Path, response::Response};
 use chrono::{DateTime, Days, NaiveTime, Utc};
 use laravel::container::Inject;
-use orbit_hub_tools::operations::tools::write_held;
+use orbit_hub_tools::operations::tools::{waits_for_login, write_held};
 use orbit_proto::{action, maintenance::AptUpgrade, rpc, state::KernelObservation};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -274,6 +274,8 @@ async fn update(state: &AppState, tool: &Tool, claim: &crate::locks::Claim) -> I
         return item;
     }
     match write_held(state, tool, "update", claim.keys()).await {
+        // Nobody is logged in for the Mac's Simulators. The Mac updates their Node itself after the login.
+        Ok(result) if waits_for_login(&result) => item.status = "waiting_for_login".into(),
         Ok(result) => {
             item.new_version = result["installed_version"].as_str().map(str::to_owned);
             item.status = match result["outcome"].as_str() {
@@ -646,6 +648,124 @@ mod tests {
                     .filter(|run| run.node == "mac")
                     .all(|run| run.order.kind == rpc::kind::NODE_DOCTOR)
             );
+        }));
+    }
+
+    /// A Mac whose Orbit user is not logged in postpones the Node it has only for Simulators. A caller's own Node is
+    /// updated either way.
+    #[test]
+    fn maintenance_waits_for_the_login_only_with_a_device_node() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let logged_in = Arc::new(AtomicBool::new(false));
+        let session = Arc::clone(&logged_in);
+        let agent = Agent::new_with_node(move |name, kind, params| {
+            let device_only = name == "mini";
+            let write = |tool: &Value| {
+                assert_eq!(tool["package"], "node");
+                assert_eq!(tool["devices"] == true, device_only, "{name}: {tool}");
+                if device_only && !session.load(Ordering::Acquire) {
+                    json!({"id": tool["id"], "status": "waiting"})
+                } else {
+                    json!({"id": tool["id"], "status": "installed", "outcome": "applied", "installed_version": "26.0.0"})
+                }
+            };
+            Ok(match kind {
+                action::TOOL_UPDATE => write(params),
+                action::TOOL_CONVERGE => {
+                    json!({"repositories": [], "tools": [write(&params["tools"][0])]})
+                }
+                rpc::kind::NODE_DOCTOR => report(name, false, json!({"brew": {"node": "25.2.1"}})),
+                other => panic!("unexpected action {other}"),
+            })
+        });
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            for name in ["mini", "studio"] {
+                node(&agent, name, "macos").await;
+                let on = orbit_proto::RoleSettings {
+                    devices: Some(true),
+                    ..Default::default()
+                };
+                db::node_settings::set_settings(name, &on).await.unwrap();
+                let tool = db::tools::insert(
+                    &NewTool {
+                        node: name,
+                        manager: "brew",
+                        package: "node",
+                        desired_version: None,
+                        version_constraint: None,
+                        apt_repository_id: None,
+                        release: None,
+                        status: "installed",
+                        installed_version: Some("25.2.1"),
+                        owned: true,
+                    },
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+                db::tools::set_for_devices(tool.id, name == "mini")
+                    .await
+                    .unwrap();
+            }
+            let recorded = async |name: &str| {
+                db::tools::find(name, "brew", "node")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let maintained = async |name: &str| {
+                let op = start_manual(&s, name).await;
+                let done = finished(&s, &op).await;
+                assert_eq!(done["status"], "succeeded", "{done}");
+                let receipt = query(&s, name).await[0].clone();
+                let items = receipt["items"].as_array().unwrap();
+                items
+                    .iter()
+                    .find(|i| i["package"] == "node")
+                    .unwrap()
+                    .clone()
+            };
+
+            let before = recorded("mini").await;
+            let waiting = maintained("mini").await;
+            assert_eq!(waiting["status"], "waiting_for_login");
+            assert_eq!(waiting["new_version"], "25.2.1");
+            assert_eq!(waiting["error_code"], Value::Null);
+            assert_eq!(recorded("mini").await, before);
+            let updated = maintained("studio").await;
+            assert_eq!(
+                (&updated["status"], &updated["new_version"]),
+                (&json!("updated"), &json!("26.0.0"))
+            );
+
+            // A converge that includes it leaves the record as it was too.
+            let path = "/api/v1/nodes/mini/tools/converge";
+            let (status, response) = call(
+                &s,
+                Method::POST,
+                path,
+                Some(json!({"tool_ids": [before.id]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+            let op = response["data"]["id"].as_str().unwrap();
+            assert_eq!(finished(&s, op).await["status"], "succeeded");
+            let after = recorded("mini").await;
+            assert_eq!(
+                (after.status, after.installed_version),
+                (before.status, before.installed_version)
+            );
+
+            logged_in.store(true, Ordering::Release);
+            assert_eq!(maintained("mini").await["status"], "updated");
+            let updated = recorded("mini").await;
+            assert_eq!(updated.installed_version.as_deref(), Some("26.0.0"));
+            assert!(updated.for_devices);
         }));
     }
 

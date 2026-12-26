@@ -1334,7 +1334,7 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .map(|tool| {
-                    if !logged_in && params["devices"] == true {
+                    if !logged_in && tool["devices"] == true {
                         return json!({"id": tool["id"], "status": "waiting"});
                     }
                     let version = tool["desired_version"].as_str().unwrap_or("25.2.1");
@@ -1538,7 +1538,7 @@ mod tests {
         switch(&state, "mini", json!({"devices": true})).await;
         let orders = settled_orders(&state, "mini", 2).await;
         assert_eq!(sent_tools(&orders[1]), device_tools_in_order());
-        assert_eq!(orders[1].params["devices"], true);
+        assert_eq!(orders[1].params["tools"][0]["devices"], true);
         let kept = device_tools("mini").await;
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(

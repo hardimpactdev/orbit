@@ -94,7 +94,10 @@ pub struct Tool {
     pub error_code: Option<String>,
     /// Orbit installed or adopted the package on this node.
     pub owned: bool,
-    /// The Hub recorded this Tool only for the Mac's Simulators ([`set_for_devices`]) and they are off: the package and
+    /// The Hub recorded this Tool only for the Mac's Simulators ([`set_for_devices`]). No caller asked for it, so the Mac
+    /// writes it only while its Orbit user owns the console.
+    pub for_devices: bool,
+    /// [`Self::for_devices`], and Simulators are off: the package and
     /// its record stay, but nothing converges or updates it.
     pub resting: bool,
     /// The last installed and confirmed [`Intent`] a rolled-back write puts back.
@@ -186,7 +189,8 @@ macro_rules! tool_select {
                 t.available_version, t.needs_quit, t.updates_checked_at,
                 t.previous_version, t.installed_at, t.delivery_attempts,
                 t.for_devices = 1 AND NOT EXISTS (SELECT 1 FROM nodes d
-                    WHERE d.name = t.node AND json_extract(d.settings, '$.devices') = 1)
+                    WHERE d.name = t.node AND json_extract(d.settings, '$.devices') = 1),
+                t.for_devices
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -223,6 +227,7 @@ fn tool_row(r: &Row) -> Result<Tool> {
         error_code: r.try_get(11)?,
         owned: r.try_get::<i64>(12)? != 0,
         resting: r.try_get::<i64>(25)? != 0,
+        for_devices: r.try_get::<i64>(26)? != 0,
         confirmed_intent: confirmed_intent
             .map(|s| serde_json::from_str(&s))
             .transpose()

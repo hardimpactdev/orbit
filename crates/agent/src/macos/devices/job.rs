@@ -106,6 +106,16 @@ pub(super) struct Missing {
 }
 
 impl Missing {
+    /// Homebrew's Node, to install or update.
+    pub(super) fn node() -> Self {
+        let [node, ..] = &DEVICE_TOOLS;
+        Self {
+            manager: node.manager,
+            package: node.package,
+            version: None,
+        }
+    }
+
     /// The write that installs it, as the Hub would order it.
     pub(super) fn order(&self) -> ToolOrderParams {
         ToolOrderParams {
@@ -115,6 +125,7 @@ impl Missing {
             desired_version: self.version.clone(),
             package_owned: true,
             release: None,
+            devices: true,
         }
     }
 }
@@ -125,16 +136,12 @@ pub(super) fn find(
     npm_root: Option<&Path>,
     desired: &Desired,
 ) -> Result<Tools, Missing> {
-    let [node_tool, engine, driver] = &DEVICE_TOOLS;
+    let [_, engine, driver] = &DEVICE_TOOLS;
     let node = node
         .canonicalize()
         .ok()
         .filter(|path| executable(path))
-        .ok_or(Missing {
-            manager: node_tool.manager,
-            package: node_tool.package,
-            version: None,
-        })?;
+        .ok_or_else(Missing::node)?;
     let package = |tool: &orbit_proto::tool_pins::DeviceTool, wanted: &String, entry: &str| {
         #[derive(Deserialize)]
         struct Manifest {

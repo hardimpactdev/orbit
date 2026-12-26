@@ -2861,6 +2861,7 @@ mod tests {
             failed_operation: None,
             error_code: None,
             owned: true,
+            for_devices: false,
             resting: false,
             confirmed_intent: None,
             created_at: at,
