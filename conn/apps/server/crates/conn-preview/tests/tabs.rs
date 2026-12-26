@@ -93,6 +93,18 @@ async fn tabs_enforce_session_limits_ownership_and_shared_render_settings() {
         .await
         .unwrap();
     assert_eq!(resized["viewport"], json!({"width":667,"height":375}));
+    let too_large = json!({"mode":"freeform","width":1_000_000,"height":480});
+    assert!(
+        preview
+            .invoke("thread", "agent", "resize", too_large)
+            .await
+            .is_err()
+    );
+    let filled = preview
+        .invoke("thread", "agent", "resize", json!({"mode":"fill"}))
+        .await
+        .unwrap();
+    assert_eq!(filled["viewport"], json!({"width":1280,"height":800}));
     assert_eq!(
         preview
             .invoke(
@@ -220,90 +232,6 @@ async fn profiles_merge_disconnect_and_restart_without_losing_the_saved_catalog(
             .get("incognito")
             .is_none()
     );
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[tokio::test]
-async fn viewers_take_and_release_control_resize_fill_and_enforce_a_per_tab_bound() {
-    let root =
-        std::env::temp_dir().join(format!("conn-preview-viewer-{}", conn_support::uuid_v4()));
-    let preview = Preview::with_fixture(
-        root.clone(),
-        std::path::absolute("tests/fake-chrome.py").unwrap(),
-    );
-    let opened = preview.invoke("t", "a", "open", json!({})).await.unwrap();
-    let tab = opened["tabId"].as_str().unwrap();
-    let mut viewer = preview
-        .attach_viewer("t", tab, true, 1280, 800, 70)
-        .await
-        .unwrap();
-    assert_eq!(viewer.control()["controller"], "agent");
-    assert!(
-        matches!(viewer.next().await.unwrap(),conn_preview::tabs::ViewerOutput::Message(v) if v["type"]=="viewport")
-    );
-    assert!(
-        matches!(viewer.next().await.unwrap(),conn_preview::tabs::ViewerOutput::Frame(v) if v.data.as_ref()==b"fixture")
-    );
-    viewer.input(json!({"type":"takeControl"})).await.unwrap();
-    assert_eq!(viewer.control()["controller"], "you");
-    assert_eq!(
-        preview.status("t", "a", Some(tab))["tabs"][0]["owner"],
-        "human"
-    );
-    assert!(
-        preview
-            .invoke("t", "a", "evaluate", json!({"expression":"0"}))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("human controls")
-    );
-    viewer
-        .input(json!({"type":"resize","width":720,"height":500}))
-        .await
-        .unwrap();
-    assert_eq!(
-        preview.status("t", "a", Some(tab))["viewport"],
-        json!({"width":720,"height":500})
-    );
-    assert!(viewer.input(json!({"type":"viewport","setting":{"_tag":"freeform","width":1000000,"height":480}})).await.is_err());
-    viewer
-        .input(json!({"type":"viewport","setting":{"_tag":"freeform","width":640,"height":480}}))
-        .await
-        .unwrap();
-    viewer
-        .input(json!({"type":"viewport","setting":{"_tag":"fill"}}))
-        .await
-        .unwrap();
-    assert_eq!(
-        preview.status("t", "a", Some(tab))["viewport"],
-        json!({"width":720,"height":500})
-    );
-    let mut observers = Vec::new();
-    for _ in 0..7 {
-        observers.push(
-            preview
-                .attach_viewer("t", tab, false, 1280, 800, 70)
-                .await
-                .unwrap(),
-        );
-    }
-    assert!(
-        preview
-            .attach_viewer("t", tab, false, 1280, 800, 70)
-            .await
-            .is_err()
-    );
-    drop(viewer);
-    assert_eq!(
-        preview
-            .invoke("t", "a", "evaluate", json!({"expression":"1+1"}))
-            .await
-            .unwrap(),
-        2
-    );
-    drop(observers);
-    preview.shutdown().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -2336,53 +2336,25 @@ mod tests {
     const UPGRADE: &str = "connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==";
 
     #[tokio::test(flavor = "current_thread")]
-    async fn preview_stream_requires_read_scope_and_a_media_ticket() {
+    async fn the_socket_takes_a_bearer_beside_a_blank_ticket_and_no_media_ticket() {
         let (addr, auth) = serve().await;
-        let url = "/api/preview-stream/ws?threadId=thread&tabId=missing";
-        let request = |credential: &str| format!("GET {url} HTTP/1.1\r\n{UPGRADE}\r\n{credential}");
-        assert_eq!(call(addr, &request(""), "").await.0, 401);
-        let session = |scopes: Vec<String>| {
-            auth.issue_session(auth::SessionRequest {
-                scopes,
-                label: None,
-                subject: None,
-                ttl_ms: auth::SESSION_TTL_MS,
-            })
-            .unwrap()
-            .token
-        };
-        let terminal = session(vec!["terminal:operate".into()]);
-        assert_eq!(
-            call(
-                addr,
-                &request(&format!("authorization: Bearer {terminal}")),
-                ""
+        let token = standard_session(&auth);
+        let head = |ticket: &str, extra: &str| {
+            format!(
+                "GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\n{UPGRADE}{extra}"
             )
-            .await
-            .0,
-            403
-        );
-        let read = session(vec!["orchestration:read".into()]);
+        };
+        let bearer = format!("\r\nauthorization: Bearer {token}");
+        for blank in ["", "%20%20"] {
+            assert_eq!(call(addr, &head(blank, &bearer), "").await.0, 101);
+            assert_eq!(call(addr, &head(blank, ""), "").await.0, 401);
+        }
+        let media = auth.issue_ticket(&token, Some("media")).unwrap().unwrap().0;
+        assert_eq!(call(addr, &head(&media, ""), "").await.0, 401);
         assert_eq!(
-            call(addr, &request(&format!("authorization: Bearer {read}")), "")
-                .await
-                .0,
-            404
-        );
-        let blank_ticket = format!(
-            "GET {url}&wsTicket=%20%20 HTTP/1.1\r\n{UPGRADE}\r\nauthorization: Bearer {read}"
-        );
-        assert_eq!(call(addr, &blank_ticket, "").await.0, 404);
-        let ticket = auth.issue_ticket(&read, Some("rpc")).unwrap().unwrap().0;
-        let head = format!("GET {url}&wsTicket={ticket} HTTP/1.1\r\n{UPGRADE}");
-        assert_eq!(call(addr, &head, "").await.0, 401);
-        let ticket = auth.issue_ticket(&read, Some("media")).unwrap().unwrap().0;
-        let head = format!("GET {url}&wsTicket={ticket} HTTP/1.1\r\n{UPGRADE}");
-        assert_eq!(call(addr, &head, "").await.0, 404);
-        assert_eq!(
-            call(addr, &head, "").await.0,
-            404,
-            "media tickets remain usable for reconnects"
+            call(addr, &head(&media, &bearer), "").await.0,
+            401,
+            "a refused ticket does not fall back to the bearer"
         );
     }
 
@@ -4439,49 +4411,59 @@ done
     #[tokio::test(flavor = "current_thread")]
     async fn a_revoked_session_loses_its_open_socket() {
         let (addr, auth) = serve().await;
-        let session = auth
-            .exchange(
-                &held_code(&auth, auth::PAIRING_CODE_TTL_MS).code,
-                None,
-                ClientInfo::default(),
-            )
-            .unwrap();
-        let (ticket, _) = auth
-            .issue_ticket(&session.token, Some("rpc"))
-            .unwrap()
-            .unwrap();
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let request = format!(
-            "GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\nhost: {addr}\r\n{UPGRADE}\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut buf = [0u8; 1024];
-        let n = stream.read(&mut buf).await.unwrap();
-        assert!(buf[..n].starts_with(b"HTTP/1.1 101"));
-        // Connected sockets show in the access list.
-        let listed = auth.client_session(&session.principal.session_id, None);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut connected = listed.is_some_and(|s| s.connected);
-        while !connected && tokio::time::Instant::now() < deadline {
-            tokio::task::yield_now().await;
-            connected = auth
-                .client_session(&session.principal.session_id, None)
-                .is_some_and(|s| s.connected);
-        }
-        assert!(connected);
-        auth.revoke_session(None, &session.principal.session_id)
-            .unwrap()
-            .unwrap();
-        let closed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match stream.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
-                }
+        for end in ["revoke", "logout"] {
+            let session = auth
+                .exchange(
+                    &held_code(&auth, auth::PAIRING_CODE_TTL_MS).code,
+                    None,
+                    ClientInfo::default(),
+                )
+                .unwrap();
+            let (ticket, _) = auth
+                .issue_ticket(&session.token, Some("rpc"))
+                .unwrap()
+                .unwrap();
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\nhost: {addr}\r\n{UPGRADE}\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"HTTP/1.1 101"));
+            // Connected sockets show in the access list.
+            let listed = auth.client_session(&session.principal.session_id, None);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut connected = listed.is_some_and(|s| s.connected);
+            while !connected && tokio::time::Instant::now() < deadline {
+                tokio::task::yield_now().await;
+                connected = auth
+                    .client_session(&session.principal.session_id, None)
+                    .is_some_and(|s| s.connected);
             }
-        })
-        .await;
-        assert!(closed.is_ok(), "the socket stayed open after revocation");
+            assert!(connected);
+            if end == "revoke" {
+                auth.revoke_session(None, &session.principal.session_id)
+                    .unwrap()
+                    .unwrap();
+            } else {
+                let logout = format!(
+                    "POST /api/auth/logout HTTP/1.1\r\nauthorization: Bearer {}",
+                    session.token
+                );
+                assert_eq!(call(addr, &logout, "").await.0, 200);
+            }
+            let closed = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+            })
+            .await;
+            assert!(closed.is_ok(), "the socket stayed open after {end}");
+        }
     }
 
     /// `/ws` answers a permessage-deflate offer and stays plain without one.
@@ -4663,190 +4645,6 @@ done
         })
         .unwrap()
         .token
-    }
-
-    /// The preview viewer socket ends with its session too, on revoke and on logout.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_revoked_session_loses_its_preview_socket() {
-        let root = std::env::temp_dir().join(format!("conn-http-preview-{}", auth::random_hex(6)));
-        let preview = conn_preview::tabs::Preview::with_fixture(
-            root.clone(),
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../conn-preview/tests/fake-chrome.py"),
-        );
-        let opened = preview
-            .invoke("thread", "agent", "open", json!({}))
-            .await
-            .unwrap();
-        let tab = opened["tabId"].as_str().unwrap().to_owned();
-        let (addr, auth) = serve_with_deps(
-            None,
-            crate::methods::Deps {
-                features: crate::feature_ports::ServerFeatures {
-                    preview: Some(preview.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await;
-        for end in ["revoke", "logout"] {
-            let session = auth
-                .issue_session(auth::SessionRequest {
-                    scopes: vec!["orchestration:read".into()],
-                    label: None,
-                    subject: None,
-                    ttl_ms: auth::MAX_TTL_MS,
-                })
-                .unwrap();
-            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let request = format!(
-                "GET /api/preview-stream/ws?threadId=thread&tabId={tab} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {}\r\n{UPGRADE}\r\n\r\n",
-                session.token
-            );
-            stream.write_all(request.as_bytes()).await.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            assert!(
-                buf[..n].starts_with(b"HTTP/1.1 101"),
-                "{end}: {}",
-                String::from_utf8_lossy(&buf[..n])
-            );
-            match end {
-                "revoke" => {
-                    auth.revoke_session(None, &session.principal.session_id)
-                        .unwrap()
-                        .unwrap();
-                }
-                _ => {
-                    let logout = format!(
-                        "POST /api/auth/logout HTTP/1.1\r\nauthorization: Bearer {}",
-                        session.token
-                    );
-                    assert_eq!(call(addr, &logout, "").await.0, 200);
-                }
-            }
-            let closed = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    match stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => continue,
-                    }
-                }
-            })
-            .await;
-            assert!(closed.is_ok(), "the preview socket stayed open after {end}");
-        }
-        preview.shutdown().await;
-        let _ = tokio::fs::remove_dir_all(root).await;
-    }
-
-    /// Revocation ends the preview socket while a viewer command waits on the browser: the
-    /// fake browser never answers `Input.insertText`, and the socket still closes at once.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_preview_socket_closes_mid_command_on_revoke_and_logout() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-        let root = std::env::temp_dir().join(format!("conn-http-hang-{}", auth::random_hex(6)));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("hang-Input.insertText"), "").unwrap();
-        let pending = root.join("pending-Input.insertText");
-        let preview = conn_preview::tabs::Preview::with_fixture(
-            root.clone(),
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../conn-preview/tests/fake-chrome.py"),
-        );
-        let opened = preview
-            .invoke("thread", "agent", "open", json!({}))
-            .await
-            .unwrap();
-        let tab = opened["tabId"].as_str().unwrap().to_owned();
-        let (addr, auth) = serve_with_deps(
-            None,
-            crate::methods::Deps {
-                features: crate::feature_ports::ServerFeatures {
-                    preview: Some(preview.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await;
-        for end in ["revoke", "logout"] {
-            let _ = std::fs::remove_file(&pending);
-            let session = auth
-                .issue_session(auth::SessionRequest {
-                    scopes: vec!["orchestration:read".into(), "preview:operate".into()],
-                    label: None,
-                    subject: None,
-                    ttl_ms: auth::MAX_TTL_MS,
-                })
-                .unwrap();
-            let mut request =
-                format!("ws://{addr}/api/preview-stream/ws?threadId=thread&tabId={tab}")
-                    .into_client_request()
-                    .unwrap();
-            request.headers_mut().insert(
-                "authorization",
-                format!("Bearer {}", session.token).parse().unwrap(),
-            );
-            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let (mut socket, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
-            // The control message first; take control, then send a command the browser holds.
-            let control = socket.next().await.unwrap().unwrap();
-            assert!(matches!(control, Message::Text(_)), "{end}: {control:?}");
-            socket
-                .send(Message::Text(
-                    json!({"type": "takeControl"}).to_string().into(),
-                ))
-                .await
-                .unwrap();
-            socket
-                .send(Message::Text(
-                    json!({"type": "text", "text": "x"}).to_string().into(),
-                ))
-                .await
-                .unwrap();
-            let arrived = tokio::time::timeout(Duration::from_secs(5), async {
-                while !pending.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await;
-            assert!(
-                arrived.is_ok(),
-                "{end}: the command never reached the browser"
-            );
-            match end {
-                "revoke" => {
-                    auth.revoke_session(None, &session.principal.session_id)
-                        .unwrap()
-                        .unwrap();
-                }
-                _ => {
-                    let logout = format!(
-                        "POST /api/auth/logout HTTP/1.1\r\nauthorization: Bearer {}",
-                        session.token
-                    );
-                    assert_eq!(call(addr, &logout, "").await.0, 200);
-                }
-            }
-            // The browser's reply never comes, so only revocation can close the socket.
-            let closed = tokio::time::timeout(Duration::from_secs(5), async {
-                while let Some(Ok(message)) = socket.next().await {
-                    if matches!(message, Message::Close(_)) {
-                        break;
-                    }
-                }
-            })
-            .await;
-            assert!(
-                closed.is_ok(),
-                "the preview socket stayed open mid-command after {end}"
-            );
-        }
-        preview.shutdown().await;
-        let _ = tokio::fs::remove_dir_all(root).await;
     }
 
     /// `CREDENTIAL_RESPONSE_HEADERS`: no cache may keep a token or a ticket.

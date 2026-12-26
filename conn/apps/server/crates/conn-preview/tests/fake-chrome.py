@@ -4,8 +4,6 @@ r = os.fdopen(3, 'rb', buffering=0)
 w = os.fdopen(4, 'wb', buffering=0)
 seq = 0
 closed_targets = 0
-casts = 0
-acks = 0
 downloads = []
 
 def marked(name):
@@ -50,13 +48,12 @@ while True:
     if method == 'Fixture.targets':
         for i in range(40): send({'method':'Target.targetCreated','params':{'targetInfo':{'type':'page','targetId':str(i)}}})
     if method == 'Target.closeTarget': closed_targets += 1
-    if method == 'Page.startScreencast': casts += 1
-    if method == 'Page.screencastFrameAck': acks += 1
     if method == 'Fixture.frame': events = [('Page.screencastFrame', {'sessionId':1,'data':'Zml4dHVyZQ=='})]
+    if method == 'Fixture.dialog': events = [('Page.javascriptDialogOpening', {'type':'confirm','message':'Leave?'})]
     if method == 'Fixture.fileChooser': events = [('Page.fileChooserOpened', {'backendNodeId':42,'mode':params['mode']})]
     if method == 'DOM.describeNode': result = {'node':{'attributes':['type','file','accept','image/png,image/jpeg']}}
     if method == 'Browser.setDownloadBehavior': downloads.append(params)
-    if method == 'Fixture.counts': result = {'closed':closed_targets,'casts':casts,'acks':acks,'downloads':downloads}
+    if method == 'Fixture.counts': result = {'closed':closed_targets,'downloads':downloads}
     if method == 'Target.createBrowserContext':
         seq += 1
         result = {'browserContextId': 'context-' + str(seq)}

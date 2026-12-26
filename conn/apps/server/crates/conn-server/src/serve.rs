@@ -515,7 +515,6 @@ pub async fn serve_with_instances(
     };
     crate::laravel_app::attach_state(&laravel_app, state.clone());
 
-    crate::routes::preview_tunnel::serving_on(addr.port());
     let runtime = RuntimeState::new(&addr.ip().to_string(), addr.port(), conn_support::uuid_v4());
     // The write and its fsync run on a blocking thread, as all file work here does.
     let published = {

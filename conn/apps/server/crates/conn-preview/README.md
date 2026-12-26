@@ -1,6 +1,6 @@
 # conn-preview
 
-Server-owned Chromium for the agent browser, client live views and HTML captures.
+Server-owned Chromium for the agent browser and HTML captures.
 The single Tokio runtime drives CDP over fd 3/4. Blocking spawn, extraction and
 large JSON or base64 work run on `spawn_blocking`.
 
