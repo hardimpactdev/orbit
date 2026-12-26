@@ -52,7 +52,7 @@ impl HostStatus {
         }
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let mut out = Map::new();
         out.insert("status".into(), json!(self.status));
         if let Some(detail) = &self.detail {

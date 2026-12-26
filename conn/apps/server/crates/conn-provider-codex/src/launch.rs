@@ -372,7 +372,7 @@ pub fn initialize_params() -> Value {
 /// Upstream waits can block for an hour; Codex's own MCP timeout must stay above that.
 const MCP_TOOL_TIMEOUT_SECS: u64 = 65 * 60;
 
-/// `CODEX_THREAD_CONFIG`, the per-thread shell variable, and the session's MCP servers.
+/// `CODEX_THREAD_CONFIG`, the per-thread shell variables, and the session's MCP servers.
 fn thread_config(app_thread_id: Option<&str>, mcp: &[McpServer]) -> Value {
     let mut config = json!({
         "tools.update_plan.enabled": true,
@@ -381,6 +381,10 @@ fn thread_config(app_thread_id: Option<&str>, mcp: &[McpServer]) -> Value {
     });
     if let Some(thread_id) = app_thread_id {
         config[format!("shell_environment_policy.set.{AGENT_THREAD_ENV}")] = json!(thread_id);
+    }
+    if let Some(credential) = conn_provider::session_device_credential(mcp) {
+        let name = conn_provider::DEVICE_CREDENTIAL_ENV;
+        config[format!("shell_environment_policy.set.{name}")] = json!(credential);
     }
     for (key, value) in mcp.iter().flat_map(mcp_server_config) {
         config[key] = value;
@@ -1133,6 +1137,28 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
             "a path too"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Threads share one app-server, so each one's shells get their own credential from its
+    /// thread config.
+    #[test]
+    fn device_command_credential_is_set_per_thread() {
+        let name = "shell_environment_policy.set.CONN_DEVICE_CREDENTIAL";
+        let config = |bearer: &str, device_tools| {
+            let server = McpServer {
+                desktop: Default::default(),
+                device_tools,
+                name: "conn".into(),
+                url: "http://127.0.0.1:3773/mcp".into(),
+                headers: vec![("Authorization".into(), format!("Bearer {bearer}"))],
+            };
+            thread_params(Some("t1"), None, &ThreadModel::default(), &[server])["config"].take()
+        };
+        for bearer in ["one", "two"] {
+            let expected = conn_provider::device_credential(bearer);
+            assert_eq!(config(bearer, true)[name], expected);
+        }
+        assert!(config("one", false).get(name).is_none());
     }
 
     #[test]

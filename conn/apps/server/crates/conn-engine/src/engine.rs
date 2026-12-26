@@ -94,6 +94,9 @@ pub struct EngineConfig {
     pub runtime_policy_override: Option<RuntimePolicyOverride>,
     /// Observes each live command output chunk as `(turn item id, chunk)` during tests.
     pub command_output_tap: Option<CommandOutputTap>,
+    /// Credentials of the server that its agents' processes inherit. No provider event that
+    /// holds one is streamed or stored with it ([`conn_provider::EventRedactor`]).
+    pub inherited_credentials: Vec<String>,
     /// Stored timestamps and idle release use the system clock unless a test supplies a
     /// [`crate::ManualClock`].
     pub clock: Arc<dyn crate::Clock>,
@@ -184,6 +187,7 @@ impl EngineConfig {
             folder_launch: true,
             runtime_policy_override: None,
             command_output_tap: None,
+            inherited_credentials: Vec::new(),
             clock: Arc::new(crate::SystemClock),
             zone: jiff::tz::TimeZone::system(),
             recover_runs: true,
@@ -373,6 +377,8 @@ pub(crate) struct Inner {
     pub(crate) policy_override: Option<RuntimePolicyOverride>,
     /// [`EngineConfig::command_output_tap`].
     pub(crate) output_tap: Option<CommandOutputTap>,
+    /// [`EngineConfig::inherited_credentials`].
+    pub(crate) inherited_credentials: Vec<String>,
     /// [`EngineConfig::clock`].
     pub(crate) clock: Arc<dyn crate::Clock>,
     /// [`EngineConfig::idle_session`].
@@ -685,6 +691,7 @@ impl SqliteEngine {
                 dirty_watch: crate::dirty_watch::WorkspaceDirtyTracker::default(),
                 policy_override: config.runtime_policy_override.clone(),
                 output_tap: config.command_output_tap.clone(),
+                inherited_credentials: config.inherited_credentials.clone(),
                 clock: config.clock.clone(),
                 idle_session: config.idle_session,
                 effects_wake,

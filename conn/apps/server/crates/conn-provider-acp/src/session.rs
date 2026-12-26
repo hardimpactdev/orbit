@@ -5012,7 +5012,7 @@ fn xai_prompt_complete(method: &str, params: &Value) -> Option<(String, PromptOu
 
 /// `acpMcpContext` + `sessionMcpServers` for each `/mcp` server (see
 /// `Inner::session_mcp_servers`).
-pub(crate) fn apply_thread_environment(
+pub fn apply_thread_environment(
     env: &mut Vec<(String, String)>,
     thread_id: &str,
     servers: &[McpServer],
@@ -5036,6 +5036,10 @@ pub(crate) fn apply_thread_environment(
     ] {
         env.retain(|(k, _)| k != name);
         env.push((name.to_owned(), value.to_owned()));
+    }
+    env.retain(|(k, _)| k != conn_provider::DEVICE_CREDENTIAL_ENV);
+    if let Some(credential) = conn_provider::session_device_credential(servers) {
+        env.push((conn_provider::DEVICE_CREDENTIAL_ENV.to_owned(), credential));
     }
 }
 
@@ -7190,7 +7194,7 @@ mod mcp_tests {
     fn thread_environment_carries_the_threads_credential() {
         let server = conn_provider::McpServer {
             desktop: Default::default(),
-            device_tools: false,
+            device_tools: true,
             name: "conn".into(),
             url: "http://127.0.0.1:1/mcp".into(),
             headers: vec![("Authorization".into(), "Bearer own".into())],
@@ -7217,6 +7221,10 @@ mod mcp_tests {
         assert_eq!(get("CONN_ACP_MCP_AUTHORIZATION"), ["Bearer own"]);
         assert_eq!(get("CONN_ACP_MCP_ENDPOINT"), ["http://127.0.0.1:1/mcp"]);
         assert_eq!(get("CONN_THREAD_ID"), ["thread-1"]);
+        assert_eq!(
+            get(conn_provider::DEVICE_CREDENTIAL_ENV),
+            [conn_provider::device_credential("own")]
+        );
         assert_eq!(get("PATH"), ["/bin"]);
     }
 }

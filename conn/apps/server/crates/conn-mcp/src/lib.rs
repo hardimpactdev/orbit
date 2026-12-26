@@ -47,6 +47,7 @@ pub use ports::{
     ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit,
     SecretsPort, TestLoginsPort,
 };
+pub use tools::devices::DeviceCommandError;
 pub use transport::Reply;
 pub use worktrees::WorktreeConfig;
 
@@ -56,7 +57,7 @@ pub use worktrees::WorktreeConfig;
 pub struct Features {
     /// The browser: preview tabs and the HTML preview.
     pub preview: Option<conn_preview::tabs::Preview>,
-    /// Device hosts; without them the device tools answer that device access is off.
+    /// The device service; the device tools are offered only while it reaches Macs for agents.
     pub devices: Option<conn_devices::Devices>,
     /// Scheduled tasks; without it the scheduled task tools answer that they are not served.
     pub scheduled_tasks: Option<Arc<dyn ScheduledTasksPort>>,
@@ -617,6 +618,43 @@ impl McpService {
 
     pub fn resolve_thread_token(&self, token: &str) -> Option<ThreadCaller> {
         self.lock_credentials().resolve(token)
+    }
+
+    pub(crate) fn resolve_device_credential(&self, credential: &str) -> Option<ThreadCaller> {
+        self.lock_credentials().resolve_device(credential)
+    }
+
+    /// The device service, when `caller` may use the device tools at all.
+    pub(crate) fn devices_for(&self, caller: &ThreadCaller) -> Option<&conn_devices::Devices> {
+        let devices = self.config.features.devices.as_ref();
+        devices.filter(|devices| caller.device && devices.serves_agents())
+    }
+
+    /// Whether discovery shows `tool`: the device tools only to a caller that can use them.
+    pub(crate) fn shows(&self, tool: &str, caller: &Caller) -> bool {
+        !tool.starts_with("device_")
+            || matches!(caller, Caller::Thread(thread) if self.devices_for(thread).is_some())
+    }
+
+    /// This server's own origin, as programs on this machine call it.
+    pub(crate) fn origin(&self) -> &str {
+        self.endpoint.trim_end_matches("/mcp")
+    }
+
+    /// Whether a peer at `ip` is on this machine.
+    pub fn is_local_peer(&self, ip: std::net::IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        ip.is_loopback() || ip == self.config.listen_address.ip().to_canonical()
+    }
+
+    /// Runs one action of the device command `id` for the agent session that holds `credential`.
+    pub async fn run_device_command(
+        self: &Arc<Self>,
+        credential: &str,
+        id: &str,
+        action: conn_devices::Action,
+    ) -> Result<(), DeviceCommandError> {
+        tools::devices::run_command(self, credential, id, action).await
     }
 
     /// Keeps a thread's tokens alive while its provider still runs turns.

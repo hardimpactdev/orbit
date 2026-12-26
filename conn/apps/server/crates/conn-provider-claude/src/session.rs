@@ -2763,7 +2763,16 @@ impl ClaudeSession {
         helper_hold: &mut Option<conn_provider_support::sdk_host::HelperHold>,
     ) -> ProviderResult<()> {
         let inner = &self.inner;
-        let env = inner.environment(&input.thread_id, input.resume).await;
+        let mut env = inner.environment(&input.thread_id, input.resume).await;
+        env.remove(conn_provider::DEVICE_CREDENTIAL_ENV);
+        if let Some(credential) =
+            conn_provider::session_device_credential(&inner.lock().mcp_servers)
+        {
+            env.insert(
+                conn_provider::DEVICE_CREDENTIAL_ENV.into(),
+                json!(credential),
+            );
+        }
         // Upstream resolves a relative CLAUDE_CODE_TMPDIR against the real cwd; this uses the cwd
         // as given (it differs only through a symlinked cwd and a relative value).
         let cwd_path = input.cwd.as_deref().map(std::path::Path::new);

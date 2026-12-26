@@ -630,6 +630,56 @@ pub const SERVICES_URL_VAR: &str = "ORBIT_SERVICES_URL";
 /// The Instance credential the services door checks, sent as `Authorization: Bearer`.
 pub const MODEL_KEY_VAR: &str = "ORBIT_MODEL_KEY";
 
+/// The variables that carry the Instance credential to the agents, as its host writes them with
+/// model forwarding on (`crates/ai-forwarder/src/http.rs` at the repository root).
+const CREDENTIAL_VARS: [&str; 3] = [MODEL_KEY_VAR, "ANTHROPIC_AUTH_TOKEN", "ROUTER_TOKEN"];
+
+/// The credentials this server's agents inherit from it, for
+/// [`conn_engine::EngineConfig::inherited_credentials`].
+pub(crate) fn inherited_credentials(read: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let read = |name: &&str| Some(read(name)?.trim().to_owned());
+    let mut values: Vec<String> = CREDENTIAL_VARS.iter().filter_map(read).collect();
+    values.sort();
+    values.dedup();
+    values
+}
+
+/// How the device tools reach Macs: through this Instance's services door, with its own
+/// credential. `None` outside a Linux Instance, where agents get no device tools: a Mac's door
+/// serves no device route to its VMs.
+pub(crate) fn mac_access() -> Option<conn_devices::MacAccess> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let door = std::env::var_os(SERVICES_URL_VAR)?;
+    let key = std::env::var(MODEL_KEY_VAR).ok();
+    // Read at start: an update replaces the file, and the path then names the new one.
+    let access = std::env::current_exe()
+        .map_err(|_| "this server's executable has no path".to_owned())
+        .and_then(|program| device_door(&door.to_string_lossy(), key.as_deref(), program));
+    access
+        .inspect_err(|error| eprintln!("conn-server: agents get no device tools: {error}"))
+        .ok()
+}
+
+fn device_door(
+    services_url: &str,
+    model_key: Option<&str>,
+    program: std::path::PathBuf,
+) -> Result<conn_devices::MacAccess, String> {
+    Ok(conn_devices::MacAccess {
+        door: services_door_base(services_url)?,
+        credential: services_key(model_key)?.expose().to_owned(),
+        program,
+    })
+}
+
+fn services_key(model_key: Option<&str>) -> Result<Secret, String> {
+    model_key.and_then(Secret::non_empty).ok_or_else(|| {
+        format!("{SERVICES_URL_VAR} is set, but {MODEL_KEY_VAR} is missing or empty")
+    })
+}
+
 /// Sends one prepared request: [`http_client::send`], or a fake in tests.
 type HttpSend = Arc<
     dyn Fn(
@@ -700,9 +750,7 @@ fn services_door_transport_with(
     send: HttpSend,
 ) -> Result<HubTransport, String> {
     let base = services_door_base(services_url)?;
-    let key = model_key.and_then(Secret::non_empty).ok_or_else(|| {
-        format!("{SERVICES_URL_VAR} is set, but {MODEL_KEY_VAR} is missing or empty")
-    })?;
+    let key = services_key(model_key)?;
     Ok(hub_http_transport(base, Some(key), send))
 }
 
@@ -1646,6 +1694,36 @@ mod tests {
             assert!(error.contains(SERVICES_URL_VAR), "{error}");
             assert!(url.is_empty() || !error.contains(url.trim()), "{error}");
             assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn device_command_agents_inherit_the_instance_credential_under_three_names() {
+        for name in ["ORBIT_MODEL_KEY", "ANTHROPIC_AUTH_TOKEN", "ROUTER_TOKEN"] {
+            let only = |asked: &str| (asked == name).then(|| "synthetic-key".to_owned());
+            assert_eq!(inherited_credentials(only), ["synthetic-key"], "{name}");
+        }
+        let all = |_: &str| Some("synthetic-key".to_owned());
+        assert_eq!(inherited_credentials(all), ["synthetic-key"]);
+    }
+
+    #[test]
+    fn device_session_door_is_the_private_bridge_and_needs_the_key() {
+        let door = |url: &str, key: Option<&str>| device_door(url, key, "/bin/conn-server".into());
+        let access = door("http://10.253.7.1:8319", Some("synthetic-key")).unwrap();
+        assert_eq!(access.door, "http://10.253.7.1:8319");
+        assert!(!format!("{access:?}").contains("synthetic-key"));
+        for (url, key) in [
+            ("https://hub.example", Some("synthetic-key")),
+            (
+                "http://user:synthetic-key@10.253.7.1:8319",
+                Some("synthetic-key"),
+            ),
+            ("http://10.253.7.1:8319", None),
+            ("http://10.253.7.1:8319", Some("")),
+        ] {
+            let error = door(url, key).unwrap_err();
+            assert!(!error.contains("synthetic-key"), "{error}");
         }
     }
 

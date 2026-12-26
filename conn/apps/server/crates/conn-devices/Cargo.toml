@@ -1,6 +1,6 @@
 [package]
 name = "conn-devices"
-description = "Device hosts for the Device panel and the device tools: simulators on this machine or on a Mac over SSH."
+description = "The Macs of the device tools, through Orbit, and the Device panel's own hosts: this machine or a Mac over SSH."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 conn-support.workspace = true
+# The typed operations a Mac takes (`device_relay`), as Orbit Agent and the host's door read them.
+conn-hub-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `process`: simctl, ssh, npm and the hub run as child processes; `fs` for tokio's file reads.

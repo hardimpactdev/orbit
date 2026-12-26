@@ -2788,6 +2788,9 @@ impl Inner {
         // transaction so bursts avoid per-event lock/WAL/thread_shell amplification.
         let mut pending_drafts: Vec<Draft> = Vec::new();
         let mut output_progress = OutputProgress::default();
+        // Each event passes it as it comes in, so nothing below streams or stores a credential.
+        let servers = live.tools.as_ref().map_or(&[][..], |tools| &tools.servers);
+        let mut redactor = conn_provider::EventRedactor::new(servers, &self.inherited_credentials);
         loop {
             let drain = ahead.is_empty() || marks.iter().any(|(mark, _)| *mark <= taken);
             let output_next = matches!(
@@ -2823,7 +2826,7 @@ impl Inner {
             let next = match (ahead.pop_front(), wake, closing) {
                 (Some(event), _, _) => Next::Event(Some(event)),
                 (None, _, Some(closed)) => match events.try_recv() {
-                    Ok(event) => Next::Event(Some(event)),
+                    Ok(event) => Next::Event(Some(redactor.event(event))),
                     Err(_) if closed == conn_provider::Closed::RuntimeShared => Next::Drained,
                     Err(_) => Next::Event(None),
                 },
@@ -2838,7 +2841,9 @@ impl Inner {
                         }
                     };
                     tokio::select! {
-                        event = events.recv() => Next::Event(event),
+                        event = events.recv() => {
+                            Next::Event(event.map(|event| redactor.event(event)))
+                        }
                         () = live.closed.notified() => Next::Closed,
                         () = live.stored_wanted.notified() => {
                             Next::Stored((ahead.len() + events.len()) as u64)
@@ -2896,7 +2901,7 @@ impl Inner {
             while ahead.len() < LOOKAHEAD
                 && let Ok(next) = events.try_recv()
             {
-                ahead.push_back(next);
+                ahead.push_back(redactor.event(next));
             }
             if !self.shutting_down() {
                 let mut kept = std::collections::VecDeque::with_capacity(ahead.len());
@@ -3316,6 +3321,9 @@ impl Inner {
                 }
             }
             if let Some((owner, item)) = ended_command {
+                if let Some(rest) = redactor.finish(&owner, &item) {
+                    self.command_output.append(&owner, &item, &rest);
+                }
                 self.command_output.finish(&owner, &item);
             }
             if let Some(command) = pushed {
@@ -3360,7 +3368,14 @@ impl Inner {
         }
         // Either way its folder may be free now.
         if (removed || left_detached) && !self.shutting_down() {
+            self.session_ended(&live);
             self.session_released();
+        }
+    }
+
+    fn session_ended(&self, live: &LiveThread) {
+        if let (Some(host), Some(tools)) = (&self.host, &live.tools) {
+            host.session_ended(&tools.key);
         }
     }
 
@@ -4679,6 +4694,8 @@ impl Inner {
         // says so (`TerminalCause::SessionClosed`), so it detaches the run instead of
         // ending it as a Stop; a Stop the provider confirmed before keeps its status.
         let closed = live.session.close().await;
+        // Before the tools are kept: the thread's next session may get the same ones.
+        self.session_ended(&live);
         let instance = self
             .providers
             .resolve(&live.instance)
