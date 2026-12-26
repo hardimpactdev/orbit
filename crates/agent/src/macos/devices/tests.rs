@@ -347,6 +347,19 @@ impl Host for Arc<Mac> {
     }
 }
 
+/// One pass that fails the test, not hangs it, when it waits for something.
+fn pass_in_time(mac: &Arc<Mac>, supervisor: &Arc<Supervisor>, seconds: u64) {
+    let (done, passed) = std::sync::mpsc::channel();
+    let (mac, supervisor) = (Arc::clone(mac), Arc::clone(supervisor));
+    std::thread::spawn(move || {
+        mac.pass(&supervisor, seconds);
+        let _ = done.send(());
+    });
+    passed
+        .recv_timeout(Duration::from_secs(20))
+        .expect("supervision goes on during another package write");
+}
+
 /// The Hub's inventory with a Homebrew Node.
 fn node_policy(pinned: bool) -> orbit_proto::managed::Inventory {
     orbit_proto::managed::Inventory {
@@ -852,6 +865,26 @@ fn devices_lifecycle_postponed_update_needs_the_hubs_current_policy() {
         }
         assert_eq!(mac.counts(), (before.0, before.1 + 2));
 
+        // A long upgrade of something else holds the package lock when the next question is due. The devices stay ready,
+        // and a switch to another user still stops them at once.
+        let writes = restarted.sync.mutation_lock();
+        let writing = writes.blocking_lock();
+        for _ in 0..8 {
+            pass_in_time(&mac, &restarted, 5);
+            assert_eq!(statuses(&restarted), ready);
+        }
+        mac.state().console = mac.uid + 1;
+        pass_in_time(&mac, &restarted, 5);
+        assert!(mac.state().services.is_empty());
+        assert_eq!(endpoints(&restarted), None);
+        assert_eq!(statuses(&restarted), STARTING);
+        assert!(detail(&restarted).contains("log in"));
+        drop(writing);
+        mac.state().console = mac.uid;
+        restarted.supervise();
+        assert_eq!(statuses(&restarted), ready);
+        assert_eq!(mac.counts(), (before.0, before.1 + 4));
+
         // The Hub's answer decides, once. Without an update the running services stay as they are.
         mac.state().policy = Some(answer);
         for _ in 0..8 {
@@ -860,7 +893,7 @@ fn devices_lifecycle_postponed_update_needs_the_hubs_current_policy() {
         }
         assert_eq!(
             mac.counts(),
-            (before.0 + updates, before.1 + 2 + 2 * updates)
+            (before.0 + updates, before.1 + 4 + 2 * updates)
         );
     }
 }

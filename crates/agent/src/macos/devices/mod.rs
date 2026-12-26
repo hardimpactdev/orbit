@@ -295,8 +295,12 @@ impl Supervisor {
         {
             return Ok(());
         }
+        // Never wait here: another upgrade can hold the lock for an hour, and only this pass stops the services when the
+        // console changes. The update stays postponed until a later pass.
         let writes = self.sync.mutation_lock();
-        let _writing = writes.blocking_lock();
+        let Ok(_writing) = writes.try_lock() else {
+            return Ok(());
+        };
         let Some(policy) = self.host.policy() else {
             self.progress().ask_policy_at = Some(now + POLICY_RETRY);
             return Ok(());
@@ -523,8 +527,10 @@ impl Supervisor {
                 Err("tool.installed_version_mismatch".to_owned())
             } else {
                 let writes = self.sync.mutation_lock();
-                let _writing = writes.blocking_lock();
-                // Another write may have held the lock for long.
+                // A write that began since the step. The next pass looks again.
+                let Ok(_writing) = writes.try_lock() else {
+                    return;
+                };
                 match self.write(&tool.order()) {
                     None => continue,
                     // Only the code: a package manager's output can hold registry credentials.
