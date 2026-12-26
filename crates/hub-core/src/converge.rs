@@ -129,9 +129,17 @@ impl NodeStates {
             || reported
                 .get(&received.state.node)
                 .is_none_or(|old| shown(&old.state) != shown(&received.state));
+        // A report has the time its reading began, so one that began before a converge can arrive after the receipt
+        // of it. A time ahead of the Hub's came from a wrong clock and holds nothing back.
+        let late = previous.is_some_and(|held| {
+            received.state.observed_at < held.state.observed_at
+                && held.state.observed_at <= received_at
+        });
         reported.insert(received.state.node.clone(), received.clone());
         drop(reported);
-        reports.insert(received.state.node.clone(), received);
+        if !late {
+            reports.insert(received.state.node.clone(), received);
+        }
         changed
     }
 
@@ -2989,6 +2997,32 @@ mod tests {
         newer_receipt.settings = "newer-receipt".into();
         states.record_receipt(newer_receipt.clone(), now);
         assert_eq!(states.latest("n1"), Some(newer_receipt));
+    }
+
+    #[test]
+    fn a_report_that_began_before_a_receipt_cannot_replace_it() {
+        let states = NodeStates::default();
+        let now = Utc::now();
+        let at = |seconds| now + TimeDelta::seconds(seconds);
+        let state = |seconds, settings: &str| {
+            let mut state = observed();
+            state.observed_at = at(seconds);
+            state.settings = settings.into();
+            state
+        };
+        states.record_receipt(state(5, "converged"), at(6));
+        let late = state(1, "before");
+        states.record(late.clone(), at(7));
+        assert_eq!(states.latest("n1").unwrap().settings, "converged");
+        // The report itself is kept as what the bucket said last.
+        assert_eq!(states.reported("n1"), Some(late));
+        states.record(state(8, "next"), at(9));
+        assert_eq!(states.latest("n1").unwrap().settings, "next");
+
+        // The clock was an hour ahead and is right again.
+        states.record(state(3600, "ahead"), at(10));
+        states.record(state(11, "corrected"), at(12));
+        assert_eq!(states.latest("n1").unwrap().settings, "corrected");
     }
 
     #[test]
