@@ -2788,6 +2788,8 @@ impl Inner {
         // transaction so bursts avoid per-event lock/WAL/thread_shell amplification.
         let mut pending_drafts: Vec<Draft> = Vec::new();
         let mut output_progress = OutputProgress::default();
+        // Each event passes it as it comes in, so nothing below streams or stores a credential.
+        let mut redactor = conn_provider::EventRedactor::default();
         loop {
             let drain = ahead.is_empty() || marks.iter().any(|(mark, _)| *mark <= taken);
             let output_next = matches!(
@@ -2823,7 +2825,7 @@ impl Inner {
             let next = match (ahead.pop_front(), wake, closing) {
                 (Some(event), _, _) => Next::Event(Some(event)),
                 (None, _, Some(closed)) => match events.try_recv() {
-                    Ok(event) => Next::Event(Some(event)),
+                    Ok(event) => Next::Event(Some(redactor.event(event))),
                     Err(_) if closed == conn_provider::Closed::RuntimeShared => Next::Drained,
                     Err(_) => Next::Event(None),
                 },
@@ -2838,7 +2840,9 @@ impl Inner {
                         }
                     };
                     tokio::select! {
-                        event = events.recv() => Next::Event(event),
+                        event = events.recv() => {
+                            Next::Event(event.map(|event| redactor.event(event)))
+                        }
                         () = live.closed.notified() => Next::Closed,
                         () = live.stored_wanted.notified() => {
                             Next::Stored((ahead.len() + events.len()) as u64)
@@ -2896,7 +2900,7 @@ impl Inner {
             while ahead.len() < LOOKAHEAD
                 && let Ok(next) = events.try_recv()
             {
-                ahead.push_back(next);
+                ahead.push_back(redactor.event(next));
             }
             if !self.shutting_down() {
                 let mut kept = std::collections::VecDeque::with_capacity(ahead.len());
@@ -3316,6 +3320,9 @@ impl Inner {
                 }
             }
             if let Some((owner, item)) = ended_command {
+                if let Some(rest) = redactor.finish(&owner, &item) {
+                    self.command_output.append(&owner, &item, &rest);
+                }
                 self.command_output.finish(&owner, &item);
             }
             if let Some(command) = pushed {

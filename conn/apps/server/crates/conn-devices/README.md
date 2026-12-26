@@ -48,11 +48,14 @@ command also ends with the agent session, also where a shared process (Codex's `
 the credential for the thread's next one. Permission that comes back revives neither.
 
 A started emulator changes its ID from its name to its serial. `device_open` gives out the session
-only once it knows the new ID, and closes it otherwise.
+only once it knows the new ID, and closes it otherwise. A failed or replaced open leaves the
+thread's sessions at once. While the Hub gives no answer for its close, it is tried again in the
+background, so its place on the host is freed.
 
-Processes of one user in one Instance can read each other's environment, so this keeps agents
-apart, not hostile programs. A credential an agent prints is redacted where other threads read its
-activity (`conn-mcp/src/view.rs`).
+An agent, or a build it runs, may print its environment. The engine takes the credential out of
+every provider event as it comes in (`conn-provider/src/device_credential.rs`), also where it is
+split over output chunks, so no stream, stored row or cold copy has it. Processes of one user in one
+Instance can still read each other's environment: this keeps agents apart, not hostile programs.
 
 Without `ORBIT_SERVICES_URL` and `ORBIT_MODEL_KEY`, and on macOS, agents get no device tools.
 

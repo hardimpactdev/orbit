@@ -279,6 +279,10 @@ struct Server {
     host: Arc<Host>,
     mcp: Arc<McpService>,
     servers: Arc<Mutex<Vec<conn_provider::McpServer>>>,
+    /// The newest provider session's events, as its provider sends them.
+    events: Arc<Mutex<Option<tokio::sync::mpsc::WeakSender<conn_provider::ProviderEvent>>>>,
+    /// What live command output clients were sent.
+    streamed: Arc<Mutex<String>>,
 }
 
 impl Drop for Server {
@@ -306,7 +310,8 @@ impl Server {
         ));
         let root = dir.to_string_lossy().into_owned();
         let project = SqliteEngine::project_id_for(&root);
-        let servers = fake.mcp_servers.clone();
+        let (servers, events) = (fake.mcp_servers.clone(), fake.last_events.clone());
+        let streamed = Arc::new(Mutex::new(String::new()));
         let mut config = EngineConfig::new(dir.join("engine.sqlite"));
         config.projects = vec![ProjectConfig {
             title: "Project".into(),
@@ -314,6 +319,10 @@ impl Server {
         }];
         config.providers = vec![Arc::new(fake)];
         config.host = Some(host.clone());
+        let tapped = streamed.clone();
+        config.command_output_tap = Some(Arc::new(move |_, chunk| {
+            tapped.lock().unwrap().push_str(chunk)
+        }));
         let engine = Arc::new(SqliteEngine::open(config).unwrap());
         let devices = Devices::start(conn_devices::Config {
             state_dir: dir.clone(),
@@ -366,6 +375,8 @@ impl Server {
             host,
             mcp,
             servers,
+            events,
+            streamed,
         }
     }
 
@@ -910,6 +921,17 @@ async fn device_session_needs_the_started_emulators_id() {
         assert!(error.contains(says), "{error}");
         let left = server.door.state().sessions.len();
         assert_eq!(left, usize::from(close_fails), "{code}");
+        // Whatever the door still holds, the thread has nothing open: not to list, not to see.
+        server.door.allow("mini");
+        let listed = agent.ok("device_list", json!({})).await;
+        assert_eq!(listed["open"], json!([]), "{code}");
+        for args in [json!({}), json!({"deviceId": "Pixel_9"})] {
+            let error = agent.error("device_screenshot", args).await;
+            assert!(
+                error.contains("not open") || error.contains("No device is open"),
+                "{error}"
+            );
+        }
         server.door.state().close_fails = false;
 
         // The next listing names it by serial. One command drives it, and closing it ends that.
@@ -923,8 +945,10 @@ async fn device_session_needs_the_started_emulators_id() {
             .await;
         let (ran, text) = shell(&command, "tap 1 2", &agent).await;
         assert!(!ran && text.contains("has ended"), "{text}");
-        agent.ok("device_close", json!({})).await;
-        assert_eq!(server.door.state().sessions.len(), 0, "{code}");
+        let error = agent.error("device_screenshot", json!({})).await;
+        assert!(error.contains("No device is open"), "{error}");
+        // The failed open's place on the host is freed without another close.
+        until(|| server.door.state().sessions.is_empty().then_some(())).await;
         server.engine.shutdown().await;
     }
 }
@@ -1090,6 +1114,89 @@ async fn device_command_ends_with_its_session() {
         );
     }
     server.engine.shutdown().await;
+}
+
+/// An agent or a build prints its environment. The credential is in it, and in nothing the server
+/// streams, stores or shows: not in output deltas, wherever a chunk ends, nor in the completed
+/// command, its cold copy, or another thread's view of it.
+#[tokio::test(flavor = "current_thread")]
+async fn device_command_credential_leaves_no_trace_when_it_is_printed() {
+    let server = Server::start().await;
+    let turns = conn_engine::TurnStore::open(&server.dir.join("turns-v3.sqlite")).unwrap();
+    let hub = conn_engine::ThreadActorHub::new(Arc::new(turns));
+    server.engine.attach_turn_hub(Arc::new(hub));
+    let owner = server.agent("owner", "hang").await;
+    let credential = owner.credential.clone().unwrap();
+    let events = server
+        .events
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    let send = async |event: conn_provider::ProviderEvent| events.send(event).await.unwrap();
+    let projection = server
+        .engine
+        .get_thread_projection("owner".into())
+        .await
+        .unwrap();
+    let run = projection["runs"][0]["id"].clone();
+    let item = |id: &str, status: &str, output: Value| {
+        let item = json!({
+            "id": id, "threadId": "owner", "type": "command_execution", "runId": run,
+            "ordinal": 5, "status": status, "title": null, "nodeId": null,
+            "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null,
+            "parentItemId": null, "startedAt": null, "completedAt": null,
+            "updatedAt": "2026-12-26T00:00:00.000Z", "input": "env", "output": output,
+        });
+        conn_provider::ProviderEvent::TurnItemUpdated {
+            turn_item: conn_contract::from_json(item).unwrap(),
+        }
+    };
+    let dump = format!("HOME=/home/agent\nCONN_DEVICE_CREDENTIAL={credential}\nLANG=C\n");
+    let clean = "HOME=/home/agent\nCONN_DEVICE_CREDENTIAL=[REDACTED]\nLANG=C\n";
+    send(item("dump", "running", Value::Null)).await;
+    // The first chunk ends inside the credential, the second inside its last digits.
+    let (first, rest) = dump.split_at(50);
+    let (second, third) = rest.split_at(60);
+    assert!(!first.contains(&credential) && !third.contains(&credential));
+    for chunk in [first, second, third] {
+        send(conn_provider::ProviderEvent::CommandOutputDelta {
+            thread_id: "owner".into(),
+            item_id: "dump".into(),
+            chunk: chunk.into(),
+        })
+        .await;
+    }
+    until(|| (*server.streamed.lock().unwrap() == clean).then_some(())).await;
+    send(item("dump", "completed", json!(dump))).await;
+    // Larger than what stays inline, so its whole text goes to the cold copy.
+    let build = format!("{}{dump}", "compiling\n".repeat(40_000));
+    send(item("build", "completed", json!(build))).await;
+
+    let reader = server.agent("reader", "hang").await;
+    let mut seen = Value::Null;
+    for _ in 0..500 {
+        let args = json!({"threadId": "owner", "view": "activity", "limit": 50});
+        seen = reader.ok("conn_thread_read", args).await;
+        if seen.to_string().contains("compiling") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seen = seen.to_string();
+    assert!(seen.contains("CONN_DEVICE_CREDENTIAL=[REDACTED]"), "{seen}");
+    server.engine.shutdown().await;
+    let written = server.written();
+    assert!(written.contains("CONN_DEVICE_CREDENTIAL=[REDACTED]"));
+    for text in [seen.as_str(), &written] {
+        assert!(!text.contains("conn-device-"), "a credential was kept");
+        assert!(
+            !text.contains(&credential[20..40]),
+            "a part of one was kept"
+        );
+    }
 }
 
 /// A shared process (Codex's `app-server`) keeps a thread's credential through a worktree handoff

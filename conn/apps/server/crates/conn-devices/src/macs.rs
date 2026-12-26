@@ -33,6 +33,9 @@ const NODES_PATH: &str = "/api/v1/devices/nodes";
 const NODES_TIMEOUT: Duration = Duration::from_secs(20);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(100);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(330);
+/// The first wait before a session nobody uses is closed again, and the longest.
+const RELEASE_RETRY: Duration = Duration::from_secs(1);
+const MAX_RELEASE_RETRY: Duration = Duration::from_mins(1);
 /// The door ends a session without an operation after this long.
 const IDLE: Duration = Duration::from_mins(30);
 
@@ -274,6 +277,9 @@ fn selects(
 #[derive(Default)]
 struct Table {
     open: Vec<MacSession>,
+    /// Sessions nobody uses any more that still take a place on the host: a failed or replaced
+    /// open. No tool sees them; [`Macs::release`] closes them.
+    leaving: Vec<MacSession>,
     /// The `device_open` calls that run. A close, or the end of the agent session, takes the
     /// entry, and the call then closes what it opened.
     opening: Vec<Opening>,
@@ -525,7 +531,7 @@ impl Macs {
     }
 
     async fn finish_open(
-        &self,
+        self: &Arc<Self>,
         ticket: Ticket,
         session: Session,
         mac: String,
@@ -568,7 +574,7 @@ impl Macs {
         } else {
             Ok(())
         };
-        let (result, ending) = {
+        let (result, leaving) = {
             let mut table = crate::lock(&self.table);
             let wanted = table.take(ticket.id);
             let result = match identified {
@@ -576,24 +582,54 @@ impl Macs {
                 Ok(()) if !wanted => Err(DeviceError::tool(CLOSED_MEANWHILE)),
                 Ok(()) => Ok(()),
             };
-            // What ends stays listed without a command until the door has closed it.
-            let ending = if result.is_ok() {
+            let leaving = if result.is_ok() {
                 let s = &opened.session;
                 let (host, device) = (Some(s.host_id.as_str()), Some(s.device_id.as_str()));
-                let replaced = table.end_matching(&s.thread_id, host, device);
+                let (replaced, kept) = std::mem::take(&mut table.open)
+                    .into_iter()
+                    .partition(|open| selects(&open.session, &s.thread_id, host, device));
+                table.open = kept;
                 opened.command = Some((conn_support::uuid_v4(), ticket.owner.clone()));
+                table.open.push(opened.clone());
                 replaced
             } else {
                 vec![opened.clone()]
             };
-            table.open.push(opened.clone());
-            (result, ending)
+            table.leaving.extend(leaving.iter().cloned());
+            (result, leaving)
         };
-        for old in ending {
-            // One that cannot be closed now is closed with the thread, or once it is idle.
-            let _ = self.end(&old).await;
+        for old in leaving {
+            self.release(old).await;
         }
         result.map(|()| opened)
+    }
+
+    /// Closes a session nobody uses. While the host gets no answer for it from the Hub, it is
+    /// tried again behind the caller's back, until the host ends it as idle.
+    async fn release(self: &Arc<Self>, session: MacSession) {
+        if self.left(&session).await {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut wait = RELEASE_RETRY;
+            while session.used.elapsed() < IDLE {
+                tokio::time::sleep(wait).await;
+                if this.left(&session).await {
+                    return;
+                }
+                wait = (wait * 2).min(MAX_RELEASE_RETRY);
+            }
+            this.forget(&session.id);
+        });
+    }
+
+    /// Asks for the close of a session in [`Table::leaving`]. Whether it has ended, also by a
+    /// refusal, which ends every session on its Mac.
+    async fn left(&self, session: &MacSession) -> bool {
+        let _ = self.end(session).await;
+        let table = crate::lock(&self.table);
+        !table.leaving.iter().any(|open| open.id == session.id)
     }
 
     /// Finds the ID of the emulator this session started: a stopped one goes by its name, a
@@ -712,13 +748,17 @@ impl Macs {
     }
 
     fn forget(&self, id: &str) {
-        crate::lock(&self.table).open.retain(|open| open.id != id);
+        let mut table = crate::lock(&self.table);
+        table.open.retain(|open| open.id != id);
+        table.leaving.retain(|open| open.id != id);
     }
 
     /// Drops the sessions the door ended with this answer.
     fn follow(&self, mac: &str, denied: Denied) {
         if denied.ends_access() {
-            crate::lock(&self.table).open.retain(|open| open.mac != mac);
+            let mut table = crate::lock(&self.table);
+            table.open.retain(|open| open.mac != mac);
+            table.leaving.retain(|open| open.mac != mac);
         }
     }
 
@@ -750,7 +790,8 @@ impl Macs {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Asks the door to close a session and forgets it once it has ended.
+    /// Asks the door to close a session and forgets it once it has ended. An error says why it
+    /// may still be open, or that the Hub refused, which ends it too.
     async fn end(&self, open: &MacSession) -> Result<(), DeviceError> {
         match self.on_session(open, &open.close()).await {
             Ok(_) => {
@@ -780,7 +821,9 @@ impl Macs {
         let open = {
             let mut table = crate::lock(&self.table);
             table.opening.clear();
-            std::mem::take(&mut table.open)
+            let mut all = std::mem::take(&mut table.open);
+            all.append(&mut table.leaving);
+            all
         };
         let mut closing = tokio::task::JoinSet::new();
         for open in open {

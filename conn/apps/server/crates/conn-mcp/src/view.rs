@@ -586,11 +586,7 @@ pub(crate) fn timeline_item(
     offset: usize,
 ) -> Value {
     let item = &row["item"];
-    let units: Option<Vec<u16>> = turn_item_text(item).map(|text| {
-        conn_provider::redact_device_credentials(&text)
-            .encode_utf16()
-            .collect()
-    });
+    let units: Option<Vec<u16>> = turn_item_text(item).map(|t| t.encode_utf16().collect());
     let (page, truncated, next) = match &units {
         Some(units) => {
             let end = text_page_end(units, offset, max_chars);
@@ -706,22 +702,6 @@ pub(crate) fn timeline_item_within(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Any thread can read another's activity. What an agent printed of its environment there
-    /// does not let the reader run that agent's device commands.
-    #[test]
-    fn device_command_credentials_stay_out_of_activity() {
-        let credential = conn_provider::device_credential("synthetic");
-        let row = json!({"item": {
-            "type": "command_execution", "input": format!("X={credential} env"),
-            "output": format!("CONN_DEVICE_CREDENTIAL={credential}\nHOME=/home/agent"),
-        }});
-        let item = timeline_item(&row, &[], 1_000, 0);
-        assert_eq!(
-            item["text"],
-            "$ X=[REDACTED] env\nCONN_DEVICE_CREDENTIAL=[REDACTED]\nHOME=/home/agent"
-        );
-    }
 
     /// Upstream's `runExecutedModel`: the model of the latest provider turn of the run's active
     /// attempt (`latestProviderTurnForAttempt`, by `runAttemptId` and `ordinal`).
