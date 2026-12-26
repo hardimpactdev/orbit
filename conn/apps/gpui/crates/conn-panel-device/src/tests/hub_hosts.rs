@@ -215,7 +215,7 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
         &tokio::runtime::Handle::current(),
     )
     .unwrap();
-    let (_handle, mut receivers) = crate::vm_stream::start_vm_stream(&target);
+    let (handle, mut receivers) = crate::vm_stream::start_vm_stream(&target);
     tokio::time::timeout(Duration::from_secs(5), async {
         for number in 1..=2 {
             let (mut tcp, _) = listener.accept().await.unwrap();
@@ -245,6 +245,8 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
             .await
             .unwrap();
             drop(ws);
+            // Skips the back-off of 1 s and then 2 s, so the limit covers only the exchanges.
+            handle.reconnect_now();
         }
         let mut last = None;
         while let Some(event) = receivers.events_rx.recv().await {

@@ -8,7 +8,6 @@ use crate::AppState;
 
 mod assets;
 mod device_command;
-mod device_hub;
 mod hooks;
 pub mod mcp;
 mod orbit;
@@ -20,7 +19,6 @@ pub fn router() -> Router<AppState> {
         .merge(mcp::router())
         .merge(assets::router())
         .merge(device_command::router())
-        .merge(device_hub::router())
         .merge(hooks::router())
         .merge(orbit::router())
         .merge(preview::router())

@@ -17,8 +17,10 @@ pub(super) struct Decoded {
     /// persisted-only values decoded and the legacy provider map moved. For an untrusted file,
     /// Upstream's conservative defaults (with the provider choices that could still be read) instead.
     pub doc: Map<String, Value>,
-    /// The legacy provider map was moved: write `doc` back.
+    /// The legacy provider map was moved or retired settings were dropped: write `doc` back.
     pub migrated: bool,
+    /// The store names of secrets only a dropped setting named: remove them after the write.
+    pub retired_secrets: Vec<String>,
     /// Why the file cannot be trusted. Then nothing may write it until the user repairs it.
     pub failure: Option<String>,
     /// A read failure may pass by itself, so the next
@@ -37,6 +39,7 @@ pub(super) fn decode(path: &Path) -> Decoded {
             return Decoded {
                 doc: Map::new(),
                 migrated: false,
+                retired_secrets: Vec::new(),
                 failure: None,
                 retryable: false,
             };
@@ -51,6 +54,8 @@ pub(super) fn decode(path: &Path) -> Decoded {
     // `LegacyProviderSettingsJson`: decoded apart, so a readable opt-out holds even when an
     // unrelated field does not decode.
     let legacy = legacy_providers(&doc);
+    // Before the check: a retired setting is dropped whatever it holds.
+    let retired = super::secrets::drop_device_settings(&mut doc);
     normalize_persisted(&mut doc);
     let checked = check(&doc);
     if checked.is_ok() {
@@ -59,7 +64,8 @@ pub(super) fn decode(path: &Path) -> Decoded {
     match (checked, legacy) {
         (Ok(()), Ok(None)) => Decoded {
             doc,
-            migrated: false,
+            migrated: retired.is_some(),
+            retired_secrets: retired.unwrap_or_default(),
             failure: None,
             retryable: false,
         },
@@ -69,6 +75,7 @@ pub(super) fn decode(path: &Path) -> Decoded {
             Decoded {
                 doc,
                 migrated: true,
+                retired_secrets: retired.unwrap_or_default(),
                 failure: None,
                 retryable: false,
             }
@@ -96,6 +103,7 @@ fn untrusted(failure: String, legacy: Option<Map<String, Value>>) -> Decoded {
     Decoded {
         doc,
         migrated: false,
+        retired_secrets: Vec::new(),
         failure: Some(failure),
         retryable: false,
     }
