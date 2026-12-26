@@ -91,7 +91,6 @@ a reference scan of all 236 tags].
 | Provider sign-in and install | `provider.auth.*` (7), `provider.install.*` (4), `provider.chatgpt.*` (3) (`state/server.ts:1493-1559`) |
 | Source control and PRs | `pullRequests.*` (35), `git.*` (3), `sourceControl.*` (8 of 9; `cloneRepository` has no client caller), `projectClone.*`, `subscribeProjectClones`, `vcs.*` (9), `subscribeVcsBranch`, `subscribeWorktreeSetup`, `worktreeSetup.cancel` |
 | Previews | `preview.*` (12), `subscribePreviewEvents`, `subscribeDiscoveredLocalServers` |
-| Devices | `device.*` (10), `subscribeDeviceState` |
 | Annotations, scheduled tasks | `annotations.*` (3), `scheduledTasks.*` (8) |
 | Test logins, credentials | `testLogins.*` (5), `credentials.*` (2) |
 | Peer links, guest share, relay | `peerLinks.*` (4), `guestShare.create`, `cloud.*` (2) |
@@ -247,7 +246,7 @@ and size measurements retain the dated research framing. The current contract al
 `server.getSettings`, which is unserved and unclassified here; only the full-parity total
 includes it. Section 11 proposes what to hide or remove, independently of what is served.
 
-### Methods (237; 173 served) [measured counts]
+### Methods (226; 172 served) [measured counts]
 
 | Area | Methods | Served | C: N / U / X / O | H: N / U / X / O |
 | --- | --- | --- | --- | --- |
@@ -257,7 +256,6 @@ includes it. Section 11 proposes what to hide or remove, independently of what i
 | attachments | 2 | 2 | 2 / 0 / 0 / 0 | 2 / 0 / 0 / 0 |
 | cloud | 2 | 0 | 0 / 0 / 2 / 0 | 0 / 0 / 2 / 0 |
 | credentials | 2 | 0 | 0 / 0 / 2 / 0 | 0 / 2 / 0 / 0 |
-| device | 10 | 10 | 0 / 0 / 10 / 0 | 10 / 0 / 0 / 0 |
 | filesystem | 2 | 2 | 2 / 0 / 0 / 0 | 2 / 0 / 0 / 0 |
 | git | 3 | 3 | 0 / 1 / 0 / 2 | 3 / 0 / 0 / 0 |
 | guestShare | 1 | 0 | 0 / 0 / 1 / 0 | 0 / 0 / 1 / 0 |
@@ -276,20 +274,20 @@ includes it. Section 11 proposes what to hide or remove, independently of what i
 | server | 43 | 13 | 5 / 8 / 29 / 0 | 10 / 22 / 10 / 0 |
 | shell | 1 | 1 | 0 / 0 / 1 / 0 | 1 / 0 / 0 / 0 |
 | sourceControl | 9 | 9 | 0 / 0 / 6 / 3 | 4 / 5 / 0 / 0 |
-| subscribe* (top level) | 12 | 10 | 7 / 1 / 4 / 0 | 9 / 3 / 0 / 0 |
+| subscribe* (top level) | 11 | 9 | 7 / 0 / 4 / 0 | 8 / 3 / 0 / 0 |
 | terminal | 7 | 7 | 7 / 0 / 0 / 0 | 7 / 0 / 0 / 0 |
 | testLogins | 5 | 5 | 0 / 0 / 5 / 0 | 0 / 5 / 0 / 0 |
 | vcs | 9 | 9 | 9 / 0 / 0 / 0 | 9 / 0 / 0 / 0 |
 | worktreeSetup | 1 | 1 | 1 / 0 / 0 / 0 | 1 / 0 / 0 / 0 |
-| **Total** | **237** | **183** | **67 / 43 / 96 / 30** | **152 / 68 / 16 / 0** |
+| **Total** | **226** | **172** | **67 / 42 / 86 / 30** | **141 / 68 / 16 / 0** |
 
-The C/H columns classify 236 methods; `server.getSettings` adds one unclassified method
+The C/H columns classify 225 methods; `server.getSettings` adds one unclassified method
 in the `server` area.
 
 - **Container:** all 67 needed methods are served. One useful method is not:
   `provider.consumeResetCredit`.
-- **Host:** all 152 needed methods are served; `preview.stopLocalServer` and its port scan
-  (`subscribeDiscoveredLocalServers`) since 2026-11-19. `device.*` and `peerLinks.*` are served since 2026-11-19.
+- **Host:** all 141 needed methods are served; `preview.stopLocalServer` and its port scan
+  (`subscribeDiscoveredLocalServers`) since 2026-11-19. `peerLinks.*` are served since 2026-11-19.
 - **Not needed anywhere: 16 methods.** These are upstream Connect (`cloud.*`, `guestShare`), the
   ACP registry's download and install (9; Nick ruled out installs), the Electron tab relay
   (`preview.desktop*`, 3) and `server.commitDesktopUpdate`.
@@ -645,7 +643,6 @@ remain separate from registration):
 | Git actions control (commit, push, PR) | `git.runStackedAction` | Registered; commit is served, push and PR creation return a typed error |
 | Thread PR panel, when a PR is linked | `pullRequests.*` | All 35 methods are registered; disabled guide generation and unavailable actions return typed errors |
 | Provider sign-in and install in Settings | `provider.auth.*`, `provider.install.*` | Sign-in is served as in upstream: Claude, Codex and Grok are CLI-owned (`setup.canAuthenticate: false`), so the UI shows no sign-in and every `provider.auth.*` call answers upstream's `ProviderSetupError`. Install and update are not served, by decision (Nick, 2026-11-20): Orbit installs and updates every provider CLI, every entry says `setup.canInstall: false`, and `provider.install.*` and `server.updateProvider` answer "not supported" (status.md) |
-| Device panel | `device.*` | Served on this machine and on SSH hosts; Expo and Simlock hosts are not offered |
 | Test logins and credentials | `testLogins.*`, `credentials.*` | Test-login methods are served; the two site-credential methods remain unserved |
 | Secret request card | `secrets.answerRequest` | Served |
 | MCP App frames, agent panels | `mcpApps.*`, `panels.*` | Registered; panel browser URL/tab automation returns `capability_denied` |
@@ -826,7 +823,6 @@ whole folders. This list and the profile table agree.
 | PR panel and rail | Adjust for Orbit: in a container, a read-only panel from Hub data; keep in full on a host | C: 27 `pullRequests.*`, 2 `git.*`; H: none | **medium**: `client-runtime/state/pullRequests.ts` is a busy upstream file |
 | Git actions control | Adjust: commit only in a container; push and PR from Orbit | C: push and PR part of `git.runStackedAction` | medium |
 | Previews and agent browser | Hide in a container (`serverBrowser` off); keep on a host | C: 12 `preview.*`, 2 streams | low (the gate exists) |
-| Devices | Hide in a container; keep on the Mac | C: 10 `device.*` | low (a new gate) |
 | Test logins, credentials | Hide in a container; keep on a host | C: 7 | low |
 | Source control sign-in, repository clone and publish | Hide in a container (Orbit does it) | C: 9 `sourceControl.*`, `projectClone.*` (3) | low |
 | Environment list and pairing | Adjust for Orbit: environments from the Hub, with a Hub token, no pairing link | none (pairing routes stay for hosts) | medium (new files, plus one hook in `environments/`) |
@@ -967,16 +963,6 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `cloud.installRelayClient` | no | X | X | L | upstream Connect relay (Clerk); Orbit gives WireGuard |
 | `credentials.fillForSite` | no | X | U | M | autofill test logins into preview tabs |
 | `credentials.listForSite` | no | X | U | M | autofill test logins into preview tabs |
-| `device.action` | yes | X | N |  | simulators on this machine or an SSH host |
-| `device.close` | yes | X | N |  | simulators on this machine or an SSH host |
-| `device.configure` | yes | X | N |  | simulators on this machine or an SSH host |
-| `device.detail` | yes | X | N |  | simulators on this machine or an SSH host |
-| `device.easAccount` | yes | X | N |  | typed error: no Expo or Simlock hosts |
-| `device.list` | yes | X | N |  | simulators on this machine or an SSH host |
-| `device.open` | yes | X | N |  | simulators on this machine or an SSH host |
-| `device.shutdown` | yes | X | N |  | simulators on this machine or an SSH host |
-| `device.simlockIdentity` | yes | X | N |  | typed error: no Expo or Simlock hosts |
-| `device.testHost` | yes | X | N |  | simulators on this machine or an SSH host |
 | `filesystem.browse` | yes | N | N |  | project and file pickers |
 | `filesystem.getMetadata` | yes | N | N |  | project and file pickers |
 | `git.preparePullRequestThread` | yes | O | N |  | pull request checkout into a thread |
@@ -1157,7 +1143,6 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `sourceControl.star` | yes | X | U |  | stars |
 | `sourceControl.starred` | yes | X | U |  | stars |
 | `subscribeAuthAccess` | yes | N | N |  | connection streams |
-| `subscribeDeviceState` | yes | U | N |  | device panel state; real state since 2026-11-19 |
 | `subscribeDiscoveredLocalServers` | yes | X | U | M | port scan for previews (`local_servers`) |
 | `subscribePreviewEvents` | yes | X | N |  | preview tabs |
 | `subscribeProjectClones` | yes | X | U |  |  |
@@ -1360,8 +1345,6 @@ counted as a separate profile row.
 | `GET /ws` | yes | client RPC WebSocket upgrade |
 | `GET /api/assets/:token/*name` | yes | signed assets, including HTML renders |
 | `POST /api/attachments/upload/:token` | yes | attachment upload |
-| `GET /api/preview-stream/ws` | yes | authenticated browser stream |
-| `* /api/device-hub/*` | yes | Device panel streams, input and screenshots, proxied to the host's hub |
 | `POST /api/device-command` | yes | one typed action of the command `device_open` returned, from this machine only |
 | `POST /mcp` | yes | MCP requests |
 | `DELETE /mcp` | yes | MCP session close |

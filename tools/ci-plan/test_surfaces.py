@@ -915,7 +915,8 @@ class SelectorTests(unittest.TestCase):
 
     def test_the_prose_patterns_catch_only_the_named_files(self):
         for path in ("conn/apps/ios/README.md", "conn/apps/ios/CHANGES.md", "conn/apps/ios/docs/features.md",
-                     "conn/apps/ios/scripts/thread-qa/README.md", "monorepo/README.md"):
+                     "conn/apps/ios/scripts/thread-qa/README.md", "monorepo/README.md",
+                     ".agents/skills/x/SKILL.md", ".agents/skills/x/references/y.md"):
             self.assertTrue(surfaces.is_prose(path), path)
         for path in ("conn/apps/ios/docs/sub/x.md", "conn/apps/ios/docs/features.md/x",
                      "conn/apps/ios/README.md/x", "conn/apps/ios/Conn/README.md", "conn/apps/ios/ConnTests/a.md",
@@ -923,7 +924,12 @@ class SelectorTests(unittest.TestCase):
                      "conn/apps/ios/scripts/thread-qa/sub/README.md", "conn/apps/ios/README.mdx",
                      "conn/apps/ios/README.MD", "conn/apps/ios/docs/features.mdx", "conn/apps/server/README.md",
                      "conn/apps/iosx/README.md", "monorepo/docs/README.md", "monorepo/README.md.orig",
-                     "README.md", "x/monorepo/README.md"):
+                     "README.md", "x/monorepo/README.md",
+                     ".agents/skills/x/scripts/prepare.py", ".agents/skills/x/agents/openai.yaml",
+                     ".agents/skills/x/references/y.py", ".agents/skills/x/references/y.yaml",
+                     ".agents/skills/x/references/sub/y.md", ".agents/skills/x/scripts/README.md",
+                     ".agents/skills/x/README.md", ".agents/skills/SKILL.md", ".agents/README.md",
+                     ".agents/skills/x/SKILL.md/x", "conn/.agents/skills/x/SKILL.md", ".claude/skills/x/SKILL.md"):
             self.assertFalse(surfaces.is_prose(path), path)
 
     def test_conn_ffi_inputs_select_ios_and_dev_only_users_do_not(self):

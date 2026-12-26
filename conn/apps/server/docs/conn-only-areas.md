@@ -60,9 +60,12 @@ lowercase. Names come from `mapSecretFieldGroups` (`S/settingsSecrets.ts`) and
 | `usageLimitSources.<id>.managementKey` | `usage-limit-source-e(id)` |
 | `textGenerators.<id>.apiKey` | `text-generator-e(id)-e("apiKey")` |
 | `cloudSpeechCredentials.<openai, xai, openrouter>` | `voice-cloud-<field>` (not encoded) |
-| `easDeviceHosts[].accessToken` | `device-host-e(id)-e("accessToken")` |
-| `simlockDeviceHosts[].agentToken` | `simlock-device-host-e(id)-e("agentToken")` |
 
+- **Retired device settings.** A file from an earlier version may hold `enableDeviceSupport`,
+  `enableAgentDeviceAccess` (also in `projectSettingsOverrides`), `deviceOnboardingCompleted`,
+  `deviceHosts`, `easDeviceHosts`, `simlockDeviceHosts` or `simlockDeviceHostsEnabled`. The load
+  drops them, whatever they hold, and rewrites the file. Then it removes the secrets those hosts
+  named: `device-host-e(id)-e("accessToken")` and `simlock-device-host-e(id)-e("agentToken")`.
 - **When a value moves.** At start, a field secret that `settings.json` holds as a value moves
   to the store and the file gets the marker (`moveInlineSettingsSecrets`); a value that cannot
   be stored stays inline. A sensitive variable moves at the next save, not at start. On a save

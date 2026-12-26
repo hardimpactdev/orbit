@@ -757,6 +757,19 @@ impl WakeParams {
             WebProbe::NotConfigured
         }
     }
+
+    fn wake(&self) -> Wake<'_> {
+        Wake {
+            probe: self.probe(),
+            ready: self.ready_seconds.map(Duration::from_secs),
+            pin: self.address.as_deref(),
+            env: self.dev_env.as_ref(),
+            websocket_env: self.websocket_env.as_ref(),
+            // With `conn`, `ensure_ready` follows the wake and reconciles Conn Server itself.
+            conn: !self.conn,
+            ..Wake::headless(Visitors::Release)
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -860,6 +873,12 @@ fn wake_container_with_ready(
                 // A boot reads the container's node-bound files: they name this node's gateway, wherever the container
                 // or its image was made.
                 super::rebind::rewrite(ctx, &project, &name, None)?;
+                // Conn never keeps the application down: the next converge tries again.
+                if let Err(error) =
+                    super::conn::prepare_boot(&ctx.roles.effective(), &project, &name)
+                {
+                    tracing::warn!(instance_id, %error, "prepare Conn Server before the boot failed");
+                }
                 if let Some(ip) = wake.pin {
                     super::pin_address(&project, &name, ip)?;
                 }
@@ -966,6 +985,17 @@ fn wake_container_with_ready(
     {
         tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
     }
+    if let Ok((how, _)) = &result {
+        wake.reconcile_conn(how, instance_id, || {
+            super::conn::reconcile_resumed(
+                &ctx.roles.effective(),
+                &project,
+                &name,
+                instance_id,
+                &ctx.deferred_conn_servers,
+            )
+        });
+    }
     result
 }
 
@@ -1037,6 +1067,8 @@ pub(super) struct Wake<'a> {
     visitors: Visitors,
     /// Whether the wake brings the container's development mail path up to date.
     mail: bool,
+    /// Whether the wake reconciles the Conn Server of a container it resumed.
+    conn: bool,
 }
 
 impl Wake<'_> {
@@ -1045,7 +1077,24 @@ impl Wake<'_> {
     pub(super) const fn for_create() -> Wake<'static> {
         Wake {
             mail: false,
+            conn: false,
             ..Wake::headless(Visitors::Release)
+        }
+    }
+
+    /// Runs `reconcile` for a container this wake resumed. The Instance is awake and its visits are released by then:
+    /// a failure is logged and reported with the node's state, and the next wake or converge tries again.
+    fn reconcile_conn(
+        &self,
+        how: &str,
+        instance_id: u64,
+        reconcile: impl FnOnce() -> Result<(), String>,
+    ) {
+        if self.conn
+            && how == "resumed"
+            && let Err(error) = reconcile()
+        {
+            tracing::warn!(instance_id, %error, "reconcile Conn Server after wake failed");
         }
     }
 
@@ -1066,6 +1115,7 @@ impl Wake<'_> {
             websocket_env: None,
             visitors,
             mail: true,
+            conn: true,
         }
     }
 }
@@ -1146,9 +1196,13 @@ fn wake_and_wait(ctx: &Context, instance_id: u64, wake: Wake<'_>) -> Result<(), 
 }
 
 /// Wakes an existing development container through `orbit_power` as [`ensure_awake`] does, without waiting for systemd:
-/// for a caller that stops the container next.
+/// for a caller that stops the container next, so its Conn Server stays as it is.
 pub fn wake_headless(ctx: &Context, instance_id: u64) -> Result<(), String> {
-    wake_container(ctx, instance_id, Wake::headless(Visitors::Release)).map(|_| ())
+    let wake = Wake {
+        conn: false,
+        ..Wake::headless(Visitors::Release)
+    };
+    wake_container(ctx, instance_id, wake).map(|_| ())
 }
 
 /// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
@@ -1161,16 +1215,7 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     {
         return Err(format!("params.ready_seconds is 1 to {MAX_READY_SECONDS}"));
     }
-    let wake = Wake {
-        probe: p.probe(),
-        ready: p.ready_seconds.map(Duration::from_secs),
-        pin: p.address.as_deref(),
-        env: p.dev_env.as_ref(),
-        websocket_env: p.websocket_env.as_ref(),
-        visitors: Visitors::Release,
-        mail: true,
-    };
-    let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, wake)?;
+    let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, p.wake())?;
     if !p.production && p.conn {
         let project = project_of(&ctx.roles, p.instance_id)?;
         super::conn::ensure_ready(
@@ -1590,6 +1635,70 @@ mod tests {
         assert_eq!(refreshed.get(), 2);
         refresh_resumed("booted", 7, refresh(Ok(true)));
         assert_eq!(refreshed.get(), 2);
+    }
+
+    /// An Instance frozen across the update that brought QUIC: `instance:wake` sends no `conn`, and a visit has no params.
+    #[test]
+    fn an_ordinary_wake_migrates_a_resumed_conn_server_once_idle() {
+        use super::super::conn::{
+            ConnServerReconcileOutcome as Outcome, DeferReason, ReconcileDecision,
+            decide_conn_server_reconcile_with_socket as decide, reconcile_recorded,
+            tests::live_environment_is_current,
+        };
+        use orbit_agent::conn_guest::{DeferredConnServerSet, TurnActivity};
+
+        let current = live_environment_is_current(Some("0"));
+        let explicit: WakeParams = parse(&json!({"instance_id": 7})).unwrap();
+        let visit = Wake::headless(Visitors::Release);
+        for wake in [explicit.wake(), visit] {
+            for (turns, deferred) in [(TurnActivity::Idle, false), (TurnActivity::Active(1), true)]
+            {
+                let conn_servers = DeferredConnServerSet::default();
+                let decided = Cell::new(None);
+                wake.reconcile_conn("resumed", 7, || {
+                    reconcile_recorded(&conn_servers, ("p", "instance-7"), || {
+                        let (decision, _) = decide(Some("/exe"), "/exe", current, || Ok(turns));
+                        decided.set(Some(decision));
+                        let target = "active".to_owned();
+                        let outcome = match decision {
+                            ReconcileDecision::RestartNow => Outcome::Restarted { target },
+                            ReconcileDecision::DeferBusy(_) => Outcome::Deferred {
+                                target,
+                                reason: DeferReason::Busy,
+                            },
+                            other => panic!("{other:?}"),
+                        };
+                        (Ok(outcome), None)
+                    })
+                    .map(drop)
+                });
+                let wanted = if deferred {
+                    ReconcileDecision::DeferBusy(1)
+                } else {
+                    ReconcileDecision::RestartNow
+                };
+                assert_eq!(decided.get(), Some(wanted));
+                // The background sweep restarts a deferred Conn Server after its turns.
+                assert_eq!(!conn_servers.is_empty(), deferred);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wake_leaves_conn_server_to_its_boot_create_or_readiness_check() {
+        let calls = Cell::new(0);
+        let count = || {
+            calls.set(calls.get() + 1);
+            Err("incus.unreachable".to_owned())
+        };
+        let with_conn: WakeParams = parse(&json!({"instance_id": 7, "conn": true})).unwrap();
+        Wake::headless(Visitors::Hold).reconcile_conn("booted", 7, count);
+        Wake::for_create().reconcile_conn("resumed", 7, count);
+        with_conn.wake().reconcile_conn("resumed", 7, count);
+        assert_eq!(calls.get(), 0);
+        // A failure ends in the log: the Instance is awake.
+        Wake::headless(Visitors::Hold).reconcile_conn("resumed", 7, count);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

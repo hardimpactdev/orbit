@@ -56,7 +56,7 @@ Every failure is reported in sanitized form (`<release-or-parity> <scenario> [<k
 
 The launcher creates a loopback-only network and a private filesystem with the required binaries, libraries, proof inputs and disposable state. With `--download`, it fetches the exact `rust-v<version>` GitHub assets and verifies their SHA-256 digests on the host before entering the loopback-only namespace; it never queries `releases/latest`. It drops privileges before unpacking inputs and running Node. Each real run checks the mapped `codex app-server` path, version, SHA-256, UID and privilege restrictions during the loopback request and rejects a mismatched child or digest.
 
-The [installer](../../../../crates/agent/src/executor/roles/runtime/agent_cli.rs) requires a regular manifest and executable regular files at `bin/codex` and `bin/codex-code-mode-host`. The proof rejects all archive links, including internal links, and unsafe paths before extraction. `--self-test` verifies isolation (external canary invisible, `uid=60001`, `no-new-privs`, `setuid(0)` denied, loopback-only network) and rejects:
+The [installer](../../../../crates/agent/src/provider_cli.rs) requires a regular manifest and executable regular files at `bin/codex` and `bin/codex-code-mode-host`. The proof rejects all archive links, including internal links, and unsafe paths before extraction. `--self-test` verifies isolation (external canary invisible, `uid=60001`, `no-new-privs`, `setuid(0)` denied, loopback-only network) and rejects:
 
 - Missing or non-executable `bin/codex-code-mode-host`, external symlinks and directory entrypoints.
 - Completions for another run ID and duplicate terminal outcomes, including failed then completed, for both the provider turn and run.

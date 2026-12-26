@@ -38,6 +38,8 @@ yawc.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 conn-state.workspace = true
 conn-state-testkit.workspace = true
+# Self-signed certificate for the loopback QUIC server, as conn-server makes its own.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tempfile.workspace = true
 
 [lints]

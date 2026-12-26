@@ -4,7 +4,7 @@
     "files": {
       "AGENTS.md": {"Commander": 2, "Factory": 1, "Factory Portal": 1, "Gateway": 1, "Station": 2, "Technician": 1},
       "contracts/README.md": {"Commander": 1, "Factory": 1, "Gateway": 2, "Station": 1, "T3": 1, "Technician": 1, "conn-gateway-api": 1, "gateway": 1, "gateway-openapi": 1, "gateway-operations": 1},
-      "contracts/naming-handoff.md": {"Commander": 2, "Factory": 1, "Station": 1, "T3": 1, "Technician": 1, "gateway": 9, "station": 2, "station_observation": 1}
+      "contracts/naming-handoff.md": {"Commander": 1, "Factory": 1, "Station": 1, "T3": 1, "Technician": 1, "gateway": 9, "station": 2, "station_observation": 1}
     }
   },
   "links": {
@@ -85,12 +85,7 @@
   "simlock": {
     "reason": "The gatewayUrl setting of Simlock, a third party.",
     "files": {
-      "conn/apps/server/crates/conn-contract/src/generated.rs": {"gatewayUrl": 4, "gateway_url": 2},
-      "conn/apps/server/crates/conn-contract/tests/fixtures/sampled.jsonl": {"gatewayUrl": 4},
-      "conn/apps/server/crates/conn-server/src/scopes.rs": {"gatewayUrl": 1},
-      "conn/apps/server/crates/conn-settings/src/generated.rs": {"gatewayUrl": 1},
-      "conn/apps/server/crates/conn-settings/src/lib.rs": {"gatewayUrl": 3},
-      "conn/apps/server/crates/conn-settings/src/secrets.rs": {"gatewayUrl": 1},
+      "conn/apps/server/crates/conn-settings/src/lib.rs": {"gatewayUrl": 2},
       "conn/tools/design-labs/lab-gpui/src/mock/devicesFixture.ts": {"gatewayUrl": 2}
     }
   },
@@ -231,7 +226,6 @@
       "conn/apps/ios/Conn/DictationCapture.swift": {"com.nckrtl.conn": 2},
       "conn/apps/ios/Conn/DictationStream.swift": {"com.nckrtl.conn": 1},
       "conn/apps/ios/ConnUITests/ConnSpikeUITests.swift": {"CONN_SCREEN_SUFFIX": 3, "com.nckrtl.conn": 1},
-      "conn/apps/server/crates/conn-devices/src/generated.rs": {"conn-screenshot": 1},
       "conn/apps/server/crates/conn-server/DROP-IN.md": {"com.nckrtl.conn-server": 1},
       "conn/apps/server/tools/release/README.md": {"com.nckrtl.conn-server": 1},
       "crates/agent-tools/src/agent_install/launchd.rs": {"dev.hardimpact.orbit-agent": 7, "dev.hardimpact.orbit-agent-2": 1, "dev.hardimpact.orbit-agent-install": 2},
@@ -270,16 +264,9 @@
     }
   },
   "iphone": {
-    "reason": "The iPhone app's display name and permission texts, until its own cutover.",
+    "reason": "The iPhone app's former display name, which its release script must refuse.",
     "files": {
-      "conn/apps/ios/Conn/Dictation.swift": {"Commander": 7},
-      "conn/apps/ios/Conn/DictationCapture.swift": {"Commander": 1},
-      "conn/apps/ios/Conn/Info.plist": {"Commander": 4, "Factory": 1},
-      "conn/apps/ios/ConnTests/AppMetadataTests.swift": {"Commander": 4, "Factory": 1},
-      "conn/apps/ios/docs/polar-release.md": {"apple-signing-verified-commander-ios-arm64": 1},
-      "conn/apps/ios/project.yml": {"Commander": 4, "Factory": 1},
-      "conn/apps/ios/scripts/ios_release.py": {"Commander": 1},
-      "conn/apps/ios/scripts/test_ios_release.py": {"Commander": 3}
+      "conn/apps/ios/scripts/test_ios_release.py": {"Commander": 1}
     }
   },
   "releases": {
@@ -288,6 +275,7 @@
       ".github/workflows/apple-signing-inputs.yml": {"apple-signing-stage-commander-ios-arm64": 3, "apple-signing-verified-commander-ios-arm64": 3, "commander-ios-arm64": 4},
       ".github/workflows/ci.yml": {"orbit-gateway": 1},
       ".github/workflows/conn-server-linux.yml": {"download-orbit-station": 1, "orbit-station": 4},
+      "conn/apps/ios/docs/polar-release.md": {"apple-signing-verified-commander-ios-arm64": 1},
       "conn/apps/server/tools/release/macos-app.test.mjs": {"Station": 1},
       "conn/apps/server/tools/release/release-lib.mjs": {"orbit-station": 1},
       "conn/apps/server/tools/release/release.test.mjs": {"orbit-station": 2},
@@ -713,10 +701,6 @@
       "conn/apps/server/crates/conn-contract/src/stored_names.rs": {"t3": 3, "t3-citation": 2, "t3-context": 3, "t3McpApp": 3},
       "conn/apps/server/crates/conn-contract/src/tool_output.rs": {"conn-thread_1_t3_thread_send": 1, "mcp__conn__t3_thread_send": 1, "mcp__t3-code__html_render": 1, "mcp__t3_code_direct__html_render": 1, "mcp_t3_code_html_render": 1, "t3-code": 1, "t3-code-thread_1_html_render": 1, "t3_thread_send": 2, "t3code": 1},
       "conn/apps/server/crates/conn-contract/tests/fixtures/sampled.jsonl": {"T3": 1},
-      "conn/apps/server/crates/conn-devices/README.md": {"T3": 1},
-      "conn/apps/server/crates/conn-devices/src/agent.rs": {"t3": 1},
-      "conn/apps/server/crates/conn-devices/src/generated.rs": {"T3": 1},
-      "conn/apps/server/crates/conn-devices/testdata/sessions.json": {"t3-242c5731ac0d0f4052d634cc": 1, "t3-2ffe2ff5ef99447a75169377": 1},
       "conn/apps/server/crates/conn-engine/src/checkpoint_tests.rs": {"t3": 25, "t3-context": 2, "t3-merge-base": 1},
       "conn/apps/server/crates/conn-engine/src/dirty_watch.rs": {"t3": 2},
       "conn/apps/server/crates/conn-engine/src/engine_tests.rs": {"t3": 50, "t3McpApp": 1},

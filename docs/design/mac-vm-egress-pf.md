@@ -15,7 +15,7 @@ On 2026-12-22 we hashed each successful command's raw standard output with `shas
 | `pfctl -sr` | `80a4aba0003d04855da31ea24b6e63ec4aee91da2570b488596a80d8beca202f` | `80a4aba0003d04855da31ea24b6e63ec4aee91da2570b488596a80d8beca202f` |
 | `pfctl -sa` | `7b5bfe1e44d61891f8b429992fbae9a946da6c4b1b4d616c20d710a38d10da08` | `7b5bfe1e44d61891f8b429992fbae9a946da6c4b1b4d616c20d710a38d10da08` |
 
-`pfctl -nf docs/design/mac-vm-egress-pf.conf` exited 0 without sudo. The warning about `-f` is generic. According to macOS `pfctl(8)`, `-n` only parses. With `-a orbit/egress-spike -o none -vnRf` the parser expanded one lease to 13 rules and two synthetic leases to 21. Both ended in the two labelled drops. We used `-o none` because `-R` alone with default optimization warned that table loading was required and printed no expanded rules despite exit 0.
+`pfctl -nf docs/design/mac-vm-egress-pf.conf` exited 0 without sudo. The warning about `-f` is generic. According to macOS `pfctl(8)`, `-n` only parses. With `-a orbit/egress-spike -o none -vnRf` the parser expanded one lease to 13 rules and two synthetic leases to 21. Both ended in the two labelled drops. That run predates the UDP rule for the inbound forwards, so parse the candidate again before loading it. We used `-o none` because `-R` alone with default optimization warned that table loading was required and printed no expanded rules despite exit 0.
 
 ## How to read the candidate
 
@@ -26,7 +26,7 @@ All packet behavior below is **untested**. The rule order follows macOS `pf.conf
 1. **DHCP.** Allow UDP source port 68 from `0.0.0.0` or a listed lease to the limited broadcast on port 67, then allow unicast renewal to `192.168.64.1:67`. Allow replies from that gateway's port 67 to port 68 on broadcast or the shared subnet, including an offer to a new address. These rules use no state because the reply addresses may differ from the request.
 2. **DNS.** Allow listed guests to query only `192.168.64.1:53` over UDP or TCP. Confirm the resolver offered by DHCP. DNS can still carry data outside the proxy's policy.
 3. **Doors.** Allow TCP to the gateway's internet door on `3128` and services door on `8319`. DNS and both doors keep state on the same interface for replies. TCP state starts with a SYN without ACK. The proxy still decides which requests it accepts.
-4. **Inbound forwards.** Allow the gateway to open TCP to Conn Server on guest port `3773` and Remote Control on `3780`. Only matching state admits replies. Omit `3780` for clones without Remote Control. Never allow a guest connection just because it uses either source port. The [private route](https://github.com/hardimpactdev/orbit/blob/main/crates/agent/src/macos/vmpal/route.rs) relays each reserved node port to VMPal on loopback. [Clone setup](https://github.com/hardimpactdev/orbit/blob/main/crates/agent/src/macos/vmpal/lifecycle.rs) requests separate forwards, for example `41000:3773` and `41001:3780`. Capture the guest leg to confirm its source and direction. The anchor leaves loopback and the private listener alone.
+4. **Inbound forwards.** Allow the gateway to open TCP and UDP to Conn Server on guest port `3773` and Remote Control on `3780`. Only matching state admits replies. Omit `3780` for clones without Remote Control. Never allow a guest connection just because it uses either source port. The [private route](https://github.com/hardimpactdev/orbit/blob/main/crates/agent/src/macos/vmpal/route.rs) relays each reserved node port to VMPal on loopback. [Clone setup](https://github.com/hardimpactdev/orbit/blob/main/crates/agent/src/macos/vmpal/lifecycle.rs) requests separate forwards, for example `41000:3773` and `41001:3780`. VMPal forwards TCP only, so the private route sends UDP from its own socket on the host bridge address straight to the guest port. Capture the guest leg to confirm its source and direction. The anchor leaves loopback and the private listener alone.
 5. **Drops.** Silently drop all remaining IPv4 and IPv6 entering on this interface, including other host ports and forwarded traffic. This also suppresses IPv6 neighbor discovery if visible here. Traffic switched directly between peers may never traverse this hook.
 
 ## How the agent would test a temporary anchor
@@ -69,7 +69,8 @@ For each expected drop, use `tcpdump -ni` on the guest-facing interface and upli
 | LAN, peer VM, another gateway port, changed guest source | No direct access, investigate any path invisible to the anchor | Untested |
 | Direct IPv6 TCP, UDP and ICMPv6 with a working baseline | Hit `orbit-vm-drop-v6`, no forwarded packets | Untested |
 | Private Conn Server and Remote Control routes through both forwards | Correct clone identity and interactive session, replies pass, invalid credentials refused | Untested |
-| Guest starts TCP using source port 3773 or 3780 | No new outbound connection | Untested |
+| Private Conn Server and Remote Control routes over UDP | Datagrams from the host bridge reach the guest and replies pass, a peer VM's datagrams to guest port 3773 are refused | Untested |
+| Guest starts TCP or UDP using source port 3773 or 3780 | No new outbound connection | Untested |
 | Host traffic and non-Orbit VM on another interface | Baseline connectivity unchanged | Untested |
 
 ## Reloads, restarts and rollback

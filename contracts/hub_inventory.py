@@ -17,11 +17,13 @@ No route is authored here. Each fact comes from its owner:
   (defined in Rust, the Hub's own), Conn's
   `conn-hub-api/operations.txt` (generated) and the TypeScript bridge's allowlist;
 - callers: `contracts/hub-inventory/callers.py` (`validate(root, document)`), owned by the callers' inventory;
+- the Rust test that calls each route over HTTP: `contracts/hub-inventory/route_tests.py`, a scan of the test code;
 - the historical release 2214 list: `conn-hub-api/tests/release-2214.txt`, kept apart from active coverage.
 
 `contracts/hub-inventory/inventory.json` holds only what has no other owner: the routes admitted without a
 peer, the non-API routes, the test probe switches, the parameter-name aliases, which fixture covers which
-operation and who retires each historical gap. Every entry there is checked against the sources above.
+operation, the routes no Rust test calls yet and who retires each historical gap. Every entry there is checked
+against the sources above.
 
 Exit codes: 0 ok, 1 inventory problems (each printed as one `FAIL ...` line), 2 unreadable input or usage.
 """
@@ -40,6 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 API_CRATE = "conn/apps/server/crates/conn-hub-api"
 DATA = "contracts/hub-inventory/inventory.json"
 CALLERS = "contracts/hub-inventory/callers.py"
+ROUTE_TESTS = "contracts/hub-inventory/route_tests.py"
 SHARED_OPERATIONS = "contracts/hub-shared-operations/src"
 HUB_OPERATIONS = "contracts/hub-operations/src"
 # Where each operation defined in Rust lives, and the owner the inventory names for it.
@@ -153,7 +156,6 @@ def registrations(root: Path, problems: list[str]) -> dict[str, dict]:
         inline_test = TEST_MODULE.search(text)
         body = text[:inline_test.start()] if inline_test else text
         consts = dict(CONST.findall(body))
-        aliases = {alias: name for name, alias in ALIAS.findall(body) + SELF_ALIAS.findall(body)}
         crate = path.relative_to(root / "crates").parts[0]
         hits = []
         for m in REGISTER.finditer(body):
@@ -161,7 +163,9 @@ def registrations(root: Path, problems: list[str]) -> dict[str, dict]:
             name = token.strip('"') if token.startswith('"') else consts.get(token)
             if name and NAME.match(name) and not name.startswith("/"):
                 hits.append((m.start(), name.replace(":", "-")))
-        for m in DEFINED.finditer(body):
+        uses = list(DEFINED.finditer(body))
+        aliases = {alias: name for name, alias in ALIAS.findall(body) + SELF_ALIAS.findall(body)} if uses else {}
+        for m in uses:
             module = aliases.get(m.group(1), m.group(1))
             if module in defined:
                 hits.append((m.start(), defined[module]))
@@ -252,19 +256,40 @@ def load_catalogue(path: Path, problems: list[str]) -> list[dict]:
     return doc["routes"]
 
 
-def load_callers(root: Path):
-    path = root / CALLERS
-    if not path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("hub_inventory_callers", path)
+def load_module(root: Path, source: str):
+    spec = importlib.util.spec_from_file_location(Path(source).stem, root / source)
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
     except Exception as error:  # noqa: BLE001 - any import failure is an unreadable input
-        raise InputError(f"cannot load {CALLERS}: {error}") from error
+        raise InputError(f"cannot load {source}: {error}") from error
+    return module
+
+
+def load_callers(root: Path):
+    if not (root / CALLERS).is_file():
+        return None
+    module = load_module(root, CALLERS)
     if not callable(getattr(module, "validate", None)):
         raise InputError(f"{CALLERS} has no validate(root, document)")
     return module
+
+
+def check_route_tests(ops: list[dict], tested: dict[str, str], untested: dict[str, str], problems: list[str]) -> None:
+    """Every operation has a Rust test that calls its route, or a reason in `untested_routes`, and never both."""
+    for op in ops:
+        op_id, route = op["id"], f"{op['method']} {op['path']}"
+        if op_id not in tested and op_id not in untested:
+            problems.append(f"no Rust test calls {route} ({op_id}): add a test that sends this method and path, such as "
+                            f"call(&state, Method::{op['method']}, \"{op['path']}\", ..). If the route cannot have one yet, "
+                            f"add {op_id} with a reason to untested_routes in {DATA}")
+        elif op_id in tested and op_id in untested:
+            problems.append(f"untested_routes lists {op_id}, but {tested[op_id]} calls {route}: remove the entry from {DATA}")
+    for op_id in sorted(set(untested) - {op["id"] for op in ops}):
+        problems.append(f"untested_routes lists {op_id}, which is not documented: remove the entry from {DATA}")
+    for op_id, reason in sorted(untested.items()):
+        if not isinstance(reason, str) or not reason.strip():
+            problems.append(f"untested_routes lists {op_id} without a reason")
 
 
 def build(root: Path, document: Path, catalogue: Path | None, require_callers: bool) -> tuple[dict, list[str]]:
@@ -390,8 +415,11 @@ def build(root: Path, document: Path, catalogue: Path | None, require_callers: b
                 problems.append(f"fixture {fixture} names {op_id}, which is not documented")
             fixtures[op_id].append(fixture)
 
+    tested = load_module(ROOT, ROUTE_TESTS).tested(root, {"hub"} | {s["crate"] for s in sources.values()}, doc_ops)
+    check_route_tests(doc_ops, tested, data.get("untested_routes", {}), problems)
+
     for entry in ops:
-        entry["evidence"] = {"fixtures": fixtures.get(entry["id"], [])}
+        entry["evidence"] = {"fixtures": fixtures.get(entry["id"], []), "route_test": tested.get(entry["id"])}
 
     # The historical list stays its own regression fixture: it is joined, never counted as coverage.
     retire = data.get("retirement", {})
@@ -621,6 +649,7 @@ def counts(inventory: dict) -> dict:
         "defined_in_rust": sum(o["contract"]["owner"] in {owner for _, owner in RUST_OPERATIONS} for o in ops),
         "conn_consumed": sum(bool(o["contract"]["consumers"]) for o in ops),
         "fixture_covered": sum(bool(o["evidence"]["fixtures"]) for o in ops),
+        "route_tested": sum(bool(o["evidence"]["route_test"]) for o in ops),
         "test_probes": len(inventory["test_probes"]),
         "callers": caller_counts(inventory),
         "historical": len(inventory["historical"]),
@@ -640,7 +669,7 @@ def summary_lines(inventory: dict) -> list[str]:
         f"idempotent {show(c['idempotent'])}; admitted without a peer {show(c['open_admission'])}; "
         f"peer routes {show(c['peer_routes'])}; unaudited {show(c['unaudited'])}; aliased paths {c['aliased']}; "
         f"test probes {c['test_probes']}",
-        f"   evidence: shared fixtures {c['fixture_covered']}; "
+        f"   evidence: Rust route tests {c['route_tested']}; shared fixtures {c['fixture_covered']}; "
         f"Conn contracts {c['conn_consumed']}",
         f"   historical (release 2214, not coverage): {c['historical']} ids, {c['historical_unsupported']} unsupported, "
         f"{c['historical_gap']} GAP",

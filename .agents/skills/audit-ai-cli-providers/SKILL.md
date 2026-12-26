@@ -139,7 +139,7 @@ Proofs exercise Conn's own drivers. Each driver talks to the official CLI or SDK
 The [streaming architecture](../../../conn/docs/concepts/streaming-and-vnext-architecture.mdx) and [providers concept](../../../conn/docs/concepts/providers.mdx) give the detail. Check a finding against these parts before you blame a vendor:
 
 - `conn-engine` keeps live previews in memory (`LivePreviewHub`) and each thread in a RAM `ThreadActor`. Settled turns go to `turns-v3.sqlite`. Outputs over 8 KiB go to content-addressed cold packs in `<state-dir>/packs/`. `engine.sqlite` stays the durable store for WS v2 clients.
-- The wire is binary WS v3 and certificate-pinned QUIC with three prioritized streams. Orbit's Incus guests reach Conn Server over TCP only and set `CONN_QUIC=0`.
+- The wire is binary WS v3 and certificate-pinned QUIC with three prioritized streams. Orbit publishes an Incus guest's Conn Server on one node address and port through the proxy devices `conn` (TCP) and `conn-udp` (UDP).
 - The presence-driven `WarmPool` (`CONN_WARM_POOL`) keeps standby CLIs only while a client is connected.
 - A restart keeps the socket through systemd activation (`LISTEN_FDS=1`) and closes WebSockets with `1012 Service Restart`.
 

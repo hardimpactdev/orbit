@@ -26,7 +26,8 @@
 //!   so the task agent's commits work. The host's Git calls in the guest use none of it.
 //! - Codex and the other model clients read `~/.codex/config.toml` and `~/.config/orbit/model.env`, which
 //!   `instance.create` writes; the template carries neither. `model.env` also names the host's Orbit-services door
-//!   (`ORBIT_SERVICES_URL`) and, when the order names the Instance's Project, the Instance facts file
+//!   (`ORBIT_SERVICES_URL`), opens Conn Server's QUIC listener on UDP 3773 to the host bridge alone (`CONN_QUIC_HOST`,
+//!   `CONN_QUIC_ALLOW_PEER`) and, when the order names the Instance's Project, the Instance facts file
 //!   `~/.config/orbit/instance` by its absolute path (`ORBIT_INSTANCE_FILE`).
 //!
 //! These names are pinned here so the host and the template agree in one place.

@@ -15,7 +15,7 @@ sequenceDiagram
       R->>T: hello with Instance ID and version 1
       Note over T: Accept the matching Instance and mark it running
       R->>T: status with IPv4 address or null and helper readiness
-      Note over T: End UDP flows on link replacement or a change in address or readiness
+      Note over T: End UDP flows on link replacement or a change in address, and Remote Control's also on a change in readiness
       loop While connected
         opt Active private route and ready guest with a shared-network address
           T->>T: Check the running clone address with VMPal and renew the check while ready

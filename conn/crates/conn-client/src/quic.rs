@@ -215,6 +215,9 @@ fn build_quinn_client_config(
     }
     transport.stream_receive_window((4u32 * 1024 * 1024).into());
     transport.receive_window((16u32 * 1024 * 1024).into());
+    // No path MTU probing: UDP payloads stay at the 1200 bytes every QUIC path must carry (RFC 9000
+    // §14), so a WireGuard or cellular hop with a smaller MTU cannot swallow a grown packet.
+    transport.mtu_discovery_config(None);
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
@@ -315,9 +318,10 @@ impl Drop for QuicTransport {
 }
 
 impl QuicTransport {
-    /// Connects to a `conn-server` QUIC endpoint discovered via `/.well-known/conn/environment`,
-    /// verifies its pinned leaf cert SHA-256, authenticates Stream 0 with `bearer_token`, and
-    /// opens all 3 prioritized bidirectional streams (`Urgent`, `Realtime`, `Bulk`).
+    /// Connects to the `conn-server` QUIC endpoint on `http_base_url`'s own host and port, verifies
+    /// its pinned leaf cert SHA-256, authenticates Stream 0 with `bearer_token`, and opens all 3
+    /// prioritized bidirectional streams (`Urgent`, `Realtime`, `Bulk`). UDP is published beside
+    /// HTTP, so behind a port forward that port differs from the one the server bound (`info.port`).
     pub async fn connect(
         http_base_url: &Url,
         info: &QuicEndpointInfo,
@@ -328,7 +332,10 @@ impl QuicTransport {
         let host = http_base_url
             .host_str()
             .ok_or_else(|| QuicConnectError::Transport("server url has no host".to_owned()))?;
-        let remote_addr = resolve_quic_addr(host, info.port, timeout).await?;
+        let port = http_base_url
+            .port_or_known_default()
+            .ok_or_else(|| QuicConnectError::Transport("server url has no port".to_owned()))?;
+        let remote_addr = resolve_quic_addr(host, port, timeout).await?;
 
         let tls = match tls_cache {
             Some((cached_sha, cfg)) if cached_sha == &info.cert_sha256 => Arc::clone(cfg),
@@ -538,6 +545,13 @@ impl QuicTransport {
         self.conn.stable_id()
     }
 
+    /// Why the connection ended, or `None` while it is open. [`Self::close`] replaces the server's
+    /// reason with [`quinn::ConnectionError::LocallyClosed`], so read this first.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<quinn::ConnectionError> {
+        self.conn.close_reason()
+    }
+
     /// Closes the QUIC connection cleanly.
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"client close");
@@ -610,6 +624,15 @@ mod tests {
             !tls.enable_early_data,
             "0-RTT early data must stay disabled so bearer auth cannot be replayed"
         );
+    }
+
+    /// No path MTU probing: UDP payloads stay at 1200 bytes.
+    #[test]
+    fn the_client_never_probes_the_path_mtu() {
+        let tls = build_pinned_tls_config(&"a".repeat(64), "conn-v3").expect("valid pin");
+        let config = format!("{:?}", build_quinn_client_config(tls).expect("config"));
+        assert!(config.contains("initial_mtu: 1200"), "{config}");
+        assert!(config.contains("mtu_discovery_config: None"), "{config}");
     }
 
     #[test]
