@@ -3,81 +3,17 @@
 //! Run with:
 //! `ORBIT_TEST_NATS_SERVER=/srv/orbit-runtime/current/bin/nats-server dev/cargo.sh test -p orbit-proto --test object_write_once -- --ignored --nocapture`
 
-use std::fs;
+mod support;
+
 use std::io;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use async_nats::jetstream::object_store::{Config, ObjectStore};
 use orbit_proto::object;
 use sha2::{Digest as _, Sha256};
+use support::DisposableNats;
 use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
-use uuid::Uuid;
-
-struct DisposableNats {
-    child: Child,
-    url: String,
-    dir: PathBuf,
-}
-
-impl DisposableNats {
-    async fn start() -> Self {
-        let bin = std::env::var("ORBIT_TEST_NATS_SERVER")
-            .expect("set ORBIT_TEST_NATS_SERVER to the test nats-server binary");
-        let dir = std::env::temp_dir().join(format!("orbit-proto-write-once-{}", Uuid::new_v4()));
-        let ports = dir.join("ports");
-        let store = dir.join("store");
-        fs::create_dir_all(&ports).expect("create disposable NATS ports directory");
-
-        let child = Command::new(bin)
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
-            .arg(&store)
-            .arg("--ports_file_dir")
-            .arg(&ports)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn disposable local nats-server");
-
-        let mut nats = Self {
-            child,
-            url: String::new(),
-            dir,
-        };
-        nats.url = wait_for_nats_url(&ports).await;
-        nats
-    }
-}
-
-impl Drop for DisposableNats {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-async fn wait_for_nats_url(ports_dir: &Path) -> String {
-    for _ in 0..100 {
-        let ports_file = fs::read_dir(ports_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "ports"));
-        if let Some(entry) = ports_file
-            && let Ok(bytes) = fs::read(entry.path())
-            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(url) = parsed["nats"][0].as_str()
-        {
-            return url.to_owned();
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("nats-server wrote no ports file in {}", ports_dir.display());
-}
 
 /// Yields `bytes` and then fails with an I/O error to simulate an interrupted partial upload
 /// after at least one chunk has been published to JetStream.
