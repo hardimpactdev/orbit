@@ -100,7 +100,10 @@ old stream was stuck at.
 
 ## Display and lock state
 
-The helper wakes a sleeping display when a viewer connects (`IOPMAssertionDeclareUserActivity`) and keeps it from idle
+A session starts with the connection's first message, which the service sends for every viewer. A connection that says
+nothing, such as the service's readiness check, wakes and captures nothing.
+
+The helper wakes a sleeping display when a session starts (`IOPMAssertionDeclareUserActivity`) and keeps it from idle
 sleep while the viewer watches (`PreventUserIdleDisplaySleep`). It releases both on `pause`, disconnect, takeover by a new
 connection, failed video and `SIGTERM`, or when it lacks Screen Recording, and takes them again on `resume`. Then the Mac's
 own display timer applies. macOS drops them if the helper dies. The helper changes no saved setting and takes no assertion

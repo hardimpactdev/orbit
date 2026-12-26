@@ -4,7 +4,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -236,84 +239,132 @@ async fn refusal(result: Result<Socket, tungstenite::Error>) -> (u16, String) {
     }
 }
 
-/// The helper's side of its connections.
+/// The helper's side of its connections. `send` writes to the newest.
 struct FakeHelper {
-    to_server: mpsc::UnboundedSender<Vec<u8>>,
+    to_server: Arc<Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
     from_server: mpsc::UnboundedReceiver<ScreenClientMessage>,
     accepts: Arc<AtomicUsize>,
+    /// Connections the service hung up.
+    hangups: Arc<AtomicUsize>,
+    /// The `hello` later connections start with.
+    hello: Arc<Mutex<ScreenServerMessage>>,
 }
 
 impl FakeHelper {
-    /// Listens at `path`; the first connection gets `hello`, `config`, the decoder record and a
-    /// keyframe. Later connections are counted and held open, unserved.
+    /// Listens at `path`; each connection gets `hello`, `config`, the decoder record and a
+    /// keyframe.
     fn listen(path: &Path) -> Self {
         Self::serve(UnixListener::bind(path).unwrap())
     }
 
     fn serve(listener: UnixListener) -> Self {
-        let (to_server, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
         let (incoming, from_server) = mpsc::unbounded_channel();
+        let (first, waiting) = Self::greeting(&hello());
+        let helper = Self {
+            to_server: Arc::new(Mutex::new(first)),
+            from_server,
+            accepts: Arc::default(),
+            hangups: Arc::default(),
+            hello: Arc::new(Mutex::new(hello())),
+        };
+        let (newest, accepts, hangups, hello) = (
+            helper.to_server.clone(),
+            helper.accepts.clone(),
+            helper.hangups.clone(),
+            helper.hello.clone(),
+        );
+        tokio::spawn(async move {
+            // What the test sent before the first connection waits for it.
+            let mut waiting = Some(waiting);
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                let outgoing = waiting.take().unwrap_or_else(|| {
+                    let (to_server, outgoing) = Self::greeting(&hello.lock().unwrap());
+                    *newest.lock().unwrap() = to_server;
+                    outgoing
+                });
+                let (incoming, hangups) = (incoming.clone(), hangups.clone());
+                tokio::spawn(async move {
+                    Self::connection(stream, outgoing, incoming).await;
+                    hangups.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        helper
+    }
+
+    /// A connection's outgoing frames, starting with what every session starts with.
+    fn greeting(
+        hello: &ScreenServerMessage,
+    ) -> (
+        mpsc::UnboundedSender<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (to_server, outgoing) = mpsc::unbounded_channel();
         for frame in [
-            json_frame(&hello()),
+            json_frame(hello),
             json_frame(&config(1)),
             video_frame(ScreenTag::AvcConfig, b"avcc-1"),
             video_frame(ScreenTag::KeyFrame, b"idr-1"),
         ] {
             to_server.send(frame).unwrap();
         }
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let counted = accepts.clone();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            counted.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                let mut held = Vec::new();
-                while let Ok((stream, _)) = listener.accept().await {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    held.push(stream);
+        (to_server, outgoing)
+    }
+
+    /// Serves one connection until the service hangs up.
+    async fn connection(
+        stream: tokio::net::UnixStream,
+        mut outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
+        incoming: mpsc::UnboundedSender<ScreenClientMessage>,
+    ) {
+        let (mut reader, mut writer) = stream.into_split();
+        let write = async {
+            while let Some(frame) = outgoing.recv().await {
+                if writer.write_all(&frame).await.is_err() {
+                    break;
                 }
-            });
-            let (mut reader, mut writer) = stream.into_split();
-            let write = async {
-                while let Some(frame) = outgoing.recv().await {
-                    if writer.write_all(&frame).await.is_err() {
-                        break;
-                    }
-                }
-            };
-            let read = async {
-                let mut buffer = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while let Ok(read) = reader.read(&mut chunk).await {
-                    if read == 0 {
-                        break;
-                    }
-                    buffer.extend_from_slice(&chunk[..read]);
-                    while let Some(frame) = decode_uds_frame(&buffer).unwrap() {
-                        assert_eq!(frame.tag, ScreenTag::Json, "the service sends JSON only");
-                        let message = serde_json::from_slice(frame.payload).unwrap();
-                        let used = frame.consumed;
-                        if incoming.send(message).is_err() {
-                            return;
-                        }
-                        buffer.drain(..used);
-                    }
-                }
-            };
-            tokio::select! {
-                () = write => {}
-                () = read => {}
             }
-        });
-        Self {
-            to_server,
-            from_server,
-            accepts,
+            std::future::pending::<()>().await;
+        };
+        let read = async {
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(read) = reader.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                while let Some(frame) = decode_uds_frame(&buffer).unwrap() {
+                    assert_eq!(frame.tag, ScreenTag::Json, "the service sends JSON only");
+                    let message = serde_json::from_slice(frame.payload).unwrap();
+                    let used = frame.consumed;
+                    if incoming.send(message).is_err() {
+                        return;
+                    }
+                    buffer.drain(..used);
+                }
+            }
+        };
+        tokio::select! {
+            () = write => {}
+            () = read => {}
         }
     }
 
+    /// Waits until the service hung up `count` connections.
+    async fn hung_up(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self.hangups.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the helper sees the hang-up");
+    }
+
     fn send(&self, frame: Vec<u8>) {
-        self.to_server.send(frame).unwrap();
+        self.to_server.lock().unwrap().send(frame).unwrap();
     }
 
     async fn recv(&mut self) -> ScreenClientMessage {
@@ -796,11 +847,9 @@ async fn turning_the_screen_view_off_closes_the_viewer() {
         started.elapsed()
     );
     // No `release_all` follows: the helper releases input itself when the socket closes.
+    helper.hung_up(1).await;
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), helper.from_server.recv())
-            .await
-            .expect("the helper sees the hang-up")
-            .is_none(),
+        helper.from_server.try_recv().is_err(),
         "the helper link closes with nothing more written"
     );
     assert!(!server.hub().linked(), "no link stays");
@@ -1124,8 +1173,10 @@ async fn a_hello_without_raw_input_reaches_the_viewer_as_false() {
     }
 }
 
+/// Each viewer has a helper session of its own: the helper ends the replaced one, with the input
+/// and the awake display it held, and starts the next as for any viewer.
 #[tokio::test(flavor = "current_thread")]
-async fn a_second_viewer_replaces_the_first_and_reconnects_work() {
+async fn a_second_viewer_replaces_the_first_on_a_helper_session_of_its_own() {
     let server = start(READY).await;
     let mut helper = FakeHelper::listen(&server.socket_path());
     let mut first = server.viewer().await;
@@ -1135,37 +1186,20 @@ async fn a_second_viewer_replaces_the_first_and_reconnects_work() {
     let mut second = server.viewer().await;
     // The first closes cleanly with a code that says why.
     assert_eq!(close_code(&mut first).await, CLOSE_REPLACED);
-    // The helper releases the first's input, then is asked for a fresh keyframe.
+    helper.hung_up(1).await;
+    // The second is announced and starts from the beginning.
     assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
-    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
-    // The second gets the cached state, then the keyframe the helper sends.
-    assert!(
-        granted(&next_json(&mut second).await),
-        "the new viewer controls"
-    );
-    assert_eq!(next_json(&mut second).await, config(1));
-    assert_eq!(next_binary(&mut second).await, b"\x01avcc-1");
-    helper.send(video_frame(ScreenTag::DeltaFrame, b"stale"));
-    helper.send(video_frame(ScreenTag::KeyFrame, b"idr-2"));
-    assert_eq!(
-        next_binary(&mut second).await,
-        b"\x02idr-2",
-        "deltas wait for the keyframe"
-    );
+    expect_start(&mut second).await;
     send(&mut second, &pointer(1)).await;
     assert_eq!(helper.recv().await, pointer(1));
 
-    // The first reconnects and takes over again, on the same helper connection.
+    // The first reconnects and takes over again.
     let mut third = server.viewer().await;
     assert_eq!(close_code(&mut second).await, CLOSE_REPLACED);
-    assert!(granted(&next_json(&mut third).await));
-    assert_eq!(next_json(&mut third).await, config(1));
-    assert_eq!(next_binary(&mut third).await, b"\x01avcc-1");
-    assert_eq!(
-        helper.accepts.load(Ordering::SeqCst),
-        1,
-        "one helper dial for all three"
-    );
+    helper.hung_up(2).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    expect_start(&mut third).await;
+    assert_eq!(helper.accepts.load(Ordering::SeqCst), 3);
     drop(first);
     drop(second);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1173,20 +1207,20 @@ async fn a_second_viewer_replaces_the_first_and_reconnects_work() {
         server.hub().linked(),
         "the replaced viewers leaving keeps the link"
     );
+    assert_eq!(helper.hangups.load(Ordering::SeqCst), 2);
 }
 
-/// The helper says `hello` again on each lock and unlock. The viewer hears it amid the video,
-/// and a viewer that takes over gets the newest state, not the one the session started with.
+/// The helper says `hello` again on each lock and unlock, and the viewer hears it amid the video.
+/// A viewer that takes over, here from a parked one, hears only what the helper says to it, never
+/// an earlier state: from a helper that predates the updates, too.
 #[tokio::test(flavor = "current_thread")]
-async fn lock_changes_reach_the_viewer_and_the_one_that_takes_over() {
-    let server = start(READY).await;
-    let mut helper = FakeHelper::listen(&server.socket_path());
-    let lock = |locked: bool| {
+async fn lock_changes_reach_the_viewer_and_a_takeover_hears_the_current_state() {
+    let locked_hello = |locked: bool| {
         let mut hello = pausable_hello();
         if let ScreenServerMessage::Hello { screen_locked, .. } = &mut hello {
             *screen_locked = locked;
         }
-        json_frame(&hello)
+        hello
     };
     let locked = |message: ScreenServerMessage| match message {
         ScreenServerMessage::Hello {
@@ -1196,27 +1230,60 @@ async fn lock_changes_reach_the_viewer_and_the_one_that_takes_over() {
         } => screen_locked,
         other => panic!("expected a hello that grants control, got {other:?}"),
     };
+    let server = start(READY).await;
+    let mut helper = FakeHelper::listen(&server.socket_path());
     let mut first = server.viewer().await;
     assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
     expect_start(&mut first).await;
 
-    helper.send(lock(true));
+    helper.send(json_frame(&locked_hello(true)));
     helper.send(video_frame(ScreenTag::DeltaFrame, b"d"));
     assert!(locked(next_json(&mut first).await), "locked mid-session");
     assert_eq!(next_binary(&mut first).await, b"\x03d", "video goes on");
+    helper.send(json_frame(&locked_hello(false)));
+    assert!(!locked(next_json(&mut first).await), "unlocked");
     assert!(helper.quiet().await, "the helper is asked for nothing");
 
+    // The Mac locks while the first viewer is parked, which the helper does not report.
+    send(&mut first, &ScreenClientMessage::Pause).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::Pause);
+    *helper.hello.lock().unwrap() = locked_hello(true);
     let mut second = server.viewer().await;
     assert_eq!(close_code(&mut first).await, CLOSE_REPLACED);
-    assert!(locked(next_json(&mut second).await), "the current state");
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    assert!(
+        locked(next_json(&mut second).await),
+        "the first thing it hears is the current state"
+    );
     assert_eq!(next_json(&mut second).await, config(1));
     assert_eq!(next_binary(&mut second).await, b"\x01avcc-1");
-    helper.send(lock(false));
-    assert!(!locked(next_json(&mut second).await), "unlocked");
+    assert_eq!(next_binary(&mut second).await, b"\x02idr-1");
+    assert!(helper.quiet().await, "a new session needs no resume");
+}
 
-    let mut third = server.viewer().await;
-    assert_eq!(close_code(&mut second).await, CLOSE_REPLACED);
-    assert!(!locked(next_json(&mut third).await), "the current state");
+/// A viewer that drops off the network neither closes its socket nor sends anything. On a still
+/// desktop nothing else would end it, so silence does; one that only pings stays.
+#[tokio::test(flavor = "current_thread")]
+async fn a_viewer_that_goes_quiet_lets_the_helper_go() {
+    let server = start(READY).await;
+    let helper = FakeHelper::listen(&server.socket_path());
+    let mut socket = server.viewer().await;
+    expect_start(&mut socket).await;
+    tokio::time::pause();
+    for ts in 0..5 {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        send(&mut socket, &ScreenClientMessage::Ping { ts: Some(ts) }).await;
+        let pong = ScreenServerMessage::Pong { ts: Some(ts) };
+        assert_eq!(next_json(&mut socket).await, pong);
+    }
+    assert!(server.hub().linked(), "an idle viewer that pings stays");
+
+    // The socket stays open, unread, for the rest of the test.
+    tokio::time::sleep(VIEWER_SILENCE + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    helper.hung_up(1).await;
+    assert!(!server.hub().linked());
+    assert_eq!(close_code(&mut socket).await, CLOSE_TOO_SLOW);
 }
 
 /// `pause` and `resume` reach only a helper whose `hello` reports `pause`; while paused the
@@ -1264,71 +1331,16 @@ async fn pause_and_resume_reach_only_a_helper_that_pauses() {
     assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
 }
 
-/// A viewer that takes over (`4409`) a paused helper resumes it and gets the helper's fresh
-/// epoch, not the cached one; the displaced viewer stays closed.
 #[tokio::test(flavor = "current_thread")]
-async fn a_viewer_that_takes_over_a_paused_helper_resumes_it() {
-    let server = start(READY).await;
-    let mut helper = FakeHelper::listen(&server.socket_path());
-    let mut first = server.viewer().await;
-    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
-    expect_start(&mut first).await;
-    helper.send(json_frame(&pausable_hello()));
-    assert!(matches!(
-        next_json(&mut first).await,
-        ScreenServerMessage::Hello { pause: true, .. }
-    ));
-    send(&mut first, &ScreenClientMessage::Pause).await;
-    assert_eq!(helper.recv().await, ScreenClientMessage::Pause);
-
-    let mut second = server.viewer().await;
-    assert_eq!(close_code(&mut first).await, CLOSE_REPLACED);
-    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
-    assert_eq!(
-        helper.recv().await,
-        ScreenClientMessage::Resume,
-        "the paused helper is resumed for the new viewer"
-    );
-    assert!(
-        matches!(
-            next_json(&mut second).await,
-            ScreenServerMessage::Hello {
-                pause: true,
-                control_granted: true,
-                ..
-            }
-        ),
-        "the new viewer controls"
-    );
-    // The resumed helper's epoch, not the cached config of the paused one.
-    helper.send(json_frame(&config(2)));
-    helper.send(video_frame(ScreenTag::AvcConfig, b"avcc-2"));
-    helper.send(video_frame(ScreenTag::KeyFrame, b"idr-2"));
-    assert_eq!(next_json(&mut second).await, config(2));
-    assert_eq!(next_binary(&mut second).await, b"\x01avcc-2");
-    assert_eq!(next_binary(&mut second).await, b"\x02idr-2");
-    assert!(helper.quiet().await, "the resume needs no keyframe request");
-    send(&mut second, &pointer(2)).await;
-    assert_eq!(helper.recv().await, pointer(2));
-    assert!(
-        matches!(
-            tokio::time::timeout(Duration::from_secs(2), first.next()).await,
-            Ok(None | Some(Err(_)))
-        ),
-        "the displaced viewer stays disconnected"
-    );
-    assert_eq!(helper.accepts.load(Ordering::SeqCst), 1, "one helper dial");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn two_first_viewers_dial_once_and_the_later_one_stays() {
+async fn two_viewers_at_once_dial_in_turn_and_the_later_one_stays() {
     let server = start(READY).await;
     let helper = FakeHelper::listen(&server.socket_path());
     let socket = server.socket_path();
     let (a, b) = tokio::join!(server.hub().join(&socket), server.hub().join(&socket));
     let (a, b) = (a.unwrap(), b.unwrap());
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(helper.accepts.load(Ordering::SeqCst), 1, "one dial");
+    assert_eq!(helper.accepts.load(Ordering::SeqCst), 2, "one dial each");
+    assert_eq!(helper.hangups.load(Ordering::SeqCst), 1, "one stays");
     let closed = [&a, &b]
         .iter()
         .filter(|h| matches!(lock_closed(h), Some((CLOSE_REPLACED, _))))
@@ -1356,13 +1368,20 @@ async fn a_clipboard_reply_goes_only_to_the_viewer_that_asked() {
     send(&mut first, &ScreenClientMessage::GetClipboard).await;
     assert_eq!(helper.recv().await, ScreenClientMessage::GetClipboard);
 
-    // The second takes over before the helper answers the first.
+    // The second takes over before the helper answers the first: an answer it did not ask for
+    // is dropped.
     let mut second = server.viewer().await;
     assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
-    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+    expect_start(&mut second).await;
     helper.send(json_frame(&ScreenServerMessage::Clipboard {
         text: "first's secret".into(),
     }));
+    // Read by the service before the second asks.
+    helper.send(json_frame(&ScreenServerMessage::ClipboardAck));
+    assert_eq!(
+        next_json(&mut second).await,
+        ScreenServerMessage::ClipboardAck
+    );
     send(&mut second, &ScreenClientMessage::GetClipboard).await;
     assert_eq!(helper.recv().await, ScreenClientMessage::GetClipboard);
     helper.send(json_frame(&ScreenServerMessage::Clipboard {
@@ -1699,8 +1718,14 @@ async fn udp_a_pause_retires_unreported_frames_until_the_resumed_epoch() {
     helper.send(video_frame(ScreenTag::DeltaFrame, b"trailing"));
     let _ = viewer.packet().await;
 
+    // A parked viewer still pings.
     tokio::time::pause();
-    sleep(Duration::from_secs(300)).await;
+    for ts in 0..20 {
+        sleep(Duration::from_secs(15)).await;
+        send(&mut viewer.ws, &ScreenClientMessage::Ping { ts: Some(ts) }).await;
+        let pong = ScreenServerMessage::Pong { ts: Some(ts) };
+        assert_eq!(next_json(&mut viewer.ws).await, pong);
+    }
     tokio::time::resume();
     // The keepalive the viewer sends while paused changes nothing.
     viewer.socket.send(&viewer.offer.bind()).await.unwrap();
@@ -1746,7 +1771,7 @@ async fn udp_replay_repeated_hello_and_replacement_are_session_scoped() {
     assert_ne!(old.offer, new.offer);
     assert_eq!(close_code(&mut old.ws).await, CLOSE_REPLACED);
     assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
-    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+    assert_eq!(next_binary(&mut new.ws).await, b"\x02idr-1");
     old.socket.send(&old.offer.bind()).await.unwrap();
     new.bind().await;
     helper.send(video_frame(ScreenTag::KeyFrame, b"new"));
@@ -1794,6 +1819,8 @@ async fn udp_close_revoke_and_disable_cancel_video_and_resends() {
         .unwrap();
         let _ = helper
             .to_server
+            .lock()
+            .unwrap()
             .send(video_frame(ScreenTag::KeyFrame, b"late"));
         viewer.socket.send(&viewer.offer.bind()).await.unwrap();
         let nack = Feedback::UdpNack {
@@ -2019,6 +2046,8 @@ async fn host_drop_peer_and_link_loss_cancel_tcp_and_udp_and_recover() {
         assert_eq!(close_code(&mut viewer.ws).await, CLOSE_REVOKED);
         let _ = helper
             .to_server
+            .lock()
+            .unwrap()
             .send(video_frame(ScreenTag::DeltaFrame, b"late"));
         expect_no_packets(&viewer.socket).await;
         assert_eq!(refusal(host.open(Some(&host.token())).await).await.0, 401);

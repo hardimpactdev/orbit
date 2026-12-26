@@ -6,11 +6,15 @@
 //! - **One viewer at a time.** The Hub approved it, so it controls: its `hello` always has
 //!   `control_granted: true`, and `claim_control` changes nothing. A second viewer replaces the
 //!   first: the first's socket closes cleanly with [`CLOSE_REPLACED`], so a viewer that reconnects
-//!   takes over its own stale session. The helper link stays up across the handoff; the new
-//!   viewer gets the cached `hello`, `config` and decoder record, and the helper is asked for a
-//!   keyframe. Each new viewer first makes the helper release every held key and button.
+//!   takes over its own stale session.
+//! - **One helper link per viewer.** The hub hangs up the replaced viewer's link and dials a new
+//!   one, so the helper ends that session (it releases every held key and button, and the display
+//!   it kept awake) and starts the next as for any viewer: it wakes the display, then sends the
+//!   current `hello`, `config`, decoder record and keyframe. Nothing is cached here. The hub's
+//!   first message is always `release_all`: the helper starts a session, and wakes the display,
+//!   only once it hears something, so a readiness check that connects and hangs up wakes nothing.
 //! - **The helper link lives only while a viewer is connected.** The hub dials the helper's socket
-//!   for the first viewer and hangs up after the last, so the helper captures only while someone
+//!   for a viewer and hangs up when it leaves, so the helper captures only while someone
 //!   watches, and the service never holds the helper while Conn Server's copy may need it.
 //! - **Backpressure.** The viewer has a bounded queue. When it is full, delta frames are dropped
 //!   until the next keyframe and the helper is asked for one; the newest queued decoder record
@@ -22,10 +26,8 @@
 //!   `pause_unsupported` error instead. A paused helper keeps the link and its display but sends
 //!   no video, so the hub asks it for no keyframe, and the viewer's queue carries
 //!   [`Outbound::Paused`] in order, so its carrier stops waiting for reports of frames sent
-//!   before. A viewer that takes over a paused helper
-//!   resumes it, so it gets a fresh `config`, decoder record and keyframe at once.
-//! - **Clipboard.** A clipboard reply goes only to the viewer that asked for it. One asked for by
-//!   a replaced viewer goes to no one.
+//!   before.
+//! - **Clipboard.** A clipboard reply goes only to a viewer that asked for it.
 //! - **Switch-off.** When `config.json` turns the screen view off, the hub closes the viewer with
 //!   [`CLOSE_SCREEN_DISABLED`] and hangs up on the helper, which releases every held key and
 //!   button when its client leaves. The watcher tells the hub; nothing polls.
@@ -99,17 +101,13 @@ struct HubState {
 /// A live helper connection.
 #[derive(Debug)]
 struct Link {
-    /// Tells this link's late events from a later link's.
-    generation: u64,
     to_helper: mpsc::Sender<Vec<u8>>,
+    /// Its ID also tells this link's late events from a later link's.
     viewer: Viewer,
-    /// The helper's last `hello`, `config` and decoder record, for a viewer that takes over.
-    hello: Option<ScreenServerMessage>,
-    config: Option<Utf8Bytes>,
-    avc_config: Option<Bytes>,
-    /// Which viewer asked for each `get_clipboard` the helper has not answered yet, oldest first.
-    /// The helper answers in order; `None` marks a request whose viewer was replaced.
-    clipboard_requests: VecDeque<Option<u64>>,
+    /// The helper's `hello` reports `pause`.
+    pauses: bool,
+    /// How many `get_clipboard` the helper has not answered yet.
+    clipboard_requests: usize,
     /// When the unanswered keyframe request went out.
     keyframe_asked: Option<Instant>,
     /// How many times the unanswered request was asked again.
@@ -176,80 +174,52 @@ impl Hub {
         )
     }
 
-    /// Makes a new viewer the only one: it replaces the current viewer, or the hub dials the
-    /// helper at `socket` when no one watches.
+    /// Makes a new viewer the only one, on a helper link of its own: hangs up the current
+    /// viewer's, then dials the helper at `socket`.
     ///
     /// # Errors
     /// The helper did not accept, or stopped reading.
     pub async fn join(self: &Arc<Self>, socket: &Path) -> Result<ViewerHandle, JoinError> {
         let _dialing = self.dial.lock().await;
-        let dialed = if self.lock().link.is_some() {
-            None
-        } else {
-            self.helper_changed.notify_one();
-            let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(socket))
-                .await
-                .map_err(|_| {
-                    JoinError::Dial(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "the helper did not accept",
-                    ))
-                })?
-                .map_err(JoinError::Dial)?;
-            Some(stream)
-        };
+        // First, so the replaced viewer hears why instead of that the helper went away: the helper
+        // ends that session itself once it accepts another.
+        if let Some(link) = self.lock().link.take() {
+            link.viewer
+                .queue
+                .close(CLOSE_REPLACED, CLOSE_REPLACED_REASON);
+        }
+        self.helper_changed.notify_one();
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(socket))
+            .await
+            .map_err(|_| {
+                JoinError::Dial(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the helper did not accept",
+                ))
+            })?
+            .map_err(JoinError::Dial)?;
         let queue = Arc::new(ClientQueue::default());
+        let (to_helper, from_hub) = mpsc::channel(HELPER_QUEUE);
         let mut state = self.lock();
         let id = state.next_id;
         state.next_id += 1;
-        let viewer = Viewer {
-            id,
-            queue: queue.clone(),
+        let mut link = Link {
+            to_helper,
+            viewer: Viewer {
+                id,
+                queue: queue.clone(),
+            },
+            pauses: false,
+            clipboard_requests: 0,
+            keyframe_asked: None,
+            keyframe_retries: 0,
+            paused: false,
+            broken: false,
+            task: Some(tokio::spawn(upstream(self.clone(), id, stream, from_hub))),
         };
-        match (state.link.as_mut(), dialed) {
-            (Some(link), _) => {
-                // The current viewer goes; this one takes its place on the same link.
-                let old = std::mem::replace(&mut link.viewer, viewer);
-                old.queue.close(CLOSE_REPLACED, CLOSE_REPLACED_REASON);
-                link.take_over();
-            }
-            (None, Some(stream)) => {
-                let (to_helper, from_hub) = mpsc::channel(HELPER_QUEUE);
-                let generation = id;
-                let task = tokio::spawn(upstream(self.clone(), generation, stream, from_hub));
-                let mut link = Link {
-                    generation,
-                    to_helper,
-                    viewer,
-                    hello: None,
-                    config: None,
-                    avc_config: None,
-                    clipboard_requests: VecDeque::new(),
-                    keyframe_asked: None,
-                    keyframe_retries: 0,
-                    paused: false,
-                    broken: false,
-                    task: Some(task),
-                };
-                link.take_over();
-                state.link = Some(link);
-            }
-            // The link seen above ended since; only a join, under `dial`, makes one.
-            (None, None) => {
-                return Err(JoinError::Dial(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "the helper went away",
-                )));
-            }
-        }
-        let broken = state.link.as_ref().is_some_and(|l| l.broken);
-        state.drop_broken_link();
-        if broken {
-            return Err(JoinError::Dial(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the helper is not reading",
-            )));
-        }
+        // Tells the helper that a viewer is here.
+        link.send(&ScreenClientMessage::ReleaseAll, Delivery::Critical);
+        state.link = Some(link);
         drop(state);
         Ok(ViewerHandle {
             hub: self.clone(),
@@ -288,7 +258,7 @@ impl Hub {
                 ));
             }
             ScreenClientMessage::RequestKeyframe => link.request_keyframe(),
-            ScreenClientMessage::Pause | ScreenClientMessage::Resume if !link.pauses() => {
+            ScreenClientMessage::Pause | ScreenClientMessage::Resume if !link.pauses => {
                 queue.push_text(error_text(
                     "pause_unsupported",
                     "the helper cannot pause the stream",
@@ -297,13 +267,13 @@ impl Hub {
             ScreenClientMessage::Pause => link.pause(),
             ScreenClientMessage::Resume => link.resume(),
             ScreenClientMessage::GetClipboard => {
-                if link.clipboard_requests.len() >= MAX_PENDING_CLIPBOARD {
+                if link.clipboard_requests >= MAX_PENDING_CLIPBOARD {
                     queue.push_text(error_text(
                         "clipboard_busy",
                         "earlier clipboard requests are still waiting",
                     ));
                 } else {
-                    link.clipboard_requests.push_back(Some(id));
+                    link.clipboard_requests += 1;
                     link.send(&ScreenClientMessage::GetClipboard, Delivery::Critical);
                 }
             }
@@ -313,8 +283,8 @@ impl Hub {
     }
 
     /// Acts on one JSON message from the helper.
-    fn on_helper_json(&self, generation: u64, text: &[u8]) {
-        let message: ScreenServerMessage = match serde_json::from_slice(text) {
+    fn on_helper_json(&self, id: u64, text: &[u8]) {
+        let mut message: ScreenServerMessage = match serde_json::from_slice(text) {
             Ok(message) => message,
             Err(error) => {
                 crate::log!("remote-control: the helper sent an unreadable message: {error}");
@@ -322,33 +292,31 @@ impl Hub {
             }
         };
         let mut state = self.lock();
-        let Some(link) = state.link.as_mut().filter(|l| l.generation == generation) else {
+        let Some(link) = state.link.as_mut().filter(|l| l.viewer.id == id) else {
             return;
         };
         let queue = &link.viewer.queue;
-        match &message {
-            ScreenServerMessage::Hello { .. } => {
-                link.hello = Some(message);
-                if let Some(hello) = link.hello_text() {
-                    link.viewer.queue.push_text(hello);
-                }
+        match &mut message {
+            ScreenServerMessage::Hello {
+                pause,
+                control_granted,
+                ..
+            } => {
+                link.pauses = *pause;
+                // The one viewer controls.
+                *control_granted = true;
+                queue.push_text(server_text(&message));
             }
-            ScreenServerMessage::Config { .. } => {
-                let text = server_text(&message);
-                link.config = Some(text.clone());
-                // A new epoch may change dimensions or codec; drop the older decoder record so a
-                // viewer that takes over never sees it paired with the new config.
-                link.avc_config = None;
-                queue.push_text(text);
-            }
-            // Clipboard text goes to the viewer that asked for it, and to no one else.
+            // Clipboard text goes to a viewer that asked for it, and to no one else.
             ScreenServerMessage::Clipboard { .. } => {
-                let asker = link.clipboard_requests.pop_front().flatten();
-                if asker == Some(link.viewer.id) {
+                if link.clipboard_requests > 0 {
+                    link.clipboard_requests -= 1;
                     queue.push_text(server_text(&message));
                 }
             }
-            ScreenServerMessage::ClipboardAck | ScreenServerMessage::Error { .. } => {
+            ScreenServerMessage::Config { .. }
+            | ScreenServerMessage::ClipboardAck
+            | ScreenServerMessage::Error { .. } => {
                 queue.push_text(server_text(&message));
             }
             // The service answers pings itself.
@@ -357,34 +325,26 @@ impl Hub {
     }
 
     /// Queues one video frame (`[tag][payload]`) for the viewer.
-    fn on_helper_video(&self, generation: u64, tag: ScreenTag, frame: Bytes) {
+    fn on_helper_video(&self, id: u64, tag: ScreenTag, frame: Bytes) {
         let mut state = self.lock();
-        let Some(link) = state.link.as_mut().filter(|l| l.generation == generation) else {
+        let Some(link) = state.link.as_mut().filter(|l| l.viewer.id == id) else {
             return;
         };
-        match tag {
-            ScreenTag::AvcConfig => link.avc_config = Some(frame.clone()),
+        if tag == ScreenTag::KeyFrame {
             // The keyframe that answers every request so far.
-            ScreenTag::KeyFrame => {
-                link.keyframe_asked = None;
-                link.keyframe_retries = 0;
-            }
-            ScreenTag::DeltaFrame | ScreenTag::Json => {}
+            link.keyframe_asked = None;
+            link.keyframe_retries = 0;
         }
         if link.viewer.queue.push_video(tag, frame) == Pushed::NeedKeyframe {
             link.request_keyframe();
         }
     }
 
-    /// Ends link `generation` and closes its viewer with `code`. With `detach`, the link's task
+    /// Ends viewer `id`'s link and closes the viewer with `code`. With `detach`, the link's task
     /// is left to hang up by itself. False when that link is already gone.
-    fn close_link(&self, generation: u64, code: u16, reason: &'static str, detach: bool) -> bool {
+    fn close_link(&self, id: u64, code: u16, reason: &'static str, detach: bool) -> bool {
         let mut state = self.lock();
-        if !state
-            .link
-            .as_ref()
-            .is_some_and(|l| l.generation == generation)
-        {
+        if !state.link.as_ref().is_some_and(|l| l.viewer.id == id) {
             return false;
         }
         let Some(mut link) = state.link.take() else {
@@ -438,32 +398,6 @@ enum Delivery {
 }
 
 impl Link {
-    /// The current viewer just arrived: release whatever an earlier one held, forget earlier
-    /// clipboard requests, and send what the helper said so far, then a fresh keyframe. A paused
-    /// helper is resumed instead: its own fresh `config`, decoder record and keyframe follow,
-    /// and may already be for a new epoch.
-    fn take_over(&mut self) {
-        self.clipboard_requests.iter_mut().for_each(|r| *r = None);
-        self.send(&ScreenClientMessage::ReleaseAll, Delivery::Critical);
-        let queue = self.viewer.queue.clone();
-        if let Some(hello) = self.hello_text() {
-            queue.push_text(hello);
-        }
-        if self.paused {
-            self.resume();
-            return;
-        }
-        if let Some(config) = &self.config {
-            queue.push_text(config.clone());
-        }
-        if let Some(avc) = self.avc_config.clone() {
-            queue.push_video(ScreenTag::AvcConfig, avc);
-            // Not coalesced: an earlier request's keyframe may already be past.
-            self.keyframe_asked = None;
-            self.request_keyframe();
-        }
-    }
-
     /// Asks the helper for a keyframe unless an earlier request is still unanswered. Requests may
     /// be lost, so a viewer cannot fill the queue with them.
     fn request_keyframe(&mut self) {
@@ -500,14 +434,6 @@ impl Link {
         }
     }
 
-    /// Whether the helper's `hello` reports `pause`.
-    fn pauses(&self) -> bool {
-        matches!(
-            self.hello,
-            Some(ScreenServerMessage::Hello { pause: true, .. })
-        )
-    }
-
     /// Parks the stream. A keyframe asked for before goes unanswered, and must not close the
     /// viewer for it.
     fn pause(&mut self) {
@@ -533,18 +459,6 @@ impl Link {
             crate::log!("remote-control: the helper is not reading; hanging up");
             self.broken = true;
         }
-    }
-
-    /// The helper's `hello`, granting control: the one viewer controls.
-    fn hello_text(&self) -> Option<Utf8Bytes> {
-        let mut hello = self.hello.clone()?;
-        if let ScreenServerMessage::Hello {
-            control_granted, ..
-        } = &mut hello
-        {
-            *control_granted = true;
-        }
-        Some(server_text(&hello))
     }
 }
 
@@ -810,7 +724,7 @@ impl ClientQueue {
 /// screen view is turned off.
 async fn upstream(
     hub: Arc<Hub>,
-    generation: u64,
+    id: u64,
     stream: UnixStream,
     mut from_hub: mpsc::Receiver<Vec<u8>>,
 ) {
@@ -844,10 +758,10 @@ async fn upstream(
                 }
             };
             if tag == ScreenTag::Json {
-                hub.on_helper_json(generation, body.get(1..).unwrap_or_default());
+                hub.on_helper_json(id, body.get(1..).unwrap_or_default());
             } else {
                 // The frame without its prefix is the WebSocket message as it is.
-                hub.on_helper_video(generation, tag, Bytes::from(body));
+                hub.on_helper_video(id, tag, Bytes::from(body));
             }
         }
     };
@@ -865,12 +779,7 @@ async fn upstream(
         () = until_switched_off(&mut snapshot) => true,
     };
     if !switched_off {
-        hub.close_link(
-            generation,
-            CLOSE_HELPER_GONE,
-            "the helper disconnected",
-            false,
-        );
+        hub.close_link(id, CLOSE_HELPER_GONE, "the helper disconnected", false);
         hub.helper_changed.notify_one();
         return;
     }
@@ -878,7 +787,7 @@ async fn upstream(
     // written: the select may have cut a frame off mid-write, and the helper releases every held
     // key and button whenever its client disconnects.
     hub.close_link(
-        generation,
+        id,
         CLOSE_SCREEN_DISABLED,
         CLOSE_SCREEN_DISABLED_REASON,
         true,

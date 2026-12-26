@@ -413,7 +413,8 @@ pub enum ScreenClientMessage {
         /// The text, never logged.
         text: String,
     },
-    /// Releases every key and button this session holds.
+    /// Releases every key and button this session holds. The service also sends it first for each
+    /// viewer: the helper starts a session with the first message, not with the connection.
     ReleaseAll,
     /// Writes the Mac's clipboard; answered with `clipboard_ack`.
     SetClipboard {

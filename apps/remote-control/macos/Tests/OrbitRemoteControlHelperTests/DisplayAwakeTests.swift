@@ -24,6 +24,24 @@ final class DisplayAwakeTests: XCTestCase {
         XCTAssertEqual(mac.power.releases.sorted(), [1, 2], "each released once")
     }
 
+    /// The service's readiness check connects and hangs up: nobody watches, so nothing wakes.
+    func testAConnectionThatSaysNothingWakesNothing() throws {
+        let mac = try FakeMac()
+        let probe = try mac.connect(asViewer: false)
+        // Ends the probe's session, which was accepted before.
+        let viewer = try mac.connect()
+        _ = try viewer.hello()
+        XCTAssertEqual(mac.power.taken.count, 2, "the viewer's alone")
+        probe.disconnect()
+
+        let quiet = try FakeMac()
+        try quiet.connect(asViewer: false).disconnect()
+        quiet.server.shutdown()
+        XCTAssertEqual(quiet.power.taken, [])
+        XCTAssertEqual(quiet.power.releases, [])
+    }
+
+    /// The service gives each viewer a connection of its own, so this is every takeover.
     func testTakeoverReleasesTheOldSessionsAssertions() throws {
         let mac = try FakeMac()
         let first = try mac.connect()
@@ -163,6 +181,23 @@ final class DisplayAwakeTests: XCTestCase {
         XCTAssertFalse(try viewer.hello())
     }
 
+    /// The Mac really locks while the viewer is parked, then another takes over: the first thing
+    /// the new viewer hears is that it is locked.
+    func testATakeoverOfAPausedSessionFirstHearsTheCurrentLock() throws {
+        let mac = try FakeMac(settle: .milliseconds(100))
+        let first = try mac.connect()
+        XCTAssertFalse(try first.hello())
+        try first.send("pause")
+        _ = try first.sync()
+        mac.lock.set(true)
+        XCTAssertEqual(try first.sync(), [], "not while paused")
+
+        let second = try mac.connect()
+        XCTAssertTrue(try second.hello())
+        XCTAssertEqual(try second.sync(), [])
+        XCTAssertEqual(mac.power.active, [3, 4], "woken and held for the new viewer")
+    }
+
     // MARK: Fakes
 
     /// A helper serving a socket in a folder of its own.
@@ -212,7 +247,11 @@ final class DisplayAwakeTests: XCTestCase {
             try? FileManager.default.removeItem(atPath: folder)
         }
 
-        func connect() throws -> Viewer { try Viewer(path) }
+        func connect(asViewer: Bool = true) throws -> Viewer {
+            let viewer = try Viewer(path)
+            if asViewer { try viewer.send("release_all") }
+            return viewer
+        }
 
         func waitUntil(_ what: String, _ condition: () -> Bool) {
             let deadline = Date().addingTimeInterval(5)

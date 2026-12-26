@@ -104,16 +104,13 @@ async fn a_full_queue_keeps_the_newest_decoder_record_ahead_of_the_recovery_keyf
 async fn unanswered_keyframe_requests_retry_three_times_then_give_up() {
     let (to_helper, mut helper) = mpsc::channel(16);
     let mut link = Link {
-        generation: 1,
         to_helper,
         viewer: Viewer {
             id: 1,
             queue: Arc::default(),
         },
-        hello: None,
-        config: None,
-        avc_config: None,
-        clipboard_requests: VecDeque::new(),
+        pauses: false,
+        clipboard_requests: 0,
         keyframe_asked: None,
         keyframe_retries: 0,
         paused: false,

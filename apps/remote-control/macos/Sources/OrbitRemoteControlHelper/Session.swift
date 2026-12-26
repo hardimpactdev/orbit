@@ -16,8 +16,10 @@ struct SessionEnvironment {
 /// most `maxPendingMessages` at a time, so a fast peer waits on the socket instead of growing
 /// a backlog. Ending the session releases all input, stops capture and closes the socket.
 ///
-/// The session wakes the display and holds it awake while its viewer watches: from `start`
-/// until it ends, except while paused or when the helper may not record the screen.
+/// The session begins with the first message: the service sends `release_all` for every viewer,
+/// while its readiness check connects and hangs up without a word. From then until it ends, the
+/// session wakes the display and holds it awake, except while paused or when the helper may not
+/// record the screen.
 final class Session: VideoSink, @unchecked Sendable {
     static let maxPendingMessages = 64
     static let minStaleErrorGapNanos: UInt64 = 500_000_000
@@ -37,6 +39,7 @@ final class Session: VideoSink, @unchecked Sendable {
     private let screenLock: ScreenLockReporter
     /// The helper records the screen for this session. Nil until video starts.
     private var capturing: Bool?
+    private var begun = false
     private var ended = false
     private var lastStaleError: UInt64?
     private var checkedPostEvents = false
@@ -67,20 +70,22 @@ final class Session: VideoSink, @unchecked Sendable {
         )
     }
 
-    /// Starts the socket threads and wakes the display, then sends `hello`, `config`, `avcC`
-    /// and an IDR. A Mac that looks locked gets `ScreenLockReporter.settleTime` to clear the
-    /// lock shield of a sleeping display before `hello` says so. `hello` goes out again on each
-    /// later lock or unlock.
+    /// Starts the socket threads. The rest waits for the first message.
     func start() {
         connection?.start()
-        queue.async { [self] in
-            guard !ended else { return }
-            displayPower.hold()
-            screenLock.start { [weak self] locked in
-                guard let self else { return }
-                self.send(self.helloMessage(screenLocked: locked))
-                if self.capturing == nil { self.startVideo() }
-            }
+    }
+
+    /// Wakes the display, then sends `hello`, `config`, `avcC` and an IDR. A Mac that looks locked gets `ScreenLockReporter.settleTime` to clear the
+    /// lock shield of a sleeping display before `hello` says so. `hello` goes out again on each
+    /// later lock or unlock.
+    private func begin() {
+        guard !begun else { return }
+        begun = true
+        displayPower.hold()
+        screenLock.start { [weak self] locked in
+            guard let self else { return }
+            self.send(self.helloMessage(screenLocked: locked))
+            if self.capturing == nil { self.startVideo() }
         }
     }
 
@@ -154,6 +159,7 @@ final class Session: VideoSink, @unchecked Sendable {
 
     private func handle(_ message: ClientMessage) {
         guard !ended else { return }
+        begin()
         switch message {
         case let .configure(request):
             input.releaseAll()

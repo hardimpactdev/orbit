@@ -92,7 +92,7 @@ same second as the start counts as before it, and the client asks the Hub for a 
 | `4401` | The key or identity changed, the host link closed or the Orbit Agent revoked the viewer. |
 | `4403` | `config.json` turned the screen view off. |
 | `1011` | The helper went away, or another dialer took the helper over. |
-| `1008` | The viewer did not read its control messages. |
+| `1008` | The viewer did not read its control messages, or sent nothing for 45 seconds. |
 
 ## One viewer
 
@@ -102,16 +102,19 @@ one viewer always controls: its `hello` carries `control_granted: true`, which i
 the service accepts a legacy `claim_control` as a no-op.
 
 - The service dials the helper for a viewer and hangs up when the viewer leaves, so the helper captures only while
-  someone watches. A second viewer takes over the same helper connection: it gets the newest `hello`, `config` and
-  decoder record, and the helper is asked for a keyframe.
-- The helper sends `hello` again when the Mac locks or unlocks. The service passes each one on and keeps it for a viewer
-  that takes over, so both know the current `screen_locked`. Installed viewers read a repeated `hello` as an update. A
-  helper that predates this sends one `hello`, with the state at the start. See
+  someone watches. Each viewer gets a connection of its own: when a second one takes over, the service closes the first
+  viewer, hangs up its helper connection and dials again. The helper ends the old session, which releases its held keys,
+  buttons, virtual display and awake display, and starts a new one with the current `hello`. The service caches nothing.
+- Its first message on each connection is `release_all`. The helper starts a session only then, so a readiness check,
+  which connects and hangs up, neither captures nor wakes the display.
+- A viewer that sends nothing for 45 seconds is closed (`1008`) and its helper connection with it. Conn pings every 15
+  seconds, also while parked. Without this a viewer that dropped off the network would keep the display awake.
+- The helper sends `hello` again when the Mac locks or unlocks, and the service passes it on. Installed viewers read a
+  repeated `hello` as an update. A helper that predates this sends one `hello`, with the state at the start. See
   [Display and lock state](macos/README.md#display-and-lock-state).
-- Every new viewer first makes the helper release all held keys and buttons.
 - When the viewer's queue fills, delta frames are dropped until the next keyframe and one is requested. Keyframe
   requests are coalesced while one is unanswered.
-- A clipboard reply goes only to the viewer that asked for it. A replaced viewer's pending reply goes to no one.
+- A clipboard reply goes only to a viewer that asked for it. A replaced viewer's pending reply goes to no one.
 
 ## Pause
 
@@ -129,9 +132,8 @@ a lost last frame shows as a gap only once a later one arrives; it awaits them a
 so a pause never ends UDP. Conn's viewer client runs no keyframe recovery while paused, also for deltas it dropped just
 before or during the pause, and starts a fresh one on `resume`.
 
-A viewer that takes over (`4409`) a paused helper resumes it: instead of the cached `config` and decoder record, it gets
-the helper's fresh ones and a keyframe, and the replaced viewer stays closed. The viewer leaving still hangs up, which
-removes the virtual display, paused or not. A paused VM stream keeps UDP: see [Video transport](#video-transport).
+A viewer that takes over (`4409`) from a paused one starts a session of its own like any other, and the replaced viewer
+stays closed. The viewer leaving still hangs up, which removes the virtual display, paused or not. A paused VM stream keeps UDP: see [Video transport](#video-transport).
 
 Conn parks a Remote Control session its viewer hides (another tab or thread, a closed panel) for up to five
 minutes: it sends `release_all`, then `pause` to a helper that reports it, and on return `resume`, or a keyframe request
