@@ -644,6 +644,35 @@ class RouteTests(unittest.TestCase):
                                         "crates/hub/tests/instances.rs": crate.format("instances", instances)},
                                        expected, routes)
 
+    def test_a_helper_keeps_its_route_under_a_re_exported_name(self):
+        """The new name is written in neither the helper's file nor the caller's, and says nothing by itself."""
+        helper = "pub async fn remove(s: &TestState) { call(s, Method::DELETE, \"/api/v1/nodes/beast\", None).await; }\n"
+        layouts = {
+            "one rename": {"mod.rs": "mod nodes;\npub use nodes::remove as remove_node;\n", "nodes.rs": helper},
+            "a rename of a rename": {"mod.rs": "mod nodes;\nmod names;\npub use names::drop_node as remove_node;\n",
+                                     "names.rs": "pub use super::nodes::{remove as drop_node};\n", "nodes.rs": helper},
+            "another function's name": {"mod.rs": "mod nodes;\nmod reads;\npub use reads::list as remove_node;\n"
+                                                  "pub use nodes::remove as unused;\n",
+                                        "reads.rs": "pub async fn list(s: &TestState) {}\n", "nodes.rs": helper},
+        }
+        for layout, files in layouts.items():
+            support = {f"crates/hub/tests/support/{name}": text for name, text in files.items()}
+            credited = [] if layout == "another function's name" else ["node-destroy"]
+            for imports, body, expected in (("", "support::remove_node(&s).await;", credited),
+                                            ("use support::*;\n", "remove_node(&s).await;", credited),
+                                            ("use support::remove_node as gone;\n", "gone(&s).await;", credited),
+                                            ("use support::remove_node;\n", "", [])):
+                with self.subTest(layout, imports=imports, body=body):
+                    self.assert_tested({**support, "crates/hub/tests/nodes.rs":
+                                        f"mod support;\n{imports}#[tokio::test]\nasync fn t() {{ {body} }}\n"}, expected, {})
+        with self.subTest("a stale exception"):
+            tree = self.tree({"crates/hub/tests/nodes.rs": "mod support;\n#[tokio::test]\n"
+                                                           "async fn t() { support::remove_node(&s).await; }\n",
+                              **{f"crates/hub/tests/support/{n}": text for n, text in layouts["one rename"].items()}},
+                             {"node-destroy": "needs a real node"})
+            self.assertEqual([p.split(" calls ")[0] for p in tree.build()[1]],
+                             ["untested_routes lists node-destroy, but crates/hub/tests/nodes.rs:3"])
+
     def test_a_request_counts_only_when_a_test_reaches_it(self):
         remove = f"async fn remove(s: &S) {{\n{self.DESTROY}}}\n"
         for source, expected in ((remove, []), (remove + "async fn both(s: &S) { remove(s).await; }\n", []),

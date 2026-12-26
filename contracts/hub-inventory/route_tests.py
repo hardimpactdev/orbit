@@ -983,19 +983,23 @@ class RouteCalls:
         """Each call of a helper that makes a request, itself or through another helper."""
         held = [(name, b.value) for file in self.read for name, bindings in file.bindings.items()
                 for b in bindings if b.kind in ("fn", "method")]
+        # A `use .. as` anywhere between a helper and its caller gives it another name to look for. Every file that can
+        # re-export test code has a `#[cfg(test)]`, so it was read already.
+        renames = {(u.path[-1], u.name) for file in list(self.files.values()) for u in file.uses if u.name != u.path[-1]}
         known: set[Function] = set()
         for _ in range(MAX_HELPERS):
             added = [(name, function) for name, function in held
                      if function not in known and any(function.file.requests_in(function.body))]
             helpers, names = {function for _, function in added}, {name for name, _ in added}
             methods = {name for name, function in added if function.owner}
+            while renamed := {new for old, new in renames if old in names} - names:
+                names |= renamed
             found = [(file, self.helper_calls(file, helpers, names, methods)) for file in self.read]
             for file, calls in found:
                 file.calls = sorted(file.calls + calls, key=lambda call: call.at)
             known |= helpers
 
     def helper_calls(self, file: RustFile, helpers: set[Function], names: set[str], methods: set[str]) -> list[HelperCall]:
-        names = names | {u.name for u in file.uses if u.path[-1] in names}
         calls = []
         for name in names & file.named_calls.keys():
             for at, opened in file.named_calls[name]:
