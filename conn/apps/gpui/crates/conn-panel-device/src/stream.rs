@@ -26,6 +26,7 @@ use gpui_kit::{Bounds, Pixels, Point};
 use super::macs::running_as;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use conn_video::fit::{self, FrameRect};
 pub(super) use conn_video::{DecodedFrame, DecodedFrameSlot};
@@ -35,8 +36,9 @@ use conn_video::{VideoToolboxDecoder, rotate_bgra};
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-/// How long a connection may go without its first decoded picture. A screen that stands still sends none later.
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+/// How long the panel waits for a decoded picture, over every attempt made for it. A screen that stands still sends none
+/// later, so the wait ends with the first one and begins again once that connection is lost.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 const NO_VIDEO: &str = "No video received from the device. Reconnect to try again.";
 
 /// Capacity of the outgoing device input command channel.
@@ -364,18 +366,26 @@ impl Session {
         }
     }
 
-    /// A new video connection begins. Resolves once it went [`FIRST_FRAME_TIMEOUT`] without a decoded picture, also while
-    /// the other end holds it open and stays silent.
-    fn stalls(&self) -> impl Future<Output = ()> + use<> {
-        let got_picture = Arc::clone(&self.got_picture);
-        got_picture.store(false, Ordering::Relaxed);
-        async move {
-            tokio::time::sleep(FIRST_FRAME_TIMEOUT).await;
-            if got_picture.load(Ordering::Relaxed) {
-                std::future::pending().await
-            }
+    /// Resolves at `deadline`, whatever the attempt of now is doing, unless it had a picture decoded by then.
+    async fn no_picture_by(&self, deadline: Instant) {
+        tokio::time::sleep_until(deadline).await;
+        if self.got_picture.load(Ordering::Relaxed) {
+            std::future::pending().await
         }
     }
+
+    /// An attempt at the video is over. One that had a picture starts the wait for the next one anew; one that had none
+    /// leaves `deadline` as it is, however often and quickly it fails.
+    fn end_attempt(&self, deadline: &mut Instant, backoff: &mut Backoff) {
+        if self.got_picture.swap(false, Ordering::Relaxed) {
+            *deadline = picture_deadline();
+            backoff.reset();
+        }
+    }
+}
+
+fn picture_deadline() -> Instant {
+    Instant::now() + PICTURE_TIMEOUT
 }
 
 /// Starts the live stream, input socket and foreground app of the running device `key`.
@@ -447,7 +457,8 @@ async fn run_session(session: Session, commands: mpsc::Receiver<DeviceInputComma
     }
 }
 
-/// How often the engine may fail to attach before the panel says so and leaves the next attempt to the user.
+/// How many attempts in a row may fail to attach before the panel says so and leaves the next one to the user. One that is
+/// under way may take the minutes the Mac gives it.
 const MAX_ATTACH_FAILURES: u32 = 4;
 
 /// Has the Mac's engine attach to the simulator, which its streams need. Answers whether it did.
@@ -458,15 +469,14 @@ async fn attach(session: &Session) -> bool {
         let failure = match session.source.access(DeviceAccess::Read).await {
             Ok(access) => match open_device(access, &session.key.device_id, false).await {
                 Ok(()) => return true,
-                Err(DeviceHubError::Refused(error)) if failures + 1 == MAX_ATTACH_FAILURES => {
-                    Failure::Stop(Failure::from(DeviceHubError::Refused(error)).into_text())
-                }
-                Err(error) => {
-                    failures += u32::from(matches!(error, DeviceHubError::Refused(_)));
-                    error.into()
-                }
+                Err(error) => error.into(),
             },
             Err(failure) => failure,
+        };
+        failures += 1;
+        let failure = match failure {
+            Failure::Retry(text) if failures == MAX_ATTACH_FAILURES => Failure::Stop(text),
+            failure => failure,
         };
         if !session.recover(failure, &mut backoff).await {
             return false;
@@ -685,10 +695,9 @@ fn decode_avcc(
 /// sends no picture.
 async fn run_avcc_loop(session: &Session) -> bool {
     let mut backoff = Backoff::default();
-    let mut saw_any_frame = false;
-    let connecting_since = tokio::time::Instant::now();
+    let mut deadline = picture_deadline();
     loop {
-        if !saw_any_frame && connecting_since.elapsed() >= FIRST_FRAME_TIMEOUT {
+        if Instant::now() >= deadline {
             return true;
         }
         let access = match session.source.access(DeviceAccess::Read).await {
@@ -702,7 +711,6 @@ async fn run_avcc_loop(session: &Session) -> bool {
         };
         let (chunk_tx, chunk_rx) = mpsc::channel(H264_DECODE_QUEUE_CAPACITY);
         let unusable = Arc::new(AtomicBool::new(false));
-        let stalls = session.stalls();
         let decoder = decode_avcc(session, chunk_rx, &unusable);
         let mut fell_behind = false;
         let stream = stream_avcc_chunks(
@@ -720,14 +728,11 @@ async fn run_avcc_loop(session: &Session) -> bool {
         );
         let ended = tokio::select! {
             ended = stream => Some(ended),
-            () = stalls => None,
+            () = session.no_picture_by(deadline) => None,
         };
         drop(chunk_tx);
         let _ = decoder.await;
-        if session.got_picture.load(Ordering::Relaxed) {
-            saw_any_frame = true;
-            backoff.reset();
-        }
+        session.end_attempt(&mut deadline, &mut backoff);
         let Some(ended) = ended.filter(|_| !unusable.load(Ordering::Relaxed)) else {
             return true;
         };
@@ -877,7 +882,8 @@ async fn run_android_h264_decoder_loop(session: &Session, mut rx: mpsc::Receiver
 }
 
 /// Keeps the input socket open. An emulator's carries its video too, so `video` is where that goes, and what ends the socket
-/// for good is the status its stream ends with. That is answered, not shown: the decoder may still have work queued.
+/// for good is the status its stream ends with. That is answered, not shown: the decoder may still have work queued. Without
+/// a picture by the deadline it gives up, whether an attempt hangs, fails at once or waits for the next.
 async fn run_input_ws_loop(
     session: &Session,
     mut commands: mpsc::Receiver<DeviceInputCommand>,
@@ -885,6 +891,8 @@ async fn run_input_ws_loop(
 ) -> Option<StreamStatus> {
     let key = &session.key;
     let mut backoff = Backoff::default();
+    let mut deadline = picture_deadline();
+    let gave_up = || StreamStatus::Error(NO_VIDEO.to_owned());
     loop {
         let connected = AtomicBool::new(false);
         let attempt = async {
@@ -923,34 +931,37 @@ async fn run_input_ws_loop(
                 )
                 .await
             };
-            let stalls = async {
-                if video.is_some() {
-                    session.stalls().await;
-                } else {
-                    std::future::pending().await
-                }
-            };
+            let (ended, ()) = tokio::join!(run, forward);
+            ended.map_err(Failure::from)
+        };
+        let attempt = async {
             tokio::select! {
-                (ended, ()) = async { tokio::join!(run, forward) } => ended.map_err(Failure::from),
-                () = stalls => Err(Failure::Stop(NO_VIDEO.to_owned())),
+                ended = Box::pin(attempt) => ended,
+                () = session.no_picture_by(deadline), if video.is_some() => {
+                    Err(Failure::Stop(NO_VIDEO.to_owned()))
+                }
             }
         };
-        let failure = match Box::pin(attempt).await {
+        let failure = match attempt.await {
             // The panel let go of the stream.
             Ok(()) => return None,
             Err(failure) => failure,
         };
-        if connected.load(Ordering::Relaxed) {
-            backoff.reset();
-        }
         if let Some(video) = &video {
             let _ = video.try_send(AndroidVideoMsg::SessionReset);
             session.input(false, None).await;
-            let ended = session.wait_out(failure, &mut backoff).await;
+            session.end_attempt(&mut deadline, &mut backoff);
+            let ended = tokio::select! {
+                ended = session.wait_out(failure, &mut backoff) => ended,
+                () = tokio::time::sleep_until(deadline) => Some(gave_up()),
+            };
             if ended.is_some() {
                 return ended;
             }
             continue;
+        }
+        if connected.load(Ordering::Relaxed) {
+            backoff.reset();
         }
         let retry = matches!(failure, Failure::Retry(_));
         session.input(false, Some(failure.into_text())).await;
@@ -1059,24 +1070,20 @@ async fn run_jpeg_decoder_loop(session: &Session, raw_slot: &RawFrameSlot) {
 
 async fn run_mjpeg_reader_loop(session: &Session, raw_slot: &RawFrameSlot) {
     let mut backoff = Backoff::default();
-    let mut saw_any_frame = false;
-    let connecting_since = tokio::time::Instant::now();
+    let mut deadline = picture_deadline();
     loop {
-        if !saw_any_frame && connecting_since.elapsed() >= FIRST_FRAME_TIMEOUT {
+        if Instant::now() >= deadline {
             return session
                 .status(StreamStatus::Error(NO_VIDEO.to_owned()))
                 .await;
         }
         let failure = match session.source.access(DeviceAccess::Read).await {
             Ok(access) => {
-                let stalls = session.stalls();
                 let stream = stream_mjpeg_frames(
                     &session.source.http,
                     access,
                     &session.key.device_id,
                     |jpeg| {
-                        saw_any_frame = true;
-                        backoff.reset();
                         raw_slot.push(jpeg);
                         true
                     },
@@ -1085,11 +1092,12 @@ async fn run_mjpeg_reader_loop(session: &Session, raw_slot: &RawFrameSlot) {
                     ended = stream => ended.map_or_else(Failure::from, |()| {
                         Failure::Retry("Connecting video…".to_owned())
                     }),
-                    () = stalls => Failure::Stop(NO_VIDEO.to_owned()),
+                    () = session.no_picture_by(deadline) => Failure::Stop(NO_VIDEO.to_owned()),
                 }
             }
             Err(failure) => failure,
         };
+        session.end_attempt(&mut deadline, &mut backoff);
         if !session.recover(failure, &mut backoff).await {
             return;
         }

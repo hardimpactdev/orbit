@@ -10,9 +10,9 @@ target is executed; nothing is hardcoded or skipped) while running independent b
 bounded worker pool with isolated per-worker `TMPDIR` and `CONN_GPUI_CEF_PROFILE_DIR`.
 
 The `LIVE` binaries start real browser hosts and daemons and assert wall-clock bounds on them, so
-they never overlap. `ALONE` runs first with nothing beside it: its hosts must exit cleanly, and
-Chromium's own watchdog ends one whose shutdown takes 10 seconds. That shutdown waits for its helper
-processes one after the other, which load from any other test can draw out. The other live binaries then take turns
+they never overlap. `ALONE` runs first with nothing beside it: its hosts must exit within the 3
+seconds before their client kills them, and Chromium's shutdown waits for its helper processes one
+after the other, which load from any other test can draw out. The other live binaries then take turns
 on one worker while the rest of the workspace uses the others.
 """
 

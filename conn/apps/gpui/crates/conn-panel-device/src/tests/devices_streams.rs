@@ -40,6 +40,11 @@ struct State {
     drops_video: bool,
     /// Video connections open and stay silent.
     silent: bool,
+    /// Video and input connections are refused with `502` once this many were let through, as with a wedged engine.
+    engine_fails_after: Option<usize>,
+    engine_failures: usize,
+    /// The device list never comes.
+    inventory_hangs: bool,
     /// What the Mac lists: ID, name, platform and whether it runs.
     devices: Vec<(String, &'static str, &'static str, bool)>,
     /// Each admitted connection: its scope and its path with query.
@@ -144,6 +149,18 @@ impl Mac {
             return Err(403);
         }
         let (_, scope) = state.live.remove(held);
+        if input || target.contains("/stream.") {
+            let video =
+                |path: &str| path.contains("/stream.avcc") || path.contains("/serve-emu/ws");
+            let through = state.served.iter().filter(|(_, path)| video(path)).count();
+            if state
+                .engine_fails_after
+                .is_some_and(|limit| through >= limit)
+            {
+                state.engine_failures += 1;
+                return Err(502);
+            }
+        }
         state.served.push((scope, target.clone()));
         Ok(target)
     }
@@ -220,6 +237,9 @@ impl Mac {
                 continue;
             };
             let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if request["op"] == "inventory" && self.state.lock().unwrap().inventory_hangs {
+                std::future::pending::<()>().await;
+            }
             let reply = match request["op"].as_str().unwrap() {
                 "inventory" => {
                     let devices: Vec<_> = self
@@ -478,6 +498,18 @@ async fn last_status(mut receivers: crate::stream::StreamSessionReceivers) -> St
     last.expect("a status")
 }
 
+const NO_VIDEO: &str = "No video received from the device. Reconnect to try again.";
+
+/// Waits for the error that puts Reconnect on the screen.
+async fn final_error(receivers: &mut crate::stream::StreamSessionReceivers) -> String {
+    loop {
+        let event = receivers.events_rx.recv().await.expect("a status");
+        if let StreamUiEvent::Status(StreamStatus::Error(error)) = event {
+            return error;
+        }
+    }
+}
+
 /// A helper that takes the connection and sends nothing ends in an error the user can act on, on both platforms.
 #[tokio::test]
 async fn devices_a_silent_stream_ends_with_a_reason() {
@@ -485,26 +517,60 @@ async fn devices_a_silent_stream_ends_with_a_reason() {
         let (mac, source) = Mac::start().await;
         mac.state.lock().unwrap().silent = true;
         let (handle, mut receivers) = start_stream_session(source, key(platform));
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let error = loop {
-            assert!(Instant::now() < deadline, "{platform:?} connects for ever");
-            let event = tokio::time::timeout(Duration::from_secs(12), receivers.events_rx.recv());
-            if let StreamUiEvent::Status(StreamStatus::Error(error)) =
-                event.await.expect("in time").expect("a status")
-            {
-                break error;
-            }
-        };
-        assert_eq!(
-            error,
-            "No video received from the device. Reconnect to try again."
-        );
+        let error = tokio::time::timeout(Duration::from_secs(12), final_error(&mut receivers))
+            .await
+            .expect("it does not connect for ever");
+        assert_eq!(error, NO_VIDEO);
         if platform == DevicePlatform::Ios {
             assert_eq!(mac.served("stream.avcc").len(), 1);
             assert!(!mac.served("stream.mjpeg").is_empty());
         }
         drop(handle);
     }
+}
+
+/// Attempts that fail at once do not start the wait for a picture over, on either platform. A stream that had pictures
+/// before the engine broke ends the same way.
+#[tokio::test]
+async fn devices_an_engine_that_keeps_failing_ends_with_a_reason() {
+    for (platform, pictures_first) in [
+        (DevicePlatform::Android, false),
+        (DevicePlatform::Ios, false),
+        (DevicePlatform::Ios, true),
+    ] {
+        let (mac, source) = Mac::start().await;
+        {
+            let mut state = mac.state.lock().unwrap();
+            state.engine_fails_after = Some(usize::from(pictures_first));
+            state.drops_video = true;
+        }
+        let started = Instant::now();
+        let (_handle, mut receivers) = start_stream_session(source, key(platform));
+        let error = tokio::time::timeout(Duration::from_secs(25), final_error(&mut receivers))
+            .await
+            .expect("it does not connect for ever");
+        assert_eq!(error, NO_VIDEO, "{platform:?}");
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "not at the first failure"
+        );
+        assert!(
+            mac.state.lock().unwrap().engine_failures > 1,
+            "it tried again"
+        );
+        assert_eq!(receivers.decoded_slot.take().is_some(), pictures_first);
+    }
+}
+
+/// The check that the port is still this emulator's counts against the same deadline.
+#[tokio::test]
+async fn devices_a_stalled_identity_check_ends_with_a_reason() {
+    let (mac, source) = Mac::start().await;
+    mac.state.lock().unwrap().inventory_hangs = true;
+    let (_handle, receivers) = start_stream_session(source, key(DevicePlatform::Android));
+    let error = StreamStatus::Error(NO_VIDEO.to_owned());
+    assert_eq!(last_status(receivers).await, error);
+    assert!(mac.served("/serve-emu/ws").is_empty());
 }
 
 /// A refusal stays the last word, also with the decoder still working off its queue.
