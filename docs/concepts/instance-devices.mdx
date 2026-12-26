@@ -5,8 +5,6 @@ description: "How an agent in a Linux Instance lists, opens and controls the sim
 
 An agent in a Linux [Instance](/concepts/projects-and-instances) can use the iOS Simulators and Android emulators of a Mac in your fleet. The Instance has no route to the Mac. It sends typed operations to its host's [Orbit-services door](/concepts/orbit-proxy#orbit-services-door), and the host asks the Hub for permission each time and talks to the Mac.
 
-<Note>Macs do not serve the device relay yet. Until one does, an operation the Hub allows answers `502 devices.relay_unavailable`.</Note>
-
 ## What must be on
 
 Each condition is checked again before every operation, when its turn comes, so changing one also stops operations that are still waiting:
@@ -64,12 +62,14 @@ An `action` is one of these. Coordinates are pixels from the top left corner of 
 | `tap` | `x`, `y` |
 | `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms` |
 | `text` | `text` |
-| `button` | `button`: `home`, `back` or `lock` |
+| `button` | `button`: `home`, `back` or `lock`. An iOS Simulator has only `home` and answers `failed` to the others. |
 | `launch` | `app_id`: the bundle ID or package name |
 
 ### Sessions
 
 - A session ID works only for the Instance and Mac it was opened for.
+- Several sessions can use one device, also while a person does. Their inputs run one at a time.
+- The first session on an iOS version takes longer, because the Mac first builds what controls it.
 - An Instance holds at most 8 open sessions. One without an operation for 30 minutes ends.
 - A refusal from the Hub ends the Instance's sessions on that Mac at once. Operations not sent yet never run, and one already on the Mac answers `session_not_found`. The sessions do not come back when access does.
 - A session also ends when the Mac ends its connection or the door restarts. The next operation answers `session_not_found`. Open a new one.
@@ -110,6 +110,8 @@ After `502 devices.relay_unavailable` the operation may have run on the device. 
 ## What stays on the host
 
 The host sends the Hub its own node proof and the authenticated Instance's ID, never a header the guest sent. The Hub answers with a single-use token that names the host and its WireGuard address. The host spends it on port 3790 of the Mac's WireGuard address. The Instance never receives a token or an address, and its firewall rules stay as they are.
+
+The Mac accepts each token once, and only from the host it names. It runs the operations above and nothing else: `app_id` must be a bundle ID or package name, never a URL or a path, and phones connected to the Mac are not listed. When the host loses its grant, when `devices` or `devices_allow_agents` goes off, or when the Mac's Orbit user logs out, the Mac ends the connection at once, even in the middle of an input.
 
 ### List the Macs
 

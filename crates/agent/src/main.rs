@@ -275,12 +275,12 @@ fn init_host_command_tracing() {
 /// Whether the crate behind a log `target` never writes secrets, whatever `RUST_LOG` asks for. At trace level Bollard
 /// logs full container configuration and response bodies, and tungstenite logs handshakes with their bearer and every
 /// frame.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn logs_no_secrets(target: &str) -> bool {
     !target.starts_with("bollard") && !target.starts_with("tungstenite")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn init_service_tracing() {
     use tracing_subscriber::prelude::*;
     let filter =

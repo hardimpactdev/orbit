@@ -1,4 +1,6 @@
 //! A fixture Mac behind the real supervisor, user job, definitions and loopback probes.
+mod relay;
+
 use super::super::nats;
 use super::*;
 use orbit_proto::{
@@ -336,6 +338,10 @@ impl Host for Arc<Mac> {
                 pid: Some(*pid),
             })
         }))
+    }
+
+    fn ios_scale(&self, _: &str) -> Option<f64> {
+        Some(3.0)
     }
 
     fn sdks(&self, user: &User) -> Sdks {

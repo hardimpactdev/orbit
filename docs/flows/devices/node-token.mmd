@@ -65,23 +65,49 @@ sequenceDiagram
       %%> - No Operation or node contact. The last platform report does not determine access.
       G-->>C: 200 no-store<br/>data.token · data.expires_at · data.url
       %%> Result:
-      %%> - Connect to port 3790 on the target node's WireGuard address. The shared contract `device_relay` holds the path and the typed requests: inventory, session, action, screenshot and close. The relay forwards nothing else.
-      C->>T: Open the relay with the token
+      %%> - Connect to port 3790 on the target node's WireGuard address. The shared contract `device_relay` holds the paths and the typed requests: inventory, session, action, screenshot and close.
+      C->>T: Open one connection with the token<br/>/v1/devices · /api/device-hub/vendor/...
       %%> What the door does:
       %%> - Spends a token to open a connection for `inventory` and `session`, from the host's WireGuard address. It keeps the connection of a session, and drops the token of an operation on an open session.
       %%> - Accepts only port 3790 on the IPv4 address the Hub named
-      T-->>C: One typed reply
+      Note over T: Check the token, the viewer and the scope, and spend the token, in one step
+      %%> What the relay does:
+      %%> - Listens only on the Mac's WireGuard address, once the Orbit tunnel holds it, and only while a `devices.converge` order with an identity is applied
+      %%> - Checks the signature, `target_node`, expiry and scope, and that the connection comes from `wireguard_ip`. One token opens one connection. Of two uses at the same time only one gets through.
+      %%> - Refuses a token issued before Simulators, or agents for an `agent` token, were last turned on or the Orbit Agent last started
+      alt token refused, spent, or the viewer's access was revoked
+        T--xC: 401 devices.token_refused
+      else the scope does not allow the request, or agents are off
+        T--xC: 403 devices.scope_required · devices.agents_not_allowed
+      else unlisted path or method, or no simulator or emulator named
+        T--xC: 404 devices.route_not_found · 405 devices.method_not_allowed · 400 devices.request_invalid
+      else tools or platform not ready
+        T--xC: 503 devices.unavailable
+      else admitted
+        Note over T: Reach the device tools on loopback
+        %%> What the relay does:
+        %%> - `/v1/devices` is a WebSocket of typed requests, for every scope. Sessions belong to their connection. `read` lists devices and reads the screen of a running one.
+        %%> - `/api/device-hub/vendor/{serve-sim,serve-emu}/...` passes one request or stream to the engine, for `read` and `operate` only: listed video, event, screenshot and settings paths. Input WebSockets and stream tuning need `operate`. Each request names one simulator or emulator, never a phone on a cable.
+        %%> - WebRTC is not passed, because its media would flow outside the connection that a revocation ends
+        %%> - A typed input is a short driver session of its own, one at a time per device, so no connection keeps a device from others
+        %%> - The caller's headers, address and token never reach the tools, and the driver's bearer never leaves the Mac. `502 devices.engine_unavailable` means the engine did not answer.
+        T-->>C: Typed replies, or the engine's stream
+      end
       opt an agent in a Linux Instance
         C-->>I: 200 the typed reply<br/>no token or address
         %%> - The Instance gets the door's own session ID, which works for that Instance and Mac only.
       end
       opt grant lost, identity changed or node removed
         G->>T: remote_control.drop_peer with the viewer's WireGuard address
-        %%> - Sent whichever of Remote Control and Simulators is on. The Mac ends that peer's connections and refuses it for 70 seconds.
+        %%> - Sent whichever of Remote Control and Simulators is on. The Mac ends that peer's connections at once, also in the middle of a stream or an input, and refuses it for 70 seconds.
       end
       opt devices_allow_agents turned off
         G->>T: devices.converge with allow_agents off
         %%> - The Mac ends `agent` connections only. `read` and `operate` connections and a live Remote Control viewer stay.
+      end
+      opt Simulators off, logout, or the tools stop
+        T--xC: Every device connection ends
+        %%> - Remote Control is not affected. With Simulators off the relay stops listening.
       end
     end
   end

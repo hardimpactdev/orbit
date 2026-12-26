@@ -243,11 +243,7 @@ pub fn default_ipc_socket() -> PathBuf {
 }
 
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    crate::init_service_tracing();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -606,6 +602,12 @@ async fn serve(
     // The agent's fixed path comes first: a legacy path installs no Tools, and its swap would cut an install.
     let _devices =
         (!agent.awaiting_fixed_path).then(|| AbortOnDrop(tokio::spawn(devices.clone().run())));
+    let _device_relay = (!agent.awaiting_fixed_path).then(|| {
+        let wg = wg.clone();
+        let tunnel = vmpal::tunnel_admit(move || wg.interface(), nats_url.clone());
+        let relay = devices::Relay::new(devices.clone(), remote_control.clone());
+        AbortOnDrop(tokio::spawn(relay.run(move |ip| tunnel.check(ip))))
+    });
     let scaleset_cfg =
         build_scaleset_config(&node, primary_user.clone(), enrolled.ci_scaleset.as_ref());
     let scaleset = Arc::new(scaleset::NativeRunner::new(

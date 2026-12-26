@@ -1,5 +1,5 @@
 # The Linux proof fleet checks refusals only. Successful grants are tested in memory.
-# Mac proof after rollout, once the Mac serves the device relay:
+# Mac proof after rollout:
 # Check that settings.devices and settings.remote_control are both false.
 # With Hub authority, PATCH nodes/<mac>/settings {"devices": true}. A node.converge
 # starts by itself and installs Node, expo-device-hub and agent-device, in that order.
@@ -9,6 +9,11 @@
 # session, action, screenshot and close to POST $ORBIT_SERVICES_URL/api/v1/devices/nodes/<mac>.
 # Turn devices_allow_agents off: the next action answers 403 devices.agents_not_allowed. Turn it
 # on, open a session and remove the grant: the next action answers 403 node_access.required.
+# From a granted node, open http://<mac>:3790/api/device-hub/vendor/serve-sim/helper/<udid>/stream.mjpeg
+# with a read token and .../serve-sim/helper/ws?device=<udid> with an operate token. The second use of
+# either token answers 401, as does its use from another node. A read token on the WebSocket answers 403.
+# Turn devices_allow_agents off: both go on while an open agent session ends. Remove the grant: both end
+# at once and a token issued before answers 401.
 command: devices:node-token
 chart: devices/node-token
 target: app-dev
