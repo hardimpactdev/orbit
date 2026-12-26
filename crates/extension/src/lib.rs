@@ -474,6 +474,12 @@ pub trait Extension: Send + Sync + 'static {
         Migrations::default()
     }
 
+    /// The migrations after which an earlier release no longer finds its records, by name, each with the statements that
+    /// put them back and keep every row. A Hub that a release starts runs them when it has to give way again.
+    fn undo_migrations(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[]
+    }
+
     /// Extension-owned SQLite tables with columns encrypted by `APP_KEY`.
     fn encrypted_tables(&self) -> &'static [EncryptedTable] {
         &[]

@@ -1096,6 +1096,17 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
                 'SELECT latest, last_rolled_out_hub_sha, last_rolled_out_agent_sha FROM hub_fleet_rollout').fetchone()
         return json.loads(latest), gateway_sha, agent_sha
 
+    def test_the_unhealthy_release_reaches_the_switch(self):
+        import re
+
+        import step_ops.slice5 as slice5
+
+        names = (PROOF_ROOT.parents[1] / 'crates/hub-core/src/db/hub_names.rs').read_text()
+        marker = re.search(r'pub const MIGRATION: &str = "([^"]+)";', names)[1]
+        self.assertIn(marker, slice5.UNHEALTHY)
+        done = subprocess.run(['sh', '-c', slice5.UNHEALTHY, 'orbit-hub'], capture_output=True)
+        self.assertEqual(done.returncode, 1)
+
     def test_retry_due_moves_only_the_wait_of_a_deferred_retry(self):
         from datetime import datetime, timezone
 

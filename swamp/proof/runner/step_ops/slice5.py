@@ -171,6 +171,15 @@ def caddy_fleet_ca(run, args):
     return []
 
 
+# A release that knows the current records, or the Hub refuses it before the switch, and that never becomes healthy. A Hub
+# finds out what a binary knows from the migration names in it (`db::hub_names::MIGRATION`).
+UNHEALTHY = '''#!/bin/sh
+# 2026_12_26_120000_hub_release_names
+if [ "${1:-}" = "nats-config" ]; then exec /run/s5-gateway-build "$@"; fi
+exit 1
+'''
+
+
 @registry.step('managed_gateway', ('setup',), {'as'}, {'candidate'}, lock='global',
                binds=lambda args: (args['as'],))
 def managed_gateway(run, args):
@@ -199,7 +208,7 @@ def managed_gateway(run, args):
 import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 
-commit, candidate = sys.argv[1:]
+commit, candidate, unhealthy_release = sys.argv[1:]
 root = Path('/opt/orbit-hub')
 binary = root / commit[:12] / 'bin/orbit-hub'
 binary.parent.mkdir(parents=True)
@@ -210,7 +219,7 @@ with binary.open('rb') as file:
 (binary.parent.parent / 'release.json').write_text(json.dumps({'commit': commit, 'sha256': digest}))
 (root / 'current').symlink_to(commit[:12])
 unhealthy = Path('/run/s5-gateway-unhealthy')
-unhealthy.write_text('#!/bin/sh\nif [ "${1:-}" = "nats-config" ]; then exec /run/s5-gateway-build "$@"; fi\nexit 1\n')
+unhealthy.write_text(unhealthy_release)
 unhealthy.chmod(0o755)
 for sha, artifact, valid_digest in (
     ('a' * 40, '/bin/false', False),
@@ -232,7 +241,7 @@ dropin.write_text('[Service]\nUser=root\nReadWritePaths=/opt/orbit-hub\n'
 subprocess.run(['systemctl', 'daemon-reload'], check=True)
 subprocess.run(['systemctl', 'restart', 'orbit-hub.service'], check=True)
 '''
-    done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script, commit, candidate]), timeout=60)
+    done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script, commit, candidate, UNHEALTHY]), timeout=60)
     if done.returncode:
         return [f'could not start managed Gateway fixture: {done.stderr.strip()[-240:]}']
     ready = run.fleet.wait_gateway_ready()

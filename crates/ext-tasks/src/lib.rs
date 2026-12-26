@@ -156,6 +156,33 @@ const SLUG: &str = "tasks";
 
 laravel::db::migrations!(fn tasks_migrations = "database/migrations");
 
+/// Undoes `2026_12_26_950000_fold_factory_tables`. The three tables it dropped stay gone: no release still installed
+/// reads them. A Project with both policies off reads the same with no Factory row.
+const UNFOLD_FACTORY_TABLES: [&str; 13] = [
+    "UPDATE tasks SET deploy_release_id = 'gateway_release:' || substr(deploy_release_id, 13)
+     WHERE deploy_release_id GLOB 'hub_release:*'",
+    "ALTER TABLE task_ci_places RENAME TO factory_ci_places",
+    "DROP INDEX task_maintenance_rounds_active",
+    "ALTER TABLE task_maintenance_rounds RENAME TO factory_maintenance_rounds",
+    "CREATE UNIQUE INDEX factory_maintenance_rounds_active
+         ON factory_maintenance_rounds (project_id) WHERE finished_at IS NULL",
+    "ALTER TABLE task_project_observations RENAME TO factory_project_observations",
+    "ALTER TABLE task_dependency_merges RENAME TO factory_dependency_merges",
+    "ALTER TABLE task_project_settings RENAME TO factory_project_settings",
+    "CREATE TABLE task_project_settings (
+        project_id        INTEGER PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+        implementer_agent TEXT NOT NULL,
+        reviewer_agent    TEXT NOT NULL,
+        updated_at        TEXT NOT NULL
+    )",
+    "INSERT INTO task_project_settings (project_id, implementer_agent, reviewer_agent, updated_at)
+     SELECT project_id, implementer_agent, reviewer_agent, updated_at FROM factory_project_settings
+     WHERE implementer_agent IS NOT NULL AND reviewer_agent IS NOT NULL",
+    "ALTER TABLE factory_project_settings DROP COLUMN implementer_agent",
+    "ALTER TABLE factory_project_settings DROP COLUMN reviewer_agent",
+    "ALTER TABLE factory_project_settings DROP COLUMN updated_at",
+];
+
 #[derive(Debug)]
 struct Tasks;
 
@@ -455,6 +482,13 @@ impl Extension for Tasks {
 
     fn migrations(&self) -> Migrations {
         tasks_migrations()
+    }
+
+    fn undo_migrations(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[(
+            "2026_12_26_950000_fold_factory_tables",
+            &UNFOLD_FACTORY_TABLES,
+        )]
     }
 
     fn services(&self, services: &mut Registrar) {

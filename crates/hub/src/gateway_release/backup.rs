@@ -106,7 +106,7 @@ fn held_path(database: &Path, operation: Uuid) -> PathBuf {
     database.with_file_name(format!(".orbit-release-{operation}{HELD}"))
 }
 
-fn open_database(path: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn open_database(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
