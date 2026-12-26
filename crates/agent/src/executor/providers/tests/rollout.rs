@@ -648,8 +648,12 @@ fn host_conn_server_safety_logs_why_an_idle_check_proved_nothing() {
     let unit = Unit::new();
     unit.unmanaged();
     for (steps, problem, reason) in [
-        (&["refused"][..], CHECK_FAILED, "conn.activity_refused"),
-        (&["shell", "refused"], CHECK_FAILED, "conn.activity_refused"),
+        (&["refused"][..], CHECK_FAILED, "conn.activity_unavailable"),
+        (
+            &["shell", "refused"],
+            CHECK_FAILED,
+            "conn.activity_unavailable",
+        ),
         (
             &["shell", "unreadable"],
             CHECK_FAILED,
@@ -716,7 +720,7 @@ fn host_conn_server_address_wireguard_only_both_paths_and_real_unavailable() {
     let port = listener.local_addr().unwrap().port();
     assert!(conn_guest::environment(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_err());
     unit.fixture
-        .serve(&["env", "ws", "logout"], || {
+        .serve(&["env", "refresh", "logout"], || {
             host.refresh(&service, &process)
         })
         .unwrap();
@@ -749,7 +753,7 @@ fn host_conn_server_address_implicit_port_requires_a_unique_owned_socket() {
     fs::remove_file(fd).unwrap();
 
     unit.fixture
-        .serve(&["env", "ws", "logout"], || {
+        .serve(&["env", "refresh", "logout"], || {
             host.refresh(&service, &process)
         })
         .unwrap();
@@ -1042,7 +1046,7 @@ fn host_conn_server_safety_failed_reload_repairs_without_a_swap_then_checks_idle
     assert!(ready.healthy && ready.outcome == HostConnServerOutcome::Ready);
     let done = unit.converge(
         Some(&pin),
-        &[IDLE, READY, &["env", "ws", "logout"]].concat(),
+        &[IDLE, READY, &["env", "refresh", "logout"]].concat(),
     );
     assert!(done["host_station_error"].is_null() && done["provider_cli_problem"].is_null());
     assert_eq!(*unit.calls.borrow(), ["try-restart"]);
@@ -1083,7 +1087,7 @@ fn host_conn_server_cutover_combined_order_repairs_provider_files_before_idle_re
         assert!(host.pending.exists());
         unit.unchanged();
 
-        let done = converge(&[IDLE, READY, &["env", "ws", "logout"]].concat());
+        let done = converge(&[IDLE, READY, &["env", "refresh", "logout"]].concat());
         for key in [
             "host_station_problem",
             "host_station_error",
@@ -1157,7 +1161,7 @@ fn host_conn_server_cutover_adopts_pending_provider_login_on_upgrade_and_recover
         assert_eq!(process.original_shell.as_deref(), Some("/bin/bash"));
         let restarts = unit.calls.borrow().len();
         unit.fixture
-            .serve(&["env", "ws", "logout"], refresh)
+            .serve(&["env", "refresh", "logout"], refresh)
             .unwrap();
         assert!(!host.pending.exists());
         assert_eq!(unit.calls.borrow().len(), restarts);

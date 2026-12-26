@@ -275,7 +275,7 @@ impl Fixture {
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let mut steps = expected.iter();
+                let mut steps = expected.iter().flat_map(|step| requests(step));
                 loop {
                     match listener.accept() {
                         Ok((stream, _)) => {
@@ -383,49 +383,38 @@ impl Manager for Fixture {
         Ok(())
     }
 }
-/// The text of a client's next frame, unmasked.
-fn read_frame(reader: &mut impl std::io::Read) -> Value {
-    let mut head = [0; 2];
-    reader.read_exact(&mut head).unwrap();
-    let mut len = usize::from(head[1] & 127);
-    if len == 126 {
-        let mut long = [0; 2];
-        reader.read_exact(&mut long).unwrap();
-        len = usize::from(u16::from_be_bytes(long));
+/// The requests of one expected step, each named for [`respond`].
+fn requests(step: &str) -> Vec<&str> {
+    match step {
+        "refresh" => vec!["config", "refresh"],
+        "stale" => vec!["config", "stale", "stale"],
+        "template" => vec!["config", "template"],
+        "template-stale" => vec!["config", "template-stale", "template-stale"],
+        _ => vec![step],
     }
-    let mut mask = [0; 4];
-    reader.read_exact(&mut mask).unwrap();
-    let mut data = vec![0; len];
-    reader.read_exact(&mut data).unwrap();
-    for (i, b) in data.iter_mut().enumerate() {
-        *b ^= mask[i % 4];
-    }
-    serde_json::from_slice(&data).unwrap()
 }
 
-fn send_frame(stream: &mut impl std::io::Write, text: &str) {
-    let mut frame = vec![0x81, 126];
-    frame.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
-    frame.extend_from_slice(text.as_bytes());
-    stream.write_all(&frame).unwrap();
-}
+const SHELL: &str = "GET /api/orchestration/shell";
+const THREAD: &str = "GET /api/orchestration/threads/mcp%3Alaunch%3Aone?bounded=1";
 
-/// What the idle check's `call` gets at `step`.
-fn activity(step: &str, sequence: u64, call: &Value) -> Value {
+/// What the idle check's `request` gets at `step`.
+fn activity(step: &str, sequence: u64, request: &str) -> Value {
+    assert!(request.contains("\r\nX-Conn-Orchestration-Protocol: 2\r\n"));
+    let asks = |route: &str| request.starts_with(&format!("{route} HTTP/1.0\r\n"));
     if step == "unreadable" {
-        return json!({"kind":"snapshot","note":"synthetic-private"});
+        assert!(asks(SHELL) || asks(THREAD));
+        return json!({"note":"synthetic-private"});
     }
     if matches!(step, "active" | "shell") {
-        assert_eq!(call["tag"], "orchestration.subscribeShell");
+        assert!(asks(SHELL));
         let status = if step == "active" { "running" } else { "idle" };
-        return json!({"kind":"snapshot","snapshot":{
+        return json!({
             "snapshotSequence":sequence,
             "threads":[{"id":"mcp:launch:one","status":status}],
             "archivedThreads":[]
-        }});
+        });
     }
-    assert_eq!(call["tag"], "orchestration.subscribeThread");
-    assert_eq!(call["payload"]["threadId"], "mcp:launch:one");
+    assert!(asks(THREAD));
     let (session, run) = match step {
         "queued" => ("stopped", "queued"),
         "detached" => ("stopped", "completed"),
@@ -484,54 +473,32 @@ fn respond(stream: TcpStream, step: &str) {
             return;
         }
         "active" | "shell" | "running" | "stopped" | "queued" | "detached" | "restarted"
-        | "unreadable" => {
-            // The idle check only calls over the WebSocket, whose names no release changes.
-            assert!(request.starts_with("GET /ws?orchestrationProtocol=2 "));
-            assert!(!request.contains("Orchestration-Protocol"));
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
-                .unwrap();
-            let call = read_frame(&mut reader);
-            let item = activity(step, sequence, &call);
-            let chunk = json!({"_tag":"Chunk","requestId":call["id"],"values":[item]});
-            send_frame(reader.get_mut(), &chunk.to_string());
-            return;
-        }
-        "ws" | "stale" | "template" | "template-stale" => {
-            assert!(request.starts_with("GET /ws?"));
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
-                .unwrap();
-            let mut tags = vec!["server.getConfig", "server.refreshProviders"];
-            if step.ends_with("stale") {
-                tags.push("server.refreshProviders");
-            }
-            let version = if step.ends_with("stale") {
+        | "unreadable" => activity(step, sequence, &request),
+        "config" | "refresh" | "stale" | "template" | "template-stale" => {
+            let route = if step == "config" {
+                "GET /api/orbit/config"
+            } else {
+                "POST /api/orbit/providers/refresh"
+            };
+            assert!(request.starts_with(&format!("{route} HTTP/1.0\r\n")));
+            let version = if step == "config" || step.ends_with("stale") {
                 "0.0.0"
             } else {
                 orbit_agent::pins::CODEX_VERSION
             };
-            for tag in tags {
-                let req = read_frame(&mut reader);
-                assert_eq!(req["tag"], tag);
-                let mut providers = json!([{
-                    "driver":"codex", "instanceId":"codex", "enabled":true,
-                    "installed":true, "version":version
-                },{"driver":"grok","instanceId":"off","enabled":false,"installed":false},
-                   {"driver":"claudeAgent","instanceId":"custom","enabled":true,"installed":true,"version":"private"}]);
-                if step.starts_with("template") {
-                    providers.as_array_mut().unwrap().push(json!({"driver":"antigravity","instanceId":"agy","enabled":true,"installed":true,"version":orbit_agent::pins::AGY_VERSION}));
-                }
-                let reply = json!({
-                    "_tag":"Exit", "requestId":req["id"],
-                    "exit":{"_tag":"Success","value":{"providers":providers,"settings":{"providerInstances":{"custom":{"config":{"binaryPath":"/private/claude"}}}}}}
-                })
-                .to_string();
-                send_frame(reader.get_mut(), &reply);
+            let mut providers = json!([{
+                "driver":"codex", "instanceId":"codex", "enabled":true,
+                "installed":true, "version":version
+            },{"driver":"grok","instanceId":"off","enabled":false,"installed":false},
+               {"driver":"claudeAgent","instanceId":"custom","enabled":true,"installed":true,"version":"private"}]);
+            if step.starts_with("template") {
+                providers.as_array_mut().unwrap().push(json!({"driver":"antigravity","instanceId":"agy","enabled":true,"installed":true,"version":orbit_agent::pins::AGY_VERSION}));
             }
-            return;
+            if step == "config" {
+                json!({"providers":providers,"settings":{"providerInstances":{"custom":{"config":{"binaryPath":"/private/claude"}}}}})
+            } else {
+                json!({"providers":providers})
+            }
         }
         _ => panic!("unexpected step"),
     };
@@ -545,7 +512,7 @@ fn respond(stream: TcpStream, step: &str) {
 }
 
 const ADOPT: &[&str] = &[
-    "env", "shell", "stopped", "shell", "logout", "env", "ws", "logout",
+    "env", "shell", "stopped", "shell", "logout", "env", "refresh", "logout",
 ];
 
 /// [`ADOPT`] with a completed thread whose only live session predates the server's restart.
@@ -556,11 +523,11 @@ const ADOPT_AFTER_RESTART: &[&str] = &[
     "shell",
     "logout",
     "env",
-    "ws",
+    "refresh",
     "logout",
 ];
 
-const REFRESH: &[&str] = &["env", "ws", "logout"];
+const REFRESH: &[&str] = &["env", "refresh", "logout"];
 
 #[test]
 fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
@@ -1459,7 +1426,7 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
         Err(ProviderFailure::Providers)
     );
     assert_eq!(
-        run(Verify, &["env", "ws", "logout"]),
+        run(Verify, &["env", "refresh", "logout"]),
         Err(ProviderFailure::Providers)
     );
     assert_eq!(

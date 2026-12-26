@@ -322,7 +322,7 @@ exec /bin/sh -c "$2"
         let finished = done.clone();
         let expected = expected.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let server = std::thread::spawn(move || {
-            let mut steps = expected.into_iter();
+            let mut steps = expected.iter().flat_map(|step| requests(step));
             loop {
                 let (stream, _) = listener.accept().unwrap();
                 if finished.load(std::sync::atomic::Ordering::Acquire) {
@@ -330,11 +330,7 @@ exec /bin/sh -c "$2"
                     break;
                 }
                 let step = steps.next().expect("unexpected request");
-                respond(stream, &step);
-                // The identity check signs out of the session it asked with.
-                if matches!(step.as_str(), "env" | "foreign") {
-                    respond(listener.accept().unwrap().0, "logout");
-                }
+                respond(stream, step);
             }
         });
         let result = run();
@@ -381,31 +377,15 @@ exec /bin/sh -c "$2"
     }
 }
 
-/// The text of a client's next frame, unmasked.
-fn read_frame(reader: &mut impl std::io::Read) -> Value {
-    let mut head = [0; 2];
-    reader.read_exact(&mut head).unwrap();
-    let mut len = usize::from(head[1] & 127);
-    if len == 126 {
-        let mut long = [0; 2];
-        reader.read_exact(&mut long).unwrap();
-        len = usize::from(u16::from_be_bytes(long));
+/// The requests of one expected step, each named for [`respond`].
+fn requests(step: &str) -> Vec<&str> {
+    match step {
+        // The identity check signs out of the session it asked with.
+        "env" | "foreign" => vec![step, "logout"],
+        "refresh" => vec!["config", "refresh"],
+        "stale" => vec!["config", "stale", "stale"],
+        _ => vec![step],
     }
-    let mut mask = [0; 4];
-    reader.read_exact(&mut mask).unwrap();
-    let mut data = vec![0; len];
-    reader.read_exact(&mut data).unwrap();
-    for (i, b) in data.iter_mut().enumerate() {
-        *b ^= mask[i % 4];
-    }
-    serde_json::from_slice(&data).unwrap()
-}
-
-fn send_frame(stream: &mut impl std::io::Write, text: &str) {
-    let mut frame = vec![0x81, 126];
-    frame.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
-    frame.extend_from_slice(text.as_bytes());
-    stream.write_all(&frame).unwrap();
 }
 
 fn respond(stream: TcpStream, step: &str) {
@@ -414,28 +394,8 @@ fn respond(stream: TcpStream, step: &str) {
     while !request.ends_with("\r\n\r\n") {
         assert_ne!(reader.read_line(&mut request).unwrap(), 0)
     }
-    // Nothing the agent asks names a release's own header or document.
-    assert!(!request.contains("Orchestration-Protocol") && !request.contains("well-known"));
-    if matches!(step, "health" | "unhealthy" | "logout") {
-        let body = if step == "logout" {
-            assert!(request.starts_with("POST /api/auth/logout"));
-            assert!(request.contains("Authorization: Bearer synthetic-private"));
-            json!({})
-        } else {
-            assert!(request.starts_with("GET /health "));
-            json!({"status":if step == "health" {"ok"} else {"failed"},"server":"conn-server"})
-        }
-        .to_string();
-        write!(
-            reader.get_mut(),
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        return;
-    }
-    assert!(request.starts_with("GET /ws?orchestrationProtocol=2 "));
-    assert!(request.contains("Authorization: Bearer synthetic-private"));
+    // A server that runs until it is replaced can lack the public document.
+    assert!(!request.contains("well-known"));
     if step == "refused" {
         reader
             .get_mut()
@@ -443,39 +403,47 @@ fn respond(stream: TcpStream, step: &str) {
             .unwrap();
         return;
     }
-    reader
-        .get_mut()
-        .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
-        .unwrap();
     let shell = |status: &str, key: &str| {
         let mut shell = json!({"snapshotSequence":7,"threads":[],"archivedThreads":[]});
         shell[key] = json!([{"id":"one","status":status}]);
-        (
-            "orchestration.subscribeShell",
-            json!({"kind":"snapshot","snapshot":shell}),
-        )
+        shell
     };
-    let (tag, item) = match step {
+    let providers = |version: &str| {
+        json!([{
+            "driver":"codex", "instanceId":"codex", "enabled":true,
+            "installed":true, "version":version
+        }])
+    };
+    let (route, body) = match step {
+        "health" | "unhealthy" => (
+            "GET /health",
+            json!({"status":if step == "health" {"ok"} else {"failed"},"server":"conn-server"}),
+        ),
+        "logout" => ("POST /api/auth/logout", json!({})),
         "env" | "foreign" => {
             let id = if step == "env" { "fixture" } else { "another" };
-            let call = read_frame(&mut reader);
-            assert_eq!(call["tag"], "server.getConfig");
-            let value = json!({"environment":{"environmentId":id},"providers":[]});
-            let exit = json!({"_tag":"Exit","requestId":call["id"],"exit":{"_tag":"Success","value":value}});
-            send_frame(reader.get_mut(), &exit.to_string());
-            return;
+            (
+                "GET /api/orbit/config",
+                json!({"environment":{"environmentId":id},"providers":[]}),
+            )
         }
-        "archived" => shell("idle", "archivedThreads"),
-        "active" => shell("running", "threads"),
-        "shell" => shell("idle", "threads"),
-        "invalid" => (
-            "orchestration.subscribeShell",
-            json!({"kind":"snapshot","snapshot":{"threads":[]}}),
+        "config" => (
+            "GET /api/orbit/config",
+            json!({"providers":providers("0.0.0"),"settings":{}}),
         ),
-        "unreadable" => (
-            "orchestration.subscribeThread",
-            json!({"kind":"snapshot","note":"synthetic-private"}),
+        "refresh" => (
+            "POST /api/orbit/providers/refresh",
+            json!({"providers":providers(orbit_agent::pins::CODEX_VERSION)}),
         ),
+        "stale" => (
+            "POST /api/orbit/providers/refresh",
+            json!({"providers":providers("0.0.0")}),
+        ),
+        "archived" => (SHELL, shell("idle", "archivedThreads")),
+        "active" => (SHELL, shell("running", "threads")),
+        "shell" => (SHELL, shell("idle", "threads")),
+        "invalid" => (SHELL, json!({"threads":[]})),
+        "unreadable" => (THREAD, json!({"note":"synthetic-private"})),
         "running" | "stopped" | "queued" | "detached" | "restarted" => {
             let (session, run) = match step {
                 "queued" => ("stopped", "queued"),
@@ -501,46 +469,36 @@ fn respond(stream: TcpStream, step: &str) {
                 "runs":[{"status":run}],
                 "subagents":[]
             }});
-            ("orchestration.subscribeThread", window)
-        }
-        "ws" | "stale" => {
-            let mut tags = vec!["server.getConfig", "server.refreshProviders"];
-            if step == "stale" {
-                tags.push("server.refreshProviders");
-            }
-            let version = if step == "stale" {
-                "0.0.0"
-            } else {
-                orbit_agent::pins::CODEX_VERSION
-            };
-            for tag in tags {
-                let call = read_frame(&mut reader);
-                assert_eq!(call["tag"], tag);
-                let providers = json!([{
-                    "driver":"codex", "instanceId":"codex", "enabled":true,
-                    "installed":true, "version":version
-                }]);
-                let exit = json!({
-                    "_tag":"Exit", "requestId":call["id"],
-                    "exit":{"_tag":"Success","value":{"providers":providers}}
-                });
-                send_frame(reader.get_mut(), &exit.to_string());
-            }
-            return;
+            (THREAD, window)
         }
         _ => panic!("unexpected step"),
     };
-    let call = read_frame(&mut reader);
-    assert_eq!(call["tag"], tag);
-    if tag == "orchestration.subscribeThread" {
-        assert_eq!(call["payload"]["threadId"], "one");
-    }
-    let chunk = json!({"_tag":"Chunk","requestId":call["id"],"values":[item]});
-    send_frame(reader.get_mut(), &chunk.to_string());
+    assert!(
+        request.starts_with(&format!("{route} HTTP/1.0\r\n")),
+        "{step}"
+    );
+    assert_eq!(
+        request.contains("\r\nAuthorization: Bearer synthetic-private\r\n"),
+        route != "GET /health"
+    );
+    assert_eq!(
+        request.contains("\r\nX-Conn-Orchestration-Protocol: 2\r\n"),
+        matches!(route, SHELL | THREAD)
+    );
+    let body = body.to_string();
+    write!(
+        reader.get_mut(),
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
 }
 
+const SHELL: &str = "GET /api/orchestration/shell";
+const THREAD: &str = "GET /api/orchestration/threads/one?bounded=1";
+
 const ADOPT: &[&str] = &[
-    "env", "shell", "stopped", "shell", "logout", "env", "ws", "logout",
+    "env", "shell", "stopped", "shell", "logout", "env", "refresh", "logout",
 ];
 
 /// [`ADOPT`] with a completed thread whose only live session predates the server's restart.
@@ -551,7 +509,7 @@ const ADOPT_AFTER_RESTART: &[&str] = &[
     "shell",
     "logout",
     "env",
-    "ws",
+    "refresh",
     "logout",
 ];
 
@@ -571,7 +529,7 @@ fn warm_host_reclaims_four_downloads_and_repairs_links_offline() {
     assert!(!host.needs_work());
     assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
     fs::remove_file(Path::new(&host.root).join("bin/agy")).unwrap();
-    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(f.converge(&[], &["env", "refresh", "logout"]).0["provider_cli_problem"].is_null());
     assert!(host.installed());
     assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
     assert_eq!(f.restarts.get(), 1);
@@ -620,7 +578,7 @@ fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     );
     assert!(stale.is_file() && interrupted.is_file() && part.is_file());
     fs::rename(source, &part).unwrap();
-    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(f.converge(&[], &["env", "refresh", "logout"]).0["provider_cli_problem"].is_null());
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
     assert_eq!(
         fs::read_link(grok.join("previous")).unwrap(),
@@ -702,7 +660,7 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
     let out = f.converge(&[], &["env", "refused", "logout"]).0;
     assert_eq!(out["provider_cli_problem"], PENDING);
     assert!(host.needs_work());
-    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(f.converge(&[], &["env", "refresh", "logout"]).0["provider_cli_problem"].is_null());
     assert!(!host.needs_work());
     assert_eq!(f.restarts.get(), 1);
 }
@@ -723,7 +681,10 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
     // Only the damaged provider needs its input again.
     fs::write(&archive, repair).unwrap();
     assert!(f.host().needs_work());
-    assert_eq!(f.converge(&["app-dev"], &["env", "ws", "logout"]).1, [true]);
+    assert_eq!(
+        f.converge(&["app-dev"], &["env", "refresh", "logout"]).1,
+        [true]
+    );
     assert!(root.join("codex/current/codex-path/rg").exists());
     assert!(!archive.exists());
     fs::remove_file(root.join("bin/claude")).unwrap();
@@ -733,7 +694,7 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
     grok.artifact.sha256 = orbit_agent_tools::agent_install::runtime::sha256_file(&bad).unwrap();
     fs::rename(bad, f.dir.path().join("cache").join(&grok.artifact.sha256)).unwrap();
     let failed_input = f.dir.path().join("cache").join(&grok.artifact.sha256);
-    let (out, guests) = f.converge(&["app-dev"], &["env", "ws", "logout"]);
+    let (out, guests) = f.converge(&["app-dev"], &["env", "refresh", "logout"]);
     assert!(failed_input.is_file());
     assert_eq!(out["roles"]["app-dev"]["status"], "failed");
     assert_eq!(guests, [true]);
@@ -794,7 +755,7 @@ fn provider_cli_host_reports_a_failed_install_while_the_service_is_busy() {
     assert_eq!(report.active, serving);
 
     f.pins[3].artifact.sha256 = good;
-    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(f.converge(&[], &["env", "refresh", "logout"]).0["provider_cli_problem"].is_null());
     assert_eq!(f.restarts.get(), 1);
     let report = f.host().report_clis(&state, false).unwrap();
     assert_eq!(report.rollout(&approved), Rollout::Current);
@@ -897,7 +858,7 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
     fs::remove_file(refusal).unwrap();
     fs::write(f.dir.path().join("replace"), "").unwrap();
     assert_eq!(
-        f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"],
+        f.converge(&[], &["env", "refresh", "logout"]).0["provider_cli_problem"],
         PENDING
     );
     assert!(host.needs_work());
@@ -911,7 +872,7 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
         PENDING
     );
     assert!(host.needs_work());
-    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(f.converge(&[], &["env", "refresh", "logout"]).0["provider_cli_problem"].is_null());
     assert_eq!(f.restarts.get(), 1);
     f.process.borrow_mut().path.insert_str(0, "/extra/shim:");
     assert!(host.needs_work());
@@ -942,7 +903,7 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
     assert!(host.pending.is_file());
     assert!(host.needs_work());
     f.units.borrow_mut()[0] = unit;
-    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(f.converge(&[], &["env", "refresh", "logout"]).0["provider_cli_problem"].is_null());
     assert!(!host.needs_work());
 }
 

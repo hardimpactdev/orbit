@@ -1,7 +1,7 @@
 """A stand-in for a machine's own Conn Server in the provider rollout proof (`node/provider-rollout`).
 
-It serves what the Orbit Agent asks of a host Conn Server and nothing else: health, environment, sessions, thread
-activity, the provider refresh over WebSocket, and the rollout's one message. No provider CLI runs a model. The CLI
+It serves what the Orbit Agent asks of a host Conn Server and nothing else: health, environment, sessions, config,
+thread activity, the provider refresh, and the rollout's one message. No provider CLI runs a model. The CLI
 versions it reports are the ones the runtime links name now, as a real refresh finds them.
 
 `orbit-agent` starts it as `conn-server serve ...` and calls it as `conn-server auth session issue|revoke ...`, from the
@@ -11,12 +11,9 @@ runs it against the Agent's client.
 Files in that folder: `state/environment-id`; `answer` (`yes`, `no`, or `off` for a provider that is turned off);
 `router`, the URL a message must name; `messages`, one line for each message received.
 """
-import base64
-import hashlib
 import json
 import os
 import pathlib
-import struct
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -79,10 +76,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {'status': 'ok', 'server': 'conn-server'})
         if path == '/.well-known/conn/environment':
             return self.answer(200, {'environmentId': read('state/environment-id')})
+        if path.startswith('/api/orchestration/') and self.headers.get('X-Conn-Orchestration-Protocol') != '2':
+            return self.answer(400, {'reason': 'invalid_command'})
         if not self.authorized():
             return None
-        if path == '/ws':
-            return self.websocket()
+        if path == '/api/orbit/config':
+            environment = {'environmentId': read('state/environment-id')}
+            return self.answer(200, {'environment': environment, 'providers': providers(), 'settings': {}})
+        if path == '/api/orchestration/shell':
+            return self.answer(200, {'snapshotSequence': 1, 'threads': [], 'archivedThreads': []})
+        # It has no threads, so any thread is unknown.
         return self.answer(404, {})
 
     def do_POST(self):
@@ -92,6 +95,8 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if self.path == '/api/auth/logout':
             return self.answer(200, {'ok': True})
+        if self.path == '/api/orbit/providers/refresh':
+            return self.answer(200, {'providers': providers()})
         if self.path == '/api/orbit/message':
             return self.message(body)
         return self.answer(404, {})
@@ -107,56 +112,6 @@ class Handler(BaseHTTPRequestHandler):
         if answer == 'yes':
             return self.answer(200, {'answered': True})
         return self.answer(200, {'answered': False, 'sent': answer != 'off', 'reason': 'synthetic refusal'})
-
-    def websocket(self):
-        key = self.headers['Sec-WebSocket-Key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-        accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
-        self.send_response(101)
-        self.send_header('Upgrade', 'websocket')
-        self.send_header('Connection', 'Upgrade')
-        self.send_header('Sec-WebSocket-Accept', accept)
-        self.end_headers()
-        self.wfile.flush()
-        self.close_connection = True
-        while (frame := self.frame()) is not None:
-            opcode, payload = frame
-            if opcode == 0x8:
-                return
-            if opcode != 0x1:
-                continue
-            request = json.loads(payload)
-            if request['tag'] == 'orchestration.subscribeShell':
-                snapshot = {'snapshotSequence': 1, 'threads': [], 'archivedThreads': []}
-                item = {'kind': 'snapshot', 'snapshot': snapshot}
-                self.send_text({'_tag': 'Chunk', 'requestId': request['id'], 'values': [item]})
-                continue
-            environment = {'environmentId': read('state/environment-id')}
-            known = {'server.getConfig': {'environment': environment, 'providers': providers(), 'settings': {}},
-                     'server.refreshProviders': {'providers': providers()}}
-            value = known.get(request['tag'])
-            done = {'_tag': 'Success', 'value': value} if value else {'_tag': 'Failure'}
-            self.send_text({'_tag': 'Exit', 'requestId': request['id'], 'exit': done})
-
-    def frame(self):
-        head = self.rfile.read(2)
-        if len(head) < 2:
-            return None
-        length = head[1] & 0x7F
-        if length == 126:
-            length = struct.unpack('>H', self.rfile.read(2))[0]
-        elif length == 127:
-            length = struct.unpack('>Q', self.rfile.read(8))[0]
-        # A client masks every frame.
-        assert head[1] & 0x80
-        mask = self.rfile.read(4)
-        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(length)))
-        return head[0] & 0x0F, payload
-
-    def send_text(self, message):
-        body = json.dumps(message).encode()
-        size = bytes([len(body)]) if len(body) < 126 else b'\x7e' + struct.pack('>H', len(body))
-        self.wfile.write(b'\x81' + size + body)
-        self.wfile.flush()
 
 
 def serve(args):
