@@ -1,0 +1,50 @@
+# Agent device discovery, on a fleet without a Mac: the list is empty and every refusal is real.
+# Successful lists are tested in memory. The Mac proof is in node-token.cases.yaml.
+command: devices:node-list
+chart: devices/node-list
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: agent-device-discovery-through-the-door
+    batch: prod-fleet
+    exclusive: true
+    timeout: 900
+    covers: [refused, instance-caller, no-operation]
+    summary: >-
+      A node that names no Instance gets no list. A Linux Conn Server lists its Macs with the
+      services URL and key it already has, with no model setup, and gets no device of a node
+      that is no Mac. A forged Instance header changes nothing, and a wrong key is refused.
+    setup:
+      - project_fixture: {as: proj, slug: proof-devices}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+    act:
+      - api: {method: GET, path: devices/nodes, expect: {status: 403, code: devices.agent_refused, request: none}}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -s
+          stdin: |
+            set -eu
+            pid=$(systemctl show --property=MainPID --value conn-server.service)
+            value() { tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$1=//p"; }
+            door=$(value ORBIT_SERVICES_URL)
+            key=$(value ORBIT_MODEL_KEY)
+            case "$door" in http://*:8319) ;; *) exit 1 ;; esac
+            test -n "$key"
+            # Only the HTTP status leaves the guest. The credential reaches curl through stdin.
+            ask() {
+              label=$1 bearer=$2
+              shift 2
+              printf 'Authorization: Bearer %s\n' "$bearer" | curl -sS --noproxy '*' -m 20 -H @- \
+                -o /dev/null -w "$label=%{http_code}\n" "$@"
+            }
+            ask list "$key" "$door/api/v1/devices/nodes"
+            ask forged "$key" -H 'X-Orbit-Instance: 424242' "$door/api/v1/devices/nodes"
+            ask wrong "instance-${inst.id}.wrong" "$door/api/v1/devices/nodes"
+            ask nodes "$key" "$door/api/v1/nodes"
+            ask operate "$key" -d '{"op":"inventory"}' "$door/api/v1/devices/nodes/app-dev"
+          contains: [list=200, forged=200, wrong=401, nodes=404, operate=403]
+      - unchanged: {since: act, what: [operations]}

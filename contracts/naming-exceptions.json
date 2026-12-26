@@ -240,6 +240,7 @@
       "swamp/proof/database/update.cases.yaml": {"gateway": 1},
       "swamp/proof/database/user-create.cases.yaml": {"gateway": 1},
       "swamp/proof/database/write.cases.yaml": {"gateway": 1},
+      "swamp/proof/devices/node-list.cases.yaml": {"gateway": 1},
       "swamp/proof/devices/node-token.cases.yaml": {"gateway": 1},
       "swamp/proof/document/entries.cases.yaml": {"gateway": 3},
       "swamp/proof/document/storage.cases.yaml": {"gateway": 2},

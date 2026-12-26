@@ -63,6 +63,8 @@ pub(super) enum WorkspaceMenu {
     ToolsOrientation,
     ToolsLocationPreset,
     ToolsPermission,
+    /// The Remote Control toolbar's device switcher.
+    RemoteTarget,
 }
 
 /// Inputs owned by [`DeviceToolsPanel`], kept alive on [`DevicePanel`].
@@ -539,6 +541,7 @@ fn render_controls_rail(
                             id: "device-rotate-portrait".into(),
                             label: "Portrait".into(),
                             icon: None,
+                            detail: None,
                             checked: false,
                             destructive: false,
                             on_select: Box::new({
@@ -565,6 +568,7 @@ fn render_controls_rail(
                             id: "device-rotate-landscape".into(),
                             label: "Landscape".into(),
                             icon: None,
+                            detail: None,
                             checked: false,
                             destructive: false,
                             on_select: Box::new({
@@ -712,6 +716,7 @@ fn render_controls_rail(
                         id: SharedString::from(format!("device-rail-ts-{label}")),
                         label: label.into(),
                         icon: None,
+                        detail: None,
                         checked: current_text_size == Some(size),
                         destructive: false,
                         on_select: Box::new(move |_, cx| {
@@ -814,6 +819,7 @@ fn render_controls_rail(
                 id: "device-more-switch".into(),
                 label: "Switch device".into(),
                 icon: Some("superhero/phone.svg"),
+                detail: None,
                 checked: false,
                 destructive: false,
                 on_select: Box::new({
@@ -827,6 +833,7 @@ fn render_controls_rail(
                 id: "device-more-close".into(),
                 label: "Close device panel".into(),
                 icon: Some("superhero/close.svg"),
+                detail: None,
                 checked: false,
                 destructive: false,
                 on_select: Box::new({
@@ -841,6 +848,7 @@ fn render_controls_rail(
                 id: "device-more-power-off".into(),
                 label: power_off_label.into(),
                 icon: Some("superhero/power.svg"),
+                detail: None,
                 checked: false,
                 destructive: true,
                 on_select: Box::new({

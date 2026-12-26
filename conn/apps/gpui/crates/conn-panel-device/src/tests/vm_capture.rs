@@ -279,7 +279,7 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
         if !capture_on(cx, &panel) {
             // A new socket waits for its config and a frame of it.
             update(cx, window, &panel, |p, _, _| {
-                p.vm.config = Some(VmConfig {
+                p.vm_session_mut().config = Some(VmConfig {
                     epoch: 1,
                     logical_width: 1440,
                     logical_height: 900,
@@ -288,7 +288,7 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
                     mode: None,
                     codec: ScreenCodec::H264,
                 });
-                p.vm.frame_epoch = Some(1);
+                p.vm_session_mut().frame_epoch = Some(1);
                 p.vm_announce_focus();
             });
         }
@@ -301,13 +301,13 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
     assert!(!capture_on(cx, &panel), "blurred");
     assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll], "once");
     update(cx, window, &panel, |p, window, cx| {
-        p.vm.frame_epoch = None;
+        p.vm_session_mut().frame_epoch = None;
         window.focus(&p.vm.focus, cx);
         p.vm_track_focus(window);
     });
     assert!(!capture_on(cx, &panel), "no frame of the epoch yet");
     update(cx, window, &panel, |p, _, _| {
-        p.vm.frame_epoch = Some(1);
+        p.vm_session_mut().frame_epoch = Some(1);
         p.vm_announce_focus();
     });
     assert!(capture_on(cx, &panel), "the frame shows");
@@ -460,7 +460,7 @@ fn vm_capture_a_display_change_forgets_held_keys_and_waits_for_its_frame(cx: &mu
         "nothing goes out without an epoch"
     );
     update(cx, window, &panel, |p, _, _| {
-        p.vm.frame_epoch = Some(2);
+        p.vm_session_mut().frame_epoch = Some(2);
         p.vm_announce_focus();
     });
     assert!(!cx.read(|cx| panel.read(cx).vm.capture.control.read(&mut None).blocked));
@@ -963,7 +963,7 @@ fn vm_capture_todays_paste_path_keeps_writes_and_pastes_in_order(cx: &mut TestAp
         }),
     );
     update(cx, window, &panel, |p, _, _| {
-        p.vm.frame_epoch = Some(2);
+        p.vm_session_mut().frame_epoch = Some(2);
         p.vm_announce_focus();
     });
     vm_event(cx, &panel, VmEvent::ClipboardAck);
@@ -1088,17 +1088,17 @@ fn vm_capture_paste_is_dropped_by_timeout_epoch_change_release_and_focus_loss(
         }),
     );
     update(cx, window, &panel, |p, _, _| {
-        p.vm.frame_epoch = Some(2);
+        p.vm_session_mut().frame_epoch = Some(2);
         p.vm_announce_focus();
     });
     ack_does_nothing(cx, "epoch change");
     sent(cx, &panel);
     // Back on epoch 1 for the rest.
     update(cx, window, &panel, |p, _, _| {
-        if let Some(config) = p.vm.config.as_mut() {
+        if let Some(config) = p.vm_session_mut().config.as_mut() {
             config.epoch = 1;
         }
-        p.vm.frame_epoch = Some(1);
+        p.vm_session_mut().frame_epoch = Some(1);
         p.vm_announce_focus();
     });
 

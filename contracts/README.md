@@ -37,7 +37,7 @@ It also defines the optional `udp_v1` hello extension, one-time bind, video data
 
 ## Device relay
 
-[device_relay](hub-shared-operations/src/device_relay.rs) defines the relay a Mac with Simulators on serves on its WireGuard address: port 3790, one path, the `read`, `operate` and `agent` scopes, and the five typed requests (inventory, session, action, screenshot, close). It is no Hub route and forwards nothing else. Orbit reads it as `orbit_proto::device_relay` and Conn as `conn_hub_api::contract::device_relay`. The Hub signs its tokens (`devices:node-token`); `orbit_proto::remote_control::verify_device` checks them.
+[device_relay](hub-shared-operations/src/device_relay.rs) defines the relay a Mac with Simulators on serves on its WireGuard address: port 3790, one path, the `read`, `operate` and `agent` scopes, and the five typed requests (inventory, session, action, screenshot, close). It is no Hub route and forwards nothing else. Orbit reads it as `orbit_proto::device_relay` and Conn as `conn_hub_api::contract::device_relay`. The Hub signs its tokens (`devices:node-token`); `orbit_proto::remote_control::verify_device` checks them. An agent in a Linux Instance sends the same frames over HTTP to its host's services door, which holds the connection and the token: [Devices for agents](../docs/concepts/instance-devices.mdx).
 
 ## Conn Server sidecar (`/api/orbit/*`)
 
@@ -45,22 +45,23 @@ Conn Server's loopback sidecar routes (`/api/orbit/events`, `/api/orbit/work`, `
 
 ## Hub operations defined in Rust
 
-Rust defines nine Hub operations shared through the exporter.
+Rust defines ten Hub operations shared through the exporter.
 `conn:environment:session` (`conn-environment-session`), `operation:show` (`operation-show`),
 `instance:wake` (`instance-wake`, a write, also an MCP tool), `conn:me` (`conn-me`, also an MCP
 tool), `instance:resolve` (`instance-resolve`, a read with the required query parameter `domain`,
 also a read-only MCP tool), `project:destination:resolve` (`project-destination-resolve`, a read
 with the required query parameters `environment_id` and `path`, also a read-only MCP tool),
 `remote-control:token` (`remote-control-token`), `remote-control:node-token`
-(`remote-control-node-token`) and `devices:node-token` (`devices-node-token`, with the required
-query parameter `scope`). The three token routes use HTTP only to keep connect tokens out of MCP
-transcripts. In `docs/openapi.json` the exporter owns these operations and their derived
+(`remote-control-node-token`), `devices:node-token` (`devices-node-token`, with the required
+query parameter `scope`) and `devices:node-list` (`devices-node-list`). The three token routes use
+HTTP only to keep connect tokens out of MCP transcripts, and the list because only a vouched
+Instance gets an answer. In `docs/openapi.json` the exporter owns these operations and their derived
 schemas, including `ConnHeldSession`, `ConnMe`, `InstanceResolution`, `ProjectDestination`,
-`RemoteControlToken`, `NodeRemoteControlStatus`, `DeviceToken`, `NodeDevices`, `DevicePlatformStatus`,
+`RemoteControlToken`, `NodeRemoteControlStatus`, `DeviceToken`, `AgentDeviceNode`, `AgentDeviceNodes`, `NodeDevices`, `DevicePlatformStatus`,
 `Operation`, `OperationEnvelope`, `OperationStatus` and `ErrorResponse`.
 
 The first four, which Conn reads directly, are in `hub-shared-operations` with the shared primitives
-(`Operation`, `Reply`, `ErrorCode`, the error body and `wire::Data`). The last five, the task
+(`Operation`, `Reply`, `ErrorCode`, the error body and `wire::Data`). The last six, the task
 read's Hub facts and the Node observations are in `hub-operations`, which builds on those
 primitives. No Conn workspace resolves `hub-operations` (`check_boundaries.py` refuses it), so a
 Hub-only contract change builds no Conn client.
@@ -76,9 +77,9 @@ omissions and unknown fields and that a partial observation writes unknown value
 | Who | Owns or does |
 | --- | --- |
 | Orbit, `hub-shared-operations` (`orbit-hub-shared-operations`) | The definitions: method, path, parameters, access, answers by status, error codes, fixed headers and the wire types. No HTTP client or server. Orbit owns this crate, like the rest of the Hub API. |
-| Orbit, `hub-operations` (`orbit-hub-operations`) | The Hub's own definitions and wire types, on `hub-shared-operations`' primitives: `instance-resolve`, `project-destination-resolve`, `remote-control-token`, `remote-control-node-token`, the task read's Hub facts and the Node observations. Orbit only. |
+| Orbit, `hub-operations` (`orbit-hub-operations`) | The Hub's own definitions and wire types, on `hub-shared-operations`' primitives: `instance-resolve`, `project-destination-resolve`, `remote-control-token`, `remote-control-node-token`, `devices-node-token`, `devices-node-list`, the task read's Hub facts and the Node observations. Orbit only. |
 | Orbit, `hub-openapi` (`orbit-hub-openapi`) | The exporter. It writes the operations' path items and their wire types' component schemas into `docs/openapi.json` and leaves every other byte alone. No consumer depends on it. |
-| Orbit's Hub (`crates/hub`, `crates/hub-core`, `crates/hub-instances`, `crates/hub-projects`, `crates/ext-conn`) | Registers the eight routes at the definitions' method and path and builds their answers from the same types. It still serves `docs/openapi.json` as checked in. |
+| Orbit's Hub (`crates/hub`, `crates/hub-core`, `crates/hub-instances`, `crates/hub-projects`, `crates/ext-conn`) | Registers the ten routes at the definitions' method and path and builds their answers from the same types. It still serves `docs/openapi.json` as checked in. |
 | Conn, `conn-hub-api` | Reads the held session and `operation-show` with the definitions in `src/held_session.rs`, and `src/contract.rs` gives `conn-orbit` the wake's and `conn-me`'s method, path and access. Nothing is generated for the defined operations (`contract` lines in `operations.txt`). The generator still writes the other generated operations, and the `unsupported` lines keep release 2214's ids decided (`tests/release-2214.txt` is that frozen list; the active coverage is the [Hub inventory](hub-inventory/README.md)). `tests/contract.rs` checks the published document against every definition. |
 | Conn, `typescript/` | Exports `operation-show` for web panels from the published document. It does not read Rust. Its allowlist names `operation-show` alone: `conn-me` and the wake also publish `"x-orbit-http-only": false` but stay out, and its exporter refuses any write. |
 

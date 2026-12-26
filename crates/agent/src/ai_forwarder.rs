@@ -76,7 +76,8 @@ pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder
             })
         })
     })?
-    .with_peer_identity(peer_resolver(config.owner_dir.clone())))
+    .with_peer_identity(peer_resolver(config.owner_dir.clone()))
+    .with_devices())
 }
 
 pub(crate) async fn run(

@@ -1,0 +1,120 @@
+---
+title: "Devices for agents"
+description: "How an agent in a Linux Instance lists, opens and controls the simulators and emulators of a Mac through its host's Orbit-services door."
+---
+
+An agent in a Linux [Instance](/concepts/projects-and-instances) can use the iOS Simulators and Android emulators of a Mac in your fleet. The Instance has no route to the Mac. It sends typed operations to its host's [Orbit-services door](/concepts/orbit-proxy#orbit-services-door), and the host asks the Hub for permission each time and talks to the Mac.
+
+<Note>Macs do not serve the device relay yet. Until one does, an operation the Hub allows answers `502 devices.relay_unavailable`.</Note>
+
+## What must be on
+
+Each condition is checked again before every operation, when its turn comes, so changing one also stops operations that are still waiting:
+
+- The Mac has `devices` and `devices_allow_agents` on in its [settings](/api/node/update). Both are off by default. `remote_control` plays no part.
+- The Instance's host holds a direct [grant](/api/node/access-add) to the Mac. Hub authority on the host does not replace the grant.
+- The Instance is active and awake on that host, and its credential is not revoked.
+- The Mac is online.
+
+It works whether [AI Router](/concepts/ai-router) model forwarding is on or off. VMs on a Mac do not use this route.
+
+## Call the door
+
+Conn Server in a development Instance already has both values in its environment:
+
+| Variable | Value |
+| --- | --- |
+| `ORBIT_SERVICES_URL` | The door, `http://<bridge>:8319` |
+| `ORBIT_MODEL_KEY` | The Instance's own credential, sent as `Authorization: Bearer` |
+
+Call the door directly, not through `HTTP_PROXY`. It has two device routes, and neither takes a query:
+
+| Route | Body | Answers |
+| --- | --- | --- |
+| `GET /api/v1/devices/nodes` | None | The Macs this Instance's agents may use |
+| `POST /api/v1/devices/nodes/{node}` | One operation, JSON up to 64 KiB | The operation's reply |
+
+```bash
+curl -s --noproxy '*' -H @- "$ORBIT_SERVICES_URL/api/v1/devices/nodes" \
+  <<<"Authorization: Bearer $ORBIT_MODEL_KEY"
+```
+
+```json
+{"data": {"nodes": [{"name": "mini", "platforms": {"ios": "ready", "android": "android_sdk_missing"}}]}}
+```
+
+A platform is `starting`, `ready`, `xcode_missing`, `android_sdk_missing` or `offline`. A platform the Mac has not reported is left out.
+
+## Operations
+
+| Operation | Body | Reply |
+| --- | --- | --- |
+| List devices | `{"op": "inventory"}` | `{"type": "inventory", "devices": [{"id", "name", "platform", "running"}]}` |
+| Open a session | `{"op": "session", "device_id": "...", "start": true}` | `{"type": "session", "session_id", "width", "height"}` |
+| Send one input | `{"op": "action", "session_id": "...", "action": {...}}` | `{"type": "done"}` |
+| Read the screen | `{"op": "screenshot", "session_id": "..."}` | `{"type": "screenshot", "png"}`, standard base64 |
+| Close the session | `{"op": "close", "session_id": "..."}` | `{"type": "done"}` |
+
+`start` boots a stopped device and defaults to `false`. Closing a session leaves the device running. An unknown field or operation is refused.
+
+An `action` is one of these. Coordinates are pixels from the top left corner of the session's screen.
+
+| `type` | Fields |
+| --- | --- |
+| `tap` | `x`, `y` |
+| `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms` |
+| `text` | `text` |
+| `button` | `button`: `home`, `back` or `lock` |
+| `launch` | `app_id`: the bundle ID or package name |
+
+### Sessions
+
+- A session ID works only for the Instance and Mac it was opened for.
+- An Instance holds at most 8 open sessions. One without an operation for 30 minutes ends.
+- A refusal from the Hub ends the Instance's sessions on that Mac at once. Operations not sent yet never run, and one already on the Mac answers `session_not_found`. The sessions do not come back when access does.
+- A session also ends when the Mac ends its connection or the door restarts. The next operation answers `session_not_found`. Open a new one.
+- Operations on one session run in order, each permitted when its turn comes. The door waits up to 5 minutes for a session to open and 60 seconds for any other reply.
+
+## Errors
+
+The Mac's own refusals answer `200` with `{"type": "error", "error": "..."}`:
+
+| `error` | Meaning |
+| --- | --- |
+| `platform_unavailable` | The device's platform is not ready. |
+| `device_not_found` | No device has this ID. |
+| `device_stopped` | The device is stopped and `start` was not set. |
+| `session_not_found` | The session is not open for this Instance on this Mac. |
+| `failed` | The device refused or failed. |
+| `invalid`, `scope_required` | The Mac did not accept the request. |
+
+Every other refusal has its own status and `{"error": {"code": "..."}}`:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `400` | `devices.request_invalid` | The body is no operation, or is larger than 64 KiB. |
+| `401` | `invalid_model_key`, `model_key_revoked` | The credential is missing, wrong or revoked. |
+| `403` | `model_key_mismatch`, `model_peer_unknown` | The credential belongs to another Instance, or the door does not know the sender. |
+| `403` | `instance_caller.refused` | The Instance is not active and awake on this host. |
+| `403` | `node_access.required` | The host has no direct grant to this Mac, or no such node exists. |
+| `403` | `devices.agents_not_allowed` | `devices_allow_agents` is off on the Mac. |
+| `404` | `model_route_not_found` | The door has no such route. |
+| `408` | `request_body_timeout` | The body did not arrive in time. |
+| `409` | `devices.unavailable`, `node.offline`, `node.unsupported_platform` | Simulators are off on the Mac, it is offline, or the node is no Mac. |
+| `429` | `devices.session_limit` | The Instance has 8 open sessions. |
+| `502` | `devices.hub_unavailable`, `devices.relay_unavailable` | The Hub or the Mac gave no usable answer. |
+| `503` | `model_peer_unavailable`, `model_credentials_unavailable`, `model_relay_unavailable` | The door cannot check the Instance or does not know the Hub's address yet. |
+
+After `502 devices.relay_unavailable` the operation may have run on the device. A session it was sent to has ended.
+
+## What stays on the host
+
+The host sends the Hub its own node proof and the authenticated Instance's ID, never a header the guest sent. The Hub answers with a single-use token that names the host and its WireGuard address. The host spends it on port 3790 of the Mac's WireGuard address. The Instance never receives a token or an address, and its firewall rules stay as they are.
+
+### List the Macs
+
+<div className="flow-at" data-chart="devices/node-list"></div>
+
+### Run an operation
+
+<div className="flow-at" data-chart="devices/node-token"></div>

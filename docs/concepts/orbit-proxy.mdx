@@ -3,7 +3,7 @@ title: "Orbit Proxy"
 description: "One proxy per host that gives every Instance two doors: an internet door on port 3128 and an Orbit-services door on port 8319, with one Instance identity and Hub-managed egress allow lists."
 ---
 
-The **Orbit Proxy** is the only way an [Instance](/concepts/projects-and-instances) reaches anything outside its own container or VM. Each host that runs Instances, Linux and Mac, runs one Orbit Proxy with two doors: the **internet door** for public downloads and APIs, and the **Orbit-services door** for model requests and annotations on the Hub. Both doors know which Instance is calling, and the Hub decides which public domains each Instance may reach.
+The **Orbit Proxy** is the only way an [Instance](/concepts/projects-and-instances) reaches anything outside its own container or VM. Each host that runs Instances, Linux and Mac, runs one Orbit Proxy with two doors: the **internet door** for public downloads and APIs, and the **Orbit-services door** for model requests, annotations and the devices of granted Macs. Both doors know which Instance is calling, and the Hub decides which public domains each Instance may reach.
 
 <Note>The single Orbit Proxy is being built. Today each Linux host runs the internet door and the model forwarder as two separate services, and Mac VMs reach the internet without a proxy. Each section below says which parts are planned. See [What runs today](#what-runs-today).</Note>
 
@@ -14,9 +14,9 @@ The two doors listen on the host side of the Instance network and never share a 
 | Door | Port | Requests | Reaches | Credentials |
 | --- | --- | --- | --- | --- |
 | **Internet door** | `3128` | HTTP `CONNECT` and absolute-URI (`http://host/path`) proxy requests | Public IPv4 addresses only | None. The door adds no Orbit credential and strips guest Orbit identity headers. |
-| **Orbit-services door** | `8319` | Origin-form requests (`/v1/...`, `/api/v1/annotations...`) | The Hub origin only, on fixed routes | The Instance's own credential, checked against the source address it arrives from |
+| **Orbit-services door** | `8319` | Origin-form requests (`/v1/...`, `/api/v1/annotations...`, `/api/v1/devices/nodes...`) | The Hub origin on fixed routes and, on Linux, the device relay of a Mac the Hub approves for that operation | The Instance's own credential, checked against the source address it arrives from |
 
-The Hub is never an exception in the internet filter. The internet door treats a request for the Hub like any other destination and sends it without Orbit credentials, and the Orbit-services door has no route to anything but the Hub.
+The Hub is never an exception in the internet filter. The internet door treats a request for the Hub like any other destination and sends it without Orbit credentials, and the Orbit-services door has no route to anything but the Hub and the device relay the Hub names.
 
 ### Internet door
 
@@ -32,10 +32,11 @@ Containers reach loopback, the bridge address and private routing names directly
 
 ### Orbit-services door
 
-The Orbit-services door is how an Instance reaches Orbit itself. It takes origin-form requests, matches them against a fixed route table, and forwards only matching requests to the Hub origin:
+The Orbit-services door is how an Instance reaches Orbit itself. It takes origin-form requests, and matches them against a fixed route table:
 
 - **Models:** the [AI Router](/concepts/ai-router#container-model-forwarder) model routes. The door checks the Instance's placeholder key, applies its task model guard and budget, and relays to the Hub, which alone adds the real provider credential.
 - **Annotations:** the annotation routes listed in [Routes the door forwards](/concepts/annotations#routes-the-door-forwards). The door forwards each request as the host, with its node proof and the calling Instance's ID, and the Hub narrows the caller to that Instance. Annotation routes are planned.
+- **Devices** (Linux hosts): two routes that let agents use [the devices of granted Macs](/concepts/instance-devices). The door asks the Hub before every operation and connects to the Mac itself. The guest never receives a token or an address.
 
 Any other path is refused at the door. The caller's credential is only accepted from the source address of the Instance it belongs to, so a credential copied into another Instance is refused.
 
@@ -93,5 +94,6 @@ One gap remains.
 ## Next steps
 
 - See how model requests use the Orbit-services door in [AI Router](/concepts/ai-router#container-model-forwarder).
+- See how agents use a Mac's simulators in [Devices for agents](/concepts/instance-devices).
 - See how Instances will call annotation routes in [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
 - See how `app-dev` prepares the bridge and the internet door in [The `app-dev` host setup and egress proxy](/concepts/nodes-and-roles#the-app-dev-host-setup-and-egress-proxy).

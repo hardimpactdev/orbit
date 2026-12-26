@@ -563,6 +563,8 @@ pub(super) struct DeviceMenuRow {
     pub(super) id: SharedString,
     pub(super) label: SharedString,
     pub(super) icon: Option<&'static str>,
+    /// Muted text after the label.
+    pub(super) detail: Option<SharedString>,
     pub(super) checked: bool,
     pub(super) destructive: bool,
     pub(super) on_select: Box<dyn Fn(&mut Window, &mut App)>,
@@ -572,6 +574,9 @@ pub(super) enum DeviceMenuEntry {
     Row(DeviceMenuRow),
     Separator,
 }
+
+/// A longer menu scrolls (a fleet may list many targets).
+const MENU_MAX_HEIGHT_PX: f32 = 360.0;
 
 pub(super) fn device_dropdown_menu(
     id: impl Into<ElementId>,
@@ -593,6 +598,8 @@ pub(super) fn device_dropdown_menu(
         .flex_col()
         .min_w(px(164.0))
         .max_w(px(260.0))
+        .max_h(px(MENU_MAX_HEIGHT_PX))
+        .overflow_y_scroll()
         .p(px(4.0))
         .rounded(px(12.0))
         .bg(to_hsla(tokens.popover))
@@ -614,8 +621,15 @@ pub(super) fn device_dropdown_menu(
                 } else {
                     muted
                 };
+                let ax_id = ax_id_for(&row.id.clone().into());
+                let ax_label = match &row.detail {
+                    Some(detail) => SharedString::from(format!("{}, {detail}", row.label)),
+                    None => row.label.clone(),
+                };
                 let mut item = h_flex()
                     .id(row.id)
+                    .a11y(gpui_kit::Role::MenuItem, ax_id, ax_label)
+                    .aria_selected(row.checked)
                     .w_full()
                     .min_h(px(28.0))
                     .px(px(8.0))
@@ -637,10 +651,19 @@ pub(super) fn device_dropdown_menu(
                     item = item.child(superhero_icon(icon, 14.0, icon_color));
                 }
                 item = item.child(div().min_w_0().flex_1().truncate().child(row.label));
+                if let Some(detail) = row.detail {
+                    item = item.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(XS_TEXT_PX))
+                            .text_color(muted)
+                            .child(detail),
+                    );
+                }
                 if row.checked {
                     item = item.child(superhero_icon("superhero/check.svg", 12.0, fg));
                 }
-                list = list.child(item);
+                list = list.child(item.test_support());
             }
         }
     }
@@ -670,6 +693,7 @@ pub(super) fn simple_select_menu(
                 id: row.id,
                 label: row.label,
                 icon: None,
+                detail: None,
                 checked: row.checked,
                 destructive: false,
                 on_select: row.on_select,
