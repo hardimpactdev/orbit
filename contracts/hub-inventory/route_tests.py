@@ -12,7 +12,9 @@ when one request in test code carries both the operation's method and its path. 
   the helper's parameters counts only at a call of the helper, with that call's arguments.
 
 A name means what Rust makes it mean: the enclosing blocks and module first, then the `use` that imports it, through
-re-exports. A method belongs to its receiver's declared type. Neither is ever matched by its spelling alone.
+re-exports. A method belongs to its receiver's declared type, and two types are one only when one item defines both.
+Neither is ever matched by its spelling alone. The fixtures the Hub's crates share (`orbit_hub_core::testing` and
+`crates/hub-test-support`) give names, types and helpers; a request in them counts only when a test calls the helper.
 
 A method or path resolves through literals, `format!`, `const` and `let` bindings, helpers that return a path, and
 `for` loops over an array, element by element, so a method stays with its own path. What stays unknown is a HOLE: it
@@ -35,6 +37,8 @@ ROUTE_PROBES = ("route_inventory_tests.rs",)
 VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 # Bounds on the values of one expression and on the loop elements tried for one call.
 MAX_VALUES, MAX_FRAMES, MAX_DEPTH = 64, 256, 8
+# Test fixtures the Hub's crates share. A request in them counts only when a test calls the helper that makes it.
+SUPPORT_CRATE, SUPPORT_FEATURE = "hub-test-support", 'feature = "test-fixtures"'
 # A helper can send its request through one more helper.
 MAX_HELPERS = 2
 
@@ -48,12 +52,12 @@ CONSTANT = re.compile(r"const\s+(\w+)\s*:\s*&(?:'static\s+)?str\s*=\s*(\"[^\"]*\
 BINDING = re.compile(r"(let|const|static)\s+(?:mut\s+)?(\w+)\s*([:=])")
 FUNCTION = re.compile(r"fn\s+(\w+)\s*(?:<[^(]*>)?\s*(\()")
 TUPLE = re.compile(r"let\s+(\()")
-STRUCT = re.compile(r"struct\s+(\w+)[^{;(]*(\{)")
-IMPL = re.compile(r"impl\b\s*(?:<[^{]*?>\s*)?(?:[^{;]*?\bfor\s+)?([\w:]+)[^{;]*(\{)")
+TYPE = re.compile(r"(struct|enum|trait|type)\s+(\w+)")
+IMPL = re.compile(r"impl\b([^{;]*)(\{)")
 USE = re.compile(r"use\s+([^;]+);")
 # What can stand between the item before and an `impl` or `use`; anything else makes it a type or a longer name.
 ITEM_START = re.compile(r"(?:\s*#!?\[[^\n]*\])*\s*(?:unsafe\s+|pub(?:\([^)]*\))?\s+)?")
-ITEM_NAME = re.compile(r"(?:fn|struct)\s+(\w+)")
+ITEM_NAME = re.compile(r"(?:fn|struct|enum|trait|type)\s+(\w+)")
 CLOSURE = re.compile(r"let\s+(\w+)\s*=\s*(?:async\s+)?(?:move\s+)?\|([^|]*)\|\s*(?:async\s+)?(?:move\s+)?")
 LOOP = re.compile(r"for\s+([^{};]*?)\s+in\s+")
 PARAMETER = re.compile(r"\s*(?:mut\s+)?(\w+)\s*(?::\s*|$)")
@@ -86,12 +90,14 @@ Use = collections.namedtuple("Use", "start end name path")
 Module = collections.namedtuple("Module", "file start end inline")
 # A type as written, with the place whose imports its names use.
 Type = collections.namedtuple("Type", "file at text")
+# An `impl` block's span, the type it is for and its trait, if any.
+Impl = collections.namedtuple("Impl", "start end type trait")
 
 
 class Function:
     """A function or closure: its parameters' names and types, its body, its return type and the `impl` it is in."""
 
-    def __init__(self, file: "RustFile", parameters: list[tuple[str, str]], body: Span, returns: str, owner: str | None):
+    def __init__(self, file: "RustFile", parameters: list[tuple[str, str]], body: Span, returns: str, owner: Impl | None):
         self.file, self.body, self.returns, self.owner = file, body, returns, owner
         self.parameters = [name for name, _ in parameters]
         self.types = dict(parameters)
@@ -115,7 +121,7 @@ class RustFile:
         self.blocks: list[int] = []
         self.parent: dict[int, int | None] = {}
         self.loops: list[Loop] = []
-        self.impls: list[tuple[int, int, str]] = []
+        self.impls: list[Impl] = []
         self.bindings: dict[str, list[Binding]] = collections.defaultdict(list)
         self.sites: list[Site] = []
         self.calls: list[HelperCall] = []
@@ -283,9 +289,13 @@ class RustFile:
     def bind_names(self, span: Span) -> None:
         code = self.code
         for m in filter(lambda m: self.starts_item(m.start()), IMPL.finditer(code, *span)):
-            self.impls.append((m.start(2), self.close.get(m.start(2), len(code)), m.group(1)))
-        for m in STRUCT.finditer(code, *span):
-            self.bindings[m.group(1)].append(Binding(*self.scope(m.start()), m.start(), "struct", m.start(2)))
+            type_, trait = implemented(m.group(1))
+            self.impls.append(Impl(m.start(2), self.close.get(m.start(2), len(code)), type_, trait))
+        for m in TYPE.finditer(code, *span):
+            if self.starts_item(m.start()):
+                # The fields' bracket, or the end of an alias or a type without fields.
+                body = self.until("={;(" if m.group(1) == "struct" else "={;", m.end())
+                self.bindings[m.group(2)].append(Binding(*self.scope(m.start()), m.start(), "type", (m.group(1), body)))
         for m in BINDING.finditer(code, *span):
             if CLOSURE.match(code, m.start()):
                 continue  # bound as a function below
@@ -333,7 +343,7 @@ class RustFile:
                 parameters.append(("self" if text.endswith("self") else "_", ""))
             generics += text.count("<") - text.replace("->", "").count(">")
         scope = self.scope(m.start())
-        owner = next((owner for start, _, owner in self.impls if start == scope[0]), None)
+        owner = next((impl for impl in self.impls if impl.start == scope[0]), None)
         function = Function(self, parameters, body, returns, owner)
         self.bindings[m.group(1)].append(Binding(*scope, m.start(), "method" if owner else "fn", function))
         for name in function.parameters:
@@ -347,7 +357,7 @@ class RustFile:
         return max(known, key=lambda b: (b.start, b.at), default=None)
 
     def self_type(self, at: int) -> str | None:
-        return max(((start, owner) for start, end, owner in self.impls if start < at < end), default=(0, None))[1]
+        return max(((impl.start, impl.type) for impl in self.impls if impl.start < at < impl.end), default=(0, None))[1]
 
     # Requests
 
@@ -369,8 +379,8 @@ class RustFile:
 
 
 # What a module holds for others to name. `text` is a constant seen in code whose blocks were not read.
-ITEMS = ("const", "fn", "struct", "text")
-STOPS = {stops: re.compile(rf"[{stops}()\[\]{{}}]") for stops in (",", ";", "=;", "{;", "{")}
+ITEMS = ("const", "fn", "type", "text")
+STOPS = {stops: re.compile(rf"[{stops}()\[\]{{}}]") for stops in (",", ";", "=;", "{;", "{", "={;", "={;(")}
 
 
 def blank(text: str) -> str:
@@ -409,6 +419,21 @@ def imports(tree: str, prefix: tuple[str, ...] = ()) -> list[tuple[str, tuple[st
     return [(alias.group(1) if alias else path[-1], path)] if path else []
 
 
+def implemented(head: str) -> tuple[str, str | None]:
+    """The type and the trait of `impl<..> Trait for Type where ..`."""
+    depth, start, trait = 0, 0, None
+    for m in re.finditer(r"->|[<>]|\bfor\b|\bwhere\b", head):
+        if m.group() in "<>":
+            depth += 1 if m.group() == "<" else -1
+            if not depth and not start and head.lstrip().startswith("<"):
+                start = m.end()  # past the generics of the `impl` itself
+        elif m.group() == "for" and not depth:
+            start, trait = m.end(), head[start:m.start()].strip()
+        elif m.group() == "where" and not depth:
+            return head[start:m.start()].strip(), trait
+    return head[start:].strip(), trait
+
+
 def split_text(text: str) -> list[str]:
     """The comma-separated parts of a type or an import, skipping those inside brackets."""
     parts, depth = [""], 0
@@ -426,38 +451,55 @@ class RouteCalls:
 
     def __init__(self, root: Path, crates: set[str]):
         self.root = root
-        sources = [p for c in crates for p in (root / "crates" / c / "src").rglob("*.rs")]
-        self.sources = {p: p.read_text() for p in sorted(sources + list((root / "crates/hub/tests").rglob("*.rs")))}
-        self.crates = {f"orbit_{c.replace('-', '_')}": c for c in crates}
+        folders = [root / "crates/hub/tests", *(root / "crates" / c / "src" for c in {*crates, SUPPORT_CRATE})]
+        self.sources = {p: p.read_text() for p in sorted(p for folder in folders for p in folder.rglob("*.rs"))}
+        self.crates = {f"orbit_{c.replace('-', '_')}": c for c in {*crates, SUPPORT_CRATE}}
         self.files: dict[Path, RustFile] = {}
-        self.declared: dict[Path, tuple[Path, int, str]] = {}
+        self.declared: dict[Path, list[tuple[Path, int, str]]] = collections.defaultdict(list)
         self.items: dict[tuple, tuple[RustFile, Binding] | None] = {}
         self.resolving: set[tuple] = set()
+        self.support: set[Path] = set()
         self.spans = self.test_spans()
-        # Known only now that every `mod` in test code was read.
-        self.named_modules = {path: self.names(path) for path in self.sources}
-        self.modules = {names: path for path, names in self.named_modules.items()}
-        for path, spans in self.spans.items():
+        # Known only now that every `mod` in test code was read. A file that several crates declare has a name in each.
+        self.names: dict[Path, list[tuple[str, ...]]] = {}
+        self.modules: dict[tuple[str, ...], Path] = {}
+        for path in self.sources:
+            for names in self.module_names(path):
+                self.modules.setdefault(names, path)
+        read = {**self.spans, **{path: [(0, len(self.sources[path]))] for path in sorted(self.support - self.spans.keys())}}
+        for path, spans in read.items():
             self.file(path).spans = spans
             self.file(path).parse(spans)
-        for path, spans in self.spans.items():
+        self.methods: dict[str, list[Function]] = collections.defaultdict(list)
+        for path in read:
+            for name, bindings in self.file(path).bindings.items():
+                self.methods[name] += [b.value for b in bindings if b.kind == "method"]
+        for path, spans in read.items():
             for span in spans:
                 self.find_sites(self.file(path), span)
-        self.find_helper_calls()
+        self.find_helper_calls(list(read))
 
     def file(self, path: Path) -> RustFile:
         if path not in self.files:
             self.files[path] = RustFile(path, self.sources[path])
         return self.files[path]
 
-    def names(self, path: Path) -> tuple[str, ...]:
-        """A file's module: where a test module's `#[path]` declares it, or else where it lies."""
-        if path in self.declared:
-            parent, at, name = self.declared[path]
-            inline = tuple(mod for start, end, mod in self.file(parent).mods if start < at < end)
-            return self.names(parent) + inline + (name,)
-        crate, _, *folders = path.relative_to(self.root / "crates").with_suffix("").parts
-        return (crate, *folders[:-1], *(() if folders[-1] in ("mod", "lib", "main") else folders[-1:]))
+    def module_names(self, path: Path) -> list[tuple[str, ...]]:
+        """A file's modules: where test code declares it, or else where it lies. The first name is its crate."""
+        if path not in self.names:
+            self.names[path] = []
+            for parent, at, name in self.declared.get(path, ()):
+                inline = tuple(mod for start, end, mod in self.file(parent).mods if start < at < end)
+                self.names[path] += [names + inline + (name,) for names in self.module_names(parent)]
+            if not self.names[path]:
+                crate, folder, *inner = path.relative_to(self.root / "crates").with_suffix("").parts
+                if folder == "tests":  # each file or folder there is a crate of its own
+                    crate = "/".join((crate, folder, inner.pop(0)))
+                self.names[path] = [(crate, *inner[:-1], *(n for n in inner[-1:] if n not in ("mod", "lib", "main")))]
+        return self.names[path]
+
+    def crate_root(self, path: Path) -> bool:
+        return path.name in ("lib.rs", "main.rs") or path.parent == self.root / "crates/hub/tests"
 
     def test_spans(self) -> dict[Path, list[Span]]:
         """Test file -> its test code: all of it, or its inline `#[cfg(test)]` modules."""
@@ -466,9 +508,13 @@ class RouteCalls:
             folders = path.relative_to(self.root).parts[2:-1]
             if path.name.endswith("_tests.rs") or path.name == "tests.rs" or "tests" in folders:
                 whole.add(path)
-            elif "#[cfg(test)]" in text:
+            elif path.is_relative_to(self.root / "crates" / SUPPORT_CRATE):
+                self.support.add(path)
+            elif "#[cfg(test)]" in text or SUPPORT_FEATURE in text:
                 file = self.file(path)
                 for m, attributes in modules(file):
+                    if SUPPORT_FEATURE in attributes and m.group(2) == ";":
+                        self.support |= self.declares(path, m, attributes)
                     if "#[cfg(test)]" not in attributes or any(start < m.start() < end for start, end in inline[path]):
                         continue
                     if m.group(2) == ";":
@@ -493,14 +539,16 @@ class RouteCalls:
     def declares(self, path: Path, m: re.Match, attributes: str) -> set[Path]:
         """The file that `mod name;` in `path` reads."""
         name = m.group(1)
+        folder = path.parent if self.crate_root(path) or path.name == "mod.rs" else path.with_suffix("")
+        inline = [mod for start, end, mod in self.file(path).mods if start < m.start() < end]
         if placed := MODULE_PATH.search(attributes):
-            files = {Path(os.path.normpath(path.parent / placed.group(1)))}
+            files = {Path(os.path.normpath((folder.joinpath(*inline) if inline else path.parent) / placed.group(1)))}
         else:
-            folder = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") else path.with_suffix("")
-            files = {folder / f"{name}.rs", folder / name / "mod.rs"}
+            files = {folder.joinpath(*inline, f"{name}.rs"), folder.joinpath(*inline, name, "mod.rs")}
         files &= self.sources.keys()
         for file in files:
-            self.declared.setdefault(file, (path, m.start(), name))
+            if (path, m.start(), name) not in self.declared[file]:
+                self.declared[file].append((path, m.start(), name))
         return files
 
     # Names, as Rust resolves them.
@@ -558,7 +606,7 @@ class RouteCalls:
     def walk(self, file: RustFile, at: int, path: tuple[str, ...], depth: int = 0) -> Module | None:
         """The module a path names at a position."""
         module = here = file.module(at)
-        full = lambda m: self.named_modules[m.file.path] + m.inline  # noqa: E731
+        full = lambda m: self.names[m.file.path][0] + m.inline  # noqa: E731
         for i, name in enumerate(path):
             if name == "crate":
                 module = self.module_named(full(here)[:1])
@@ -573,7 +621,7 @@ class RouteCalls:
 
     def child(self, module: Module, name: str, depth: int, at: int | None) -> Module | None:
         """A module's own module, or the one a `use` in it (or in the blocks around `at`) names."""
-        if found := self.module_named(self.named_modules[module.file.path] + module.inline + (name,)):
+        if found := self.module_named(self.names[module.file.path][0] + module.inline + (name,)):
             return found
         if depth < MAX_DEPTH:
             file = module.file
@@ -625,8 +673,11 @@ class RouteCalls:
             on = self.type_of(file, owner, depth)
             if name == "create" and on and self.path_of(on)[-1:] == ("ApplicationBuilder",):
                 return Type(on.file, on.at, "Application")
-            return self.returned_type(self.method(file, on, name))
+            return self.returned_type(self.method(file, at, on, name))
         path = tuple(re.findall(r"\w+", file.code[start:stop]))
+        found = self.at_path(file, start, path)
+        if found and found[1].kind == "type":  # a unit struct, or a tuple struct's constructor
+            return Type(file, start, "::".join(path))
         if opened is not None:
             if name == "clone" and len(path) > 1:
                 return self.type_of(file, (opened + 1, end - 1), depth)
@@ -634,7 +685,6 @@ class RouteCalls:
         if path == ("self",):
             owner = file.self_type(start)
             return Type(file, start, owner) if owner else None
-        found = self.at_path(file, start, path)
         return self.declared_type(*found, name, depth) if found else None
 
     def declared_type(self, file: RustFile, binding: Binding, name: str, depth: int) -> Type | None:
@@ -657,7 +707,7 @@ class RouteCalls:
     def returned_type(self, function: Function | None) -> Type | None:
         if not function or not function.returns:
             return None
-        text = re.sub(r"\bSelf\b", function.owner or "Self", function.returns)
+        text = re.sub(r"\bSelf\b", function.owner.type if function.owner else "Self", function.returns)
         return Type(function.file, function.body[0], text)
 
     def path_of(self, type_: Type) -> tuple[str, ...]:
@@ -673,29 +723,57 @@ class RouteCalls:
             path = next((u.path for u in type_.file.uses if u.name == path[0] and u.start <= type_.at <= u.end), path)
         return path
 
+    def definition(self, type_: Type | None, depth: int = 0) -> tuple[tuple[str, ...], tuple[RustFile, Binding] | None]:
+        """A type's path and the item that defines it, behind any alias; no item for another repository's type."""
+        path = self.path_of(type_) if type_ else ()
+        found = self.at_path(type_.file, type_.at, path) if path else None
+        if not found or found[1].kind != "type":
+            return path, None
+        file, binding = found
+        kind, body = binding.value
+        if kind == "type" and depth < MAX_DEPTH:
+            return self.definition(Type(file, binding.at, file.code[body + 1:file.until(";", body + 1)].strip()), depth + 1)
+        return path, found
+
     def is_application(self, type_: Type) -> bool:
-        return self.path_of(type_)[-1:] in (("Application",), ("HubRequests",))
+        path, defined = self.definition(type_)
+        return path[-1:] == ("Application",) and not defined or path[-1:] == ("HubRequests",)
 
     def field(self, type_: Type | None, name: str) -> Type | None:
-        found = self.at_path(type_.file, type_.at, self.path_of(type_)) if type_ and self.path_of(type_) else None
-        if found and found[1].kind == "struct":
-            file, opened = found[0], found[1].value
-            for part in split_text(file.code[opened + 1:file.close.get(opened, opened)]):
+        defined = self.definition(type_)[1]
+        if defined and defined[1].value[0] == "struct":
+            file, opened = defined[0], defined[1].value[1]
+            fields = split_text(file.code[opened + 1:file.close.get(opened, opened)])
+            if name.isdigit():
+                text = fields[int(name)] if file.code[opened] == "(" and int(name) < len(fields) else ""
+                return Type(file, defined[1].at, re.sub(r"^pub(?:\([^)]*\))?\s+", "", text)) if text else None
+            for part in fields:
                 if m := re.search(rf"(?:^|\s){name}\s*:\s*", part):
-                    return Type(file, found[1].at, part[m.end():])
+                    return Type(file, defined[1].at, part[m.end():])
         return None
 
-    def method(self, file: RustFile, type_: Type | None, name: str) -> Function | None:
-        """The method a type has, from an `impl` beside its use or beside its definition."""
-        path = self.path_of(type_) if type_ else ()
+    def method(self, file: RustFile, at: int, type_: Type | None, name: str) -> Function | None:
+        """The method a call at a position finds on a type: from an `impl` for the type's own definition, whose trait, if
+        it has one, is in scope there."""
+        path, defined = self.definition(type_)
         if not path:
             return None
-        found = self.at_path(type_.file, type_.at, path)
-        for source in dict.fromkeys([file, type_.file, *([found[0]] if found else [])]):
-            for b in source.bindings.get(name, ()):
-                if b.kind == "method" and b.value.owner.rpartition("::")[2] in (path[-1], type_.text):
-                    return b.value
+        beside = [b.value for b in defined[0].bindings.get(name, ()) if b.kind == "method"] if defined else []
+        # A type's own method hides a trait's.
+        for function in sorted(dict.fromkeys(self.methods.get(name, []) + beside), key=lambda f: bool(f.owner.trait)):
+            impl = function.owner
+            owner, owned = self.definition(Type(function.file, impl.start, impl.type))
+            if owned == defined and (defined or owner[-1:] == path[-1:]) and self.in_scope(file, at, function.file, impl):
+                return function
         return None
+
+    def in_scope(self, file: RustFile, at: int, source: RustFile, impl: Impl) -> bool:
+        trait = self.definition(Type(source, impl.start, impl.trait))[1] if impl.trait else None
+        if not trait:
+            return True
+        name = impl.trait.partition("<")[0].rpartition("::")[2].strip()
+        names = {name} | {u.name for u in file.uses if u.path[-1] == name and u.start <= at <= u.end}
+        return any(self.find(file, name, at) == trait for name in names)
 
     def function(self, file: RustFile, path: tuple[str, ...], at: int) -> Function | None:
         """The function that `path(..)` calls: a module's, or a type's."""
@@ -704,14 +782,14 @@ class RouteCalls:
             return found[1].value
         if len(path) > 1 and path[-2][:1].isupper():
             owner = file.self_type(at) if path[-2] == "Self" else "::".join(path[:-1])
-            return self.method(file, Type(file, at, owner), path[-1]) if owner else None
+            return self.method(file, at, Type(file, at, owner), path[-1]) if owner else None
         return None
 
     def called(self, file: RustFile, at: int, name: str) -> tuple[Function | None, bool]:
         """The function that `name(` at a position calls, and whether it is a method on a receiver."""
         separator, before = file.access(at)
         if separator == ".":
-            return self.method(file, self.type_of(file, file.receiver(before)), name), True
+            return self.method(file, at, self.type_of(file, file.receiver(before)), name), True
         path = QUALIFIER.search(file.code, max(0, at - 120), at) if separator else None
         return self.function(file, (*re.findall(r"\w+", path.group(1) if path else ""), name), at), False
 
@@ -861,9 +939,9 @@ class RouteCalls:
 
     # Calls
 
-    def find_helper_calls(self) -> None:
+    def find_helper_calls(self, read: list[Path]) -> None:
         """Each call of a helper that makes a request, itself or through another helper."""
-        held = [(path, name, b.value) for path in self.spans for name, bindings in self.file(path).bindings.items()
+        held = [(path, name, b.value) for path in read for name, bindings in self.file(path).bindings.items()
                 for b in bindings if b.kind in ("fn", "method")]
         known: set[Function] = set()
         for _ in range(MAX_HELPERS):
@@ -871,7 +949,7 @@ class RouteCalls:
                      if function not in known and any(self.file(path).requests_in(function.body))]
             helpers, names = {function for _, function in added}, {name for name, _ in added}
             methods = {name for name, function in added if function.owner}
-            found = {path: self.helper_calls(self.file(path), helpers, names, methods) for path in self.spans}
+            found = {path: self.helper_calls(self.file(path), helpers, names, methods) for path in read}
             for path, calls in found.items():
                 self.file(path).calls = sorted(self.file(path).calls + calls, key=lambda call: call.at)
             known |= helpers

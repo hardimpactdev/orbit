@@ -105,7 +105,8 @@ tests by hand: `route_tests.py` reads the test code (`*_tests.rs`, `tests.rs`, `
 - a method or path from a literal, `format!`, a `const` or `let`, a helper that returns the path, or a `for` loop
   over an array.
 
-A helper is the one Rust would call: the scan follows modules, `use` and re-exports, and a method's receiver type.
+A helper is the one Rust would call: the scan follows modules, `use` and re-exports, and a method's receiver type, also into
+the shared fixtures of `crates/hub-test-support` and `orbit_hub_core::testing`.
 Production code, comments and `route_inventory_tests.rs`, which calls every route in a loop, do not count.
 
 If a route cannot have a test yet, list its operationId with a reason under `untested_routes` in

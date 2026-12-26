@@ -515,7 +515,7 @@ class RouteTests(unittest.TestCase):
         tree = self.tree(sources)
         for op_id, (method, path) in extra.items():
             tree.document["paths"].setdefault(f"/api/v1{path}", {})[method] = {"operationId": op_id}
-            tree.sources["crates/hub-nodes/src/api/extra.rs"] = tree.sources.get("crates/hub-nodes/src/api/extra.rs", "") + (
+            tree.sources["crates/hub-core/src/api/extra.rs"] = tree.sources.get("crates/hub-core/src/api/extra.rs", "") + (
                 f'route.{method}("{op_id.replace("-", ":")}", "{path}", handler);\n')
         inventory, _ = tree.build(catalogue=False)
         tested = {o["id"] for o in inventory["operations"] if o["evidence"]["route_test"]}
@@ -557,6 +557,65 @@ class RouteTests(unittest.TestCase):
                                ('store.remove("/api/v1/nodes/beast").await;', [])):
             with self.subTest(body):
                 self.assert_tested({self.TESTS: source.replace("BODY", body)}, expected, {})
+
+    def test_types_of_one_name_in_two_modules_keep_their_own_methods(self):
+        """Sibling test modules each define a `Fixture` with `send`: the first sends DELETE, the second PUT."""
+        update = {"node-update": ("put", "/nodes/{node}")}
+        kinds = {
+            "a struct": ("struct Fixture { app: Application }", "impl Fixture", "&self", "self.app", "f: &Fixture"),
+            "a tuple struct": ("struct Fixture(Application);", "impl Fixture", "&self", "self.0", "f: &Fixture"),
+            "a trait on the application": ("trait Fixture { async fn send(&self, uri: &str); }",
+                                           "impl Fixture for Application", "&self", "self", "f: &Application"),
+        }
+        for kind, (item, block, receiver, app, parameter) in kinds.items():
+            module = ("mod {name} {{ use super::*;\n{item}\n{block} {{\n"
+                      "async fn send({receiver}, uri: &str) {{ {app}.{verb}(uri).await; }}\n}}\n"
+                      "async fn t({parameter}) {{ f.send(\"{path}\").await; }}\n}}\n")
+            for first, second, expected in (("/api/v1/nodes", "/api/v1/nodes/beast", ["node-update"]),
+                                            ("/api/v1/nodes/beast", "/api/v1/nodes", ["node-destroy"])):
+                with self.subTest(kind, expected=expected):
+                    self.assert_tested({self.TESTS: "use laravel::Application;\n" + "".join(
+                        module.format(name=name, verb=verb, path=path, item=item, block=block, receiver=receiver, app=app,
+                                      parameter=parameter)
+                        for name, verb, path in (("deletes", "delete", first), ("puts", "put", second)))}, expected, update)
+
+    # The Hub's own import layout: its tests re-export the support crate, which re-exports the core's test state.
+    SUPPORT = {
+        "crates/hub-core/src/lib.rs": '#[cfg(any(test, feature = "test-fixtures"))]\npub mod testing;\n',
+        "crates/hub-core/src/testing.rs": (
+            "use laravel::Application;\npub struct TestState {\n    pub app: Application,\n    state: Inject<AppState>,\n}\n"
+            "pub async fn state(app: &Application) -> TestState { todo!() }\n"),
+        "crates/hub-test-support/src/lib.rs": "pub use orbit_hub_core::testing::*;\npub mod nodes;\n",
+        "crates/hub-test-support/src/nodes.rs": (
+            "use crate::TestState;\npub async fn remove(s: &TestState) { s.app.delete(\"/api/v1/nodes/beast\").await; }\n"),
+        "crates/hub/src/main.rs": "mod api;\n",
+        "crates/hub/src/api/mod.rs": "#[cfg(test)]\npub(crate) mod tests;\n#[cfg(test)]\nmod resource_tests;\n",
+        TESTS: "pub use orbit_hub_test_support::*;\n",
+    }
+
+    def test_the_test_state_is_known_through_the_support_crates_re_exports(self):
+        show = {"node-show": ("get", "/nodes/{node}")}
+        test = "use crate::api::tests::state;\nasync fn t(app: Application) {{\n    let s = state(&app).await;\n    {}\n}}\n"
+        for body, expected in (('let hub = &s.app;\n    hub.get("/api/v1/nodes/beast").await;', ["node-show"]),
+                               ('s.state.get("/api/v1/nodes/beast");', []),
+                               ("orbit_hub_test_support::nodes::remove(&s).await;", ["node-destroy"])):
+            with self.subTest(body):
+                self.assert_tested({**self.SUPPORT, "crates/hub/src/api/resource_tests.rs": test.format(body)}, expected, show)
+
+    def test_an_integration_test_is_its_own_crate(self):
+        """Two of them share `tests/support/mod.rs`, as Cargo lays it out."""
+        show = {"node-show": ("get", "/nodes/{node}")}
+        test = "mod support;\nuse support::{};\nasync fn t() {{ {}(&s, \"{}\").await; }}\n"
+        self.assert_tested({
+            "crates/hub/tests/support/mod.rs": "mod requests;\npub use requests::*;\n"
+                                               "pub async fn send(s: &S, uri: &str) { call(s, Method::GET, uri, None).await; }\n",
+            "crates/hub/tests/support/requests.rs": "pub async fn remove(s: &S, uri: &str) {\n"
+                                                    "    call(s, Method::DELETE, uri, None).await;\n}\n",
+            "crates/hub/tests/documents.rs": test.format("send", "send", "/api/v1/nodes/beast"),
+            "crates/hub/tests/nodes.rs": test.format("remove", "remove", "/api/v1/nodes/beast"),
+            "crates/hub/tests/wide/main.rs": "mod local;\nuse crate::local::send;\nasync fn t() { send(\"/api/v1/x\"); }\n",
+            "crates/hub/tests/wide/local.rs": "pub fn send(uri: &str) {}\n",
+        }, ["node-destroy", "node-show"], show)
 
     def test_a_helpers_parameter_counts_only_as_a_call_binds_it(self):
         """A helper called only with `search` calls /nodes/search, and never /nodes/{node}."""
