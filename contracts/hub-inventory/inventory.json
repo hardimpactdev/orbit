@@ -34,5 +34,12 @@
     "contracts/hub-shared-operations/tests/instance-wake.json": ["instance-wake"],
     "contracts/hub-shared-operations/tests/operation-show-node-action.json": ["operation-show"]
   },
+  "untested_routes": {
+    "project-document-download": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends GET .../download",
+    "project-document-read": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends GET .../content",
+    "project-document-restore": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends POST .../restore",
+    "project-document-restore-version": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends POST .../restore-version",
+    "project-document-update": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends PATCH to the entry"
+  },
   "retirement": {}
 }

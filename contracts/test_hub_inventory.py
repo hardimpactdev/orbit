@@ -34,6 +34,13 @@ SOURCES = {
         '#[cfg(test)]\nmod tests {\n    fn t() { route.get("fake:route", "/x", f); }\n}\n'),
     "crates/ext-conn/src/lib.rs": "use orbit_hub_shared_operations::conn_me;\napi.defined(&conn_me::OPERATION, me);\n",
     "crates/ext-probe/src/lib.rs": 'api.get("probe:ping", "/probe/ping", ping);\n',
+    # One Rust test calls each documented route. The synthetic trees below change or replace these calls.
+    "crates/hub/src/api/tests.rs": (
+        'async fn routes_answer(app: Application) {\n    app.get("/health").await;\n'
+        '    call(&s, Method::GET, "/api/v1/nodes", None).await;\n'
+        '    call(&s, Method::DELETE, "/api/v1/nodes/beast", None).await;\n'
+        '    call(&s, Method::GET, "/api/v1/conn/me", None).await;\n'
+        '    call(&s, Method::GET, "/api/v1/servers/pg", None).await;\n}\n'),
 }
 DATA = {
     "schema": "orbit-hub-inventory-data/1",
@@ -144,6 +151,8 @@ class Inventory(unittest.TestCase):
                                                                    "x-orbit-http-only": False}}
         t.sources["crates/hub-instances/src/api/instances.rs"] = (
             "use orbit_hub_operations::instance_resolve;\napi.defined(&instance_resolve::OPERATION, resolve);\n")
+        t.sources["crates/hub/src/api/resolve_tests.rs"] = (
+            'async fn resolves() { app.get("/api/v1/instances/resolve?path=x").await; }\n')
         t.sources["contracts/hub-operations/src/instance_resolve.rs"] = 'operation_id: "instance-resolve",\n'
         inventory, problems = t.build(catalogue=False)
         self.assertEqual(problems, [])
@@ -426,6 +435,149 @@ class Inventory(unittest.TestCase):
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 2)
         self.assertIn("ERROR cannot read", err.getvalue())
+
+
+class RouteTests(unittest.TestCase):
+    """Each documented operation needs a Rust test that sends its method and path, or an `untested_routes` reason."""
+
+    TESTS = "crates/hub/src/api/tests.rs"
+    DESTROY = '    call(&s, Method::DELETE, "/api/v1/nodes/beast", None).await;\n'
+    MISSING = "no Rust test calls DELETE /api/v1/nodes/{node} (node-destroy): "
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def tree(self, sources=(), untested=None):
+        """The synthetic tree without its node-destroy test, plus `sources`."""
+        tree = Tree(tempfile.mkdtemp(dir=self.tmp.name))
+        tree.sources[self.TESTS] = tree.sources[self.TESTS].replace(self.DESTROY, "")
+        for path, text in dict(sources).items():
+            tree.sources[path] = tree.sources.get(path, "") + text
+        tree.data["untested_routes"] = untested or {}
+        return tree
+
+    def assert_covered(self, sources):
+        inventory, problems = self.tree(sources).build(catalogue=False)
+        self.assertEqual(problems, [])
+        self.assertEqual(inventory["counts"]["route_tested"], inventory["counts"]["documented"])
+
+    def assert_missing(self, sources):
+        problems = self.tree(sources).build(catalogue=False)[1]
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith(self.MISSING), problems)
+
+    def test_each_request_form_covers_its_route(self):
+        forms = {
+            "call": 'call(&s, Method::DELETE, "/api/v1/nodes/beast", None).await;',
+            "call_raw": 'testing::call_raw(&s, Method::DELETE, "/api/v1/nodes/beast", "{").await;',
+            "fluent": 's.app\n        .delete("/api/v1/nodes/beast").await;',
+            "fluent request": 'app.request(Method::DELETE, "/api/v1/nodes/beast?force=1").await;',
+            "builder": 'let r = Request::builder().method(Method::DELETE).header("a", "b").uri("/api/v1/nodes/beast");',
+            "format!": 'call(&s, Method::DELETE, &format!("/api/v1/nodes/{name}"), None).await;',
+            "format! arguments": 'call(&s, Method::DELETE, &format!("{}/{}", "/api/v1/nodes", node.name), None).await;',
+            "const": 'const NODES: &str = "/api/v1/nodes";\n'
+                     'let path = format!("{NODES}/{id}");\ncall(&s, Method::DELETE, &path, None).await;',
+            "loop over suffixes": 'for suffix in ["", "/beast"] {\n'
+                                  'call(&s, Method::DELETE, &format!("/api/v1/nodes{suffix}"), None).await;\n}',
+            "loop over requests": 'let cases = [(Method::GET, "/api/v1/nodes"), (Method::DELETE, "/api/v1/nodes/beast")];\n'
+                                  'for (method, path) in cases {\napp.request(method, path).await;\n}',
+            "closure": 'let send = async |method: Method, path: String| { app.request(method, path).await };\n'
+                       'send(Method::DELETE, format!("/api/v1/nodes/{id}")).await;',
+        }
+        for form, body in forms.items():
+            with self.subTest(form):
+                self.assert_covered({self.TESTS: f"async fn destroys(app: Application) {{\n{body}\n}}\n"})
+
+    def test_a_helper_binds_its_parameters_at_each_call(self):
+        """One level of helper: its method, its path, or a part of the path comes from the caller."""
+        helpers = {
+            "method and path": ('async fn send(app: &Application, method: Method, uri: &str) { app.request(method, uri).await }',
+                                'send(&app, Method::DELETE, "/api/v1/nodes/beast").await;'),
+            "path": ('async fn remove(s: &TestState, uri: &str) { call(s, Method::DELETE, uri, None).await }',
+                     'remove(&s, &format!("/api/v1/nodes/{node}")).await;'),
+            "suffix": ('async fn remove(s: &S, rest: &str) { call(s, Method::DELETE, &format!("/api/v1/{rest}"), None).await }',
+                       'remove(&s, "nodes/beast").await;'),
+            "path builder": ('fn node(name: &str) -> String { let n = name; format!("/api/v1/nodes/{n}") }',
+                             'call(&s, Method::DELETE, &node("beast"), None).await;'),
+        }
+        for name, (helper, use) in helpers.items():
+            with self.subTest(name):
+                self.assert_covered({self.TESTS: f"{helper}\nasync fn destroys() {{ {use} }}\n"})
+        with self.subTest("a helper in a parent test module"):
+            self.assert_covered({self.TESTS: f"mod nodes;\npub {helpers['path'][0]}\n",
+                                 "crates/hub/src/api/tests/nodes.rs": f"async fn t() {{ {helpers['path'][1]} }}\n"})
+        with self.subTest("a helper that nothing calls"):
+            self.assert_missing({self.TESTS: helpers["path"][0] + "\n"})
+
+    def test_every_kind_of_test_code_is_read(self):
+        test = f"async fn t() {{\n{self.DESTROY}}}\n"
+        cases = {
+            "inline module": {"crates/hub-nodes/src/api/more.rs": f"fn live() {{}}\n#[cfg(test)]\nmod tests {{\n{test}}}\n"},
+            "*_tests.rs": {"crates/hub-nodes/src/api/nodes_tests.rs": test},
+            "declared module": {"crates/hub-nodes/src/lib.rs": "#[cfg(test)]\nmod node_specs;\n",
+                                "crates/hub-nodes/src/node_specs.rs": test},
+            "integration test": {"crates/hub/tests/support/nodes.rs": test},
+        }
+        for name, sources in cases.items():
+            with self.subTest(name):
+                self.assert_covered(sources)
+
+    def test_a_route_without_a_test_fails_with_both_ways_to_fix_it(self):
+        self.assertEqual(self.tree().build()[1], [
+            "no Rust test calls DELETE /api/v1/nodes/{node} (node-destroy): add a test that sends this method and path, "
+            'such as call(&state, Method::DELETE, "/api/v1/nodes/{node}", ..). If the route cannot have one yet, add '
+            "node-destroy with a reason to untested_routes in contracts/hub-inventory/inventory.json"])
+
+    def test_what_is_not_a_test_request_does_not_count(self):
+        call = self.DESTROY.strip()
+        cases = {
+            "production code": {"crates/hub-nodes/src/api/more.rs":
+                                f"async fn live() {{ {call} }}\n#[cfg(test)]\nmod tests {{\nfn t() {{}}\n}}\n"
+                                f"async fn later() {{ {call} }}\n"},
+            "comments": {self.TESTS: f"/// {call}\nfn t() {{\n// {call}\n/* /* */ {call} */\n}}\n"},
+            "a string": {self.TESTS: f"fn t() {{ let source = r#\"{call}\"#; }}\n"},
+            "a path without a request": {self.TESTS: 'fn t() { assert_eq!(path, "/api/v1/nodes/beast"); '
+                                                     'documented.get("/api/v1/nodes/beast"); }\n'},
+            "the probe of every route": {"crates/hub/src/api/tests/route_inventory_tests.rs": f"fn t() {{ {call} }}\n"},
+        }
+        for name, sources in cases.items():
+            with self.subTest(name):
+                self.assert_missing(sources)
+
+    def test_another_method_or_path_does_not_count(self):
+        cases = {
+            "method": 'call(&s, Method::PUT, "/api/v1/nodes/beast", None).await;',
+            "path": 'call(&s, Method::DELETE, "/api/v1/nodes/beast/doctor", None).await;',
+            "a method from another row": 'for (method, path) in [(Method::DELETE, "/api/v1/nodes"), '
+                                         '(Method::GET, "/api/v1/nodes/beast")] {\ncall(&s, method, path, None).await;\n}',
+            "an unknown path": "call(&s, Method::DELETE, &path, None).await;",
+            "an unknown tail": 'call(&s, Method::DELETE, &format!("/api/v1/nodes/{id}{tail}"), None).await;',
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                self.assert_missing({self.TESTS: f"async fn t() {{\n{body}\n}}\n"})
+
+    def test_a_fixed_path_is_not_the_parameter_beside_it(self):
+        tree = self.tree({self.TESTS: 'fn t() { call(&s, Method::DELETE, "/api/v1/nodes/whoami", None); }\n'})
+        tree.document["paths"]["/api/v1/nodes/whoami"] = {"get": {"operationId": "node-whoami"}}
+        tree.sources["crates/hub-nodes/src/api/whoami.rs"] = 'route.get("node:whoami", "/nodes/whoami", whoami);\n'
+        problems = tree.build(catalogue=False)[1]
+        self.assertEqual(sorted(p.split(": ")[0] for p in problems),
+                         ["no Rust test calls DELETE /api/v1/nodes/{node} (node-destroy)",
+                          "no Rust test calls GET /api/v1/nodes/whoami (node-whoami)"])
+
+    def test_the_allowlist_holds_only_untested_documented_routes(self):
+        self.assertEqual(self.tree(untested={"node-destroy": "needs a real node"}).build()[1], [])
+        stale = self.tree({self.TESTS: f"fn t() {{\n{self.DESTROY}}}\n"}, {"node-destroy": "needs a real node"})
+        self.assertEqual(stale.build()[1], [
+            "untested_routes lists node-destroy, but crates/hub/src/api/tests.rs:8 calls DELETE /api/v1/nodes/{node}: "
+            "remove the entry from contracts/hub-inventory/inventory.json"])
+        problems = self.tree(untested={"node-destroy": " ", "node-gone": "retired"}).build()[1]
+        self.assertEqual(problems, [
+            "untested_routes lists node-gone, which is not documented: remove the entry from "
+            "contracts/hub-inventory/inventory.json",
+            "untested_routes lists node-destroy without a reason"])
 
 
 class RealTree(unittest.TestCase):
