@@ -444,7 +444,8 @@ jobs:
       - name: Install nats-server
         working-directory: ${{ runner.temp }}
         run: |
-          if command -v nats-server >/dev/null 2>&1; then
+          # Only the release every Orbit broker runs, whatever else the runner has.
+          if [[ "$(nats-server -v 2>/dev/null)" == "nats-server: v2.15.2" ]]; then
             echo "ORBIT_TEST_NATS_SERVER=$(command -v nats-server)" >> "$GITHUB_ENV"
             exit 0
           fi
