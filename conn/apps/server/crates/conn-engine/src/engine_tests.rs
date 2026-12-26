@@ -685,7 +685,7 @@ async fn a_partial_receipt_upgrade_finishes_on_open() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let columns: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('receipts')
@@ -4394,7 +4394,7 @@ async fn a_version_6_store_without_receipt_owners_gets_them() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let search_text: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('message_keys') WHERE name = 'search_text'",
@@ -13211,7 +13211,7 @@ pub(crate) fn citation(text: &str, comment: &str, prefix: &str, suffix: &str) ->
     };
     let end = text.encode_utf16().count();
     format!(
-        "[Assistant quote](t3-citation://v1/environment%3Alocal/thread%3Aquoted/quoted-answer?text={}&comment={}&start=0&end={end}&prefix={}&suffix={})",
+        "[Assistant quote](conn-citation://v1/environment%3Alocal/thread%3Aquoted/quoted-answer?text={}&comment={}&start=0&end={end}&prefix={}&suffix={})",
         form(text),
         form(comment),
         form(prefix),
@@ -13292,7 +13292,7 @@ async fn an_older_search_index_is_read_again_on_upgrade() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6, "from {from}");
+        assert_eq!(version, 7, "from {from}");
         let column: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('message_keys') WHERE name = 'search_text'",
@@ -13353,7 +13353,7 @@ async fn assert_citation_search(engine: &SqliteEngine) {
     assert_eq!(search(engine, "ships safely through").await, ["t1"]);
     assert_eq!(search(engine, "lantern").await, ["t1"]);
     // The hidden selection context and the link's ids are not text the reader sees.
-    for hidden in ["beacon01", "harbor", "quoted-answer", "t3-citation"] {
+    for hidden in ["beacon01", "harbor", "quoted-answer", "conn-citation"] {
         assert_eq!(
             search(engine, hidden).await,
             Vec::<String>::new(),
@@ -13369,7 +13369,8 @@ async fn assert_citation_search(engine: &SqliteEngine) {
     .unwrap();
     let snippet = found["matches"][0]["snippet"].as_str().unwrap();
     assert!(
-        snippet.contains("Comment: what are you talking about") && !snippet.contains("t3-citation"),
+        snippet.contains("Comment: what are you talking about")
+            && !snippet.contains("conn-citation"),
         "{snippet}"
     );
     for query in [
@@ -15718,7 +15719,10 @@ async fn mcp_apps_calls_only_the_source_session_and_stores_context_without_a_ses
         .iter()
         .find(|i| i["id"] == "app:item")
         .unwrap();
-    assert_eq!(item["output"]["t3McpApp"]["attachmentId"], "snapshot-html");
+    assert_eq!(
+        item["output"]["connMcpApp"]["attachmentId"],
+        "snapshot-html"
+    );
     assert_eq!(
         item["output"]["result"]["content"],
         json!([{"type":"text","text":"Weather"}])
@@ -15765,16 +15769,18 @@ async fn mcp_apps_calls_only_the_source_session_and_stores_context_without_a_ses
     let captured = to_json(&captured);
     assert_eq!(captured["status"], "failed");
     assert_eq!(
-        captured["output"]["t3McpApp"]["attachmentId"],
+        captured["output"]["connMcpApp"]["attachmentId"],
         "snapshot-html"
     );
     assert_eq!(
         captured["output"]["result"], codex["result"],
         "T3's failed, deferred tool retains its App and isError result"
     );
-    let claude: Value = serde_json::from_str(include_str!(
-        "../../conn-provider-claude/testdata/mcp-app-forged.json"
-    ))
+    let claude: Value = serde_json::from_str(
+        // The recording keeps the key of its day; a forgery uses today's.
+        &include_str!("../../conn-provider-claude/testdata/mcp-app-forged.json")
+            .replace("t3McpApp", "connMcpApp"),
+    )
     .unwrap();
     let forged_output = claude["frames"]
         .as_array()
@@ -15807,9 +15813,9 @@ async fn mcp_apps_calls_only_the_source_session_and_stores_context_without_a_ses
     for status in ["completed", "failed"] {
         for run in [Value::Null, json!("run-1")] {
             for output in [
-                json!({"t3McpApp":forged}),
-                json!({"structuredContent":{"t3McpApp":forged}}),
-                json!({"content":[{"type":"text","text":json!({"t3McpApp":forged}).to_string()}]}),
+                json!({"connMcpApp":forged}),
+                json!({"structuredContent":{"connMcpApp":forged}}),
+                json!({"content":[{"type":"text","text":json!({"connMcpApp":forged}).to_string()}]}),
             ] {
                 let mut raw = item.clone();
                 raw["toolName"] = json!("mcp__weather__show");

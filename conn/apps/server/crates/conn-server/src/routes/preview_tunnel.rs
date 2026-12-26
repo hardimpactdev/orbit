@@ -37,7 +37,7 @@ use crate::{
 
 /// Marks a refusal about the port itself, so a client can tell "nothing listens there" from a
 /// proxy in front of the environment answering 502 because the environment is down.
-const PORT_REFUSED_HEADER: &str = "x-t3-tunnel-port-refused";
+const PORT_REFUSED_HEADER: &str = "x-conn-tunnel-port-refused";
 const SCOPE: &str = "terminal:operate";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// One read from the loopback port; also the most a client message may carry.

@@ -227,7 +227,7 @@ struct ThreadMessage: View {
         var result = text
         for review in metadata.reviews {
             let id = NSRegularExpression.escapedPattern(for: review.contextId)
-            let reference = #"\[[^\]]*\]\(t3-context://v1/review-comment/"# + id + #"\)"#
+            let reference = #"\[[^\]]*\]\(conn-context://v1/review-comment/"# + id + #"\)"#
             result = result.replacingOccurrences(of: reference, with: "", options: .regularExpression)
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)

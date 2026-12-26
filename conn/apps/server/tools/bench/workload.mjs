@@ -69,7 +69,7 @@ export function rpcWorkload(socket, nextId) {
   }
 
   async function run(origin, workspace, threads) {
-    const { environmentId } = await (await fetch(origin + "/.well-known/t3/environment")).json();
+    const { environmentId } = await (await fetch(origin + "/.well-known/conn/environment")).json();
     const terminal = { threadId: threads[0], terminalId: "term-1" };
     await rpc("terminal.open", { ...terminal, cwd: workspace });
     for (let i = 0; i < 120; i++) {

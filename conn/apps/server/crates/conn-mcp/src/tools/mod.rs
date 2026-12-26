@@ -605,7 +605,7 @@ impl Cx<'_> {
                         .to_owned(),
                 })
             }
-            // `clientModeCeiling`: what it was approved with, narrowed by `T3-Mode-Limit`.
+            // `clientModeCeiling`: what it was approved with, narrowed by `Conn-Mode-Limit`.
             Caller::Client(client) => {
                 let approved = client.max_runtime_mode.unwrap_or("approval-required");
                 let (runtime, interaction) = match client.narrowed {

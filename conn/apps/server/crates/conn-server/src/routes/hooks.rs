@@ -1,7 +1,7 @@
 //! `/api/hooks/<hook id>/<token>`: webhook deliveries for scheduled tasks, as the T3 server's
 //! `webhookRoute.ts`. No session: the token in the path and the task's signature check are the
 //! only gate. The body is read only up to 1 MiB, also when chunked; every answer names its
-//! outcome in `x-t3-hook-outcome`.
+//! outcome in `x-conn-hook-outcome`.
 //!
 //! What a caller without the token can make the server do: look up one task by id in memory
 //! and compare the token in constant time, then answer 404. Nothing is stored or logged.
@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// The relay records this header.
-const OUTCOME_HEADER: &str = "x-t3-hook-outcome";
+const OUTCOME_HEADER: &str = "x-conn-hook-outcome";
 
 pub(super) fn router() -> Router<AppState> {
     Router::new().route(

@@ -51,7 +51,7 @@ fixtures:
           as: registration
           on: app-dev
           routes:
-            "GET /.well-known/t3/environment":
+            "GET /.well-known/conn/environment":
               status: 200
               body: {environmentId: "${conn_environment}", label: Rollout proof}
             "GET /api/auth/session":

@@ -3252,7 +3252,6 @@ dependencies = [
  "orbit-proxy",
  "orbit-redact",
  "orbit-vpn-zone",
- "percent-encoding",
  "plist",
  "rcgen",
  "regex",

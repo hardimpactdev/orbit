@@ -152,7 +152,7 @@ fn conn_session_round_trips_through_a_real_clone() {
         let mut stream = std::net::TcpStream::connect(origin.trim_start_matches("http://"))
             .map_err(|e| e.to_string())?;
         stream
-            .write_all(b"GET /.well-known/t3/environment HTTP/1.0\r\n\r\n")
+            .write_all(b"GET /.well-known/conn/environment HTTP/1.0\r\n\r\n")
             .map_err(|e| e.to_string())?;
         let mut reply = String::new();
         stream

@@ -179,7 +179,7 @@ const exited = new Promise((resolve) => server.on("exit", (code, signal) => reso
 try {
   let ready = false;
   for (let i = 0; i < 60 && !ready; i++) {
-    ready = await fetch(`${origin}/.well-known/t3/environment`).then((r) => r.ok).catch(() => false);
+    ready = await fetch(`${origin}/.well-known/conn/environment`).then((r) => r.ok).catch(() => false);
     if (!ready) await sleep(500);
   }
   if (!ready) throw new Error(`not ready:\n${output}`);

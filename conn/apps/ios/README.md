@@ -45,8 +45,7 @@ and no manual pairing: the app connects only through Orbit.
 
 ### Links
 
-`orbit://thread/<environment>/<thread>`, the older `conn://thread/...` and `t3-thread://v2/...`
-open a thread (`ThreadLink.swift`). A bare link opens as an ordinary thread link. A task agent's
+`conn://thread/<environment>/<thread>` and the older `orbit://thread/...` open a thread (`ThreadLink.swift`). A bare link opens as an ordinary thread link. A task agent's
 link (`?taskId=…`) asks Hub first (`OrbitCore.resolveAgentLink`): `Live` opens the conversation on
 the environment Hub confirmed, `History` opens the task's record in the Tasks tab with a notice,
 `Revoked` shows the refusal, and a transport error offers Try again (`AgentLinkNotice.swift`).

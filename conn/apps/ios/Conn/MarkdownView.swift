@@ -279,7 +279,7 @@ struct MarkdownView: View, Equatable {
     }
 
     /// A Markdown link to a thread. Built once: a regex literal is parsed again each time it runs.
-    private static let threadLinkTarget = /\]\(<?((?:t3-thread|conn):\/\/[^\s>)]+)>?\)/
+    private static let threadLinkTarget = /\]\(<?(conn:\/\/[^\s>)]+)>?\)/
 
     /// The project title of each thread linked in `raw`, so the cache rebuilds once the thread list
     /// knows them. Empty without thread links.

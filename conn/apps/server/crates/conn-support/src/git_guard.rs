@@ -562,7 +562,7 @@ mod tests {
             ("local", "merge.evil.driver", Some("touch pwned")),
             ("local", "hook.evil.command", Some("touch pwned")),
             ("local", "hook.evil.event", Some("pre-commit")),
-            ("local", "branch.main.t3-merge-base", Some("abc")),
+            ("local", "branch.main.conn-merge-base", Some("abc")),
             ("local", "remote.origin.gh-resolved", Some("base")),
             ("local", "x.flag", None),
         ]);

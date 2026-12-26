@@ -391,7 +391,7 @@ async function listen(server) {
 
 async function waitForStation(origin) {
   for (let i = 0; i < 100; i++) {
-    if (await fetch(`${origin}/.well-known/t3/environment`).then((r) => r.ok, () => false)) return;
+    if (await fetch(`${origin}/.well-known/conn/environment`).then((r) => r.ok, () => false)) return;
     await sleep(100);
   }
   assert.fail("Station startup");

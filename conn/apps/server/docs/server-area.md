@@ -234,7 +234,7 @@ that list.
   deflate`, `connection: keep-alive` (this client still opens one connection per request).
   A gzip or deflate answer (zlib or raw) is decoded off the runtime thread; more than 8 MiB
   after decoding reads as an answer it could not read.
-- **Title context.** Assistant quotes (`[Assistant quote](t3-citation://v1/...)`) become their
+- **Title context.** Assistant quotes (`[Assistant quote](conn-citation://v1/...)`) become their
   text and comment (`assistantCitationsToPlainText`, `text_generation/citations.rs`).
 - **Fallback.** None is needed here: T3 falls back to another model only when the chosen
   title model is an agent provider that cannot run, and its fallbacks are agent providers.

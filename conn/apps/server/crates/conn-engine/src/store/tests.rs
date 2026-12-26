@@ -553,7 +553,7 @@ fn a_store_from_before_buffered_delivery_opens_and_goes_on() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let index: i64 = store
         .conn
         .query_row(
@@ -1027,7 +1027,7 @@ fn migration_backfills_subagent_count_on_stored_shells() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let shell = store.shell_snapshot().unwrap();
     let threads = shell["threads"].as_array().unwrap();
     let parent = threads.iter().find(|t| t["id"] == "parent").unwrap();

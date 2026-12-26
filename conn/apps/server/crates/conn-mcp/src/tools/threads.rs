@@ -30,7 +30,7 @@ fn thread_id(args: &Args) -> &str {
 }
 
 /// `threadId` and its projection, also in a thread chip's form:
-/// `t3-context://v1/thread/thread_<id>` names the thread `<id>`
+/// `conn-context://v1/thread/thread_<id>` names the thread `<id>`
 /// (`toKindScopedComposerContextId`). An id that is a thread here stays as given.
 async fn chip_thread(cx: &Cx<'_>, args: &Args) -> Result<(String, Value), ToolError> {
     let id = thread_id(args);
@@ -598,10 +598,10 @@ fn thread_field_query(query: &str) -> String {
     let unprefixed = unprefixed
         .strip_prefix('#')
         .map_or(unprefixed, str::trim_start);
-    // `FLAT_BRANCH_QUERY_PREFIX_PATTERN`: "t3-" before up to eight hex digits, while they are typed.
+    // `FLAT_BRANCH_QUERY_PREFIX_PATTERN`: "conn-" before up to eight hex digits, while they are typed.
     searchable_branch(unprefixed)
         .split(' ')
-        .map(|word| match word.strip_prefix("t3-") {
+        .map(|word| match word.strip_prefix("conn-") {
             Some(hex) if (1..=8).contains(&hex.len()) && hex.bytes().all(is_lower_hex) => hex,
             _ => word,
         })
@@ -609,17 +609,15 @@ fn thread_field_query(query: &str) -> String {
         .join(" ")
 }
 
-/// `searchableBranch`: a branch without the app's worktree prefix ("t3/", "t3code/", or "t3-"
+/// `searchableBranch`: a branch without the app's worktree prefix ("conn/", or "conn-"
 /// before eight hex digits), which nearly every thread's branch has.
 fn searchable_branch(branch: &str) -> &str {
-    let nested = ["t3/", "t3code/"].iter().find_map(|prefix| {
-        branch
-            .strip_prefix(prefix)
-            .filter(|rest| rest.starts_with(|c: char| !c.is_whitespace()))
-    });
+    let nested = branch
+        .strip_prefix("conn/")
+        .filter(|rest| rest.starts_with(|c: char| !c.is_whitespace()));
     let flat = || {
         branch
-            .strip_prefix("t3-")
+            .strip_prefix("conn-")
             .filter(|hex| hex.len() == 8 && hex.bytes().all(is_lower_hex))
     };
     nested.or_else(flat).unwrap_or(branch)
@@ -1985,7 +1983,7 @@ mod tests {
     /// the PR must explain the words left after the project's name.
     #[test]
     fn a_project_name_and_a_pull_request_match_together() {
-        let thread = json!({"id": "t1", "title": "Spring cleanup", "branch": "t3/8a2f1c3e",
+        let thread = json!({"id": "t1", "title": "Spring cleanup", "branch": "conn/8a2f1c3e",
             "pullRequests": [{"number": 7483, "repository": "example/fixture",
                 "url": "https://github.com/example/fixture/pull/7483", "source": "manual",
                 "snapshot": {"title": "Résumé indexing"}}]});
@@ -1999,7 +1997,7 @@ mod tests {
             "#7483 lakebed",
             "spring #7483",
             "8a2f1c3e",
-            "t3/8a2f",
+            "conn/8a2f",
         ] {
             assert!(hit(query), "{query}");
         }

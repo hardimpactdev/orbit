@@ -35,7 +35,7 @@ pub struct CreateWorktree {
     pub ref_name: String,
     /// A branch to create at `ref_name` and check out.
     pub new_ref_name: Option<String>,
-    /// Recorded as the new branch's base (`branch.<new>.t3-merge-base`), for Changes totals.
+    /// Recorded as the new branch's base (`branch.<new>.conn-merge-base`), for Changes totals.
     pub base_ref_name: Option<String>,
     /// Where managed worktrees live: `<state dir>/worktrees`.
     pub worktrees_dir: PathBuf,
@@ -196,7 +196,7 @@ pub async fn create_worktree_claiming(
     let lock_reason = match &input.new_ref_name {
         Some(_) => supports_lock_reason(cwd)
             .await
-            .then(|| format!("t3-create-{}", conn_support::uuid_v4())),
+            .then(|| format!("conn-create-{}", conn_support::uuid_v4())),
         None => None,
     };
     if let Some(new) = &input.new_ref_name {
@@ -802,7 +802,7 @@ async fn recreate_worktree(project_root: &Path, path: &Path, branch: &str) -> Vc
     Ok(())
 }
 
-/// Records `base` as the new branch's base (`branch.<new>.t3-merge-base`), for Changes totals.
+/// Records `base` as the new branch's base (`branch.<new>.conn-merge-base`), for Changes totals.
 async fn record_base(cwd: &Path, new: &str, base: &str) {
     let Some((branch_name, full)) = resolve_branch_base(cwd, base).await else {
         return;
@@ -812,7 +812,7 @@ async fn record_base(cwd: &Path, new: &str, base: &str) {
         cwd,
         [
             "config".to_owned(),
-            format!("branch.{new}.t3-merge-base"),
+            format!("branch.{new}.conn-merge-base"),
             branch_name,
         ],
     )
@@ -824,7 +824,7 @@ async fn record_base(cwd: &Path, new: &str, base: &str) {
             cwd,
             [
                 "config".to_owned(),
-                format!("branch.{new}.t3-merge-base-ref"),
+                format!("branch.{new}.conn-merge-base-ref"),
                 full,
             ],
         )

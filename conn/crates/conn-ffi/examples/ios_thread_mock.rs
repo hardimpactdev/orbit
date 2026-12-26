@@ -529,7 +529,7 @@ async fn http(state: State, mut stream: TcpStream) {
         let wait = state.lock().map(|s| s.upload_ms).unwrap_or(0);
         tokio::time::sleep(Duration::from_millis(wait)).await;
     }
-    let body = if path.starts_with("/.well-known/t3/environment") {
+    let body = if path.starts_with("/.well-known/conn/environment") {
         json!({"environmentId": "mock-env", "label": "Mock"}).to_string()
     } else if path.starts_with("/oauth/token") {
         json!({"access_token": "mock-token", "token_type": "Bearer"}).to_string()

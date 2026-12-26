@@ -28,10 +28,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
+mod branches;
 mod engine;
 pub mod schedule;
 pub mod webhook;
 
+pub use branches::SavedBranches;
 pub use engine::EngineRunner;
 
 /// `resolveScheduledTaskBaseRef`: the primary remote's default branch (or `main`, `master`)

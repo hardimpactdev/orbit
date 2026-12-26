@@ -50,7 +50,7 @@ pub struct Environment {
     /// Stands in for the machine's name in tests.
     #[cfg(test)]
     hostname_file: Option<PathBuf>,
-    /// `ExecutionEnvironmentDescriptor`, served at `/.well-known/t3/environment` and inside
+    /// `ExecutionEnvironmentDescriptor`, served at `/.well-known/conn/environment` and inside
     /// the server config. [`Environment::reload`] replaces it when the label or the Orbit
     /// Instance file changes.
     descriptor: watch::Sender<Value>,
@@ -415,7 +415,7 @@ pub fn capabilities(server_restart: bool) -> ExecutionEnvironmentCapabilities {
     // projects.listIgnoredFiles, with `query` (conn-files entries::list_ignored).
     capabilities.ignored_file_listing = Some(true);
     capabilities.ignored_file_search = Some(true);
-    // `/mcp` narrowing an OAuth client by `T3-Mode-Limit`, and the link fence (`linkOrigin`).
+    // `/mcp` narrowing an OAuth client by `Conn-Mode-Limit`, and the link fence (`linkOrigin`).
     // `peerLinks` and `peerLinkPairingCodes` stay off: no `peerLinks.*` method is served
     // (Orbit grants the access).
     capabilities.mcp_mode_limit_header = Some(true);

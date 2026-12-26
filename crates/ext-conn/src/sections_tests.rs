@@ -703,6 +703,27 @@ fn migrating_stored_sections_leaves_an_all_builtin_panel_list_empty_and_valid() 
 }
 
 #[test]
+fn migrating_stored_sections_renames_the_stock_theme_once() {
+    let mut settings = object(json!({"appearance": {"schema": 1, "themes": {
+        "light": {"id": "t3-code", "source": "stock"}, "dark": {"id": "nord", "source": "builtin"},
+    }, "customThemes": [{"id": "t3-code"}]}}));
+    let mut meta =
+        object(json!({"appearance": {"version": 2, "updated_at": "t", "updated_by": "mac"}}));
+    assert!(rename_stock_theme(&mut settings, &mut meta, "now"));
+    assert_eq!(
+        settings["appearance"],
+        json!({"schema": 1, "themes": {
+            "light": {"id": "conn", "source": "stock"}, "dark": {"id": "nord", "source": "builtin"},
+        }, "customThemes": [{"id": "t3-code"}]})
+    );
+    assert_eq!(
+        meta["appearance"],
+        json!({"version": 3, "updated_at": "now", "updated_by": null})
+    );
+    assert!(!rename_stock_theme(&mut settings, &mut meta, "later"));
+}
+
+#[test]
 fn migrating_stored_sections_without_builtin_panels_changes_nothing() {
     for document in [
         json!({}),

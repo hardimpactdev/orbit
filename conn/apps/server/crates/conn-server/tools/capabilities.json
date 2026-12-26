@@ -110,7 +110,7 @@
   "commandOutputStreaming": { "methods": ["orchestration.subscribeCommandOutput"] },
   "serverBrowser": { "methods": ["preview.open", "subscribePreviewEvents"] },
   "peerLinks": { "methods": ["peerLinks.list"] },
-  "mcpModeLimitHeader": { "behaviour": "/mcp narrows an OAuth client by T3-Mode-Limit (conn-mcp, peers.rs)" },
+  "mcpModeLimitHeader": { "behaviour": "/mcp narrows an OAuth client by Conn-Mode-Limit (conn-mcp, peers.rs)" },
   "linkFence": { "behaviour": "linkOrigin keeps a linked environment's work within its link (conn-mcp)" },
   "mcpApprovalCodes": { "undecided": "pairing codes that approve one agent sign-in at a set level (AUTO-…)" },
   "peerLinkPairingCodes": { "undecided": "retired: a peer link is no longer paired by a code; Orbit grants the access" },

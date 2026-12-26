@@ -39,7 +39,7 @@ async fn next_connected(events: &mut tokio::sync::mpsc::Receiver<ClientEvent>) {
     }
 }
 
-/// Minimal HTTP/WS test server that answers `GET /.well-known/t3/environment` with a matching
+/// Minimal HTTP/WS test server that answers `GET /.well-known/conn/environment` with a matching
 /// closed UDP port (forcing UDP/QUIC handshake failure on the same port) and then accepts
 /// `/ws?orchestrationProtocol=3` (or rejects v3 with 426 and accepts v2).
 async fn start_fallback_server(support_v3: bool) -> Result<Url, Box<dyn std::error::Error>> {
@@ -66,7 +66,7 @@ async fn start_fallback_server(support_v3: bool) -> Result<Url, Box<dyn std::err
                     return;
                 };
                 let head = String::from_utf8_lossy(&peek[..n]);
-                if head.starts_with("GET /.well-known/t3/environment") {
+                if head.starts_with("GET /.well-known/conn/environment") {
                     let mut drain = [0u8; 1024];
                     let _ = tcp.read(&mut drain).await;
                     let body = json!({

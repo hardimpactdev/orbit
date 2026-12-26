@@ -135,7 +135,7 @@ let pinger = null;
 try {
   let ready = false;
   for (let i = 0; i < 30 && !ready; i++) {
-    ready = await fetch(`${origin}/.well-known/t3/environment`, { signal: AbortSignal.timeout(2000) })
+    ready = await fetch(`${origin}/.well-known/conn/environment`, { signal: AbortSignal.timeout(2000) })
       .then((r) => r.ok)
       .catch(() => false);
     if (!ready) await sleep(1000);

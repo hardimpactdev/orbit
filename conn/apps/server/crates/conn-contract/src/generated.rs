@@ -1336,7 +1336,7 @@ pub struct AuthSessionState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AuthTokenExchangeRequestSubjectTokenType {
-    #[serde(rename = "urn:t3:params:oauth:token-type:environment-bootstrap")]
+    #[serde(rename = "urn:conn:params:oauth:token-type:environment-bootstrap")]
     UrnT3ParamsOauthTokenTypeEnvironmentBootstrap,
     #[serde(rename = "urn:ietf:params:oauth:token-type:access_token")]
     UrnIetfParamsOauthTokenTypeAccessToken,
@@ -14484,7 +14484,7 @@ pub struct PeerLink {
 pub enum PeerLinkErrorReason {
     #[serde(rename = "unreachable")]
     Unreachable,
-    #[serde(rename = "not_a_t3_environment")]
+    #[serde(rename = "not_a_conn_environment")]
     NotAT3Environment,
     #[serde(rename = "incompatible")]
     Incompatible,

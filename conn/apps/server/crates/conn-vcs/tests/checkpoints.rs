@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use conn_vcs::{
     checkpoint::{self, Captured, DiffFormat, DiffRequest, TRUNCATED_MARKER, checkpoint_ref},
-    repo,
+    former_names, repo,
 };
 
 /// A temp folder, removed on drop.
@@ -107,7 +107,7 @@ fn refs_match_the_t3_server() {
     // Computed with Node: sha256 hex, first 32 digits, base64url (CheckpointService.ts).
     assert_eq!(
         checkpoint_ref("checkpoint-scope:thread:thread%3Aabc:name:root", 3),
-        "refs/t3/orchestration-v2/checkpoints/YjQ1ZmVhYmQ0YWEzZjA4Mzk3YzljMTFkYmVmYmU5Mjg/ordinal/3",
+        "refs/conn/orchestration-v2/checkpoints/YjQ1ZmVhYmQ0YWEzZjA4Mzk3YzljMTFkYmVmYmU5Mjg/ordinal/3",
         "ref name"
     );
 }
@@ -149,12 +149,9 @@ async fn capture_keeps_the_user_index_and_records_untracked_files() {
         commit.contains(&format!("parent {}", head.trim())),
         "HEAD is the first parent: {commit}"
     );
+    assert!(commit.contains("author Conn <conn@localhost>"), "{commit}");
     assert!(
-        commit.contains("author T3 Code <t3code@users.noreply.github.com>"),
-        "{commit}"
-    );
-    assert!(
-        commit.ends_with(&format!("t3 checkpoint ref={r1}\n")),
+        commit.ends_with(&format!("conn checkpoint ref={r1}\n")),
         "{commit}"
     );
     let common = git(dir.path(), &["rev-parse", "--git-common-dir"]);
@@ -450,4 +447,197 @@ async fn a_patch_over_the_limit_is_cut() {
         !checkpoint::has_ref(dir.path(), &r1).await.unwrap(),
         "deleted"
     );
+}
+
+/// A repository an older server used: its checkpoint refs and branch config take Conn's names
+/// with their values, from a worktree too, and a name Conn already wrote is kept.
+#[tokio::test]
+async fn an_older_servers_refs_and_branch_config_are_renamed() {
+    let dir = TempDir::new("former-names");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    write(&repo, "a.txt", "one\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "one"]);
+    let first = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let second = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let worktree = dir.path().join("wt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "t3/abc",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let current = checkpoint_ref("scope", 1);
+    let former = current.replace("refs/conn/", "refs/t3/");
+    let kept = checkpoint_ref("scope", 2);
+    git(&repo, &["update-ref", &former, &first]);
+    git(
+        &repo,
+        &[
+            "update-ref",
+            &kept.replace("refs/conn/", "refs/t3/"),
+            &first,
+        ],
+    );
+    git(&repo, &["update-ref", &kept, &second]);
+    git(&repo, &["update-ref", "refs/t3code/pre-refresh", &first]);
+    git(&repo, &["config", "branch.t3/abc.t3-merge-base", "main"]);
+    git(&repo, &["config", "branch.t3/abc.t3-pull-request", "7"]);
+    git(&repo, &["config", "branch.t3/abc.conn-pull-request", "8"]);
+
+    for _ in 0..2 {
+        former_names::rename(&worktree).await.unwrap();
+        let read = |name: &str| git(&repo, &["rev-parse", name]).trim().to_owned();
+        assert_eq!(read(&current), first);
+        assert_eq!(read(&kept), second);
+        assert_eq!(read("refs/conn/pre-refresh"), first);
+        assert_eq!(git(&repo, &["for-each-ref", "refs/t3", "refs/t3code"]), "");
+        let config = git(&repo, &["config", "--local", "--get-regexp", "^branch[.]"]);
+        assert_eq!(
+            config.lines().collect::<std::collections::BTreeSet<_>>(),
+            [
+                "branch.t3/abc.conn-merge-base main",
+                "branch.t3/abc.conn-pull-request 8"
+            ]
+            .into()
+        );
+    }
+    assert_eq!(
+        former_names::repository(&worktree).await.unwrap(),
+        former_names::repository(&repo).await.unwrap()
+    );
+    assert_eq!(
+        former_names::repository(&dir.path().join("gone"))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// Only the names the older server made are Conn's to change, and never onto a taken one.
+#[tokio::test]
+async fn only_an_older_servers_own_branches_are_renamed() {
+    let dir = TempDir::new("former-branches");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    for name in [
+        "t3/0a1b2c3d",
+        "t3/notes",
+        "t3/ffffffff",
+        "conn/ffffffff",
+        "t3code/pr-7/Fix",
+        "t3code/docs",
+        "t3code-pr-8-fix",
+        "t3code-pr-x-fix",
+    ] {
+        git(repo, &["branch", name]);
+    }
+    let renames = former_names::branches(repo).await.unwrap();
+    let pairs: Vec<_> = renames
+        .iter()
+        .map(|(name, renamed)| (name.as_str(), renamed.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("t3/0a1b2c3d", "conn/0a1b2c3d"),
+            ("t3code-pr-8-fix", "conn-pr-8-fix"),
+            ("t3code/pr-7/Fix", "conn/pr-7/fix"),
+        ]
+    );
+}
+
+/// What other branches record of a renamed one follows it, a remote's branch of the same name does
+/// not, and a rename Git refuses leaves everything as it was.
+#[tokio::test]
+async fn config_that_names_a_renamed_branch_follows_it_and_remote_bases_stay() {
+    let dir = TempDir::new("former-references");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let (name, renamed) = ("t3/0a1b2c3d", "conn/0a1b2c3d");
+    for branch in [name, "local", "tracking", "remote", "conn/taken"] {
+        git(repo, &["branch", branch]);
+    }
+    git(
+        repo,
+        &["remote", "add", "origin", "https://example.com/x.git"],
+    );
+    git(
+        repo,
+        &["update-ref", "refs/remotes/origin/t3/0a1b2c3d", "HEAD"],
+    );
+    git(repo, &["config", "branch.local.conn-merge-base", name]);
+    git(
+        repo,
+        &[
+            "branch",
+            "-q",
+            &format!("--set-upstream-to={name}"),
+            "tracking",
+        ],
+    );
+    git(repo, &["config", "branch.remote.conn-merge-base", name]);
+    let remote_ref = "refs/remotes/origin/t3/0a1b2c3d";
+    git(
+        repo,
+        &["config", "branch.remote.conn-merge-base-ref", remote_ref],
+    );
+    let read = |key: &str| git(repo, &["config", key]).trim().to_owned();
+
+    assert!(
+        former_names::rename_branch(repo, name, "conn/taken")
+            .await
+            .is_err()
+    );
+    assert_eq!(read("branch.local.conn-merge-base"), name);
+    assert_eq!(read("branch.tracking.merge"), format!("refs/heads/{name}"));
+
+    former_names::rename_branch(repo, name, renamed)
+        .await
+        .unwrap();
+    assert_eq!(read("branch.local.conn-merge-base"), renamed);
+    assert_eq!(
+        read("branch.tracking.merge"),
+        format!("refs/heads/{renamed}")
+    );
+    assert_eq!(read("branch.remote.conn-merge-base"), name);
+    assert_eq!(read("branch.remote.conn-merge-base-ref"), remote_ref);
+    // It was pushed under its own name, which the remote keeps.
+    assert_eq!(read(&format!("branch.{renamed}.remote")), "origin");
+    assert_eq!(
+        read(&format!("branch.{renamed}.merge")),
+        format!("refs/heads/{name}")
+    );
+}
+
+#[test]
+fn a_revision_follows_only_the_branch_it_names() {
+    let renamed = |text| former_names::renamed_revision(text, "t3/0a1b2c3d", "conn/0a1b2c3d");
+    for (text, now) in [
+        ("t3/0a1b2c3d", "conn/0a1b2c3d"),
+        ("refs/heads/t3/0a1b2c3d", "refs/heads/conn/0a1b2c3d"),
+        ("t3/0a1b2c3d~2", "conn/0a1b2c3d~2"),
+        ("t3/0a1b2c3d^{commit}", "conn/0a1b2c3d^{commit}"),
+    ] {
+        assert_eq!(renamed(text).as_deref(), Some(now));
+    }
+    for other in [
+        "origin/t3/0a1b2c3d",
+        "refs/remotes/origin/t3/0a1b2c3d",
+        "t3/0a1b2c3d-2",
+        "main",
+    ] {
+        assert_eq!(renamed(other), None, "{other}");
+    }
 }

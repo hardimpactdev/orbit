@@ -101,20 +101,20 @@ async fn resolves_numbers_and_urls_and_reports_no_login() {
 fn fork_branch_names_avoid_parent_and_child_conflicts() {
     assert_eq!(
         worktree_branch(42, "Feature/Fix", true, &[]),
-        "t3code/pr-42/feature/fix"
+        "conn/pr-42/feature/fix"
     );
     assert_eq!(
-        worktree_branch(42, "fix", true, &["t3code".into()]),
-        "t3code-pr-42-fix"
+        worktree_branch(42, "fix", true, &["conn".into()]),
+        "conn-pr-42-fix"
     );
     assert_eq!(
         worktree_branch(
             42,
             "fix",
             true,
-            &["t3code".into(), "t3code-pr-42-fix/child".into()]
+            &["conn".into(), "conn-pr-42-fix/child".into()]
         ),
-        "t3code-pr-42-fix-2"
+        "conn-pr-42-fix-2"
     );
 }
 
@@ -247,7 +247,7 @@ async fn worktrees_reuse_refresh_and_preserve_edits_local_commits_and_rewritten_
     assert_eq!(git(&path, &["rev-parse", "@{upstream}"]), first);
     assert_eq!(git(&work, &["branch", "--show-current"]), "main");
     assert_eq!(
-        git(&path, &["config", "branch.feature.t3-pull-request"]),
+        git(&path, &["config", "branch.feature.conn-pull-request"]),
         "https://github.com/acme/web/pull/42"
     );
     std::fs::write(path.join("file"), "uncommitted").unwrap();
@@ -282,7 +282,7 @@ async fn worktrees_reuse_refresh_and_preserve_edits_local_commits_and_rewritten_
     assert!(setup);
     assert_eq!(updated.is_on_pull_request_head, Some(true));
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), rewritten);
-    assert_eq!(git(&path, &["rev-parse", "refs/t3code/pre-refresh"]), first);
+    assert_eq!(git(&path, &["rev-parse", "refs/conn/pre-refresh"]), first);
     git(&bare, &["update-ref", "-d", "refs/pull/42/head"]);
     let (unchanged, setup) = prepare(ctx, &input, &root.join("worktrees")).await.unwrap();
     assert_eq!(unchanged.is_on_pull_request_head, Some(true));
@@ -503,4 +503,122 @@ async fn deleted_fork_uses_the_pull_ref_instead_of_the_base_branch() {
     );
     assert_eq!(result.is_on_pull_request_head, Some(true));
     assert_eq!(git(&work, &["rev-parse", "main"]), base);
+}
+
+/// A fork's pull request checked out before the upgrade, with edits and a commit nobody pushed:
+/// once its repository was renamed, opening the pull request again finds that worktree. The
+/// branch may have had the nested name, or the flat one where a `t3code` branch was in the way.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dirty_fork_worktree_from_before_the_rename_is_opened_again() {
+    for (label, former, current) in [
+        (
+            "nested",
+            "t3code/pr-71/feature/fix",
+            "conn/pr-71/feature/fix",
+        ),
+        ("flat", "t3code-pr-71-feature-fix", "conn-pr-71-feature-fix"),
+    ] {
+        let stub = StubDir::new(&format!("pr-former-{label}"));
+        let root = std::fs::canonicalize(&stub.dir).unwrap();
+        let work = root.join("work");
+        let (base, fork) = (root.join("base.git"), root.join("fork.git"));
+        for bare in [&base, &fork] {
+            git(
+                &root,
+                &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
+            );
+        }
+        git(
+            &root,
+            &["clone", base.to_str().unwrap(), work.to_str().unwrap()],
+        );
+        std::fs::write(work.join("file"), "base").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "base"]);
+        git(&work, &["push", "origin", "main"]);
+        git(&work, &["checkout", "-b", "tmp"]);
+        std::fs::write(work.join("file"), "fork").unwrap();
+        git(&work, &["commit", "-am", "fork"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["push", "origin", "HEAD:refs/pull/71/head"]);
+        git(
+            &work,
+            &[
+                "push",
+                fork.to_str().unwrap(),
+                "HEAD:refs/heads/feature/fix",
+            ],
+        );
+        git(&work, &["checkout", "main"]);
+        git(&work, &["branch", "-D", "tmp"]);
+        for (bare, name) in [(&base, "acme"), (&fork, "someone")] {
+            git(
+                &work,
+                &[
+                    "config",
+                    &format!("url.{}.insteadOf", bare.display()),
+                    &format!("https://github.com/{name}/web"),
+                ],
+            );
+        }
+        git(
+            &work,
+            &["remote", "set-url", "origin", "https://github.com/acme/web"],
+        );
+        let pr = json!({"data":{"repository":{"pullRequest":{"number":71,"title":"Fork","url":"https://github.com/acme/web/pull/71","state":"OPEN","baseRefName":"main","headRefName":"feature/fix","headRefOid":head,"isCrossRepository":true,"headRepository":{"nameWithOwner":"someone/web"},"headRepositoryOwner":{"login":"someone"}}}}});
+        stub.executable(
+            "gh",
+            &[],
+            &format!("case \"$1\" in auth) printf token ;; api) printf '%s' '{pr}' ;; esac"),
+        );
+        let settings = Settings::default();
+        let env = Environment::fixed([("GH_REPO", "acme/web")]);
+        let endpoints = Endpoints::default();
+        let child = stub.path_env();
+        let ctx = DiscoveryContext {
+            cwd: &work,
+            home: None,
+            settings: &settings,
+            env: &env,
+            endpoints: &endpoints,
+            child_env: &child,
+        };
+        let input = GitPreparePullRequestThreadInput {
+            cwd: work.to_string_lossy().into(),
+            reference: "71".into(),
+            mode: ThreadEnvMode::Worktree,
+            thread_id: None,
+        };
+        let worktrees = root.join("worktrees");
+        let (made, _) = prepare(ctx, &input, &worktrees).await.unwrap();
+        assert_eq!(made.branch, "conn/pr-71/feature/fix", "{label}");
+        let path = PathBuf::from(made.worktree_path.unwrap());
+        // As the older server left it.
+        git(&work, &["branch", "-m", &made.branch, former]);
+        std::fs::write(path.join("local"), "commit").unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-m", "local"]);
+        let local = git(&path, &["rev-parse", "HEAD"]);
+        std::fs::write(path.join("file"), "uncommitted").unwrap();
+
+        for (name, renamed) in conn_vcs::former_names::branches(&work).await.unwrap() {
+            assert_eq!(
+                (name.as_str(), renamed.as_str()),
+                (former, current),
+                "{label}"
+            );
+            conn_vcs::former_names::rename_branch(&work, &name, &renamed)
+                .await
+                .unwrap();
+        }
+
+        let (again, _) = prepare(ctx, &input, &worktrees).await.unwrap();
+        assert_eq!(again.worktree_path.as_deref(), path.to_str(), "{label}");
+        assert_eq!(again.branch, current, "{label}");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), local, "{label}");
+        let edits = std::fs::read_to_string(path.join("file")).unwrap();
+        assert_eq!(edits, "uncommitted", "{label}");
+        let listed = git(&work, &["worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 2, "{label}: {listed}");
+    }
 }

@@ -458,7 +458,7 @@ async fn refresh(cwd: &Path, target: &str, previous: Option<&str>) -> Result<boo
     if !ancestor {
         git(
             cwd,
-            vec!["update-ref".into(), "refs/t3code/pre-refresh".into(), head],
+            vec!["update-ref".into(), "refs/conn/pre-refresh".into(), head],
         )
         .await?;
     }
@@ -750,7 +750,7 @@ async fn prepare_inner(
         cwd,
         vec![
             "config".into(),
-            format!("branch.{branch}.t3-pull-request"),
+            format!("branch.{branch}.conn-pull-request"),
             pr.resolved.url.clone(),
         ],
     )

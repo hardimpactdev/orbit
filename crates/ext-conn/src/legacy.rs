@@ -1,7 +1,10 @@
-//! Removes the panel rows of Conn's former built-in panels from stored profiles.
+//! Rewrites stored profiles for what Conn no longer reads, each once, from its migration.
 //!
 //! Conn no longer ships built-in panels, and the `panels` section refuses a row whose `driver` is `builtin`. A profile
-//! stored before keeps such rows until the `conn_drop_builtin_panels` migration runs this.
+//! stored before keeps such rows until the `conn_drop_builtin_panels` migration runs [`drop_stored_builtin_panels`].
+//!
+//! Conn's stock theme is `conn`. A profile stored before names it `t3-code` until the `conn_rename_stock_theme`
+//! migration runs [`rename_stored_stock_theme`].
 
 use chrono::{SecondsFormat, Utc};
 use laravel::db::{Row, Transaction};
@@ -17,11 +20,24 @@ fn object(row: &Row, i: usize) -> laravel::Result<Option<Map<String, Value>>> {
     })
 }
 
-/// Removes the `builtin` panel rows from every stored profile in the caller's transaction. Each changed profile's
-/// document version and `updated_at` advance with its `panels` section, as a patch would move them. A profile whose
-/// stored columns are not JSON objects is left for the store to report. A failed query or write fails the migration,
-/// and its transaction keeps none of the changes.
+/// Removes the `builtin` panel rows from every stored profile in the caller's transaction ([`rewrite`]).
 pub(crate) async fn drop_stored_builtin_panels(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    rewrite(tx, sections::drop_builtin_panels).await
+}
+
+/// Gives the stock theme its current ID in every stored profile in the caller's transaction ([`rewrite`]).
+pub(crate) async fn rename_stored_stock_theme(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    rewrite(tx, sections::rename_stock_theme).await
+}
+
+/// Changes a stored profile's `settings` and `section_meta` at a time, and answers whether it did.
+type Change = fn(&mut Map<String, Value>, &mut Map<String, Value>, &str) -> bool;
+
+/// Runs `change` on each stored profile's row. Each
+/// changed profile's document version and `updated_at` advance with its section, as a patch would move them. A profile
+/// whose stored columns are not JSON objects is left for the store to report. A failed query or write fails the
+/// migration, and its transaction keeps none of the changes.
+async fn rewrite(tx: &mut Transaction<'_>, change: Change) -> laravel::Result<()> {
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false);
     let rows = tx
         .query("SELECT id, settings, settings_version, section_meta FROM conn_profiles ORDER BY id")
@@ -34,7 +50,7 @@ pub(crate) async fn drop_stored_builtin_panels(tx: &mut Transaction<'_>) -> lara
         let (Some(mut settings), Some(mut meta)) = (object(row, 1)?, object(row, 3)?) else {
             continue;
         };
-        if sections::drop_builtin_panels(&mut settings, &mut meta, &now) {
+        if change(&mut settings, &mut meta, &now) {
             changed.push((id, settings, version + 1, meta));
         }
     }

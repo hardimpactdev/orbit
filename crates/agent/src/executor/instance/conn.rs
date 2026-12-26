@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
 use orbit_agent::conn_guest::{
-    self, AdoptionCheck, DEFERRED_CONN_SERVER_SWEEP_INTERVAL, DeferredSweepStep, ENVIRONMENT_PATH,
-    IssueParams, MAX_ANSWER, RevokeParams, TurnActivity, run_deferred_conn_server_sweep_with,
+    self, AdoptionCheck, DEFERRED_CONN_SERVER_SWEEP_INTERVAL, DeferredSweepStep, IssueParams,
+    MAX_ANSWER, RevokeParams, TurnActivity, run_deferred_conn_server_sweep_with,
     sweep_deferred_conn_servers_with, text,
 };
 use orbit_agent::conn_relay::{Access, Session};
@@ -345,10 +345,19 @@ pub fn unit_for_mode(s: &roles::Settings, id: u64, conn: &Conn, socket_activatio
          Environment=CONN_QUIC=0\n\
          WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
          ExecStart={binary} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
-         ExecStartPost=/bin/sh -c 'i=0; while [ \"$i\" -lt 550 ]; do /usr/bin/curl -q --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:{PORT}{ENVIRONMENT_PATH} && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'\nTimeoutStartSec=60\n\
+         {ready}\nTimeoutStartSec=60\n\
          Restart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
         state = state_dir(id),
         label = conn.label,
+        ready = ready_line(),
+    )
+}
+
+/// The unit's `ExecStartPost=`: the start ends once the server answers. It asks `/health`, which every
+/// Conn Server release serves, because the unit outlives the release it starts.
+fn ready_line() -> String {
+    format!(
+        "ExecStartPost=/bin/sh -c 'i=0; while [ \"$i\" -lt 550 ]; do /usr/bin/curl -q --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:{PORT}/health && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'"
     )
 }
 
@@ -718,7 +727,8 @@ pub fn start(
     // service is confirmed running from `<runtime_root>/conn-server/...`.
     cleanup_legacy_guest_install(&client, project, name, &roles::runtime::root(&s));
     publish(project, name, conn)?;
-    let environment = conn_guest::environment(conn.address())?.id;
+    conn_guest::answers(conn.address())?;
+    let environment = state_environment(&client, project, name, id)?;
     if let Some(src) = source.filter(|s| *s != id) {
         let src_dir = state_dir(src);
         let src_mark = started_mark(src);
@@ -788,6 +798,25 @@ pub(crate) fn rewrite_unit_exec_start(unit_text: &str, target_binary: &str) -> O
         out.push_str(segment);
     }
     changed.then_some(out)
+}
+
+/// Rewrites the `ExecStartPost=` of a `conn-server.service` unit that asks the server another question than
+/// [`ready_line`] does, preserving every other line verbatim. Returns `Some(updated)` only if the unit changed.
+pub(crate) fn rewrite_unit_ready(unit_text: &str) -> Option<String> {
+    let ready = ready_line();
+    let asks_server = format!(" http://127.0.0.1:{PORT}/");
+    let updated: String = unit_text
+        .split_inclusive('\n')
+        .map(|segment| {
+            let line = segment.trim_end_matches('\n');
+            if line.starts_with("ExecStartPost=") && line.contains(&asks_server) {
+                segment.replace(line, &ready)
+            } else {
+                segment.to_owned()
+            }
+        })
+        .collect();
+    (updated != unit_text).then_some(updated)
 }
 
 /// Rewrites `[Unit]` `After=` and `Requires=` lines in `conn-server.service` to add or remove
@@ -906,7 +935,8 @@ pub(crate) fn unit_has_socket_activation(unit_text: &str) -> bool {
 }
 
 /// Migrates a container's `conn-server.service` unit in place (without starting or restarting the
-/// container) if its `ExecStart` still points at legacy `/opt/conn-server/current/conn-server`.
+/// container) if its `ExecStart` still points at legacy `/opt/conn-server/current/conn-server` or its
+/// `ExecStartPost` asks another path than `/health`.
 /// When `socket_activation` is `Some(enabled)`, also converges `conn-server.socket` and the
 /// service's `[Unit]` dependency lines to match `enabled`.
 /// Returns `Ok(true)` if any unit file was modified.
@@ -930,6 +960,10 @@ pub(super) fn migrate_unit_for_mode(
     let mut service_changed = false;
     let target_binary = runtime_binary(s);
     if let Some(updated) = rewrite_unit_exec_start(&text, &target_binary) {
+        text = updated;
+        service_changed = true;
+    }
+    if let Some(updated) = rewrite_unit_ready(&text) {
         text = updated;
         service_changed = true;
     }
@@ -989,6 +1023,15 @@ pub(super) fn migrate_stopped_unit(
     let socket_activation = roles::runtime::active_conn_server(Path::new(&roles::runtime::root(s)))
         .map(|(_, path)| binary_supports_socket_activation(&path));
     migrate_unit_for_mode(&Local::default(), s, project, name, socket_activation)
+}
+
+/// The environment id in the state folder the Instance's unit names, which its server made at its first start.
+fn state_environment(client: &Local, project: &str, name: &str, id: u64) -> Result<String, String> {
+    let file = format!("{}/userdata/environment-id", state_dir(id));
+    read_unit_file(client, project, name, &file)
+        .map(|text| text.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "conn.unready: the state folder names no environment".into())
 }
 
 /// Reads the live executable path (`/proc/$MainPID/exe`) of `conn-server.service` inside a running
@@ -1332,6 +1375,11 @@ fn probe_active_turns(
         at,
         &|a| cli_with_exe(s, project, name, id, running_exe, a, None),
         |token| {
+            // The published port must lead to the server of this state folder: another one's idle threads say nothing.
+            let expected = state_environment(&Local::default(), project, name, id)?;
+            if conn_guest::session_environment(at, token)? != expected {
+                return Err("conn.environment_mismatch".into());
+            }
             Ok(match conn_guest::idle_for_adoption(at, token, started)? {
                 AdoptionCheck::Idle => TurnActivity::Idle,
                 AdoptionCheck::Active | AdoptionCheck::Inconclusive => TurnActivity::Active(1),
@@ -1555,7 +1603,7 @@ pub(super) fn reconcile_running_conn_server(
                 exec(project, name, 30, &["systemctl", "daemon-reload"])?;
                 exec(project, name, 65, &["systemctl", "start", "--", UNIT])?;
             }
-            conn_guest::environment(published(project, name)?)?;
+            conn_guest::answers(published(project, name)?)?;
             let (pid, current) = service_path(project, name, &runtime_root)?;
             if !current || process.is_some_and(|(old, _)| old == pid) {
                 return Err("conn.provider_path_pending".into());
@@ -1963,7 +2011,7 @@ pub(super) fn refresh_providers_if_needed(
         return Ok(false);
     };
     let at = published(project, name)?;
-    conn_guest::environment(at)?;
+    conn_guest::answers(at)?;
     conn_guest::with_provider_session(
         at,
         &|a| cli_with_exe(s, project, name, id, Some(&exe), a, None),
@@ -2137,8 +2185,8 @@ fn converge_inactive_conn_server(s: &roles::Settings, project: &str, name: &str)
     }
 }
 
-/// Reconciles a resumed Conn Server or starts an inactive one, then checks the published
-/// environment. The wake order already holds the Instance lock.
+/// Reconciles a resumed Conn Server or starts an inactive one, then checks that it answers on its
+/// published address. The wake order already holds the Instance lock.
 pub(super) fn ensure_ready(
     s: &roles::Settings,
     project: &str,
@@ -2156,7 +2204,7 @@ pub(super) fn ensure_ready(
         },
         || converge_inactive_conn_server(s, project, name),
         |argv| exec(project, name, 75, argv),
-        || conn_guest::environment(published(project, name)?).map(|_| ()),
+        || conn_guest::answers(published(project, name)?),
     )
 }
 
@@ -3465,6 +3513,20 @@ mod tests {
             "/opt/conn-server/0.7.3/conn-server (deleted)",
             "/opt/orbit-runtime"
         ));
+    }
+
+    /// A unit written before asks the server for the path its release then served. The next release may not serve it,
+    /// and the start would fail, so only that question changes.
+    #[test]
+    fn a_units_readiness_question_moves_to_health() {
+        let s = roles::tests::settings("orbit");
+        let current = unit(&s, 12, &conn());
+        assert_eq!(rewrite_unit_ready(&current), None);
+        let former = current.replace(":3773/health", ":3773/.well-known/t3/environment");
+        assert_ne!(former, current);
+        assert_eq!(rewrite_unit_ready(&former), Some(current));
+        let other = "[Service]\nExecStartPost=/bin/true\n";
+        assert_eq!(rewrite_unit_ready(other), None);
     }
 
     #[test]

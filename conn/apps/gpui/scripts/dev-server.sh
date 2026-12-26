@@ -74,7 +74,7 @@ case "$cmd" in
     echo $! > "$DEV/server.pid"
     # Register the demo projects as a client does, over `POST /api/projects/mutate`.
     for _ in $(seq 1 100); do
-      curl -sf "http://127.0.0.1:$PORT/.well-known/t3/environment" >/dev/null && break
+      curl -sf "http://127.0.0.1:$PORT/.well-known/conn/environment" >/dev/null && break
       if ! running; then
         echo "server exited:"; cat "$DEV/server.log"; exit 1
       fi

@@ -67,7 +67,7 @@ pub(crate) struct EmbeddedDocumentFacts {
     pub(crate) thread_id: String,
     pub(crate) item_id: String,
     pub(crate) title: String,
-    /// Compact validated `htmlRender` or `t3McpApp` metadata, with its `attachmentId`.
+    /// Compact validated `htmlRender` or `connMcpApp` metadata, with its `attachmentId`.
     pub(crate) document: Value,
     pub(crate) is_mcp: bool,
     pub(crate) tool_input: Option<Value>,

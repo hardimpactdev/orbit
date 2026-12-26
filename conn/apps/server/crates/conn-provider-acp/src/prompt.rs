@@ -428,18 +428,18 @@ mod tests {
         use conn_contract::OrchestrationV2CreationSource as Source;
         let mut message = conn_provider::TurnMessage::user(
             "m1".into(),
-            "Earlier: /goal a\n\nUser message:\n/goal b\n\n<t3_context>/goal c </t3_context> /goal d"
+            "Earlier: /goal a\n\nUser message:\n/goal b\n\n<conn_context>/goal c </conn_context> /goal d"
                 .into(),
             vec![],
         );
         message.injected = conn_provider::InjectedText {
             before: "Earlier: /goal a\n\nUser message:\n".len(),
-            after: "\n\n<t3_context>/goal c </t3_context> /goal d".len(),
+            after: "\n\n<conn_context>/goal c </conn_context> /goal d".len(),
             labels: vec![],
         };
         assert_eq!(
             antigravity_text(&message),
-            "Earlier: \u{200B}/goal a\n\nUser message:\n/goal b\n\n<t3_context>/goal c </t3_context> \u{200B}/goal d"
+            "Earlier: \u{200B}/goal a\n\nUser message:\n/goal b\n\n<conn_context>/goal c </conn_context> \u{200B}/goal d"
         );
         // A chip's label sits among the words around it.
         let label = "[Thread: Fix /goal now; ref=x]";

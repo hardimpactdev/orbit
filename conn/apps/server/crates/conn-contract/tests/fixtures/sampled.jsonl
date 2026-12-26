@@ -92,7 +92,7 @@
 {"key":"AuthRevokeConnectDeviceResult","value":{"revoked":false}}
 {"key":"AuthRevokePairingLinkInput","value":{"id":"😀"}}
 {"key":"AuthSessionState","value":{"authenticated":true,"auth":{"policy":"remote-reachable","bootstrapMethods":["one-time-token","desktop-bootstrap","desktop-bootstrap","desktop-bootstrap"],"sessionMethods":[],"sessionCookieName":"0"}}}
-{"key":"AuthTokenExchangeRequest","value":{"grant_type":"urn:ietf:params:oauth:grant-type:token-exchange","subject_token":"-1","subject_token_type":"urn:t3:params:oauth:token-type:environment-bootstrap","requested_token_type":"urn:ietf:params:oauth:token-type:access_token"}}
+{"key":"AuthTokenExchangeRequest","value":{"grant_type":"urn:ietf:params:oauth:grant-type:token-exchange","subject_token":"-1","subject_token_type":"urn:conn:params:oauth:token-type:environment-bootstrap","requested_token_type":"urn:ietf:params:oauth:token-type:access_token"}}
 {"key":"AuthWebSocketTicketParams","value":{"use":"media"}}
 {"key":"AuthWebSocketTicketResult","value":{"ticket":"C","expiresAt":"1969-12-31T23:59:59.990Z"}}
 {"key":"AuthWebSocketTicketUse","value":"rpc"}

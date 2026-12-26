@@ -30,8 +30,8 @@ with `id` and no `method` is a response.
 - **argv:** `app-server -c thread_unload_delay_secs=0 <launch args>`. The launch args come from
   `CONN_CODEX_LAUNCH_ARGS` or else `CodexSettings.launchArgs`, split like a shell.
 - **Environment:** the host environment, plus the instance's own entries, then:
-  - `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=T3 Code`, so the backend gives the same model catalog
-    it gives T3 (the instance env can override it)
+  - `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Conn`, which leaves the model catalog in the default
+    `models_cache.json` (the instance env can override it)
   - `CODEX_HOME=<homePath>` only when a home path or shadow home is set
   - nothing is removed
 - **Process:** TS runs one `app-server` per provider instance, shared by every thread. The

@@ -167,7 +167,7 @@ export const binaryCoverage = (binary) => started(binary, /^methods: (.+)$/m, (m
 /** The `capabilities` of the descriptor that `binary` serves, or undefined. */
 export const binaryCapabilities = (binary) =>
   started(binary, /^conn-server listening on (http:\/\/\S+)$/m, async (m) => {
-    const response = await fetch(`${m[1]}/.well-known/t3/environment`);
+    const response = await fetch(`${m[1]}/.well-known/conn/environment`);
     return (await response.json()).capabilities;
   });
 

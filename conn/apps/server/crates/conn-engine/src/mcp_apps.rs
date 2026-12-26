@@ -129,7 +129,7 @@ impl Inner {
                 if failed {
                     result["isError"] = json!(true);
                 }
-                item["output"] = json!({"t3McpApp":reference,"result":result});
+                item["output"] = json!({"connMcpApp":reference,"result":result});
             }
         }
         ProviderEvent::TurnItemUpdated {

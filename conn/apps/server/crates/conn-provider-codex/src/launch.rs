@@ -17,10 +17,11 @@ use serde_json::{Value, json};
 
 /// `clientInfo.name` and `clientInfo.title` in `initialize`.
 pub const CLIENT_NAME: &str = "Conn";
-/// Tells the Codex backend which client this is; it tailors the model catalog to it.
+/// Tells the Codex backend which client this is. Codex keeps a separate model catalog cache for some
+/// names (`models_cache_path`); this one is not among them.
 pub const ORIGINATOR_ENV: &str = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE";
-/// [`ORIGINATOR_ENV`]'s value. OpenAI keys the model catalog on it, so it is not Conn's to rename.
-pub const ORIGINATOR: &str = "T3 Code";
+/// [`ORIGINATOR_ENV`]'s value.
+pub const ORIGINATOR: &str = CLIENT_NAME;
 /// Launch args from the environment win over the instance setting (`resolveCodexLaunchArgs`).
 pub const LAUNCH_ARGS_ENV: &str = "CONN_CODEX_LAUNCH_ARGS";
 /// `PortScanner.AGENT_THREAD_ENV`, set per thread through shell config, not the process env.
@@ -1329,10 +1330,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         assert_eq!(
             spec.env_set,
             [
-                (
-                    "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".into(),
-                    "T3 Code".into()
-                ),
+                ("CODEX_INTERNAL_ORIGINATOR_OVERRIDE".into(), "Conn".into()),
                 ("OPENAI_BASE_URL".into(), "http://router".into()),
                 ("PATH".into(), expected_path.clone()),
             ]
@@ -1375,10 +1373,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         assert_eq!(
             with_java.env_set,
             [
-                (
-                    "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".into(),
-                    "T3 Code".into()
-                ),
+                ("CODEX_INTERNAL_ORIGINATOR_OVERRIDE".into(), "Conn".into()),
                 ("OPENAI_BASE_URL".into(), "http://router".into()),
                 ("PATH".into(), expected_path),
                 (

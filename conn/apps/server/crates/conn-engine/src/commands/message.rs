@@ -35,7 +35,7 @@ pub(super) struct MessageDispatch {
     pub(super) text: String,
     pub(super) attachments: Vec<Value>,
     pub(super) sender_thread_id: Option<String>,
-    /// A linked environment's thread that sent this (`T3-Sender-Thread`).
+    /// A linked environment's thread that sent this (`Conn-Sender-Thread`).
     pub(super) linked_sender: Option<Value>,
     /// The delegated tasks whose results this wake carries.
     pub(super) delegated_completion: Option<Value>,

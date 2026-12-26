@@ -13,14 +13,9 @@ final class ThreadLinkTests: XCTestCase {
         XCTAssertEqual(link, ThreadLink(environmentId: "env-1", threadId: "thread-2"))
     }
 
-    func testAgentThreadURLParses() throws {
-        let link = try XCTUnwrap(ThreadLink(url: URL(string: "t3-thread://v2/env-1/thread-2")!))
-        XCTAssertEqual(link, ThreadLink(environmentId: "env-1", threadId: "thread-2"))
-    }
-
     func testOtherURLsAreRefused() {
         for text in ["conn://thread/env-1", "conn://thread/env-1/thread-2/extra", "conn://other/env-1/thread-2",
-                     "https://thread/env-1/thread-2", "t3-thread://v1/env-1/thread-2", "conn://thread//thread-2",
+                     "https://thread/env-1/thread-2", "t3-thread://v2/env-1/thread-2", "conn://thread//thread-2",
                      "orbit://thread/env-1", "orbit://thread/env-1/thread-2/extra", "orbit://other/env-1/thread-2",
                      "orbit://thread//thread-2", "orbit-dev://thread/env-1/thread-2"] {
             XCTAssertNil(ThreadLink(url: URL(string: text)!), text)
@@ -29,8 +24,7 @@ final class ThreadLinkTests: XCTestCase {
 
     func testTaskAgentIdentityRidesInTheQueryOfEveryScheme() throws {
         for text in ["orbit://thread/env-1/thread-2?taskId=42&agentId=7&attemptId=3",
-                     "conn://thread/env-1/thread-2?task_id=42&agent_id=7&attempt_id=3",
-                     "t3-thread://v2/env-1/thread-2?taskId=42&agent_id=7&attemptId=3"] {
+                     "conn://thread/env-1/thread-2?task_id=42&agent_id=7&attempt_id=3"] {
             let link = try XCTUnwrap(ThreadLink(url: URL(string: text)!), text)
             XCTAssertEqual(link, ThreadLink(environmentId: "env-1", threadId: "thread-2", taskId: 42, agentId: 7, attemptId: 3), text)
             XCTAssertEqual(link.target, FfiAgentLinkTarget(taskId: 42, agentId: 7, attemptId: 3, environmentId: "env-1", threadId: "thread-2"))

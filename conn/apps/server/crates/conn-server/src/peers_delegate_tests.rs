@@ -595,7 +595,7 @@ async fn old_server(called: Arc<Mutex<Vec<String>>>) -> String {
     });
     let router = Router::new()
         .route(
-            "/.well-known/t3/environment",
+            "/.well-known/conn/environment",
             any(move || {
                 let descriptor = descriptor.clone();
                 async move { axum::Json(descriptor) }

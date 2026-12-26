@@ -221,7 +221,7 @@ impl Server {
             .port();
         let deadline = Instant::now() + LIMIT;
         loop {
-            if let Ok((200, _)) = http_get(server.port, "/.well-known/t3/environment", None) {
+            if let Ok((200, _)) = http_get(server.port, "/.well-known/conn/environment", None) {
                 break;
             }
             assert!(

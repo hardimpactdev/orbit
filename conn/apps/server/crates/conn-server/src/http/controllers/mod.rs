@@ -52,7 +52,7 @@ pub(crate) fn is_registered_path(path: &str) -> bool {
     match path {
         "/"
         | "/health"
-        | "/.well-known/t3/environment"
+        | "/.well-known/conn/environment"
         | "/api/auth/session"
         | "/oauth/token"
         | "/api/auth/websocket-ticket"
@@ -103,7 +103,7 @@ pub fn register_routes(routing: &mut laravel::routing::Routing) {
             // SystemController
             route.get("/", system::root);
             route.get("/health", system::health);
-            route.get("/.well-known/t3/environment", system::descriptor);
+            route.get("/.well-known/conn/environment", system::descriptor);
 
             // AuthController
             route.get("/api/auth/session", auth::session_state);

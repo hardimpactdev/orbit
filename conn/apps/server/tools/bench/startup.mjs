@@ -27,7 +27,7 @@ for (let sample = 1; sample <= 10; sample++) {
       for await (const line of createInterface({ input: server.stdout })) {
         const origin = /^conn-server listening on (http:\/\/127\.0\.0\.1:\d+)$/.exec(line)?.[1];
         if (!origin) continue;
-        const response = await fetch(origin + "/.well-known/t3/environment");
+        const response = await fetch(origin + "/.well-known/conn/environment");
         if (!response.ok || !(await response.json()).environmentId) throw new Error("invalid readiness response");
         const startupMs = performance.now() - start;
         await sleep(1000);

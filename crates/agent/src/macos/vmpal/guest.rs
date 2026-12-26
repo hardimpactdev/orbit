@@ -924,7 +924,7 @@ mod tests {
             .unwrap();
         let router = Router::new()
             .route(
-                "/.well-known/t3/environment",
+                "/.well-known/conn/environment",
                 get(|| async { Json(json!({"environmentId":"env-7"})) }),
             )
             .route(

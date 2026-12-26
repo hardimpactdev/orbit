@@ -2,7 +2,7 @@
 //! Follows `webhookTemplate.ts` in the T3 server.
 //!
 //! Untrusted values go between per-request tags (`<webhook-data-<frame id>>`), and their
-//! mentions (`$skill`, `@file`, `/command`, `t3-context:` links, the frame tag itself) are
+//! mentions (`$skill`, `@file`, `/command`, `conn-context:` links, the frame tag itself) are
 //! broken with a word joiner, so a provider CLI does not read them. Whole-set placeholders
 //! (`{{request}}`, `{{headers}}`, `{{query}}`) redact credentials; named placeholders return
 //! the raw value.
@@ -853,7 +853,7 @@ fn word_at(chars: &[char], at: usize, word: &str) -> bool {
 }
 
 /// The length in characters of T3's `MENTION` match at `at`, or 0:
-/// `/[\p{Sc}@]|(?<=^|\s)\/(?=[^\s/]+(?:\s|$))|t3-context(?=:)|webhook(?=-data)/giu`.
+/// `/[\p{Sc}@]|(?<=^|\s)\/(?=[^\s/]+(?:\s|$))|conn-context(?=:)|webhook(?=-data)/giu`.
 fn mention_at(chars: &[char], at: usize) -> usize {
     let Some(&c) = chars.get(at) else {
         return 0;
@@ -876,8 +876,8 @@ fn mention_at(chars: &[char], at: usize) -> usize {
             return 1;
         }
     }
-    if word_at(chars, at, "t3-context") && chars.get(at + 10) == Some(&':') {
-        return 10;
+    if word_at(chars, at, "conn-context") && chars.get(at + 12) == Some(&':') {
+        return 12;
     }
     if word_at(chars, at, "webhook") && word_at(chars, at + 7, "-data") {
         return 7;
@@ -1057,12 +1057,12 @@ mod tests {
 
     #[test]
     fn keeps_file_command_plugin_and_context_mentions_in_a_request_inert() {
-        let text = "see @secret.txt, [@sample](plugin://sample@debug) and [x](t3-context://v1/image/a), run /probe-skill now (@ext:x), mail dev@example.com\u{3002}@secret.txt";
+        let text = "see @secret.txt, [@sample](plugin://sample@debug) and [x](conn-context://v1/image/a), run /probe-skill now (@ext:x), mail dev@example.com\u{3002}@secret.txt";
         let rendered = render_webhook_prompt("{{body.text}}", &with_body(text), "id", false);
         assert_eq!(
             rendered.prompt,
             format!(
-                "<webhook-data-id>see @\u{2060}secret.txt, [@\u{2060}sample](plugin://sample@\u{2060}debug) and [x](t3-context\u{2060}://v1/image/a), run /\u{2060}probe-skill now (@\u{2060}ext:x), mail dev@\u{2060}example.com\u{3002}@\u{2060}secret.txt</webhook-data-id>{NOTE}"
+                "<webhook-data-id>see @\u{2060}secret.txt, [@\u{2060}sample](plugin://sample@\u{2060}debug) and [x](conn-context\u{2060}://v1/image/a), run /\u{2060}probe-skill now (@\u{2060}ext:x), mail dev@\u{2060}example.com\u{3002}@\u{2060}secret.txt</webhook-data-id>{NOTE}"
             ),
             "prompt"
         );
@@ -1300,8 +1300,8 @@ mod tests {
             ("/", "/"),
             ("WebHook-DATA", "WebHook\u{2060}-DATA"),
             ("webhoo\u{212a}-data", "webhoo\u{212a}\u{2060}-data"),
-            ("T3-Context:x", "T3-Context\u{2060}:x"),
-            ("t3-context x", "t3-context x"),
+            ("Conn-Context:x", "Conn-Context\u{2060}:x"),
+            ("conn-context x", "conn-context x"),
             ("\u{20b9}5", "\u{20b9}\u{2060}5"),
         ] {
             assert_eq!(break_mentions(text), expected, "{text:?}");

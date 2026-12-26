@@ -1,0 +1,109 @@
+{
+ "commit": "72df644dba87afdf4d49046f6f616d373568b6b6",
+ "cleanCheckout": true,
+ "cratesTree": "6cb39bf87a3193c91d3a9449bab86f9aaa429fe3",
+ "serverSha256": "f09887d3828cb07b88d78070aa61b508f9b290a8e2f96e344061fb581fcc6a3e",
+ "passed": true,
+ "clis": [
+  {
+   "cli": "codex",
+   "version": "0.180.0",
+   "received": {
+    "env": [
+     "Conn"
+    ],
+    "initialize": [
+     "Conn"
+    ]
+   },
+   "firstAnswer": [
+    "Conn"
+   ],
+   "turn": "completed",
+   "models": [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.5",
+    "claude-opus-5-6"
+   ],
+   "sameModelsWarm": true,
+   "modelCache": {
+    "filesRead": 16,
+    "catalogFiles": [
+     ".codex/models_cache.json"
+    ],
+    "markedModel": "gpt-6.3-astra",
+    "listsMark": {
+     "conn": [
+      "gpt-6.3-astra"
+     ],
+     "another-client": [
+      "gpt-6.3-astra"
+     ]
+    }
+   },
+   "identityOk": true,
+   "cacheOk": true
+  },
+  {
+   "cli": "claude",
+   "version": "2.1.358",
+   "received": {
+    "env": [
+     "conn"
+    ]
+   },
+   "firstAnswer": [
+    "control success"
+   ],
+   "turn": "completed",
+   "models": [
+    "claude-opus-5-6",
+    "claude-fable-5-2",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5"
+   ],
+   "sameModelsWarm": true,
+   "modelCache": {
+    "filesRead": 2,
+    "catalogFiles": []
+   },
+   "identityOk": true,
+   "cacheOk": true
+  },
+  {
+   "cli": "grok",
+   "version": "2.0.25",
+   "received": {
+    "initialize": [
+     "conn-provider-probe",
+     "conn"
+    ]
+   },
+   "firstAnswer": [
+    "protocol 1"
+   ],
+   "turn": "completed",
+   "models": [
+    "claude-opus-5-6",
+    "gpt-6.3-astra"
+   ],
+   "sameModelsWarm": true,
+   "modelCache": {
+    "filesRead": 11,
+    "catalogFiles": []
+   },
+   "identityOk": true,
+   "cacheOk": true
+  }
+ ]
+}

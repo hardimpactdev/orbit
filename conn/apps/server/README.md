@@ -395,12 +395,12 @@ No DPoP: it is only used on the T3 Connect relay path (`authorization/service.ts
    Code: 12 chars from `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`, case-insensitive, single use, 5 min
    TTL, scopes `AuthStandardClientScopes` (`packages/contracts/src/auth.ts`). The desktop reads
    the token from the URL; it never loads `/pair`.
-2. **`GET /.well-known/t3/environment`**, no auth → `ExecutionEnvironmentDescriptor`
+2. **`GET /.well-known/conn/environment`**, no auth → `ExecutionEnvironmentDescriptor`
    (`contracts/src/environment.ts`). Must carry `orchestrationProtocolVersion: 2` (else the
    client blocks, `connection/compatibility.ts`) and a stable `environmentId` (persist it).
 3. **`POST /oauth/token`**, form-encoded token exchange:
    `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, `subject_token=<code>`,
-   `subject_token_type=urn:t3:params:oauth:token-type:environment-bootstrap` → `{access_token,
+   `subject_token_type=urn:conn:params:oauth:token-type:environment-bootstrap` → `{access_token,
    issued_token_type, token_type:"Bearer", expires_in, scope}` with `cache-control: no-store`.
    No refresh token. Errors: 400 `invalid_request`, 401 `auth_invalid`
    (`contracts/src/environmentHttp.ts`).
@@ -458,7 +458,7 @@ client send `omit*` shell flags and call methods we would then need.
 ### HTTP orchestration routes
 
 `GET /api/orchestration/shell` and `GET /api/orchestration/threads/:id` are served. Both need
-`x-t3-orchestration-protocol: 2` (else 400) and a bearer with `orchestration:read` (else 401 or
+`x-conn-orchestration-protocol: 2` (else 400) and a bearer with `orchestration:read` (else 401 or
 403). The shell route ignores its query and always sends the full snapshot. An unknown thread
 is a plain 404, never `EnvironmentResourceNotFoundError`, which would make the client mark the
 thread deleted. `/transcript` is served as T3 serves it: the whole visible turn items, the

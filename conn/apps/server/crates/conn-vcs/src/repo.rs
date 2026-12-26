@@ -435,7 +435,7 @@ async fn resolve_comparison(cwd: &Path, base: &str) -> VcsResult<BaseRef> {
 }
 
 /// The base a branch compares against: an explicit base; else the branch's recorded base
-/// (`branch.<b>.t3-merge-base-ref`, `t3-merge-base`, `gh-merge-base`); else the primary
+/// (`branch.<b>.conn-merge-base-ref`, `conn-merge-base`, `gh-merge-base`); else the primary
 /// remote's default branch, `main` or `master`, preferring the remote-tracking ref.
 pub async fn resolve_base(
     cwd: &Path,
@@ -468,7 +468,7 @@ async fn resolve_base_inner(
     let Some(branch) = branch else {
         return Ok(None);
     };
-    if let Some(full) = config_get(cwd, &format!("branch.{branch}.t3-merge-base-ref")).await?
+    if let Some(full) = config_get(cwd, &format!("branch.{branch}.conn-merge-base-ref")).await?
         && (full.starts_with("refs/heads/") || full.starts_with("refs/remotes/"))
         && ref_exists(cwd, &full).await?
     {
@@ -486,7 +486,7 @@ async fn resolve_base_inner(
             comparison_ref: full,
         }));
     }
-    let configured = match config_get(cwd, &format!("branch.{branch}.t3-merge-base")).await? {
+    let configured = match config_get(cwd, &format!("branch.{branch}.conn-merge-base")).await? {
         Some(v) => Some(v),
         None => config_get(cwd, &format!("branch.{branch}.gh-merge-base")).await?,
     };

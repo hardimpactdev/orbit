@@ -243,10 +243,10 @@ pub struct ClientCaller {
     /// Another environment's peer link: what it starts here carries its session as
     /// `linkOrigin`, and below full access it changes only that work.
     pub linked: bool,
-    /// Narrower modes the client asked for on this request (`T3-Mode-Limit`): runtime,
+    /// Narrower modes the client asked for on this request (`Conn-Mode-Limit`): runtime,
     /// interaction.
     pub narrowed: Option<(&'static str, &'static str)>,
-    /// A linked client's thread there that this request is made for (`T3-Sender-Thread`).
+    /// A linked client's thread there that this request is made for (`Conn-Sender-Thread`).
     pub sender_thread: Option<peers::PeerSender>,
     /// A native bearer session's scopes (`None` for an MCP OAuth client, whose access level
     /// decides). Tools that change settings or links check them, as the RPC methods do.
@@ -266,7 +266,7 @@ impl ClientCaller {
     }
 
     /// Whether this caller acts for another environment's agents, so it may name its own
-    /// thread there (`T3-Sender-Thread`, a launch's `delegatedFrom`): a peer link, or another
+    /// thread there (`Conn-Sender-Thread`, a launch's `delegatedFrom`): a peer link, or another
     /// environment's Orbit held session. Any other session, however broad, is a client of its own.
     pub fn names_remote_thread(&self) -> bool {
         self.linked || self.orbit_held

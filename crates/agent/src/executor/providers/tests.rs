@@ -6,7 +6,7 @@ use runtime::tests::native_stub;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    io::{BufRead as _, BufReader, Read as _, Write as _},
+    io::{BufRead as _, BufReader, Write as _},
     net::{TcpListener, TcpStream},
     os::unix::fs::PermissionsExt as _,
     process::Command,
@@ -100,6 +100,19 @@ impl HostSystem for Absent {
     }
 }
 
+/// Gives the process `pid` the listening socket on loopback `port`.
+fn holds_port(dir: &Path, pid: u32, port: u16) {
+    let proc = dir.join("proc").join(pid.to_string());
+    fs::create_dir_all(proc.join("fd")).unwrap();
+    fs::create_dir(proc.join("net")).unwrap();
+    std::os::unix::fs::symlink("socket:[101]", proc.join("fd/4")).unwrap();
+    fs::write(
+        proc.join("net/tcp"),
+        format!("header\n0: 0100007F:{port:04X} 00000000:0000 0A 0 0 0 0 0 101\n"),
+    )
+    .unwrap();
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     units: RefCell<Vec<Descriptor>>,
@@ -139,7 +152,10 @@ impl HostSystem for Fixture {
 impl Manager for Fixture {
     fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
         if fs::remove_file(self.dir.path().join("replaced")).is_ok() {
-            self.process.borrow_mut().pid += 1;
+            let mut process = self.process.borrow_mut();
+            process.pid += 1;
+            let port = self.listener.local_addr().unwrap().port();
+            holds_port(self.dir.path(), process.pid, port);
         }
         let mut current = self.process.borrow().clone();
         current.executable = service
@@ -192,15 +208,7 @@ impl Manager for Fixture {
                 }
                 p.pid += 1;
                 let port = self.listener.local_addr().unwrap().port();
-                let proc = self.dir.path().join("proc").join(p.pid.to_string());
-                fs::create_dir_all(proc.join("fd")).unwrap();
-                fs::create_dir(proc.join("net")).unwrap();
-                std::os::unix::fs::symlink("socket:[101]", proc.join("fd/4")).unwrap();
-                fs::write(
-                    proc.join("net/tcp"),
-                    format!("header\n0: 0100007F:{port:04X} 00000000:0000 0A 0 0 0 0 0 101\n"),
-                )
-                .unwrap();
+                holds_port(self.dir.path(), p.pid, port);
             }
             _ => panic!("unexpected service change"),
         }
@@ -263,6 +271,7 @@ exec /bin/sh -c "$2"
         )
         .unwrap();
         let pins = fixtures(base);
+        holds_port(base, 42, listener.local_addr().unwrap().port());
         Self {
             dir,
             listener,
@@ -320,7 +329,12 @@ exec /bin/sh -c "$2"
                     assert_eq!(steps.next(), None);
                     break;
                 }
-                respond(stream, &steps.next().expect("unexpected request"));
+                let step = steps.next().expect("unexpected request");
+                respond(stream, &step);
+                // The identity check signs out of the session it asked with.
+                if matches!(step.as_str(), "env" | "foreign") {
+                    respond(listener.accept().unwrap().0, "logout");
+                }
             }
         });
         let result = run();
@@ -367,44 +381,102 @@ exec /bin/sh -c "$2"
     }
 }
 
+/// The text of a client's next frame, unmasked.
+fn read_frame(reader: &mut impl std::io::Read) -> Value {
+    let mut head = [0; 2];
+    reader.read_exact(&mut head).unwrap();
+    let mut len = usize::from(head[1] & 127);
+    if len == 126 {
+        let mut long = [0; 2];
+        reader.read_exact(&mut long).unwrap();
+        len = usize::from(u16::from_be_bytes(long));
+    }
+    let mut mask = [0; 4];
+    reader.read_exact(&mut mask).unwrap();
+    let mut data = vec![0; len];
+    reader.read_exact(&mut data).unwrap();
+    for (i, b) in data.iter_mut().enumerate() {
+        *b ^= mask[i % 4];
+    }
+    serde_json::from_slice(&data).unwrap()
+}
+
+fn send_frame(stream: &mut impl std::io::Write, text: &str) {
+    let mut frame = vec![0x81, 126];
+    frame.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(text.as_bytes());
+    stream.write_all(&frame).unwrap();
+}
+
 fn respond(stream: TcpStream, step: &str) {
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
     while !request.ends_with("\r\n\r\n") {
         assert_ne!(reader.read_line(&mut request).unwrap(), 0)
     }
-    if !matches!(step, "env" | "health" | "unhealthy" | "foreign") {
-        assert!(request.contains("Authorization: Bearer synthetic-private"))
-    }
-    let body = match step {
-        "env" => {
-            assert!(request.starts_with("GET /.well-known"));
-            json!({"environmentId":"fixture"})
-        }
-        "health" | "unhealthy" => {
+    // Nothing the agent asks names a release's own header or document.
+    assert!(!request.contains("Orchestration-Protocol") && !request.contains("well-known"));
+    if matches!(step, "health" | "unhealthy" | "logout") {
+        let body = if step == "logout" {
+            assert!(request.starts_with("POST /api/auth/logout"));
+            assert!(request.contains("Authorization: Bearer synthetic-private"));
+            json!({})
+        } else {
             assert!(request.starts_with("GET /health "));
             json!({"status":if step == "health" {"ok"} else {"failed"},"server":"conn-server"})
         }
-        "foreign" => json!({"environmentId":"another"}),
-        "archived" => {
-            json!({"snapshotSequence":7,"threads":[],"archivedThreads":[{"id":"one","status":"idle"}]})
+        .to_string();
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        return;
+    }
+    assert!(request.starts_with("GET /ws?orchestrationProtocol=2 "));
+    assert!(request.contains("Authorization: Bearer synthetic-private"));
+    if step == "refused" {
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\nsynthetic-private")
+            .unwrap();
+        return;
+    }
+    reader
+        .get_mut()
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+        .unwrap();
+    let shell = |status: &str, key: &str| {
+        let mut shell = json!({"snapshotSequence":7,"threads":[],"archivedThreads":[]});
+        shell[key] = json!([{"id":"one","status":status}]);
+        (
+            "orchestration.subscribeShell",
+            json!({"kind":"snapshot","snapshot":shell}),
+        )
+    };
+    let (tag, item) = match step {
+        "env" | "foreign" => {
+            let id = if step == "env" { "fixture" } else { "another" };
+            let call = read_frame(&mut reader);
+            assert_eq!(call["tag"], "server.getConfig");
+            let value = json!({"environment":{"environmentId":id},"providers":[]});
+            let exit = json!({"_tag":"Exit","requestId":call["id"],"exit":{"_tag":"Success","value":value}});
+            send_frame(reader.get_mut(), &exit.to_string());
+            return;
         }
-        "invalid" => json!({"threads":[]}),
-        "logout" => {
-            assert!(request.starts_with("POST /api/auth/logout"));
-            json!({})
-        }
-        "active" | "shell" => {
-            assert!(request.starts_with("GET /api/orchestration/shell "));
-            let status = if step == "active" { "running" } else { "idle" };
-            json!({
-                "snapshotSequence":7,
-                "threads":[{"id":"one","status":status}],
-                "archivedThreads":[]
-            })
-        }
+        "archived" => shell("idle", "archivedThreads"),
+        "active" => shell("running", "threads"),
+        "shell" => shell("idle", "threads"),
+        "invalid" => (
+            "orchestration.subscribeShell",
+            json!({"kind":"snapshot","snapshot":{"threads":[]}}),
+        ),
+        "unreadable" => (
+            "orchestration.subscribeThread",
+            json!({"kind":"snapshot","note":"synthetic-private"}),
+        ),
         "running" | "stopped" | "queued" | "detached" | "restarted" => {
-            assert!(request.starts_with("GET /api/orchestration/threads/one "));
             let (session, run) = match step {
                 "queued" => ("stopped", "queued"),
                 "detached" => ("stopped", "completed"),
@@ -417,7 +489,7 @@ fn respond(stream: TcpStream, step: &str) {
                 let year = if own { "2100" } else { "2020" };
                 format!("{year}-01-01T00:00:00.000Z")
             };
-            json!({"snapshotSequence":7,"projection":{
+            let window = json!({"kind":"snapshot","snapshotSequence":7,"projection":{
                 "thread":{"id":"one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
                 "providerSessions":[
@@ -428,28 +500,10 @@ fn respond(stream: TcpStream, step: &str) {
                 ],
                 "runs":[{"status":run}],
                 "subagents":[]
-            }})
-        }
-        "refused" => {
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\nsynthetic-private")
-                .unwrap();
-            return;
-        }
-        "unreadable" => {
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\n\r\nsynthetic-private")
-                .unwrap();
-            return;
+            }});
+            ("orchestration.subscribeThread", window)
         }
         "ws" | "stale" => {
-            assert!(request.starts_with("GET /ws?"));
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
-                .unwrap();
             let mut tags = vec!["server.getConfig", "server.refreshProviders"];
             if step == "stale" {
                 tags.push("server.refreshProviders");
@@ -460,40 +514,29 @@ fn respond(stream: TcpStream, step: &str) {
                 orbit_agent::pins::CODEX_VERSION
             };
             for tag in tags {
-                let mut head = [0; 6];
-                reader.read_exact(&mut head).unwrap();
-                let mut data = vec![0; usize::from(head[1] & 127)];
-                reader.read_exact(&mut data).unwrap();
-                for (i, b) in data.iter_mut().enumerate() {
-                    *b ^= head[2 + i % 4]
-                }
-                let req: Value = serde_json::from_slice(&data).unwrap();
-                assert_eq!(req["tag"], tag);
+                let call = read_frame(&mut reader);
+                assert_eq!(call["tag"], tag);
                 let providers = json!([{
                     "driver":"codex", "instanceId":"codex", "enabled":true,
                     "installed":true, "version":version
                 }]);
-                let reply = json!({
-                    "_tag":"Exit", "requestId":req["id"],
+                let exit = json!({
+                    "_tag":"Exit", "requestId":call["id"],
                     "exit":{"_tag":"Success","value":{"providers":providers}}
-                })
-                .to_string();
-                let mut buf = vec![0x81, 126];
-                buf.extend_from_slice(&(reply.len() as u16).to_be_bytes());
-                buf.extend_from_slice(reply.as_bytes());
-                reader.get_mut().write_all(&buf).unwrap();
+                });
+                send_frame(reader.get_mut(), &exit.to_string());
             }
             return;
         }
         _ => panic!("unexpected step"),
     };
-    let body = body.to_string();
-    write!(
-        reader.get_mut(),
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
+    let call = read_frame(&mut reader);
+    assert_eq!(call["tag"], tag);
+    if tag == "orchestration.subscribeThread" {
+        assert_eq!(call["payload"]["threadId"], "one");
+    }
+    let chunk = json!({"_tag":"Chunk","requestId":call["id"],"values":[item]});
+    send_frame(reader.get_mut(), &chunk.to_string());
 }
 
 const ADOPT: &[&str] = &[
@@ -850,7 +893,7 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
     assert!(host.needs_work());
     let refusal = f.dir.path().join("refuse");
     fs::write(&refusal, "").unwrap();
-    assert_eq!(f.converge(&[], &["env"]).0["provider_cli_problem"], PENDING);
+    assert_eq!(f.converge(&[], &[]).0["provider_cli_problem"], UNAVAILABLE);
     fs::remove_file(refusal).unwrap();
     fs::write(f.dir.path().join("replace"), "").unwrap();
     assert_eq!(

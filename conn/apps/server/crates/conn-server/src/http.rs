@@ -139,7 +139,7 @@ async fn cors(request: Request, next: Next) -> Response {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "authorization, b3, traceparent, content-type, dpop, x-t3-orchestration-protocol",
+            "authorization, b3, traceparent, content-type, dpop, x-conn-orchestration-protocol",
         ),
     );
     headers.insert(
@@ -761,7 +761,7 @@ mod tests {
     }
 
     /// Another environment's Orbit held session is a native bearer session with the standard
-    /// scopes. On `/mcp` it still keeps to the `T3-Mode-Limit` its caller sends: below
+    /// scopes. On `/mcp` it still keeps to the `Conn-Mode-Limit` its caller sends: below
     /// full-access/default it may not change environment settings, and with no limit it may.
     #[tokio::test(flavor = "current_thread")]
     async fn a_native_held_session_keeps_the_mode_limit() {
@@ -782,7 +782,7 @@ mod tests {
             .unwrap()
             .token;
         let update = |limit: Option<&str>| {
-            let limit = limit.map_or(String::new(), |l| format!("\r\nt3-mode-limit: {l}"));
+            let limit = limit.map_or(String::new(), |l| format!("\r\nconn-mode-limit: {l}"));
             let head = format!(
                 "POST /mcp HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream{limit}"
             );
@@ -818,7 +818,7 @@ mod tests {
         assert_ne!(unlimited["isError"], true, "{unlimited}");
         let (status, _) = call(
             addr,
-            &format!("POST /mcp HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\nt3-mode-limit: everything"),
+            &format!("POST /mcp HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\nconn-mode-limit: everything"),
             "{}",
         )
         .await;
@@ -1030,7 +1030,7 @@ mod tests {
                 "grant_type={}&subject_token={}&subject_token_type={}&requested_token_type={}&client_label={}",
                 "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange",
                 enc(credential),
-                "urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap",
+                "urn%3Aconn%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap",
                 "urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token",
                 enc(label),
             );
@@ -1165,7 +1165,7 @@ mod tests {
             serde_json::from_str(text).unwrap()
         }
 
-        /// Probes whether `/mcp` accepts `T3-Sender-Thread` (i.e. treats the caller as remote-
+        /// Probes whether `/mcp` accepts `Conn-Sender-Thread` (i.e. treats the caller as remote-
         /// thread-naming) via the hidden `conn_thread_accept_attachment` tool.
         async fn accept_attachment(
             &self,
@@ -1173,7 +1173,7 @@ mod tests {
             session: &str,
             sender: Option<&str>,
         ) -> Value {
-            let extra = sender.map_or(String::new(), |s| format!("\r\nt3-sender-thread: {s}"));
+            let extra = sender.map_or(String::new(), |s| format!("\r\nconn-sender-thread: {s}"));
             let body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"conn_thread_accept_attachment","arguments":{"threadId":"missing"}}}"#;
             let (status, _, reply) = self
                 .mcp_with_headers(Some(token), Some(session), &extra, body)
@@ -1945,7 +1945,7 @@ mod tests {
 
     /// A session is the Hub's by how it was issued, never by its label: a CLI session whose
     /// subject only resembles a Hub subject (wrong length, uppercase hex, the prefix alone, a
-    /// stray character), with any label, is not held, cannot claim a remote `T3-Sender-Thread`,
+    /// stray character), with any label, is not held, cannot claim a remote `Conn-Sender-Thread`,
     /// and mints no held code. The well-formed instance subject is recognized as held and enters
     /// `/mcp` even with the retired Linked environments setting off.
     #[tokio::test(flavor = "current_thread")]
@@ -1979,7 +1979,7 @@ mod tests {
         let without_sender = server.accept_attachment(&held, &held_session, None).await;
         assert_eq!(
             without_sender["error"]["message"], "Tool 'conn_thread_accept_attachment' not found",
-            "held session without T3-Sender-Thread is not offered accept_attachment: {without_sender}"
+            "held session without Conn-Sender-Thread is not offered accept_attachment: {without_sender}"
         );
         let before = server.grants();
         let (status, reply) = server
@@ -2082,12 +2082,12 @@ mod tests {
                     "{mode}/{kind} lost orbit_held sender-thread handling: {attach}"
                 );
 
-                // T3-Mode-Limit narrowing still holds below full-access/default.
+                // Conn-Mode-Limit narrowing still holds below full-access/default.
                 let (status, _, reply) = server
                     .mcp_with_headers(
                         Some(token),
                         Some(&session),
-                        "\r\nt3-mode-limit: auto/default",
+                        "\r\nconn-mode-limit: auto/default",
                         pref_update,
                     )
                     .await;
@@ -2108,12 +2108,12 @@ mod tests {
                     "{mode}/{kind} update refused: {reply}"
                 );
 
-                // Malformed T3-Mode-Limit -> 400.
+                // Malformed Conn-Mode-Limit -> 400.
                 let (status, _, reply) = server
                     .mcp_with_headers(
                         Some(token),
                         None,
-                        "\r\nt3-mode-limit: everything",
+                        "\r\nconn-mode-limit: everything",
                         INCOMING_INIT,
                     )
                     .await;
@@ -2389,7 +2389,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn pairs_and_authenticates_the_socket() {
         let (addr, auth) = serve().await;
-        let (status, body) = call(addr, "GET /.well-known/t3/environment HTTP/1.1", "").await;
+        let (status, body) = call(addr, "GET /.well-known/conn/environment HTTP/1.1", "").await;
         assert_eq!(status, 200);
         let descriptor: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(descriptor["orchestrationProtocolVersion"], 2);
@@ -2404,7 +2404,7 @@ mod tests {
         let form = format!(
             "grant_type={}&subject_token={code}&subject_token_type={}&requested_token_type={}",
             "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange",
-            "urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap",
+            "urn%3Aconn%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap",
             "urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token",
         );
         let head = "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded";
@@ -2502,7 +2502,7 @@ mod tests {
             .unwrap()
             .token;
         let bearer = format!("authorization: Bearer {access}");
-        let header = "x-t3-orchestration-protocol: 2";
+        let header = "x-conn-orchestration-protocol: 2";
         let get = |path: &str, headers: &[&str]| {
             let head = [format!("GET {path} HTTP/1.1")]
                 .into_iter()
@@ -4194,7 +4194,7 @@ done
         let reader = session(&["access:read"]);
         let (status, body) = call(
             addr,
-            &format!("GET /api/orchestration/shell HTTP/1.1\r\nx-t3-orchestration-protocol: 2\r\nauthorization: Bearer {reader}"),
+            &format!("GET /api/orchestration/shell HTTP/1.1\r\nx-conn-orchestration-protocol: 2\r\nauthorization: Bearer {reader}"),
             "",
         )
         .await;
@@ -4855,7 +4855,7 @@ done
         let (addr, auth) = serve().await;
         let code = held_code(&auth, auth::PAIRING_CODE_TTL_MS).code;
         let form = format!(
-            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3Aconn%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
         );
         let head = "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded";
         let (status, response_head, body) = call_full(addr, head, &form).await;
@@ -4905,7 +4905,7 @@ done
             .unwrap()
             .code;
         let form = format!(
-            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3Aconn%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
         );
         let head = "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded";
         auth.exec_sql_for_test(
@@ -4948,7 +4948,7 @@ done
             .unwrap()
             .code;
         let form = format!(
-            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3Aconn%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
         );
         let head = "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded";
         let (status, _) = call(addr, &format!("{head}\r\ndpop: x.y.z"), &form).await;

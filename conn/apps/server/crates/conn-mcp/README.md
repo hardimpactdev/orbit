@@ -56,8 +56,8 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 | Caller            | How it authenticates                                                                             | Scope                                                            |
 | ----------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
 | Agent in a thread | `Authorization: Bearer <token>` from `McpService::issue_thread_credential`                       | Acts as its thread: default target, modes capped at the thread's |
-| MCP OAuth client  | A session from `/oauth/mcp/*` of an outside agent. A stored peer link's session is refused (plan 227) | Its approved access, narrowed by `T3-Mode-Limit` |
-| Outside client    | An environment bearer session (the desktop's bootstrap session, `t3 auth session issue`) with `orchestration:read`. A session an ordinary pairing code granted is refused (plan 227) | `orchestration:operate`: any runtime mode, narrowed by `T3-Mode-Limit`; else read-only |
+| MCP OAuth client  | A session from `/oauth/mcp/*` of an outside agent. A stored peer link's session is refused (plan 227) | Its approved access, narrowed by `Conn-Mode-Limit` |
+| Outside client    | An environment bearer session (the desktop's bootstrap session, `t3 auth session issue`) with `orchestration:read`. A session an ordinary pairing code granted is refused (plan 227) | `orchestration:operate`: any runtime mode, narrowed by `Conn-Mode-Limit`; else read-only |
 | Orbit held session | An environment bearer session the Orbit Gateway holds: a host's, issued by the Technician through the CLI (subject `orbit-held-session`; a stored historical `orbitHeld` code grants the same), or an instance's, issued by the Node agent through the CLI (subject `orbit-held-<UUID>`). Never decided by a label | As an outside client. It also names its sender thread and a launch's `delegatedFrom`, and does not require Linked environments to be on |
 
 - Agent tokens: 32 random bytes, hex, stored as SHA-256 per provider session; valid while used
@@ -70,7 +70,7 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
   the desktop, the CLI or the Orbit Gateway, and refuses one an ordinary pairing code granted.
   Orbit's Swamp driver authenticates with an `Orbit Swamp`
   session from `t3 auth session issue`. A session that may already drive threads over `/ws`
-  gains nothing new on `/mcp`. `T3-Sender-Thread` is read, not stored (no `linkedSender`).
+  gains nothing new on `/mcp`. `Conn-Sender-Thread` is read, not stored (no `linkedSender`).
 - Write tools check the caller as `McpToolAccess.ts` does (`tools/mod.rs`, `writing_caller` and
   `writes_threads`). A read-only client is refused. A thread caller must still be live: its
   thread exists, is not archived, is on the credential's provider instance, and has an active
@@ -151,7 +151,7 @@ Where they differ, because the engine does not do it yet:
   `isolation: worktree` (T3 `OrchestratorMcpService.delegate`): the tool resolves the parent
   checkout's `HEAD` (refused with T3's texts when there is none, or when the project root lacks
   that commit), and sends `workspaceStrategy {type: worktree, baseRef: <sha>}`. The engine
-  makes the child's worktree on a temporary `t3/<8 hex>` branch before the command commits,
+  makes the child's worktree on a temporary `conn/<8 hex>` branch before the command commits,
   binds the child thread to it, and removes it again when the command is refused or was
   already accepted. Then the project's `runOnWorktreeCreate` script starts in the child's
   terminal, as the worktree handoff starts it. Not as T3: the script does not hold the child
@@ -266,8 +266,8 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
 - A tool listed in `src/linked-targets.txt` (generated: its `environmentId` is
   `OrchestratorMcpEnvironmentTarget`) runs in the environment `environmentId` names. Its
   access rule checks the caller here (reads nothing; writes a live writing caller; environment
-  writes full access), then the call goes with the caller's limits (`T3-Mode-Limit`), its
-  thread (`T3-Sender-Thread`), a retry key scoped to the caller (`fwd:<sha256>`) and a wait
+  writes full access), then the call goes with the caller's limits (`Conn-Mode-Limit`), its
+  thread (`Conn-Sender-Thread`), a retry key scoped to the caller (`fwd:<sha256>`) and a wait
   cut to 45 s. A mode above the link's access is refused here; attachments cannot go.
 - The peer's refusal keeps its own code; transport failures read "The linked environment
   stopped answering."
@@ -353,7 +353,7 @@ From Orbit `origin/main` at `77f6bf5c22` (read by ref; the local checkout is old
   `/ws?orchestrationProtocol=2` with a bearer header, `subscribeAuthAccess`, first snapshot only.
   Planned (doc): `/api/auth/websocket-ticket`, `orchestration.getThreadProjection`,
   `orchestration.forceStopThread`.
-- **HTTP** — `GET /.well-known/t3/environment` (readiness, 30 × 1 s, `instance-container-phase.yml:866`;
+- **HTTP** — `GET /.well-known/conn/environment` (readiness, 30 × 1 s, `instance-container-phase.yml:866`;
   `HttpT3ServerClient.php:56`); `GET /api/auth/session` (`:72`, `instance-container-phase.yml:922`);
   `POST /api/auth/clients/revoke` and `/api/auth/pairing-links/revoke` (`workflow-operation-conn-pairing-revoke.yaml:148,197`).
 - **CLI** — `t3 auth session issue --label "Orbit Gateway"|"Orbit Swamp"

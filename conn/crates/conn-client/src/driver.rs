@@ -697,7 +697,7 @@ pub const AUTH_REJECTED_MESSAGE: &str = "The server rejected this device's sign-
 pub(crate) const IDENTITY_CHANGED_MESSAGE: &str =
     "Another environment answers at this server's address.";
 
-/// Environment metadata discovered from `/.well-known/t3/environment`.
+/// Environment metadata discovered from `/.well-known/conn/environment`.
 #[derive(Debug, Clone)]
 pub(crate) struct EnvironmentDiscovery {
     pub(crate) environment_id: String,
@@ -705,10 +705,10 @@ pub(crate) struct EnvironmentDiscovery {
     pub(crate) quic: Option<conn_proto::QuicEndpointInfo>,
 }
 
-/// Reads the server's environment descriptor (`/.well-known/t3/environment`), without credentials.
+/// Reads the server's environment descriptor (`/.well-known/conn/environment`), without credentials.
 /// `None` when the server can't be reached or doesn't say.
 pub(crate) async fn fetch_environment_discovery(base: &url::Url) -> Option<EnvironmentDiscovery> {
-    let url = base.join(".well-known/t3/environment").ok()?;
+    let url = base.join(".well-known/conn/environment").ok()?;
     // No redirects: the answer must come from this host, not one it points to.
     static HTTP: std::sync::LazyLock<Result<reqwest::Client, reqwest::Error>> =
         std::sync::LazyLock::new(|| {

@@ -25,7 +25,7 @@ use super::{app_state, no_store};
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
-const BOOTSTRAP_TOKEN_TYPE: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
+const BOOTSTRAP_TOKEN_TYPE: &str = "urn:conn:params:oauth:token-type:environment-bootstrap";
 
 pub async fn session_state(headers: HeaderMap) -> Response {
     let state = match app_state().await {

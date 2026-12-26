@@ -504,9 +504,14 @@ fn read_process(
     })
 }
 
-/// Whether the server at `at` names this service's environment.
+/// Whether the server at `at` accepts a session issued on this service's state and names its environment. The release
+/// that runs and the one that replaces it both answer this. Ask only a process that holds the port, since the session
+/// goes to whoever does.
 fn serves(at: SocketAddrV4, service: &Station) -> bool {
-    conn_guest::environment(at).is_ok_and(|env| env.id == service.station.environment_id)
+    conn_guest::with_provider_session(at, &|args| service.station.cli(args), |token| {
+        conn_guest::session_environment(at, token)
+    })
+    .is_ok_and(|id| id == service.station.environment_id)
 }
 
 pub(super) struct PreparedRefresh {
@@ -1003,7 +1008,7 @@ impl Host<'_> {
         }
         let at = self.endpoint(process)?;
         let cli = |args: &[&str]| station.cli(args);
-        if !serves(at, service) {
+        if !self.listens(process) || !serves(at, service) {
             return Err(UNAVAILABLE);
         }
         let serving_pid = if self.correct(process) {

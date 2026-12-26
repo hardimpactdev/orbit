@@ -220,3 +220,64 @@ async fn a_file_change_with_two_cold_fields_reads_back_both() {
     assert_eq!(read["diffStr"], json!(diff), "diffStr read back in full");
     assert_eq!(read["changes"], json!(changes), "changes read back in full");
 }
+
+/// An app result over the card limit, moved to a cold pack before Conn's names: after the upgrade
+/// `getTurnItem` answers the whole result under the key its card reads.
+#[tokio::test]
+async fn an_app_result_in_a_cold_pack_from_before_the_rename_hydrates_under_the_current_key() {
+    let db = TempDb::new("cold-output-former-app");
+    let turns = db.0.join("turns-v3.sqlite");
+    let store = crate::TurnStore::open(&turns).unwrap();
+    let (engine, stream, tx, _) = session(&db, Some(store)).await;
+    drop((stream, tx, engine));
+
+    let app = json!({"attachmentId": "a1", "server": "weather", "tool": "show", "resourceUri": "ui://weather"});
+    let result = json!({"structuredContent": {"rows": "r".repeat(300 * 1024)}});
+    let whole = json!({"connMcpApp": app, "result": result});
+    let mut item = json!({"id": ITEM, "threadId": "t1", "type": "dynamic_tool", "status": "completed",
+        "toolName": "weather.show", "input": {}, "output": whole});
+    let mut cold = crate::tool_tiering::tier_turn_item_payload(&mut item);
+    assert_eq!(cold.len(), 1, "over the card limit");
+    let former = |text: &str| text.replace("connMcpApp", "t3McpApp");
+    cold[0].raw_json_bytes =
+        former(std::str::from_utf8(&cold[0].raw_json_bytes).unwrap()).into_bytes();
+    let day = crate::ColdPackStore::utc_day_from_ms(1_780_000_000_000);
+    {
+        let store = crate::TurnStore::open(&turns).unwrap();
+        store
+            .store_cold_fields("t1", ITEM, &day, 1_780_000_000_000, &cold)
+            .unwrap();
+    }
+    rusqlite::Connection::open(&turns)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 0")
+        .unwrap();
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute(
+        "INSERT INTO entities (thread_id, kind, id, first_seq, seq, ordinal, body)
+         VALUES ('t1', 'turnItems', ?1, 900, 900, 900, ?2)",
+        [ITEM, &former(&item.to_string())],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA user_version = 6").unwrap();
+    drop(conn);
+
+    let (engine, _) = open(&db);
+    let store = crate::TurnStore::open(&turns).unwrap();
+    engine.attach_turn_hub(Arc::new(crate::ThreadActorHub::new(Arc::new(store))));
+    let read = read_item(&engine).await;
+    assert_eq!(read["output"], whole);
+    let (kept, version): (String, i64) = rusqlite::Connection::open(&turns)
+        .unwrap()
+        .query_row(
+            "SELECT pack_day, (SELECT user_version FROM pragma_user_version) FROM cold_output_refs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (kept, version),
+        (day, 2),
+        "the output keeps its retention day"
+    );
+}

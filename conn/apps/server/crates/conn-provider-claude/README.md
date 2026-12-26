@@ -72,7 +72,7 @@ The SDK turns the query options into CLI arguments, environment and `initialize`
   preset with T3's append text (runtime info, pull request linking, and with `conn` the
   orchestration and background-wait text); `extraArgs {"thinking-display": "summarized"}`;
   `additionalDirectories` (cwd, attachments); `cwd`.
-- **Environment:** the host environment, `CLAUDE_CODE_ENTRYPOINT=t3-code` (or the user's or
+- **Environment:** the host environment, `CLAUDE_CODE_ENTRYPOINT=conn` (or the user's or
   managed settings' `env.CLAUDE_CODE_ENTRYPOINT`), the parent Claude session's variables and
   `ELECTRON_RUN_AS_NODE` removed, the instance's own env, `CLAUDE_CONFIG_DIR` for `homePath`,
   `MCP_CONNECTION_NONBLOCKING=0` on resume, `CONN_THREAD_ID`. The SDK adds its own.

@@ -99,7 +99,7 @@ uuid = { version = "1.29", default-features = false, features = ["std"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"] }
 # Optional QUIC transport over WireGuard (M2.2): pure-Rust quinn + rcgen self-signed certs
-# pinned via SHA-256 in /.well-known/t3/environment, reusing rustls + ring already in the graph.
+# pinned via SHA-256 in /.well-known/conn/environment, reusing rustls + ring already in the graph.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 # Text generator answers that the endpoint compresses: the T3 server's fetch asks for gzip and

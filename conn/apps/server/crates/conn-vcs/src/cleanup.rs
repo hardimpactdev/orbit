@@ -541,7 +541,7 @@ async fn submodule_inspection(cwd: &Path, keep: KeepWhen) -> VcsResult<Submodule
                     "--max-count=1".into(),
                     "HEAD".into(),
                     // Checkpoint refs hold workspace snapshots, not commits a user could lose.
-                    "--exclude=refs/t3/*".into(),
+                    "--exclude=refs/conn/*".into(),
                     "--all".into(),
                     "--reflog".into(),
                     "--not".into(),
@@ -919,7 +919,7 @@ pub async fn head_log_holds_lost_commits(cwd: &Path, repository: &Path) -> VcsRe
             "--stdin",
             "--not",
             "--single-worktree",
-            "--exclude=refs/t3/*",
+            "--exclude=refs/conn/*",
             "--all",
             "--reflog",
         ],

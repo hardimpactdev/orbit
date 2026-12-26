@@ -36,7 +36,7 @@ first few milliseconds) still does.
 
 ## What clients see
 
-- `GET /.well-known/t3/environment` answers the new descriptor.
+- `GET /.well-known/conn/environment` answers the new descriptor.
 - Every open `subscribeServerConfig` stream gets a new `snapshot` event with the whole
   config. The contract has no event for the environment alone; Conn clients replace their
   config with each snapshot (`applyServerConfigProjection`), as after a reconnect.

@@ -3304,7 +3304,7 @@ fn user_message_keeps_review_comments_from_context_records() {
             "type": "user_message",
             "messageId": "msg-review",
             "inputIntent": "turn_start",
-            "text": "[app.rs L12](t3-context://v1/review-comment/review_1)",
+            "text": "[app.rs L12](conn-context://v1/review-comment/review_1)",
             "attachments": [],
             "context": { "version": 1, "records": [
                 { "version": 1, "contextId": "review_1", "kind": "review-comment",
@@ -3907,17 +3907,22 @@ fn document_tools_keep_their_attachment_and_source_identity() {
         ),
         (
             "sample.preview",
-            json!({"content":[{"text":json!({"t3McpApp":app}).to_string()}]}),
+            json!({"content":[{"text":json!({"connMcpApp":app}).to_string()}]}),
             "completed",
             Some(true),
         ),
         (
             "sample.preview",
-            json!({"t3McpApp":app}),
+            json!({"connMcpApp":app}),
             "failed",
             Some(true),
         ),
-        ("other.preview", json!({"t3McpApp":app}), "completed", None),
+        (
+            "other.preview",
+            json!({"connMcpApp":app}),
+            "completed",
+            None,
+        ),
         ("html_render", json!({"htmlRender":html}), "running", None),
         (
             "html_preview",
@@ -3969,7 +3974,7 @@ fn inherited_document_uses_the_source_item_for_app_requests_after_reopening_and_
         1,
         json!({
             "type":"dynamic_tool", "id":"visible-id", "toolName":"qa.preview", "status":"completed",
-            "input":{}, "output":{"t3McpApp":{"attachmentId":"document","resourceUri":"ui://qa/card","server":"qa","tool":"preview"}}
+            "input":{}, "output":{"connMcpApp":{"attachmentId":"document","resourceUri":"ui://qa/card","server":"qa","tool":"preview"}}
         }),
     );
     let item = serde_json::to_value(event).expect("turn item event")["event"]["payload"].clone();

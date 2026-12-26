@@ -39,7 +39,7 @@ pub(super) const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 // -- References ---------------------------------------------------------------------------------
 
-/// What `t3McpApp` output metadata says about an app (`readMcpAppReference`).
+/// What `connMcpApp` output metadata says about an app (`readMcpAppReference`).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct McpAppReference {
     pub(super) attachment_id: String,

@@ -122,10 +122,10 @@ function environment(name) {
         sleepingServerAttempts++;
         return new Response(null, { status: 503 });
       }
-      if (sleepingTest && name === "witness" && fleetState === "removed" && path === "/.well-known/t3/environment") {
+      if (sleepingTest && name === "witness" && fleetState === "removed" && path === "/.well-known/conn/environment") {
         return new Response(null, { status: 503 });
       }
-      if (sessionTest && name === "linked" && path !== "/.well-known/t3/environment") {
+      if (sessionTest && name === "linked" && path !== "/.well-known/conn/environment") {
         // The held bearer is the only credential this server accepts, so a connection proves the
         // shared client used the Gateway's held session and nothing else. The descriptor is public.
         if (req.headers.get("authorization") !== "Bearer " + heldToken("linked")) {
@@ -138,7 +138,7 @@ function environment(name) {
       if (path.endsWith("/outline")) return Response.json({ snapshotSequence: seq, markers: [] });
       if (path === "/api/auth/session") return Response.json({ authenticated: true });
       if (path === "/oauth/token") return Response.json({ access_token: "fixture" });
-      if (path === "/.well-known/t3/environment") return Response.json({ environmentId: name });
+      if (path === "/.well-known/conn/environment") return Response.json({ environmentId: name });
       return new Response(null, { status: 404 });
     },
     websocket: {

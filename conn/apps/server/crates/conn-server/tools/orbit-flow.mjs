@@ -147,10 +147,10 @@ const exited = new Promise((resolve) =>
 ok(`pid ${server.pid}`);
 
 try {
-  step("readiness: GET /.well-known/t3/environment once a second, up to 30 s");
+  step("readiness: GET /.well-known/conn/environment once a second, up to 30 s");
   let descriptor = null;
   for (let i = 0; i < 30 && descriptor === null && !stopped; i++) {
-    descriptor = await fetch(`${origin}/.well-known/t3/environment`, {
+    descriptor = await fetch(`${origin}/.well-known/conn/environment`, {
       signal: AbortSignal.timeout(2000),
     })
       .then((r) => (r.ok ? r.json() : null))

@@ -16,7 +16,6 @@ use base64::Engine as _;
 
 use orbit_proto::conn::ReceiptFile;
 use orbit_proto::station::InstanceStation;
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -43,13 +42,15 @@ pub fn session_deadline() -> Instant {
 /// The server's port inside the guest.
 pub const PORT: u16 = 3773;
 /// The server's environment document, which names its environment id.
-pub const ENVIRONMENT_PATH: &str = "/.well-known/t3/environment";
+pub const ENVIRONMENT_PATH: &str = "/.well-known/conn/environment";
 /// The default answer limit. Full orchestration snapshots include thread history.
 pub const MAX_ANSWER: u64 = 1024 * 1024;
 /// The limit of one answer about the server's threads.
 const MAX_ACTIVITY_ANSWER: u64 = 32 * MAX_ANSWER;
 /// An answer is larger than its limit.
 const TOO_LARGE: &str = "conn.answer_too_large";
+/// A stream of a thread the server does not know.
+const UNKNOWN_THREAD: &str = "conn.ws_unknown_thread";
 
 /// What the server's environment document names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +71,44 @@ pub fn environment(at: SocketAddrV4) -> Result<Environment, String> {
     let (status, body) =
         http(at, "GET", ENVIRONMENT_PATH, None, None).map_err(|e| format!("conn.unready: {e}"))?;
     parse_environment(status, &body)
+}
+
+/// Whether a Conn Server answers at `at`. Every release serves `/health`, so this also holds for one that runs until it
+/// is replaced and does not serve [`ENVIRONMENT_PATH`] yet.
+///
+/// # Errors
+/// `conn.unready` when it does not answer or is no Conn Server.
+pub fn answers(at: SocketAddrV4) -> Result<(), String> {
+    let (status, body) =
+        http(at, "GET", "/health", None, None).map_err(|e| format!("conn.unready: {e}"))?;
+    let conn_server = status == 200
+        && serde_json::from_str::<Value>(&body)
+            .is_ok_and(|v| v["status"] == "ok" && v["server"] == "conn-server");
+    conn_server
+        .then_some(())
+        .ok_or_else(|| format!("conn.unready: the server answered {status}"))
+}
+
+/// The environment id the server at `at` gives a session of its own (`server.getConfig`). Unlike [`environment`], it
+/// identifies the running server before and after a release that moves the public document. A server the session was not
+/// issued on refuses it.
+///
+/// # Errors
+/// `conn.unready` when it cannot be reached, refuses the session, or names no environment.
+pub fn session_environment(at: SocketAddrV4, bearer: &str) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let config = WsClient::connect(at, bearer, MAX_ACTIVITY_ANSWER, Some(deadline))
+        .and_then(|mut ws| {
+            let config = ws.rpc("1", "server.getConfig", json!({}))?;
+            ws.close();
+            Ok(config)
+        })
+        .map_err(|e| format!("conn.unready: {e}"))?;
+    config["environment"]["environmentId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "conn.unready: the server names no environment".into())
 }
 
 /// The environment an answer of [`ENVIRONMENT_PATH`] names.
@@ -377,7 +416,7 @@ pub enum TurnActivity {
 }
 
 /// Probes a running Conn Server at `at` over `GET /api/orchestration/shell` (with
-/// `X-T3-Orchestration-Protocol: 2` and a short-lived `orchestration:read` bearer token) to
+/// `X-Conn-Orchestration-Protocol: 2` and a short-lived `orchestration:read` bearer token) to
 /// determine whether any turn is active. Callers MUST treat any `Err` as fail-closed (defer
 /// restart).
 ///
@@ -390,7 +429,7 @@ pub fn active_turns(at: SocketAddrV4, bearer: &str) -> Result<TurnActivity, Stri
         "GET",
         ORCHESTRATION_SHELL_PATH,
         Some(bearer),
-        &[("X-T3-Orchestration-Protocol", "2")],
+        &[("X-Conn-Orchestration-Protocol", "2")],
         None,
     )
     .map_err(|e| format!("conn.turn_probe: {e}"))?;
@@ -585,12 +624,15 @@ pub enum AdoptionCheck {
 /// for the user before and after the restart. The list does not show it, so finding it would mean
 /// reading the whole history. In a thread that is read, a held run counts like any unfinished one.
 ///
+/// Every read is a call over the WebSocket. Its names are the same in the release that runs and in the one that
+/// replaces it, while the HTTP snapshots ask for a header each release names its own way.
+///
 /// # Errors
 /// A fixed code, never a value that was read:
 /// - `conn.activity_timeout`: the check did not finish in its 30 s.
 /// - `conn.activity_no_answer`: the server could not be reached or broke off an answer.
 /// - `conn.activity_refused`: the server refused a request.
-/// - `conn.answer_too_large`: an answer is over the limit, for a thread also its bounded one.
+/// - `conn.answer_too_large`: an answer is over the limit.
 /// - `conn.activity_unavailable` or `conn.turn_probe: …`: an answer this check does not understand.
 pub fn idle_for_adoption(
     at: SocketAddrV4,
@@ -663,55 +705,33 @@ pub fn idle_for_adoption(
         }
         .to_owned()
     };
-    // `None` when the server does not know the thread.
-    let read = |path: &str| -> Result<Option<String>, String> {
-        let (status, body) = http_until(
-            at,
-            "GET",
-            path,
-            Some(bearer),
-            &[("X-T3-Orchestration-Protocol", "2")],
-            None,
-            Some(deadline),
-        )
-        .map_err(failed)?;
-        match status {
-            200 => Ok(Some(body)),
-            404 => Ok(None),
-            _ => Err("conn.activity_refused".into()),
-        }
+    let first = |tag: &str, payload: Value| -> Result<Value, String> {
+        let mut ws = WsClient::connect(at, bearer, MAX_ACTIVITY_ANSWER, Some(deadline))?;
+        let item = ws.first("1", tag, payload)?;
+        ws.close();
+        Ok(item)
     };
     // The thread's newest window. It leaves out old history, but holds every provider session,
-    // every unfinished run and every unfinished subagent. The server has no HTTP route for it.
-    let read_window = |id: &str| -> Result<Snapshot, String> {
-        let first = || {
-            let mut ws = WsClient::connect(at, bearer, MAX_ACTIVITY_ANSWER, Some(deadline))?;
-            let window = ws.first(
-                "1",
-                "orchestration.subscribeThread",
-                json!({"threadId": id, "acceptBoundedSnapshot": true}),
-            )?;
-            ws.close();
-            Ok(window)
-        };
-        serde_json::from_value(first().map_err(failed)?)
-            .map_err(|_| "conn.activity_unavailable".into())
-    };
+    // every unfinished run and every unfinished subagent. `None` when the server does not know
+    // the thread.
     let read_thread = |id: &str| -> Result<Option<Snapshot>, String> {
-        // Encode every reserved byte, so an ID is always one part of this path.
-        let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
-        match read(&format!("/api/orchestration/threads/{part}")) {
-            Ok(None) => Ok(None),
-            Ok(Some(body)) => serde_json::from_str(&body)
+        match first(
+            "orchestration.subscribeThread",
+            json!({"threadId": id, "acceptBoundedSnapshot": true}),
+        ) {
+            Ok(window) => serde_json::from_value(window)
                 .map(Some)
                 .map_err(|_| "conn.activity_unavailable".into()),
-            Err(error) if error == TOO_LARGE => read_window(id).map(Some),
-            Err(error) => Err(error),
+            Err(error) if error == UNKNOWN_THREAD => Ok(None),
+            Err(error) => Err(failed(error)),
         }
     };
     let shell = || -> Result<Value, String> {
-        let body = read("/api/orchestration/shell")?.ok_or("conn.activity_unavailable")?;
-        serde_json::from_str(&body).map_err(|_| "conn.activity_unavailable".into())
+        let mut item = first("orchestration.subscribeShell", json!({})).map_err(failed)?;
+        if item["kind"] != "snapshot" || !item["snapshot"].is_object() {
+            return Err("conn.activity_unavailable".into());
+        }
+        Ok(item["snapshot"].take())
     };
     let any_active = |doc: &Value| -> Result<bool, String> {
         for key in ["threads", "archivedThreads"] {
@@ -1085,10 +1105,20 @@ impl WsClient {
     /// The first item of a stream.
     fn first(&mut self, id: &str, tag: &str, payload: Value) -> Result<Value, String> {
         self.request(id, tag, payload)?;
-        self.reply(id)?
-            .pointer_mut("/values/0")
-            .map(Value::take)
-            .ok_or_else(|| format!("conn.ws_rpc_failed: {tag}"))
+        let mut reply = self.reply(id)?;
+        if let Some(item) = reply.pointer_mut("/values/0") {
+            return Ok(item.take());
+        }
+        let error = &reply["exit"]["cause"][0]["error"];
+        let unknown = error["_tag"] == "OrchestrationV2GetThreadProjectionError"
+            && error["message"]
+                .as_str()
+                .is_some_and(|text| text.ends_with(" does not exist."));
+        Err(if unknown {
+            UNKNOWN_THREAD.into()
+        } else {
+            format!("conn.ws_rpc_failed: {tag}")
+        })
     }
 
     fn request(&mut self, id: &str, tag: &str, payload: Value) -> Result<(), String> {
@@ -1887,7 +1917,9 @@ mod tests {
             assert_eq!(environment(at).unwrap().id, ID);
             let active = ["claudeAgent", "codex", "antigravity", "grok"]
                 .map(|driver| (driver, "1.2.3".to_owned()));
+            assert_eq!(answers(at), Ok(()));
             let refreshed = with_provider_session(at, &cli, |token| {
+                assert_eq!(session_environment(at, token).unwrap(), ID);
                 assert!(matches!(
                     idle_for_adoption(at, token, chrono::Utc::now()),
                     Ok(AdoptionCheck::Idle)
@@ -2081,7 +2113,7 @@ mod tests {
         });
         assert_eq!(environment(at).unwrap().id, "env-1");
         let request = served.join().unwrap();
-        assert!(request.starts_with("GET /.well-known/t3/environment HTTP/1.0\r\n"));
+        assert!(request.starts_with("GET /.well-known/conn/environment HTTP/1.0\r\n"));
         assert!(!request.contains("Authorization"));
     }
 
@@ -2204,9 +2236,12 @@ mod tests {
         let mut frame = vec![0x81];
         if bytes.len() < 126 {
             frame.push(bytes.len() as u8);
-        } else {
+        } else if let Ok(len) = u16::try_from(bytes.len()) {
             frame.push(126);
-            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&len.to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         }
         frame.extend_from_slice(bytes);
         stream.write_all(&frame).unwrap();
@@ -2327,7 +2362,7 @@ mod tests {
     }
 
     /// Runs the adoption check against a server with one idle thread. Answers the result and
-    /// the requested paths.
+    /// what was read.
     fn adoption(id: &str, projection: Value) -> (Result<AdoptionCheck, String>, Vec<String>) {
         adoption_of(
             json!([{"id": id, "status": "idle"}]),
@@ -2336,9 +2371,9 @@ mod tests {
     }
 
     /// Runs the adoption check against a server that lists the threads `listed` at sequence 7
-    /// and answers each of `threads` (ID, sequence, projection) by its ID, any other with 404.
-    /// It started on 2 December 2026. The full answer for a projection marked `large` is over the
-    /// limit, so only its window over the WebSocket can be read.
+    /// and knows each of `threads` (ID, sequence, projection) by its ID. It started on
+    /// 2 December 2026. It answers as every release does: no request may carry a header or path
+    /// that one release names otherwise than the next.
     fn adoption_of(
         listed: Value,
         threads: Vec<(&str, u64, Value)>,
@@ -2347,25 +2382,18 @@ mod tests {
         let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
             unreachable!()
         };
-        let shell = json!({"snapshotSequence":7,"threads":listed,"archivedThreads":[]});
-        let mut windows = BTreeMap::new();
-        let mut answers: BTreeMap<String, String> = threads
+        let shell = json!({"kind":"snapshot","snapshot":
+            {"snapshotSequence":7,"threads":listed,"archivedThreads":[]}});
+        let windows: BTreeMap<String, Value> = threads
             .into_iter()
             .map(|(id, sequence, projection)| {
-                let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
-                let large = projection["large"] == true;
-                let mut body =
-                    json!({"snapshotSequence":sequence,"projection":projection}).to_string();
-                windows.insert(id.to_owned(), body.clone());
-                if large {
-                    body.push_str(&" ".repeat(MAX_ACTIVITY_ANSWER as usize));
-                }
-                (format!("/api/orchestration/threads/{part}"), body)
+                let window = json!({"kind":"snapshot","snapshotSequence":sequence,
+                    "projection":projection});
+                (id.to_owned(), window)
             })
             .collect();
-        answers.insert("/api/orchestration/shell".to_owned(), shell.to_string());
-        let paths = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&paths);
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&reads);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut reader = BufReader::new(stream.unwrap());
@@ -2373,35 +2401,34 @@ mod tests {
                 while !request.ends_with("\r\n\r\n") {
                     assert_ne!(reader.read_line(&mut request).unwrap(), 0);
                 }
-                let path = request.split(' ').nth(1).unwrap().to_owned();
-                if path.starts_with("/ws?") {
-                    assert!(request.contains("Authorization: Bearer synthetic-token\r\n"));
-                    let upgrade = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
-                    reader.get_mut().write_all(upgrade).unwrap();
-                    let call: Value = serde_json::from_str(&read_ws_text(&mut reader)).unwrap();
+                assert!(request.starts_with("GET /ws?orchestrationProtocol=2 "));
+                assert!(!request.contains("Orchestration-Protocol"));
+                assert!(request.contains("Authorization: Bearer synthetic-token\r\n"));
+                let upgrade = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
+                reader.get_mut().write_all(upgrade).unwrap();
+                let call: Value = serde_json::from_str(&read_ws_text(&mut reader)).unwrap();
+                let (read, item) = if call["tag"] == "orchestration.subscribeShell" {
+                    ("shell".to_owned(), Some(&shell))
+                } else {
                     assert_eq!(call["tag"], "orchestration.subscribeThread");
                     assert_eq!(call["payload"]["acceptBoundedSnapshot"], true);
                     let id = call["payload"]["threadId"].as_str().unwrap();
-                    let window: Value = serde_json::from_str(&windows[id]).unwrap();
-                    let chunk = json!({"_tag": "Chunk", "requestId": "1", "values": [window]});
-                    seen.lock().unwrap().push(format!("window {id}"));
-                    send_ws_text(reader.get_mut(), &chunk.to_string());
-                    continue;
-                }
-                let answer = match answers.get(&path) {
-                    Some(body) => format!("HTTP/1.1 200 OK\r\n\r\n{body}"),
-                    None => "HTTP/1.1 404 Not Found\r\n\r\n".to_owned(),
+                    (format!("thread {id}"), windows.get(id))
                 };
-                seen.lock().unwrap().push(path);
-                // The check hangs up on an answer over the limit.
-                let sent = reader.get_mut().write_all(answer.as_bytes());
-                assert!(sent.is_ok() || answer.len() as u64 > MAX_ACTIVITY_ANSWER);
+                seen.lock().unwrap().push(read);
+                let answer = match item {
+                    Some(item) => json!({"_tag":"Chunk","requestId":"1","values":[item]}),
+                    None => json!({"_tag":"Exit","requestId":"1","exit":{"_tag":"Failure","cause":[
+                        {"_tag":"Fail","error":{"_tag":"OrchestrationV2GetThreadProjectionError",
+                         "threadId":"x","message":"Thread x does not exist."}}]}}),
+                };
+                send_ws_text(reader.get_mut(), &answer.to_string());
             }
         });
         let started = "2026-12-02T00:00:00Z".parse().unwrap();
         let result = idle_for_adoption(at, "synthetic-token", started);
-        let paths = paths.lock().unwrap().clone();
-        (result, paths)
+        let reads = reads.lock().unwrap().clone();
+        (result, reads)
     }
 
     /// A thread whose active provider thread names the session `current`.
@@ -2423,21 +2450,11 @@ mod tests {
     }
 
     #[test]
-    fn adoption_reads_every_thread_id_as_one_part_of_the_thread_path() {
-        for (id, part) in [
-            ("mcp:launch:0a1b", "mcp%3Alaunch%3A0a1b"),
-            ("..", "%2E%2E"),
-            ("../shell", "%2E%2E%2Fshell"),
-            ("a/transcript", "a%2Ftranscript"),
-            ("a?b=c#d", "a%3Fb%3Dc%23d"),
-            ("a%2Fb", "a%252Fb"),
-            ("a b\r\nX: y", "a%20b%0D%0AX%3A%20y"),
-        ] {
-            let (idle, paths) = adoption(id, projection(id, &[], &["completed"]));
+    fn adoption_reads_every_listed_thread_and_looks_at_the_list_again() {
+        for id in ["mcp:launch:0a1b", "../shell", "a?b=c#d", "a b\r\nX: y"] {
+            let (idle, reads) = adoption(id, projection(id, &[], &["completed"]));
             assert_eq!(idle, Ok(AdoptionCheck::Idle), "{id}");
-            let thread = format!("/api/orchestration/threads/{part}");
-            let shell = "/api/orchestration/shell";
-            assert_eq!(paths, [shell, &thread, shell]);
+            assert_eq!(reads, ["shell", &format!("thread {id}"), "shell"]);
         }
         // The answer must be the thread that was asked for.
         assert_eq!(
@@ -2445,6 +2462,12 @@ mod tests {
             Ok(AdoptionCheck::Inconclusive)
         );
         assert!(adoption("", projection("", &[], &[])).0.is_err());
+        // A listed thread that the server then does not know proves nothing.
+        let listed = json!([{"id": "one", "status": "idle"}]);
+        assert_eq!(
+            adoption_of(listed, vec![]).0,
+            Err("conn.activity_unavailable".into())
+        );
     }
 
     #[test]
@@ -2670,15 +2693,52 @@ mod tests {
             .collect()
     }
 
+    /// Asks a real server what a restart onto another release asks: who it is, and whether it is idle. Run it against
+    /// the release that is replaced, idle and with a turn under way, and against its replacement.
+    #[test]
+    #[ignore = "needs ORBIT_TEST_CONN_SERVER='<address> <binary> <base dir> <start time> <idle|active>' of a running Conn Server"]
+    fn adoption_identifies_and_judges_a_running_release() {
+        let given = std::env::var("ORBIT_TEST_CONN_SERVER").unwrap();
+        let [at, binary, base, started, expected] = given.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("expected an address, a binary, a base dir, a start time and a state")
+        };
+        let at: SocketAddrV4 = at.parse().unwrap();
+        let cli = |args: &[&str]| {
+            let done = std::process::Command::new(binary)
+                .args(args)
+                .args(["--base-dir", base])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !done.status.success() {
+                return Err("the CLI failed".into());
+            }
+            Ok(Zeroizing::new(String::from_utf8(done.stdout).unwrap()))
+        };
+        assert_eq!(answers(at), Ok(()));
+        let started = started.parse().unwrap();
+        let (id, found) = with_provider_session(at, &cli, |token| {
+            Ok((
+                session_environment(at, token)?,
+                idle_for_adoption(at, token, started)?,
+            ))
+        })
+        .unwrap();
+        let named = std::fs::read_to_string(format!("{base}/userdata/environment-id")).unwrap();
+        assert_eq!(id, named.trim());
+        let expected = match expected {
+            "idle" => AdoptionCheck::Idle,
+            "active" => AdoptionCheck::Active,
+            other => panic!("unknown state {other}"),
+        };
+        assert_eq!(found, expected);
+    }
+
     #[test]
     fn adoption_reads_no_thread_that_is_unchanged_since_the_server_started() {
-        let mut large = projection("old-7", &[("current", "ready", 1)], &["completed"]);
-        large["large"] = json!(true);
-        // The server answers 404 for the other threads, which would fail the check.
-        let (result, paths) = adoption_of(json!(history(7_000)), vec![("old-7", 7, large)]);
+        // The server knows none of them, which would fail the check.
+        let (result, reads) = adoption_of(json!(history(7_000)), vec![]);
         assert_eq!(result, Ok(AdoptionCheck::Idle));
-        let shell = "/api/orchestration/shell";
-        assert_eq!(paths, [shell, shell]);
+        assert_eq!(reads, ["shell", "shell"]);
     }
 
     /// The decided rule of task 1213: a queue that Stop held blocks the restart only in a thread
@@ -2698,7 +2758,7 @@ mod tests {
             assert_eq!(result, Ok(found), "{updated}");
             // The list and the second look at it, or the list and that one thread.
             assert_eq!(paths.len(), 2, "{paths:?}");
-            let read = paths[1] == "/api/orchestration/threads/old%2D0";
+            let read = paths[1] == "thread old-0";
             assert_eq!(read, found == AdoptionCheck::Active, "{paths:?}");
         }
     }
@@ -2729,13 +2789,13 @@ mod tests {
                 let one = projection("one", &[("current", status, 2)], &["completed"]);
                 let (result, paths) = adoption_of(json!(listed), vec![("one", 7, one)]);
                 assert_eq!(result, Ok(found), "{name} {status}");
-                assert_eq!(paths[1], "/api/orchestration/threads/one", "{name}");
+                assert_eq!(paths[1], "thread one", "{name}");
             }
         }
     }
 
     #[test]
-    fn adoption_reads_the_window_of_a_thread_over_the_answer_limit() {
+    fn adoption_reads_the_newest_window_of_a_changed_thread() {
         let listed = json!([{"id": "one", "status": "completed",
             "updatedAt": "2026-12-03T00:00:00.000Z"}]);
         for (session, run, sequence, found) in [
@@ -2744,11 +2804,10 @@ mod tests {
             ("stopped", "queued", 7, AdoptionCheck::Active),
             ("stopped", "completed", 8, AdoptionCheck::Inconclusive),
         ] {
-            let mut large = projection("one", &[("current", session, 2)], &[run]);
-            large["large"] = json!(true);
-            let (result, paths) = adoption_of(listed.clone(), vec![("one", sequence, large)]);
+            let window = projection("one", &[("current", session, 2)], &[run]);
+            let (result, reads) = adoption_of(listed.clone(), vec![("one", sequence, window)]);
             assert_eq!(result, Ok(found), "{session} {run} {sequence}");
-            assert_eq!(paths[2], "window one");
+            assert_eq!(reads[1], "thread one");
         }
     }
 
@@ -2939,7 +2998,7 @@ mod tests {
             "{request}"
         );
         assert!(request.contains("Authorization: Bearer secret-probe-tok\r\n"));
-        assert!(request.contains("X-T3-Orchestration-Protocol: 2\r\n"));
+        assert!(request.contains("X-Conn-Orchestration-Protocol: 2\r\n"));
 
         let (at, _) = serve_once("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n");
         let err = active_turns(at, "secret-probe-tok").unwrap_err();

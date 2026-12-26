@@ -330,7 +330,7 @@ async fn checkout_head(
     let fetcher = Fetcher { workspace, remote };
     let mut checkout = Checkout {
         workspace: workspace.to_owned(),
-        base_ref: format!("refs/t3/review-guide/{run_id}/base"),
+        base_ref: format!("refs/conn/review-guide/{run_id}/base"),
         directory: None,
         path: PathBuf::new(),
         added: false,

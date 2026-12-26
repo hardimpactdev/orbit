@@ -33,7 +33,10 @@ use serde_json::Value;
 use crate::{
     cold_pack::{ColdPackLoc, ColdPackStore, ColdReadOutcome},
     lock,
-    tool_tiering::{ColdFieldPayload, hydrate_turn_item_field, tier_turn_item_payload},
+    tool_tiering::{
+        ColdFieldPayload, EMBEDDED_CARD_INLINE_CAP_BYTES, hydrate_turn_item_field,
+        tier_turn_item_payload,
+    },
 };
 
 /// Per-connection prepared statement cache capacity.
@@ -387,6 +390,160 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Gives the stored turns Conn's names once ([`conn_contract::stored_names`]), one blob at a time.
+/// A blob that does not decode stays as it is, for its reader to report.
+fn rename_stored_turns(conn: &Connection) -> Result<(), String> {
+    const CONTEXT: &str = "rename_stored_turns";
+    const VERSION: i64 = 1;
+    let failed = |e: rusqlite::Error| store_err(CONTEXT, e);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(failed)?;
+    if version >= VERSION {
+        return Ok(());
+    }
+    let turn = |blob: &[u8]| {
+        let mut turn = decode_turn_blob(blob).ok()?;
+        rename_items(&mut turn.items).then(|| encode_turn_blob(&turn))
+    };
+    let segment = |blob: &[u8]| {
+        let (_, mut segment) =
+            decode_versioned_blob::<TurnSegment>(blob, DEFAULT_MAX_DECODED_BYTES).ok()?;
+        rename_items(&mut segment.items).then(|| {
+            encode_versioned_blob(&segment, DEFAULT_MAX_DECODED_BYTES)
+                .map_err(|e| store_err(CONTEXT, e))
+        })
+    };
+    type Renamed<'a> = &'a dyn Fn(&[u8]) -> Option<Result<Vec<u8>, String>>;
+    let tables: [(&str, &str, Renamed<'_>); 3] = [
+        ("turns", "thread_id, turn_idx, 0, 0", &turn),
+        (
+            "turn_segments",
+            "thread_id, turn_idx, generation, seg_idx",
+            &segment,
+        ),
+        ("active_draft", "thread_id, 0, 0, 0", &turn),
+    ];
+    let tx = conn.unchecked_transaction().map_err(failed)?;
+    for (table, key, rename) in tables {
+        let keys = tx
+            .prepare(&format!("SELECT {key} FROM {table}"))
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(String, i64, i64, i64)>>>()
+            })
+            .map_err(failed)?;
+        let row = format!("({key}) = (?1, ?2, ?3, ?4)");
+        let mut read = tx
+            .prepare(&format!("SELECT blob FROM {table} WHERE {row}"))
+            .map_err(failed)?;
+        let mut write = tx
+            .prepare(&format!("UPDATE {table} SET blob = ?5 WHERE {row}"))
+            .map_err(failed)?;
+        for (thread, a, b, c) in keys {
+            let blob: Vec<u8> = read
+                .query_row(params![thread, a, b, c], |row| row.get(0))
+                .map_err(failed)?;
+            if let Some(renamed) = rename(&blob) {
+                write
+                    .execute(params![thread, a, b, c, renamed?])
+                    .map_err(failed)?;
+            }
+        }
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {VERSION}"))
+        .map_err(failed)?;
+    tx.commit().map_err(failed)
+}
+
+/// Does the same to the outputs that were moved to the cold packs, once. A pack is only appended
+/// to, so a renamed output is a new frame in the pack of its own day, which its retention goes by,
+/// and its index row then points there. The version moves only when every output was looked at.
+fn rename_cold_outputs(conn: &Connection, cold: &ColdPackStore) -> Result<(), String> {
+    const CONTEXT: &str = "rename_cold_outputs";
+    const VERSION: i64 = 2;
+    let failed = |e: rusqlite::Error| store_err(CONTEXT, e);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(failed)?;
+    if version >= VERSION {
+        return Ok(());
+    }
+    // Only an app's output has a key to rename, and it stays inline up to this size.
+    let outputs = conn
+        .prepare(
+            "SELECT thread_id, item_id, pack_day, offset, compressed_len, raw_len, sha256
+             FROM cold_output_refs WHERE field = 'output' AND raw_len > ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([EMBEDDED_CARD_INLINE_CAP_BYTES as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    ColdPackLoc {
+                        pack_day: row.get(2)?,
+                        offset: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                        compressed_len: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                        raw_len: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                        sha256: row.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(failed)?;
+    for (thread, item, loc) in outputs {
+        let ColdReadOutcome::Found(raw) = cold.read(&loc)? else {
+            continue;
+        };
+        let Some(renamed) = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(conn_contract::stored_names::rename)
+        else {
+            continue;
+        };
+        let loc = cold.append(&loc.pack_day, renamed.as_bytes())?;
+        conn.execute(
+            "UPDATE cold_output_refs SET offset = ?3, compressed_len = ?4, raw_len = ?5, sha256 = ?6
+             WHERE thread_id = ?1 AND item_id = ?2 AND field = 'output'",
+            params![
+                thread,
+                item,
+                i64::try_from(loc.offset).unwrap_or(i64::MAX),
+                i64::from(loc.compressed_len),
+                i64::from(loc.raw_len),
+                loc.sha256,
+            ],
+        )
+        .map_err(failed)?;
+    }
+    conn.execute_batch(&format!("PRAGMA user_version = {VERSION}"))
+        .map_err(failed)
+}
+
+/// Whether any of `items` held a former name.
+fn rename_items(items: &mut [TurnItem]) -> bool {
+    let mut renamed = false;
+    for item in items {
+        if let Some(text) = conn_contract::stored_names::rename(&item.text) {
+            item.text = text;
+            renamed = true;
+        }
+        if let Some(json) = item
+            .metadata_json
+            .as_deref()
+            .and_then(|json| std::str::from_utf8(json).ok())
+            .and_then(conn_contract::stored_names::rename)
+        {
+            item.metadata_json = Some(json.into_bytes());
+            renamed = true;
+        }
+    }
+    renamed
+}
+
 /// Whether `item` still holds the tiered preview of `field` that its cold copy replaces. A newer
 /// inline value (a small update, or the 128 KiB output kept after a failed cold write) is read as
 /// it is, never replaced by an older cold copy of the same item.
@@ -441,11 +598,18 @@ impl TurnStore {
         };
         let conn = Connection::open(path).map_err(|e| store_err("open", e))?;
         configure_connection(&conn)?;
+        rename_stored_turns(&conn)?;
         let readers = open_read_pool(path);
         let cold = match cold_dir {
             Some(dir) => Some(Arc::new(ColdPackStore::open(dir)?)),
             None => None,
         };
+        // Kept for the next open when it fails: a full disk must not keep the store shut.
+        if let Some(cold) = &cold
+            && let Err(error) = rename_cold_outputs(&conn, cold)
+        {
+            eprintln!("conn-engine: cold tool outputs keep their former names for now: {error}");
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             readers,
@@ -2181,5 +2345,82 @@ fn map_v2_turn_status(status: &str) -> TurnStatus {
         "interrupted" | "cancelled" | "rolled_back" | "superseded" => TurnStatus::Interrupted,
         "failed" | "error" => TurnStatus::Failed,
         _ => TurnStatus::Completed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A settled turn and a crash draft from before Conn's names are renamed at the next open, once.
+    #[test]
+    fn a_store_from_before_version_1_has_its_turns_renamed() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-turn-names-{}-{}",
+            std::process::id(),
+            conn_support::uuid_v4()
+        ));
+        let path = dir.join("turns-v3.sqlite");
+        let turn = Turn {
+            turn_idx: 0,
+            turn_id: "turn".to_owned(),
+            thread_id: "t".to_owned(),
+            status: TurnStatus::Completed,
+            created_at_ms: 1,
+            completed_at_ms: Some(2),
+            items: vec![TurnItem {
+                id: "item".to_owned(),
+                turn_id: None,
+                run_id: None,
+                ordinal: None,
+                kind: TurnItemKind::UserMessage,
+                status: TurnItemStatus::Completed,
+                text: "See [a](t3-context://v1/thread/thread_a)".to_owned(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                metadata_json: Some(br#"{"output":{"t3McpApp":{}}}"#.to_vec()),
+            }],
+        };
+        {
+            let store = TurnStore::open(&path).unwrap();
+            let blob = encode_turn_blob(&turn).unwrap();
+            let conn = lock(&store.conn);
+            conn.execute(
+                "INSERT INTO turns (thread_id, turn_idx, turn_id, status, created_at_ms, blob)
+                 VALUES ('t', 0, 'turn', 'completed', 1, ?1)",
+                [&blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO active_draft (thread_id, turn_idx, turn_id, epoch, updated_at_ms, blob)
+                 VALUES ('t', 1, 'turn', 1, 1, ?1)",
+                [&blob],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 0").unwrap();
+        }
+        let store = TurnStore::open(&path).unwrap();
+        let conn = lock(&store.conn);
+        for table in ["turns", "active_draft"] {
+            let blob: Vec<u8> = conn
+                .query_row(&format!("SELECT blob FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            let item = decode_turn_blob(&blob).unwrap().items.remove(0);
+            assert_eq!(
+                item.text, "See [a](conn-context://v1/thread/thread_a)",
+                "{table}"
+            );
+            assert_eq!(
+                item.metadata_json.as_deref(),
+                Some(br#"{"output":{"connMcpApp":{}}}"#.as_slice()),
+                "{table}"
+            );
+        }
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

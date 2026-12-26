@@ -505,6 +505,9 @@ pub fn compact_v2_storage(
         ));
     }
     let source_engine_bytes = file_and_wal_bytes(&engine_path);
+    // What is moved to the turn store and the cold packs is not upgraded there, so the source is
+    // upgraded first.
+    drop(crate::store::Store::open(&engine_path).map_err(|e| format!("compact: upgrade: {e}"))?);
     let cutoff_ms = if retention_days > 0 && now_ms >= MIN_PLAUSIBLE_EPOCH_MS {
         Some(now_ms.saturating_sub(i64::try_from(retention_days).unwrap_or(14) * MS_PER_DAY))
     } else {
@@ -627,6 +630,7 @@ pub fn compact_v2_storage(
         "shell_changes",
         "turn_item_positions",
         "legacy_cleanup",
+        "former_repositories",
     ] {
         copy_table(&src, &mut dst, table, None)?;
     }

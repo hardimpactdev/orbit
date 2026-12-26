@@ -118,14 +118,14 @@ mod tests {
     #[test]
     fn app_sources_must_match_the_producing_tool() {
         let reference = json!({"attachmentId":"file-html", "server":"weather", "tool":"get.weather", "resourceUri":"ui://weather"});
-        let mut item = json!({"type":"dynamic_tool", "toolName":"weather.get.weather", "output":{"t3McpApp":reference}});
+        let mut item = json!({"type":"dynamic_tool", "toolName":"weather.get.weather", "output":{"connMcpApp":reference}});
         assert!(app_reference(&item).is_some());
         item["toolName"] = json!("mcp__weather__get_weather");
         assert!(app_reference(&item).is_some());
         item["toolName"] = json!("other.tool");
         assert!(app_reference(&item).is_none());
         item["toolName"] = json!("weather.get.weather");
-        item["output"]["t3McpApp"]["resourceUri"] = json!("https://example.com");
+        item["output"]["connMcpApp"]["resourceUri"] = json!("https://example.com");
         assert!(app_reference(&item).is_none());
     }
 
@@ -133,9 +133,9 @@ mod tests {
     fn app_references_follow_bounded_mcp_envelopes_even_on_failed_items() {
         let app = json!({"attachmentId":"forged-html","server":"weather","tool":"show","resourceUri":"ui://weather"});
         for output in [
-            json!({"structuredContent":{"t3McpApp":app}}),
-            json!({"content":[{"type":"text","text":json!({"t3McpApp":app}).to_string()}]}),
-            json!({"isError":true,"structuredContent":{"t3McpApp":app}}),
+            json!({"structuredContent":{"connMcpApp":app}}),
+            json!({"content":[{"type":"text","text":json!({"connMcpApp":app}).to_string()}]}),
+            json!({"isError":true,"structuredContent":{"connMcpApp":app}}),
         ] {
             let item = json!({"type":"dynamic_tool","toolName":"mcp__weather__show","status":"failed","output":output});
             assert_eq!(app_reference(&item), Some(app.clone()), "{item}");
@@ -149,8 +149,8 @@ mod tests {
         normalized["csp"] = json!({"connectDomains":["https://example.com"]});
         normalized["permissions"] = json!({"microphone":{}});
         for output in [
-            json!({"t3McpApp":untrusted}),
-            json!({"isError":true,"content":[{"text":json!({"t3McpApp":untrusted}).to_string()}]}),
+            json!({"connMcpApp":untrusted}),
+            json!({"isError":true,"content":[{"text":json!({"connMcpApp":untrusted}).to_string()}]}),
         ] {
             assert_eq!(output_app_reference(&output), Some(normalized.clone()));
             assert_eq!(
@@ -160,7 +160,7 @@ mod tests {
                 Some(normalized.clone())
             );
         }
-        let item = json!({"type":"dynamic_tool","toolName":"mcp__weather__show","output":{"content":[{"text":"x".repeat(16385)},{"text":json!({"t3McpApp":app}).to_string()}]}});
+        let item = json!({"type":"dynamic_tool","toolName":"mcp__weather__show","output":{"content":[{"text":"x".repeat(16385)},{"text":json!({"connMcpApp":app}).to_string()}]}});
         assert_eq!(
             app_reference(&item),
             None,

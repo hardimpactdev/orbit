@@ -1,6 +1,6 @@
 import Foundation
 
-/// A thread to open, from an `orbit://thread/<environment>/<thread>` URL, a message's link or a
+/// A thread to open, from a `conn://thread/<environment>/<thread>` URL, a message's link or a
 /// Tasks panel `openTaskAgent` handoff. A task agent's link also names its task and, when known,
 /// the agent and attempt; Hub resolves those (`OrbitCore.resolveAgentLink`) before anything
 /// connects. A link without a task is a bare thread link: an ordinary thread, never looked up.
@@ -28,14 +28,12 @@ struct ThreadLink: Equatable, Sendable {
     private static let agentKeys = ["agentId", "agent_id"]
     private static let attemptKeys = ["attemptId", "attempt_id"]
 
-    /// `orbit://thread/<environment>/<thread>`, the older `conn://thread/<environment>/<thread>`,
-    /// or the agents' `t3-thread://v2/<environment>/<thread>`. The older forms stay readable for
-    /// links already written in messages and notes. Any of them may name a task agent's
+    /// `conn://thread/<environment>/<thread>`, or the older `orbit://thread/<environment>/<thread>`,
+    /// which stays readable for links already written in messages and notes. Either may name a task agent's
     /// `taskId`, `agentId` and `attemptId` in the query; a link whose identity is not a positive
     /// integer is refused, never opened as a bare thread link.
     init?(url: URL) {
-        guard ((url.scheme == "orbit" || url.scheme == "conn") && url.host() == "thread")
-            || (url.scheme == "t3-thread" && url.host() == "v2") else { return nil }
+        guard url.scheme == "orbit" || url.scheme == "conn", url.host() == "thread" else { return nil }
         let parts = url.pathComponents.filter { $0 != "/" }
         guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []

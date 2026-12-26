@@ -2,8 +2,8 @@
 
     python3 -I -m unittest discover -s apps/ios/scripts -p 'test_*.py'   # from conn/
 
-The parser accepts `orbit://thread/…`, the older `conn://thread/…` and `t3-thread://v2/…`, with a
-task agent's `taskId`, `agentId` and `attemptId` query, and refuses malformed paths and unreadable
+The parser accepts `conn://thread/…` and the older `orbit://thread/…`, with a task agent's
+`taskId`, `agentId` and `attemptId` query, and refuses malformed paths and unreadable
 task identities (thread_link_check/main.swift lists the cases). Where no Swift compiler
 is on PATH (the Linux bindings job) the test is skipped; the macOS job runs it.
 """
