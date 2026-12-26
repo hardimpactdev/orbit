@@ -333,6 +333,7 @@ fn control_needs_the_process_unit() {
         [
             format!("systemctl enable --now {UNIT}"),
             format!("systemctl enable {UNIT}"),
+            format!("systemctl reset-failed {UNIT}"),
             format!("systemctl restart {UNIT}"),
             format!("systemctl disable --now {UNIT}"),
         ]

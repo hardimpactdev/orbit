@@ -211,6 +211,7 @@ case "$1" in
     stop) systemctl disable --no-reload --quiet -- "$2" >/dev/null || fail stop
           systemctl stop -- "$2" >/dev/null || fail stop ;;
     restart) systemctl enable --no-reload --quiet -- "$2" >/dev/null || fail restart-enable
+             systemctl reset-failed -- "$2" 2>/dev/null || :
              systemctl restart -- "$2" >/dev/null || fail restart ;;
 esac
 exec systemctl is-active -- "$2"
@@ -621,7 +622,7 @@ fn changing_a_container_process_uses_one_exec() {
         ("systemd-analyze", "#!/bin/sh\nexit 0\n"),
         (
             "systemctl",
-            "#!/bin/sh\nif [ \"$1\" = is-active ]; then echo active; fi\n",
+            "#!/bin/sh\necho \"$*\" >>\"$0.log\"\nif [ \"$1\" = is-active ]; then echo active; fi\n",
         ),
     ] {
         let path = bin.join(name);
@@ -679,6 +680,10 @@ fn changing_a_container_process_uses_one_exec() {
     )
     .expect("restart the Process");
     assert_eq!(restarted, "active");
+    // Its earlier starts must not count against the one that is asked for.
+    let log = fs::read_to_string(bin.join("systemctl.log")).expect("systemctl calls");
+    let verbs: Vec<_> = log.lines().filter_map(|l| l.split(' ').next()).collect();
+    assert!(verbs.ends_with(&["enable", "reset-failed", "restart", "is-active"]));
     assert_eq!(
         calls.load(Ordering::Relaxed) - before,
         1,

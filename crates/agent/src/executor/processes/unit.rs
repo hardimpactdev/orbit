@@ -627,6 +627,8 @@ pub fn control<P: Programs, F: Files>(
         Control::Stop => node.must("systemctl", &["disable", "--now", unit], step, fail)?,
         Control::Restart => {
             node.must("systemctl", &["enable", unit], "restart-enable", fail)?;
+            // A Process that kept dying has used up systemd's starts, and this one is asked for.
+            node.run("systemctl", &["reset-failed", unit]);
             node.must("systemctl", &["restart", unit], step, fail)?
         }
     };
