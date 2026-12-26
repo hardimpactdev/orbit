@@ -485,17 +485,62 @@ pub(super) fn refresh_on_for_role(
         .map(str::to_owned)
         .collect();
     let units = filter_refresh_units(units, &s.prefix, role);
-    if !units.is_empty() {
-        let mut argv = vec!["systemctl", "try-restart", "--"];
-        argv.extend(units.iter().map(String::as_str));
-        run(120, &argv)?;
-    }
+    restart_changed("try-restart", 120, &units, run)?;
     Ok(units)
+}
+
+/// Restarts `units` with `verb` because their `.env` changed. systemd counts every start of a unit against its start
+/// limit (five in ten seconds), the ones it is asked for included, and leaves a unit over it down for good. Several
+/// keys set in a row are no crash loop, so each restart begins a new count. A unit that is gone by now has none.
+pub(super) fn restart_changed(
+    verb: &str,
+    secs: u64,
+    units: &[String],
+    mut run: impl FnMut(u64, &[&str]) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let command = |verb| {
+        let mut argv = vec!["systemctl", verb, "--"];
+        argv.extend(units.iter().map(String::as_str));
+        argv
+    };
+    let _ = run(30, &command("reset-failed"));
+    run(secs, &command(verb)).map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restarts_after_a_changed_env_never_count_towards_the_start_limit() {
+        let units = ["orbit-frankenphp.service", "orbit-process-1-queue.service"].map(String::from);
+        let mut calls = Vec::new();
+        restart_changed("try-restart", 120, &units, |_, argv| {
+            calls.push(argv.join(" "));
+            // A unit that went away meanwhile is no reason to leave the others on the old values.
+            if argv[1] == "reset-failed" {
+                return Err("Unit orbit-process-1-queue.service not loaded.".into());
+            }
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "systemctl reset-failed -- orbit-frankenphp.service orbit-process-1-queue.service",
+                "systemctl try-restart -- orbit-frankenphp.service orbit-process-1-queue.service",
+            ]
+        );
+        let failed = restart_changed("restart", 60, &units, |_, argv| match argv[1] {
+            "restart" => Err("systemctl exited with 1".into()),
+            _ => Ok(Vec::new()),
+        });
+        assert_eq!(failed.unwrap_err(), "systemctl exited with 1");
+        restart_changed("restart", 60, &[], |_, _| panic!("nothing to restart")).unwrap();
+    }
 
     #[test]
     fn access_only_attachments_do_not_need_a_dotenv_file() {

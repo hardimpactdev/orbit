@@ -863,7 +863,9 @@ jobs:
           bun-version: 1.4.3
       - name: Offline proof tests
         if: needs.plan.outputs.proofs_offline == 'true'
-        run: bun test ./proofs/offline/
+        run: |
+          bun test ./proofs/offline/
+          python3 -m unittest discover -s proofs/offline
       # Conn Server's release tools changed without the server checks (whose tools/check.sh runs the
       # same suite): their Node tests, on conn-server-checks.yml's Node, and nothing else of the server.
       - name: Setup Node for the Conn Server release tools

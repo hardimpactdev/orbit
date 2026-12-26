@@ -1514,7 +1514,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         found, _ = labels("tools/static-php/test_build.py")
         self.assertEqual(found, {("static-php", "pins name their definition"), ("static-php", "build and proof script tests")})
         found, steps = labels("proofs/lib/world.ts")
-        self.assertEqual(found, {("proofs", "offline proof tests")})
+        self.assertEqual(found, {("proofs", "offline proof tests"), ("proofs", "proof fixture tests")})
         self.assertEqual(steps[0].argv, ["bun", "test", "./proofs/offline/"])
         found, steps = labels("crates/core-yaml/src/bin/nightly/main.rs")
         # Remote Control checks the entire core-yaml folder, including nightly sources.

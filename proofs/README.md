@@ -4,31 +4,34 @@ These tests drive a real Gateway and real Agents in disposable Incus guests. The
 
 ```sh
 bun proofs/run.ts                              # every topology, side by side
-bun proofs/run.ts deploy transfer-dev          # only these
+bun proofs/run.ts app transfer-dev             # only these
 bun proofs/run.ts --world a                    # one world: a, b, c or a topology's name
 bun proofs/run.ts --only vpn,node/converge     # proofs whose name contains one of these
 bun proofs/run.ts --shard 1/2                  # this machine's half, 2/2 on the other
 bun proofs/run.ts --world a --world-slots 2    # at most two worlds per topology at once
 bun test ./proofs/offline/                     # the engine itself, no Incus (pull request CI runs this)
+python3 -m unittest discover -s proofs/offline # the Python fixtures' own checks (also in CI)
 ```
 
 | World | Topology | Proofs |
 | --- | --- | --- |
 | a | `control` | Nodes, roles, VPN, firewall rules, Gateway releases, Routes and Clusters, realtime and the broker, Tools, Processes |
-| b | `deploy` | production deploys |
+| b | `app` | development Instances and what they run on, production deploys, databases, Schedules, Project Processes and egress |
 | c | `transfer-dev`, `transfer-prod` | Instance transfers |
 
 Filters combine: `--world a --only firewall --shard 1/1`. Shards are the same on every machine and split by expected length (`seconds` in [run.ts](run.ts)), where one shard takes as long as its longest lane.
 
 `run.ts` builds the candidates for `HEAD` if needed. It then brings up its worlds side by side, runs the proofs of each with a reset between them, binds each receipt to the running build, and always tears down. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
 
+Every receipt lists its `operations` in the order they were asked for: how long the Gateway took to admit each (`admission_ms`) and to finish it (`terminal_ms`), both from the start of the request, and how many steps it reported about itself (`steps`, `null` when its kind reports none). The shared helper records them, so a proof does nothing for it.
+
 ## Slots
 
-A topology with many proofs runs on several worlds at once. `control` takes four (`SLOTS` in [run.ts](run.ts)), every other topology one. The longest proof goes first, each to the world that is free soonest. `--world-slots N` allows another number, never more worlds than proofs. Without golden worlds the default is one, because a second enrollment costs more than it saves.
+A topology with many proofs runs on several worlds at once. `control` takes four and `app` three (`SLOTS` in [run.ts](run.ts)), every other topology one. The longest proof goes first, each to the world that is free soonest. `--world-slots N` allows another number, never more worlds than proofs. Without golden worlds the default is one, because a second enrollment costs more than it saves.
 
 Slots number from `--slot`, 0 unless given, up to 9. Each slot has its own subnet, template, Btrfs pool and guests, so nothing is shared between worlds but the host. The bridge claims the slot: a second run that wants the same one stops before it touches anything. So a run beside another needs a base above the other's last slot, for example `--slot 5`.
 
-A `control` world uses 2 to 3 GiB of memory and may use 9.
+A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses about 1.5 GiB beside the page cache, 3 to 4 with it, and may use 19. On 16 cores a warm run of `app` took 373 seconds on three slots and 319 on four, since `instance/deploy` alone takes 280.
 
 ## Settings
 
@@ -66,6 +69,22 @@ Two parts of it are off until a proof wants them:
 Its Nodes meet on a plain bridge. A proof that needs the tunnel, private names or a Cluster Router builds one with `startVpn` in [lib/vpn.ts](lib/vpn.ts), which takes about 40 seconds.
 
 The other [fixtures](fixtures) are small services a proof starts in a guest: a container registry and an apt repository with packages made on the spot, an application behind a Route, the places a container may try to reach, and clients of the broker. No proof pulls an image or a package from the internet. The one download is the Agent's own, of the pinned `nats-server` release when the broker moves.
+
+## The app world
+
+`app` is an ordinary Gateway (2 GiB) with the world's own Git origin, three Nodes and two plain peers, `allowed` and `denied`:
+
+| Node | Roles | For |
+| --- | --- | --- |
+| `dev` (6 GiB) | `app-dev`, `database`, `websocket` | development Instances, database servers, Docker Processes, Schedules |
+| `app-a` (6 GiB) | `app-prod`, `database` | production releases, and where a database server can move to |
+| `app-b` (4 GiB) | `app-prod` | a second production Node, which must refuse a database server |
+
+Baking it downloads what its proofs would otherwise wait for: the database images by the digests the Agent pins, and the Composer packages of the two PHP applications in [fixtures/php-bridge](fixtures/php-bridge). Inside a proof Composer runs without a network. The one download left is the Agent's own, of the pinned Mailpit release when a Node takes `mail-dev`.
+
+Its Nodes enroll by their bridge address, so none has a WireGuard interface. The fleet's mail is only served on one, and `tunnel` in [lib/tunnel.ts](lib/tunnel.ts) gives two Nodes a real tunnel that holds their addresses. Nothing in this world may restart the Gateway or an Agent: a receipt names their processes. A proof that needs one of them away for a moment stops it with `SIGSTOP`.
+
+The Nodes run Incus 7.0.2 too, with the same race. Reach into an Instance's container only through `inside` in [lib/instances.ts](lib/instances.ts), which gates the inner command as well.
 
 ## Golden worlds
 

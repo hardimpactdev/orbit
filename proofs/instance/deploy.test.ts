@@ -3,19 +3,21 @@ import { api, get, observe, subscribe, uuid, operationFact } from "../lib/api";
 import { installedStation } from "../lib/apps";
 import { backend, capacity, inventory, sampleInventory, snapshots, type Container } from "../lib/containers";
 import { withCleanup } from "../lib/diagnostics";
-import { record } from "../lib/evidence";
+import { record, section } from "../lib/evidence";
 import { startPeer, type Sample } from "../lib/https";
 import { until } from "../lib/incus";
-import { apps } from "../lib/topology";
 import { create, domain, marker, name, project, publish, revisions, setup, type Revision } from "./fixtures";
+import { releases } from "./releases";
 
-const [dev, node] = apps;
+const [dev, node] = ["dev", "app-a"] as const;
 const paths = { A: "initial-release", F: "not-ready", B: "cutover", C: "after-required", D: "after-warning" };
 
 test(
   "instance:deploy serves only verified releases across readiness and activation failures",
   () =>
-    record("deploy", "instance/deploy-production", async (w, { facts, outcomes }) => {
+    record("app", "instance/deploy-production", async (w, observations) => {
+      const { facts, outcomes } = observations;
+      const timed = <T>(name: string, work: () => T | Promise<T>) => section(observations, name, work);
       const commits = w.commits!;
       const installed = installedStation(w, dev);
       facts.push({ installed });
@@ -23,7 +25,8 @@ test(
       const slug = "proof-release";
       project(w, slug, facts);
       const source = await create(w, facts, "/instances", { project: slug, node: dev, name: "default" });
-      const id = await create(w, facts, `/instances/${source}/clone`, { node, name: "production", domain });
+      const around = releases(w, observations, slug, source, dev, node);
+      const id = await timed("candidates", around.candidates);
       const base = "/instances/" + id;
       let previous: Container | undefined;
       const windows: { rev: Revision; start: number; admitted: number; terminal: number }[] = [];
@@ -206,7 +209,10 @@ test(
         }
       }
 
-      await deploy("A");
+      await timed("deploy steps", around.deploySteps);
+      await timed("sources", around.sources);
+      await timed("policies", around.policies);
+      await timed("deploy A", () => deploy("A"));
       // The Route keeps the target it has, and takes no other while this one is active.
       const [own] = get(w, "/routes?instance=" + id);
       const target = `/routes/${own.id}/target`;
@@ -226,11 +232,12 @@ test(
           expect(broken.status).toBe(0);
           for (const rev of revisions.slice(1)) {
             await until("baseline HTTPS", 15, () => peer.samples().length > 0);
-            await deploy(rev);
+            await timed("deploy " + rev, () => deploy(rev));
             await until("post-deploy HTTPS", 15, () =>
               peer.samples().some((p) => p.start >= windows.at(-1)!.terminal),
             );
           }
+          around.readiness();
         },
         () => {
           trace = peer.stop();
@@ -257,6 +264,9 @@ test(
         expect(trace.find((p) => p.start >= terminal)?.body_sha256).toBe(after);
         before = after;
       }
+      await timed("refused deploys", around.refusedDeploys);
+      await timed("rollbacks", around.rollbacks);
+      await timed("targets", around.targets);
     }),
   2400000,
 );

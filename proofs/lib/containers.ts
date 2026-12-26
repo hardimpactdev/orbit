@@ -1,5 +1,6 @@
 import { isIPv4 } from "node:net";
 import { backingFree, exec, script, type World } from "./incus";
+import { inside } from "./instances";
 import type { Node } from "./topology";
 
 export const project = (prod: boolean) => (prod ? "orbit-releases" : "orbit-instances");
@@ -63,20 +64,7 @@ export function backend(w: World, node: Node, container: Container, domain: stri
   const { address, name } = container;
   if (!address || !isIPv4(address) || !/^instance-\d+-[0-9a-f]{12}$/.test(name))
     throw Error("invalid container address or name");
-  const head = exec(w, node, [
-    "incus",
-    "exec",
-    ...releases,
-    name,
-    "--",
-    "git",
-    "-c",
-    "safe.directory=/srv/workspace",
-    "-C",
-    "/srv/workspace",
-    "rev-parse",
-    "HEAD",
-  ]);
+  const head = inside(w, node, name, "git -c safe.directory=/srv/workspace -C /srv/workspace rev-parse HEAD", { project: project(true) });
   const response = script(
     w,
     node,

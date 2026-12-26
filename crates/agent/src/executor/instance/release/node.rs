@@ -1519,10 +1519,12 @@ fn refresh_environment_commands(
         .map_err(|_| failed("cannot rebuild the release configuration cache"))?;
     }
     if role != ReleaseRole::Worker {
-        run(
-            "/",
+        // The web unit has no `ExecReload=`, so this restarts it and counts as a start.
+        attach::restart_changed(
+            "reload-or-restart",
             limits::WEB_RELOAD.as_secs(),
-            &["systemctl", "reload-or-restart", web_unit],
+            &[web_unit.to_owned()],
+            |secs, argv| run("/", secs, argv),
         )
         .map_err(|_| failed("cannot reload the release web server"))?;
     }
@@ -1537,10 +1539,11 @@ fn refresh_environment_commands(
         if !active {
             continue;
         }
-        run(
-            "/",
+        attach::restart_changed(
+            "restart",
             limits::UNIT_RESTART.as_secs(),
-            &["systemctl", "restart", unit],
+            std::slice::from_ref(unit),
+            |secs, argv| run("/", secs, argv),
         )
         .map_err(|_| {
             ActionError::coded(
@@ -3250,6 +3253,16 @@ mod tests {
                 .any(|c| c.iter().any(|a| a == "config:cache")),
             "worker role should still rebuild config:cache: {worker_calls:?}"
         );
+        // Each restart follows a reset of that unit's start count, so keys set in a row never leave it down.
+        for unit in &restart {
+            let at = |verb: &str| {
+                worker_calls
+                    .iter()
+                    .position(|c| c[1..] == [verb, "--", unit.as_str()])
+                    .unwrap_or_else(|| panic!("no {verb} of {unit}: {worker_calls:?}"))
+            };
+            assert!(at("reset-failed") < at("restart"), "{worker_calls:?}");
+        }
 
         // Combined and Web roles still reload FrankenPHP.
         for role in [ReleaseRole::Combined, ReleaseRole::Web] {
@@ -3266,11 +3279,15 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(
-                calls.iter().any(|c| {
-                    c == &vec!["systemctl", "reload-or-restart", "orbit-frankenphp.service"]
-                }),
-                "{role:?} must reload FrankenPHP: {calls:?}"
+            // The start count goes first here too: the web unit cannot reload, so systemd restarts it.
+            let web = "orbit-frankenphp.service";
+            assert_eq!(
+                calls,
+                [
+                    ["systemctl", "reset-failed", "--", web],
+                    ["systemctl", "reload-or-restart", "--", web],
+                ],
+                "{role:?} must reload FrankenPHP"
             );
         }
     }

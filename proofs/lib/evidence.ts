@@ -1,5 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { readWorld, type World } from "./incus";
+import { operationTimings, resetTimings } from "./api";
 import { attest } from "./world";
 import type { Topology } from "./topology";
 import { diagnostic, serialize } from "./diagnostics";
@@ -19,6 +20,17 @@ export function isChart(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(value);
 }
 
+// Run one part of a proof and keep how long it took. The log says so at once, which tells how
+// far a failed proof got.
+export async function section<T>({ facts }: Observations, name: string, work: () => T | Promise<T>) {
+  const start = performance.now();
+  const result = await work();
+  const ms = Math.round(performance.now() - start);
+  facts.push({ section: name, ms });
+  console.error(`${name}: ${(ms / 1000).toFixed(1)}s`);
+  return result;
+}
+
 // Keep observations as they arrive. A release may legitimately replace a PID
 // between the enrollment snapshot and the final sample used by diff.
 export async function record(
@@ -28,6 +40,7 @@ export async function record(
 ) {
   if (!isChart(chart)) throw Error("invalid proof chart, expected family/command");
   const start = Date.now();
+  resetTimings();
   const observations: Observations = { facts: [], outcomes: [] };
   const receipt = { topology, chart, ...observations, passed: false };
   try {
@@ -49,7 +62,7 @@ export async function record(
     throw Error(message);
   } finally {
     try {
-      writeFileSync(receiptPath, serialize({ ...receipt, start, duration_ms: Date.now() - start }), {
+      writeFileSync(receiptPath, serialize({ ...receipt, operations: operationTimings(), start, duration_ms: Date.now() - start }), {
         mode: 0o600,
       });
     } catch (error) {

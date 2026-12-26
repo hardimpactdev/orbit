@@ -4,7 +4,7 @@ import { bind } from "../diff";
 import { parseInventory } from "../lib/containers";
 import { diagnostic, protect, serialize, withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
-import { parseSamples, summarize } from "../lib/https";
+import { interruptions, parseSamples, summarize, type Sample } from "../lib/https";
 import { awake, boot, command, gate, opened, type World } from "../lib/incus";
 import { identityDigest } from "../lib/world";
 
@@ -212,7 +212,7 @@ test("binding checks the expected chart independently of the world, build and pr
     { passed: false },
     { passed: 1 },
     { world: "other" },
-    { topology: "deploy" },
+    { topology: "app" },
     { chart: undefined },
     { chart: "firewall-rule/" },
     { chart: other },
@@ -221,4 +221,25 @@ test("binding checks the expected chart independently of the world, build and pr
     { image_fingerprint: "f".repeat(64) },
   ])
     expect(() => bind({ ...binding, ...change }, w, build, live, chart)).toThrow();
+});
+
+test("a failed request belongs to the change it fell into, and to nothing else", () => {
+  const sample = (start: number, status = 200, exit = 0) => ({ start, end: start + 40, status, exit }) as Sample;
+  const changes = [{ start: 1000, end: 1400 }, { start: 9000, end: 9100 }];
+  // The first failure can come before the new page was ever seen, and one after it.
+  const trace = [sample(900), sample(1050, 502), sample(1200), sample(1300, 502), sample(1500), sample(9150, 502), sample(9300)];
+  expect(interruptions(trace, changes)).toEqual({
+    stray: [],
+    changes: [
+      { after: [50, 300], statuses: [502, 502], ms: 290 },
+      { after: [150], statuses: [502], ms: 40 },
+    ],
+  });
+  expect(interruptions([sample(1), sample(1100)], changes).changes.map((c) => c.ms)).toEqual([0, 0]);
+  // Before a change, long after one, or without a reply at all outside of any.
+  const strays = [sample(900, 502), sample(3500, 502), sample(6000, 0, 28)];
+  expect(interruptions([...strays, sample(1100, 502)], changes).stray).toEqual(strays);
+  // An outage that lasts through the change is all inside it, and its length says so.
+  const long = [{ start: 1000, end: 11_000 }];
+  expect(interruptions([1500, 4000, 8000].map((at) => sample(at, 502)), long)).toMatchObject({ stray: [], changes: [{ ms: 6540 }] });
 });

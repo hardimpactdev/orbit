@@ -327,6 +327,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         # CI's tooling step. The live proofs need Incus (proofs/run.ts) and never run here.
         steps.append(Step("proofs", "offline proof tests", ".", ["bun", "test", "./proofs/offline/"],
                           needs="" if shutil.which("bun") else "bun"))
+        steps.append(Step("proofs", "proof fixture tests", ".", [sys.executable, "-m", "unittest", "discover", "-s", "proofs/offline"]))
     if orbit.docs:
         steps += [
             Step("orbit-docs", "flows build", ".", ["python3", "docs/flows/build.py"]),

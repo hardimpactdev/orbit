@@ -1,6 +1,6 @@
 import { api, Events, get, observe } from "./api";
 import { script, settle, type World } from "./incus";
-import { appNodes, spec } from "./topology";
+import { appNodes, rolesOf } from "./topology";
 
 // Admit an Operation and read it until it ends.
 async function finish(w: World, path: string, method: string, body: object) {
@@ -11,16 +11,16 @@ async function finish(w: World, path: string, method: string, body: object) {
   if (op.status !== "succeeded") throw Error(`${method} ${path}: ${op.error_code} ${op.error ?? ""}`);
 }
 
-// Every Node gets its role. A bare one gets an app role once and loses it again, since
+// Every Node gets its roles. A bare one gets an app role once and loses it again, since
 // the packages that leaves behind are what a proof would otherwise wait for. Docker
 // and Varnish stay off until a role wants them.
 export async function warmNodes(w: World) {
   await settle(
     appNodes(w).map(async (node) => {
       script(w, node, "systemctl disable --now docker.service docker.socket containerd.service varnish.service varnishncsa.service", 60);
-      const role = spec(w).roles[node];
-      await finish(w, `/nodes/${node}/roles`, "POST", { role: role ?? "app-prod" });
-      if (!role) await finish(w, `/nodes/${node}/roles/app-prod`, "DELETE", { force: true });
+      const roles = rolesOf(w, node);
+      for (const role of roles.length ? roles : ["app-prod"]) await finish(w, `/nodes/${node}/roles`, "POST", { role });
+      if (!roles.length) await finish(w, `/nodes/${node}/roles/app-prod`, "DELETE", { force: true });
     }),
   );
 }

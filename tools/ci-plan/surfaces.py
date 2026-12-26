@@ -351,7 +351,9 @@ ORBIT_KNOWN = (
 )
 
 # What proofs/offline/ reads. The live proofs themselves need Incus and never run in CI jobs.
-PROOFS_OFFLINE = ("proofs/", ".github/workflows/proofs-spike.yml", "crates/hub/Cargo.toml", "crates/agent/Cargo.toml")
+PROOFS_OFFLINE = ("proofs/", ".github/workflows/proofs-spike.yml", "crates/hub/Cargo.toml", "crates/agent/Cargo.toml",
+                  # The templates and pins its fixtures must agree with.
+                  "crates/agent/assets/instances/", "crates/agent-database/src/server.rs")
 
 
 def proofs_offline_input(path: str) -> bool:

@@ -40,10 +40,11 @@ import {
   stageStation,
 } from "./apps";
 import { api, get, observe, Events, uuid } from "./api";
+import { phpPackages } from "./fixture";
 import * as golden from "./golden";
 import { originRepository, originServer } from "../instance/fixtures";
 import { warmNodes } from "./warm";
-import { appNodes, devNodes, hosts, spec, subnet, type Node, type Topology } from "./topology";
+import { appNodes, databaseNodes, devNodes, hosts, rolesOf, spec, subnet, type Node, type Topology } from "./topology";
 
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
@@ -270,7 +271,7 @@ async function ready(w: World, enrolled: boolean) {
         const node = get(w, "/nodes/" + name);
         return (
           node.online === true &&
-          (!spec(w).roles[name] || node.roles.some((r: any) => r.role === spec(w).roles[name] && r.status === "active"))
+          rolesOf(w, name).every((role) => node.roles.some((r: any) => r.role === role && r.status === "active"))
         );
       });
 }
@@ -335,6 +336,13 @@ export function runnerForwarding(id: string, add: boolean, run = command) {
   }
 }
 
+// A Node enrolls with every role it has here. A managed world adds its roles later, on every
+// Node at once.
+export function firstRoles(w: Pick<World, "topology" | "release">, name: Node) {
+  const roles = rolesOf(w, name);
+  return roles.length && !w.release ? { roles } : {};
+}
+
 function admitNode(w: World, name: Node): string {
   const fingerprint = exec(w, name, ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]).split(
     " ",
@@ -343,8 +351,7 @@ function admitNode(w: World, name: Node): string {
   console.error("Enrolling", name);
   const reply = api(w, "/nodes", "POST", {
     name,
-    // A managed world adds its roles below, on every Node at once.
-    ...(spec(w).roles[name] && !w.release && { roles: [spec(w).roles[name]] }),
+    ...firstRoles(w, name),
     host,
     wireguard_ip: host,
     ssh_host_fingerprint: fingerprint,
@@ -426,7 +433,7 @@ function createNetwork(w: World) {
 async function createGuests(w: World) {
   if (nested(w)) createPool(w);
   else if (!w.pool) incus("storage", "create", w.id, "dir", "user.proof=" + w.id);
-  const limits = spec(w).memory;
+  const { memory: limits, swap } = spec(w);
   // At most six guests, one subprocess per guest. Pool and bridge creation
   // precede the fan-out.
   const guests = members(w).map(async (g) => {
@@ -451,6 +458,7 @@ async function createGuests(w: World) {
         machine ? "security.secureboot=false" : "security.nesting=true",
         "-c",
         "limits.memory=" + limits[g] + "MiB",
+        ...(swap?.[g] ? ["-c", "limits.memory.swap=" + swap[g] + "MiB"] : []),
       ),
       240,
     );
@@ -483,7 +491,10 @@ async function createGuests(w: World) {
 
 const imageOf = (w: World, g: Guest) => (isMachine(w, g) ? w.machine_fingerprint : w.image_fingerprint);
 
-export function packagesOf(w: World, g: Guest): string[] {
+export const packagesOf = (w: World, g: Guest) => [
+  ...new Set([...commonPackages(w, g), ...(spec(w).packages?.[g] ?? [])]),
+];
+function commonPackages(w: World, g: Guest): string[] {
   const inside = nested(w);
   const { managed } = spec(w);
   if (g === "gateway")
@@ -540,7 +551,21 @@ async function enrolledWorld(w: World) {
   await ready(w, false);
   await timed(w, "enroll", () => enroll(w));
   if (w.release) await timed(w, "roles", () => warmNodes(w));
+  if (databaseNodes(w).length) await timed(w, "images", () => databaseImages(w));
+  if (spec(w).composer) await timed(w, "packages", () => settle(devNodes(w).map((node) => phpPackages(w, node))));
   await ready(w, true);
+}
+
+// The engines a database server runs, by the digests the Agent pins. A world pulls them once,
+// so no proof waits for a registry on the internet or depends on one.
+export function enginePins(source = readFileSync("crates/agent-database/src/server.rs", "utf8")) {
+  const pins = [...source.matchAll(/^const \w+_IMAGE: &str =\s*"([\w./-]+@sha256:[0-9a-f]{64})";/gm)].map((m) => m[1]);
+  if (pins.length !== 3) throw Error(`expected the pins of three database engines, found ${pins.length}`);
+  return pins;
+}
+async function databaseImages(w: World) {
+  const pull = enginePins().map((pin) => `docker pull --quiet ${pin} >/dev/null`).join("\n");
+  await settle(databaseNodes(w).map((node) => execAsync(w, node, ["bash", "-ec", pull], "", 600)));
 }
 
 async function provision(w: World) {

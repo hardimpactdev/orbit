@@ -39,12 +39,14 @@ const pinned = "user.proof-golden-station";
 const snapshot = "golden";
 
 export const inputs = [
-  "proofs/lib/{world,apps,topology,golden,warm}.ts",
+  "proofs/lib/{world,apps,topology,golden,warm,fixture}.ts",
+  "proofs/fixtures/php-bridge/**",
   "proofs/instance/fixtures.ts",
   "crates/agent/assets/**",
   "crates/agent/src/executor/{roles,node_setup}/**",
   "crates/hub-core/src/nats_config.rs",
   "crates/core-yaml/core.yaml",
+  "crates/agent-database/src/server.rs",
   "crates/*/database/migrations/**",
 ];
 

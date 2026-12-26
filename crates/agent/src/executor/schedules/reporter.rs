@@ -8,6 +8,10 @@
 //! deletes each record the agent answers it now holds. A record the agent could not take stays held until the next
 //! start; nothing retries on a clock.
 //!
+//! Neither unit has a start limit. systemd's default allows five starts in ten seconds, and a path unit whose service is
+//! over it fails for good: six runs that end shortly after each other would be the last ones ever reported. What bounds
+//! a reporter that cannot empty the folder is the path unit's own trigger limit.
+//!
 //! Nothing here runs on the node: the agent only answers the socket ([`crate::schedule_reports`]).
 
 use super::runs;
@@ -78,14 +82,14 @@ pub struct File {
 pub fn files(prefix: &str) -> [File; 3] {
     let script = format!("/etc/{prefix}/schedule-reports.sh");
     let service = format!(
-        "[Unit]\nDescription=Orbit Schedule run reports\n\n[Service]\nType=oneshot\nExecStart=/bin/sh {script} {runs} {held} {socket} {units}\n",
+        "[Unit]\nDescription=Orbit Schedule run reports\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nExecStart=/bin/sh {script} {runs} {held} {socket} {units}\n",
         runs = runs::folder(prefix),
         held = runs::held_folder(prefix),
         socket = socket(prefix),
         units = super::unit_prefix(prefix),
     );
     let path = format!(
-        "[Unit]\nDescription=Orbit Schedule run reports\n\n[Path]\nDirectoryNotEmpty={runs}\nPathChanged={socket_folder}\nUnit={service}\n\n[Install]\nWantedBy=paths.target\n",
+        "[Unit]\nDescription=Orbit Schedule run reports\nStartLimitIntervalSec=0\n\n[Path]\nDirectoryNotEmpty={runs}\nPathChanged={socket_folder}\nUnit={service}\n\n[Install]\nWantedBy=paths.target\n",
         runs = runs::folder(prefix),
         socket_folder = socket_folder(prefix),
         service = service_unit(prefix),
@@ -139,6 +143,11 @@ mod tests {
         assert!(path.content.contains("Unit=orbit-schedule-reports.service"));
         // No clock: nothing starts the reporter but a record or a new socket.
         for unit in [&service.content, &path.content] {
+            // Runs that end one right after the other must never stop the reports for good.
+            assert!(
+                unit.contains("\nStartLimitIntervalSec=0\n\n["),
+                "a start limit in {unit}"
+            );
             for clock in ["OnCalendar", "OnUnitActiveSec", "RestartSec", "Restart="] {
                 assert!(!unit.contains(clock), "{clock} in {unit}");
             }

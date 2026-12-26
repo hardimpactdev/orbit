@@ -87,6 +87,22 @@ export function summarize(trace: Sample[], width: number) {
   };
 }
 
+// The failed requests of a trace, by the change each belongs to. One belongs to a change that was
+// under way while it ran, or had ended less than `slack` before. Whatever belongs to none is a
+// stray. `ms` is how long a change kept visitors out, from its first failure to its last.
+export function interruptions(trace: Sample[], changes: { start: number; end: number }[], slack = 2000) {
+  const missed = trace.filter((p) => p.exit || p.status !== 200);
+  const during = changes.map(({ start, end }) => missed.filter((p) => p.end >= start && p.start <= end + slack));
+  return {
+    stray: missed.filter((p) => !during.some((own) => own.includes(p))),
+    changes: during.map((own, i) => ({
+      after: own.map((p) => Math.round(p.start - changes[i].start)),
+      statuses: own.map((p) => p.status),
+      ms: own.length ? Math.round(own.at(-1)!.end - own[0].start) : 0,
+    })),
+  };
+}
+
 // The peer keeps making fresh TLS connections while Bun blocks in Incus.
 // Append complete rounds so a reader never mistakes a partial move for downtime.
 // `from` is the guest that asks, `address` where it finds a Node, and `pause` the seconds

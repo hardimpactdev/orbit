@@ -13,7 +13,7 @@ test(
   () =>
     record("control", "tool/install", async (w, observations) => {
       const { facts, outcomes } = observations;
-      const { ok, call, refuse, run, quiet, online } = lifecycle(w, observations);
+      const { ok, call, refuse, run, quiet, wait, online } = lifecycle(w, observations);
       const node = "node-a";
       const invalid = (method: string, path: string, body?: object, code = "validation.failed") => [422, code, method, path, body] as Refused;
       const missing = (method: string, path: string, body?: object) => [404, "not_found", method, path, body] as Refused;
@@ -207,8 +207,7 @@ test(
         expect(data).toMatchObject({ kind: "tool.apt_repository_add", input: { name: "proof-vendor" } });
         for (const key of ["auth", "password", "definition"]) expect(data.input).not.toHaveProperty(key);
         source = data.input.repository_id;
-        await until("the repository", 60, () => ok("GET", "/operations/" + data.id).data.status !== "running");
-        expect(ok("GET", "/operations/" + data.id).data).toMatchObject({ status: "succeeded", error_code: null });
+        expect(await wait(data.id)).toMatchObject({ status: "succeeded", error_code: null });
         outcomes.push({ id: "tool.apt_repository_add", lane: "N", operation: data.id, status: "succeeded", code: "ready" });
         const shown = ok("GET", "/apt-repositories/" + source).data;
         expect(shown).toMatchObject({ id: source, node, name: "proof-vendor", status: "ready", tool_count: 0, definition: { uris: [uri], signing_key: { fingerprint } } });

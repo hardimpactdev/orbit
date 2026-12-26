@@ -11,32 +11,14 @@ import {
 } from "../lib/incus";
 import { spec, type App, type Guest, type Node } from "../lib/topology";
 import { inventory, project } from "../lib/containers";
+import { inside as insideContainer } from "../lib/instances";
 import { markerPath, transferDomain } from "./fixtures";
 
 const file = (w: World, prod: boolean) => (prod ? "/srv/shared" : "/srv/workspace/public") + markerPath(w);
 
 function inside(w: World, node: App, prod: boolean, container: string, body: string) {
   if (!/^instance-\d+(-[a-f0-9]{12})?$/.test(container)) throw Error("invalid container");
-  return exec(
-    w,
-    node,
-    [
-      "incus",
-      "exec",
-      "--project",
-      project(prod),
-      container,
-      "--",
-      "bash",
-      "-eu",
-      "-o",
-      "pipefail",
-      "-c",
-      body,
-    ],
-    "",
-    60,
-  );
+  return insideContainer(w, node, container, body, { project: project(prod), seconds: 60 });
 }
 
 export function putMarker(w: World, prod: boolean, container: string, marker: string) {

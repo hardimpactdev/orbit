@@ -635,7 +635,8 @@ class WorkflowTests(unittest.TestCase):
         # The live proofs' offline tests, on the same Bun as the manual proof workflow.
         selected_only = "needs.plan.outputs.proofs_offline == 'true'"
         bun, offline = steps["Setup Bun for the offline proof tests"], steps["Offline proof tests"]
-        self.assertEqual((bun["if"], offline["if"], offline["run"]), (selected_only, selected_only, "bun test ./proofs/offline/"))
+        self.assertEqual((bun["if"], offline["if"], offline["run"]), (
+            selected_only, selected_only, "bun test ./proofs/offline/\npython3 -m unittest discover -s proofs/offline\n"))
         manual = next(s for s in load("proofs-spike.yml")["jobs"]["build"]["steps"] if "setup-bun" in str(s.get("uses")))
         self.assertEqual((bun["uses"], bun["with"]), (manual["uses"], manual["with"]))
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["proofs_offline"], "${{ steps.plan.outputs.proofs_offline }}")

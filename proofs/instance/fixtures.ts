@@ -42,7 +42,7 @@ cat >/etc/apache2/sites-enabled/origin.conf <<SITE
   SSLCertificateKeyFile $tls.key
   SetEnv GIT_PROJECT_ROOT /srv
   SetEnv GIT_HTTP_EXPORT_ALL
-  ScriptAlias /origin.git/ /usr/lib/git-core/git-http-backend/origin.git/
+  ScriptAlias / /usr/lib/git-core/git-http-backend/
   <Directory /usr/lib/git-core>
     Options +ExecCGI
     Require ip ${ip.slice(0, ip.lastIndexOf("."))}.0/24
@@ -62,6 +62,10 @@ systemctl restart apache2
   );
 }
 
+// In World B, B's second readiness answer fails, between two that do not. Only a deploy that
+// wants three good ones in a row gets past it.
+const flaky = (w: World) => w.topology === "app";
+
 // The pages name their world, so every world gets its own commits.
 export async function originRepository(w: World) {
   const commits = script(
@@ -79,7 +83,15 @@ for rev in ${revisions.join(" ")}; do
   cat > public/index.php <<PHP
 <?php
 header('Cache-Control: no-store');
-if ('$rev' === 'F' && \\$_SERVER['REQUEST_URI'] === '/up') http_response_code(500);
+if (\\$_SERVER['REQUEST_URI'] === '/up') {
+  // Each probe leaves a line in the shared volume that production releases have.
+  \\$log = '/srv/shared/storage/proof-up';
+  \\$seen = substr_count((string) @file_get_contents(\\$log), '$rev direct');
+  \\$status = '$rev' === 'F' || (${flaky(w) ? "true" : "false"} && '$rev' === 'B' && \\$seen === 1) ? 500 : 200;
+  \\$from = isset(\\$_SERVER['HTTP_X_FORWARDED_FOR']) ? 'public' : 'direct';
+  @file_put_contents(\\$log, "$rev \\$from \\$status\\n", FILE_APPEND | LOCK_EX);
+  http_response_code(\\$status);
+}
 echo '${w.id}-$rev';
 PHP
   git add public
