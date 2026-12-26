@@ -156,7 +156,10 @@ async fn add_node(
             .iter()
             .any(|r| r.role == **role && r.status == "active")
     }) {
+        let role_started = std::time::Instant::now();
         apply_role(state, &name, role, dispatch).await?;
+        let elapsed_ms = role_started.elapsed().as_millis() as u64;
+        tracing::info!(%name, %role, elapsed_ms, "node.add role installed");
     }
     let vpn = if is_serving {
         json!({"skipped": "vpn.peer_unmanaged"})

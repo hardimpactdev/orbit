@@ -93,6 +93,16 @@ fn a_stopped_container_publishes_under_its_alias_and_answers_the_fingerprint() {
     let fingerprint = local
         .publish_image("p", "b", "v-1", deadline())
         .expect("a publish");
+    let calls = fake.calls();
+    let publish = calls
+        .iter()
+        .rfind(|c| c.method == "POST" && c.target == "/1.0/images?project=p")
+        .expect("the publish");
+    assert_eq!(
+        publish.body,
+        json!({"source": {"type": "instance", "name": "b"},
+               "aliases": [{"name": "v-1", "description": ""}]})
+    );
     assert_eq!(
         local
             .image_alias("p", "v-1", deadline())

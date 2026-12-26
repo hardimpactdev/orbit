@@ -18,13 +18,13 @@ sequenceDiagram
   %% path: main
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
-  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`hub`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, `ingress`, or `nats`) and optional per-node `settings` patch
+  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`hub`, `app-dev`, `app-prod`, `database`, `websocket`, `mail-dev`, or `ingress`) and optional per-node `settings` patch
   Note over GW: Check recorded state<br/>WireGuard peer · role · settings · lock
   %%> Requirements:
   %%> - checks WireGuard peer identity and node access (`403`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - validates `role`, optional `settings` (including platform guards for `max_concurrent_vms`, `task_instances`, and `task_slots`), and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
   %%> - refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` in `settings` while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)
-  %%> - refuses protected roles `vpn` and `nats` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`); both can still be given at `node:add`, and `nats` moves only through dedicated broker adoption and relocation (later work)
+  %%> - refuses protected roles `vpn`, `dns` and `nats` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`); all three can still be given at `node:add`, and move only through `node:role:relocate`
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
   %%> - checks singleton ownership (`hub`, `vpn`, `websocket`, `nats` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
   %%> - the Hub's role is `hub` in every request and answer, and `gateway` is refused as unknown (`422 validation.failed`): adding `hub` to a node that recorded it as `gateway` renames the record, and is refused (`409 node_role.claim_busy`) while the held name is `pending` or `removing`; a rename that fails, or that a Hub restart interrupts, leaves only the name the node held
@@ -39,7 +39,7 @@ sequenceDiagram
     %% path: role-refused
     GW--xC: 422 validation.failed
     %%> When:
-    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown, is protected (`vpn` or `nats`), is a singleton already held by another node, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid
+    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown, is protected (`vpn`, `dns` or `nats`), is a singleton already held by another node, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid
   else unknown node
     %% path: node-not-found
     GW--xC: 404 not_found
@@ -72,9 +72,10 @@ sequenceDiagram
     else node is online
       GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout, carrying non-empty node `settings`) with step-keyed order ID `<operation>.role.add.<role>`
+      %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout) with step-keyed order ID `<operation>.role.add.<role>`
+      %%> - the order carries the node's role `settings`, its PKI when it serves sites, for an app role the PHP and Bun runtime set and the approved provider CLIs, and for `app-dev` the active `mail-dev` holder
       B->>N: Pull role.add order
-      Note over N: Install the role<br/>OS check · idempotent steps · digest
+      Note over N: Install the role<br/>OS check · idempotent steps · Instance image · digest
       %%> What it does:
       %%> - checks `/etc/os-release` first on every host-mutating role (`role.os_unsupported` if not Ubuntu 26.04 `resolute`) before touching the host
       %%> - persists Hub `settings` at `/var/lib/orbit/agent/role-settings.json` and runs idempotent steps under the node's role lock (`app-dev`: Incus container host, `orbit-proxy` egress proxy, Caddy, shared runtime; `app-prod`: Incus container host, `orbit-proxy` egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `mail-dev`: Caddy, Mailpit with SMTP on the node's WireGuard address and its UI on loopback, beside a Mailpit the node still runs itself, installed only once both answer; `ingress`: Caddy; `hub` or `gateway`: no extra node software; a rename only moves the node's role record to the new name, with no step, removal or restart)
@@ -85,7 +86,8 @@ sequenceDiagram
       %%> - on Instance hosts, the root agent publishes the bridge owner list at converge and refreshes it on create, destroy, start and stop. Both doors require a matching revision locked by a live Incus subscriber. Reconnection requires fresh inventory. The agent retries failed reads and running Instances awaiting DHCP without waiting for another lifecycle change. The services door requires a matching credential. If any allow list is active, an unknown source or unavailable list gets `403 egress.identity_unavailable` at the internet door. Otherwise public IPv4 remains available. Plain HTTP strips Orbit, proxy authorization and forwarding headers before direct or parent forwarding.
       %%> - routes every role download (packages, release Tools, APT signing keys, runtime archives) through the node's egress proxy when configured
       %%> - sends JetStream progress acks while running and stops at the first failing step, leaving completed changes in place
-      %%> - writes the step plan digest to the role mark after success and journals the result
+      %%> - ends an app role with its Instance image: a build container from the stock Ubuntu image runs the image's recipe through the node's egress proxy, stops and is published into the node's own Incus as `orbit-instance-<12 hex>`, which the alias `orbit-instance` then names. A recipe that already has its image builds nothing. The image never leaves the node
+      %%> - writes the step plan digest to the role mark after success, syncs the node's firewall with the role's ports, removes an app role's leftover runtime downloads and journals the result
       %% not built yet: role certificate signing during node:role:add
       opt role needs certificates (being built)
         Note over GW: Sign role certificates (being built)
@@ -106,6 +108,7 @@ sequenceDiagram
         %%> Result:
         %%> - for `websocket`, first configures the Instance listener (`websocket.listener`) and records `registry` in `result`; a failed listener setup marks the role `failed`
         %%> - for `mail-dev`, first publishes the private Route `mailpit.<suffix>` on the node; a failed publication marks the role `failed`
+        %%> - for `app-dev` and `app-prod`, which make the Instance bridge, binds an active websocket listener and the node's active database servers to the bridge before marking the role active (`bridge` in the role's outcome)
         %%> - sets the role to `active` in SQLite only after every step succeeded
         %%> - releases the node lock and marks `node.role_add` as `succeeded`
       else action fails or times out

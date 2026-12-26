@@ -31,6 +31,7 @@ export const catalog: Record<Topology, Proof[]> = {
       ],
       seconds: 240,
     },
+    { test: "node/add", chart: "node/add", covers: ["node/remove"], seconds: 180 },
     {
       test: "route/ingress",
       chart: "route/create",
