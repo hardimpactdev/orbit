@@ -5,13 +5,15 @@ sequenceDiagram
   %% lane Agent icon=terminal pill=mcp-caller tone=gray
   %% lane Server icon=server pill=conn-server tone=blue
   %% lane Desktop icon=browser pill=gpui-cef tone=purple
-  %% lane DeviceHost icon=mobile pill=sim-host tone=green
+  %% lane DeviceHost icon=server pill=orbit-host tone=green
   %% lane Hub icon=gateway pill=authority tone=amber
-  participant Agent as Coding Agent<br/>MCP tools · agent-device CLI
+  %% lane Mac icon=mobile pill=device-relay tone=green
+  participant Agent as Coding Agent<br/>MCP tools · device command
   participant Server as Conn Server<br/>conn-mcp · conn-preview · conn-devices
   participant Desktop as Conn Desktop (GPUI)<br/>conn-web (CEF) · conn-preview-driver
-  participant DeviceHost as Device Host (Mac)<br/>local or SSH · agent-device
+  participant DeviceHost as Instance host<br/>Orbit-services door · permitted Mac
   participant Hub as Orbit Hub<br/>node registry · device tokens
+  participant Mac as Mac<br/>device relay
   par Collaborative Browser flow
     Agent->>Server: Open or drive preview tab<br/>preview_open · preview_snapshot · preview_run
     %%> Routing rule:
@@ -31,14 +33,29 @@ sequenceDiagram
     Server-->>Agent: Tool result<br/>accessibilityTree · diagnostics
   and iOS Simulator / Android Emulator flow
     Agent->>Server: Discover & open device<br/>device_list -> device_open(hostId, deviceId)
-    %%> Multi-host support:
-    %%> - `conn-devices` discovers iOS Simulators and Android Emulators on the local Mac or across an SSH Mac host (essential when Conn Server runs inside a Linux Orbit container)
-    Server->>DeviceHost: Boot simulator & bind session
-    DeviceHost-->>Server: Pinned agent-device CLI command<br/>device ready
-    Server-->>Agent: Return bound agent-device command
-    Agent->>DeviceHost: Launch app, tap, type, inspect<br/>agent-device open/tap/type
-    %%> Direct driving:
-    %%> - Agents drive the device through the returned `agent-device` CLI (never raw `simctl`/`adb` UI hacks) and inspect pixels via `device_screenshot`
+    %%> Which Macs:
+    %%> - `hostId` is `node:<name>`; only Macs whose "Allow agents to use devices" setting is on are listed
+    %%> - the caller is a main thread with a live run; old device settings neither grant nor withhold access
+    Server->>DeviceHost: List Macs, read devices, open a session<br/>/api/v1/devices/nodes
+    %%> Permission:
+    %%> - the host asks the Hub for a fresh `agent` token before every operation, so nothing here caches one
+    alt the Hub refuses, or the Mac is offline
+      DeviceHost--xServer: Refusal code
+      Server--xAgent: Access denied, offline or simulators off, by Mac
+      %%> - the sessions on that Mac and their commands end
+    else permitted
+      DeviceHost-->>Server: Session and screen size
+      Server-->>Agent: Return a command bound to thread, agent session, Mac and device
+      Agent->>Server: Run one typed action<br/>POST /api/device-command
+      %%> What it takes:
+      %%> - `launch`, `tap`, `swipe`, `text` or `button`; a target, a session or another operation is refused
+      %%> - the caller proves its agent session with `CONN_DEVICE_CREDENTIAL`; the command line holds no secret
+      %%> - another thread, an ended session or an ended agent session is refused before the host is asked
+      Server->>DeviceHost: Send the action to the session's device
+      Agent->>Server: Look or finish<br/>device_screenshot · device_close
+      Server->>DeviceHost: Read the screen or close the session
+      %%> - the device keeps running; settling, archiving or deleting the thread closes its sessions too
+    end
   and Devices panel flow, for people
     Desktop->>Hub: Read the Macs and their switches<br/>GET /api/v1/nodes · on every node.updated
     %%> What the panel shows:
@@ -54,7 +71,7 @@ sequenceDiagram
     %%> - `read` for the device list, video, events and screenshots; `operate` for input, starting and powering off a device and launching an app
     %%> - One token opens one connection. A stream that reconnects asks for another one, and a refusal ends it.
     Hub-->>Desktop: Token and the Mac's WireGuard address
-    Desktop->>DeviceHost: List, start, watch, control and power off<br/>port 3790 · /v1/devices · /api/device-hub/vendor/...
+    Desktop->>Mac: List, start, watch, control and power off<br/>port 3790 · /v1/devices · /api/device-hub/vendor/...
     %%> - An emulator is known by its virtual device, not by its port: before input or a screenshot goes to it, the Mac's list has to show that device under that ID
     %%> - Works with "Allow agents to use devices" off
     %%> - When the Mac goes offline its stream ends at once, and the thread's device streams again once the Mac is back

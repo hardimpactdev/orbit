@@ -1362,6 +1362,7 @@ counted as a separate profile row.
 | `POST /api/attachments/upload/:token` | yes | attachment upload |
 | `GET /api/preview-stream/ws` | yes | authenticated browser stream |
 | `* /api/device-hub/*` | yes | Device panel streams, input and screenshots, proxied to the host's hub |
+| `POST /api/device-command` | yes | one typed action of the command `device_open` returned, from this machine only |
 | `POST /mcp` | yes | MCP requests |
 | `DELETE /mcp` | yes | MCP session close |
 | `GET /api/settings/provider-instances` | yes | Orbit reads the provider instances it provisioned, secrets redacted (`providers:manage`) |

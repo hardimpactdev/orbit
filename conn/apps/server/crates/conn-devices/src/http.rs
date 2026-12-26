@@ -1,5 +1,6 @@
-//! HTTP/1 to the device hub and the agent-device daemon. Both listen on loopback (an SSH
-//! forward for a remote host), so this client speaks plain HTTP to `127.0.0.1` only.
+//! HTTP/1 to the device hub and the agent-device daemon, which listen on loopback (an SSH
+//! forward for a remote host), and to the host's Orbit-services door on the Instance's private
+//! bridge. This client speaks plain HTTP and uses no proxy.
 
 use std::time::Duration;
 
@@ -29,13 +30,16 @@ fn authority(url: &str) -> Result<String, String> {
 
 /// Sends one request on a new connection. The connection runs in its own task until the
 /// response body is read or dropped, so a caller can stream the body.
-pub async fn send<B>(request: Request<B>) -> Result<Response<Incoming>, String>
+pub async fn send<B>(mut request: Request<B>) -> Result<Response<Incoming>, String>
 where
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let address = authority(&request.uri().to_string())?;
+    // A server is asked in origin form; the door refuses the absolute form, which is a proxy's.
+    let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
+    *request.uri_mut() = path.parse().map_err(|_| "invalid path".to_owned())?;
     let stream = tokio::net::TcpStream::connect(&address)
         .await
         .map_err(|e| format!("connect {address}: {e}"))?;
@@ -133,5 +137,26 @@ mod tests {
             "authority"
         );
         assert!(authority("https://x").is_err(), "https refused");
+    }
+
+    /// The host's door refuses a request in absolute form.
+    #[tokio::test(flavor = "current_thread")]
+    async fn device_session_asks_in_origin_form() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a/b?c=1", listener.local_addr().unwrap());
+        let served = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = vec![0; 1024];
+            let read = stream.read(&mut head).await.unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            head.truncate(read);
+            String::from_utf8(head).unwrap()
+        };
+        let asked = fetch("GET", &url, &[], None, Duration::from_secs(5), 1024);
+        let (head, answer) = tokio::join!(served, asked);
+        assert!(head.starts_with("GET /a/b?c=1 HTTP/1.1\r\n"), "{head}");
+        assert_eq!(answer.map(|a| a.status), Ok(200), "answer");
     }
 }

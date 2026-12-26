@@ -162,9 +162,10 @@ Where they differ, because the engine does not do it yet:
   item, and the client shows its `sentMessage`. Our engine sends tool items whole (no wire
   projection, no bounded history yet), so the item reaches the client with its output.
 - Results keep the TS keys; serde_json sorts keys, so the `text` copy orders them differently.
-- Device tools (`tools/devices.rs`): the logic is `conn_devices::tool_api`; a thread has the
-  `device` capability when its provider session started with device support and agent access
-  on, as upstream grants it.
+- Device tools (`tools/devices.rs`): the logic is `conn_devices::tool_api`. A main thread has the
+  `device` capability when the server reaches Macs through its Instance's host; other callers are
+  not shown the tools. The old device settings neither grant nor withhold it. The Hub decides per
+  Mac, on each operation.
 
 A tool we do not serve is not listed: an unknown tool is `-32602 Tool 'x' not found`, as the upstream
 server answers a hidden one.

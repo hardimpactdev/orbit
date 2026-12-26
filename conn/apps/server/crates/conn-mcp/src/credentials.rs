@@ -20,7 +20,8 @@ pub struct ThreadCredentialRequest {
     pub thread_id: String,
     pub provider_instance_id: String,
     pub preview: bool,
-    /// Device tools, captured when the provider session starts (`agentAccessSettings`).
+    /// Device tools: a main thread of a server that reaches Macs. No setting here grants or
+    /// withholds them; the Hub decides per Mac, on each operation.
     pub device: bool,
     /// A delegated child task.
     pub subagent: bool,
@@ -28,6 +29,8 @@ pub struct ThreadCredentialRequest {
 
 struct Record {
     caller: ThreadCaller,
+    /// The hash of the token's device credential (`conn_provider::device_credential`).
+    device_credential: [u8; 32],
     /// A shared provider process still holds the grants it was configured with.
     downgraded: bool,
     /// The main thread's device access a downgrade took, so a promote can give it back.
@@ -72,6 +75,7 @@ impl Credentials {
             hash(&token),
             Record {
                 caller: caller.clone(),
+                device_credential: hash(&conn_provider::device_credential(&token)),
                 downgraded: false,
                 main_device: None,
                 last_alive: Mark::now(),
@@ -117,6 +121,19 @@ impl Credentials {
                 && caller.preview == request.preview
                 && caller.device == request.device
         })
+    }
+
+    /// The caller that holds the device `credential`, while its token still resolves.
+    pub(crate) fn resolve_device(&self, credential: &str) -> Option<ThreadCaller> {
+        let (now, credential) = (Mark::now(), hash(credential));
+        self.records
+            .values()
+            .find(|record| {
+                record.device_credential == credential
+                    && !record.expired
+                    && record.last_alive.elapsed_to(&now) <= LIVENESS
+            })
+            .map(|record| record.caller.clone())
     }
 
     pub(crate) fn mark_subagent(&mut self, thread_id: &str) {

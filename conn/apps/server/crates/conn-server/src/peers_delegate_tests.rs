@@ -74,6 +74,17 @@ impl Server {
             peers: Some(peers.clone()),
             environment: Some(environment.clone()),
             engine: Some(engine.clone()),
+            features: crate::feature_ports::ServerFeatures {
+                devices: Some(crate::methods::devices::start_with(
+                    environment.clone(),
+                    Some(conn_devices::MacAccess {
+                        door: "http://127.0.0.1:9".into(),
+                        credential: "synthetic".into(),
+                        program: "conn-server".into(),
+                    }),
+                )),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mcp = crate::routes::mcp::service(&deps, addr).unwrap();
@@ -241,14 +252,15 @@ impl Server {
 #[tokio::test(flavor = "current_thread")]
 async fn codex_direct_listing_over_http() {
     let server = Server::start("codex-list", "Local", None).await;
-    let agent = |thread_id: &str, subagent| {
+    let agent = |thread_id: &str, subagent: bool| {
         let entry = server
             .mcp
             .issue_thread_credential(conn_mcp::ThreadCredentialRequest {
                 thread_id: thread_id.into(),
                 provider_instance_id: "codex".into(),
                 preview: false,
-                device: false,
+                // As the engine host grants it on a server that reaches Macs.
+                device: !subagent,
                 subagent,
             });
         Secret::new(

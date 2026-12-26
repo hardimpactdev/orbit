@@ -431,9 +431,30 @@ enum Role {
     LinkedChild,
 }
 
+/// Whether the server reaches Macs for its agents' device tools.
+#[derive(Clone, Copy, PartialEq)]
+enum Macs {
+    Reached,
+    None,
+}
+
+struct Settings(Arc<conn_server::environment::Environment>);
+
+impl conn_devices::SettingsAccess for Settings {
+    fn read(&self) -> serde_json::Map<String, Value> {
+        self.0.settings.raw()
+    }
+    fn update(&self, _: Value) -> conn_devices::BoxFuture<'static, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.settings.subscribe()
+    }
+}
+
 /// Drive the real engine, Host and provider through credential issuance to the stub's
 /// turn/start. A link alone is not a delegation.
-async fn codex_context(role: Role, mut settings: Value) -> Value {
+async fn codex_context(role: Role, mut settings: Value, macs: Macs) -> Value {
     use conn_server::{
         environment::Environment,
         host::{EngineHooks, Host},
@@ -478,13 +499,31 @@ async fn codex_context(role: Role, mut settings: Value) -> Value {
     ))];
     config.host = Some(host.clone());
     let engine = Arc::new(SqliteEngine::open(config).unwrap());
+    let devices = conn_devices::Devices::start(conn_devices::Config {
+        state_dir: dir.clone(),
+        base_dir: dir.clone(),
+        cwd: dir.clone(),
+        environment_id: environment.environment_id().to_owned(),
+        settings: Arc::new(Settings(environment.clone())),
+        macs: (macs == Macs::Reached).then(|| conn_devices::MacAccess {
+            door: "http://127.0.0.1:9".into(),
+            credential: "synthetic".into(),
+            program: "conn-server".into(),
+        }),
+    });
+    let features = conn_server::feature_ports::ServerFeatures {
+        devices: Some(devices),
+        ..Default::default()
+    };
     let deps = Deps {
         environment: Some(environment),
         engine: Some(engine.clone()),
+        features: features.clone(),
         ..Deps::default()
     };
     host.attach(EngineHooks {
         mcp: Some(mcp::service(&deps, "127.0.0.1:9".parse().unwrap()).unwrap()),
+        features,
         ..EngineHooks::default()
     })
     .unwrap();
@@ -538,39 +577,45 @@ async fn codex_context(role: Role, mut settings: Value) -> Value {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn codex_main_uses_effective_browser_and_device_settings() {
-    for (role, settings, browser, device) in [
-        (Role::Main, json!({}), true, false),
+async fn codex_main_uses_effective_browser_settings_and_the_reach_to_macs() {
+    for (role, settings, browser, macs) in [
+        (Role::Main, json!({}), true, Macs::Reached),
+        (
+            Role::Main,
+            json!({"enableDeviceSupport": true, "enableAgentDeviceAccess": true}),
+            true,
+            Macs::None,
+        ),
         (
             Role::Main,
             json!({"enableAgentBrowserAccess":false}),
             false,
-            false,
+            Macs::None,
         ),
         (
             Role::LinkedMain,
             json!({
                 "enableAgentBrowserAccess": false,
                 "project": {"enableAgentBrowserAccess": true},
-                "enableDeviceSupport": true,
-                "enableAgentDeviceAccess": true
+                "enableDeviceSupport": false,
+                "enableAgentDeviceAccess": false
             }),
             true,
-            true,
+            Macs::Reached,
         ),
         (
             Role::Main,
             json!({
                 "enableAgentBrowserAccess": true,
                 "project": {"enableAgentBrowserAccess": false},
-                "enableDeviceSupport": true,
-                "enableAgentDeviceAccess": true
+                "enableDeviceSupport": false,
+                "enableAgentDeviceAccess": false
             }),
             false,
-            true,
+            Macs::Reached,
         ),
     ] {
-        let context = codex_context(role, settings.clone()).await;
+        let context = codex_context(role, settings.clone(), macs).await;
         let visuals = context["conn_orchestration_03"]["value"].as_str().unwrap();
         let tools = context["conn_tools"]["value"].as_str().unwrap_or_default();
         assert_eq!(tools.contains("preview_run"), browser, "tools {settings}");
@@ -579,7 +624,11 @@ async fn codex_main_uses_effective_browser_and_device_settings() {
             browser,
             "visuals {settings}"
         );
-        assert_eq!(tools.contains("device_open"), device, "{settings}");
+        assert_eq!(
+            tools.contains("device_open"),
+            macs == Macs::Reached,
+            "{settings}"
+        );
         if !browser {
             assert!(!context.to_string().contains("preview_"), "{settings}");
             assert!(!tools.contains("## Conn browser"), "{settings}");
@@ -600,7 +649,7 @@ async fn check_child_context(role: Role) {
         "enableDeviceSupport": true,
         "enableAgentDeviceAccess": true
     });
-    let context = codex_context(role, settings).await;
+    let context = codex_context(role, settings, Macs::Reached).await;
     let text = context.to_string();
     for tool in ["preview_", "device_", "request_secret", "html_render"] {
         assert!(!text.contains(tool), "child was told to use {tool}");

@@ -207,6 +207,11 @@ pub trait EngineHost: Send + Sync {
     /// A provider session closed: revoke what [`EngineHost::agent_tools`] issued under `key`.
     fn session_closed(&self, _key: &str) {}
 
+    /// The provider session that held the tools under `key` ended. A shared process may keep the
+    /// tools for the thread's next session, so what belongs to one session ends here, not in
+    /// [`EngineHost::session_closed`].
+    fn session_ended(&self, _key: &str) {}
+
     /// A live provider session ended, whether or not it revoked agent tools: a folder it held
     /// may be free now.
     fn session_released(&self) {}

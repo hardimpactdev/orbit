@@ -672,6 +672,7 @@ dependencies = [
 name = "conn-devices"
 version = "0.7.7"
 dependencies = [
+ "conn-hub-api",
  "conn-support",
  "http-body-util",
  "hyper",

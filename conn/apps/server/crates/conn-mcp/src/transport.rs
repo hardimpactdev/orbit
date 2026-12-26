@@ -234,10 +234,15 @@ fn list_tools(service: &McpService, caller: &Caller, headers: &HeaderMap, forge:
                         .as_ref()
                         .is_none_or(|loaded| loaded.listed(&thread.provider_session_id, name))
                     && catalog::offered_to(name, caller, links, forge)
+                    && service.shows(name, caller)
             });
         }
     }
-    catalog::list_for(caller, links, forge)
+    catalog::list_filtered(|name| {
+        name != "tool_search"
+            && catalog::offered_to(name, caller, links, forge)
+            && service.shows(name, caller)
+    })
 }
 
 async fn call(

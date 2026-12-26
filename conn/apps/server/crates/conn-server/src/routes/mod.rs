@@ -7,6 +7,7 @@ use axum::Router;
 use crate::AppState;
 
 mod assets;
+mod device_command;
 mod device_hub;
 mod hooks;
 pub mod mcp;
@@ -18,6 +19,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .merge(mcp::router())
         .merge(assets::router())
+        .merge(device_command::router())
         .merge(device_hub::router())
         .merge(hooks::router())
         .merge(orbit::router())

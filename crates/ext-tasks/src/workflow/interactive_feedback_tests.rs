@@ -1588,6 +1588,7 @@ async fn task_objective_upgrade_preserves_custom_review_criteria_in_both_prompts
         &commit(NEW),
         None,
         context::ConflictScope::Draft,
+        None,
         workflow.feedback_source.as_deref(),
     )
     .await
