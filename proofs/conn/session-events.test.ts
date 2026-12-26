@@ -126,10 +126,18 @@ test(
         protect(data.access_token);
         expect([reply.status, reply.headers["cache-control"], data.environment_id, data.token_type, data.expires_at, "pairing_id" in data]).toEqual([200, "no-store", conn.environment_id, "Bearer", null, false]);
         // The token opens this very server, and nothing without it does.
-        const opens = (headers: string[]) => request(w, new URL("/api/orchestration/shell", conn.url).href, "GET", undefined, { as: node, headers }).status;
-        const protocol = "X-T3-Orchestration-Protocol: 2";
-        const bearer = [protocol, "Authorization: Bearer " + data.access_token];
-        const before = [opens(bearer), opens([protocol])];
+        // It reaches curl in a file of the Node's root, on stdin, and is on no command line.
+        const file = "/run/proof-bearer";
+        const opens = (token?: string) => {
+          try {
+            if (token) exec(w, node, ["bash", "-c", 'umask 077; cat >"$1"', "bearer", file], `Authorization: Bearer ${token}\n`);
+            const headers = ["X-T3-Orchestration-Protocol: 2", ...(token ? ["@" + file] : [])];
+            return request(w, new URL("/api/orchestration/shell", conn.url).href, "GET", undefined, { as: node, headers }).status;
+          } finally {
+            exec(w, node, ["rm", "-f", file]);
+          }
+        };
+        const before = [opens(data.access_token), opens()];
         expect(before).toEqual([200, 401]);
 
         const filed = quiet(() => ok("PUT", filings + "/thread-proof", { project_id: shop.id }, as)).data;
@@ -146,7 +154,7 @@ test(
         const done = await wait(revoked.id);
         expect(done).toMatchObject({ status: "succeeded", result: { consumer: guest, serving: node } });
         expect(done.result.instances).toEqual([{ instance_id: home.id, revoked: [expect.any(String)], absent: [] }].map((row) => expect.objectContaining(row)));
-        expect(opens(bearer)).toBe(401);
+        expect(opens(data.access_token)).toBe(401);
         refuse([
           [403, "node_access.required", "GET", session, undefined, as],
           [403, "node_access.required", "GET", "/operations/" + held.id, undefined, as],

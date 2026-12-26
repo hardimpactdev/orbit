@@ -2,6 +2,7 @@ import "./env";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { parseStationSidecar, resolveStation, selectLatestStation, validateStationPin } from "../lib/apps";
 import { hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
 import { sources, verifiedConnServer } from "../lib/conn-server";
@@ -77,6 +78,23 @@ test("every checkout and the candidate build use the workflow commit", () => {
     const checkout = steps.find((s: any) => s.uses?.startsWith("actions/checkout@"));
     expect(checkout.with.ref).toBe("${{ github.sha }}");
   }
+});
+
+// WORLD_BIN stands for a finished build, which nobody may add to. The build job makes one, so its
+// steps must see none. This imports the module as each step would, and asks where it builds.
+test("the Conn Server is built where the next step packs it", () => {
+  const { steps } = jobs.build;
+  const at = (name: string) => steps.findIndex((s: any) => s.name === name);
+  const build = steps[at("Build the Conn Server")];
+  expect(build.run).toContain("bun proofs/lib/conn-server.ts");
+  expect(at("Pack locked candidates")).toBeGreaterThan(at("Build the Conn Server"));
+  const folder = (env: object) => {
+    const { CARGO_TARGET_DIR: _, ...own } = process.env;
+    const code = 'console.log((await import("./proofs/lib/conn-server.ts")).folder)';
+    return Bun.spawnSync([process.execPath, "-e", code], { env: { ...own, ...env } }).stdout.toString().trim();
+  };
+  expect(folder({ ...workflow.env, ...jobs.build.env, ...build.env })).toBe(resolve("target/proof-conn-server"));
+  expect(folder(workflow.env)).toBe("/tmp/proof-bin/proof-conn-server");
 });
 
 // Run the actual producer and consumer shell steps.

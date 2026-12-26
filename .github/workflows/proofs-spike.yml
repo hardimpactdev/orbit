@@ -87,6 +87,9 @@ jobs:
       # The proofs that run an agent need this checkout's own. It has another toolchain.
       - name: Build the Conn Server
         timeout-minutes: 40
+        # Built into target, where the next step packs it. WORLD_BIN names a build somebody else made.
+        env:
+          WORLD_BIN: ""
         run: |
           sudo apt-get update -q -o Acquire::Retries=3
           sudo apt-get install -y -q -o Acquire::Retries=3 musl-tools

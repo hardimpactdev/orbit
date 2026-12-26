@@ -183,7 +183,7 @@ test(
         expect([page("/"), page("/", [], node)]).toEqual(["200", "403"]);
         // Only the Node that hosts Grafana may say for whom it asks.
         const asks = (as: Guest, headers: string[] = []) => request(w, "/metrics/grafana/authorize", "GET", undefined, { as, headers }).status;
-        expect([asks("gateway"), asks("denied"), asks("gateway", ["X-Orbit-Forwarded-Peer: " + otherIp])]).toEqual([204, 403, expect.any(Number)]);
+        expect([asks("gateway"), asks("denied"), asks("gateway", ["X-Orbit-Forwarded-Peer: " + otherIp])]).toEqual([204, 403, 403]);
         refuse([[403, "metrics.scraper_required", "GET", "/metrics/discovery"]]);
       });
 
@@ -267,6 +267,48 @@ test(
         expect(stored).not.toContain(key);
         expect(ok("DELETE", path).data.configured).toBe(false);
         await run("DELETE", "/analytics", undefined, { kind: "analytics.disable", seconds: 30 });
+      });
+
+      // No stack runs here, so a source that is accepted ends at the missing stack.
+      await section(observations, "which Route of a production Instance is tracked", async () => {
+        const front = "proof-analytics-front.example.com", direct = "proof-analytics.test";
+        // A public Route has its Node ask Let's Encrypt for a certificate. No proof may do that.
+        script(w, other, "echo '127.0.0.1 acme-v02.api.letsencrypt.org' >>/etc/hosts");
+        await awake(instance.id);
+        const cloned = await run("POST", `/instances/${instance.id}/clone`, { node: other, name: "production", domain: direct }, { kind: "instance.clone", seconds: 300 });
+        const id = cloned.input.instance_id as number;
+        expect(show(id)).toMatchObject({ kind: "production", status: "active", node: other, domain: direct });
+        const at = `/instances/${id}/analytics`;
+        const tracked = () => ok("GET", at).data;
+        const route = async (domain: string, more: object) =>
+          (await run("POST", "/routes", { domain, node: other, ...more }, { kind: "route.create", node: other, seconds: 180 })).input.route_id as number;
+        type Refused = [number, string, string, string, object?];
+        const missing = (body?: object): Refused => [409, "analytics.assignment_missing", "POST", at, body];
+
+        const routes = [await route(front, { publication: "public", upstream: "https://" + direct })];
+        refuse(
+          [
+            [422, "validation.failed", "POST", at, { domain: front, extra: 1 }],
+            [409, "analytics.source_unavailable", "POST", at, { domain: "proof-analytics-unknown.example.com" }],
+            missing(),
+            missing({ domain: direct }),
+            missing({ domain: front }),
+          ],
+          tracked,
+        );
+        // Which one it takes by itself shows once the name it would track the front under is taken.
+        routes.push(await route("analytics." + front, { publication: "public", upstream: "http://127.0.0.1:18080" }));
+        refuse([[409, "analytics.host_taken", "POST", at], [409, "analytics.host_taken", "POST", at, { domain: front }], missing({ domain: direct })], tracked);
+        await run("DELETE", "/routes/" + routes.pop(), undefined, { kind: "route.destroy", node: other, seconds: 60 });
+
+        // With a second public Route in front, somebody has to say which.
+        routes.push(await route("www." + front, { publication: "public", upstream: `https://${direct}:443` }));
+        refuse([[409, "analytics.source_ambiguous", "POST", at], missing({ domain: front })], tracked);
+        expect(tracked()).toMatchObject({ instance_id: id, enabled: false, hosts: [] });
+
+        for (const id of routes) await run("DELETE", "/routes/" + id, undefined, { kind: "route.destroy", node: other, seconds: 60 });
+        await run("DELETE", "/instances/" + id, undefined, { kind: "instance.destroy", node: other, seconds: 120 });
+        outcomes.push({ id: "analytics-source", lane: "N", status: "refused", code: "analytics.source_ambiguous" });
       });
 
       await section(observations, "teardown", async () => {

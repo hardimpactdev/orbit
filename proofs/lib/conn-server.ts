@@ -8,7 +8,7 @@ import { development } from "./instances";
 import type { Node } from "./topology";
 
 // Beside the other candidates when somebody else built them.
-const folder = resolve(process.env.WORLD_BIN || target, "proof-conn-server");
+export const folder = resolve(process.env.WORLD_BIN || target, "proof-conn-server");
 const manifest = folder + "/build.json";
 // Everything it is compiled and packed from. The same trees make the same server, so a commit
 // that touches neither keeps the build.
