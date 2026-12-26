@@ -4,8 +4,8 @@
 //! - [`out_bucket`] `<prefix>-out-<node>`: the node writes its exports there. It may only publish into the bucket's
 //!   subjects ([`chunk_subject`], [`meta_subject`]); it has no read API on any bucket.
 //! - [`in_bucket`] `<prefix>-in-<node>`: only the Gateway writes there. The node reads an object through the Gateway's
-//!   object relay ([`crate::subject::object_read`]), one chunk per request; the Gateway answers only on the node's own
-//!   inbox.
+//!   object relay ([`crate::subject::object_read`]), one window of chunks per request: the Gateway checks the request and
+//!   has `nats-server` send the chunks straight to the node's own inbox (a batched JetStream direct get).
 //!
 //! A node never holds a JetStream read API: the server sends a read's answer to whatever reply subject the request
 //! names, so a node that could read stored bytes could publish them on any subject, another node's orders included.
@@ -13,9 +13,15 @@
 use async_nats::HeaderMap;
 use async_nats::jetstream::object_store::{ObjectInfo, ObjectOptions};
 use base64::Engine as _;
+use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_nats;
 
 /// `<prefix>-in-<node>`: what the Gateway hands node `node`.
 pub fn in_bucket(prefix: &str, node: &str) -> String {
@@ -47,15 +53,34 @@ pub fn meta_subject(bucket: &str, name: &str) -> String {
     format!("$O.{bucket}.M.{encoded}")
 }
 
-/// A node's request for the next chunk of object `name` in its own in-bucket: the first chunk stored after stream
-/// sequence `after` (0 for the first chunk).
+/// A node's request for the next chunks of object `name` in its own in-bucket: those stored after stream sequence
+/// `after` (0 for the first chunk).
+///
+/// With `batch`, `nats-server` answers with up to `batch` chunks, stopping once `max_bytes` are sent, and then a
+/// `204 EOB` that says how many chunks are left. The Gateway caps both. Without `batch`, the Gateway answers with one
+/// chunk under [`SEQ_HEADER`]. In both cases it refuses or ends a read itself with [`STATUS_HEADER`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadRequest {
     pub name: String,
     pub after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
-/// The header of a relay answer that carries a chunk: the chunk's stream sequence, the `after` of the next request.
+/// The window a [`Reader`] asks for: at most this many chunks and bytes in flight to the node.
+const WINDOW_CHUNKS: u32 = 8;
+const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How long a [`Reader`] waits for each message of a window when its client has no request timeout.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The headers `nats-server` puts on a direct get's chunks (sequence) and on its `204 EOB` (chunks left).
+const NATS_SEQUENCE: &str = "Nats-Sequence";
+const NATS_NUM_PENDING: &str = "Nats-Num-Pending";
+
+/// The header of a relay answer that carries a single chunk: the chunk's stream sequence, the `after` of the next request.
 pub const SEQ_HEADER: &str = "Orbit-Object-Seq";
 /// The header of a relay answer without a chunk, with one of [`END`], [`MISSING`] or [`FAILED`].
 pub const STATUS_HEADER: &str = "Orbit-Object-Status";
@@ -243,14 +268,72 @@ impl std::fmt::Display for ReadError {
     }
 }
 
-/// Reads object `name` from the node's own in-bucket through the Gateway's object relay, one chunk per request. The
-/// request goes with a reply subject in the node's inbox (the client's inbox prefix), where the relay answers.
+/// One message of the answer to a [`ReadRequest`].
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    /// A chunk of a window, with its stream sequence.
+    Chunk(u64),
+    /// The window is over; this many chunks follow it.
+    WindowEnd(u64),
+    /// The only chunk of the answer, from a Gateway that sends one chunk per request.
+    Single(u64),
+    /// No chunk follows `after`.
+    End,
+    Missing,
+}
+
+fn reply(message: &async_nats::Message) -> Result<Reply, ReadError> {
+    let header = |name: &str| {
+        message
+            .headers
+            .as_ref()
+            .and_then(|h| h.get(name))
+            .map(|v| v.as_str())
+    };
+    let number = |value: Option<&str>, what: &str| {
+        value
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| ReadError::Failed(format!("an unreadable {what}")))
+    };
+    if let Some(status) = message.status {
+        return match status.as_u16() {
+            204 => number(header(NATS_NUM_PENDING), "chunk count").map(Reply::WindowEnd),
+            404 => Ok(Reply::End),
+            other => Err(ReadError::Failed(format!("unexpected status {other}"))),
+        };
+    }
+    if let Some(seq) = header(NATS_SEQUENCE) {
+        return number(Some(seq), "chunk sequence").map(Reply::Chunk);
+    }
+    if let Some(seq) = header(SEQ_HEADER) {
+        return number(Some(seq), "chunk sequence").map(Reply::Single);
+    }
+    match header(STATUS_HEADER) {
+        Some(END) => Ok(Reply::End),
+        Some(MISSING) => Ok(Reply::Missing),
+        _ => Err(ReadError::Failed(
+            "the relay could not read the object".into(),
+        )),
+    }
+}
+
+/// The answer to one [`ReadRequest`], on an inbox of its own.
+struct Window {
+    messages: async_nats::Subscriber,
+    /// Whether a chunk of it arrived.
+    started: bool,
+}
+
+/// Reads object `name` from the node's own in-bucket through the Gateway's object relay, one window of chunks per
+/// request. Each request goes with a fresh reply subject in the node's inbox (the client's inbox prefix), where the
+/// chunks arrive. The next window is requested once the caller took every chunk of the last one.
 pub struct Reader {
     client: async_nats::Client,
     subject: String,
     name: String,
     after: u64,
     done: bool,
+    window: Option<Window>,
 }
 
 impl Reader {
@@ -261,6 +344,7 @@ impl Reader {
             name: name.to_owned(),
             after: 0,
             done: false,
+            window: None,
         }
     }
 
@@ -269,39 +353,85 @@ impl Reader {
         if self.done {
             return Ok(None);
         }
+        let chunk = self.read().await;
+        match chunk {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.done = true;
+                self.window = None;
+            }
+            Err(_) => self.window = None,
+        }
+        chunk
+    }
+
+    async fn read(&mut self) -> Result<Option<bytes::Bytes>, ReadError> {
+        let wait = self.client.timeout().unwrap_or(REPLY_TIMEOUT);
+        loop {
+            let window = match &mut self.window {
+                Some(window) => window,
+                None => {
+                    let window = self.request().await?;
+                    self.window.insert(window)
+                }
+            };
+            let message = tokio::time::timeout(wait, window.messages.next())
+                .await
+                .map_err(|_| ReadError::Failed("the answer timed out".into()))?
+                .ok_or_else(|| ReadError::Failed("the connection closed".into()))?;
+            match (reply(&message)?, window.started) {
+                (Reply::Chunk(seq), _) => {
+                    window.started = true;
+                    self.advance(seq)?;
+                    return Ok(Some(message.payload));
+                }
+                (Reply::Single(seq), false) => {
+                    self.window = None;
+                    self.advance(seq)?;
+                    return Ok(Some(message.payload));
+                }
+                (Reply::WindowEnd(0), true) | (Reply::End, false) => return Ok(None),
+                (Reply::WindowEnd(_), true) => self.window = None,
+                (Reply::Missing, false) => return Err(ReadError::Missing),
+                (reply, _) => {
+                    return Err(ReadError::Failed(format!("an unexpected reply: {reply:?}")));
+                }
+            }
+        }
+    }
+
+    async fn request(&self) -> Result<Window, ReadError> {
+        let failed = |e: &dyn std::fmt::Display| ReadError::Failed(e.to_string());
         let request = serde_json::to_vec(&ReadRequest {
             name: self.name.clone(),
             after: self.after,
+            batch: Some(WINDOW_CHUNKS),
+            max_bytes: Some(WINDOW_BYTES),
         })
-        .map_err(|e| ReadError::Failed(e.to_string()))?;
-        let answer = self
+        .map_err(|e| failed(&e))?;
+        let inbox = self.client.new_inbox();
+        let messages = self
             .client
-            .request(self.subject.clone(), request.into())
+            .subscribe(inbox.clone())
             .await
-            .map_err(|e| ReadError::Failed(e.to_string()))?;
-        let header = |name: &str| {
-            answer
-                .headers
-                .as_ref()
-                .and_then(|h| h.get(name))
-                .map(|v| v.as_str().to_owned())
-        };
-        if let Some(seq) = header(SEQ_HEADER) {
-            self.after = seq
-                .parse()
-                .map_err(|_| ReadError::Failed("an unreadable chunk sequence".into()))?;
-            return Ok(Some(answer.payload));
+            .map_err(|e| failed(&e))?;
+        self.client
+            .publish_with_reply(self.subject.clone(), inbox, request.into())
+            .await
+            .map_err(|e| failed(&e))?;
+        Ok(Window {
+            messages,
+            started: false,
+        })
+    }
+
+    /// Moves past the chunk at `seq`. Chunks come in stream order, so a repeated one would corrupt the object.
+    fn advance(&mut self, seq: u64) -> Result<(), ReadError> {
+        if seq <= self.after {
+            return Err(ReadError::Failed("a chunk out of order".into()));
         }
-        match header(STATUS_HEADER).as_deref() {
-            Some(END) => {
-                self.done = true;
-                Ok(None)
-            }
-            Some(MISSING) => Err(ReadError::Missing),
-            _ => Err(ReadError::Failed(
-                "the relay could not read the object".into(),
-            )),
-        }
+        self.after = seq;
+        Ok(())
     }
 }
 
@@ -360,5 +490,266 @@ mod tests {
             Some("sub")
         );
         assert!(plain_meta.get(EXPECTED_LAST_SUBJECT_SEQUENCE).is_none());
+    }
+
+    #[test]
+    fn a_read_request_carries_its_window_only_when_set() {
+        let single = r#"{"name":"dump","after":7}"#;
+        let request = ReadRequest {
+            name: "dump".into(),
+            after: 7,
+            batch: None,
+            max_bytes: None,
+        };
+        assert_eq!(serde_json::to_string(&request).unwrap(), single);
+        assert_eq!(
+            serde_json::from_str::<ReadRequest>(single).unwrap(),
+            request
+        );
+        let window = ReadRequest {
+            batch: Some(8),
+            max_bytes: Some(4_194_304),
+            ..request
+        };
+        let json = serde_json::to_string(&window).unwrap();
+        assert_eq!(
+            json,
+            r#"{"name":"dump","after":7,"batch":8,"max_bytes":4194304}"#
+        );
+        assert_eq!(serde_json::from_str::<ReadRequest>(&json).unwrap(), window);
+    }
+
+    #[test]
+    fn each_reply_reads_as_what_its_sender_meant() {
+        let read = |status: Option<u16>, headers: &[(&str, &str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in headers {
+                map.insert(*name, *value);
+            }
+            reply(&async_nats::Message {
+                subject: "_INBOX.n1.x".into(),
+                reply: None,
+                payload: bytes::Bytes::new(),
+                headers: Some(map),
+                status: status.map(|s| async_nats::StatusCode::from_u16(s).unwrap()),
+                description: None,
+                length: 0,
+            })
+        };
+        let pending = |n| [(NATS_NUM_PENDING, n)];
+        assert_eq!(read(None, &[(NATS_SEQUENCE, "9")]), Ok(Reply::Chunk(9)));
+        assert_eq!(read(Some(204), &pending("0")), Ok(Reply::WindowEnd(0)));
+        assert_eq!(read(Some(204), &pending("12")), Ok(Reply::WindowEnd(12)));
+        assert_eq!(read(Some(404), &[]), Ok(Reply::End));
+        assert_eq!(read(None, &[(SEQ_HEADER, "9")]), Ok(Reply::Single(9)));
+        assert_eq!(read(None, &[(STATUS_HEADER, END)]), Ok(Reply::End));
+        assert_eq!(read(None, &[(STATUS_HEADER, MISSING)]), Ok(Reply::Missing));
+        for failed in [
+            read(None, &[(STATUS_HEADER, FAILED)]),
+            read(None, &[]),
+            read(None, &[(NATS_SEQUENCE, "x")]),
+            read(None, &[(SEQ_HEADER, "x")]),
+            read(Some(204), &[]),
+            read(Some(408), &[]),
+            read(Some(503), &[]),
+        ] {
+            assert!(matches!(failed, Err(ReadError::Failed(_))), "{failed:?}");
+        }
+    }
+
+    /// The node's client; a silent relay fails a read after a second.
+    async fn node(nats: &test_nats::DisposableNats) -> async_nats::Client {
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(crate::subject::inbox("n1"))
+            .request_timeout(Some(Duration::from_secs(1)))
+            .connect(&nats.url)
+            .await
+            .unwrap()
+    }
+
+    /// Answers node `n1`'s read requests with `answer`, which gets each request and its reply subject.
+    async fn relay<F: Future<Output = ()> + Send>(
+        client: &async_nats::Client,
+        answer: impl Fn(async_nats::Client, ReadRequest, async_nats::Subject) -> F + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut requests = client
+            .subscribe(crate::subject::object_read("orbit", "n1"))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let client = client.clone();
+        tokio::spawn(async move {
+            while let Some(message) = requests.next().await {
+                let request = serde_json::from_slice(&message.payload).unwrap();
+                answer(client.clone(), request, message.reply.unwrap()).await;
+            }
+        })
+    }
+
+    async fn send(client: &async_nats::Client, to: async_nats::Subject, header: (&str, &str)) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header.0, header.1);
+        client
+            .publish_with_headers(to, headers, "chunk".into())
+            .await
+            .unwrap();
+    }
+
+    fn reader(client: &async_nats::Client, name: &str) -> Reader {
+        Reader::new(client.clone(), "orbit", "n1", name)
+    }
+
+    async fn read_all(mut reader: Reader) -> Result<Vec<u8>, ReadError> {
+        let mut out = Vec::new();
+        while let Some(chunk) = reader.next().await? {
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
+    /// Against `nats-server`'s own direct get answers: an object of several windows arrives whole with one request per
+    /// window, a missing object is an error, and an empty object or a cursor past the end is a clean end.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_reader_pages_through_windows_and_tells_missing_from_ended() {
+        use async_nats::jetstream::object_store::{Config, ObjectMetadata};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let nats = test_nats::DisposableNats::start().await;
+        let hub = async_nats::connect(&nats.url).await.unwrap();
+        let bucket = in_bucket("orbit", "n1");
+        let store = async_nats::jetstream::new(hub.clone())
+            .create_object_store(Config {
+                bucket: bucket.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let data: Vec<u8> = (0..10_000_000u32).map(|i| (i % 251) as u8).collect();
+        let large = ObjectMetadata {
+            name: "large".into(),
+            chunk_size: Some(512 * 1024),
+            ..Default::default()
+        };
+        store.put(large, &mut &data[..]).await.unwrap();
+        store.put("empty", &mut &[][..]).await.unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        relay(&hub, move |client, request, inbox| {
+            let (store, bucket) = (store.clone(), bucket.clone());
+            seen.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let Ok(info) = store.info(&request.name).await else {
+                    return send(&client, inbox, (STATUS_HEADER, MISSING)).await;
+                };
+                let Some(seq) = request.after.checked_add(1) else {
+                    return send(&client, inbox, (STATUS_HEADER, END)).await;
+                };
+                let get = serde_json::json!({
+                    "batch": request.batch, "max_bytes": request.max_bytes, "seq": seq,
+                    "next_by_subj": chunk_subject(&bucket, &info.nuid),
+                });
+                client
+                    .publish_with_reply(
+                        format!("$JS.API.DIRECT.GET.OBJ_{bucket}"),
+                        inbox,
+                        get.to_string().into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+        let client = node(&nats).await;
+        let mut large = reader(&client, "large");
+        let mut read = Vec::new();
+        while let Some(chunk) = large.next().await.unwrap() {
+            read.extend_from_slice(&chunk);
+        }
+        assert!(read == data, "read {} of {}", read.len(), data.len());
+        // 20 chunks, 8 to a window.
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+        assert_eq!(large.next().await, Ok(None));
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+
+        assert_eq!(
+            read_all(reader(&client, "absent")).await,
+            Err(ReadError::Missing)
+        );
+        assert_eq!(read_all(reader(&client, "empty")).await, Ok(vec![]));
+        for after in [large.after, u64::MAX] {
+            let mut past = reader(&client, "large");
+            past.after = after;
+            assert_eq!(past.next().await, Ok(None), "after {after}");
+        }
+    }
+
+    /// A window that stops before its `204 EOB` is a failure, never the end of the object: the relay goes silent, the
+    /// server goes away, the subscription closes, or nobody serves the relay.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_window_cut_short_fails_the_read() {
+        let nats = test_nats::DisposableNats::start().await;
+        let client = node(&nats).await;
+        let failed = |read| {
+            assert!(matches!(read, Err(ReadError::Failed(_))), "{read:?}");
+        };
+        failed(reader(&client, "dump").next().await);
+
+        let hub = async_nats::connect(&nats.url).await.unwrap();
+        relay(&hub, |client, _, inbox| async move {
+            send(&client, inbox, (NATS_SEQUENCE, "3")).await;
+        })
+        .await;
+        let mut silent = reader(&client, "dump");
+        assert!(silent.next().await.unwrap().is_some());
+        failed(silent.next().await);
+
+        let closing = node(&nats).await;
+        let mut closed = reader(&closing, "dump");
+        assert!(closed.next().await.unwrap().is_some());
+        closing.drain().await.unwrap();
+        failed(closed.next().await);
+
+        let mut cut = reader(&client, "dump");
+        assert!(cut.next().await.unwrap().is_some());
+        drop(nats);
+        failed(cut.next().await);
+    }
+
+    /// A Gateway that knows no windows ignores them and answers each request with one chunk or a status.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_reader_takes_single_chunks_from_an_older_gateway() {
+        let nats = test_nats::DisposableNats::start().await;
+        let hub = async_nats::connect(&nats.url).await.unwrap();
+        relay(&hub, |client, request, inbox| async move {
+            let header = match (request.name.as_str(), request.after) {
+                ("dump", 0) => (SEQ_HEADER, "4"),
+                ("dump", 4) => (SEQ_HEADER, "6"),
+                ("dump", 6) | ("empty", 0) => (STATUS_HEADER, END),
+                ("broken", 0) => (STATUS_HEADER, FAILED),
+                _ => (STATUS_HEADER, MISSING),
+            };
+            send(&client, inbox, header).await;
+        })
+        .await;
+        let client = node(&nats).await;
+        assert_eq!(
+            read_all(reader(&client, "dump")).await.unwrap(),
+            b"chunkchunk"
+        );
+        assert_eq!(read_all(reader(&client, "empty")).await, Ok(vec![]));
+        assert_eq!(
+            read_all(reader(&client, "absent")).await,
+            Err(ReadError::Missing)
+        );
+        assert!(matches!(
+            read_all(reader(&client, "broken")).await,
+            Err(ReadError::Failed(_))
+        ));
     }
 }
