@@ -1536,6 +1536,24 @@ fn check_teardown(steps: &[TeardownStep]) -> Result<(), String> {
     Ok(())
 }
 
+// Also covers the cleanup shared with a failed task copy. Never log commands or their output.
+fn destroy_phase<T, E>(
+    instance_id: u64,
+    phase: &'static str,
+    work: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let start = Instant::now();
+    let result = work();
+    tracing::info!(
+        instance_id,
+        phase,
+        elapsed_ms = start.elapsed().as_millis(),
+        ok = result.is_ok(),
+        "instance cleanup"
+    );
+    result
+}
+
 /// Runs the teardown steps in the application folder as `agent`, in order, after waking a sleeping or stopped
 /// container through the power path. A container whose workspace was never checked
 /// out for this Instance runs none. Answers each step's seconds.
@@ -1559,12 +1577,14 @@ fn teardown(
             )
         })?;
     let id = p.instance_id;
-    power::ensure_awake(ctx, id, None)?;
-    let mark = pull_file(
-        project,
-        name,
-        &format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix),
-    )?;
+    destroy_phase(id, "awake", || power::ensure_awake(ctx, id, None))?;
+    let mark = destroy_phase(id, "checkout", || {
+        pull_file(
+            project,
+            name,
+            &format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix),
+        )
+    })?;
     let checked_out = mark
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .is_some_and(|m| m["instance_id"].as_u64() == Some(id));
@@ -1581,9 +1601,21 @@ fn teardown(
         log: None,
     };
     let mut report = Vec::new();
-    for step in &p.teardown_steps {
+    for (index, step) in p.teardown_steps.iter().enumerate() {
         let seconds = teardown_step(step, || {
-            command.run(project, name, step.timeout_seconds, &step.command)
+            let start = Instant::now();
+            let result = command.run(project, name, step.timeout_seconds, &step.command);
+            if index < orbit_proto::step_limits::MAX_STEPS {
+                tracing::info!(
+                    instance_id = id,
+                    phase = "teardown",
+                    index,
+                    elapsed_ms = start.elapsed().as_millis(),
+                    ok = result.is_ok(),
+                    "instance cleanup"
+                );
+            }
+            result
         })?;
         report.push(json!({"name": step.name, "seconds": seconds}));
     }
@@ -1607,8 +1639,9 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     } else {
         project(s)
     };
-    let name = container_name(p.instance_id);
-    let existed = incus::exists(&project, &name)?;
+    let id = p.instance_id;
+    let name = container_name(id);
+    let existed = destroy_phase(id, "presence", || incus::exists(&project, &name))?;
     let torn_down = if existed {
         teardown(ctx, &project, &name, &p)?
     } else {
@@ -1622,15 +1655,17 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     // The inner volume comes off first: Incus refuses to delete a container whose devices attach a custom volume. It
     // comes off only a container confirmed stopped, its inner guests first; anything else fails closed, attached.
     if existed && let Some(inner) = &inner {
-        let there = nested::quiesce(
-            &mut nested::Running {
-                project: &project,
-                name: &name,
-            },
-            p.fleet.as_ref(),
-        )?;
+        let there = destroy_phase(id, "quiesce", || {
+            nested::quiesce(
+                &mut nested::Running {
+                    project: &project,
+                    name: &name,
+                },
+                p.fleet.as_ref(),
+            )
+        })?;
         if there {
-            inner.detach(&name)?;
+            destroy_phase(id, "detach", || inner.detach(&name))?;
         }
     }
     let removal = if existed {
@@ -1662,19 +1697,22 @@ fn remove_development(
 ) -> Result<Option<bool>, ActionError> {
     if let Some(mut order) = removal {
         order.socket = socket.into();
-        orbit_incus::instance_ensure(&order).map_err(incus::incus_error)?;
+        destroy_phase(id, "container", || orbit_incus::instance_ensure(&order))
+            .map_err(incus::incus_error)?;
     }
     // The servers the Instance attached go with its container: its own ACL is no longer in use.
-    orbit_incus::acl_ensure(&orbit_incus::AclRequest {
+    let acl = orbit_incus::AclRequest {
         socket: socket.map(str::to_owned),
         project: "default".into(),
         name: access::instance_acl(s, id),
         state: State::Absent,
         timeout_ms: 60_000,
         ..orbit_incus::AclRequest::default()
-    })
-    .map_err(incus::incus_error)?;
-    inner.map(|i| i.remove_at(socket)).transpose()
+    };
+    destroy_phase(id, "acl", || orbit_incus::acl_ensure(&acl)).map_err(incus::incus_error)?;
+    inner
+        .map(|i| destroy_phase(id, "volume", || i.remove_at(socket)))
+        .transpose()
 }
 
 fn forget_development(
@@ -1685,19 +1723,30 @@ fn forget_development(
 ) -> Result<(), ActionError> {
     let s = &ctx.roles;
     let mirror = mirror(s, id);
-    match std::fs::remove_dir_all(&mirror) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("remove mirror: {e}").into()),
-    }
-    let _ = std::fs::remove_file(machine::checkout_lock_path(s, id));
+    destroy_phase(id, "mirror", || {
+        match std::fs::remove_dir_all(&mirror) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove mirror: {e}")),
+        }
+        let _ = std::fs::remove_file(machine::checkout_lock_path(s, id));
+        Ok(())
+    })?;
     // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail
     // record.
-    power_forget(ctx, id)?;
-    mail::forget(&s.state, id).map_err(|e| format!("remove mail state: {e}"))?;
+    destroy_phase(id, "power", || power_forget(ctx, id))?;
+    destroy_phase(id, "mail", || mail::forget(&s.state, id))
+        .map_err(|e| format!("remove mail state: {e}"))?;
+    let start = Instant::now();
     transfer::forget_import_state(&s.state, id);
     // The Instance no longer runs a Conn Server to report or sweep.
     ctx.deferred_conn_servers.forget(project, name);
+    tracing::info!(
+        instance_id = id,
+        phase = "transfer_conn",
+        elapsed_ms = start.elapsed().as_millis(),
+        "instance cleanup"
+    );
     Ok(())
 }
 

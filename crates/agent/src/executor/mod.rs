@@ -121,6 +121,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             instance_lock_ms = start.elapsed().as_millis(),
             "create lock acquired"
         );
+    } else if req.kind == action::INSTANCE_DESTROY {
+        tracing::info!(order = %req.id, instance_id = req.params["instance_id"].as_u64(), phase = "lock", elapsed_ms = start.elapsed().as_millis(), "instance.destroy");
     }
     let result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
@@ -354,6 +356,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
                 action_ms = start.elapsed().as_millis(),
                 "create refreshed"
             );
+        } else if req.kind == action::INSTANCE_DESTROY {
+            tracing::info!(order = %req.id, phase = "egress", elapsed_ms = refresh.elapsed().as_millis(), "instance.destroy");
         }
     }
     finalize(req.id, &req.kind, result)

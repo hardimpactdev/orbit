@@ -345,8 +345,18 @@ test(
         ok("DELETE", path + "/refuses");
         await power(original.id, "sleep");
         // A sleeping Instance wakes for its teardown.
-        await destroy(original.id);
+        const removed = await destroy(original.id);
+        expect(removed.result).toMatchObject({ container: original.container, removed: true });
+        expect(removed.result.teardown.map((step: { name: string }) => step.name)).toEqual(["leave-word"]);
         expect(names()).toEqual([]);
+        const acls = JSON.parse(exec(w, node, ["incus", "network", "acl", "list", "--format=json"])).map((acl: { name: string }) => acl.name);
+        for (const { id } of [original, one, two]) {
+          expect(acls).not.toContain("orbit-instance-" + id);
+          expect(script(w, node, `cd /var/lib/orbit
+for item in instance-repositories/${id}.git agent/power/${id} agent/mail/${id}; do
+  if test -e "$item" || test -L "$item"; then echo "$item"; fi
+done`)).toBe("");
+        }
         for (const { id } of [original, one, two]) refuse([[404, "not_found", "GET", "/instances/" + id]]);
         expect(ok("GET", "/routes").data).toEqual([]);
         quiet(() => ok("DELETE", "/projects/" + slug));
@@ -441,7 +451,8 @@ xargs -0 -a /proc/$pid/environ sh -c 'exec env -i "$@" setpriv --reuid=agent --r
 
       // Import real seed bytes after their source is gone. Destination setup sees its saved data.
       async function adopted() {
-        await destroy(feature.id);
+        const removed = await destroy(feature.id);
+        expect(removed.result).toMatchObject({ container: feature.container, removed: true, teardown: [] });
         const archive = "/var/tmp/proof-seed.tar.zst";
         const stage = "proof-archive-" + source.container;
         script(w, node, `trap 'incus --project orbit-instances delete ${stage} >/dev/null' EXIT
