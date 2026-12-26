@@ -47,8 +47,6 @@ Poll [`operation:show`](/api/operation/show) until the Operation ends, then read
     {"id": "gpt-7-astra", "kind": "model", "model": "gpt-7-astra", "provider": "codex", "family": "astra"}
   ],
   "remembered": [{"id": "grok@2.0.26", "task_id": 38}],
-  "not_offered": [],
-  "waiting": [],
   "unknown": [{"source": "claude-code", "reason": "Linux npm request failed"}],
   "task_id": 41
 }
@@ -56,14 +54,14 @@ Poll [`operation:show`](/api/operation/show) until the Operation ends, then read
 
 | `outcome` | Meaning |
 | --- | --- |
-| `task_created` | Task `task_id` covers the items in `new`, except any listed in `waiting`. |
+| `task_created` | Task `task_id` covers every item in `new`. |
 | `task_open` | An earlier update task, `task_id`, has not ended. The check created nothing. The next check after that task ends finds the new items again. |
 | `nothing_new` | Every source answered and nothing is new. |
 | `unknown` | Nothing new was found, but at least one source gave no usable answer. |
 
 - `unknown` lists each source without a usable answer, whatever the outcome. It does not stop the other sources.
 - `remembered` lists items that an earlier check already gave to a task.
-- `waiting` lists new items that did not fit in the task. A later check finds them again.
+- The task lists every item in its objective, however many there are.
 
 ## Include an item again
 
@@ -76,7 +74,7 @@ curl -X POST https://hub.example/api/v1/providers/check \
   --json '{"include":["grok@2.0.26"]}'
 ```
 
-`not_offered` lists the items you included that the sources no longer offer, for example because a newer version replaced them.
+The new task gets exactly that version or model, with the digests the Hub recorded when it found it. This also works after the vendor released a newer version, which goes into the same task if it is new. You can send up to 100 items.
 
 ## Error codes
 

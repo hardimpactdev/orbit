@@ -18,7 +18,7 @@ sequenceDiagram
     G--xC: 403 peer.identity_unknown · peer.origin_forbidden<br/>node_access.required
   else invalid body, unknown include or idempotency key
     G--xC: 422 validation.failed · 409 operation.idempotency_conflict
-    %%> - an `include` that no check remembered is refused: a new item needs no `include`
+    %%> - an `include` that no check remembered is refused: a new item needs no `include`. A remembered one is handed out as it was found, also when the vendor has released a newer version since
   else request replay
     G-->>C: 202 Recorded Operation
   else Tasks is off
@@ -49,7 +49,8 @@ sequenceDiagram
       %%> - it does not stop the other feeds
     end
     Note over G: One transaction: leave out remembered items,<br/>look for an open update task
-    %%> - an item is a name and version, or a model ID. The Hub remembers it with the task it went into, whatever became of that task
+    %%> - an item is a name and version, or a model ID. The Hub remembers it, with its validated details and the task it went into, whatever became of that task
+    %%> - an included item counts as new again. The details come from this check when a feed still offers it, else from the record
     alt nothing new
       G-->>C: succeeded · outcome nothing_new<br/>or unknown when a feed failed
     else an update task is still open
@@ -57,8 +58,7 @@ sequenceDiagram
       %%> - nothing is remembered. The next check after that task ends finds these items again
     else something new
       G->>T: Create one task in todo with every new item<br/>and remember the items
-      %%> - the brief names the `audit-ai-cli-providers` skill, and from the vendors only validated versions, model IDs and digests
-      %%> - items that do not fit the brief's length are not remembered and wait for the next check
+      %%> - the brief names the `audit-ai-cli-providers` skill. The task's objective lists every item, however many, for its implementer and its reviewer. From the vendors both hold only validated versions, model IDs and digests
       alt Tasks refuses it
         T--xG: Refusal
         G--xC: failed with that code, such as tasks.github_app_required<br/>nothing is remembered

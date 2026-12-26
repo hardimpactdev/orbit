@@ -1,8 +1,8 @@
 # Swamp proof cases for `provider:check`, against stand-in vendor feeds (`provider_feeds`) and a stand-in AI Router.
 #
 # The Hub tests in crates/hub/src/provider_check/tests.rs prove what one fleet run cannot: a nightly and two manual
-# starts by different callers at the same moment, a failed task whose items stay out, an item included again, a feed that
-# fails beside others, and a caller without Hub access refused like `task:create` refuses it.
+# starts by different callers at the same moment, a failed task whose items stay out, a list longer than any brief, a feed
+# that fails beside others, and a caller without Hub access refused like `task:create` refuses it.
 command: provider:check
 chart: provider/check
 target: gateway
@@ -71,7 +71,8 @@ cases:
     summary: >-
       POST /api/v1/providers/check against feeds that offer the approved versions ends with nothing_new and creates no
       task. With a newer Codex, Grok and AI Router and a new model it creates one task for all four, and a second check
-      while that task is open creates none.
+      while that task is open creates none. After that task is cancelled and the feeds went back, a check that includes the
+      earlier Codex hands exactly that version out again.
     setup:
       - use: hub
       - provider_feeds: {as: quiet}
@@ -144,6 +145,15 @@ cases:
                   - {path: data, len: 1}
                   - {path: data.0.title, equals: Check and approve 4 provider updates}
           - api:
+              method: GET
+              path: "tasks/${update_task}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.objectives.0.verify_note, contains: "`gpt-99-astra`"}
+                  - {path: data.objectives.0.verify_note, contains: "Release `grok`"}
+          - api:
               method: POST
               path: "tasks/${update_task}/cancel"
               operation_seconds: 120
@@ -151,6 +161,42 @@ cases:
                 status: 202
                 operation:
                   - {path: status, equals: succeeded}
+      - act:
+          - provider_feeds: {as: back}
+          - api:
+              method: POST
+              path: providers/check
+              body: {include: ["${updates.codex}"]}
+              operation_seconds: 120
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.outcome, equals: task_created}
+                  - {path: result.new.0.id, equals: "${updates.codex}"}
+              save: {data.id: retry}
+        expect:
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${orbit.id}", status: todo}
+              save: {data.0.id: retry_task}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.title, equals: Check and approve 1 provider update}
+          - api:
+              method: POST
+              path: "tasks/${retry_task}/cancel"
+              operation_seconds: 120
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          # Tasks needs the AI Router, so its switch goes off first.
+          - api: {method: POST, path: extensions/tasks/disable, expect: {status: 200}}
           - api: {method: DELETE, path: ai-router, expect: {status: 200, request: none}}
 
   - id: refused-without-tasks-project-or-a-known-item

@@ -91,7 +91,7 @@ If the Hub stops while a maintenance Operation is running, startup recovery clos
 
 The Hub looks for new models, provider CLIs and AI Router versions every night, so nobody has to watch the vendors. The check runs at `ORBIT_NODE_MAINTENANCE_UTC`, the window of Track B, as one `provider.check` Operation on node `*`. Start it yourself with [`provider:check`](/api/provider/check).
 
-- **Something new:** the Hub creates one task in Orbit's own Project and starts it. The task covers everything the check found and follows the `audit-ai-cli-providers` skill in the repository. After its pull request merges, the [provider rollout](#provider-rollout) brings the approved versions to the fleet.
+- **Something new:** the Hub creates one task in Orbit's own Project and starts it. The task lists everything the check found in its objective and follows the `audit-ai-cli-providers` skill in the repository. After its pull request merges, the [provider rollout](#provider-rollout) brings the approved versions to the fleet.
 - **Nothing new:** the Operation ends and creates nothing.
 - **A source does not answer:** the result lists it as unknown. The other sources still count.
 

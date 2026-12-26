@@ -666,6 +666,7 @@ mod tests {
                 title: "Repair main".into(),
                 brief: "**Problem:**\n- Main is red.\n\n**Expected outcome:**\n- Main is green.\n\n**Guardrails:**\n- Must hold: no unrelated changes.\n\n**Proof:**\n- Main CI passes.".into(),
                 review: "Confirm main is green.",
+                items: Vec::new(),
             },
         )
         .await

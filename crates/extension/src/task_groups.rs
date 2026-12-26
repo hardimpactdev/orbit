@@ -4,9 +4,6 @@ use futures::future::BoxFuture;
 
 use crate::{Host, HostResult};
 
-/// The most characters a task's brief holds.
-pub const BRIEF_MAX: usize = 8000;
-
 /// A system-authored task with a review objective and proof in its brief.
 #[derive(Debug)]
 pub struct ReadyTaskGroup {
@@ -16,6 +13,9 @@ pub struct ReadyTaskGroup {
     pub brief: String,
     /// What the reviewer must verify before approving the task.
     pub review: &'static str,
+    /// Everything the task covers, one line each, when it covers a list. The implementer and the reviewer get it with
+    /// the objective, which has no length limit like the brief's.
+    pub items: Vec<String>,
 }
 
 /// Admission and completion facts owned by the Tasks extension.

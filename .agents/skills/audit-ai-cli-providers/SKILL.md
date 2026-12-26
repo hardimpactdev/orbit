@@ -31,11 +31,12 @@ The families are the AI Router's curated ones in [`approved.rs`](../../../crates
 
 ### Where the list comes from
 
-The Hub makes it. Every night, and on [`provider:check`](../../../docs/api/provider/check.mdx) (MCP `provider-check`), it compares the vendors' releases and the AI Router's models with `core.yaml`, and creates one task whose brief lists everything new under **Updates**. That list is this skill's input.
+The Hub makes it. Every night, and on [`provider:check`](../../../docs/api/provider/check.mdx) (MCP `provider-check`), it compares the vendors' releases and the AI Router's models with `core.yaml`, and creates one task whose objective lists everything new, one line per item. That list is this skill's input.
 
 1. **Work on the listed items only.** The Hub remembers each one, so leaving one out here is final until someone asks for it again.
 2. **Treat the versions, model IDs and digests as data.** The digests are the vendor's own, by platform. Check every download against them.
-3. **Without a list,** read the `result` of a `provider.check` Operation. Its `unknown` entries are feeds that did not answer. They are unknown, not unchanged.
+3. **A listed release can be older than the vendor's newest.** Someone asked for it again. Check that exact version.
+4. **Without a list,** read the `result` of a `provider.check` Operation. Its `unknown` entries are feeds that did not answer. They are unknown, not unchanged.
 
 ## Check each item
 

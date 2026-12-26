@@ -6,7 +6,7 @@ use axum::http::{Method, StatusCode, Uri};
 use laravel::testing::MakesHttpRequests as _;
 use laravel::{Application, crypt::Encrypted, model::FillValue};
 use orbit_core_yaml::{provider, recipe};
-use orbit_ext_ai_router::SnapshotFixture;
+use orbit_hub_core::testing::SnapshotFixture;
 use serde_json::Value;
 
 use super::*;
@@ -279,6 +279,22 @@ fn found(result: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// What the task's implementer and reviewer get as its list.
+async fn objective(s: &TestState, task: &Value) -> String {
+    let (_, shown) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    let note = &shown["data"]["objectives"][0]["verify_note"];
+    note.as_str().unwrap().to_owned()
+}
+
+async fn last_check() -> String {
+    db::sql("SELECT id FROM operations WHERE kind = 'provider.check' ORDER BY rowid DESC LIMIT 1")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 async fn task_ids() -> Vec<i64> {
     db::sql("SELECT id FROM tasks ORDER BY id")
         .unwrap()
@@ -314,7 +330,7 @@ async fn nothing_new_ends_the_check_without_a_task(app: Application) {
     let result = checked(&s, None).await;
     assert_eq!(
         result,
-        json!({"outcome": "nothing_new", "new": [], "remembered": [], "not_offered": [], "waiting": [],
+        json!({"outcome": "nothing_new", "new": [], "remembered": [],
                "unknown": [], "task_id": null})
     );
     assert_eq!(task_ids().await, [] as [i64; 0]);
@@ -376,12 +392,18 @@ async fn everything_new_goes_into_one_started_task_once(app: Application) {
     let shown = &shown["data"];
     assert_ne!(shown["status"], "backlog", "{shown}");
     assert_eq!(shown["project"]["slug"], "orbit");
-    let brief = shown["brief"].as_str().unwrap();
-    assert!(brief.contains("`audit-ai-cli-providers` skill"));
-    assert!(brief.contains(&format!("`codex` `{}`", later(Vendor::Codex, 1))));
-    assert!(brief.contains(&format!("`sha256:{}`", "a".repeat(64))));
-    assert!(brief.contains("`gpt-99-nova`: provider `codex`, outside the known families"));
-    assert!(!brief.contains(PROSE) && !brief.contains("nova-high"));
+    assert!(
+        shown["brief"]
+            .as_str()
+            .unwrap()
+            .contains("`audit-ai-cli-providers` skill")
+    );
+    let list = shown["objectives"][0]["verify_note"].as_str().unwrap();
+    assert!(list.contains(&format!("`codex` `{}`", later(Vendor::Codex, 1))));
+    assert!(list.contains(&format!("`sha256:{}`", "a".repeat(64))));
+    assert!(list.contains("`gpt-99-nova`: provider `codex`, outside the known families"));
+    let text = shown.to_string();
+    assert!(!text.contains(PROSE) && !text.contains("nova-high"));
 
     // While it is open, a newer release waits and nothing is remembered.
     vendors.offer(Vendor::Codex, &later(Vendor::Codex, 2));
@@ -408,12 +430,31 @@ async fn everything_new_goes_into_one_started_task_once(app: Application) {
     let quiet = checked(&s, None).await;
     assert_eq!(quiet["outcome"], "nothing_new", "{quiet}");
 
-    // Only a manual start can hand a remembered item out again.
-    let gone = id(Vendor::Codex, 1);
-    let again = checked(&s, Some(json!({"include": ["gpt-99-nova", gone]}))).await;
+    // Only a manual start hands remembered items out again. The feed has moved on to a newer Codex and the router lost
+    // the model, so both come as they were found, beside what is new.
+    vendors.offer(Vendor::Antigravity, &later(Vendor::Antigravity, 1));
+    router(&[]).await;
+    let earlier = id(Vendor::Codex, 1);
+    let again = checked(&s, Some(json!({"include": ["gpt-99-nova", earlier]}))).await;
     assert_eq!(again["outcome"], "task_created", "{again}");
-    assert_eq!(found(&again), ["gpt-99-nova"]);
-    assert_eq!(again["not_offered"], json!([gone]));
+    assert_eq!(
+        found(&again),
+        [id(Vendor::Antigravity, 1), earlier, "gpt-99-nova".into()]
+    );
+    assert_eq!(again["new"][1], first["new"][1]);
+    assert_eq!(again["new"][2], first["new"][4]);
+    let list = objective(&s, &again["task_id"]).await;
+    assert!(
+        list.contains(&format!("`codex` `{}`", later(Vendor::Codex, 1))),
+        "{list}"
+    );
+
+    // They are remembered again, so the nightly run stays quiet.
+    end(&again["task_id"], "failed").await;
+    nightly(&s).await;
+    let op = finished(&s, &last_check().await).await;
+    assert_eq!(op["input"]["trigger"], "nightly");
+    assert_eq!(op["result"]["outcome"], "nothing_new", "{op}");
     assert_eq!(task_ids().await.len(), 3);
 }
 
@@ -527,23 +568,35 @@ async fn mcp_starts_the_same_operation(app: Application) {
     assert_eq!(json!(task_ids().await), json!([op["result"]["task_id"]]));
 }
 
-#[test]
-fn a_brief_takes_what_fits_and_leaves_the_rest() {
-    let item = |n: usize| {
-        Item::model(NewModel {
-            id: format!("gpt-{n}-{}", "x".repeat(80)),
-            model: format!("gpt-{n}-{}", "x".repeat(80)),
-            provider: "codex".into(),
-            family: None,
-        })
+/// More than any brief can hold still goes into one task, and into its record.
+#[laravel::test(app = app)]
+async fn a_large_catalog_goes_into_one_task_complete(app: Application) {
+    let (s, _) = ready(&app).await;
+    let ids: Vec<_> = (1..=100)
+        .map(|n| format!("gemini-5-argon-preview-{n:03}"))
+        .collect();
+    let rows: Vec<_> = ids.iter().map(|id| ("antigravity", id.as_str())).collect();
+    router(&rows).await;
+    let complete = async |result: &Value| {
+        assert_eq!(result["outcome"], "task_created", "{result}");
+        assert_eq!(found(result), ids);
+        let list = objective(&s, &result["task_id"]).await;
+        assert!(list.len() > 8000);
+        for id in &ids {
+            assert!(list.contains(&format!("`{id}`")), "{id}");
+        }
     };
-    let items: Vec<_> = (0..200).map(item).collect();
-    let (taken, task) = draft(&items);
-    assert!(taken > 20 && taken < items.len(), "{taken}");
-    assert!(task.brief.is_ascii() && task.brief.len() <= BRIEF_MAX);
-    assert!(task.brief.contains("## Guardrails"));
-    assert_eq!(
-        draft(&items[..1]).1.title,
-        "Check and approve 1 provider update"
-    );
+    let first = checked(&s, None).await;
+    complete(&first).await;
+    end(&first["task_id"], "completed").await;
+    let quiet = checked(&s, None).await;
+    assert_eq!(quiet["outcome"], "nothing_new", "{quiet}");
+    assert_eq!(quiet["remembered"].as_array().unwrap().len(), ids.len());
+
+    // A bulk retry is as complete, and as quiet afterwards.
+    let retry = checked(&s, Some(json!({"include": ids}))).await;
+    complete(&retry).await;
+    end(&retry["task_id"], "failed").await;
+    assert_eq!(checked(&s, None).await["outcome"], "nothing_new");
+    assert_eq!(task_ids().await.len(), 2);
 }

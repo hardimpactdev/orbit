@@ -32,7 +32,7 @@ use crate::trim_text;
 use crate::validation::Errors;
 
 pub(crate) const TITLE_MAX: usize = 160;
-pub(crate) use orbit_extension::task_groups::BRIEF_MAX;
+pub(crate) const BRIEF_MAX: usize = 8000;
 /// Default and largest page of `task:list`.
 pub(crate) const PAGE_DEFAULT: usize = 50;
 pub(crate) const PAGE_MAX: usize = 200;
@@ -905,6 +905,10 @@ pub(crate) async fn create_ready(
     if draft.review.trim().is_empty() || draft.review.contains('\0') {
         return Err(crate::validation("review: provide a verification note"));
     }
+    let mut objective = crate::objective::review("review", draft.review);
+    if !draft.items.is_empty() {
+        objective.verify_note = Some(format!("{}\n{}", draft.review, draft.items.join("\n")));
+    }
     insert_task(NewTask {
         project_id,
         title: draft.title,
@@ -913,7 +917,7 @@ pub(crate) async fn create_ready(
         mode: TaskMode::Automated,
         issue: None,
         runner: None,
-        objectives: vec![crate::objective::review("review", draft.review)],
+        objectives: vec![objective],
         blocked_by: Vec::new(),
         // The Hub authored this brief, so its own version is approved with it; a later edit invalidates that verdict.
         approved_by: Some(brief_review::CREATE_READY),

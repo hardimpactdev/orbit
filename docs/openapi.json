@@ -2114,7 +2114,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `provider.check` Operation on node `*`. It compares the vendors' newest Claude Code, Codex, Antigravity, Grok, Claude Agent SDK and AI Router releases, and the models the AI Router offers, with what this Hub's build approves. Everything new goes into one task, which starts at once. The Operation's `result` holds `outcome` (`task_created`, `task_open`, `nothing_new` or `unknown`), `new`, `remembered`, `not_offered`, `waiting`, `unknown` and `task_id`. It contacts no machine. The Hub also starts it nightly at `ORBIT_NODE_MAINTENANCE_UTC`.",
+        "description": "Starts a `provider.check` Operation on node `*`. It compares the vendors' newest Claude Code, Codex, Antigravity, Grok, Claude Agent SDK and AI Router releases, and the models the AI Router offers, with what this Hub's build approves. Everything new goes into one task, which starts at once. The Operation's `result` holds `outcome` (`task_created`, `task_open`, `nothing_new` or `unknown`), `new`, `remembered`, `unknown` and `task_id`. It contacts no machine. The Hub also starts it nightly at `ORBIT_NODE_MAINTENANCE_UTC`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -2133,7 +2133,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Items an earlier check already handed to a task, to hand out again. Use their `id`, such as `codex@0.181.0` or a model ID."
+                    "description": "Items an earlier check already handed to a task, to hand out again, as they were found, also after a newer version came out. Use their `id`, such as `codex@0.181.0` or a model ID."
                   }
                 },
                 "additionalProperties": false

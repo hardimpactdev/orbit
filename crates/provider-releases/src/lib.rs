@@ -144,6 +144,15 @@ impl Vendor {
         }
     }
 
+    /// The version this build approves.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an invalid pin, which this crate's tests rule out.
+    pub fn approved(self) -> Result<Version> {
+        Ok(self.pin()?.version)
+    }
+
     /// The release this build approves.
     fn pin(self) -> Result<Release> {
         let pin = match self {
