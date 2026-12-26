@@ -4,11 +4,11 @@
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_proto::action;
+use orbit_proto::{ActionError, action};
 use serde_json::{Value, json};
 
 use super::tests::instance_on;
-use crate::api::tests::{TestState, call, state};
+use crate::api::tests::{TestState, call, finished, online_node, state};
 use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, instances as idb, routes as rdb};
 use crate::operations;
@@ -76,6 +76,55 @@ async fn sleep_and_wake_start_operations_on_a_settled_instance(app: Application)
     assert_eq!(code(&res), "instance.lifecycle_conflict");
     let (status, _) = post(&s, "/api/v1/instances/99/sleep", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn sleeping_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new_with_node(|node, _, _| match node {
+            "dev" => Ok(json!({"state": "frozen"})),
+            _ => Err(ActionError::coded(
+                "instance.sleep_failed",
+                "the freeze failed",
+            )),
+        });
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// The agent's receipt decides the power: asleep once it slept, still awake when it could not.
+#[laravel::test(app = sleeping_agent)]
+async fn sleep_records_the_power_the_agent_confirms(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    for (node, slug) in [("dev", "shop"), ("broken", "blog")] {
+        online_node(&agent, node, &["app-dev"]).await;
+        let id = instance_on(node, slug, "laravel-app", "active").await;
+        let (status, res) = post(&s, &format!("/api/v1/instances/{id}/sleep"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        let i = idb::get(id).await.unwrap().unwrap();
+        if node == "dev" {
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert_eq!(
+                done["result"],
+                json!({"instance_id": id, "power": "asleep", "sleep": {"state": "frozen"}})
+            );
+            assert_eq!(i.power, "asleep");
+        } else {
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(done["error_code"], "instance.sleep_failed", "{done}");
+            assert_eq!(i.power, "awake");
+        }
+        let run = agent.runs().pop().unwrap();
+        assert_eq!(
+            (run.node.as_str(), run.kind.as_str()),
+            (node, action::INSTANCE_SLEEP)
+        );
+        assert_eq!(run.params, crate::operations::power::sleep_params(&i));
+    }
+    assert_eq!(agent.runs().len(), 2);
 }
 
 async fn operations_of(kind: &str) -> Vec<db::OperationSummary> {

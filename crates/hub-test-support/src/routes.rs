@@ -2,7 +2,7 @@
 use chrono::Utc;
 use orbit_hub_core::{
     bus::fake::Agent,
-    db::{self, instances as idb, routes as rdb},
+    db::{instances as idb, routes as rdb},
 };
 use orbit_proto::action;
 use serde_json::{Value, json};
@@ -36,18 +36,7 @@ pub fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionEr
 /// An active, awake development Instance on node `prod` whose own Route serves `shop.orbit`.
 pub async fn dev_instance_with_route(agent: &Agent) -> (i64, i64) {
     let now = Utc::now();
-    db::insert_node("prod", "10.0.0.7", &[], now)
-        .await
-        .expect("valid Hub test fixture");
-    db::set_role("prod", "app-dev", "active", now)
-        .await
-        .expect("valid Hub test fixture");
-    db::record_seal_key("prod", &agent.seal_key("prod"))
-        .await
-        .expect("valid Hub test fixture");
-    orbit_hub_core::presence::test_seen("prod", "0.1.0", now)
-        .await
-        .expect("valid Hub test fixture");
+    crate::online_node(agent, "prod", &["app-dev"]).await;
     let i = crate::instance_on("prod", "shop", "laravel-app", "active").await;
     idb::set_power(i, idb::power::AWAKE, now)
         .await
@@ -63,18 +52,7 @@ pub async fn dev_instance_with_route(agent: &Agent) -> (i64, i64) {
 
 pub async fn dev_instance_without_route(agent: &Agent) -> i64 {
     let now = Utc::now();
-    db::insert_node("prod", "10.0.0.7", &[], now)
-        .await
-        .expect("valid Hub test fixture");
-    db::set_role("prod", "app-dev", "active", now)
-        .await
-        .expect("valid Hub test fixture");
-    db::record_seal_key("prod", &agent.seal_key("prod"))
-        .await
-        .expect("valid Hub test fixture");
-    orbit_hub_core::presence::test_seen("prod", "0.1.0", now)
-        .await
-        .expect("valid Hub test fixture");
+    crate::online_node(agent, "prod", &["app-dev"]).await;
     let i = crate::instance_on("prod", "shop", "laravel-app", "active").await;
     idb::set_power(i, idb::power::AWAKE, now)
         .await

@@ -13,6 +13,7 @@ use crate::api::tests::{call, finished, state};
 use crate::bus::fake::Agent;
 use crate::db::{self, instances as idb, routes as rdb};
 
+use orbit_hub_test_support::online_node;
 use orbit_hub_test_support::routes::{
     answer, dev_instance_with_route, dev_instance_without_route, second_dev_instance,
 };
@@ -73,7 +74,7 @@ fn a_long_deploy_holds_no_route_on_its_node() {
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
-        online_node(&agent, "dev", "10.0.0.5", &["app-dev"]).await;
+        online_node(&agent, "dev", &["app-dev"]).await;
         let (st, res) = call(
             &s,
             Method::POST,
@@ -579,19 +580,6 @@ fn instance_agent_answer(kind: &str, params: &Value) -> Result<Value, orbit_prot
         })),
         _ => answer(kind, params),
     }
-}
-async fn online_node(agent: &Agent, name: &str, host: &str, roles: &[&str]) {
-    let now = Utc::now();
-    db::insert_node(name, host, &[], now).await.unwrap();
-    for role in roles {
-        db::set_role(name, role, "active", now).await.unwrap();
-    }
-    db::record_seal_key(name, &agent.seal_key(name))
-        .await
-        .unwrap();
-    crate::presence::test_seen(name, "0.1.0", now)
-        .await
-        .unwrap();
 }
 
 async fn wait_pending(agent: &Agent, expected: usize) {

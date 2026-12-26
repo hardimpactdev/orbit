@@ -2316,6 +2316,54 @@ async fn tasks_model_prices_are_effective_dated_over_http_and_mcp(app: Applicati
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_model_price_source_url_is_trimmed_optional_and_checked(app: Application) {
+    let (state, _) = ready(&app).await;
+    let path = "/api/v1/model-prices";
+    let price = |model: &str, source_url: Value| {
+        json!({
+            "model": model, "effective_from": "2026-01-01T00:00:00Z", "source_url": source_url,
+            "input": 2, "cached_input": 0.5, "cache_creation": 4, "output": 8
+        })
+    };
+    let longest = format!("https://example.test/{}", "a".repeat(2048 - 21));
+    for (model, source_url, stored) in [
+        (
+            "linked",
+            json!(" https://example.test/pricing "),
+            json!("https://example.test/pricing"),
+        ),
+        ("longest", json!(longest), json!(longest)),
+        ("blank", json!("  "), Value::Null),
+        ("absent", Value::Null, Value::Null),
+    ] {
+        let body = price(model, source_url);
+        let (status, created) = call(&state, Method::POST, path, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{model}: {created}");
+        assert_eq!(created["data"]["source_url"], stored, "{model}");
+        let (_, listed) = call(&state, Method::GET, &format!("{path}?model={model}"), None).await;
+        assert_eq!(listed["data"], json!([created["data"]]), "{model}");
+    }
+    for source_url in [
+        json!("example.test/pricing"),
+        json!("ftp://example.test/pricing"),
+        json!("file:///etc/passwd"),
+        json!(format!("{longest}a")),
+        json!(7),
+    ] {
+        let body = price("refused", source_url.clone());
+        let (status, body) = call(&state, Method::POST, path, Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{source_url}: {body}"
+        );
+        assert_eq!(code(&body), "validation_failed", "{source_url}");
+    }
+    let (_, listed) = call(&state, Method::GET, &format!("{path}?model=refused"), None).await;
+    assert_eq!(listed["data"], json!([]));
+}
+
 fn usage_sample(thread: &str, sample: u64, cost: Option<f64>) -> Value {
     let totals = json!({
         "inputTokens": 1000 * sample, "cachedInputTokens": 300 * sample,
@@ -7028,6 +7076,54 @@ async fn tasks_annotator_batches_create_hold_and_replay_over_http_only(app: Appl
         !names.iter().any(|name| name.contains("annotator")),
         "{names:?}"
     );
+}
+
+/// A batch's `title` names the task it creates; without one the first annotation line does.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_annotator_batch_title_names_the_created_task(app: Application) {
+    const B: &str = "/api/v1/tasks/annotator-batches";
+    let (s, project) = ready(&app).await;
+    let batch = |project: i64, title: Value| {
+        json!({"project_id": project, "batch_id": "a", "entry": "annotator",
+            "annotations": "\nFix the footer.\nAnd the logo.", "title": title})
+    };
+    for title in [json!("  "), json!("x".repeat(161)), json!(7)] {
+        let (status, body) = call(&s, Method::POST, B, Some(batch(project, title.clone()))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{title}: {body}");
+        assert_eq!(code(&body), "validation_failed", "{title}");
+        assert!(body.to_string().contains("title"), "{body}");
+    }
+    let count: Option<i64> = db::sql("SELECT COUNT(*) FROM tasks")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(count, Some(0));
+
+    let (status, other) = call(
+        &s,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"slug": "untitled", "type": "generic"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    let longest = "x".repeat(160);
+    for (project, title, expected) in [
+        (project, json!(longest), longest.as_str()),
+        (
+            other["data"]["id"].as_i64().unwrap(),
+            Value::Null,
+            "Annotations: Fix the footer.",
+        ),
+    ] {
+        let (status, created) = call(&s, Method::POST, B, Some(batch(project, title))).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(
+            show(&s, &created["data"]["task_id"]).await["title"],
+            expected
+        );
+    }
 }
 
 /// `delivery_revisions` is on the top-level task read only, over HTTP and MCP: each published revision oldest first,

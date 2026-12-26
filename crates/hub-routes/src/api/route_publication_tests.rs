@@ -2,18 +2,20 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use futures::future::join_all;
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::testing::MakesHttpRequests;
-use orbit_proto::action;
+use orbit_proto::{ActionError, action};
 use serde_json::{Value, json};
 
 use crate::api::tests::{call, finished, state};
 use crate::bus::fake::Agent;
 use crate::db::{self, instances as idb, routes as rdb};
+use orbit_hub_test_support::online_node;
 use orbit_hub_test_support::routes::{
     answer, dev_instance_with_route, dev_instance_without_route, route, second_dev_instance,
 };
@@ -729,7 +731,7 @@ fn parallel_route_creates_run_side_by_side_and_the_node_serves_every_route() {
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
-        online_node(&agent, "prod", "10.0.0.7", &["app-dev"]).await;
+        online_node(&agent, "prod", &["app-dev"]).await;
 
         let total = 8usize;
         let responses = join_all((0..total).map(|i| {
@@ -872,20 +874,6 @@ fn a_busy_route_refuses_only_its_own_operations() {
         assert_eq!(b_converge.params["keep"], json!([a]));
         assert_eq!(rdb::get(a).await.unwrap().unwrap().domain, "c.orbit");
     }));
-}
-
-async fn online_node(agent: &Agent, name: &str, host: &str, roles: &[&str]) {
-    let now = Utc::now();
-    db::insert_node(name, host, &[], now).await.unwrap();
-    for role in roles {
-        db::set_role(name, role, "active", now).await.unwrap();
-    }
-    db::record_seal_key(name, &agent.seal_key(name))
-        .await
-        .unwrap();
-    crate::presence::test_seen(name, "0.1.0", now)
-        .await
-        .unwrap();
 }
 
 async fn wait_pending(agent: &Agent, expected: usize) {
@@ -1461,7 +1449,7 @@ fn a_node_with_only_mail_dev_serves_private_routes_and_no_public_one() {
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
-        online_node(&agent, "mail", "10.0.0.8", &["mail-dev"]).await;
+        online_node(&agent, "mail", &["mail-dev"]).await;
         let route = |domain: &str, publication: &str| {
             Some(json!({
                 "domain": domain,
@@ -1517,22 +1505,8 @@ fn edge_cache_lifecycle_enables_purges_rotates_token_and_disables() {
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
-        let now = Utc::now();
-        for (name, roles) in [
-            ("edge", &["ingress", "app-dev"][..]),
-            ("web", &["app-dev"][..]),
-        ] {
-            db::insert_node(name, "10.0.0.8", &[], now).await.unwrap();
-            for role in roles {
-                db::set_role(name, role, "active", now).await.unwrap();
-            }
-            db::record_seal_key(name, &agent.seal_key(name))
-                .await
-                .unwrap();
-            crate::presence::test_seen(name, "0.1.0", now)
-                .await
-                .unwrap();
-        }
+        online_node(&agent, "edge", &["ingress", "app-dev"]).await;
+        online_node(&agent, "web", &["app-dev"]).await;
 
         // Non-ingress node refuses edge_cache.
         let (st, res) = call(
@@ -1762,4 +1736,108 @@ fn edge_cache_lifecycle_enables_purges_rotates_token_and_disables() {
                 .is_none()
         );
     }));
+}
+
+/// A rotation the node refuses keeps the token it serves, and the next one replaces it.
+#[test]
+fn a_failed_token_rotation_keeps_the_token_and_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let failing = Arc::new(AtomicBool::new(false));
+    let fails = Arc::clone(&failing);
+    let agent = Agent::new(move |kind, params| {
+        if kind == action::ROUTE_CADDY_CONVERGE && fails.load(Ordering::SeqCst) {
+            return Err(ActionError::coded(
+                "route.caddy_invalid",
+                "caddy refused the config",
+            ));
+        }
+        answer(kind, params)
+    });
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        online_node(&agent, "edge", &["ingress"]).await;
+        let create = async |domain: &str, edge_cache: bool| {
+            let body = json!({"domain": domain, "publication": "public", "node": "edge",
+                "upstream": "https://shop.prod", "edge_cache": edge_cache});
+            let (st, res) = call(&s, Method::POST, "/api/v1/routes", Some(body)).await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            done["result"]["route"]["id"].as_i64().unwrap()
+        };
+        let cached = create("shop.example", true).await;
+        let plain = create("docs.example", false).await;
+        let rotate = async |id: i64| {
+            let uri = format!("/api/v1/routes/{id}/cache/token/rotate");
+            call(&s, Method::POST, &uri, None).await
+        };
+        let token = async || {
+            let uri = format!("/api/v1/routes/{cached}/cache/token");
+            let (st, res) = call(&s, Method::GET, &uri, None).await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+            res["data"]["token"].as_str().unwrap().to_owned()
+        };
+        let original = token().await;
+
+        let sent = agent.runs().len();
+        let (st, res) = rotate(plain).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.edge_cache_disabled");
+        let (st, res) = rotate(999_999).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{res}");
+        assert_eq!(
+            agent.runs().len(),
+            sent,
+            "a refused rotation sends no order"
+        );
+
+        // The first rotation still waits for its receipt.
+        failing.store(true, Ordering::SeqCst);
+        agent.hold_kind(action::ROUTE_CADDY_CONVERGE);
+        let (st, first) = rotate(cached).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{first}");
+        agent.wait_for_held_receipt().await;
+        let (st, busy) = rotate(cached).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{busy}");
+        assert_eq!(busy["error"]["code"], "operation.target_busy");
+        s.bus.release_held();
+        let failed = finished(&s, first["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["error_code"], "route.caddy_invalid", "{failed}");
+        let refused = purge_token(&agent, cached);
+        assert_ne!(refused, original);
+        assert!(!failed.to_string().contains(&refused));
+        assert_eq!(token().await, original);
+
+        failing.store(false, Ordering::SeqCst);
+        let (st, retry) = rotate(cached).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{retry}");
+        let done = finished(&s, retry["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let rotated = token().await;
+        assert_eq!(rotated, purge_token(&agent, cached));
+        assert!(rotated != original && rotated != refused);
+    }));
+}
+
+/// The purge token of Route `id` in the last Caddy converge.
+fn purge_token(agent: &Agent, id: i64) -> String {
+    let converge = agent
+        .runs()
+        .into_iter()
+        .rfind(|run| run.kind == action::ROUTE_CADDY_CONVERGE)
+        .unwrap();
+    let site = converge.params["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|site| site["id"] == id)
+        .unwrap();
+    site["edge_cache"]["purge_token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }

@@ -331,6 +331,64 @@ async fn deploy_steps_keep_each_phase_in_order_and_reach_the_release_plan(app: A
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn deploy_step_inputs_are_normalized_kept_cleared_and_checked(app: Application) {
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let url = format!("/api/v1/instances/{id}/deploy-steps");
+    let step = format!("{url}/composer");
+    let create = json!({"name": "composer", "command": "composer install",
+        "inputs": ["composer.lock", "apps/web/"]});
+    let (st, res) = call(&s, Method::POST, &url, Some(create)).await;
+    assert_eq!(st, StatusCode::CREATED, "{res}");
+    assert_eq!(res["data"]["inputs"], json!(["composer.lock", "apps/web"]));
+
+    for (body, inputs) in [
+        (
+            json!({"required": false}),
+            json!(["composer.lock", "apps/web"]),
+        ),
+        (json!({"inputs": ["apps/api/"]}), json!(["apps/api"])),
+        (json!({"inputs": null}), json!([])),
+        (
+            json!({"inputs": ["composer.lock"]}),
+            json!(["composer.lock"]),
+        ),
+    ] {
+        let (st, res) = call(&s, Method::PATCH, &step, Some(body.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{body}: {res}");
+        assert_eq!(res["data"]["inputs"], inputs, "{body}");
+    }
+
+    // Paths leave the workspace or repeat, and only a step before activation reads inputs.
+    for body in [
+        json!({"inputs": ["../secrets"]}),
+        json!({"inputs": ["/etc/passwd"]}),
+        json!({"inputs": ["apps/web", "apps/web/"]}),
+        json!({"phase": "after_activation", "inputs": ["composer.lock"]}),
+    ] {
+        let mut created = body.clone();
+        created["name"] = json!("other");
+        created["command"] = json!("true");
+        for (method, uri, body) in [(Method::POST, &url, created), (Method::PATCH, &step, body)] {
+            let (st, res) = call(&s, method.clone(), uri, Some(body.clone())).await;
+            assert_eq!(
+                st,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {body}: {res}"
+            );
+            assert!(
+                res["error"]["details"]["inputs"].is_array(),
+                "{method} {body}: {res}"
+            );
+        }
+    }
+    let (_, listed) = call(&s, Method::GET, &url, None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["data"][0]["inputs"], json!(["composer.lock"]));
+    assert_eq!(listed["data"][0]["phase"], "before_activation");
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn an_update_sets_the_branch_and_shared_paths_for_the_next_deploy(app: Application) {
     let s = state(&app).await;
     let id = serving(&s).await;

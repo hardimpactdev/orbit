@@ -1805,8 +1805,13 @@ mod dns_health_tests;
 mod tests {
     use axum::http::{Method, StatusCode};
     use laravel::Application;
-    use orbit_hub_test_support::{FP, assert_operations_hold_none_of, call, state};
-    use serde_json::json;
+    use orbit_hub_test_support::{
+        FP, assert_operations_hold_none_of, call, finished, online_node, state,
+    };
+    use orbit_proto::{ActionError, action};
+    use serde_json::{Value, json};
+
+    use crate::bus::{Bus, fake::Agent};
 
     #[test]
     fn vpn_and_dns_are_enrolled_together() {
@@ -1897,6 +1902,56 @@ mod tests {
             );
         }
         assert_operations_hold_none_of(&[secret]).await;
+    }
+
+    fn debugged_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = Agent::new(|kind, params| match kind {
+                action::SCHEDULE_RUN => {
+                    Ok(json!({"schedule_id": params["schedule_id"], "exit_code": 0}))
+                }
+                _ => Err(ActionError::coded("tool.manager_failed", "apt is locked")),
+            });
+            state.bus = std::sync::Arc::new(
+                Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// The debug action ends with what the agent answered: its output as the result, or its error and code.
+    #[laravel::test(app = debugged_agent)]
+    async fn debug_action_ends_with_the_agents_answer(app: Application) {
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap().clone();
+        online_node(&agent, "n", &["app-dev"]).await;
+        let run = async |body: Value| {
+            let (status, res) =
+                call(&state, Method::POST, "/api/v1/nodes/n/actions", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            assert_eq!(res["data"]["kind"], "node.action");
+            finished(&state, res["data"]["id"].as_str().unwrap()).await
+        };
+        let done = run(json!({"kind": "schedule.run", "params": {"schedule_id": 7}})).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"], json!({"schedule_id": 7, "exit_code": 0}));
+
+        let failed = run(json!({"kind": "tool.manager_list", "params": {}})).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["error_code"], "tool.manager_failed", "{failed}");
+        assert!(failed["error"].as_str().unwrap().contains("apt is locked"));
+
+        let sent: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .map(|run| (run.node, run.kind, run.params))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("n".into(), "schedule.run".into(), json!({"schedule_id": 7})),
+                ("n".into(), "tool.manager_list".into(), json!({})),
+            ]
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

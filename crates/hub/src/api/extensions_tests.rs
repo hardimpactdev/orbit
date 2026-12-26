@@ -548,6 +548,78 @@ async fn project_documents_version_routes_share_http_and_mcp_preconditions(app: 
     assert_eq!(code(&mcp), "project_documents.revision_conflict");
 }
 
+/// `media_type` on `project:document:create` and `:write`. Without storage a request that would store a body ends at
+/// `project_documents.storage_not_configured`, past every check of its input.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn project_document_media_types_are_checked_before_storage(app: Application) {
+    const PATH: &str = "/api/v1/projects/library/documents";
+    const CONTENT: &str = "/api/v1/projects/library/documents/1/content";
+    let s = state(&app).await;
+    seed_document_versions(&s).await;
+    let create = async |body: Value| {
+        let mut body = body;
+        body["kind"] = json!("file");
+        body["name"] = json!("typed");
+        call(&s, Method::POST, PATH, Some(body)).await
+    };
+    let write = async |body: Value| {
+        let mut body = body;
+        body["expected_version"] = json!(20);
+        call(&s, Method::PUT, CONTENT, Some(body)).await
+    };
+
+    let markdown = json!({"content_text": "", "media_type": "text/markdown"});
+    let image = json!({"content_base64": "AAE=", "media_type": "image/png"});
+    for body in [&markdown, &image] {
+        // The stored file is empty text/plain, so another type is a new version even with the same bytes.
+        for (status, reply) in [create(body.clone()).await, write(body.clone()).await] {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}: {reply}");
+            assert_eq!(code(&reply), "project_documents.storage_not_configured");
+        }
+    }
+    // Its own type changes nothing, so the write needs no storage.
+    let (status, same) = write(json!({"content_text": "", "media_type": "text/plain"})).await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["data"]["current_version"]["id"], 20);
+    assert_eq!(same["data"]["current_version"]["media_type"], "text/plain");
+
+    for media_type in [
+        "markdown",
+        "text/",
+        "Text/Markdown",
+        "text/markdown; charset=utf-8",
+        &format!("text/{}", "a".repeat(123)),
+    ] {
+        let body = json!({"content_text": "", "media_type": media_type});
+        for (status, reply) in [create(body.clone()).await, write(body.clone()).await] {
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{media_type}: {reply}"
+            );
+            assert_eq!(code(&reply), "validation.failed", "{media_type}");
+            assert!(
+                reply["error"]["details"]["media_type"].is_array(),
+                "{reply}"
+            );
+        }
+    }
+    // Text content takes only the types that can be edited inline.
+    let body = json!({"content_text": "", "media_type": "image/png"});
+    for (status, reply) in [create(body.clone()).await, write(body).await] {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(code(&reply), "project_documents.not_editable");
+    }
+    let folder = json!({"kind": "folder", "name": "typed", "media_type": "text/plain"});
+    let (status, reply) = call(&s, Method::POST, PATH, Some(folder)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(reply["error"]["details"]["kind"].is_array(), "{reply}");
+
+    let (_, listed) = call(&s, Method::GET, PATH, None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["data"][0]["revision"], 2);
+}
+
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn project_documents_http_accepts_a_project_node_grant(app: Application) {
     let s = state(&app).await;
