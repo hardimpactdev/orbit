@@ -12,10 +12,10 @@ use std::io::{self, Read as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2711,8 +2711,41 @@ fn read_dir_entry_names(dir_fd: RawFd) -> io::Result<Vec<CString>> {
     Ok(names)
 }
 
+/// The read and write end of a new pipe that no process started meanwhile can inherit.
+///
+/// macOS has no `pipe2`: `Stdio::piped` creates a pipe and marks it close-on-exec in separate system
+/// calls. A process that any other thread starts in between keeps the runner's stdout open for as long
+/// as it lives, which looks like an escaped descendant and quarantines a healthy slot. `open` sets
+/// `O_CLOEXEC` atomically, so both ends come from a FIFO that is gone from its private folder before
+/// they are used.
+pub(crate) fn private_pipe() -> io::Result<(File, File)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pipe");
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo`.
+    if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // `File` adds `O_CLOEXEC`. Without `O_NONBLOCK` this open would wait for a writer.
+    let read = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)?;
+    let write = File::options().write(true).open(&path)?;
+    dir.close()?;
+    // The runner account may open its own `/dev/stdout` again, which asks for the FIFO's mode. No one else
+    // can reach it: it had a name only in a folder of this account.
+    read.set_permissions(fs::Permissions::from_mode(0o666))?;
+    // The runner's stdin blocks, as from any pipe.
+    // SAFETY: `read` is an open descriptor; the call only replaces its status flags.
+    if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((read, write))
+}
+
 /// Spawns `spec` in its own dedicated process group (`pgid == pid`) with a cleared environment
-/// and piped stdio.
+/// and piped stdio ([`private_pipe`]).
 ///
 /// When `drop_privileges` is true, drops supplementary groups, GID, and UID to `spec.account`
 /// inside `pre_exec` in strict `umask -> setgroups -> setgid -> setuid` order.
@@ -2720,14 +2753,17 @@ pub(crate) fn spawn_local_unix_runner(
     spec: &SpawnSpec,
     drop_privileges: bool,
 ) -> io::Result<SpawnedProcess> {
+    let (child_stdin, stdin) = private_pipe()?;
+    let (stdout, child_stdout) = private_pipe()?;
+    let (stderr, child_stderr) = private_pipe()?;
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.current_dir)
         .env_clear()
         .envs(&spec.env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(child_stdin)
+        .stdout(child_stdout)
+        .stderr(child_stderr)
         .process_group(0);
 
     let target_uid = spec.account.uid;
@@ -2758,6 +2794,11 @@ pub(crate) fn spawn_local_unix_runner(
     }
 
     let mut child = cmd.spawn()?;
+    // Closes this process's copies of the child's ends, so the pipes end with the runner.
+    drop(cmd);
+    child.stdin = Some(ChildStdin::from(OwnedFd::from(stdin)));
+    child.stdout = Some(ChildStdout::from(OwnedFd::from(stdout)));
+    child.stderr = Some(ChildStderr::from(OwnedFd::from(stderr)));
     let pid = child.id();
     let Ok(pgid) = i32::try_from(pid) else {
         let _ = child.kill();

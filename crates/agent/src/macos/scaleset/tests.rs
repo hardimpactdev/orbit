@@ -29,7 +29,7 @@ use super::policy::{
 };
 
 const TEST_NATIVE_NODE: &str = "workstation-mac";
-use super::runtime::NativeRunner;
+use super::runtime::{BoundedTail, NativeRunner, WaitEvent, spawn_bounded_pipe_drainer};
 use super::state::{DurableStore, LedgerRecord, SlotRecord};
 use super::system::{
     BootstrapPins, CANONICAL_HOST_LOCK_PATH, CONTROLLER_ROOT, DEFAULT_JOBS_ROOT,
@@ -42,10 +42,10 @@ use super::system::{
     inspect_local_pid_identity, inspect_macos_pgid_owners_with,
     inspect_macos_runner_processes_with, local_path_exists, local_process_start_time,
     local_slot_dir_is_empty, lookup_macos_bsdinfo, manifest_path_for, prepare_local_job_dirs,
-    probe_dir_isolated_local, remove_local_job_dir, restore_writable_tree_nofollow, sha256_hex,
-    signal_local_pgid, spawn_local_unix_runner, verify_local_entrypoint, verify_local_jobs_root,
-    verify_local_personal_home_isolation, verify_local_production_bootstrap,
-    verify_local_runner_source,
+    private_pipe, probe_dir_isolated_local, remove_local_job_dir, restore_writable_tree_nofollow,
+    sha256_hex, signal_local_pgid, spawn_local_unix_runner, verify_local_entrypoint,
+    verify_local_jobs_root, verify_local_personal_home_isolation,
+    verify_local_production_bootstrap, verify_local_runner_source,
 };
 use super::types::{
     CancelOrderReply, CleanupAttestation, CleanupDisposition, JobAssignment, JobDirs, JobTimeouts,
@@ -3827,6 +3827,67 @@ exit 0
         .unwrap();
     assert_eq!(out_unblocked.exit_code, 0);
     assert!(out_unblocked.cleanup_verified);
+}
+
+/// A process that another thread starts while a runner's pipe is made must not keep that pipe open.
+#[test]
+fn private_pipe_is_never_held_open_by_a_process_started_meanwhile() {
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let bystanders = scope.spawn(|| {
+            let started: Vec<_> = (0..50)
+                .map(|_| {
+                    let mut cmd = Command::new("/bin/sleep");
+                    ChildKillGuard(cmd.arg("60").spawn().expect("spawn bystander"))
+                })
+                .collect();
+            done.store(true, Ordering::Release);
+            started
+        });
+        let mut readers = Vec::new();
+        while !done.load(Ordering::Acquire) {
+            let (read, write) = private_pipe().unwrap();
+            drop(write);
+            // Enough to overlap the starts without running out of descriptors.
+            if readers.len() < 64 {
+                readers.push(read);
+            }
+        }
+        // The bystanders still run, so only a pipe that none of them holds has ended.
+        let bystanders = bystanders.join().unwrap();
+        for read in &readers {
+            let mut pfd = libc::pollfd {
+                fd: read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to 1 valid `pollfd` struct.
+            assert_eq!(unsafe { libc::poll(&raw mut pfd, 1, 10_000) }, 1);
+        }
+        drop(bystanders);
+    });
+}
+
+/// The slot's verdict depends on the pipe, not on when the drainer thread got to run.
+#[test]
+fn a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one() {
+    for held in [false, true] {
+        let (read, mut write) = private_pipe().unwrap();
+        write.write_all(b"last words").unwrap();
+        let holder = held.then_some(write);
+        let tail = Arc::new(Mutex::new(BoundedTail::new(64)));
+        let (tx, events) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(true));
+        spawn_bounded_pipe_drainer(read, Arc::clone(&tail), tx, stop)
+            .join()
+            .unwrap();
+        assert_eq!(
+            matches!(events.try_recv(), Ok(WaitEvent::PipeClosed)),
+            !held
+        );
+        assert_eq!(tail.lock().unwrap().take_lossy(), "last words");
+        drop(holder);
+    }
 }
 
 #[test]

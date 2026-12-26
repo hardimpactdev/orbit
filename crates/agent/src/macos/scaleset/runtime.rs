@@ -2332,15 +2332,6 @@ impl<H: Host> NativeRunner<H> {
             }
         }
 
-        // Drain any already-queued PipeClosed notifications before deciding whether a pipe leaked.
-        while let Ok(ev) = inbox.try_recv() {
-            if let WaitEvent::PipeClosed = ev {
-                open_pipes = open_pipes.saturating_sub(1);
-            }
-        }
-
-        let escaped_pipe_open = open_pipes > 0;
-
         // Always stop and join bounded I/O helper threads so no thread or read FD leaks.
         stop_io.store(true, Ordering::Release);
         stop_draining.store(true, Ordering::Release);
@@ -2355,6 +2346,15 @@ impl<H: Host> NativeRunner<H> {
         if let Some(handle) = stderr_handle {
             let _ = handle.join();
         }
+
+        // Each drainer looked at its pipe once more before it ended, so what is still open now is held by a
+        // process, not waiting for a slow thread.
+        while let Ok(ev) = inbox.try_recv() {
+            if let WaitEvent::PipeClosed = ev {
+                open_pipes = open_pipes.saturating_sub(1);
+            }
+        }
+        let escaped_pipe_open = open_pipes > 0;
 
         // Mark PGID as `Reaping` BEFORE reaping `spawned.child` so sibling slots neither treat
         // a releasing PGID as pinned nor mistake this leader's momentary unreaped zombie for an
@@ -3333,7 +3333,7 @@ enum FailedRun {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum WaitEvent {
+pub(super) enum WaitEvent {
     Exited,
     PipeClosed,
     Cancelled,
@@ -3631,13 +3631,13 @@ impl RuntimeState {
 }
 
 /// Bounded ring/tail byte buffer keeping the last `limit` bytes without unbounded RAM growth.
-struct BoundedTail {
+pub(super) struct BoundedTail {
     buf: Vec<u8>,
     limit: usize,
 }
 
 impl BoundedTail {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             buf: Vec::with_capacity(limit.min(4096)),
             limit,
@@ -3661,7 +3661,7 @@ impl BoundedTail {
         self.buf.extend_from_slice(chunk);
     }
 
-    fn take_lossy(&mut self) -> String {
+    pub(super) fn take_lossy(&mut self) -> String {
         let bytes = std::mem::take(&mut self.buf);
         String::from_utf8_lossy(&bytes).into_owned()
     }
@@ -3729,8 +3729,9 @@ fn spawn_bounded_stdin_writer(
 }
 
 /// Drains a child stdout/stderr pipe using `poll()` with short slices so an escaped descendant
-/// holding the write end open can never block or leak the drainer thread.
-fn spawn_bounded_pipe_drainer<R: io::Read + std::os::fd::AsRawFd + Send + 'static>(
+/// holding the write end open can never block or leak the drainer thread. After `stop` it still reads
+/// what the pipe holds, without waiting, so a closed pipe is reported however late the thread ran.
+pub(super) fn spawn_bounded_pipe_drainer<R: io::Read + std::os::fd::AsRawFd + Send + 'static>(
     mut reader: R,
     tail: Arc<Mutex<BoundedTail>>,
     tx: Sender<WaitEvent>,
@@ -3741,14 +3742,24 @@ fn spawn_bounded_pipe_drainer<R: io::Read + std::os::fd::AsRawFd + Send + 'stati
         set_nonblocking(fd);
         let mut chunk = [0_u8; 4096];
         let mut saw_eof = false;
-        while !stop.load(Ordering::Acquire) {
+        // More than a full pipe holds, yet an end to a descendant that never stops writing.
+        let mut final_reads = 32;
+        loop {
+            let mut wait_ms = IO_POLL_SLICE_MS;
+            if stop.load(Ordering::Acquire) {
+                if final_reads == 0 {
+                    break;
+                }
+                final_reads -= 1;
+                wait_ms = 0;
+            }
             let mut pfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
             // SAFETY: `pfd` points to 1 valid `pollfd` struct.
-            let rc = unsafe { libc::poll(&raw mut pfd, 1, IO_POLL_SLICE_MS) };
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, wait_ms) };
             if rc < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -3757,6 +3768,9 @@ fn spawn_bounded_pipe_drainer<R: io::Read + std::os::fd::AsRawFd + Send + 'stati
                 break;
             }
             if rc == 0 {
+                if wait_ms == 0 {
+                    break;
+                }
                 continue;
             }
             match reader.read(&mut chunk) {
