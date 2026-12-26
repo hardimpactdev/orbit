@@ -1133,7 +1133,21 @@ async fn task_teardown_safety_a_spent_safety_wake_is_never_spent_again(_app: App
     .await;
 }
 
-/// Start the merge's first completion while the Mac needed for teardown is offline.
+#[laravel::test(app = app)]
+async fn task_teardown_safety_busy_merge_starts_completion_only_after_wake(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    merge(group.id).await;
+    *fake.sleeping.lock().unwrap() = true;
+    crate::merged::run_for_test(group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(completions(&fake), [OperationStatus::Succeeded]);
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    assert_eq!(calls_of(&fake, "task_work"), 1);
+    assert_eq!(calls_of(&fake, "instance_destroy"), 1);
+    ended(group.id, TaskStatus::Completed).await;
+}
+
+/// Queue a safety wake while the Mac needed for teardown is offline.
 async fn pending_completion() -> (i64, Arc<Fake>) {
     let (group, fake) = waiting("asleep").await;
     merge(group.id).await;
@@ -1141,11 +1155,9 @@ async fn pending_completion() -> (i64, Arc<Fake>) {
     teardown_steps().await;
     *fake.node_offline.lock().unwrap() = true;
     crate::merged::run_for_test(group.id).await.unwrap();
-    let (id, kind, _) = fake.operation_inputs().pop().unwrap();
-    assert_eq!(kind, crate::merged::KIND);
-    assert_eq!(
-        fake.settle(id).await.unwrap().status,
-        OperationStatus::Failed
+    assert!(
+        completions(&fake).is_empty(),
+        "a safety wake must precede completion"
     );
     wake::settled_claims().await;
     assert_eq!(
@@ -1187,7 +1199,7 @@ fn completions(fake: &Fake) -> Vec<OperationStatus> {
 async fn task_teardown_safety_repeated_merges_wait_for_one_completion(_app: Application) {
     let (task, fake) = pending_completion().await;
     crate::merged::run_for_test(task).await.unwrap();
-    assert_eq!(completions(&fake), [OperationStatus::Failed]);
+    assert_eq!(completions(&fake), []);
 
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
@@ -1195,7 +1207,7 @@ async fn task_teardown_safety_repeated_merges_wait_for_one_completion(_app: Appl
     for _ in 0..4 {
         crate::merged::run_for_test(task).await.unwrap();
     }
-    assert_eq!(completions(&fake), [OperationStatus::Failed]);
+    assert_eq!(completions(&fake), []);
     assert_eq!(calls_of(&fake, "task_work"), 0);
     assert_eq!(calls_of(&fake, "instance_destroy"), 0);
 
@@ -1213,10 +1225,7 @@ async fn task_teardown_safety_repeated_merges_wait_for_one_completion(_app: Appl
 
     gate.notify_one();
     woken(&fake).await;
-    assert_eq!(
-        completions(&fake),
-        [OperationStatus::Failed, OperationStatus::Succeeded]
-    );
+    assert_eq!(completions(&fake), [OperationStatus::Succeeded]);
     assert_eq!(calls_of(&fake, "instance_wake"), 1);
     assert_eq!(calls_of(&fake, "task_work"), 1);
     assert_eq!(calls_of(&fake, "instance_destroy"), 1);

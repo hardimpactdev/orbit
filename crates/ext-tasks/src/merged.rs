@@ -546,7 +546,7 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
         || (status.active() && (merged == MergedHead::Published || cleanup || parked))
     {
         // A running wake or an end that still needs a safety wake owns the pending end.
-        if pending && !parked {
+        if !parked && (pending || crate::teardown::defer_completion(&*host, &row).await?) {
             return Ok(());
         }
         let worker = Arc::clone(&host);

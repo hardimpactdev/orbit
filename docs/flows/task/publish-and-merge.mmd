@@ -208,7 +208,7 @@ sequenceDiagram
     %%> - it merged into the Project's default branch: a pull request whose base was retargeted to another branch records nothing, and the task stays as it was, with its pull request shown; a Project with no recorded default branch is not checked
     %%> - who merged it does not matter: Orbit's merge step, GitHub's merge queue or a person
     %%> - its merged head can differ from the publication. Even with publish_failed, Orbit records the merge and stops publication. Active work can hold cleanup as shown below
-    %%> - The internal tasks.complete Operation takes the task lock. Repeated events respect the cleanup retry budget.
+    %%> - Take the task lock before scheduling cleanup. Repeated events respect the cleanup retry budget.
     %%> - a running safety wake owns the end. A queued completion that can now finish parked drops the wake request and releases any claimed slot. Once the task ends, later deliveries change nothing.
     G->>D: Record merged_at · merge_commit_sha<br/>nothing more is published to the branch
     %%> What it does:
@@ -223,6 +223,12 @@ sequenceDiagram
       %%> - the flag stays shown while the agents work: a finished turn never clears it, and when another flag (an agent's question) is cleared, it shows again
       Note over G,D: Resume cleanup at waiting_for_review or on task:complete
     end
+    opt bound Instance needs a safety wake before automatic completion
+      G->>D: Record the pending end and spend one wake under the task lock
+      G-)I: Request tasks.wake or join the running wake
+      %%> - No tasks.complete Operation starts while the wake is pending. A failed wake holds unknown work. On success resume under the task lock.
+    end
+    Note over G: Start tasks.complete under the task lock and recheck the Instance
     alt parked without a running wake, except a Mac with Project teardown steps
       G->>D: Keep the last park capture<br/>skip the task wake, slot claim and work read
     else awake, busy or a Mac with teardown steps

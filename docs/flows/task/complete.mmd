@@ -71,6 +71,7 @@ sequenceDiagram
             G-)I: Request one wake without the task lock<br/>tasks.wake · 60 s after admission · see task/park-and-wake
             G--xC: Operation failed<br/>tasks.instance_waking
             %%> What it does:
+            %%> - Automatic merge cleanup requests a needed wake before starting tasks.complete (see `task/publish-and-merge`). An explicit request or a change after admission can still reach this step.
             %%> - the Operation ends and lets go of the task lock; the wake runs as its own Operation, and its end takes the task lock again and runs `task:complete` once more as `tasks.complete`, which reads the awake Instance
             %%> - After the wake, Orbit retries a failed work read for up to 30 seconds in the resumed step. The first answer decides the check, including any unsaved or unknown work.
             %%> - A capacity wait keeps the request pending. The 60 s deadline covers the Instance wake call. A failed or timed out call holds unknown work and flags `needs_attention` `unsaved_work`. No retry spends another wake for the same verb.
