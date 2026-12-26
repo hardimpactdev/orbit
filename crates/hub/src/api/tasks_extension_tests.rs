@@ -1531,6 +1531,14 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
         if command == "composer check" {
             assert_eq!(turns().len(), 1);
             resume_legacy_review(app, instance).await;
+            // A round skips a task that still has work in flight. The Hub's next one starts the turn.
+            for _ in 0..100 {
+                if turns().len() > 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                crate::extensions::reconcile_runtime("tasks").await;
+            }
         }
         let turns = turns();
         let shown = show(s, task).await;

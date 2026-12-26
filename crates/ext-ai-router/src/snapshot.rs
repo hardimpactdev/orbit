@@ -277,14 +277,9 @@ impl Snapshot {
     }
 }
 
-/// Test applications can supply the same snapshot bytes normally read from `JetStream`.
-#[cfg(feature = "test-fixtures")]
-#[derive(Debug, Default)]
-pub struct SnapshotFixture(pub std::sync::Mutex<Option<Vec<u8>>>);
-
 pub(crate) async fn read(host: &dyn Host) -> HostResult<Option<Snapshot>> {
     #[cfg(feature = "test-fixtures")]
-    if let Ok(fixture) = laravel::resolve::<SnapshotFixture>().await {
+    if let Ok(fixture) = laravel::resolve::<orbit_hub_core::testing::SnapshotFixture>().await {
         return fixture
             .0
             .lock()

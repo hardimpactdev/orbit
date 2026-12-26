@@ -1,13 +1,13 @@
 import { expect } from "bun:test";
-import { inventory, snapshots } from "../lib/containers";
+import { backend, capacity, inventory, snapshots } from "../lib/containers";
 import { protect, withCleanup } from "../lib/diagnostics";
-import type { Observations } from "../lib/evidence";
+import { section, type Observations } from "../lib/evidence";
 import { interruptions, startPeer, type Sample } from "../lib/https";
-import { exec, script, until, type World } from "../lib/incus";
+import { exec, incus, script, until, type World } from "../lib/incus";
 import { inside, instances, production, records } from "../lib/instances";
 import { agentPid } from "../lib/lifecycle";
 import type { Node } from "../lib/topology";
-import { digest, domain, marker, name, type Revision } from "./fixtures";
+import { digest, domain, marker, name, publish, type Revision } from "./fixtures";
 
 // Everything about a production Instance around its deploys: the candidate it is cloned from,
 // its steps, sources, history and policy, the way back, and a Route that changes its Instance.
@@ -60,6 +60,13 @@ export function releases(w: World, observations: Observations, slug: string, sou
     const cloned = await clone();
     id = cloned.input.instance_id;
     base = "/instances/" + id;
+    await section(observations, "define production Process", () => ok("POST", `/projects/${slug}/processes`, {
+      name: "release-worker", environments: ["production"],
+      spec: {
+        runtime: "systemd", restart_policy: "always",
+        command: ["/bin/sh", "-c", 'cd /srv/workspace; while :; do git -c safe.directory=/srv/workspace rev-parse HEAD > /srv/shared/storage/worker-$(hostname); mv /srv/shared/storage/worker-$(hostname) /srv/shared/storage/proof-worker; sleep 0.1; done'],
+      },
+    }, { status: 201 }));
     expect(cloned.result).toMatchObject({ candidate_instance_id: source, branch: "main", commit: commits.A });
     expect(show(id)).toMatchObject({ kind: "production", status: "active", domain, candidate_instance_id: source, release: { live: null, old: null } });
     // The Route is there at once and says that nothing is behind it yet.
@@ -171,6 +178,144 @@ export function releases(w: World, observations: Observations, slug: string, sou
     return { live: release.live, old: release.old, container, address };
   };
 
+  const processes = () => ok("GET", `/processes?target_type=instance&target_id=${id}`).data;
+  // The worker writes its own checkout's commit, through the shared volume. A stopped old
+  // container has no processes at all, so its worker cannot still be doing the work.
+  async function work() {
+    const now = selected();
+    const list = processes();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ name: "release-worker", status: "active", desired_state: "running", runtime: "systemd", instance_id: id });
+    const unit = `orbit-process-${list[0].id}-release-worker.service`;
+    const state = inside(w, node, now.container, `systemctl show ${unit} -p ActiveState -p UnitFileState; cat /srv/shared/storage/proof-worker`, { project: production });
+    facts.push({ worker: { container: now.container, unit, state } });
+    expect(state.split("\n").toSorted()).toEqual(["ActiveState=active", "UnitFileState=enabled", now.live].toSorted());
+    if (now.old) {
+      const old = JSON.parse(exec(w, node, ["incus", "query", `/1.0/instances/${name(id, now.old)}/state?project=${production}`]));
+      facts.push({ oldWorker: { unit, commit: now.old, state: old.status, processes: old.processes } });
+      expect(old.status).toBe("Stopped");
+      expect(old.processes).toBe(0);
+    }
+  }
+
+  const root = () => `/var/lib/orbit/production/${id}`;
+  // Caddy keeps the address that serves only in its running configuration.
+  const physical = () => script(w, node, `readlink ${root()}/live; cat ${root()}/.release/inventory.json
+curl -qfsS --unix-socket /run/orbit-caddy/admin.sock http://localhost/config/`);
+  const journal = () => JSON.parse(exec(w, node, ["cat", root() + "/.release/operation.json"]));
+  const state = () => {
+    const { release, container, address, status, node: owner } = show(id);
+    return { instance: { release, container, address, status, owner }, selection: ok("GET", base + "/releases").data, routes: ok("GET", "/routes?instance=" + id).data, processes: processes(), containers: inventory(w, node, true).filter((c) => c.name !== "prepare-instance-" + id), physical: physical() };
+  };
+  const failedRelease = (commit: string, code: string) =>
+    run("POST", base + "/deploy", { commit }, { kind: "instance.deploy", node, seconds: 300, status: "failed", code });
+
+  async function restored(before: ReturnType<typeof state>, commit: string, operation: string, phase: string | null) {
+    // Keep the full release records, address, artifact, Routes and materialized Process specs.
+    expect(state()).toEqual(before);
+    const list = inventory(w, node, true);
+    facts.push({ restored: list });
+    expect(list.map((c) => c.name).toSorted()).toEqual([before.instance.container, name(id, before.instance.release.old), "prepare-instance-" + id].toSorted());
+    expect(list.some((c) => c.name === name(id, commit))).toBe(false);
+    expect(["Stopped", "Frozen"]).toContain(list.find((c) => c.name === "prepare-instance-" + id)!.status);
+    expect(snapshots(w, node, id)).toEqual([]);
+    const active = list.find((c) => c.name === before.instance.container)!;
+    expect(active).toMatchObject({ status: "Running", autostart: "true", commit: before.instance.release.live, artifact: before.instance.release.artifact, address: before.instance.address });
+    const page = backend(w, node, active, domain, "/");
+    facts.push({ restoredPage: page });
+    expect([page.status_code, page.head, page.body_sha256]).toEqual([200, commits.D, marker(w, "D")]);
+    expect(visit()).toBe("200 " + w.id + "-D");
+    const history = ok("GET", base + "/deployments").data[0];
+    expect(history).toMatchObject({ operation, status: "failed", commit, failed_step: phase });
+    await work();
+  }
+
+  async function capacityRefusal() {
+    const before = state();
+    const previousJournal = journal();
+    const guest = w.id + "-" + node;
+    const limit = incus("config", "get", guest, "limits.memory");
+    try {
+      incus("config", "set", guest, "limits.memory=1GiB");
+      const measured = capacity(w, node);
+      facts.push({ capacityFault: measured });
+      expect(measured.available).toBeLessThan(2 ** 30);
+      const op = await failedRelease(commits.B, "deployment.node_capacity");
+      const ram = /ram needs (\d+) bytes, (\d+) unreserved/.exec(op.error);
+      expect(ram).not.toBeNull();
+      expect(Number(ram![2])).toBeLessThan(Number(ram![1]));
+      expect(Number(ram![2])).toBeLessThan(2 ** 30);
+      await restored(before, commits.B, op.id, null);
+      expect(journal()).toEqual(previousJournal);
+    } finally {
+      if (limit) incus("config", "set", guest, "limits.memory=" + limit);
+      else incus("config", "unset", guest, "limits.memory");
+      expect(incus("config", "get", guest, "limits.memory")).toBe(limit);
+    }
+  }
+
+  async function switchRefusal() {
+    const before = state();
+    const path = `/projects/${slug}/processes`;
+    const broken = ok("POST", path, { name: "broken-worker", environments: ["production"], spec: { runtime: "systemd", command: ["/bin/false"], restart_policy: "never" } }, { status: 201 }).data;
+    try {
+      // Every command is active until it exits. When the switch sees it in that moment, the check after it refuses the release.
+      const codes: Record<string, string> = { switch: "deployment.switch_failed", public: "deployment.not_ready" };
+      const op = await failedRelease(commits.B, expect.stringMatching(/^deployment\.(switch_failed|not_ready)$/));
+      const step = op.progress.find((p: any) => p.state === "failed").phase;
+      expect(op.error_code).toBe(codes[step]);
+      // The Orbit Agent's wait names the Process only when it ends before the time limit of the command it runs in.
+      expect(op.error).toMatch(/broken-worker|did not finish within 45s/);
+      const j = journal();
+      facts.push({ switchFailure: j });
+      expect(j.units.map((unit: any) => unit.name)).toContainEqual(expect.stringMatching(/^orbit-process-\d+-broken-worker\.service$/));
+      expect(j).toMatchObject({ operation: op.id, sha: commits.B, cloned: true, ready: true, switch_started: true, switched: false, verified: false, reversed: true, cleaned: true });
+      await restored(before, commits.B, op.id, step);
+    } finally {
+      ok("DELETE", path + "/" + broken.id);
+    }
+  }
+
+  async function publicRefusal() {
+    // This revision is local to this proof, so the baked world's inputs do not change.
+    const commit = script(w, "gateway", `
+cd /root/origin/work
+git checkout -q ${commits.D}
+cat >public/index.php <<'PHP'
+<?php
+header('Cache-Control: no-store');
+if ($_SERVER['REQUEST_URI'] === '/up') {
+  $from = isset($_SERVER['HTTP_X_FORWARDED_FOR']) ? 'public' : 'direct';
+  $status = $from === 'public' ? 503 : 200;
+  file_put_contents('/srv/shared/storage/proof-up', "P $from $status\\n", FILE_APPEND | LOCK_EX);
+  http_response_code($status);
+}
+echo '${w.id}-P';
+PHP
+git add public/index.php
+git -c user.name=proof -c user.email=proof@example.test commit -qm public-failure
+printf '[safe]\n\tdirectory = /srv/origin.git\n' >/run/proof-git
+GIT_CONFIG_GLOBAL=/run/proof-git git push -q /srv/origin.git HEAD:refs/heads/main
+git rev-parse HEAD
+`);
+    expect(commit).toMatch(/^[a-f0-9]{40}$/);
+    const before = state();
+    try {
+      const op = await failedRelease(commit, "deployment.not_ready");
+      const seen = inside(w, node, before.instance.container, "cat /srv/shared/storage/proof-up", { project: production }).split("\n").filter((line) => line.startsWith("P "));
+      const j = journal();
+      facts.push({ publicFailure: { probes: seen, journal: j } });
+      expect(seen.slice(0, 3)).toEqual(["P direct 200", "P direct 200", "P direct 200"]);
+      expect(seen.slice(3).length).toBeGreaterThan(0);
+      expect(new Set(seen.slice(3))).toEqual(new Set(["P public 503"]));
+      expect(j).toMatchObject({ operation: op.id, sha: commit, cloned: true, ready: true, switch_started: true, switched: false, reversed: true, verified: false, cleaned: true });
+      expect(j.previous_work).toContainEqual({ name: `orbit-process-${processes()[0].id}-release-worker.service`, active: true, enabled: true });
+      await restored(before, commit, op.id, "public");
+    } finally {
+      publish(w, commits.D);
+    }
+  }
+
   async function refusedDeploys() {
     const release = (commit: string, code: string) =>
       run("POST", base + "/deploy", { commit }, { kind: "instance.deploy", node, seconds: 300, status: "failed", code });
@@ -237,6 +382,7 @@ export function releases(w: World, observations: Observations, slug: string, sou
         const list = inventory(w, node, true);
         expect(list.find((c) => c.name === now.container)).toMatchObject({ status: "Running", autostart: "true", address: now.address });
         expect(list.find((c) => c.name === name(id, commits[from]))).toMatchObject({ status: "Stopped", autostart: "false" });
+        await section(observations, "rollback Process " + to, work);
         await until("HTTPS after the rollback", 15, () => loop.samples().some((p) => p.start >= ended));
         const [last] = ok("GET", base + "/deployments").data;
         expect(last).toMatchObject({ kind: "rollback", status: "succeeded", from_commit: commits[from], commit: commits[to] });
@@ -319,5 +465,5 @@ export function releases(w: World, observations: Observations, slug: string, sou
     outcomes.push({ id: "route-target", lane: "N", status: "active", code: "moved_and_returned" });
   }
 
-  return { candidates, deploySteps, sources, policies, readiness, refusedDeploys, rollbacks, targets };
+  return { candidates, deploySteps, sources, policies, readiness, work, refusedDeploys, capacityRefusal, switchRefusal, publicRefusal, rollbacks, targets };
 }

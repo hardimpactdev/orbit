@@ -595,27 +595,31 @@ async function images(w: World) {
   );
 }
 
-async function provision(w: World) {
-  createNetwork(w);
-  if (nested(w)) maskApparmor(w);
-  const connServer = nested(w) && devNodes(w).length > 0;
-  if (!w.cidr) {
-    if (connServer) w.connServer = resolveConnServer();
-    await enrolledWorld(w);
-    await timed(w, "snapshot", () => disks(w, false));
-    return;
-  }
-  const found = golden.inventory();
+const needsConnServer = (w: World) => nested(w) && devNodes(w).length > 0;
+
+// Whether a template is ready to clone. It also gives the world its Conn Server: the one a template holds, unless the
+// environment chooses another. Only a world that must be baked asks for a newer one.
+export function warm(w: World, found: golden.Inventory, env: Record<string, string | undefined> = process.env) {
   const usable = () => {
     w.golden = golden.recipe(w, spec(w));
     return golden.complete(w, found);
   };
-  const warm =
-    connServer && !process.env.WORLD_CONN_SERVER_COMMIT
-      ? golden.connServers(w, found).some((pin) => ((w.connServer = pin), usable()))
-      : false;
-  if (!warm && connServer) w.connServer = resolveConnServer();
-  if (!warm && !usable())
+  if (!needsConnServer(w)) return usable();
+  if (!env.WORLD_CONN_SERVER_COMMIT && golden.connServers(w, found).some((pin) => ((w.connServer = pin), usable()))) return true;
+  w.connServer = resolveConnServer(env);
+  return usable();
+}
+
+async function provision(w: World) {
+  createNetwork(w);
+  if (nested(w)) maskApparmor(w);
+  if (!w.cidr) {
+    if (needsConnServer(w)) w.connServer = resolveConnServer();
+    await enrolledWorld(w);
+    await timed(w, "snapshot", () => disks(w, false));
+    return;
+  }
+  if (!warm(w, golden.inventory()))
     await timed(w, "bake", async () => {
       await enrolledWorld(w);
       // The version directories belong to one candidate. Every clone lays out its own.
@@ -644,12 +648,25 @@ async function resume(w: World) {
 export const losetup = (which = Bun.which, exists = existsSync) =>
   which("losetup") ?? ["/usr/sbin/losetup", "/sbin/losetup"].find((path) => exists(path)) ?? "losetup";
 
+// Incus goes on with what an interrupted client asked for. Beside it a delete fails, or misses
+// what is made next. A guest command does not matter: it ends with its guest.
+async function unfinished(w: World, run: (...args: string[]) => Promise<string>) {
+  // The client prints nothing at all when there is none.
+  const { pending = [], running = [] } = JSON.parse((await run("query", scoped("/1.0/operations?recursion=1"))) || "{}");
+  return [...pending, ...running].some((op: any) => op.class === "task" && JSON.stringify(op.resources).includes(w.id));
+}
+
+// The second attempt is for a teardown that ran beside this one until its own run was killed.
+export async function down(w: World, run: (...args: string[]) => Promise<string> = incusAsync, host = command) {
+  const attempt = async () => {
+    await until("Incus operations of " + w.id, 180, async () => !(await unfinished(w, run)));
+    await teardown(w, run, host);
+  };
+  await attempt().catch(attempt);
+}
+
 // Only delete tagged resources. The initial state predates even the first create.
-export async function down(
-  w: World,
-  run: (...args: string[]) => Promise<string> = incusAsync,
-  host = command,
-) {
+async function teardown(w: World, run: (...args: string[]) => Promise<string>, host: typeof command) {
   const errors: unknown[] = [];
   if (w.runner_forwarding) {
     try {

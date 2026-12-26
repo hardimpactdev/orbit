@@ -8,13 +8,8 @@ export const manifest = "proof-build.json";
 export const sha = () => command(["git", "rev-parse", "HEAD"]);
 export const hash = (file: string) => command(["sha256sum", file]).split(" ")[0];
 
-function binaryHashes(dir: string) {
-  return {
-    "orbit-hub": hash(dir + "/orbit-hub"),
-    "orbit-agent": hash(dir + "/orbit-agent"),
-    "orbit-dns": hash(dir + "/orbit-dns"),
-  };
-}
+export const candidateNames = ["orbit-hub", "orbit-agent", "orbit-dns"];
+const binaryHashes = (dir: string) => Object.fromEntries(candidateNames.map((name) => [name, hash(dir + "/" + name)]));
 
 // Only stamp executables Cargo identified in this invocation. An existing
 // binary in target/debug is insufficient if Cargo wrote somewhere else.
@@ -30,7 +25,7 @@ function artifacts(dir: string, cargoOutput: string, names: string[]) {
 }
 
 export function builtCandidates(dir: string, cargoOutput: string) {
-  artifacts(dir, cargoOutput, ["orbit-hub", "orbit-agent", "orbit-dns"]);
+  artifacts(dir, cargoOutput, candidateNames);
   return binaryHashes(dir);
 }
 

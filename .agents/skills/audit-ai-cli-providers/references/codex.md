@@ -1,6 +1,6 @@
 # Codex CLI
 
-Use the `codex` pin in [core.yaml](../../../../crates/core-yaml/core.yaml) and the existing [shared asset resolver](../../../../crates/core-yaml/src/bin/nightly/asset.rs). Match the [stable `openai/codex` release](https://api.github.com/repos/openai/codex/releases/latest) tag `rust-v<version>`, exact `codex-package-x86_64-unknown-linux-musl.tar.gz` URL and release asset SHA-256. Check the control against the pin at the time of the comparison. Keep the whole package, including helper binaries. Verify `codex-package.json` target, version and entrypoint.
+Use the `codex` pin in [core.yaml](../../../../crates/core-yaml/core.yaml) and the existing [shared asset resolver](../../../../crates/core-yaml/src/github.rs). Match the [stable `openai/codex` release](https://api.github.com/repos/openai/codex/releases/latest) tag `rust-v<version>`, exact `codex-package-x86_64-unknown-linux-musl.tar.gz` URL and release asset SHA-256. Check the control against the pin at the time of the comparison. Keep the whole package, including helper binaries. Verify `codex-package.json` target, version and entrypoint.
 
 
 In `crates/conn-provider-codex/src/` follow `launch.rs`, `client.rs` and `session.rs`. Set `config.binaryPath` to the staged `bin/codex` and `homePath` to a private Codex home. Check `CONN_CODEX_LAUNCH_ARGS` precedence over `launchArgs`. Observe `codex app-server` over stdio through initialize, thread load, turn and completion.
@@ -9,16 +9,17 @@ In `crates/conn-provider-codex/src/` follow `launch.rs`, `client.rs` and `sessio
 
 From `conn/apps/server/` use [the launcher](../../../../conn/apps/server/tools/upkeep/codex-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, a Linux x86_64 Conn Server binary (static or linked only against standard glibc/libgcc/libm; read-only binaries such as mode `0400` are staged as a private executable copy), GNU tar and noninteractive sudo for private namespaces and a temporary root. Run the launcher as the ordinary user. If isolation fails, stop and report the gap.
 
-Always pass **absolute paths** for `STATE`, `CONN_SERVER`, cache directories and archives.
+Always pass **absolute paths** for `CONN_SERVER`, cache directories and archives.
 
-- **`--from-state` (exact-URL download on host):** Validates the scanner state checksum, exact pinned `rust-v<version>` GitHub asset URLs and SHA-256 digests, and downloads those exact URLs on the host before entering the offline loopback-only namespace (never querying moving `releases/latest`).
-- **`--from-state` + `--cache-dir` (may download):** Reuses verified `<version>.tar.gz` archives from `CACHE_DIR` when present and downloads only missing ones from the exact pinned URL.
+- **`--download` (exact-URL download on host):** Takes the `core.yaml` pin as control, and the version and Linux digest from the task's list as candidate. It downloads exactly the `rust-v<version>` GitHub assets on the host and checks their SHA-256 before entering the offline loopback-only namespace (never querying moving `releases/latest`).
+- **`--download` + `--cache-dir` (may download):** Reuses verified `<version>.tar.gz` archives from `CACHE_DIR` when present and downloads only missing ones from the exact pinned URL.
 - **7-argument mode (completely offline):** Uses two pre-downloaded verified archives directly; no downloads occur. `codex-proof.mjs` itself always runs offline inside the loopback-only namespace and never fetches packages.
 
 ```bash
 # Only with authorized host downloads, from conn/apps/server/
 tools/upkeep/codex-proof.sh --self-test
-tools/upkeep/codex-proof.sh --release-check --from-state "${STATE:?}" "${CONN_SERVER:?}"
+tools/upkeep/codex-proof.sh --release-check --download "${CONN_SERVER:?}" \
+  "$PIN" "$PIN_SHA256" "$NEW" "$NEW_SHA256"
 ```
 
 For a new model on unchanged packages, use [`--model`](models.md#codex): one pinned release, with the ID and its levels as arguments.
@@ -53,7 +54,7 @@ Every failure is reported in sanitized form (`<release-or-parity> <scenario> [<k
 
 ### Isolation, integrity and self-test checks
 
-The launcher creates a loopback-only network and a private filesystem with the required binaries, libraries, proof inputs and disposable state. With `--from-state`, it verifies the scanner state checksum, exact pinned `rust-v<version>` GitHub asset URLs and SHA-256 digests on the host before entering the loopback-only namespace; it never queries `releases/latest`. It drops privileges before unpacking inputs and running Node. Each real run checks the mapped `codex app-server` path, version, SHA-256, UID and privilege restrictions during the loopback request and rejects a mismatched child or digest.
+The launcher creates a loopback-only network and a private filesystem with the required binaries, libraries, proof inputs and disposable state. With `--download`, it fetches the exact `rust-v<version>` GitHub assets and verifies their SHA-256 digests on the host before entering the loopback-only namespace; it never queries `releases/latest`. It drops privileges before unpacking inputs and running Node. Each real run checks the mapped `codex app-server` path, version, SHA-256, UID and privilege restrictions during the loopback request and rejects a mismatched child or digest.
 
 The [installer](../../../../crates/agent/src/executor/roles/runtime/agent_cli.rs) requires a regular manifest and executable regular files at `bin/codex` and `bin/codex-code-mode-host`. The proof rejects all archive links, including internal links, and unsafe paths before extraction. `--self-test` verifies isolation (external canary invisible, `uid=60001`, `no-new-privs`, `setuid(0)` denied, loopback-only network) and rejects:
 
@@ -62,7 +63,7 @@ The [installer](../../../../crates/agent/src/executor/roles/runtime/agent_cli.rs
 - Seeded wrong child path or SHA-256 (`exit 2` class) vs explicit model/effort mismatches (`exit 1` class, sanitized, including wrong explicit model and wrong omitted default effort).
 - Seeded `[catalog-expectation]` vs `[invariant]` failures across defaults, missing models, implicit-vs-catalog drift, bad `Persistent` labels and dropped candidate capabilities (models, reasoning efforts, service tiers or readiness); candidate never auto-accepts a reduced baseline.
 - Seeded `Persistent` mismatches at the app-server request boundary (`thread/start` `config.model_reasoning_effort`, `turn/start` `effort`, `turn/start` `collaborationMode.settings.reasoning_effort`) and on the loopback Responses request (`reasoning.effort` != `disabled`).
-- Tampered scanner state checksums, moving `releases/latest` URLs and non-advancing versions.
+- A moving version, a malformed digest and a candidate that is not newer in a download pair.
 
 ### What `--catalog` and `--release-check` verify
 

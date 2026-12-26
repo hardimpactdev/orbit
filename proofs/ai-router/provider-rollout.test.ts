@@ -217,7 +217,7 @@ systemctl restart orbit-agent`,
         facts.push({ agent: agentPid(w, node) });
         // Only the registration talks to this one.
         const registration = stub(w, node, "registration", 8113, {
-          "GET /.well-known/t3/environment": { body: { environmentId: environment, label: "Rollout proof" } },
+          "GET /.well-known/conn/environment": { body: { environmentId: environment, label: "Rollout proof" } },
           "GET /api/auth/session": { body: { authenticated: true, expiresAt: "2099-01-01T00:00:00Z" } },
           "GET /api/auth/clients": { body: [{ sessionId: "admin-current", subject: "cli-issued-session", current: true, client: { label: "Orbit Hub" } }] },
           "*": { body: { ok: true } },
@@ -237,7 +237,13 @@ systemctl restart orbit-agent`,
         expect(phases(op)).toMatchObject({ "ai-router": "done", "first-machine": "done", messages: "failed", restore: "done" });
         expect(installed()).toMatchObject({ status: "installed", installed_version: earlier.router.version });
         await current();
-        for (const name of nodes) expect(active(name, "grok")).toBe(earlier.grok.version);
+        // What a Node reports and what it runs, together, so that a difference names the Node.
+        const restored = nodes.map((name) => {
+          const { state, active: reported, reported_at } = steps.node(name).provider_clis;
+          return { name, state, reported: reported.grok, reported_at, runs: active(name, "grok") };
+        });
+        facts.push({ restored });
+        expect(restored).toMatchObject(nodes.map((name) => ({ name, state: "current", reported: earlier.grok.version, runs: earlier.grok.version })));
         expect(messages()).toHaveLength(1);
         expect(modelCalls(w).list().released).toEqual({});
         expect(records(w, "SELECT count(*) AS n FROM activities WHERE command = 'release:alert'")).toEqual([{ n: 1 }]);

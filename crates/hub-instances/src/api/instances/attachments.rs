@@ -1325,6 +1325,36 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn websocket_changes_refuse_unknown_instances_without_changes(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
+        wdb::create("shop", "sid", "skey", "ssec", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let app = wdb::get("shop").await.unwrap().unwrap();
+        wdb::set_target(id, app.id, Utc::now()).await.unwrap();
+        let instances = idb::list(&idb::Filter::default(), 50).await.unwrap();
+        let apps = wdb::list(None, 50).await.unwrap();
+        let version = wdb::version().await.unwrap();
+        let operations = crate::api::tests::operation_count().await;
+        for method in [Method::PUT, Method::DELETE] {
+            let (status, body) = call(&s, method, &uri(999999, "websocket-apps/shop"), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(code(&body), "not_found");
+            assert_eq!(crate::api::tests::operation_count().await, operations);
+            assert_eq!(wdb::list(None, 50).await.unwrap(), apps);
+            assert_eq!(wdb::version().await.unwrap(), version);
+            assert_eq!(wdb::attached_instance_ids(app.id).await.unwrap(), [id]);
+            assert_eq!(wdb::target(999999).await.unwrap(), None);
+            assert_eq!(
+                idb::list(&idb::Filter::default(), 50).await.unwrap(),
+                instances
+            );
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn attachments_stay_with_their_instance_and_node() {
         db::insert_node("dev", "h", &[], Utc::now()).await.unwrap();
         let pid = orbit_hub_test_support::project("shop").await;

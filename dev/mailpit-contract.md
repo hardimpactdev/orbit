@@ -141,7 +141,7 @@ It is idempotent: a second run on a healthy Instance answers `unchanged`, `alrea
 
 ## Proven
 
-The fleet Mailpit has unit tests: `roles/mailpit.rs` (binding, the stored target), `instance/mail_target.rs` (order, busy containers, reassignment, no holder), `roles/access.rs` (both guards), `instance/rebind.rs`, and on the Hub `resource_tests/mailpit.rs` (Route, cutover, repeat). Its live proof is `swamp/proof/instance/mailpit-setup.cases.yaml` and `swamp/proof/node/converge.cases.yaml`. The live results below are from the per-node Mailpit.
+The fleet Mailpit has unit tests: `roles/mailpit.rs` (binding, the stored target), `instance/mail_target.rs` (order, busy containers, reassignment, no holder), `roles/access.rs` (both guards), `instance/rebind.rs`, and on the Hub `resource_tests/mailpit.rs` (Route, cutover, repeat). Its live proof is `proofs/instance/runtime.test.ts`. The live results below are from the per-node Mailpit.
 
 Unit tests: `instance/mail.rs` (units, socket rows, links, conflicts, the original mailer-line regression cases), `roles/mailpit.rs`, `roles/check.rs` (release drift), `roles/app_dev.rs`, `instance/phases.rs` (the `mail` phase order), `machine.rs` and `proto`.
 

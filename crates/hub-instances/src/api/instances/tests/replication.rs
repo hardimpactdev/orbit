@@ -328,6 +328,69 @@ async fn replicas_gate_remote_creates_and_preserve_local_placement(app: Applicat
     assert_eq!(code(&refused), "instance.replica_ineligible");
 }
 
+#[laravel::test(app = replica_app)]
+async fn replica_list_refuses_unknown_instances_and_creates_no_destinations(app: Application) {
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    let before = idb::list(&idb::Filter::default(), 50).await.unwrap();
+    let operations = operation_count().await;
+    assert_eq!(list(&s, id).await, json!([]));
+    assert_eq!(operation_count().await, operations);
+    let (status, body) = call(&s, Method::GET, &format!("{I}/999999/replicas"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(code(&body), "not_found");
+    assert_eq!(operation_count().await, operations);
+    assert!(db::replicas::list(id, None).await.unwrap().is_empty());
+    assert_eq!(
+        idb::list(&idb::Filter::default(), 50).await.unwrap(),
+        before
+    );
+    assert!(s.bus.agent().unwrap().runs().is_empty());
+}
+
+#[laravel::test(app = replica_app)]
+async fn replica_set_refuses_local_production_and_unknown_destinations(app: Application) {
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+    db::insert_node("prod", "10.44.0.9", &["app-prod".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("prod", "app-prod", "active", Utc::now())
+        .await
+        .unwrap();
+    clusters::add_member(cluster, "prod", Utc::now())
+        .await
+        .unwrap();
+    let before = idb::list(&idb::Filter::default(), 50).await.unwrap();
+    let operations = operation_count().await;
+    for (destination, status, expected) in [
+        ("dev", StatusCode::CONFLICT, "instance.replica_ineligible"),
+        ("prod", StatusCode::CONFLICT, "instance.replica_ineligible"),
+        (
+            "unknown",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+    ] {
+        let (got, body) = call(
+            &s,
+            Method::POST,
+            &format!("{I}/{id}/replicas"),
+            Some(json!({"destination":destination,"enabled":true})),
+        )
+        .await;
+        assert_eq!(got, status, "{destination}: {body}");
+        assert_eq!(code(&body), expected, "{destination}");
+        assert!(db::replicas::list(id, None).await.unwrap().is_empty());
+        assert_eq!(
+            idb::list(&idb::Filter::default(), 50).await.unwrap(),
+            before
+        );
+        assert_eq!(operation_count().await, operations);
+        assert!(s.bus.agent().unwrap().runs().is_empty());
+    }
+}
+
 /// Release one receipt and keep the next step (possibly the next generation) held.
 async fn advance(s: &TestState) {
     let agent = s.bus.agent().unwrap();

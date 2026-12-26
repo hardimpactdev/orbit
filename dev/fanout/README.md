@@ -1,7 +1,7 @@
 # Orbit fan-out: one base, LAN copies, clones
 
 One standalone base (`orbit-base`) on Beast, copies on Shark and Sabre over the LAN, and disposable clones on all three for
-workstreams and Swamp proofs.
+workstreams and proofs.
 
 ```
 Beast   orbit-base (10.253.2.198, orbitinst0, ACL orbit-instances,orbit-base)
@@ -112,7 +112,7 @@ ssh -n 192.168.6.20 incus exec --project orbit-instances-nested orbit-beast-1 --
 ssh -n 192.168.6.20 incus exec --project orbit-instances-nested orbit-beast-1 -- incus exec gateway -- journalctl -u orbit-hub -n 50
 # cargo through the host's slots; a proof with its record
 dev/fanout/fanout-build.sh beast --clone orbit-beast-1 -- test --locked -p orbit-hub
-dev/fanout/fanout-proof.sh --host beast orbit-beast-1 proof-tool-list -- python3 swamp/proof/runner/runner.py job tool:list
+dev/fanout/fanout-proof.sh --host beast orbit-beast-1 node-bootstrap -- cargo test --locked -p orbit-hub node_add_bootstraps_over_ssh
 ```
 
 A plain checkout on Beast builds on Shark through Shark's slots and guard: `--sync` copies it without `target/` or

@@ -61,7 +61,7 @@ test(
       await section(observations, "a host's own Conn Server", async () => {
         const environment = "env-proof-host";
         const host = stub(w, "gateway", "host-conn", 8111, {
-          "GET /.well-known/t3/environment": { body: { environmentId: environment, label: "Proof host" } },
+          "GET /.well-known/conn/environment": { body: { environmentId: environment, label: "Proof host" } },
           "GET /api/auth/session": { body: { authenticated: true, expiresAt: "2099-01-01T00:00:00Z" } },
           "GET /api/auth/clients": { body: [{ sessionId: "admin-current", subject: "cli-issued-session", current: true, client: { label: "Orbit Hub" } }] },
           "POST /api/auth/clients/revoke": { body: { ok: true } },
@@ -131,7 +131,7 @@ test(
         const opens = (token?: string) => {
           try {
             if (token) exec(w, node, ["bash", "-c", 'umask 077; cat >"$1"', "bearer", file], `Authorization: Bearer ${token}\n`);
-            const headers = ["X-T3-Orchestration-Protocol: 2", ...(token ? ["@" + file] : [])];
+            const headers = ["X-Conn-Orchestration-Protocol: 2", ...(token ? ["@" + file] : [])];
             return request(w, new URL("/api/orchestration/shell", conn.url).href, "GET", undefined, { as: node, headers }).status;
           } finally {
             exec(w, node, ["rm", "-f", file]);

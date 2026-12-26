@@ -164,8 +164,8 @@ IOS_SCRIPT_ONLY_FILES = (
 #   Swift, TypeScript, scripts, panel manifests), every Conn Rust file for a classified non-call's
 #   symbol, and the files its rows name;
 # - contracts/hub_inventory.py joins docs/openapi.json, the registering `crates/*/src` calls, the
-#   Rust definitions, Conn's operation lists and release 2214's fixture, the TypeScript allowlist,
-#   the Swamp proofs and the shared fixtures;
+#   Rust definitions, Conn's operation lists and release 2214's fixture, the TypeScript allowlist
+#   and the shared fixtures;
 # - tools/ci-plan/gate_names.py: every test name and anchor the gate scripts expect, in GATE_TEST_FILES.
 # monorepo/test_check.py traces what the three open and checks each file is one of these inputs.
 CALLERS_DATA = "contracts/hub-inventory/callers.json"
@@ -173,7 +173,7 @@ CALLER_ROOTS = ("conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "con
                 "conn/apps/ios", "conn/tools", "apps/macos/Sources", "crates/agent/src")
 INVENTORY_INPUTS = (
     "docs/openapi.json", "crates/*/src/**", "contracts/hub-shared-operations/src/**",
-    "contracts/hub-operations/src/**", "contracts/*.json", "contracts/hub-shared-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
+    "contracts/hub-operations/src/**", "contracts/*.json", "contracts/hub-shared-operations/tests/*.json", "contracts/typescript/export.mjs",
     "conn/apps/server/crates/conn-hub-api/operations.txt",
     "conn/apps/server/crates/conn-hub-api/tests/release-2214.txt",
     "contracts/check-hub-*.sh", *HUB_INVENTORY_TOOLS,
@@ -291,8 +291,6 @@ CONN_FFI = "conn/crates/conn-ffi"
 # check, so it stays out of TRUSTED_PREFIXES and CHECK_JOBS. tools/check.sh compares its toolchain
 # pin with the server's and the release tools' tests read it, so it selects the server checks.
 SERVER_RELEASE_WORKFLOWS = (".github/workflows/conn-server-release.yml",)
-# Orbit's provider-releases reads the SDK pin at runtime, outside the compile-time include index.
-PROVIDER_SDK_LOCK = "conn/apps/server/helpers/sdk-host/package-lock.json"
 # Conn Server's release tools (gate, archive and manifest checks, signer, verifiers) and their Node
 # tests. No Cargo package, Conn build or CI check reads them; only their own suite does, together
 # with every workflow file (the runner and job rules in workflows.test.mjs). So they run that suite,
@@ -320,8 +318,6 @@ REMOTE_CONTROL_CONFIG = RUST_BUILD_CONFIG | {"apps/" + path for path in RUST_BUI
 STATIC_PHP = ("tools/static-php/", ".github/workflows/static-php.yml")
 # The isolated provider package checks. CI runs their offline tests, which read core.yaml's pins, in tooling.
 PROVIDER_PROOFS = ("tools/provider-proofs/", "crates/core-yaml/core.yaml")
-# Fixtures outside swamp/ that the Swamp proof steps load.
-SWAMP_FIXTURES = ("proofs/fixtures/php-bridge/", "crates/agent/tests/fixtures/rollout_conn_server.py")
 RELEASE_TOOL_WORKFLOWS = ".github/workflows/"
 
 # The iPhone app's standalone prose: outside every Xcode target (project.yml lists the sources),
@@ -369,7 +365,7 @@ def is_prose(path: str) -> bool:
     return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS)
 
 
-CHECK_JOBS = ("lint", "rust", "rust-clippy", "nats", "macos-agent", "macos-ipc", "remote-control", "screen-helpers", "docs", "swamp",
+CHECK_JOBS = ("lint", "rust", "rust-clippy", "nats", "macos-agent", "macos-ipc", "remote-control", "screen-helpers", "docs",
               "tooling", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios")
 
 
@@ -981,8 +977,6 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path.startswith("conn/apps/server/helpers/sdk-host/"):
             result.server = result.server_release = True
             result.server_packages.add("")
-            if path == PROVIDER_SDK_LOCK:
-                result.orbit_paths.add(path)
             hit = True
         if path.startswith("conn/apps/server/fixtures/sessions/"):
             result.decode_check = True

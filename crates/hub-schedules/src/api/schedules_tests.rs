@@ -216,6 +216,35 @@ async fn list_and_show_carry_the_last_run(app: Application) {
     }
 }
 
+#[laravel::test(app = schedule_agent)]
+async fn schedule_list_refuses_invalid_target_types_without_changes(app: Application) {
+    let s = state(&app).await;
+    let i = instance("shop", instance_status::ACTIVE).await;
+    db::record_seal_key("dev", &s.bus.agent().unwrap().seal_key("dev"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let (status, op) = post(&s, S, Some(body(i))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+    settle(&s, &op["data"]).await;
+    let before = sdb::list(&sdb::Filter::default(), 50).await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].status, status::ACTIVE);
+    let operations = crate::api::tests::operation_count().await;
+    let orders = s.bus.agent().unwrap().runs().len();
+    let (status, res) = call(&s, Method::GET, &format!("{S}?target_type=bad"), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(code(&res), "schedule.target_invalid");
+    assert_eq!(
+        sdb::list(&sdb::Filter::default(), 50).await.unwrap(),
+        before
+    );
+    assert_eq!(crate::api::tests::operation_count().await, operations);
+    assert_eq!(s.bus.agent().unwrap().runs().len(), orders);
+}
+
 const ENV_SECRET: &str = "unlabelled-secret-value";
 
 fn schedule_agent() -> Application {

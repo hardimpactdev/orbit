@@ -23,12 +23,10 @@ combinations when only one side changes, freshly isolated per pair.
 Never uses moving latest URLs, old scratch paths, previously installed CLIs, accounts or secrets.
 
 Download and offline modes:
-  --from-state    Validates state checksum and pinned official npm URLs, then downloads those
-                  exact tarballs on the host before entering the offline loopback namespace.
-                  Supports both single-side (2 pairs) and dual-side (4 pairs) updates.
-  --from-rerun    Same exact-URL host download, driven by two offline provider-releases --rerun
-                  JSON files. Use only when both claude-code and claude-agent-sdk have pending
-                  updates (provider-releases --rerun only emits pending updates).
+  --download      Takes versions and digests, downloads the exact official npm tarballs on the
+                  host and checks them before entering the offline loopback namespace. Give the
+                  control again as the candidate of a side that does not change: one changed side
+                  runs 2 pairs, both run 4.
   (13-arg mode)   Completely offline using pre-downloaded verified tarballs; no downloads occur.
   claude-proof.mjs itself always runs offline inside the loopback-only namespace.
 
@@ -53,10 +51,10 @@ Exit 1 means setup, isolation, identity and cleanup succeeded, and one or more p
   or completion) with expected vs observed; independent pairs still run after mismatches.
 Exit 2 means setup, isolation, archive/byte integrity, identity, cleanup or an incomplete run failed.
 
-Use absolute paths for STATE_FILE, SERVER and rerun JSON files on a Linux x86_64 Orbit feature instance:
+Use absolute paths for SERVER and archives on a Linux x86_64 Orbit feature instance:
   tools/upkeep/claude-proof.sh --self-test
-  tools/upkeep/claude-proof.sh --from-state /abs/path/to/state.json /abs/path/to/conn-server
-  tools/upkeep/claude-proof.sh --from-rerun /abs/path/to/cli.json /abs/path/to/sdk.json /abs/path/to/conn-server
+  tools/upkeep/claude-proof.sh --download /abs/path/to/conn-server \\
+    CLI_CTRL_VER INTEGRITY CLI_CAND_VER INTEGRITY SDK_CTRL_VER INTEGRITY SDK_CAND_VER INTEGRITY
   tools/upkeep/claude-proof.sh /abs/path/to/conn-server \\
     CLI_CTRL_VER INTEGRITY /abs/path/to/cli-ctrl.tgz CLI_CAND_VER INTEGRITY /abs/path/to/cli-cand.tgz \\
     SDK_CTRL_VER INTEGRITY /abs/path/to/sdk-ctrl.tgz SDK_CAND_VER INTEGRITY /abs/path/to/sdk-cand.tgz
@@ -181,7 +179,7 @@ function evaluateListing(entry, { model, efforts }) {
     .map((e) => makeFinding("listing", "effort", "effort-listed", e, "missing"));
 }
 
-// ---- Observation parsing (used both caller-side and in --self-test) ----
+// ---- Release parsing (used both caller-side and in --self-test) ----
 
 function parseIntegritySpec(spec) {
   assert.equal(typeof spec, "string", "integrity must be a string");
@@ -206,60 +204,27 @@ function parseIntegritySpec(spec) {
   assert.fail("unsupported integrity format");
 }
 
-function validatePinnedRelease(provider, release) {
-  assert.ok(release && typeof release === "object", `${provider} release object missing`);
-  assert.equal(typeof release.version, "string", `${provider} version missing`);
-  assert.match(release.version, VERSION_RE, `${provider} version must be exact semver`);
-  parseIntegritySpec(release.integrity);
-  const expectedUrl = provider === "claude-code"
-    ? `https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${release.version}.tgz`
-    : `https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-${release.version}.tgz`;
-  assert.equal(release.url, expectedUrl, `${provider} URL must be exact pinned official tarball`);
-  return { version: release.version, integrity: release.integrity, url: release.url };
+// One release as the launcher takes it. The URL always follows from the version.
+function parseRelease(name, version, integrity) {
+  assert.match(version ?? "", VERSION_RE, `${name} version must be exact semver`);
+  parseIntegritySpec(integrity);
+  return { version, integrity, url: `https://registry.npmjs.org/@anthropic-ai/${name}/-/${name}-${version}.tgz` };
 }
 
-function parseObservationPair(provider, obs) {
-  assert.ok(obs && typeof obs === "object", `${provider} observation missing`);
-  return {
-    last_good: validatePinnedRelease(provider, obs.last_good),
-    seen: validatePinnedRelease(provider, obs.seen),
-  };
-}
-
-function parseStateDocument(raw) {
-  assert.ok(raw && typeof raw === "object" && raw.linux_x86_64 && typeof raw.linux_x86_64 === "object",
-    "invalid provider-releases state");
-  assert.equal(typeof raw.checksum, "string", "missing state checksum");
-  const expectedChecksum = createHash("sha256").update(JSON.stringify(raw.linux_x86_64)).digest("hex");
-  assert.equal(raw.checksum, expectedChecksum, "provider-releases state checksum mismatch");
-  return {
-    cli: parseObservationPair("claude-code", raw.linux_x86_64["claude-code"]),
-    sdk: parseObservationPair("claude-agent-sdk", raw.linux_x86_64["claude-agent-sdk"]),
-  };
-}
-
-function parseRerunDocuments(cliDoc, sdkDoc) {
-  assert.ok(cliDoc?.releases && typeof cliDoc.releases === "object", "missing cli rerun releases");
-  assert.ok(sdkDoc?.releases && typeof sdkDoc.releases === "object", "missing sdk rerun releases");
-  assert.equal(Object.keys(cliDoc.errors ?? {}).length, 0, "cli rerun contains errors");
-  assert.equal(Object.keys(sdkDoc.errors ?? {}).length, 0, "sdk rerun contains errors");
-  return {
-    cli: parseObservationPair("claude-code", cliDoc.releases["claude-code"]),
-    sdk: parseObservationPair("claude-agent-sdk", sdkDoc.releases["claude-agent-sdk"]),
-  };
-}
-
-function formatObservationTsv({ cli, sdk }) {
+function parseReleases(specs) {
+  assert.equal(specs.length, 8, "expected a version and integrity for each control and candidate");
+  const at = (name, i) => parseRelease(name, specs[i], specs[i + 1]);
+  const [cli, sdk] = ["claude-code-linux-x64", "claude-agent-sdk"];
+  const rows = [
+    ["cli-control", at(cli, 0)],
+    ["cli-candidate", at(cli, 2)],
+    ["sdk-control", at(sdk, 4)],
+    ["sdk-candidate", at(sdk, 6)],
+  ];
   assert.ok(
-    cli.last_good.version !== cli.seen.version || sdk.last_good.version !== sdk.seen.version,
+    specs[0] !== specs[2] || specs[4] !== specs[6],
     "at least one of claude-code or claude-agent-sdk must have distinct control and candidate versions",
   );
-  const rows = [
-    ["cli-control", cli.last_good],
-    ["cli-candidate", cli.seen],
-    ["sdk-control", sdk.last_good],
-    ["sdk-candidate", sdk.seen],
-  ];
   return rows.map(([role, r]) => `${role}\t${r.version}\t${r.integrity}\t${r.url}`).join("\n");
 }
 
@@ -269,26 +234,15 @@ if (rawArgs.length === 1 && rawArgs[0] === "--help") {
   console.log(USAGE);
   process.exit(0);
 }
-if (rawArgs[0] === "--parse-observations") {
+if (rawArgs[0] === "--parse-releases") {
   try {
-    let parsed;
-    if (rawArgs[1] === "--state" && rawArgs.length === 3) {
-      parsed = parseStateDocument(JSON.parse(fs.readFileSync(rawArgs[2], "utf8")));
-    } else if (rawArgs[1] === "--rerun" && rawArgs.length === 4) {
-      parsed = parseRerunDocuments(
-        JSON.parse(fs.readFileSync(rawArgs[2], "utf8")),
-        JSON.parse(fs.readFileSync(rawArgs[3], "utf8")),
-      );
-    } else {
-      assert.fail("usage: --parse-observations (--state FILE | --rerun CLI_JSON SDK_JSON)");
-    }
-    console.log(formatObservationTsv(parsed));
+    console.log(parseReleases(rawArgs.slice(1)));
     process.exit(0);
   } catch (error) {
     const msg = error instanceof assert.AssertionError && !error.generatedMessage
       ? sanitizeReason(error.message)
       : (error?.name ?? "Error");
-    console.error(`Invalid provider-releases observation: ${msg}`);
+    console.error(`Invalid releases: ${msg}`);
     process.exit(2);
   }
 }
@@ -1558,50 +1512,23 @@ async function runPair(connServerBin, connServerHash, cliPkg, sdkPkg, otherCli, 
 
 async function runSelfTest() {
   activeContext.pair = "self-test";
-  activeContext.scenario = "observations";
+  activeContext.scenario = "releases";
   const env = sealedRunEnv(root, { PATH: "/bin", TMPDIR: root });
 
-  // 1. Observation parsing negative controls (including single-side state updates)
-  const validCli = {
-    last_good: {
-      version: "2.1.337",
-      url: "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.337.tgz",
-      integrity: "sha256:" + "a".repeat(64),
-    },
-    seen: {
-      version: "2.1.346",
-      url: "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz",
-      integrity: "sha512-" + Buffer.alloc(64, 1).toString("base64"),
-    },
-  };
-  const validSdk = {
-    last_good: {
-      version: "0.3.321",
-      url: "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.321.tgz",
-      integrity: "sha512-" + Buffer.alloc(64, 2).toString("base64"),
-    },
-    seen: {
-      version: "0.3.346",
-      url: "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.346.tgz",
-      integrity: "sha512-" + Buffer.alloc(64, 3).toString("base64"),
-    },
-  };
-  const linux = { "claude-code": validCli, "claude-agent-sdk": validSdk };
-  const checksum = createHash("sha256").update(JSON.stringify(linux)).digest("hex");
-  parseStateDocument({ linux_x86_64: linux, checksum });
-  assert.throws(() => parseStateDocument({ linux_x86_64: linux, checksum: "0".repeat(64) }), /checksum mismatch/);
-  assert.throws(() => validatePinnedRelease("claude-code", {
-    version: "2.1.346",
-    url: "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest",
-    integrity: "sha256:" + "a".repeat(64),
-  }), /exact pinned official tarball/);
-  assert.throws(() => validatePinnedRelease("claude-agent-sdk", {
-    version: "latest",
-    url: "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-latest.tgz",
-    integrity: "sha256:" + "a".repeat(64),
-  }), /exact semver/);
+  // 1. Release parsing negative controls (including single-side updates)
+  const sri = (byte) => `sha512-${Buffer.alloc(64, byte).toString("base64")}`;
+  const cliPin = ["2.1.337", `sha256:${"a".repeat(64)}`];
+  const sdkPin = ["0.3.321", sri(2)];
+  const both = parseReleases([...cliPin, "2.1.346", sri(1), ...sdkPin, "0.3.346", sri(3)]);
+  assert.equal(both.split("\n").length, 4);
+  assert.ok(both.includes(`cli-candidate\t2.1.346\t${sri(1)}\t`
+    + "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz"));
+  parseReleases([...cliPin, "2.1.346", sri(1), ...sdkPin, ...sdkPin]);
+  assert.throws(() => parseReleases([...cliPin, ...cliPin, ...sdkPin, ...sdkPin]), /at least one of/);
+  assert.throws(() => parseReleases([...cliPin, "latest", sri(1), ...sdkPin, ...sdkPin]), /exact semver/);
+  assert.throws(() => parseReleases([...cliPin, "2.1.346", "sha512-short", ...sdkPin, ...sdkPin]), /SRI length/);
   assert.throws(() => parseIntegritySpec("md5-deadbeef"), /unsupported integrity/);
-  console.log("Rejected tampered state checksum, moving latest URLs and malformed integrity specs");
+  console.log("Rejected unchanged pairs, moving versions and malformed integrity specs");
 
   // 2. Archive, deduplication across digest formats, and changed-bytes-at-same-version controls
   activeContext.scenario = "archives-and-dedup";

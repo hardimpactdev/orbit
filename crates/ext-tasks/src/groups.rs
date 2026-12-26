@@ -13,6 +13,19 @@ impl TaskGroups for Groups {
         Box::pin(tasks::create_ready(project, draft))
     }
 
+    fn first_open<'a>(&'a self, ids: &'a [i64]) -> BoxFuture<'a, HostResult<Option<i64>>> {
+        Box::pin(async move {
+            for id in ids {
+                if let Some(task) = store::get(*id).await?
+                    && !tasks::status_of(&task)?.ended()
+                {
+                    return Ok(Some(*id));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     fn all_finished<'a>(&'a self, ids: &'a [i64]) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async move {
             for id in ids {

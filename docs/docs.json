@@ -181,6 +181,7 @@
               "api/node/converge",
               "api/node/maintenance-run",
               "api/node/maintenance-receipts",
+              "api/provider/check",
               "api/node/pool-expand",
               "api/node/role-list",
               "api/node/role-add",

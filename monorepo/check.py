@@ -294,9 +294,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         if "orbit-agent" in orbit.packages:
             steps.append(Step("orbit", "macOS agent tests", ".", ["cargo", "test", "--locked", "--package", "orbit-agent", "--bin", "orbit-agent", "macos::"], needs="" if IS_MAC else "macos", kind="platform"))
     if orbit.nightly:
-        # Match CI's offline checks for the two feature-gated Core YAML binaries.
-        nightly = ["-p", "orbit-core-yaml", "--features", "nightly,provider-releases",
-                   "--bin", "core-yaml-nightly", "--bin", "provider-releases"]
+        # Match CI's offline checks for the feature-gated Core YAML binary.
+        nightly = ["-p", "orbit-core-yaml", "--features", "nightly", "--bin", "core-yaml-nightly"]
         steps += [
             Step("orbit-core-yaml-nightly", "clippy", ".", [*orbit_cargo(), "clippy", "--locked", *nightly, "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}),
             Step("orbit-core-yaml-nightly", "test", ".", [*orbit_cargo(), "test", "--locked", *nightly], {"CARGO_INCREMENTAL": "0"}),
@@ -335,11 +334,6 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("orbit-docs", "flows unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "docs/flows"]),
             Step("orbit-docs", "flow renderer test", ".", ["node", "--test", "docs/flows/render_test.mjs",
                                                            "tools/sequence-diagram/test/conn-site.test.mjs"]),
-        ]
-    if orbit.swamp:
-        steps += [
-            Step("orbit-swamp", "runner unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "swamp/proof/runner/tests"]),
-            Step("orbit-swamp", "proof coverage", ".", ["python3", "swamp/proof/runner/runner.py", "validate"]),
         ]
     if sel.core:
         steps += cargo_group("conn-core", "conn", None if "" in sel.core else sorted(sel.core), True)
@@ -658,7 +652,7 @@ def static_step(s: Step) -> bool:
         return "--check" in s.argv
     return (s.group, s.label) in {
         ("api-contract", "operations against docs/openapi.json"),
-        ("orbit-docs", "flows check"), ("orbit-swamp", "proof coverage"),
+        ("orbit-docs", "flows check"),
         ("hub-inventory", "callers"), ("hub-inventory", "inventory (no catalogue)"),
         ("hub-inventory", "gate test names"), ("tooling", "actionlint"),
     }
@@ -936,8 +930,6 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
         ("orbit-docs", "flow renderer test"): any(
             p.startswith("tools/sequence-diagram/") or p in surfaces.CONN_RENDERER_FILES
             or p in ("docs/flow.js", "docs/sequence-diagram.js", "docs/flows/render_test.mjs") for p in paths),
-        ("orbit-swamp", "runner unit tests"): any(
-            p.startswith(("swamp/proof/runner/", *surfaces.SWAMP_FIXTURES)) for p in paths),
         **{("provider-proofs", f"{name} unit tests"): any(p.startswith("tools/provider-proofs/") for p in paths)
            for name in PROVIDER_PROOF_SUITES},
         ("conn-ios", "iOS script tests"): any(p.startswith("conn/apps/ios/scripts/") for p in paths),

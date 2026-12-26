@@ -165,6 +165,45 @@ async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
     super::tests::settle(&s, &res["data"]).await;
 }
 
+#[laravel::test(app = transfer_admission_app)]
+async fn transfer_refuses_unknown_instances_and_missing_node_without_changes(app: Application) {
+    let s = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let before = idb::list(&idb::Filter::default(), 50).await.unwrap();
+    let operations = crate::api::tests::operation_count().await;
+    for (target, body, status, expected) in [
+        (
+            999999,
+            json!({"node":"b"}),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            id,
+            json!({}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+    ] {
+        let (got, res) = post(
+            &s,
+            &format!("/api/v1/instances/{target}/transfer"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(got, status, "{res}");
+        assert_eq!(code(&res), expected);
+        assert_eq!(
+            idb::list(&idb::Filter::default(), 50).await.unwrap(),
+            before
+        );
+        assert_eq!(crate::api::tests::operation_count().await, operations);
+        assert!(s.bus.agent().unwrap().runs().is_empty());
+    }
+}
+
 /// A database server the Instance attaches is moving (`database:server:transfer`): the Instance stays where it is until
 /// the server settles, also when the transfer no longer holds it.
 #[laravel::test(app = crate::app::testing)]

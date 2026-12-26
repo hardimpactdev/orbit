@@ -1,0 +1,95 @@
+---
+title: "provider:check"
+sidebarTitle: "provider:check"
+openapi: "/openapi.json POST /api/v1/providers/check"
+description: "Check for new models, provider CLIs and AI Router versions, and create one task that covers everything new."
+---
+
+Use `provider:check` to find out whether a vendor released something Orbit has not handled yet. The Hub starts a `provider.check` Operation and returns `202 Accepted` immediately. If something is new, the Operation creates one task in Orbit's own Project and starts it. The MCP tool is `provider-check`.
+
+The Hub also runs this check every night, at the time in [`ORBIT_NODE_MAINTENANCE_UTC`](/concepts/node-maintenance#provider-check).
+
+```bash
+curl -X POST https://hub.example/api/v1/providers/check
+```
+
+You need the same access as for [`task:create`](/api/task/create): Hub access, with the Tasks extension on.
+
+## What it checks
+
+| Source | Compared with |
+| --- | --- |
+| The newest Claude Code, Codex, Antigravity (`agy`) and Grok release | The four CLI pins in `core.yaml` |
+| The newest Claude Agent SDK | The version Conn Server locks |
+| The newest AI Router (CLIProxyAPI) release | `approved.ai-router` in `core.yaml` |
+| The models the AI Router offers | The models `core.yaml` approves or prices |
+
+The Hub compares with the versions its own build carries. It contacts no machine and uses no agent or model.
+
+In a known model family, only a version above the newest one in `core.yaml` is new. Outside the known families, every model that `core.yaml` does not name is new once. Effort variants, other spellings of the same model, and image, voice and video models never count.
+
+## Read the result
+
+Poll [`operation:show`](/api/operation/show) until the Operation ends, then read `result`:
+
+```json
+{
+  "outcome": "task_created",
+  "new": [
+    {
+      "id": "codex@0.181.0",
+      "kind": "release",
+      "name": "codex",
+      "version": "0.181.0",
+      "current": "0.180.0",
+      "digests": {"linux-x64": "sha256:…", "darwin-arm64": "sha256:…"}
+    },
+    {"id": "gpt-7-astra", "kind": "model", "model": "gpt-7-astra", "provider": "codex", "family": "astra"}
+  ],
+  "remembered": [{"id": "grok@2.0.26", "task_id": 38}],
+  "unknown": [{"source": "claude-code", "reason": "Linux npm request failed"}],
+  "task_id": 41
+}
+```
+
+| `outcome` | Meaning |
+| --- | --- |
+| `task_created` | Task `task_id` covers every item in `new`. |
+| `task_open` | An earlier update task, `task_id`, has not ended. The check created nothing. The next check after that task ends finds the new items again. |
+| `nothing_new` | Every source answered and nothing is new. |
+| `unknown` | Nothing new was found, but at least one source gave no usable answer. |
+
+- `unknown` lists each source without a usable answer, whatever the outcome. It does not stop the other sources.
+- `remembered` lists items that an earlier check already gave to a task.
+- The task lists every item in its objective, however many there are.
+
+## Include an item again
+
+The Hub remembers each item it gave to a task. That item never starts another task, whether it was approved, left out or failed. A newer version is a new item.
+
+To hand out a remembered item again, send its `id`:
+
+```bash
+curl -X POST https://hub.example/api/v1/providers/check \
+  --json '{"include":["grok@2.0.26"]}'
+```
+
+The new task gets exactly that version or model, with the digests the Hub recorded when it found it. This also works after the vendor released a newer version, which goes into the same task if it is new. You can send up to 100 items.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
+| `409` | `extension.disabled` | The Tasks extension is off. |
+| `409` | `provider.check_project_missing` | No Project reads Orbit's release repository through the GitHub App. |
+| `409` | `provider.check_running` | A check is already running. `error.details.operation_id` names it. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `provider.check` request. |
+| `422` | `validation.failed` | Invalid body or `Idempotency-Key` header, or `include` names an item no check handed to a task. |
+| `500` | `internal` | Internal database error. |
+
+If Tasks refuses the new task, the Operation fails with that code, such as `tasks.github_app_required`, and remembers nothing.
+
+## Flow
+
+<div className="flow-at" data-chart="provider/check"></div>

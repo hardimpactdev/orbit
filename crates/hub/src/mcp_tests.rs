@@ -84,6 +84,181 @@ fn tool_body(reply: &Value) -> Value {
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
+async fn malformed_mcp_json_returns_parse_error_without_changes(app: Application) {
+    record_serving().await;
+    let s = api::tests::state(&app).await;
+    let projects = crate::db::projects::list_projects(None, None, 50)
+        .await
+        .unwrap();
+    let operations = api::tests::operation_count().await;
+    let (status, reply) = api::tests::call_raw(&s, Method::POST, "/mcp", "{not-valid-json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["error"]["code"], -32700);
+    assert!(reply.get("result").is_none());
+    assert_eq!(api::tests::operation_count().await, operations);
+    assert_eq!(
+        crate::db::projects::list_projects(None, None, 50)
+            .await
+            .unwrap(),
+        projects
+    );
+    // MCP has no null ID, so an error without a readable request carries none.
+    assert!(reply.get("id").is_none());
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn mcp_project_lifecycle_is_synchronous_and_preserves_rows_on_refusal(app: Application) {
+    use crate::db::projects;
+
+    record_serving().await;
+    let s = api::tests::state(&app).await;
+    let before = projects::list_projects(None, None, 50).await.unwrap();
+    let operations = api::tests::operation_count().await;
+    let arguments = json!({
+        "slug":"proof-mcp-proj", "type":"laravel-package",
+        "repository_url":"https://github.com/acme/mcp-project.git", "default_branch":"main", "root":"."
+    });
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name":"project-create","arguments":arguments}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["isError"], false);
+    assert_eq!(reply["result"]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["result"]["content"][0]["type"], "text");
+    let created = tool_body(&reply);
+    for (field, value) in arguments.as_object().unwrap() {
+        assert_eq!(&created["data"][field], value, "{field}");
+    }
+    let stored = projects::get_project("proof-mcp-proj")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(created["data"]["id"], stored.id);
+    assert_eq!(
+        projects::list_projects(None, None, 50).await.unwrap().len(),
+        before.len() + 1
+    );
+    assert_eq!(api::tests::operation_count().await, operations);
+
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name":"project-show","arguments":{"project":"proof-mcp-proj"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["isError"], false);
+    let (status, shown) =
+        api::tests::call(&s, Method::GET, "/api/v1/projects/proof-mcp-proj", None).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(tool_body(&reply), shown);
+    assert_eq!(
+        projects::get_project("proof-mcp-proj").await.unwrap(),
+        Some(stored.clone())
+    );
+    let rows = projects::list_projects(None, None, 50).await.unwrap();
+    for (name, arguments, status, code) in [
+        (
+            "project-show",
+            json!({"project":"missing-mcp-project"}),
+            404,
+            "not_found",
+        ),
+        (
+            "project-create",
+            json!({"slug":"invalid-mcp-project","type":"laravel-package"}),
+            422,
+            "validation.failed",
+        ),
+    ] {
+        let (got, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await;
+        assert_eq!(got, StatusCode::OK, "{reply}");
+        assert_eq!(reply["result"]["isError"], true);
+        let body = tool_body(&reply);
+        assert_eq!(body["status"], status);
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(projects::list_projects(None, None, 50).await.unwrap(), rows);
+        assert_eq!(api::tests::operation_count().await, operations);
+    }
+
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name":"project-destroy","arguments":{"project":"proof-mcp-proj"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["isError"], false);
+    assert_eq!(tool_body(&reply)["data"]["id"], stored.id);
+    let (status, reply) =
+        api::tests::call(&s, Method::GET, "/api/v1/projects/proof-mcp-proj", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(reply["error"]["code"], "not_found");
+    assert_eq!(
+        projects::list_projects(None, None, 50).await.unwrap(),
+        before
+    );
+    assert_eq!(api::tests::operation_count().await, operations);
+}
+
+#[laravel::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_mcp_hub_status_matches_http_and_reports_healthy_services() {
+    let server = crate::nats_auth::tests::Live::boot().await;
+    let client = server.hub.clone();
+    let app = crate::app::testing_mcp_with(move |state| state.nats = client.clone());
+    app.scope(async || {
+        record_serving().await;
+        let s = api::tests::state(&app).await;
+        let nodes = serde_json::to_value(crate::db::list_nodes(None, 50).await.unwrap()).unwrap();
+        let operations = api::tests::operation_count().await;
+        let (status, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({"name":"hub-status","arguments":{}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(reply["result"]["content"][0]["type"], "text");
+        let mcp = tool_body(&reply);
+        assert_eq!(mcp["data"]["database_ok"], true);
+        assert_eq!(mcp["data"]["nats_connected"], true);
+        let (status, http) = api::tests::call(&s, Method::GET, "/api/v1/hub/status", None).await;
+        assert_eq!(status, StatusCode::OK, "{http}");
+        // Uptime can cross a second between the two requests.
+        for field in [
+            "version",
+            "started_at",
+            "database_ok",
+            "nats_connected",
+            "nodes",
+        ] {
+            assert_eq!(mcp["data"][field], http["data"][field], "{field}");
+        }
+        assert!(
+            http["data"]["uptime_secs"].as_i64().unwrap()
+                >= mcp["data"]["uptime_secs"].as_i64().unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(crate::db::list_nodes(None, 50).await.unwrap()).unwrap(),
+            nodes
+        );
+        assert_eq!(api::tests::operation_count().await, operations);
+    })
+    .await;
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn node_reads_share_kernel_facts_and_offline_status_over_http_and_mcp(app: Application) {
     use chrono::{TimeDelta, Utc};
     use orbit_proto::state::NodeState;

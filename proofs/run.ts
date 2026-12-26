@@ -6,7 +6,9 @@ import { checkHost, enabled as golden } from "./lib/golden";
 import { bin, sha, verifiedBuild } from "./lib/candidates";
 import { buildConnServer } from "./lib/conn-server";
 import { diagnostic, serialize } from "./lib/diagnostics";
+import { buildLive, runLive, type Live } from "./lib/live";
 import { command, incus, project, scoped, sharedPool, type World } from "./lib/incus";
+import { natsServer } from "./lib/nats";
 import { hosts, spec, worlds, type Topology } from "./lib/topology";
 
 // A lifecycle proof covers several operations. It names their charts in `covers`. `conn` marks one
@@ -41,7 +43,7 @@ export const catalog: Record<Topology, Proof[]> = {
         "cluster/router-set",
         "cluster/mode-set",
       ],
-      seconds: 190,
+      seconds: 195,
     },
     {
       test: "node/lifecycle",
@@ -144,7 +146,7 @@ export const catalog: Record<Topology, Proof[]> = {
         "instance/auto-deploy-policy-update",
         "route/target-set",
       ],
-      seconds: 265,
+      seconds: 450,
     },
     {
       test: "instance/development",
@@ -172,13 +174,13 @@ export const catalog: Record<Topology, Proof[]> = {
         "project/sync",
         "project/resolve-destination",
       ],
-      seconds: 75,
+      seconds: 185,
     },
     {
       test: "instance/runtime",
       chart: "instance/wake",
       covers: ["instance/sleep", "env/update", "env/sync"],
-      seconds: 100,
+      seconds: 125,
     },
     {
       test: "database/transfer",
@@ -397,19 +399,24 @@ export function spread(selected: Selection, base = 0, slots?: number): Lane[] {
 }
 
 export type Phase = { name: string; ms: number; ok: boolean };
-export type Result = Omit<Lane, "proofs"> & { ok: boolean; ms: number; phases: Phase[]; up?: World["phases"] };
+export type Result = Pick<Lane, "name"> & Partial<Lane> & { ok: boolean; ms: number; phases: Phase[]; up?: World["phases"] };
 export type Selection = Partial<Record<Topology, Proof[]>>;
 
 const usage =
-  "usage: bun proofs/run.ts [TOPOLOGY ...] [--world a|b|c|all] [--only NAME[,NAME...]] [--shard INDEX/TOTAL] [--slot 0-9] [--world-slots 1-10] [--out DIR]";
+  "usage: bun proofs/run.ts [TOPOLOGY ...] [--world a|b|c|all] [--only NAME[,NAME...]] [--shard INDEX/TOTAL] [--slot 0-9] [--world-slots 1-10] [--rust-live] [--out DIR]";
 export function parse(args: string[]) {
   const topologies = new Set<Topology>();
   const flags: Record<string, string> = {};
+  let rustLive = false;
   const isTopology = (name: string): name is Topology => Object.hasOwn(catalog, name);
   for (args = [...args]; args.length; ) {
     const arg = args.shift()!;
     if (isTopology(arg) && !topologies.has(arg)) {
       topologies.add(arg);
+      continue;
+    }
+    if (arg === "--rust-live" && !rustLive) {
+      rustLive = true;
       continue;
     }
     const value = args.shift();
@@ -427,6 +434,8 @@ export function parse(args: string[]) {
     if (!named.length && world !== "all") throw Error(usage);
     for (const name of named) topologies.add(name);
   }
+  // Without a filter it means only those tests, not also every world.
+  if (rustLive && !world && !only && !part && !topologies.size) return { selected: {}, base: +base, slots: undefined, rustLive, out };
   let picks = everyProof().filter(({ topology }) => !topologies.size || topologies.has(topology));
   if (only) {
     const wanted = only.split(",");
@@ -441,7 +450,7 @@ export function parse(args: string[]) {
   }
   const selected: Selection = {};
   for (const { topology, proof } of picks) (selected[topology] ??= []).push(proof);
-  return { selected, base: +base, slots: slots ? +slots : undefined, out };
+  return { selected, base: +base, slots: slots ? +slots : undefined, rustLive, out };
 }
 
 // `up` already attests, and each proof attests before and after itself, so a
@@ -482,6 +491,7 @@ export async function runLane(
 
 // Ask Incus and the firewall what is left instead of trusting each teardown.
 export function leaks(ids: string[], run = incus, host = command) {
+  if (!ids.length) return [];
   const mine = (name: string) => ids.some((id) => name.includes(id));
   const names = (path: string) =>
     (JSON.parse(run("query", scoped(path + "?recursion=1"))) as { name: string }[]).map((r) => r.name);
@@ -498,7 +508,7 @@ export function leaks(ids: string[], run = incus, host = command) {
   } catch {
     // Without sudo no world could have added a rule either.
   }
-  return ids.length ? found.filter(mine) : [];
+  return found.filter(mine);
 }
 
 export function table(results: Result[], total: number) {
@@ -527,17 +537,18 @@ function ensureImage(alias: string, ...kind: string[]) {
 }
 
 if (import.meta.main) {
-  const { selected, base, slots, out: requested } = parse(Bun.argv.slice(2));
+  const { selected, base, slots, rustLive, out: requested } = parse(Bun.argv.slice(2));
   // Without templates every world enrolls from scratch, which costs more than it saves.
   const plan = spread(selected, base, slots ?? (golden ? undefined : 1));
   checkHost();
+  if (rustLive) natsServer();
   const out = requested ?? mkdtempSync(tmpdir() + "/orbit-proofs-");
   mkdirSync(out, { recursive: true });
   const began = performance.now();
 
   let built = 0;
   try {
-    verifiedBuild(bin, true);
+    if (plan.length) verifiedBuild(bin, true);
   } catch {
     if (process.env.WORLD_BIN) throw Error("WORLD_BIN does not hold a verified build of HEAD");
     const result = Bun.spawnSync([process.execPath, "proofs/build.ts"], { stdio: ["ignore", "inherit", "inherit"] });
@@ -547,10 +558,11 @@ if (import.meta.main) {
   }
 
   if (plan.some((lane) => lane.proofs.some((proof) => proof.conn))) buildConnServer();
+  const live = rustLive ? buildLive() : undefined;
 
   const env: Record<string, string | undefined> = {
     ...process.env,
-    WORLD_IMAGE_FINGERPRINT: process.env.WORLD_IMAGE_FINGERPRINT || ensureImage("proof-base"),
+    WORLD_IMAGE_FINGERPRINT: process.env.WORLD_IMAGE_FINGERPRINT || (plan.length ? ensureImage("proof-base") : undefined),
   };
   if (plan.some((lane) => spec(lane).machines))
     env.WORLD_MACHINE_FINGERPRINT ||= ensureImage("proof-machine", "--vm");
@@ -579,8 +591,32 @@ if (import.meta.main) {
         } catch {}
     });
 
-  const results = await Promise.all(
-    plan.map((lane) => {
+  // A terminal's interrupt must not reach a teardown, so every step is detached from it.
+  async function step(args: string[], env: Record<string, string | undefined>, log: number, down = false) {
+    const child = Bun.spawn(args, { env, stdio: ["ignore", log, log], detached: true });
+    if (!down) children.add(child);
+    const code = await child.exited;
+    children.delete(child);
+    closeSync(log);
+    return code;
+  }
+
+  async function rust(build: Live): Promise<Result> {
+    const start = performance.now();
+    const phases = await runLive(build, async (name, args, extra) => {
+      if (stopping) return { ok: false, output: "" };
+      const file = `${out}/rust-live-${name}.log`;
+      const ok = (await step(args, { ...env, ...extra }, openSync(file, "w"))) === 0;
+      return { ok, output: readFileSync(file, "utf8") };
+    });
+    const ok = phases.every((p) => p.ok);
+    console.error("rust-live      " + (ok ? "ok" : `FAILED, see ${out}/rust-live-*.log`));
+    return { name: "rust-live", ok, ms: Math.round(performance.now() - start), phases };
+  }
+
+  const results = await Promise.all([
+    ...(live ? [rust(live)] : []),
+    ...plan.map((lane) => {
       const { name } = lane;
       return runLane(
         lane,
@@ -589,34 +625,23 @@ if (import.meta.main) {
           if (stopping && !down) return false;
           if (down && world(name)) ids.add(world(name)!.id);
           const log = openSync(`${out}/${name}.log`, "a");
-          const child = Bun.spawn(
-            [
-              process.execPath,
-              ...args,
-              ...(args[0] === "proofs/world.ts" ? ["--state", state(name)] : []),
-            ],
+          const code = await step(
+            [process.execPath, ...args, ...(args[0] === "proofs/world.ts" ? ["--state", state(name)] : [])],
             {
-              env: {
-                ...env,
-                WORLD_STATE: state(name),
-                WORLD_RECEIPT: `${out}/${(receipt ?? name + "/" + phase).replaceAll("/", "-")}-receipt.json`,
-              },
-              stdio: ["ignore", log, log],
-              // A terminal's interrupt must not reach a teardown.
-              detached: true,
+              ...env,
+              WORLD_STATE: state(name),
+              WORLD_RECEIPT: `${out}/${(receipt ?? name + "/" + phase).replaceAll("/", "-")}-receipt.json`,
             },
+            log,
+            down,
           );
-          if (!down) children.add(child);
-          const code = await child.exited;
-          children.delete(child);
-          closeSync(log);
           console.error(`${name.padEnd(14)} ${phase} ${code ? `FAILED, see ${out}/${name}.log` : "ok"}`);
           return code === 0;
         },
         () => world(name),
       );
     }),
-  );
+  ]);
   const total_ms = Math.round(performance.now() - began);
   const leaked = leaks([...ids]);
   const passed = results.every((r) => r.ok) && !leaked.length && !stopping;

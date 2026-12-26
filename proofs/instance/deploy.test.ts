@@ -194,6 +194,7 @@ test(
             expect(address).toBe(previous?.address);
           }
           previous = active;
+          await timed("release Process " + rev, around.work);
           // A successful deploy reports live/old and named step failures, no outcome code.
           outcomes.push({
             id: paths[rev],
@@ -265,6 +266,9 @@ test(
         before = after;
       }
       await timed("refused deploys", around.refusedDeploys);
+      await timed("capacity refusal", around.capacityRefusal);
+      await timed("switch refusal", around.switchRefusal);
+      await timed("public refusal", around.publicRefusal);
       await timed("rollbacks", around.rollbacks);
       await timed("targets", around.targets);
     }),

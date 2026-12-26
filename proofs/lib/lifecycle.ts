@@ -19,7 +19,7 @@ export function lifecycle(w: World, { facts, outcomes }: Observations, automatic
   const operations = () => {
     const page = api(w, "/operations?limit=200");
     expect(page.status).toBe(200);
-    return page.data.filter((op: any) => op.kind !== automatic).map((op: any) => op.id) as string[];
+    return page.data.filter((op: any) => op.kind !== automatic).map((op: any) => op.kind + " " + op.id) as string[];
   };
 
   function call(method: string, path: string, body?: Body, options: Request = {}) {
