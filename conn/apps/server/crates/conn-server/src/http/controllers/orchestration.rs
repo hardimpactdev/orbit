@@ -78,13 +78,23 @@ pub async fn shell_snapshot(Query(query): Query<HashMap<String, String>>) -> Res
 }
 
 /// `GET /api/orchestration/threads/:threadId`. An unknown thread is a plain 404, never the
-/// structured not-found error, which would make the client mark the thread deleted.
-pub async fn thread_snapshot(Path(thread_id): Path<String>) -> Response {
+/// structured not-found error, which would make the client mark the thread deleted. With
+/// `?bounded=1`, the snapshot item `orchestration.subscribeThread` opens with for
+/// `acceptBoundedSnapshot: true`.
+pub async fn thread_snapshot(
+    Path(thread_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     let engine = match engine().await {
         Ok(engine) => engine,
         Err(response) => return response,
     };
-    match engine.thread_snapshot(thread_id.into()).await {
+    let snapshot = if query.get("bounded").is_some_and(|v| v == "1") {
+        engine.bounded_thread_snapshot(thread_id.into()).await
+    } else {
+        engine.thread_snapshot(thread_id.into()).await
+    };
+    match snapshot {
         Ok(Some(snapshot)) => Json(snapshot).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => snapshot_failed("orchestration_thread_snapshot_failed", error),

@@ -9,12 +9,16 @@
 //! - `GET /api/orbit/threads/{threadId}/export`: the task history export, one redacted page
 //!   of the thread's own conversation ([`conn_engine::task_history`]).
 //! - `GET /api/orbit/threads/{threadId}/children`: the threads it delegated to.
+//! - `GET /api/orbit/config`: the answer of `server.getConfig`.
+//! - `POST /api/orbit/providers/refresh`: `server.refreshProviders` and its answer.
 //!
 //! Every read route needs a bearer session with `orchestration:read`, as the orchestration
 //! snapshot routes do. Answers hold counts, IDs, model names, branch names, paths and commit
-//! subjects; never message text, thread titles, error messages or credentials. The one
+//! subjects; never message text, thread titles, error messages or credentials. The first
 //! exception is the task history export: it holds user and assistant message text, so it and
-//! `/children` also need the Orbit agent's observer session ([`OBSERVER_SUBJECT`]).
+//! `/children` also need the Orbit agent's observer session ([`OBSERVER_SUBJECT`]). The second is
+//! `/config` and `/providers/refresh`: they answer what the RPC methods answer the same scope,
+//! settings redacted for clients and provider status messages included.
 
 #[path = "orbit_delivery.rs"]
 mod delivery;
@@ -32,8 +36,11 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
-    extract::{Path, Query, State, rejection::QueryRejection},
+    body::{Body, Bytes},
+    extract::{
+        Path, Query, State,
+        rejection::{BytesRejection, QueryRejection},
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -49,6 +56,7 @@ use tokio::sync::mpsc;
 use crate::{
     AppState,
     orbit_events::{Tracker, sse_frame},
+    table::{CallContext, Failure, Handler},
 };
 
 /// The scope every read route here needs.
@@ -72,6 +80,8 @@ pub(super) fn router() -> Router<AppState> {
         .route("/api/orbit/work", get(work))
         .route("/api/orbit/threads/{thread_id}/export", get(export))
         .route("/api/orbit/threads/{thread_id}/children", get(children))
+        .route("/api/orbit/config", get(config))
+        .route("/api/orbit/providers/refresh", post(refresh_providers))
 }
 
 /// The session behind the request, checked off the runtime thread (the auth store may read
@@ -268,6 +278,56 @@ async fn children(
             .await,
         "orbit_children_failed",
     )
+}
+
+/// Answers with the unary RPC method `tag`, which the caller has authorized. A typed failure of
+/// the method is a 502 with the error the method's contract names.
+async fn rpc(state: &AppState, tag: &str, input: Value, reason: &str) -> Response {
+    let Some(Handler::Unary(call)) = state.table.get(tag) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match call(CallContext::default(), input).await {
+        Ok(value) => Json(value).into_response(),
+        Err(Failure::Fail(error)) => (StatusCode::BAD_GATEWAY, Json(error)).into_response(),
+        Err(Failure::Die(defect)) => {
+            failed(reason, defect["message"].as_str().unwrap_or("a defect"))
+        }
+    }
+}
+
+/// `GET /api/orbit/config`: `server.getConfig`.
+async fn config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    rpc(&state, "server.getConfig", json!({}), "orbit_config_failed").await
+}
+
+/// `POST /api/orbit/providers/refresh`: `server.refreshProviders` with the JSON object in the
+/// body as its input. An empty body is `{}`.
+async fn refresh_providers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let input = match body {
+        Ok(body) if body.is_empty() => json!({}),
+        Ok(body) => match serde_json::from_slice::<Value>(&body) {
+            Ok(input) if input.is_object() => input,
+            _ => return invalid("invalid_body"),
+        },
+        Err(rejection) => return rejection.into_response(),
+    };
+    rpc(
+        &state,
+        "server.refreshProviders",
+        input,
+        "orbit_providers_refresh_failed",
+    )
+    .await
 }
 
 /// One checkout to read: a project's root, a thread's bound folder or a thread's worktree.

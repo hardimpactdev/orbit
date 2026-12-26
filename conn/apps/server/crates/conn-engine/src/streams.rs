@@ -554,6 +554,20 @@ fn fresh_snapshot(store: &StoreRead<'_>, id: &str, shape: SnapshotShape) -> Resu
     Ok(snapshot_item(projection, high, shape.dedupe, omitted))
 }
 
+/// The snapshot item a new `acceptBoundedSnapshot` stream opens with, or `None` for an unknown or
+/// deleted thread.
+pub(crate) fn bounded_snapshot(store: &StoreRead<'_>, id: &str) -> Result<Option<Value>, String> {
+    if !store.thread_exists(id)? {
+        return Ok(None);
+    }
+    let shape = SnapshotShape {
+        bounded: true,
+        omit_local: false,
+        dedupe: false,
+    };
+    fresh_snapshot(store, id, shape).map(Some)
+}
+
 /// A fresh snapshot when events a stream is about to send hold a `thread.created` of a thread
 /// that exists: it was created again, or the scheduled sweep removed its history
 /// (`store/maintenance.rs`). Rows the client holds can no longer be patched, as at a resume

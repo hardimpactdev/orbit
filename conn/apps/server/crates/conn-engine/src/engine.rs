@@ -3952,6 +3952,18 @@ impl Engine for SqliteEngine {
                 .map_err(EngineError::Internal)
         })
     }
+
+    fn bounded_thread_snapshot(
+        &self,
+        thread_id: ThreadId,
+    ) -> BoxFuture<'_, Result<Option<Value>, EngineError<GetThreadProjectionError>>> {
+        Box::pin(async move {
+            self.inner
+                .read(move |store| crate::streams::bounded_snapshot(store, thread_id.as_str()))
+                .await
+                .map_err(EngineError::Internal)
+        })
+    }
 }
 
 /// The project and provider instance a command would start work on (upstream's

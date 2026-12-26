@@ -463,9 +463,10 @@ client send `omit*` shell flags and call methods we would then need.
 is a plain 404, never `EnvironmentResourceNotFoundError`, which would make the client mark the
 thread deleted. `/transcript` is served as upstream serves it: the whole visible turn items, the
 same header and bearer, `thread_transcript_too_large` past `PROVIDER_SEND_TURN_MAX_FILE_BYTES`,
-and upstream's structured `thread_not_found`. `/history` is served for a bounded snapshot's cursor
-(upstream's `invalid_history_cursor` and `thread_not_found`; no work folding). `/bounded` is not
-routed; the client falls back to the socket.
+and upstream's structured `thread_not_found`. `/threads/:id?bounded=1` answers the snapshot item
+`subscribeThread` opens with for `acceptBoundedSnapshot`. `/history` is served for a bounded
+snapshot's cursor (upstream's `invalid_history_cursor` and `thread_not_found`; no work folding).
+`/bounded` is not routed; the client falls back to the socket.
 
 ### Opt-in flags
 
