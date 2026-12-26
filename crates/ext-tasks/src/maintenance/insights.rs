@@ -626,7 +626,7 @@ async fn rows(
         .query(
             "WITH maintenance AS (
                 SELECT r.project_id, j.value AS task_id
-                FROM factory_maintenance_rounds r, json_each(r.task_ids) j
+                FROM task_maintenance_rounds r, json_each(r.task_ids) j
                 WHERE j.type = 'integer' AND (?1 IS NULL OR r.project_id = ?1)
                 UNION ALL
                 SELECT project_id, task_id FROM task_main_repairs WHERE ?1 IS NULL OR project_id = ?1

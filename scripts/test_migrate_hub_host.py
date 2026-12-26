@@ -146,7 +146,7 @@ class Fixture(unittest.TestCase):
         database = self.at("/var/lib/PREFIX/gateway.db")
         with contextlib.closing(sqlite3.connect(database)) as db:
             db.execute("PRAGMA journal_mode = WAL")
-            db.execute("CREATE TABLE gateway_releases (id INTEGER PRIMARY KEY, outcome TEXT NOT NULL)")
+            db.execute("CREATE TABLE hub_releases (id INTEGER PRIMARY KEY, outcome TEXT NOT NULL)")
             db.execute("CREATE TABLE sample (n INTEGER)")
             db.execute("INSERT INTO sample VALUES (1)")
             db.commit()
@@ -374,9 +374,13 @@ class RefusalTests(Fixture):
         self.refuse("a Hub release is being switched")
         helper.unlink()
         with contextlib.closing(sqlite3.connect(self.at("/var/lib/PREFIX/gateway.db"))) as db:
-            db.execute("INSERT INTO gateway_releases (outcome) VALUES ('queued')")
+            db.execute("INSERT INTO hub_releases (outcome) VALUES ('queued')")
             db.commit()
-        self.refuse("queued or running")
+            self.refuse("queued or running")
+            # The records as a release from before they took the Hub's name holds them.
+            db.execute("ALTER TABLE hub_releases RENAME TO gateway_releases")
+            db.commit()
+            self.refuse("queued or running")
 
     def test_refuses_a_unit_that_does_not_run_the_managed_release(self):
         dropin = self.at(f"/etc/systemd/system/{self.gateway_unit}.d/99-dev.conf")

@@ -146,18 +146,16 @@ mod tests {
                 [msg],
             );
             let request = requests.next().await?;
-            Some(
-                crate::objects::answer(
-                    nats,
-                    prefix,
-                    Some((api, |api, node, request| {
-                        Box::pin(answer(api, node, request))
-                    })),
-                    &request,
-                )
-                .await
-                .unwrap(),
+            crate::objects::answer(
+                nats,
+                prefix,
+                Some((api, |api, node, request| {
+                    Box::pin(answer(api, node, request))
+                })),
+                &request,
             )
+            .await
+            .unwrap()
         };
         for request in [
             relay("dev", "_INBOX.dev.a", request(shop, Some("a/other"))),

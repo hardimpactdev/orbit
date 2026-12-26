@@ -60,6 +60,18 @@ enum Boot {
     Refused(String),
 }
 
+/// How far a target came that had to change the database for good, beside the result in the journal. The previous Hub
+/// cannot read that database, so the target owns the way back until it has started ([`super::candidate`]).
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Upgrade {
+    /// The activities whose command the upgrade renames, as ranges of IDs, so that undoing it names only those back.
+    Started {
+        former_commands: Vec<(i64, i64)>,
+    },
+    Confirmed,
+}
+
 // Omission denotes a legacy plan. An explicit null is a corrupt layout.
 fn layout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Layout>, D::Error> {
     Layout::deserialize(de).map(Some)
@@ -130,13 +142,38 @@ impl Plan {
         journal(&self.root, self.operation).join("boot.json")
     }
 
+    fn upgrade_path(&self) -> PathBuf {
+        journal(&self.root, self.operation).join("upgrade.json")
+    }
+
+    pub(super) fn upgrade(&self) -> Result<Option<Upgrade>> {
+        install::read_json(&self.upgrade_path())
+    }
+
+    pub(super) fn record_upgrade(&self, upgrade: &Upgrade) -> Result<()> {
+        install::write_json(&self.upgrade_path(), upgrade)?;
+        File::open(journal(&self.root, self.operation))?.sync_all()?;
+        Ok(())
+    }
+
+    /// Whether `exe` is the installed binary this release switches to.
+    pub(super) fn is_target(&self, exe: &Path) -> bool {
+        install::binary(self.target_layout(), &self.target)
+            .canonicalize()
+            .is_ok_and(|binary| exe.canonicalize().is_ok_and(|exe| exe == binary))
+    }
+
     /// Withdraws a verified result: whichever Hub resumes the Operation now finds an interrupted swap to recover.
-    fn withdraw(&self, reason: String) -> Result<()> {
+    pub(super) fn withdraw(&self, reason: String) -> Result<()> {
         if self.restore_from.is_some() {
             backup::recover_original(&self.database, self.operation)?;
         }
         install::write_json(&self.boot_path(), &Boot::Refused(reason))?;
-        std::fs::remove_file(self.result_path())?;
+        match std::fs::remove_file(self.result_path()) {
+            // A Hub that was stopped here withdraws again.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
         File::open(journal(&self.root, self.operation))?.sync_all()?;
         Ok(())
     }
@@ -196,7 +233,7 @@ pub(super) fn plan_path(root: &Path, operation: Uuid) -> PathBuf {
 
 /// Either service can resume the same Operation. Never prepare a second plan
 /// when the launching service has already created a journal.
-fn find_plan(layouts: &[Layout; 2], operation: Uuid) -> Result<Option<Plan>> {
+pub(super) fn find_plan(layouts: &[Layout; 2], operation: Uuid) -> Result<Option<Plan>> {
     let mut found = None;
     for layout in layouts {
         let dir = journal(&layout.root, operation);
@@ -242,12 +279,31 @@ pub(super) async fn dispatch(plan: &Plan) -> Result<ResultRecord> {
     plan.validate()?;
     let result = run_swap(plan).await?;
     if let Some(result) = settle_boot(plan, result, &mut System::new(plan)?).await? {
+        // The Operation settles only once an upgraded target has started, or the previous Hub settles it instead.
+        while matches!(plan.upgrade()?, Some(Upgrade::Started { .. })) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         return Ok(result);
     }
-    // This stops the target, which is this process. The previous Gateway then settles the new result.
-    continue_swap(plan, async |plan| launch(plan, true).await)
-        .await
-        .context("the target Gateway could not take over the start at boot, and its recovery did not run")
+    recover(plan).await.context(
+        "the target Gateway could not take over the start at boot, and its recovery did not run",
+    )
+}
+
+/// Puts the previous Hub back after the result was withdrawn. This stops the target, which is this process. The previous
+/// Hub then settles the new result.
+pub(super) async fn recover(plan: &Plan) -> Result<ResultRecord> {
+    continue_swap(plan, async |plan| launch(plan, true).await).await
+}
+
+/// Waits until the target serves `/health` as the helper requires it.
+pub(super) async fn serves(plan: &Plan) -> Result<()> {
+    timeout(
+        HEALTH_DEADLINE,
+        System::new(plan)?.probe(plan.target_layout(), &plan.target),
+    )
+    .await
+    .context("the upgraded Hub did not serve /health")
 }
 
 /// A verified result is final once the target starts at boot. A helper of a retained release from before

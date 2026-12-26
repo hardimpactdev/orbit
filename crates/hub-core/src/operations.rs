@@ -1126,7 +1126,7 @@ async fn finish(
     outcome: JobResult,
     settle_release: Option<crate::state::SettleRelease>,
 ) {
-    if op.kind == crate::operations::kinds::GATEWAY_RELEASE
+    if op.kind == crate::operations::kinds::HUB_RELEASE
         && let Some(settle_release) = settle_release
     {
         if let Err(err) = settle_release(op, outcome).await {
@@ -1195,7 +1195,7 @@ pub const DURABLE: [&str; 13] = [
     kinds::databases::SERVER_TRANSFER,
     kind::NODE_CONVERGE,
     kinds::ROLE_RELOCATE,
-    kinds::GATEWAY_RELEASE,
+    kinds::HUB_RELEASE,
     kinds::PROVIDER_ROLLOUT,
     kinds::CI_SCALESET_PROOF,
     kinds::CI_SCALESET_MACOS_NATIVE,
@@ -2131,9 +2131,7 @@ mod run_held_tests {
         crate::db::insert_node("n1", "h", &[], Utc::now())
             .await
             .unwrap();
-        let op = record("n1", kinds::GATEWAY_RELEASE, json!({}))
-            .await
-            .unwrap();
+        let op = record("n1", kinds::HUB_RELEASE, json!({})).await.unwrap();
         let (done, finished) = tokio::sync::oneshot::channel::<()>();
         struct Signal(Option<tokio::sync::oneshot::Sender<()>>);
         impl Drop for Signal {

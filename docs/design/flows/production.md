@@ -214,7 +214,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 1. `deploy-production.mmd` and `rollback-production.mmd` draw one arrow per phase and say nothing about failure. The real
    rules (previous live keeps serving before the switch; switch back after a failed public check; new live keeps serving
    after) live only in the reference page and the phase script. The charts should draw those branches.
-2. The Swamp workflow's `Switch back` is guarded by `kind == "gateway.release"`, so it is skipped for Gateway releases and runs
+2. The Swamp workflow's `Switch back` is guarded by `kind == "hub.release"`, so it is skipped for Gateway releases and runs
    for Instances; the chart never says that Instances switch back and the Gateway does not.
 3. `Run after activation steps` is guarded by `kind != "instance.deploy"`, so it runs only for `instance.deploy`: a rollback
    correctly runs none, but the chart's "Hand over" arrow hides that after steps exist at all.

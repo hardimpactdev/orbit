@@ -54,12 +54,12 @@ async fn admit(host: &dyn Host, groups: &dyn TaskGroups, project: i64) -> HostRe
     let row = sql(
         "WITH slot(week) AS (SELECT date('now', 'weekday 0', '-6 days'))
          SELECT slot.week, o.commit_sha, o.pending_updates, o.pending_advisories
-         FROM slot, factory_project_observations o
-         JOIN factory_project_settings s ON s.project_id = o.project_id
+         FROM slot, task_project_observations o
+         JOIN task_project_settings s ON s.project_id = o.project_id
          WHERE o.project_id = ?1 AND s.maintenance = 'on'
            AND o.repository = ?2 COLLATE NOCASE AND (?3 IS NULL OR o.branch = ?3)
            AND NOT EXISTS (
-               SELECT 1 FROM factory_maintenance_rounds r
+               SELECT 1 FROM task_maintenance_rounds r
                WHERE r.project_id = o.project_id AND (r.finished_at IS NULL OR r.week = slot.week)
            )",
     )?
@@ -83,7 +83,7 @@ async fn admit(host: &dyn Host, groups: &dyn TaskGroups, project: i64) -> HostRe
     for draft in drafts {
         tasks.push(groups.create_ready(project, draft).await?);
     }
-    sql("INSERT INTO factory_maintenance_rounds (project_id, week, task_ids) VALUES (?1, ?2, ?3)")?
+    sql("INSERT INTO task_maintenance_rounds (project_id, week, task_ids) VALUES (?1, ?2, ?3)")?
         .bind(project)
         .bind(week)
         .bind(serde_json::to_string(&tasks).map_err(database_error)?)
@@ -176,7 +176,7 @@ pub(super) async fn finish(host: &dyn Host, project: i64) -> HostResult<()> {
             return Ok(false);
         }
         let Some(ids) = sql(
-            "SELECT task_ids FROM factory_maintenance_rounds WHERE project_id = ?1 AND finished_at IS NULL",
+            "SELECT task_ids FROM task_maintenance_rounds WHERE project_id = ?1 AND finished_at IS NULL",
         )?
         .bind(project)
         .scalar::<String>()
@@ -189,7 +189,7 @@ pub(super) async fn finish(host: &dyn Host, project: i64) -> HostResult<()> {
             return Ok(false);
         }
         let finished = sql(
-            "UPDATE factory_maintenance_rounds SET finished_at = CURRENT_TIMESTAMP
+            "UPDATE task_maintenance_rounds SET finished_at = CURRENT_TIMESTAMP
              WHERE project_id = ?1 AND finished_at IS NULL",
         )?
         .bind(project)
@@ -208,11 +208,10 @@ pub(super) async fn reconcile() -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
-    let active =
-        sql("SELECT project_id FROM factory_maintenance_rounds WHERE finished_at IS NULL")?
-            .select()
-            .await
-            .map_err(database_error)?;
+    let active = sql("SELECT project_id FROM task_maintenance_rounds WHERE finished_at IS NULL")?
+        .select()
+        .await
+        .map_err(database_error)?;
     for row in active {
         let project = row.try_get(0).map_err(database_error)?;
         if let Err(error) = finish(&*host, project).await {

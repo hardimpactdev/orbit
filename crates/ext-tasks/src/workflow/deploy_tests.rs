@@ -243,7 +243,7 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
         )
     };
     let verified = gateway(
-        "gateway_release:1",
+        "hub_release:1",
         DeploymentOutcome::Verified,
         RELEASE,
         BASELINE,
@@ -254,11 +254,11 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
         Some("verified")
     );
 
-    // `gateway.release` switched back from RELEASE to BASELINE (or a rollback to BASELINE).
+    // `hub.release` switched back from RELEASE to BASELINE (or a rollback to BASELINE).
     let rollback = DeploymentSettled {
         settled_at: Utc::now() + TimeDelta::seconds(1),
         ..gateway(
-            "gateway_release:2",
+            "hub_release:2",
             DeploymentOutcome::RolledBack,
             BASELINE,
             RELEASE,
@@ -269,7 +269,7 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
     assert_eq!(state.deployed_at, None);
     assert_eq!(state.outcome.as_deref(), Some("rolled_back"));
     assert_eq!(state.commit.as_deref(), Some(RELEASE));
-    assert_eq!(state.release_id.as_deref(), Some("gateway_release:2"));
+    assert_eq!(state.release_id.as_deref(), Some("hub_release:2"));
     // A merge the restored release still holds stays deployed.
     assert_eq!(
         deploy_state(unaffected).await.outcome.as_deref(),
@@ -282,7 +282,7 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
     crate::merged::reconcile_deployments(&*host).await.unwrap();
     let replayed = deploy_state(task).await;
     assert_eq!(replayed.outcome.as_deref(), Some("rolled_back"));
-    assert_eq!(replayed.release_id.as_deref(), Some("gateway_release:2"));
+    assert_eq!(replayed.release_id.as_deref(), Some("hub_release:2"));
     // Only the merge the restored release still holds is asked about: its verified release against the restored
     // commit (GitHub cannot tell here), then its own commit against both.
     assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads + 3);
@@ -292,7 +292,7 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
         &DeploymentSettled {
             settled_at: Utc::now() + TimeDelta::seconds(2),
             ..gateway(
-                "gateway_release:3",
+                "hub_release:3",
                 DeploymentOutcome::Verified,
                 LATER,
                 BASELINE,
@@ -370,7 +370,7 @@ async fn the_release_project_follows_gateway_releases_and_others_their_live_inst
     assert_eq!(deploy_state(task).await.deployed_at, None);
     let release = event(
         DeploymentSource::GatewayRelease,
-        "gateway_release:5",
+        "hub_release:5",
         DeploymentOutcome::Verified,
         Some(MERGE),
         Some(BASELINE),
@@ -378,7 +378,7 @@ async fn the_release_project_follows_gateway_releases_and_others_their_live_inst
     settle(&host, &release).await;
     assert_eq!(
         deploy_state(task).await.release_id.as_deref(),
-        Some("gateway_release:5")
+        Some("hub_release:5")
     );
 
     // Any other Project: a Gateway release is not its release; its live Instance is.
@@ -387,7 +387,7 @@ async fn the_release_project_follows_gateway_releases_and_others_their_live_inst
     settle(
         &host,
         &DeploymentSettled {
-            release_id: "gateway_release:6".into(),
+            release_id: "hub_release:6".into(),
             ..release
         },
     )
@@ -418,7 +418,7 @@ async fn gateway_start_verifies_a_merge_the_release_that_booted_it_carried(_app:
     knows(&fake, &[(MERGE, RELEASE, true)]);
     *fake.settled_deployments.lock().unwrap() = vec![event(
         DeploymentSource::GatewayRelease,
-        "gateway_release:11",
+        "hub_release:11",
         DeploymentOutcome::Verified,
         Some(RELEASE),
         Some(BASELINE),
@@ -428,7 +428,7 @@ async fn gateway_start_verifies_a_merge_the_release_that_booted_it_carried(_app:
 
     let state = deploy_state(task).await;
     assert!(state.deployed_at.is_some());
-    assert_eq!(state.release_id.as_deref(), Some("gateway_release:11"));
+    assert_eq!(state.release_id.as_deref(), Some("hub_release:11"));
 }
 
 /// A running task that published pull request 7 at [`HEAD`]: a merge at another head holds it instead of ending it, so

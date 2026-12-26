@@ -35,7 +35,7 @@ impl TaskMergePolicy for Policy {
 pub(super) async fn auto_merge(project: i64) -> HostResult<bool> {
     let value = default_connection()
         .map_err(database_error)?
-        .query("SELECT auto_merge FROM factory_project_settings WHERE project_id = ?1")
+        .query("SELECT auto_merge FROM task_project_settings WHERE project_id = ?1")
         .bind(project)
         .scalar::<String>()
         .await
@@ -46,7 +46,7 @@ pub(super) async fn auto_merge(project: i64) -> HostResult<bool> {
 pub(super) async fn auto_merge_projects() -> HostResult<Vec<i64>> {
     default_connection()
         .map_err(database_error)?
-        .query("SELECT project_id FROM factory_project_settings WHERE auto_merge = 'on' ORDER BY project_id")
+        .query("SELECT project_id FROM task_project_settings WHERE auto_merge = 'on' ORDER BY project_id")
         .select()
         .await
         .map_err(database_error)?
@@ -58,7 +58,7 @@ pub(super) async fn auto_merge_projects() -> HostResult<Vec<i64>> {
 pub(super) async fn maintained_projects() -> HostResult<Vec<i64>> {
     default_connection()
         .map_err(database_error)?
-        .query("SELECT project_id FROM factory_project_settings WHERE maintenance = 'on' ORDER BY project_id")
+        .query("SELECT project_id FROM task_project_settings WHERE maintenance = 'on' ORDER BY project_id")
         .select()
         .await
         .map_err(database_error)?
@@ -70,7 +70,7 @@ pub(super) async fn maintained_projects() -> HostResult<Vec<i64>> {
 pub(crate) async fn show(project: i64) -> HostResult<Map<String, Value>> {
     let row = default_connection()
         .map_err(database_error)?
-        .query("SELECT auto_merge, maintenance FROM factory_project_settings WHERE project_id = ?1")
+        .query("SELECT auto_merge, maintenance FROM task_project_settings WHERE project_id = ?1")
         .bind(project)
         .select_one()
         .await
@@ -94,11 +94,12 @@ pub(crate) async fn update(project: i64, changes: &Map<String, Value>) -> HostRe
     default_connection()
         .map_err(database_error)?
         .query(
-            "INSERT INTO factory_project_settings (project_id, auto_merge, maintenance)
-             VALUES (?1, COALESCE(?2, ?4), COALESCE(?3, ?4))
+            "INSERT INTO task_project_settings (project_id, auto_merge, maintenance, updated_at)
+             VALUES (?1, COALESCE(?2, ?4), COALESCE(?3, ?4), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT (project_id) DO UPDATE SET
                 auto_merge = COALESCE(?2, auto_merge),
-                maintenance = COALESCE(?3, maintenance)",
+                maintenance = COALESCE(?3, maintenance),
+                updated_at = excluded.updated_at",
         )
         .bind(project)
         .bind(auto_merge)
@@ -113,7 +114,7 @@ pub(crate) async fn update(project: i64, changes: &Map<String, Value>) -> HostRe
 pub(crate) async fn remove(project: i64) -> HostResult<()> {
     default_connection()
         .map_err(database_error)?
-        .query("DELETE FROM factory_project_settings WHERE project_id = ?1")
+        .query("DELETE FROM task_project_settings WHERE project_id = ?1")
         .bind(project)
         .statement()
         .await

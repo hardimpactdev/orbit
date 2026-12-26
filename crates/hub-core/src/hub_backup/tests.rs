@@ -584,7 +584,7 @@ fn manifests_without_a_serving_host_still_parse() {
         snapshot_bytes: 1,
         integrity_check: "ok".into(),
         cipher: CIPHER.into(),
-        gateway_version: "1".into(),
+        hub_version: "1".into(),
         serving: None,
     };
     let json = serde_json::to_value(&manifest).expect("json");

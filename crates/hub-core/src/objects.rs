@@ -3,7 +3,8 @@
 //!
 //! - a node writes its Instance exports into its own out-bucket, publish only;
 //! - the Gateway checks such an object and copies it into the receiving node's in-bucket ([`hand_over`]);
-//! - a node reads its in-bucket only through the object relay ([`serve_node_requests`]), which answers on the node's own inbox.
+//! - a node reads its in-bucket only through the object relay ([`serve_node_requests`]), which checks each request and
+//!   has `nats-server` send a window of chunks to the node's own inbox, so no chunk passes through the Gateway.
 //!
 //! `instance.transfer` hands the source's export to the destination; a seed archive goes from the Gateway's
 //! `<prefix>-seed-archives` bucket to the node that creates the default; `database:import` puts the dump straight into
@@ -27,11 +28,15 @@ use crate::AppState;
 /// An object nobody took leaves its bucket after a day (an abandoned transfer, a Gateway that stopped mid-import).
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The chunk size of the objects the Gateway writes: one relay answer each, under NATS's default 1 MiB payload limit.
+/// The chunk size of the objects the Gateway writes: one message to the node each, under NATS's default 1 MiB payload limit.
 const CHUNK: usize = 512 * 1024;
 
 /// How many relay requests the Gateway answers at once.
 const RELAY_CONCURRENCY: usize = 16;
+
+/// The most chunks and bytes one relay request has sent to a node.
+const WINDOW_CHUNKS: u32 = 16;
+const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `<prefix>-seed-archives`: the Gateway's own bucket for uploaded seed archives. No node may use it.
 pub fn seed_archive_bucket(prefix: &str) -> String {
@@ -88,7 +93,7 @@ pub async fn put_seed_archive(
     put(&store, name, data).await
 }
 
-/// Stores `data` as object `name` in node `node`'s in-bucket, in chunks the relay answers one by one.
+/// Stores `data` as object `name` in node `node`'s in-bucket, in chunks the relay has sent to it.
 pub async fn put_for_node(
     state: &AppState,
     node: &str,
@@ -662,20 +667,22 @@ pub async fn relay(
     let nats = &nats;
     requests
         .serve(RELAY_CONCURRENCY, |request| async move {
-            let (headers, payload) = answer(nats, prefix, github, &request).await?;
-            request.reply.with_headers(headers, payload).await
+            match answer(nats, prefix, github, &request).await? {
+                Some((headers, payload)) => request.reply.with_headers(headers, payload).await,
+                None => Ok(()),
+            }
         })
         .await;
     anyhow::bail!("node relay subscription ended")
 }
 
-/// The headers and bytes for a validated relay request.
+/// The headers and bytes for a validated relay request; None when `nats-server` sends the answer, a window of chunks.
 pub async fn answer(
     nats: &async_nats::Client,
     prefix: &str,
     github: Option<(&str, Credentials)>,
     msg: &NodeRequest,
-) -> anyhow::Result<(HeaderMap, axum::body::Bytes)> {
+) -> anyhow::Result<Option<(HeaderMap, axum::body::Bytes)>> {
     let node = &msg.node;
     if let Some(version) = msg
         .headers
@@ -696,21 +703,35 @@ pub async fn answer(
             github_credentials::VERSION,
         );
         let payload = serde_json::to_vec(&response)?.into();
-        return Ok((headers, payload));
+        return Ok(Some((headers, payload)));
     }
     let status = |s: &str| {
         let mut h = HeaderMap::new();
         h.insert(object::STATUS_HEADER, s);
-        Ok((h, axum::body::Bytes::new()))
+        Ok(Some((h, axum::body::Bytes::new())))
     };
     let Ok(request) = serde_json::from_slice::<object::ReadRequest>(&msg.payload) else {
         return status(object::FAILED);
     };
+    if let Some(batch) = request.batch {
+        let bucket = object::in_bucket(prefix, node);
+        let Ok(info) = own_object(nats, &bucket, &request.name).await else {
+            return status(object::MISSING);
+        };
+        let Some(from) = first_after(request.after).filter(|_| info.chunks > 0) else {
+            return status(object::END);
+        };
+        let window = window(&bucket, &info.nuid, from, batch, request.max_bytes);
+        msg.reply
+            .direct_get(&format!("OBJ_{bucket}"), &window)
+            .await?;
+        return Ok(None);
+    }
     match read_chunk(nats, prefix, node, &request).await {
         Ok(Some((seq, payload))) => {
             let mut h = HeaderMap::new();
             h.insert(object::SEQ_HEADER, seq.to_string().as_str());
-            Ok((h, payload))
+            Ok(Some((h, payload)))
         }
         Ok(None) => status(object::END),
         Err(Missing) => status(object::MISSING),
@@ -718,6 +739,40 @@ pub async fn answer(
 }
 
 struct Missing;
+
+/// The metadata of object `name` in a node's in-bucket `bucket`. A deleted object or a link to another one is missing.
+async fn own_object(
+    nats: &async_nats::Client,
+    bucket: &str,
+    name: &str,
+) -> Result<jetstream::object_store::ObjectInfo, Missing> {
+    let store = jetstream::new(nats.clone())
+        .get_object_store(bucket)
+        .await
+        .map_err(|_| Missing)?;
+    let info = store.info(name).await.map_err(|_| Missing)?;
+    if info.deleted || info.options.as_ref().is_some_and(|o| o.link.is_some()) {
+        return Err(Missing);
+    }
+    Ok(info)
+}
+
+/// The direct get for the chunks `nuid` of `bucket` from stream sequence `from` on, within the relay's caps. NATS reads
+/// a 0 as no limit, so neither cap may be one.
+fn window(
+    bucket: &str,
+    nuid: &str,
+    from: u64,
+    batch: u32,
+    max_bytes: Option<u64>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "batch": batch.clamp(1, WINDOW_CHUNKS),
+        "max_bytes": max_bytes.unwrap_or(WINDOW_BYTES).clamp(1, WINDOW_BYTES),
+        "seq": from,
+        "next_by_subj": object::chunk_subject(bucket, nuid),
+    })
+}
 
 /// The first chunk of object `request.name` in node `node`'s in-bucket stored after `request.after`, with its stream
 /// sequence; None past the last chunk.
@@ -728,13 +783,8 @@ async fn read_chunk(
     request: &object::ReadRequest,
 ) -> Result<Option<(u64, axum::body::Bytes)>, Missing> {
     let name = object::in_bucket(prefix, node);
-    let js = jetstream::new(nats.clone());
-    let store = js.get_object_store(&name).await.map_err(|_| Missing)?;
-    let info = store.info(&request.name).await.map_err(|_| Missing)?;
-    if info.deleted || info.options.as_ref().is_some_and(|o| o.link.is_some()) {
-        return Err(Missing);
-    }
-    let stream = js
+    let info = own_object(nats, &name, &request.name).await?;
+    let stream = jetstream::new(nats.clone())
         .get_stream(format!("OBJ_{name}"))
         .await
         .map_err(|_| Missing)?;
@@ -856,6 +906,275 @@ mod tests {
                 written_by_node(&info(other), "alt-out-a", "op-00000001").is_err(),
                 "{key}"
             );
+        }
+    }
+
+    #[test]
+    fn a_window_never_leaves_the_relays_caps() {
+        let caps = |batch, max_bytes| {
+            let get = window("alt-in-a", "N1", 42, batch, max_bytes);
+            assert_eq!(get["seq"], 42);
+            assert_eq!(get["next_by_subj"], "$O.alt-in-a.C.N1");
+            (
+                get["batch"].as_u64().unwrap(),
+                get["max_bytes"].as_u64().unwrap(),
+            )
+        };
+        assert_eq!(caps(8, Some(1024)), (8, 1024));
+        assert_eq!(caps(0, None), (1, 4_194_304));
+        assert_eq!(caps(1, Some(0)), (1, 1));
+        assert_eq!(caps(17, Some(4_194_305)), (16, 4_194_304));
+        assert_eq!(caps(u32::MAX, Some(u64::MAX)), (16, 4_194_304));
+    }
+
+    /// A broker with the auth callout and the relay, a node `a` and what the relay asks of `nats-server` for it.
+    struct Relay {
+        live: crate::nats_auth::tests::Live,
+        a: async_nats::Client,
+        b: async_nats::Client,
+        /// Node `a`'s requests on its relay subject.
+        requests: async_nats::Subscriber,
+        /// Every direct get on `a`'s in-bucket, the relay's metadata reads included.
+        gets: async_nats::Subscriber,
+    }
+
+    impl Relay {
+        async fn start() -> Self {
+            let (a, b) = (nkeys::KeyPair::new_user(), nkeys::KeyPair::new_user());
+            let live = crate::nats_auth::tests::Live::start(&[("a", &a), ("b", &b)]).await;
+            let relay = node_requests(&live.gateway, "alt").await.unwrap();
+            tokio::spawn(super::relay(live.gateway.clone(), "alt", None, relay));
+            // The test watches on a connection of its own, so the relay's traffic can be measured.
+            let watch = live.gateway_again().await;
+            let requests = watch.subscribe("alt.agent.a.object").await.unwrap();
+            let gets = watch
+                .subscribe("$JS.API.DIRECT.GET.OBJ_alt-in-a")
+                .await
+                .unwrap();
+            watch.flush().await.unwrap();
+            live.gateway.flush().await.unwrap();
+            Self {
+                a: live.node("a", &a).await,
+                b: live.node("b", &b).await,
+                live,
+                requests,
+                gets,
+            }
+        }
+
+        async fn put(&self, name: &str, data: &[u8]) {
+            put_in(&self.live.gateway, "alt", "a", name, &mut &data[..])
+                .await
+                .unwrap();
+        }
+
+        /// The windows the relay triggered since the last call, with their reply subjects.
+        async fn windows(&mut self) -> Vec<(serde_json::Value, String)> {
+            let mut windows = Vec::new();
+            while let Some(get) = soon(&mut self.gets).await {
+                let body: serde_json::Value = serde_json::from_slice(&get.payload).unwrap();
+                if body.get("batch").is_some() {
+                    windows.push((body, get.reply.unwrap().to_string()));
+                }
+            }
+            windows
+        }
+
+        async fn requested(&mut self) -> usize {
+            let mut requests = 0;
+            while soon(&mut self.requests).await.is_some() {
+                requests += 1;
+            }
+            requests
+        }
+
+        /// Node `a`'s request with `reply` as its reply subject.
+        async fn ask(&self, request: &object::ReadRequest, reply: &str) {
+            let payload = serde_json::to_vec(request).unwrap();
+            self.a
+                .publish_with_reply("alt.agent.a.object", reply.to_owned(), payload.into())
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn soon(messages: &mut async_nats::Subscriber) -> Option<async_nats::Message> {
+        use futures::StreamExt as _;
+        tokio::time::timeout(Duration::from_millis(500), messages.next())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn read(name: &str, batch: Option<u32>, max_bytes: Option<u64>) -> object::ReadRequest {
+        object::ReadRequest {
+            name: name.into(),
+            after: 0,
+            batch,
+            max_bytes,
+        }
+    }
+
+    fn header(message: &async_nats::Message, name: &str) -> Option<String> {
+        let headers = message.headers.as_ref()?;
+        headers.get(name).map(|v| v.as_str().to_owned())
+    }
+
+    /// Through a real `nats-server` with the callout: a node without any JetStream read permission downloads an object
+    /// of several windows with one relay request each. `nats-server` sends the chunks to the node's own inbox, and none
+    /// of their bytes leave through the Gateway. A node that asks for single chunks still gets them.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_node_downloads_windows_the_gateway_never_copies() {
+        use sha2::Digest as _;
+        use std::sync::atomic::Ordering;
+        let mut relay = Relay::start().await;
+        let data: Vec<u8> = (0..10_000_000u32).map(|i| (i % 251) as u8).collect();
+        relay.put("dump-0001", &data).await;
+        relay.windows().await;
+        let sent = || {
+            let statistics = relay.live.gateway.statistics();
+            statistics.out_bytes.load(Ordering::Relaxed)
+        };
+        let before = sent();
+        let mut reader = object::Reader::new(relay.a.clone(), "alt", "a", "dump-0001");
+        let (mut bytes, mut sha256) = (0, sha2::Sha256::new());
+        while let Some(chunk) = reader.next().await.unwrap() {
+            bytes += chunk.len();
+            sha256.update(&chunk);
+        }
+        assert_eq!(bytes, data.len());
+        assert_eq!(sha256.finalize(), sha2::Sha256::digest(&data));
+        let copied = sent() - before;
+        assert!(copied < 64 * 1024, "the Gateway sent {copied} bytes");
+        // 20 chunks of 512 KiB, 8 to a window.
+        assert_eq!(relay.requested().await, 3);
+        let windows = relay.windows().await;
+        assert_eq!(windows.len(), 3);
+        for (get, reply) in &windows {
+            assert_eq!(get["batch"], 8);
+            assert_eq!(get["max_bytes"], 4_194_304);
+            assert!(subject::own_inbox("a", reply), "{reply}");
+        }
+
+        // The frames of one window are nats-server's own.
+        let mut inbox = relay.a.subscribe("_INBOX.a.raw").await.unwrap();
+        relay
+            .ask(&read("dump-0001", Some(2), None), "_INBOX.a.raw")
+            .await;
+        for _ in 0..2 {
+            let chunk = soon(&mut inbox).await.unwrap();
+            assert!(header(&chunk, "Nats-Sequence").is_some());
+            assert_eq!(header(&chunk, object::SEQ_HEADER), None);
+            assert_eq!(chunk.payload.len(), CHUNK);
+        }
+        let end = soon(&mut inbox).await.unwrap();
+        assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
+        assert_eq!(header(&end, "Nats-Num-Pending").as_deref(), Some("18"));
+
+        // An agent that knows no windows: one chunk per request, sent by the relay.
+        relay.windows().await;
+        let (mut request, mut single) = (read("dump-0001", None, None), Vec::new());
+        loop {
+            let payload = serde_json::to_vec(&request).unwrap();
+            let answer = relay
+                .a
+                .request("alt.agent.a.object", payload.into())
+                .await
+                .unwrap();
+            let Some(seq) = header(&answer, object::SEQ_HEADER) else {
+                let status = header(&answer, object::STATUS_HEADER);
+                assert_eq!(status.as_deref(), Some(object::END));
+                break;
+            };
+            request.after = seq.parse().unwrap();
+            single.extend_from_slice(&answer.payload);
+        }
+        assert!(single == data, "read {} of {}", single.len(), data.len());
+        assert!(relay.windows().await.is_empty());
+        assert_eq!(relay.live.violations(), Vec::<String>::new());
+    }
+
+    /// The relay triggers a direct get only for an object the node may read, only within its caps and only to the
+    /// node's own inbox.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_refused_window_never_reaches_the_direct_get() {
+        let mut relay = Relay::start().await;
+        relay.put("dump-0001", b"SELECT 1;").await;
+        relay.put("empty-0001", b"").await;
+        relay.put("gone-0001", b"gone").await;
+        let store = bucket(&relay.live.gateway, "alt-in-a".into())
+            .await
+            .unwrap();
+        store.delete("gone-0001").await.unwrap();
+        let target = store.info("dump-0001").await.unwrap();
+        store.add_link("link-0001", &target).await.unwrap();
+        relay.windows().await;
+
+        // Another node's inbox, its orders, and subjects that are no inbox.
+        let mut stolen = relay.b.subscribe("_INBOX.b.>").await.unwrap();
+        let mut orders = relay
+            .live
+            .gateway
+            .subscribe("alt.agent.b.orders")
+            .await
+            .unwrap();
+        relay.live.gateway.flush().await.unwrap();
+        for reply in [
+            "_INBOX.b.x1",
+            "alt.agent.b.orders",
+            "_INBOX.a",
+            "_INBOX.ab.x1",
+        ] {
+            relay.ask(&read("dump-0001", Some(8), None), reply).await;
+        }
+        assert_eq!(relay.requested().await, 4);
+        assert!(relay.windows().await.is_empty());
+        assert!(soon(&mut stolen).await.is_none());
+        assert!(soon(&mut orders).await.is_none());
+
+        // Objects the relay refuses or ends itself.
+        let mut inbox = relay.a.subscribe("_INBOX.a.raw").await.unwrap();
+        let past = object::ReadRequest {
+            after: u64::MAX,
+            ..read("dump-0001", Some(8), None)
+        };
+        for (request, status) in [
+            (read("absent-0001", Some(8), None), object::MISSING),
+            (read("gone-0001", Some(8), None), object::MISSING),
+            (read("link-0001", Some(8), None), object::MISSING),
+            (read("empty-0001", Some(8), None), object::END),
+            (past, object::END),
+        ] {
+            relay.ask(&request, "_INBOX.a.raw").await;
+            let answer = soon(&mut inbox).await.unwrap();
+            assert_eq!(
+                header(&answer, object::STATUS_HEADER).as_deref(),
+                Some(status),
+                "{request:?}"
+            );
+        }
+        assert!(relay.windows().await.is_empty());
+
+        // What a node asks for never lifts the caps.
+        for (batch, max_bytes, caps) in [
+            (0, None, (1, 4_194_304)),
+            (8, Some(0), (8, 1)),
+            (u32::MAX, Some(u64::MAX), (16, 4_194_304)),
+        ] {
+            relay
+                .ask(&read("dump-0001", Some(batch), max_bytes), "_INBOX.a.raw")
+                .await;
+            let chunk = soon(&mut inbox).await.unwrap();
+            assert_eq!(&chunk.payload[..], b"SELECT 1;");
+            let end = soon(&mut inbox).await.unwrap();
+            assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
+            let windows = relay.windows().await;
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].0["batch"], caps.0);
+            assert_eq!(windows[0].0["max_bytes"], caps.1);
+            assert_eq!(windows[0].1, "_INBOX.a.raw");
         }
     }
 }

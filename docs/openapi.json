@@ -275,10 +275,10 @@
         "tags": [
           "Hub"
         ],
-        "description": "Starts a gateway.release Operation for a full commit SHA. The managed Hub uses a staged binary or fetches the commit's binary and checksum from builds-main with its GitHub App. It verifies SHA-256, takes a SQLite backup, and switches in a transient systemd unit. An unsuccessful boot automatically switches back to the previous binary.",
+        "description": "Starts a hub.release Operation for a full commit SHA. The managed Hub uses a staged binary or fetches the commit's binary and checksum from builds-main with its GitHub App. It verifies SHA-256, takes a SQLite backup, and switches in a transient systemd unit. An unsuccessful boot automatically switches back to the previous binary.",
         "responses": {
           "202": {
-            "description": "The queued release record with the gateway.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
+            "description": "The queued release record with the hub.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
             "content": {
               "application/json": {
                 "schema": {
@@ -460,10 +460,10 @@
         "tags": [
           "Hub"
         ],
-        "description": "Starts a gateway.release Operation to the previous kept release. The default retains the live database. Request restore_database to restore the previous release's backup, using the same APP_KEY and NATS seed.",
+        "description": "Starts a hub.release Operation to the previous kept release. The default retains the live database. Request restore_database to restore the previous release's backup, using the same APP_KEY and NATS seed.",
         "responses": {
           "202": {
-            "description": "The queued release record with the gateway.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
+            "description": "The queued release record with the hub.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
             "content": {
               "application/json": {
                 "schema": {
@@ -497,7 +497,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), or the rollback target or requested backup is unavailable (hub.release_not_prepared).",
+            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), or the rollback target or requested backup is unavailable, or that release cannot read the current database without restore_database (hub.release_not_prepared).",
             "content": {
               "application/json": {
                 "schema": {
@@ -31170,7 +31170,7 @@
                   "operation_id": {
                     "type": "string",
                     "format": "uuid",
-                    "description": "ID of the durable gateway.release Operation."
+                    "description": "ID of the durable hub.release Operation."
                   },
                   "status": {
                     "type": "string",
@@ -39502,7 +39502,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When a verified live release containing `merge_commit_sha` settled: a `gateway.release` for a Project on the Gateway's release repository, otherwise a deploy of the Project's production Instance, or of its default when it has none. Null until then, and again after a rollback took that commit out of service."
+            "description": "When a verified live release containing `merge_commit_sha` settled: a `hub.release` for a Project on the Gateway's release repository, otherwise a deploy of the Project's production Instance, or of its default when it has none. Null until then, and again after a rollback took that commit out of service."
           },
           "deploy_commit": {
             "type": [
@@ -39516,7 +39516,7 @@
               "string",
               "null"
             ],
-            "description": "The release `deploy_outcome` is about, as `gateway_release:<id>` or `deployment:<id>`."
+            "description": "The release `deploy_outcome` is about, as `hub_release:<id>` or `deployment:<id>`."
           },
           "deploy_outcome": {
             "type": [
@@ -44037,7 +44037,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When a verified live release containing `merge_commit_sha` settled: a `gateway.release` for a Project on the Gateway's release repository, otherwise a deploy of the Project's production Instance, or of its default when it has none. Null until then, and again after a rollback took that commit out of service."
+            "description": "When a verified live release containing `merge_commit_sha` settled: a `hub.release` for a Project on the Gateway's release repository, otherwise a deploy of the Project's production Instance, or of its default when it has none. Null until then, and again after a rollback took that commit out of service."
           },
           "deploy_commit": {
             "type": [
@@ -44051,7 +44051,7 @@
               "string",
               "null"
             ],
-            "description": "The release `deploy_outcome` is about, as `gateway_release:<id>` or `deployment:<id>`."
+            "description": "The release `deploy_outcome` is about, as `hub_release:<id>` or `deployment:<id>`."
           },
           "deploy_outcome": {
             "type": [

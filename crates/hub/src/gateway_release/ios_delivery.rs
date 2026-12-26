@@ -1771,7 +1771,7 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
 /// Checks whether Gateway release automation is currently enabled, unpaused, and idle (no active
 /// Gateway self-update or running fleet rollout).
 pub(crate) async fn is_automation_open() -> db::Result<bool> {
-    let row = db::sql("SELECT enabled, pause FROM gateway_release_automation WHERE id = 1")?
+    let row = db::sql("SELECT enabled, pause FROM hub_release_automation WHERE id = 1")?
         .select_one()
         .await?;
     let Some(row) = row else {
@@ -1786,7 +1786,7 @@ pub(crate) async fn is_automation_open() -> db::Result<bool> {
         return Ok(false);
     }
     let fleet_status: Option<String> =
-        db::sql("SELECT json_extract(latest, '$.status') FROM gateway_fleet_rollout WHERE id = 1")?
+        db::sql("SELECT json_extract(latest, '$.status') FROM hub_fleet_rollout WHERE id = 1")?
             .select_one()
             .await?
             .map(|row| row.try_get::<Option<String>>(0))
@@ -3764,7 +3764,7 @@ where
 
 async fn effective_target_agent_sha(input: &IosOperationInput) -> db::Result<Option<String>> {
     let latest: Option<String> =
-        db::sql("SELECT last_rolled_out_agent_sha FROM gateway_fleet_rollout WHERE id = 1")?
+        db::sql("SELECT last_rolled_out_agent_sha FROM hub_fleet_rollout WHERE id = 1")?
             .select_one()
             .await?
             .map(|row| row.try_get::<Option<String>>(0))
@@ -4175,7 +4175,7 @@ async fn record_operation_transient(
 ) -> db::Result<()> {
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
+         WHERE command = ?1
            AND target_type = 'ios_delivery'
            AND target_id = ?2
            AND operation_id = ?3
@@ -4239,7 +4239,7 @@ async fn record_rejection_if_new(
     );
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
+         WHERE command = ?1
            AND target_type = 'ios_delivery'
            AND target_id = ?2
            AND error_code = ?3
@@ -4324,7 +4324,7 @@ async fn record_audit_if_new(
     let target_id = format!("{}-{}", ios_cfg.target_id, candidate.source_commit);
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
-         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
+         WHERE command = ?1
            AND target_type = 'ios_delivery'
            AND target_id = ?2
            AND coalesce(error_code, '') = ?3

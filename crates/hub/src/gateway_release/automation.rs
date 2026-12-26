@@ -217,7 +217,7 @@ impl Tick {
 pub(crate) async fn state() -> Result<State> {
     let row = db::sql(
         "SELECT enabled, revision, pause, last_tick, branch_head
-        FROM gateway_release_automation WHERE id = 1",
+        FROM hub_release_automation WHERE id = 1",
     )?
     .select_one()
     .await?
@@ -255,15 +255,15 @@ pub(crate) async fn change(change: Change) -> Result<Option<State>> {
     db::transaction(async |_| {
         let update = match change {
             Change::Enable => {
-                "UPDATE gateway_release_automation
+                "UPDATE hub_release_automation
                 SET enabled = 1, revision = revision + 1 WHERE id = 1 AND enabled = 0"
             }
             Change::Disable => {
-                "UPDATE gateway_release_automation
+                "UPDATE hub_release_automation
                 SET enabled = 0, revision = revision + 1 WHERE id = 1 AND enabled = 1"
             }
             Change::Resume => {
-                "UPDATE gateway_release_automation
+                "UPDATE hub_release_automation
                 SET pause = NULL, revision = revision + 1 WHERE id = 1 AND pause IS NOT NULL"
             }
         };
@@ -291,12 +291,10 @@ pub(super) async fn pause(node: &str, record: &Record, reason: PauseReason) -> R
         snapshot: record.snapshot.clone(),
         node: None,
     };
-    db::sql(
-        "UPDATE gateway_release_automation SET pause = ?1, revision = revision + 1 WHERE id = 1",
-    )?
-    .bind(serde_json::to_string(&pause).map_err(json_error)?)
-    .update()
-    .await?;
+    db::sql("UPDATE hub_release_automation SET pause = ?1, revision = revision + 1 WHERE id = 1")?
+        .bind(serde_json::to_string(&pause).map_err(json_error)?)
+        .update()
+        .await?;
     audit(
         "hub:auto-release:pause",
         node,
@@ -319,7 +317,7 @@ async fn pause_fleet(sha: &str, error_code: Option<&str>) -> Result<()> {
         node: None,
     };
     db::sql(
-        "UPDATE gateway_release_automation SET pause = ?1, revision = revision + 1
+        "UPDATE hub_release_automation SET pause = ?1, revision = revision + 1
         WHERE id = 1 AND pause IS NULL",
     )?
     .bind(serde_json::to_string(&pause).map_err(json_error)?)
@@ -332,7 +330,7 @@ async fn pause_fleet(sha: &str, error_code: Option<&str>) -> Result<()> {
 /// dispatch, so a terminal Station failure stops delivery to every other Mac until resumed.
 pub(super) async fn mac_install_paused() -> Result<bool> {
     let found: Option<i64> = db::sql(
-        "SELECT 1 FROM gateway_release_automation
+        "SELECT 1 FROM hub_release_automation
          WHERE id = 1 AND json_extract(pause, '$.reason') = 'mac_install_failed'",
     )?
     .scalar()
@@ -358,7 +356,7 @@ pub(super) async fn pause_mac_install(node: &str, sha: &str, error_code: &str) -
         node: Some(node.to_owned()),
     };
     let updated = db::sql(
-        "UPDATE gateway_release_automation SET pause = ?1, revision = revision + 1
+        "UPDATE hub_release_automation SET pause = ?1, revision = revision + 1
         WHERE id = 1
           AND (pause IS NULL OR json_extract(pause, '$.reason') = 'fleet_rollout_failed')",
     )?
@@ -381,7 +379,7 @@ pub(super) async fn pause_mac_install(node: &str, sha: &str, error_code: &str) -
 /// automatically — never `release_failed`, `rollback`, or `manual_deploy`.
 async fn clear_fleet_pause(expected_revision: i64) -> Result<bool> {
     let updated = db::sql(
-        "UPDATE gateway_release_automation
+        "UPDATE hub_release_automation
          SET pause = NULL, revision = revision + 1
          WHERE id = 1
            AND enabled = 1
@@ -416,7 +414,7 @@ pub(crate) async fn settled(node: &str, record: &Record) -> Result<()> {
 
 async fn save_tick(tick: &Tick, head: Option<&str>) -> Result<()> {
     db::sql(
-        "UPDATE gateway_release_automation SET last_tick = ?1,
+        "UPDATE hub_release_automation SET last_tick = ?1,
         branch_head = coalesce(?2, branch_head) WHERE id = 1",
     )?
     .bind(serde_json::to_string(tick).map_err(json_error)?)

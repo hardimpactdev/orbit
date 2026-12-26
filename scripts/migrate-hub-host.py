@@ -248,9 +248,12 @@ class Host:
                                  f"{self.prefix}-gateway-release-*", f"{self.prefix}-hub-release-*").stdout.split()
         ensure(not helpers, f"a Hub release is being switched ({helpers[0] if helpers else ''}); wait for it to settle")
         with contextlib.closing(connect(database, "ro")) as db:
-            known = db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'gateway_releases'").fetchone()
-            ensure(known, f"{database.name} is not a Hub database: it has no release records")
-            active = db.execute("SELECT 1 FROM gateway_releases WHERE outcome IN ('queued', 'running')").fetchone()
+            # A release from before the records took the Hub's name still serves some hosts.
+            tables = [name for name, in db.execute(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('hub_releases', 'gateway_releases')")]
+            ensure(tables, f"{database.name} is not a Hub database: it has no release records")
+            active = any(db.execute(f"SELECT 1 FROM {table} WHERE outcome IN ('queued', 'running')").fetchone()
+                         for table in tables)
         ensure(not active, "a Hub release is queued or running; wait for it to settle")
 
     # ------------------------------------------------------------ the new files

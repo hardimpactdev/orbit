@@ -1837,7 +1837,7 @@ async fn maintenance_project_settings_validate_persist_and_follow_the_switch(app
         StatusCode::OK
     );
     let settings =
-        crate::db::sql("SELECT project_id FROM factory_project_settings WHERE project_id = ?1")
+        crate::db::sql("SELECT project_id FROM task_project_settings WHERE project_id = ?1")
             .unwrap()
             .bind(id)
             .scalar::<i64>()

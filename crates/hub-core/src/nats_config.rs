@@ -87,26 +87,49 @@ pub fn from_env(
         ));
     }
 
-    let has_root = stored_root.is_some();
-    let app = if has_root {
-        offline_tool(Path::new(&db_path), true)
+    let db_path = Path::new(&db_path);
+    let app = if stored_root.is_some() {
+        offline_tool(db_path, true)
     } else {
-        tool(&db_path, Some(network))
+        tool(db_path.to_str().context("invalid ORBIT_DB")?, Some(network))
     };
-    let root = tokio::runtime::Builder::new_current_thread()
+    let root = root_of(&app, db_path)?;
+    render_at(&keys, &root, &url, &listen.to_string(), &pem, now)
+}
+
+/// The Fleet Root CA in the database, made when there is none. A release renders the broker's config with the new Hub's
+/// binary while the previous Hub still serves from this database, so only one that cannot hold a root yet is migrated.
+fn root_of(app: &laravel::Application, db_path: &Path) -> anyhow::Result<pki::Authority> {
+    let ready = holds_roots(db_path);
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(app.scope(async move || {
             app::check_key()?;
-            if !has_root {
+            if !ready {
                 app::migrate().await?;
             }
             pki::root()
                 .await
                 .map_err(|error| laravel::Error::msg(error.to_string()))
         }))
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    render_at(&keys, &root, &url, &listen.to_string(), &pem, now)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn holds_roots(db_path: &Path) -> bool {
+    rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'fleet_ca')",
+            [],
+            |row| row.get(0),
+        )
+    })
+    .unwrap_or(false)
 }
 
 fn read_stored_root_certificate(db_path: &Path) -> Option<String> {
@@ -233,6 +256,9 @@ pub async fn broker_config(
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod testing {
     use super::*;
+    pub fn root_of(app: &laravel::Application, db_path: &Path) -> anyhow::Result<pki::Authority> {
+        super::root_of(app, db_path)
+    }
     pub fn render(
         keys: &Keys,
         root: &pki::Authority,

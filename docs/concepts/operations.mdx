@@ -156,7 +156,7 @@ At startup the Gateway restores locks and queue order for open Operations (`queu
 | `provider.rollout` | Its target versions in `input`, the recorded approved versions, what the machines report, and its recorded messages, release, stop reason and alerts. |
 | `database_server.transfer` | Continues the move or an existing rollback from recorded steps. After ownership switches, it only continues forward on the destination. |
 | `node.role_relocate` | Rebuilds the relocation from its saved input and progress. |
-| `gateway.release` | Checks the updater journal to recover the outcome of the release. |
+| `hub.release` | Checks the updater journal to recover the outcome of the release. |
 | `macos.ios_delivery` | Validates the saved delivery input and resumes on the delivery node. |
 | `instance.sleep` | Resumes only a task Instance’s freeze-only sleep. Other sleeps fail on restart. |
 | `ci.scaleset_proof`, `ci.scaleset_macos_native` | Checks ownership and cleanup of the interrupted run without replaying it. Recovery can report a failure even after successful cleanup. |

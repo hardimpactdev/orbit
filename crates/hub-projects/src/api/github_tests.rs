@@ -257,7 +257,7 @@ async fn a_failed_exchange_or_an_expired_registration_stores_no_app(app: Applica
         state_hash: super::state_hash("old-state"),
         name: "orbit".into(),
         owner: None,
-        gateway_url: "http://gw".into(),
+        hub_url: "http://gw".into(),
         webhook_url: None,
         expires_at: Utc::now() - TimeDelta::seconds(1),
     })

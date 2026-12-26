@@ -236,7 +236,7 @@ async fn factory_project_dependencies_read_github_and_advisories_over_http_and_m
 
 async fn findings(project: i64) -> (Value, Value) {
     let row = db::sql(
-        "SELECT pending_updates, pending_advisories FROM factory_project_observations WHERE project_id = ?1",
+        "SELECT pending_updates, pending_advisories FROM task_project_observations WHERE project_id = ?1",
     )
     .unwrap()
     .bind(project)
@@ -448,7 +448,7 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
         assert_eq!(javascript_sizes, [10]);
 
         let update_round_week = |week: &'static str| async move {
-            db::sql("UPDATE factory_maintenance_rounds SET week = date('now', 'weekday 0', ?2) WHERE project_id = ?1")
+            db::sql("UPDATE task_maintenance_rounds SET week = date('now', 'weekday 0', ?2) WHERE project_id = ?1")
                 .unwrap().bind(project_id).bind(week).statement().await.unwrap();
         };
         update_round_week("-13 days").await;
@@ -472,7 +472,7 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
             let ended = host.wait_operation(id, Duration::from_secs(5)).await.unwrap();
             assert_eq!(ended.status, OperationStatus::Succeeded, "{ended:?}");
 
-            let finished_at = db::sql("SELECT COALESCE(finished_at, '') FROM factory_maintenance_rounds WHERE project_id = ?1")
+            let finished_at = db::sql("SELECT COALESCE(finished_at, '') FROM task_maintenance_rounds WHERE project_id = ?1")
                 .unwrap().bind(project_id).scalar::<String>().await.unwrap().unwrap();
             assert_eq!(!finished_at.is_empty(), index == groups.len() - 1);
         }

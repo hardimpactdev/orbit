@@ -73,7 +73,7 @@ cases:
               query: >-
                 SELECT unixepoch(json_extract(latest, '$.next_retry_at')) -
                        unixepoch(json_extract(latest, '$.attempts[0].finished_at')) AS delay
-                FROM gateway_fleet_rollout WHERE id = 1
+                FROM hub_fleet_rollout WHERE id = 1
               expect: [{path: rows.0.delay, equals: 30}]
           - api:
               method: GET
