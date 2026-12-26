@@ -42,7 +42,7 @@ Conn Desktop's Devices panel shows the physical Macs of your Orbit fleet, whiche
 
 ## Devices for agents (`conn-devices`)
 
-An agent in a **Linux Orbit Instance** uses the simulators and emulators of the Macs whose "Allow agents to use devices" setting is on in Orbit. Conn Server sends each operation through the Instance's host, and the Hub decides it again every time. No setting in Conn grants or withholds access, and nothing is installed in the Instance.
+An agent in a **Linux Orbit Instance** uses the simulators and emulators of the Macs whose "Allow agents to use devices" setting is on in Orbit. Conn Server sends each operation through the Instance's host, and the Hub decides it again every time. No setting in Conn grants or withholds access, and nothing is installed in the Instance. There is no other way to a device: Conn Server opens no SSH connection, installs no device tools and serves no devices of its own machine.
 
 1. **`device_list`:** Lists the permitted Macs (`hostId` is `node:<name>`), what each can run, their devices, and what is open in this thread. A Mac that is offline, starting or refused says so.
 2. **`device_open(hostId, deviceId)`:** Boots the device if needed, opens a session for this thread and returns a command bound to it.

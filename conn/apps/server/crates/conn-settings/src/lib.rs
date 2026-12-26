@@ -383,13 +383,14 @@ pub fn contract_trim(text: &str) -> &str {
 /// `loadSettingsFromDisk` ([`file::decode`]). A file that cannot be read, parsed or decoded
 /// gives upstream's conservative defaults and the reason; it stays on disk byte for byte for the
 /// user to repair. Otherwise a secret the file holds inline moves to the store
-/// (`moveInlineSettingsSecrets`), and the file is rewritten when that or the legacy provider
-/// migration changed it. Both apply to the whole file; only the server's own view drops the
-/// source control hosts it does not serve.
+/// (`moveInlineSettingsSecrets`), and the file is rewritten when that, the legacy provider
+/// migration or a dropped retired setting changed it. All of it applies to the whole file; only
+/// the server's own view drops the source control hosts it does not serve.
 fn load(path: &Path, secrets_dir: &Path) -> (Loaded, Option<String>, bool) {
     let file::Decoded {
         mut doc,
         migrated,
+        mut retired_secrets,
         failure,
         retryable,
     } = file::decode(path);
@@ -404,11 +405,12 @@ fn load(path: &Path, secrets_dir: &Path) -> (Loaded, Option<String>, bool) {
             secrets_dir.display()
         );
     }
-    let retired_secrets = secrets::move_legacy_hosts(secrets_dir, &mut doc);
-    if secrets::move_inline(secrets_dir, &mut doc) || migrated || retired_secrets.is_some() {
+    let moved_hosts = secrets::move_legacy_hosts(secrets_dir, &mut doc);
+    if secrets::move_inline(secrets_dir, &mut doc) || migrated || moved_hosts.is_some() {
+        retired_secrets.extend(moved_hosts.unwrap_or_default());
         match write_settings(path, &doc) {
             Ok(()) => {
-                for name in retired_secrets.unwrap_or_default() {
+                for name in retired_secrets {
                     let _ = conn_support::secret_store::remove(secrets_dir, &name);
                 }
             }
@@ -1660,12 +1662,10 @@ mod tests {
                     "config": { "serverUrl": "http://127.0.0.1:4096", "serverPassword": "pw" } } },
                 "textGenerators": { "t": { "kind": "openaiCompatible", "baseUrl": "https://router.test/v1", "apiKey": "key" } },
                 "usageLimitSources": { "u": { "kind": "cliproxy", "url": "https://hub.test", "managementKey": "mk" } },
-                "simlockDeviceHosts": [{ "kind": "simlock", "id": "s", "label": "S", "gatewayUrl": "https://lock.test",
-                    "agentToken": { "provider": "op", "reference": "op://v/i/f" } }],
             })
         };
         // A patch that points every entry at `urls` and keeps every secret.
-        let patch = |urls: [&str; 4], kept: bool| {
+        let patch = |urls: [&str; 3], kept: bool| {
             let secret = |typed: &str| {
                 if kept {
                     json!(SECRET_REDACTED)
@@ -1678,8 +1678,6 @@ mod tests {
                     "config": { "serverUrl": urls[0], "serverPassword": secret("pw2") } } },
                 "textGenerators": { "t": { "kind": "openaiCompatible", "baseUrl": urls[1], "apiKey": secret("key2") } },
                 "usageLimitSources": { "u": { "kind": "cliproxy", "url": urls[2], "managementKey": secret("mk2") } },
-                "simlockDeviceHosts": [{ "kind": "simlock", "id": "s", "label": "S", "gatewayUrl": urls[3],
-                    "agentToken": if kept { json!({ "provider": "op", "reference": "op://v/i/f" }) } else { json!("tok2") } }],
             })
         };
         let open = || {
@@ -1695,16 +1693,10 @@ mod tests {
             "HTTP://127.0.0.1:4096/",
             "https://router.test/v1/",
             "https://HUB.test:443//",
-            "https://lock.test/",
         ];
         store.update(patch(same, true), None).unwrap();
-        let file = on_disk(&dir);
         assert_eq!(stored(&dir, GENERATOR).as_deref(), Some("key"));
         assert_eq!(stored(&dir, USAGE).as_deref(), Some("mk"));
-        assert_eq!(
-            file["simlockDeviceHosts"][0]["agentToken"]["reference"],
-            "op://v/i/f"
-        );
         // Another field changes nothing.
         store
             .update(
@@ -1722,13 +1714,11 @@ mod tests {
                 "http://127.0.0.1:4097",
                 "https://router.test/V1",
                 "https://hub.test/api",
-                "https://lock.test?team=a",
             ],
             [
                 "https://127.0.0.1:4096",
                 "https://router.test/v1/v1/",
                 "https://hub.test:8443",
-                "https://evil.test",
             ],
         ] {
             let (dir, store) = open();
@@ -1738,7 +1728,6 @@ mod tests {
             assert_eq!(stored(&dir, USAGE), None, "{moved:?}");
             assert_eq!(answer["textGenerators"]["t"]["apiKey"], "");
             let file = on_disk(&dir);
-            assert_eq!(file["simlockDeviceHosts"][0]["agentToken"], "");
             assert_eq!(
                 file["providerInstances"]["oc"]["config"]["serverPassword"],
                 ""
@@ -1753,13 +1742,11 @@ mod tests {
             "http://127.0.0.1:4097",
             "https://other.test/v1",
             "https://other.test",
-            "https://other.test",
         ];
         store.update(patch(moved, false), None).unwrap();
         assert_eq!(stored(&dir, OPENCODE).as_deref(), Some("pw2"));
         assert_eq!(stored(&dir, GENERATOR).as_deref(), Some("key2"));
         assert_eq!(stored(&dir, USAGE).as_deref(), Some("mk2"));
-        assert_eq!(store.raw()["simlockDeviceHosts"][0]["agentToken"], "tok2");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1771,7 +1758,7 @@ mod tests {
         const GENERATOR: &str = "text-generator-dA-YXBpS2V5";
         const USAGE: &str = "usage-limit-source-dQ";
         // Every entry with its URL at `url`. `None` leaves opencode's `serverUrl` out; the
-        // other three fields are required, so they get `""` there.
+        // other two fields are required, so they get `""` there.
         let entries = |url: Option<&str>, kept: bool| {
             let mut opencode = json!({ "serverPassword": if kept { json!(SECRET_REDACTED) } else { json!("pw") } });
             if let Some(url) = url {
@@ -1782,13 +1769,10 @@ mod tests {
                 "apiKey": if kept { json!(SECRET_REDACTED) } else { json!("key") } });
             let usage = json!({ "kind": "cliproxy", "url": url,
                 "managementKey": if kept { json!(SECRET_REDACTED) } else { json!("mk") } });
-            let host = json!({ "kind": "simlock", "id": "s", "label": "S", "gatewayUrl": url,
-                "agentToken": { "provider": "op", "reference": "op://v/i/f" } });
             json!({
                 "providerInstances": { "oc": { "driver": "opencode", "config": opencode } },
                 "textGenerators": { "t": generator },
                 "usageLimitSources": { "u": usage },
-                "simlockDeviceHosts": [host],
             })
         };
         let check = |saved: Option<&str>, next: Option<&str>, keeps: bool| {
@@ -1797,20 +1781,14 @@ mod tests {
             let store = SettingsStore::open(dir.join("settings.json"));
             store.update(entries(next, true), None).unwrap();
             let case = format!("{saved:?} -> {next:?}");
-            let file = on_disk(&dir);
             if keeps {
                 assert_eq!(stored(&dir, OPENCODE).as_deref(), Some("pw"), "{case}");
                 assert_eq!(stored(&dir, GENERATOR).as_deref(), Some("key"), "{case}");
                 assert_eq!(stored(&dir, USAGE).as_deref(), Some("mk"), "{case}");
-                assert_eq!(
-                    file["simlockDeviceHosts"][0]["agentToken"]["reference"], "op://v/i/f",
-                    "{case}"
-                );
             } else {
                 assert_eq!(stored(&dir, OPENCODE), None, "{case}");
                 assert_eq!(stored(&dir, GENERATOR), None, "{case}");
                 assert_eq!(stored(&dir, USAGE), None, "{case}");
-                assert_eq!(file["simlockDeviceHosts"][0]["agentToken"], "", "{case}");
             }
             fs::remove_dir_all(dir).unwrap();
         };
@@ -1831,7 +1809,6 @@ mod tests {
             json!({
                 "textGenerators": { "t": { "kind": "openaiCompatible", "label": "T", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": SECRET_REDACTED } },
                 "providerInstances": { "oc": { "driver": "opencode", "environment": [{ "name": "KEY", "value": "", "sensitive": true, "valueRedacted": true }] } },
-                "easDeviceHosts": [{ "kind": "eas", "id": "h", "label": "H", "accessToken": SECRET_REDACTED }],
                 "cloudSpeechCredentials": { "xai": SECRET_REDACTED },
             })
             .to_string(),
@@ -1840,7 +1817,6 @@ mod tests {
         for (name, value) in [
             ("text-generator-dA-YXBpS2V5", "key"),
             ("provider-env-b2M-S0VZ", "s3cret"),
-            ("device-host-aA-YWNjZXNzVG9rZW4", "eas"),
         ] {
             conn_support::secret_store::write(&dir.join("secrets"), name, value.as_bytes())
                 .unwrap();
@@ -1852,11 +1828,150 @@ mod tests {
             raw["providerInstances"]["oc"]["environment"][0]["value"],
             "s3cret"
         );
-        assert_eq!(raw["easDeviceHosts"][0]["accessToken"], "eas");
         // A marker whose file is gone reads as no secret, and the client sees none.
         assert_eq!(raw["cloudSpeechCredentials"]["xai"], "");
         assert_eq!(store.for_client()["cloudSpeechCredentials"]["xai"], "");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every retired device setting, as an earlier version saved them: SSH hosts, cloud hosts with
+    /// an inline secret, a stored one and a reference, and both projects' overrides.
+    fn old_device_settings() -> Value {
+        json!({
+            "enableDeviceSupport": true,
+            "enableAgentDeviceAccess": true,
+            "deviceOnboardingCompleted": true,
+            "deviceHosts": [{ "id": "mac", "label": "Mac", "target": "old-ssh-target", "identityFile": "/old/ssh-key" }],
+            "easDeviceHosts": [
+                { "kind": "eas", "id": "h", "label": "H", "accessToken": SECRET_REDACTED },
+                { "kind": "eas", "id": "inline", "label": "I", "accessToken": "synthetic-inline-eas" },
+            ],
+            "simlockDeviceHosts": [
+                { "kind": "simlock", "id": "h", "label": "H", "gatewayUrl": "https://lock.test", "agentToken": SECRET_REDACTED },
+                { "kind": "simlock", "id": "ref", "label": "R", "gatewayUrl": "https://lock.test",
+                    "agentToken": { "provider": "op", "reference": "op://old/lock/token" } },
+            ],
+            "simlockDeviceHostsEnabled": true,
+            "projectSettingsOverrides": {
+                "only-devices": { "enableAgentDeviceAccess": false },
+                "mixed": { "enableAgentDeviceAccess": true, "enableAgentBrowserAccess": false, "futureKey": 7 },
+                "empty": {},
+            },
+        })
+    }
+
+    /// What may never leave the store, the file or the client view again.
+    fn assert_no_old_device_state(what: &str, text: &str) {
+        for gone in [
+            "Device",
+            "deviceHosts",
+            "deviceOnboarding",
+            "simlock",
+            "old-ssh",
+            "synthetic-inline-eas",
+            "synthetic-stored",
+            "op://old",
+        ] {
+            assert!(!text.contains(gone), "{what} holds {gone}");
+        }
+    }
+
+    #[test]
+    fn old_state_drops_retired_device_settings_and_keeps_everything_else() {
+        const EAS: &str = "device-host-aA-YWNjZXNzVG9rZW4";
+        const SIMLOCK: &str = "simlock-device-host-aA-YWdlbnRUb2tlbg";
+        // Of a host the file does not name, so nothing proves whose it is.
+        const UNKNOWN: &str = "device-host-b3RoZXI-YWNjZXNzVG9rZW4";
+        const PEER: &str = "peer-link-synthetic";
+        let dir = temp_state();
+        let mut old = old_device_settings();
+        for (key, value) in object(inline_settings()) {
+            old[key] = value;
+        }
+        old["futureSetting"] = json!({ "kept": true });
+        fs::write(dir.join("settings.json"), old.to_string()).unwrap();
+        for (name, value) in [
+            (EAS, "synthetic-stored-eas"),
+            (SIMLOCK, "synthetic-stored-lock"),
+            (UNKNOWN, "unrelated"),
+            (PEER, "unrelated"),
+        ] {
+            conn_support::secret_store::write(&dir.join("secrets"), name, value.as_bytes())
+                .unwrap();
+        }
+
+        let store = SettingsStore::open(dir.join("settings.json"));
+        let check = |store: &SettingsStore| {
+            let file = on_disk(&dir);
+            assert_no_old_device_state("the file", &file.to_string());
+            assert_no_old_device_state("the client view", &store.for_client().to_string());
+            assert_no_old_device_state("the server's view", &json!(store.raw()).to_string());
+            assert_eq!(stored(&dir, EAS), None);
+            assert_eq!(stored(&dir, SIMLOCK), None);
+            for entry in fs::read_dir(dir.join("secrets")).unwrap() {
+                let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+                assert!(!text.starts_with("synthetic-"), "a retired secret stays");
+            }
+            assert_eq!(stored(&dir, UNKNOWN).as_deref(), Some("unrelated"));
+            assert_eq!(stored(&dir, PEER).as_deref(), Some("unrelated"));
+            assert_eq!(file["futureSetting"], json!({ "kept": true }));
+            assert_eq!(
+                file["projectSettingsOverrides"],
+                json!({ "mixed": { "enableAgentBrowserAccess": false, "futureKey": 7 }, "empty": {} })
+            );
+            let raw = json!(store.raw());
+            assert_eq!(raw["textGenerators"]["t"]["apiKey"], "key");
+            assert_eq!(
+                raw["sourceControlHosts"]["github"]["tokens"]["github.com"],
+                "ghp"
+            );
+        };
+        check(&store);
+
+        // An older client sends its settings back: its device settings are not kept.
+        let patch = json!({
+            "enableDeviceSupport": true,
+            "enableAgentDeviceAccess": true,
+            "deviceHosts": old["deviceHosts"],
+            "easDeviceHosts": old["easDeviceHosts"],
+            "simlockDeviceHosts": old["simlockDeviceHosts"],
+            "projectSettingsOverrides": { "only-devices": { "enableAgentDeviceAccess": true } },
+            "enableAgentBrowserAccess": true,
+        });
+        let answer = store.update(patch, None).unwrap();
+        assert_no_old_device_state("the answer", &answer.to_string());
+        assert_eq!(answer["enableAgentBrowserAccess"], true);
+        check(&store);
+        // Nor does the next start find anything to change.
+        let bytes = fs::read(dir.join("settings.json")).unwrap();
+        check(&SettingsStore::open(dir.join("settings.json")));
+        assert_eq!(fs::read(dir.join("settings.json")).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A retired setting no decoder would take does not cost the user the rest of the file.
+    #[test]
+    fn old_state_loads_whatever_a_retired_device_setting_holds() {
+        for broken in [
+            json!(null),
+            json!("x"),
+            json!([{ "id": 5 }, null]),
+            json!({}),
+        ] {
+            let dir = temp_state();
+            let mut old = json!({ "guestSharingEnabled": true });
+            for key in object(old_device_settings()).keys() {
+                if key != "projectSettingsOverrides" {
+                    old[key] = broken.clone();
+                }
+            }
+            fs::write(dir.join("settings.json"), old.to_string()).unwrap();
+            let store = SettingsStore::open(dir.join("settings.json"));
+            assert!(!store.needs_reload());
+            assert_eq!(json!(store.raw()), json!({ "guestSharingEnabled": true }));
+            assert_eq!(on_disk(&dir), json!({ "guestSharingEnabled": true }));
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// Source control host tokens the upstream server moved to its store reach the host code as

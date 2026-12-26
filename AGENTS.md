@@ -54,6 +54,7 @@ Change the source, regenerate, commit both.
 | `conn/apps/ios/ConnCore/Generated/` | `conn/crates/conn-ffi/` | `conn/apps/ios/scripts/ios-bindings.sh` |
 
 `contracts/hub-inventory/*.json` is hand-kept: update it when a route or a caller changes.
+Every HTTP route has a Rust test that calls its method and path, or a reasoned entry in the shrinking `untested_routes` allowlist there.
 
 ## Consumers the compiler will not show you
 

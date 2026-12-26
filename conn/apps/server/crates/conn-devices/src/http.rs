@@ -1,6 +1,5 @@
-//! HTTP/1 to the device hub and the agent-device daemon, which listen on loopback (an SSH
-//! forward for a remote host), and to the host's Orbit-services door on the Instance's private
-//! bridge. This client speaks plain HTTP and uses no proxy.
+//! HTTP/1 to the host's Orbit-services door on the Instance's private bridge, and from the device
+//! command to Conn Server on this machine. This client speaks plain HTTP and uses no proxy.
 
 use std::time::Duration;
 
@@ -11,7 +10,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 
-/// A JSON answer from the hub or the daemon is small; more is unknown framing.
+/// A JSON answer is small; more is unknown framing.
 pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 /// A screenshot PNG.
 pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -28,14 +27,9 @@ fn authority(url: &str) -> Result<String, String> {
     Ok(authority.to_owned())
 }
 
-/// Sends one request on a new connection. The connection runs in its own task until the
-/// response body is read or dropped, so a caller can stream the body.
-pub async fn send<B>(mut request: Request<B>) -> Result<Response<Incoming>, String>
-where
-    B: hyper::body::Body + Send + 'static,
-    B::Data: Send,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
+/// Sends one request on a new connection, which runs in its own task until the response body is
+/// read or dropped.
+async fn send(mut request: Request<Full<Bytes>>) -> Result<Response<Incoming>, String> {
     let address = authority(&request.uri().to_string())?;
     // A server is asked in origin form; the door refuses the absolute form, which is a proxy's.
     let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
@@ -48,7 +42,7 @@ where
         .await
         .map_err(|e| e.to_string())?;
     tokio::spawn(async move {
-        let _ = connection.with_upgrades().await;
+        let _ = connection.await;
     });
     sender
         .send_request(request)
@@ -102,27 +96,6 @@ pub async fn fetch(
     tokio::time::timeout(timeout, work)
         .await
         .unwrap_or_else(|_| Err(format!("{method} {url} timed out")))
-}
-
-/// `GET` that counts only a 2xx answer, within one second, as `waitForHttpReady` probes.
-pub async fn ok(url: &str, timeout: Duration) -> bool {
-    fetch("GET", url, &[], None, timeout, MAX_JSON_BYTES)
-        .await
-        .is_ok_and(|a| (200..300).contains(&a.status))
-}
-
-/// Polls `url` every 100 ms until it answers 2xx or `timeout` passes.
-pub async fn wait_ready(url: &str, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if ok(url, Duration::from_secs(1)).await {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 #[cfg(test)]

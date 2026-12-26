@@ -22,8 +22,9 @@ use conn_server::{
     auth::{AuthStore, ClientInfo},
     environment::Environment,
     methods::Deps,
-    quic::QuicListener,
+    quic::{QuicBinding, QuicListener, QuicSettings},
     router,
+    session::{CLOSE_SERVICE_RESTART, CLOSE_SERVICE_RESTART_REASON, Shutdown},
     table::MethodTable,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -188,7 +189,7 @@ struct QuicTestServer {
 impl Drop for QuicTestServer {
     fn drop(&mut self) {
         if let Some(q) = self.quic_listener.take() {
-            q.stop();
+            tokio::spawn(q.stop());
         }
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
@@ -429,7 +430,7 @@ async fn quic_refuses_an_ordinary_pairing_session() {
     .await;
     ok.conn.close(0u32.into(), b"done");
 
-    listener.stop();
+    listener.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -452,7 +453,7 @@ async fn quic_cert_pinning_rejects_mismatched_fingerprint_and_persists_across_re
     .expect("start listener 1");
     let sha1 = q1.endpoint_info().cert_sha256;
     assert_eq!(sha1.len(), 64, "certSha256 must be 64 lowercase hex chars");
-    q1.stop();
+    q1.stop().await;
 
     // Restart listener #2 on same state_dir -> must reuse exact same rcgen cert & fingerprint.
     let q2 = QuicListener::start(
@@ -517,7 +518,7 @@ async fn quic_cert_pinning_rejects_mismatched_fingerprint_and_persists_across_re
         connect_three_streams(q2.local_addr(), build_client_tls(&sha2), &bearer).await;
     valid_client.conn.close(0u32.into(), b"done");
 
-    q2.stop();
+    q2.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2265,4 +2266,134 @@ async fn quic_rejects_oversized_bulk_frame_and_closes_revoked_sessions() {
             "expected CLOSE_POLICY (1008), got {close_err:?}"
         );
     }
+}
+
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// A listener with `settings` over an HTTP address of 192.0.2.1 (TEST-NET-1), which no machine
+/// here can bind: only `settings.host` can make it start.
+fn listen(
+    dir: &std::path::Path,
+    settings: QuicSettings,
+    auth: &Arc<AuthStore>,
+    shutdown: Option<Shutdown>,
+) -> std::io::Result<QuicListener> {
+    let http_addr = SocketAddr::from(([192, 0, 2, 1], 0));
+    let binding = QuicBinding::bind(dir, http_addr, settings)?;
+    Ok(QuicListener::start_with_turn_hub(
+        binding,
+        Arc::new(MethodTable::new()),
+        auth.clone(),
+        None,
+        None,
+        "env-listen".to_owned(),
+        shutdown,
+    ))
+}
+
+/// A wanted port that is in use is an error, never another port. Port 0 still takes a free one,
+/// on the QUIC host and not the HTTP one.
+#[tokio::test]
+async fn quic_binds_the_wanted_address_or_fails() {
+    let dir = temp_state_dir("bind");
+    let taken = UdpSocket::bind((LOOPBACK, 0)).expect("occupied port");
+    let error = QuicListener::start(
+        &dir,
+        taken.local_addr().expect("address"),
+        Arc::new(MethodTable::new()),
+        AuthStore::in_memory(),
+        None,
+        "env-bind".to_owned(),
+    )
+    .expect_err("the port is in use");
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+
+    let auth = AuthStore::in_memory();
+    listen(&dir, QuicSettings::default(), &auth, None).expect_err("HTTP address cannot be bound");
+    let settings = QuicSettings {
+        host: Some(LOOPBACK),
+        ..Default::default()
+    };
+    let listener = listen(&dir, settings, &auth, None).expect("QUIC host");
+    assert_eq!(listener.local_addr().ip(), LOOPBACK);
+    assert_ne!(listener.local_addr().port(), 0);
+    assert_eq!(listener.endpoint_info().port, listener.local_addr().port());
+    listener.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn quic_refuses_handshakes_from_any_other_peer() {
+    let dir = temp_state_dir("peer");
+    let auth = AuthStore::in_memory();
+    let bearer = cli_session(&auth).token;
+    for (allowed, enters) in [("192.0.2.9", false), ("127.0.0.1", true)] {
+        let settings = QuicSettings {
+            host: Some(LOOPBACK),
+            allow_peer: Some(allowed.parse().expect("ip")),
+            ..Default::default()
+        };
+        let listener = listen(&dir, settings, &auth, None).expect("listener");
+        let tls = build_client_tls(&listener.endpoint_info().cert_sha256);
+        if enters {
+            connect_three_streams(listener.local_addr(), tls, &bearer).await;
+        } else {
+            let error = build_client_endpoint(tls)
+                .connect(listener.local_addr(), "localhost")
+                .expect("connect")
+                .await
+                .expect_err("another peer is refused");
+            assert!(
+                matches!(
+                    error,
+                    quinn::ConnectionError::ConnectionClosed(ref close)
+                        if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
+                ),
+                "{error:?}"
+            );
+            assert_eq!(listener.last_peer_addr(), None);
+        }
+        listener.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A restart reaches a connected client as `1012 service restart`: from its session when the
+/// server's shutdown triggers, and from the listener's stop for a connection still open then.
+#[tokio::test]
+async fn quic_restart_closes_connections_with_service_restart() {
+    let dir = temp_state_dir("restart");
+    let auth = AuthStore::in_memory();
+    let bearer = cli_session(&auth).token;
+    let settings = QuicSettings {
+        host: Some(LOOPBACK),
+        ..Default::default()
+    };
+    let assert_restart = async |conn: &quinn::Connection, from: &str| {
+        let close = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("a prompt close");
+        let quinn::ConnectionError::ApplicationClosed(close) = close else {
+            panic!("{from}: {close:?}");
+        };
+        assert_eq!(close.error_code, u32::from(CLOSE_SERVICE_RESTART).into());
+        assert_eq!(close.reason, CLOSE_SERVICE_RESTART_REASON.as_bytes());
+    };
+
+    let shutdown = Shutdown::new();
+    let listener = listen(&dir, settings, &auth, Some(shutdown.clone())).expect("listener");
+    let tls = build_client_tls(&listener.endpoint_info().cert_sha256);
+    let client = connect_three_streams(listener.local_addr(), tls.clone(), &bearer).await;
+    shutdown.trigger();
+    assert_restart(&client.conn, "session").await;
+    tokio::time::timeout(Duration::from_secs(5), shutdown.wait_drained())
+        .await
+        .expect("the session ends");
+    listener.stop().await;
+
+    let listener = listen(&dir, settings, &auth, None).expect("listener");
+    let client = connect_three_streams(listener.local_addr(), tls, &bearer).await;
+    listener.stop().await;
+    assert_restart(&client.conn, "listener").await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

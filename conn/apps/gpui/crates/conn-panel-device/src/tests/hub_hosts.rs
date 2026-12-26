@@ -250,7 +250,7 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
             .await
             .unwrap();
             drop(ws);
-            // Skips the wait before the next attempt, also when that has not begun yet.
+            // Skips the back-off of 1 s and then 2 s, so the limit covers only the exchanges.
             handle.reconnect_now();
         }
         let mut last = None;

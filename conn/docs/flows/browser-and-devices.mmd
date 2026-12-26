@@ -35,7 +35,8 @@ sequenceDiagram
     Agent->>Server: Discover & open device<br/>device_list -> device_open(hostId, deviceId)
     %%> Which Macs:
     %%> - `hostId` is `node:<name>`; only Macs whose "Allow agents to use devices" setting is on are listed
-    %%> - the caller is a main thread with a live run; old device settings neither grant nor withhold access
+    %%> - the caller is a main thread with a live run; Conn Server has no device setting
+    %%> - Conn Server installs nothing, opens no SSH connection and proxies no device stream
     Server->>DeviceHost: List Macs, read devices, open a session<br/>/api/v1/devices/nodes
     %%> Permission:
     %%> - the host asks the Hub for a fresh `agent` token before every operation, so nothing here caches one

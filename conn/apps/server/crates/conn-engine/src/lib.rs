@@ -1029,6 +1029,16 @@ pub trait Engine: Send + Sync {
         unsupported("the thread snapshot")
     }
 
+    /// `GET /api/orchestration/threads/:threadId?bounded=1`: the snapshot item
+    /// [`Engine::subscribe_thread`] opens with for `acceptBoundedSnapshot`, or `None` for an
+    /// unknown thread (404).
+    fn bounded_thread_snapshot(
+        &self,
+        _thread_id: ThreadId,
+    ) -> BoxFuture<'_, Result<Option<Value>, EngineError<GetThreadProjectionError>>> {
+        unsupported("the bounded thread snapshot")
+    }
+
     /// `GET /api/orchestration/threads/:threadId/transcript`: the encoded
     /// `OrchestrationV2ThreadTranscript`, or why there is none. `limit` caps the file the
     /// client builds from it; the read stops at the first row past it.

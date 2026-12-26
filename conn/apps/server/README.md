@@ -153,7 +153,7 @@ Conn owns these files. Change them by hand and test the behavior.
   preview spec and script (`crates/conn-preview/src/{spec.json,injected.js}`); the MCP App
   bootstrap and constants.
 - The upstream tables: scopes, settings, limits, text generation, close commands, `conn-vcs`,
-  devices, keybindings and GitHub GraphQL operations.
+  keybindings and GitHub GraphQL operations.
 - The Codex and ACP instruction texts.
 - The case files the Rust tests read (pull requests, credentials, themes, handoffs, composer
   context, dates, limits).
@@ -214,7 +214,7 @@ Instances belongs to #155. The contract, failure handling and consumer rules are
 | `conn-server`           | Binary: HTTP, `/ws` session, pairing, method table, handlers          |
 | `conn-support`          | Helpers several crates share: time, hex, base64, SHA-256 and HMAC, atomic writes, v4 ids, the upstream secret store, URL text |
 | `conn-features`         | Scheduled tasks (webhook tasks too) and the Conn-only areas beside the engine; see its README |
-| `conn-devices`          | The device tools on the Macs Orbit permits, and the Device panel's hosts: `device.*`, the hub proxy rules |
+| `conn-devices`          | The device tools of `/mcp` and the command `device_open` returns, on the Macs Orbit permits |
 
 Dependencies point one way: `conn-server` → `conn-engine` → `conn-provider` → `conn-contract`;
 `conn-provider-claude` → `conn-provider`; `conn-server` → `conn-ws`. `conn-ws` and
@@ -463,9 +463,10 @@ client send `omit*` shell flags and call methods we would then need.
 is a plain 404, never `EnvironmentResourceNotFoundError`, which would make the client mark the
 thread deleted. `/transcript` is served as upstream serves it: the whole visible turn items, the
 same header and bearer, `thread_transcript_too_large` past `PROVIDER_SEND_TURN_MAX_FILE_BYTES`,
-and upstream's structured `thread_not_found`. `/history` is served for a bounded snapshot's cursor
-(upstream's `invalid_history_cursor` and `thread_not_found`; no work folding). `/bounded` is not
-routed; the client falls back to the socket.
+and upstream's structured `thread_not_found`. `/threads/:id?bounded=1` answers the snapshot item
+`subscribeThread` opens with for `acceptBoundedSnapshot`. `/history` is served for a bounded
+snapshot's cursor (upstream's `invalid_history_cursor` and `thread_not_found`; no work folding).
+`/bounded` is not routed; the client falls back to the socket.
 
 ### Opt-in flags
 

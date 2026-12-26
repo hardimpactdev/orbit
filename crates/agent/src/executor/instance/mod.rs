@@ -323,8 +323,9 @@ pub(super) fn reconcile_project_after_runtime(
                 let unit_migrated = conn::migrate_running_exec_start(s, project, name)?;
                 // A model environment reload must not bypass the idle check
                 // for a unit still running with the old process environment.
-                let adopt_path = unit_migrated || conn::requires_path_adoption(s, project, name)?;
-                let model_restarted = if adopt_path {
+                let adopt_environment =
+                    unit_migrated || conn::requires_environment_adoption(s, project, name)?;
+                let model_restarted = if adopt_environment {
                     rebind::sync_model_env(ctx, project, name)?;
                     false
                 } else {
@@ -350,7 +351,7 @@ pub(super) fn reconcile_project_after_runtime(
                 any_conn_server_restarted |= conn_server_restarted;
                 let force = change == RuntimeChange::AppDev { cli_changed: true }
                     || unit_migrated
-                    || (adopt_path && conn_server_restarted)
+                    || (adopt_environment && conn_server_restarted)
                     || pending.contains_key("discovery")
                     || pending.contains_key(name);
                 if !matches!(outcome, conn::ConnServerReconcileOutcome::NotRunning)

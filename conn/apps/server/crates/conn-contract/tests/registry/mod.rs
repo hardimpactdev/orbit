@@ -887,64 +887,6 @@ pub(crate) fn round_trip(
         "rpc::credentials::list_for_site::Success" => {
             go::<conn_contract::rpc::credentials::list_for_site::Success>(value)
         }
-        "rpc::device::action::Error" => go::<conn_contract::rpc::device::action::Error>(value),
-        "rpc::device::action::Payload" => go::<conn_contract::rpc::device::action::Payload>(value),
-        "rpc::device::action::Success" => go::<conn_contract::rpc::device::action::Success>(value),
-        "rpc::device::close::Error" => go::<conn_contract::rpc::device::close::Error>(value),
-        "rpc::device::close::Payload" => go::<conn_contract::rpc::device::close::Payload>(value),
-        "rpc::device::close::Success" => go::<conn_contract::rpc::device::close::Success>(value),
-        "rpc::device::configure::Error" => {
-            go::<conn_contract::rpc::device::configure::Error>(value)
-        }
-        "rpc::device::configure::Payload" => {
-            go::<conn_contract::rpc::device::configure::Payload>(value)
-        }
-        "rpc::device::configure::Success" => {
-            go::<conn_contract::rpc::device::configure::Success>(value)
-        }
-        "rpc::device::detail::Error" => go::<conn_contract::rpc::device::detail::Error>(value),
-        "rpc::device::detail::Payload" => go::<conn_contract::rpc::device::detail::Payload>(value),
-        "rpc::device::detail::Success" => go::<conn_contract::rpc::device::detail::Success>(value),
-        "rpc::device::eas_account::Error" => {
-            go::<conn_contract::rpc::device::eas_account::Error>(value)
-        }
-        "rpc::device::eas_account::Payload" => {
-            go::<conn_contract::rpc::device::eas_account::Payload>(value)
-        }
-        "rpc::device::eas_account::Success" => {
-            go::<conn_contract::rpc::device::eas_account::Success>(value)
-        }
-        "rpc::device::list::Error" => go::<conn_contract::rpc::device::list::Error>(value),
-        "rpc::device::list::Payload" => go::<conn_contract::rpc::device::list::Payload>(value),
-        "rpc::device::list::Success" => go::<conn_contract::rpc::device::list::Success>(value),
-        "rpc::device::open::Error" => go::<conn_contract::rpc::device::open::Error>(value),
-        "rpc::device::open::Payload" => go::<conn_contract::rpc::device::open::Payload>(value),
-        "rpc::device::open::Success" => go::<conn_contract::rpc::device::open::Success>(value),
-        "rpc::device::shutdown::Error" => go::<conn_contract::rpc::device::shutdown::Error>(value),
-        "rpc::device::shutdown::Payload" => {
-            go::<conn_contract::rpc::device::shutdown::Payload>(value)
-        }
-        "rpc::device::shutdown::Success" => {
-            go::<conn_contract::rpc::device::shutdown::Success>(value)
-        }
-        "rpc::device::simlock_identity::Error" => {
-            go::<conn_contract::rpc::device::simlock_identity::Error>(value)
-        }
-        "rpc::device::simlock_identity::Payload" => {
-            go::<conn_contract::rpc::device::simlock_identity::Payload>(value)
-        }
-        "rpc::device::simlock_identity::Success" => {
-            go::<conn_contract::rpc::device::simlock_identity::Success>(value)
-        }
-        "rpc::device::test_host::Error" => {
-            go::<conn_contract::rpc::device::test_host::Error>(value)
-        }
-        "rpc::device::test_host::Payload" => {
-            go::<conn_contract::rpc::device::test_host::Payload>(value)
-        }
-        "rpc::device::test_host::Success" => {
-            go::<conn_contract::rpc::device::test_host::Success>(value)
-        }
         "rpc::filesystem::browse::Error" => {
             go::<conn_contract::rpc::filesystem::browse::Error>(value)
         }
@@ -2632,15 +2574,6 @@ pub(crate) fn round_trip(
         }
         "rpc::subscribe_auth_access::field::Payload" => {
             go::<conn_contract::rpc::subscribe_auth_access::field::Payload>(value)
-        }
-        "rpc::subscribe_device_state::field::Error" => {
-            go::<conn_contract::rpc::subscribe_device_state::field::Error>(value)
-        }
-        "rpc::subscribe_device_state::field::Item" => {
-            go::<conn_contract::rpc::subscribe_device_state::field::Item>(value)
-        }
-        "rpc::subscribe_device_state::field::Payload" => {
-            go::<conn_contract::rpc::subscribe_device_state::field::Payload>(value)
         }
         "rpc::subscribe_discovered_local_servers::field::Error" => {
             go::<conn_contract::rpc::subscribe_discovered_local_servers::field::Error>(value)

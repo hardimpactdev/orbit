@@ -7,8 +7,7 @@
 //!
 //! A session belongs to one thread, Mac and device. Its command also belongs to the provider
 //! session that opened it, and names nothing but a random ID, which grants nothing by itself: the
-//! Mac, the device and the host's session ID stay here. These sessions are not in the Device panel's published state,
-//! whose hosts installed clients could not decode.
+//! Mac, the device and the host's session ID stay here.
 
 use std::{
     path::PathBuf,
@@ -22,8 +21,9 @@ use serde_json::Value;
 
 use crate::{
     errors::DeviceError,
-    http, hub,
+    http,
     model::{Availability, Device, HostStatus, Session},
+    png,
 };
 
 /// What an agent's `hostId` starts with, before the Mac's Orbit name.
@@ -518,8 +518,6 @@ impl Macs {
             thread_id: ticket.owner.thread_id.clone(),
             host_id: device.host_id.clone(),
             device_id: device.id.clone(),
-            platform: device.platform.clone(),
-            opened_at: conn_support::time::now_iso(),
         };
         if !crate::lock(&self.table).choose(ticket.id, &session) {
             return Err(DeviceError::tool(CLOSED_MEANWHILE));
@@ -710,16 +708,15 @@ impl Macs {
             session_id: open.id.clone(),
         };
         let answered = self.on_session(open, &request).await;
-        let png = match answered.map_err(|failure| failure.on(&open.mac))? {
+        let answer = match answered.map_err(|failure| failure.on(&open.mac))? {
             Reply::Screenshot { png } => conn_support::base64::decode(&png),
             _ => None,
         };
-        png.as_deref()
-            .and_then(hub::extract_png)
+        answer
+            .as_deref()
+            .and_then(png::extract_png)
             .map(<[u8]>::to_vec)
-            .ok_or_else(|| {
-                DeviceError::operation("screenshot", "hub_rejected", "The Mac sent no whole PNG.")
-            })
+            .ok_or(DeviceError::NoPicture)
     }
 
     async fn on_session(&self, open: &MacSession, request: &Request) -> Result<Reply, Failure> {
