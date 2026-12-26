@@ -14,6 +14,7 @@ Phase 7 retirements and historical data dispositions: [ADR 0281](../../docs/deci
 | Registered method, path, name, MCP tool, extension switch, peer, audit, access scope, admission, idempotency | The real router's catalogue, written by `orbit-hub`'s test `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency` to `$ORBIT_ROUTE_EXPORT` (`--catalogue`) |
 | Registering crate and line | The `crates/*/src` route call that names the operation (inline test modules excluded) |
 | Contract owner and consumers | `contracts/hub-shared-operations` and `contracts/hub-operations` (defined in Rust), `conn-hub-api/operations.txt`, the TypeScript bridge's `ELIGIBLE` |
+| Rust route tests | `route_tests.py` here, a scan of the test code of the registering crates and `crates/hub/tests` |
 | Callers (Conn and Orbit's own clients) | `callers.py` and `callers.json` here, owned by the callers' inventory (`validate(root, document)`, and `inventory(root, document)` for the classified non-calls) |
 | Release 2214's 46 ids | `conn/apps/server/crates/conn-hub-api/tests/release-2214.txt`, a frozen fixture, never counted as coverage |
 
@@ -29,6 +30,8 @@ sources above:
   operations where they differ. The wire is unchanged: a route matches by shape. A difference not
   listed for that operation fails, and so does a listed one that no longer differs.
 - `fixtures`: which shared contract fixture answers which operation.
+- `untested_routes`: the operations whose route no Rust test calls yet, each with the reason (see
+  [Route tests](#route-tests)).
 - `retirement`: who retires each historical GAP (an `unsupported` id Conn code still calls), and
   the calling file. Every GAP needs one, and only GAPs have one.
 
@@ -89,6 +92,30 @@ Exit codes: `0` no problem; `1` problems, one `FAIL <problem>` line each; `2` an
 be read (`ERROR ...` on stderr): a malformed catalogue, a route without its 13 keys, or `callers.py`
 that cannot load or raises.
 
+<a id="route-tests"></a>**Route tests.** `check` fails unless a Rust test calls each operation's HTTP route, with the
+operation's own method and path. A request counts only when a `#[test]` function (or `#[laravel::test]`,
+`#[tokio::test]`) makes it, itself or through helpers. Calling it as an MCP tool does not count. When you add a route, add a test
+that requests it, for example `call(&s, Method::GET, "/api/v1/nodes/beast", None)`. Nothing maps operations to
+tests by hand: `route_tests.py` reads the test code (`*_tests.rs`, `tests.rs`, `tests/` folders and
+`#[cfg(test)]` modules) and recognizes
+
+- `call` and `call_raw`, `.request(method, path)`, `.get(path)` and the other verbs on an `Application`, whatever its
+  variable is called, and `Request::builder()`;
+- a helper function, method or closure in test code that makes one of those requests, itself or through one more
+  helper. A request that uses the helper's parameters counts only with the arguments of a call;
+- a method or path from a literal, `format!`, a `const` or `let`, a helper that returns the path, or a `for` loop
+  over an array.
+
+A helper is the one Rust would call: the scan follows modules, `use` and re-exports, and a method's receiver
+type, also into the shared fixtures of `crates/hub-test-support` and `orbit_hub_core::testing`. A module that
+several integration tests declare is read once for each, with that test's own constants and imports.
+Production code, comments and `route_inventory_tests.rs`, which calls every route in a loop, do not count.
+
+If a route cannot have a test yet, list its operationId with a reason under `untested_routes` in
+`inventory.json`. That list only shrinks: an entry whose route a Rust test calls fails `check`, and so does one
+without a reason or for an operation that is not documented. `report` names the test line it found in each
+operation's `evidence.route_test`.
+
 **Deleted-route proof.** Copy the exported catalogue, remove the route whose `id` is `conn-me`,
 and run `check --catalogue <copy>`. It exits `1` with exactly one line:
 `FAIL documented but not registered: GET /api/v1/conn/me (conn-me)`. With the callers joined it
@@ -119,6 +146,9 @@ thread title upload (`thread_push.rs`), which posted the environment `threads` r
   `admit_caller` computes for stand-in parameters.
 - The registering line comes from a source scan of route calls whose name is a literal or a
   constant in the same file. A route registered another way fails as `source registers no route`.
+- A route test is a request in the source, not a result: the scan does not know which status the test
+  expects, or whether it is ignored. A request built another way (three helpers deep, a path assembled at run
+  time, or a receiver whose type is not declared) is not seen; write the method and path at the call.
 - Callers are a static source scan (see `callers.md`, Limits). A call built entirely at
   runtime is not seen, and what a panel holding `api.send` or an operator's tool calls is
   unknown here.
