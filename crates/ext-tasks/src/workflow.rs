@@ -1064,7 +1064,7 @@ async fn queue_with(
         }
         None => store::agent_for(group.id, role).await?,
     };
-    let facts = context::gather(group, candidate.as_ref(), pins).await?;
+    let facts = Box::pin(context::gather(group, candidate.as_ref(), pins)).await?;
     let prompt = prompt(group, instruction, &facts);
     let request_id = Uuid::now_v7();
     let step = Step::Agent(ActiveAgent {
@@ -1325,6 +1325,14 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
             let rejected = workflow.review.rejected.clone();
             let round = workflow.in_round();
             let conflict_scope = workflow.conflict_scope();
+            let prior_approved = match &workflow.step {
+                Step::Agent(ActiveAgent {
+                    candidate: Some(_),
+                    turn: Turn::Accepted { .. },
+                    ..
+                }) => Box::pin(prior_approved(task, &workflow)).await?,
+                _ => None,
+            };
             if let Step::Agent(active) = &mut workflow.step
                 && let Turn::Accepted { terminal, .. } = active.turn
                 && ((terminal && retry.is_some())
@@ -1349,13 +1357,14 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                     _ => "Retry the previous failed turn",
                 };
                 let instruction = if let Some(commit) = &active.candidate {
-                    let review = review_instruction(
+                    let review = Box::pin(review_instruction(
                         task,
                         commit,
                         workflow.merge_round.as_ref(),
                         conflict_scope,
+                        prior_approved.as_ref(),
                         workflow.feedback_source.as_deref(),
-                    )
+                    ))
                     .await?;
                     let instruction = format!("{previous}. {review}");
                     with_guidance(instruction, Role::Reviewer, &workflow.review.guidance)
@@ -1371,7 +1380,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                         with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?;
                     with_guidance(instruction, Role::Implementer, &workflow.review.guidance)
                 };
-                let facts = context::gather(
+                let facts = Box::pin(context::gather(
                     &group,
                     active.candidate.as_ref(),
                     Pins {
@@ -1379,9 +1388,10 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                         merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
                         conflict_scope,
                         rejected: rejected.as_ref(),
+                        prior_approved: prior_approved.as_ref(),
                         check: None,
                     },
-                )
+                ))
                 .await?;
                 active.nudged = false;
                 // A new work prompt: only receipts of dispatches from here on count.
@@ -2179,7 +2189,12 @@ fn dispatch_inner<'a>(
                                         (_, Some(merge)) => Some(merge.head.clone()),
                                         _ => None,
                                     },
-                                    repair: workflow.review.rejected.clone(),
+                                    repair: workflow
+                                        .review
+                                        .rejected
+                                        .as_ref()
+                                        .or_else(|| workflow.red_ci_base())
+                                        .cloned(),
                                     supersedes: agent
                                         .unrestricted_review()
                                         .map(str::to_owned)
@@ -3295,8 +3310,20 @@ impl Workflow {
             merge_base: self.merge_round.as_ref().map(|round| &round.base),
             conflict_scope: self.conflict_scope(),
             rejected: self.review.rejected.as_ref(),
+            prior_approved: None,
             check: None,
         }
+    }
+
+    /// The approved head whose red CI started this fixup round. A conflict round keeps its own scope.
+    fn red_ci_base(&self) -> Option<&Commit> {
+        let base = self
+            .feedback_base
+            .as_ref()
+            .filter(|_| self.merge_round.is_none())?;
+        (self.feedback_source.as_deref()
+            == Some(FeedbackSource::Checks(base.clone()).key().as_str()))
+        .then_some(base)
     }
 
     fn is_interactive_editing(&self) -> bool {
@@ -3660,10 +3687,22 @@ fn red_ci_candidate(workflow: &Workflow) -> Option<Commit> {
     if let Some(head) = &workflow.review.red_ci_approved {
         return Some(head.clone());
     }
-    let base = workflow.feedback_base.as_ref()?;
-    (workflow.feedback_source.as_deref()
-        == Some(FeedbackSource::Checks(base.clone()).key().as_str()))
-    .then(|| base.clone())
+    workflow.red_ci_base().cloned()
+}
+
+/// The approved head the candidate repairs after red hosted CI, read from the saved round and verdicts so a review
+/// rebuilt after publication keeps its scope. `None` on a first review, a correction, a conflict round, or once the
+/// reviewer rejected a commit of the round.
+async fn prior_approved(task: i64, workflow: &Workflow) -> HostResult<Option<Commit>> {
+    if workflow.merge_round.is_some() {
+        return Ok(None);
+    }
+    // [`join`] also saves an approved head as `rejected` when its CI fails, so its verdict decides.
+    let Some(head) = &workflow.review.rejected else {
+        return Ok(workflow.red_ci_base().cloned());
+    };
+    let verdict = store::review(task, head).await?;
+    Ok(matches!(verdict, Review::Approved { .. }).then(|| head.clone()))
 }
 
 async fn red_ci_idle_for_recovery(workflow: &Workflow, head: &Commit) -> HostResult<bool> {
@@ -5438,10 +5477,27 @@ async fn review_instruction(
     commit: &Commit,
     merge_round: Option<&MergeRound>,
     conflict_scope: context::ConflictScope,
+    prior_approved: Option<&Commit>,
     fixup: Option<&str>,
 ) -> HostResult<String> {
     let instruction = format!("Independently review checked commit {}.", commit.as_str());
     let mut instruction = with_fixup(task, instruction, fixup).await?;
+    if let Some(prior) = prior_approved {
+        let _ = write!(
+            instruction,
+            "\n\nThis commit fixes hosted CI on the already-approved head {}. Review only the repair ({}..{}) and its interactions with that head.",
+            prior.as_str(),
+            prior.as_str(),
+            commit.as_str(),
+        );
+        // A round the red CI did not start states its own request above, not the failure.
+        let source = FeedbackSource::Checks(prior.clone()).key();
+        if fixup != Some(source.as_str())
+            && let Some(brief) = feedback::request(task, &source).await?
+        {
+            let _ = write!(instruction, "\n\nThe CI failure it fixes:\n{brief}");
+        }
+    }
     if let Some(round) = merge_round {
         if conflict_scope == context::ConflictScope::PriorApproved {
             let _ = write!(
@@ -5486,11 +5542,13 @@ async fn checked_delivery(
 ) -> HostResult<()> {
     let group = tasks::find(task).await?;
     let conflict_scope = workflow.conflict_scope();
+    let prior_approved = prior_approved(task, &workflow).await?;
     let instruction = review_instruction(
         task,
         &commit,
         workflow.merge_round.as_ref(),
         conflict_scope,
+        prior_approved.as_ref(),
         workflow.feedback_source.as_deref(),
     )
     .await?;
@@ -5533,6 +5591,7 @@ async fn checked_delivery(
         merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
         conflict_scope,
         rejected: review.rejected.as_ref(),
+        prior_approved: prior_approved.as_ref(),
         check: Some(check),
     };
     let mut next = queue_with(
