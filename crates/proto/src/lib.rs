@@ -219,9 +219,15 @@ pub const NODE_CAPABILITIES: &[&str] = &[
 /// its [`state::NodeState::extra_capabilities`]; the Hub sends the order to no other.
 pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
 
+/// The agent reads the names orders give the Hub, Conn, Conn Server and the Agent themselves since the rename: the
+/// `conn_server` pin of `node.converge`, the macOS signing and install targets, and the `hub` guest of a nested fleet. It
+/// reads the former names too. The Hub sends those to an agent that does not announce this: it would ignore or refuse
+/// the present ones.
+pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
-pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY];
+pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY, PRESENT_NAMES_CAPABILITY];
 
 /// The role of the Hub's own node.
 pub const HUB_ROLE: &str = "hub";
@@ -1173,8 +1179,18 @@ pub mod stream {
         format!("node-{node}")
     }
 
-    /// The durable consumer the Gateway reads every receipt from.
-    pub const GATEWAY_RECEIPTS: &str = "gateway-receipts";
+    /// The durable consumer the Hub reads every receipt from.
+    pub const HUB_RECEIPTS: &str = "hub-receipts";
+
+    /// The name [`HUB_RECEIPTS`] had before. A work queue takes one of the two at a time, so the Hub hands the receipts
+    /// over from one to the other and never holds both.
+    pub const LEGACY_HUB_RECEIPTS: &str = "gateway-receipts";
+
+    /// The durable consumer the Hub reads Conn observations from.
+    pub const HUB_CONN: &str = "hub-conn";
+
+    /// The name [`HUB_CONN`] had before. It goes once [`HUB_CONN`] replayed what it had not acknowledged.
+    pub const LEGACY_HUB_CONN: &str = "gateway-conn";
 
     /// Orders one agent runs at once, each on its own task. A long order (a database import) holds one slot.
     pub const ORDER_SLOTS: usize = 8;

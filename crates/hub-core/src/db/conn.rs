@@ -556,7 +556,7 @@ pub struct NodeEnvironment {
     pub environment_id: String,
     pub label: String,
     pub url: String,
-    /// Admin bearer session minted by the host server (`label = "Orbit Gateway"`), encrypted at rest.
+    /// Admin bearer session minted by the host server (`label = "Orbit Hub"`), encrypted at rest.
     pub admin_session: String,
     pub admin_session_expires_at: Option<String>,
     pub is_primary_agent: bool,

@@ -1,7 +1,7 @@
 //! Conn Server environment registration and held bearer sessions.
 //!
 //! - `POST /conn/environments` (`conn:environment:register`): a host Node registers its own Conn Server
-//!   (`environment_id`, `label`, `url`, and an `"Orbit Gateway"` admin session).
+//!   (`environment_id`, `label`, `url`, and an `"Orbit Hub"` admin session).
 //! - `DELETE /conn/environments/{environment}` (`conn:environment:unregister`): unregisters a host Node's Conn Server,
 //!   revoking its held sessions and logging out the Gateway's admin session. When the server does not confirm a
 //!   revocation, the record and the unrevoked sessions stay (`502 conn.revoke_failed`) and a repeat finishes it.

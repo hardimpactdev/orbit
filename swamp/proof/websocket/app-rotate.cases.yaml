@@ -136,12 +136,12 @@ cases:
           cmd: >-
             python3 -c "import sqlite3; c = sqlite3.connect('/var/lib/orbit/hub.db', timeout=30);
             c.execute(\"INSERT OR IGNORE INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at)
-            SELECT 'gateway', 'proof-gateway-id', 'proof-gateway-key', secret, 1, created_at
+            SELECT 'gateway', 'proof-hub-id', 'proof-hub-key', secret, 1, created_at
             FROM websocket_apps WHERE name = 'proof-seed'\"); c.commit()"
     act:
       - api:
           method: POST
-          path: websocket-apps/gateway/rotate
+          path: websocket-apps/hub/rotate
           expect: {status: 409, code: websocket.app_reserved, request: none}
       - api:
           method: POST

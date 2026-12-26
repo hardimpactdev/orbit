@@ -138,11 +138,11 @@ class ReleaseBaseTests(unittest.TestCase):
     def _select(self, root, paths, *, base=None):
         artifacts = []
         if self.STATION_PATH in paths:
-            artifacts += [rs.STATION_LINUX, rs.CONN_SERVER_DARWIN]
+            artifacts += [rs.CONN_SERVER_LINUX, rs.CONN_SERVER_DARWIN]
         if self.TECHNICIAN_PATH in paths:
-            artifacts += [rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN]
+            artifacts += [rs.AGENT_LINUX, rs.AGENT_DARWIN]
         return {"artifacts": {a: ["reason"] for a in artifacts},
-                "current_releases": [a for a in artifacts if a in (rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN)],
+                "current_releases": [a for a in artifacts if a in (rs.AGENT_LINUX, rs.AGENT_DARWIN)],
                 "uncertainties": []}
 
     def _plan(self, root, base):
@@ -199,7 +199,7 @@ class SelectionTests(unittest.TestCase):
         cases = [
             (
                 "station only",
-                [rs.STATION_LINUX, rs.CONN_SERVER_DARWIN],
+                [rs.CONN_SERVER_LINUX, rs.CONN_SERVER_DARWIN],
                 [],
                 {
                     "apple_sign_conn_server": True,
@@ -213,8 +213,8 @@ class SelectionTests(unittest.TestCase):
             ),
             (
                 "technician with current_releases",
-                [rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN],
-                [rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN],
+                [rs.AGENT_LINUX, rs.AGENT_DARWIN],
+                [rs.AGENT_LINUX, rs.AGENT_DARWIN],
                 {
                     "apple_sign_conn_server": False,
                     "apple_sign_agent": True,
@@ -969,8 +969,8 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(set(json.loads(out["selected"])), expected)
                 rs_out = rs.select(ROOT, [path], base="HEAD")
                 self.assertEqual(rs_out["uncertainties"], [])
-                self.assertEqual(set(rs_out["artifacts"]), {rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN})
-                self.assertEqual(rs_out["current_releases"], [rs.TECHNICIAN_LINUX, rs.AGENT_DARWIN])
+                self.assertEqual(set(rs_out["artifacts"]), {rs.AGENT_LINUX, rs.AGENT_DARWIN})
+                self.assertEqual(rs_out["current_releases"], [rs.AGENT_LINUX, rs.AGENT_DARWIN])
 
 
 if __name__ == "__main__":

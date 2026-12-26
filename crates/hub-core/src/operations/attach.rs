@@ -1000,6 +1000,7 @@ mod tests {
         let app = App {
             id: 1,
             name: "shop".into(),
+            reserved: false,
             app_id: "id".into(),
             key: "key".into(),
             secret: crate::db::encrypt("sec".to_owned()).await.unwrap(),

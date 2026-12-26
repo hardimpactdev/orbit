@@ -43,8 +43,9 @@ const HOST_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a Conn Server answer may hold. Its descriptor, session and client list are small JSON documents.
 const HOST_BODY_LIMIT: usize = 1024 * 1024;
-/// The built-in labels of the admin session a Technician issues for the Hub: today's and the one it moves to.
-const REGISTRATION_LABELS: [&str; 2] = ["Orbit Gateway", "Orbit Hub"];
+/// The built-in labels of the admin session an Agent issues for the Hub: today's, and the one before the rename, which an
+/// Agent that has not updated yet still issues. A new registration ends the earlier sessions under either.
+const REGISTRATION_LABELS: [&str; 2] = ["Orbit Hub", "Orbit Gateway"];
 /// Names the label of a deployment that registers under its own, else `ORBIT_GATEWAY_LABEL` does.
 const HUB_LABEL_VAR: &str = "ORBIT_HUB_LABEL";
 /// The subject Conn Server gives a session its CLI issues without `--subject`, as a Technician issues the Hub's

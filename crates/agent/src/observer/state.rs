@@ -99,15 +99,15 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             (r.clone(), state)
         })
         .collect();
-    let (station, mut station_observation) =
+    let (conn_server, mut conn_server_observation) =
         observe_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref());
     let host = crate::executor::providers::Host::live(s);
-    station_observation.provider_cli_pending = host.needs_work();
-    station_observation.host = host.observe_station();
+    conn_server_observation.provider_cli_pending = host.needs_work();
+    conn_server_observation.host = host.observe_station();
     // A run can stop after writing the role mark but before reclaiming downloads.
     // Without a host Conn service only an app role can request that cleanup.
     let apps = ["app-dev", "app-prod"];
-    if !station_observation.provider_cli_pending
+    if !conn_server_observation.provider_cli_pending
         && apps.iter().any(|name| roles.contains_key(*name))
         && host.has_disposable_parts()
     {
@@ -151,8 +151,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             .then(|| roles::mailpit::Files::of(s).settled())
             .flatten()
             .map(|target| target.to_string()),
-        station,
-        station_observation: Some(station_observation),
+        conn_server,
+        conn_server_observation: Some(conn_server_observation),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
         wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface(), &s.prefix),
@@ -343,7 +343,7 @@ fn observed_station_at(
     observe_station_at(runtime_root, station).0
 }
 
-/// The host Station as [`NodeState::station`] and [`NodeState::station_observation`] report it: the verified
+/// The host Station as [`NodeState::conn_server`] and [`NodeState::conn_server_observation`] report it: the verified
 /// identity's digest only when it is the complete active install, and the install state with the release ID
 /// `current` actually names. The observation's `instances` are left for [`with_instance_stations`].
 fn observe_station_at(
@@ -393,7 +393,7 @@ pub(crate) fn with_instance_stations_using(
     stations: &orbit_agent::conn_guest::DeferredConnServerSet,
     running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
 ) -> NodeState {
-    if let Some(observation) = state.station_observation.as_mut() {
+    if let Some(observation) = state.conn_server_observation.as_mut() {
         observation.instances = stations.observations(running_since);
     }
     state
@@ -533,7 +533,7 @@ fn content(state: &NodeState) -> String {
         &state.apt_repositories,
         &state.role_settings,
         (&state.runtimes, &state.development_mail),
-        (&state.station, &state.station_observation),
+        (&state.conn_server, &state.conn_server_observation),
         &state.firewall,
         &state.wireguard_peer,
         // Handshake times, byte counters and sampling times advance on every read: only the facts count.
@@ -1147,7 +1147,7 @@ mod tests {
         // `observe` reads the host install only; the running Technician adds each Instance's outcome.
         assert!(
             state
-                .station_observation
+                .conn_server_observation
                 .as_ref()
                 .unwrap()
                 .instances
@@ -1155,7 +1155,7 @@ mod tests {
         );
         let before = content(&state);
         let state = with_instance_stations_using(state, &stations, containers);
-        let instances = &state.station_observation.as_ref().unwrap().instances;
+        let instances = &state.conn_server_observation.as_ref().unwrap().instances;
         let states: Vec<_> = instances.iter().map(|(id, o)| (*id, o.state)).collect();
         assert_eq!(
             states,

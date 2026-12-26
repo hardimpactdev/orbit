@@ -10,7 +10,7 @@ description: "Attach a WebSocket app to an Instance and write its Reverb keys in
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.websocket_add` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target returns `409` (`operation.idempotency_conflict`). An unchanged `200 OK` call stores no key. An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**: None.
-- **Requirements**: The app is not the reserved `gateway` app, the numeric Instance ID is `active`, its node is online, no other lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running, and a configured listener on an active websocket node (`409 websocket.runtime_unavailable` otherwise). Orbit prefers the Instance’s own node, then the first listener by name.
+- **Requirements**: The app is not the reserved `hub` app, the numeric Instance ID is `active`, its node is online, no other lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running, and a configured listener on an active websocket node (`409 websocket.runtime_unavailable` otherwise). Orbit prefers the Instance’s own node, then the first listener by name.
 - **Execution**:
   1. Builds the seven keys `BROADCAST_CONNECTION=reverb`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST=reverb.<suffix>` (using the Gateway's domain suffix, such as `reverb.orbit`), `REVERB_PORT=8443`, and `REVERB_SCHEME=https`.
   2. When the Instance already holds this app with the same stored values, answers HTTP `200 OK` with `changed: false` and `code: websocket.attachment_unchanged`. Nothing runs.
@@ -39,7 +39,7 @@ Public websocket routing is being built; this endpoint attaches private Reverb a
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
-| `409` | `websocket.app_reserved` | The reserved `gateway` WebSocket app cannot be attached to an Instance. |
+| `409` | `websocket.app_reserved` | The reserved `hub` WebSocket app cannot be attached to an Instance. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running. |
 | `409` | `process.target_inactive` | The development Instance is asleep. The change does not wake it: run [`instance:wake`](/api/instance/wake) first. |

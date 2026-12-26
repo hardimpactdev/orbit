@@ -75,17 +75,17 @@ pub(crate) fn parse_runtimes(
     }
 }
 
-/// Parses optional `params.station`: the dynamic Station pin delivered by the Gateway.
+/// Parses optional `params.conn_server`: the dynamic Conn Server pin the Hub sends. An earlier Hub names it `station`.
 pub(crate) fn parse_station(
     params: &Value,
 ) -> Result<Option<orbit_proto::station::StationPin>, String> {
-    match params.get("station") {
+    match params.get("conn_server").or_else(|| params.get("station")) {
         None | Some(Value::Null) => Ok(None),
         Some(val) => {
             let pin = orbit_proto::station::StationPin::deserialize(val)
-                .map_err(|e| format!("invalid station: {e}"))?;
+                .map_err(|e| format!("invalid conn_server: {e}"))?;
             pin.validate()
-                .map_err(|e| format!("invalid station: {e}"))?;
+                .map_err(|e| format!("invalid conn_server: {e}"))?;
             Ok(Some(pin))
         }
     }

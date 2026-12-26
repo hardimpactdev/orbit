@@ -77,8 +77,8 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             pki: None,
             runtimes: None,
             development_mail: None,
-            station: None,
-            station_observation: None,
+            conn_server: None,
+            conn_server_observation: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: Some(orbit_proto::firewall::FirewallState {

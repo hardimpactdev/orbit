@@ -48,7 +48,7 @@ struct Received {
 
 impl Received {
     fn new(state: NodeState, at: DateTime<Utc>, digest: [u8; 32], previous: Option<&Self>) -> Self {
-        let retained_host = match &state.station_observation {
+        let retained_host = match &state.conn_server_observation {
             Some(station) if station.host.is_none() => None,
             observation => observation
                 .as_ref()
@@ -204,6 +204,12 @@ impl NodeStates {
             .unwrap_or_default()
     }
 
+    /// Whether `node`'s agent said it reads the present names in orders ([`orbit_proto::PRESENT_NAMES_CAPABILITY`]).
+    pub fn reads_present_names(&self, node: &str) -> bool {
+        self.known_roles(node)
+            .supports(orbit_proto::PRESENT_NAMES_CAPABILITY)
+    }
+
     /// Returns all nodes whose latest state report advertised `capability`, sorted by node name.
     #[must_use]
     pub fn nodes_supporting(&self, capability: &str) -> Vec<String> {
@@ -301,7 +307,7 @@ impl NodeStates {
     pub fn reported_station_digests(&self) -> BTreeSet<String> {
         let mut digests = BTreeSet::new();
         self.for_each_known(|state| {
-            if let Some(digest) = state.station.as_ref() {
+            if let Some(digest) = state.conn_server.as_ref() {
                 digests.insert(digest.clone());
             }
         });
@@ -334,7 +340,7 @@ impl NodeStates {
             releases.extend(report.retained_host.iter().cloned());
             if let Some(host) = report
                 .state
-                .station_observation
+                .conn_server_observation
                 .as_ref()
                 .and_then(|s| s.host.as_ref())
             {
@@ -345,7 +351,7 @@ impl NodeStates {
             }
         }
         self.for_each_known(|state| {
-            let Some(observation) = state.station_observation.as_ref() else {
+            let Some(observation) = state.conn_server_observation.as_ref() else {
                 return;
             };
             releases.extend(observation.active.iter().cloned());
@@ -411,8 +417,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         pki: Option<&'a str>,
         runtimes: Option<&'a str>,
         development_mail: Option<&'a str>,
-        station: Option<&'a str>,
-        station_observation: Option<&'a orbit_proto::station::StationObservation>,
+        conn_server: Option<&'a str>,
+        conn_server_observation: Option<&'a orbit_proto::station::StationObservation>,
         #[serde(skip_serializing_if = "Option::is_none")]
         provider_clis: Option<&'a orbit_proto::provider_cli::Report>,
         bridge_address: Option<&'a str>,
@@ -456,8 +462,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         pki,
         runtimes,
         development_mail,
-        station,
-        station_observation,
+        conn_server,
+        conn_server_observation,
         provider_clis,
         bridge_address,
         firewall,
@@ -507,8 +513,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         pki: pki.as_deref(),
         runtimes: runtimes.as_deref(),
         development_mail: development_mail.as_deref(),
-        station: station.as_deref(),
-        station_observation: station_observation.as_ref(),
+        conn_server: conn_server.as_deref(),
+        conn_server_observation: conn_server_observation.as_ref(),
         provider_clis: provider_clis.as_ref(),
         bridge_address: bridge_address.as_deref(),
         firewall: *firewall,
@@ -1209,7 +1215,7 @@ pub async fn runtimes_digest(node: &db::Node) -> db::Result<Option<String>> {
 /// failed daemon-reload. This signal never authorizes a Station cutover.
 #[must_use]
 pub fn host_provider_pending(state: &NodeState) -> bool {
-    state.station_observation.as_ref().is_some_and(|s| {
+    state.conn_server_observation.as_ref().is_some_and(|s| {
         s.provider_cli_pending
             && s.host.as_ref().is_some_and(|host| {
                 host.active.is_some()
@@ -1221,7 +1227,7 @@ pub fn host_provider_pending(state: &NodeState) -> bool {
 fn actionable_host(state: &NodeState) -> Option<&orbit_proto::station::HostStationObservation> {
     use orbit_proto::station::HostStationOutcome as H;
     state
-        .station_observation
+        .conn_server_observation
         .as_ref()?
         .host
         .as_ref()
@@ -1245,7 +1251,7 @@ pub fn host_station_rollout(target: &str, observed: Option<&NodeState>) -> Optio
     use orbit_proto::station::HostStationOutcome as H;
     let state = observed?;
     let Some(host) = actionable_host(state) else {
-        let host = state.station_observation.as_ref()?.host.as_ref()?;
+        let host = state.conn_server_observation.as_ref()?.host.as_ref()?;
         return (host.outcome != H::Inactive).then_some(StationRollout::Unknown);
     };
     Some(match host.outcome {
@@ -1305,7 +1311,7 @@ impl StationRollout {
 /// ([`orbit_proto::station::StationIdentity::digest`]).
 ///
 /// [`NodeState::station`] stays the source of the verified identity; the optional
-/// [`NodeState::station_observation`] adds what the host actually runs and each running
+/// [`NodeState::conn_server_observation`] adds what the host actually runs and each running
 /// Instance's outcome. An older Technician omits it and is judged by the digest alone.
 #[must_use]
 pub fn station_rollout(target: &str, observed: Option<&NodeState>) -> StationRollout {
@@ -1314,11 +1320,11 @@ pub fn station_rollout(target: &str, observed: Option<&NodeState>) -> StationRol
     let Some(state) = observed else {
         return StationRollout::Unknown;
     };
-    let verified = state.station.as_deref() == Some(target);
-    let Some(observation) = state.station_observation.as_ref() else {
+    let verified = state.conn_server.as_deref() == Some(target);
+    let Some(observation) = state.conn_server_observation.as_ref() else {
         return if verified {
             StationRollout::Current
-        } else if state.station.is_none() {
+        } else if state.conn_server.is_none() {
             StationRollout::Missing
         } else {
             StationRollout::Outdated
@@ -1730,7 +1736,7 @@ pub fn plan(
         // A host Conn service asks for provider work, or its machine holds another approved set than the Hub's. Its
         // own report says it has one: the service need not be a Station the Hub can replace.
         provider_cli: reported.is_some_and(|s| {
-            s.station_observation
+            s.conn_server_observation
                 .as_ref()
                 .is_some_and(|o| o.provider_cli_pending)
                 || (s.provider_clis.as_ref().is_some_and(|r| r.host.is_some())
@@ -1969,11 +1975,11 @@ mod tests {
         assert!(plan(&wanted, None, None, false).is_empty());
         assert!(plan(&wanted, Some(&state), None, false).is_empty());
         for outcome in [H::Unknown, H::Unverified, H::Inactive, H::Ready] {
-            state.station_observation = Some(report("new", outcome));
+            state.conn_server_observation = Some(report("new", outcome));
             assert!(plan(&wanted, Some(&state), None, false).is_empty());
         }
         for outcome in [H::Ready, H::Deferred, H::Failed] {
-            state.station_observation = Some(report("old", outcome));
+            state.conn_server_observation = Some(report("old", outcome));
             let work = plan(&wanted, Some(&state), None, false);
             assert!(work.has_node_work() && work.host_station && work.roles.is_empty());
         }
@@ -1985,14 +1991,14 @@ mod tests {
             ("old", "old", true, true),
             ("new", "target", false, false),
         ] {
-            state.station_observation = Some(report(host, H::Ready));
-            state.station = Some(runtime.into());
+            state.conn_server_observation = Some(report(host, H::Ready));
+            state.conn_server = Some(runtime.into());
             let work = plan(&wanted, Some(&state), None, false);
             assert_eq!(work.host_station, update_host);
             assert_eq!(!work.roles.is_empty(), update_app);
         }
-        state.station_observation.as_mut().unwrap().host = None;
-        state.station = None;
+        state.conn_server_observation.as_mut().unwrap().host = None;
+        state.conn_server = None;
         let work = plan(&wanted, Some(&state), None, false);
         assert_eq!(work.roles, ["app-dev"]);
         assert!(!work.host_station);
@@ -2008,7 +2014,7 @@ mod tests {
         };
         let report = |outcome: &str, healthy: bool, pending: bool| {
             let mut s = state.clone();
-            s.station_observation = Some(
+            s.conn_server_observation = Some(
                 serde_json::from_value(serde_json::json!({
                     "install":"missing", "provider_cli_pending":pending,
                     "host":{"active":"old","healthy":healthy,"outcome":outcome}
@@ -2038,7 +2044,7 @@ mod tests {
         let mut state = observed();
         let wanted = Desired::default();
         for pending in [false, true, false] {
-            state.station_observation = Some(orbit_proto::station::StationObservation {
+            state.conn_server_observation = Some(orbit_proto::station::StationObservation {
                 host: None,
                 provider_cli_pending: pending,
                 install: orbit_proto::station::StationInstall::Missing,
@@ -2090,8 +2096,8 @@ mod tests {
             pki: None,
             runtimes: None,
             development_mail: None,
-            station: None,
-            station_observation: None,
+            conn_server: None,
+            conn_server_observation: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,
@@ -2997,7 +3003,7 @@ mod tests {
         .digest();
 
         // 1. No active S3 station (`desired.station = None`) -> zero false drift whether
-        //    observed.station is None or Some(...).
+        //    observed.conn_server is None or Some(...).
         let unconfigured = Desired {
             roles: vec!["database".into(), "app-dev".into(), "app-prod".into()],
             station: None,
@@ -3009,7 +3015,7 @@ mod tests {
                 .iter()
                 .all(|item| item.matches)
         );
-        state.station = Some(older_digest.clone());
+        state.conn_server = Some(older_digest.clone());
         assert!(plan(&unconfigured, Some(&state), None, false).is_empty());
 
         // 2. Active S3 station configured (`desired.station = Some(desired_digest)`), node reports
@@ -3021,7 +3027,7 @@ mod tests {
             ..Default::default()
         };
         for observed_station in [None, Some(older_digest)] {
-            state.station = observed_station;
+            state.conn_server = observed_station;
             let p = plan(&with_station, Some(&state), None, false);
             assert_eq!(p.roles, vec!["app-dev"]);
             assert!(p.unchanged.contains(&"role:database".to_owned()));
@@ -3039,7 +3045,7 @@ mod tests {
         }
 
         // 3. Node reports matching Station digest -> everything in sync / unchanged.
-        state.station = Some(desired_digest.clone());
+        state.conn_server = Some(desired_digest.clone());
         assert!(plan(&with_station, Some(&state), None, false).is_empty());
         assert!(
             items(&with_station, Some(&state))
@@ -3067,7 +3073,7 @@ mod tests {
                 },
             )]),
         };
-        state.station_observation = Some(with_instance(
+        state.conn_server_observation = Some(with_instance(
             StationInstall::Current,
             &release,
             InstanceStationState::DeferredBusy,
@@ -3088,7 +3094,7 @@ mod tests {
                 &older_release,
             ),
         ] {
-            state.station_observation = Some(drifted);
+            state.conn_server_observation = Some(drifted);
             assert_eq!(
                 plan(&with_station, Some(&state), None, false).roles,
                 vec!["app-dev"]
@@ -3096,7 +3102,7 @@ mod tests {
         }
 
         // 5. NodeStates collects digests and actual host releases across known nodes.
-        state.station_observation = Some(with_instance(
+        state.conn_server_observation = Some(with_instance(
             StationInstall::Current,
             &release,
             InstanceStationState::DeferredBusy,
@@ -3125,8 +3131,8 @@ mod tests {
         let older = "2".repeat(64);
         let classify = |station: Option<&str>, observation: Option<StationObservation>| {
             let mut state = observed();
-            state.station = station.map(str::to_owned);
-            state.station_observation = observation;
+            state.conn_server = station.map(str::to_owned);
+            state.conn_server_observation = observation;
             station_rollout(&target, Some(&state))
         };
         let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {

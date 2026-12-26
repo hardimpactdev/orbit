@@ -2686,7 +2686,7 @@ async fn station_prune(standalone: bool, key: ArtifactKey) {
             assert_eq!(active.revision, commits[6]);
 
             // Simulate an online/known Linux app-dev node still reporting the OLDEST revision
-            // (commits[0]) via NodeState.station!
+            // (commits[0]) via NodeState.conn_server!
             let node_states = crate::converge::NodeStates::default();
             let mut node_report = orbit_proto::state::NodeState {
                 provider_clis: None,
@@ -2723,8 +2723,8 @@ async fn station_prune(standalone: bool, key: ArtifactKey) {
                 pki: None,
                 runtimes: None,
                 development_mail: None,
-                station: Some(digests[0].clone()),
-                station_observation: None,
+                conn_server: Some(digests[0].clone()),
+                conn_server_observation: None,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: None,
@@ -2736,8 +2736,8 @@ async fn station_prune(standalone: bool, key: ArtifactKey) {
                 ios_delivery_targets: Default::default(),
             };
             if standalone {
-                node_report.station = None;
-                node_report.station_observation = Some(serde_json::from_value(json!({
+                node_report.conn_server = None;
+                node_report.conn_server_observation = Some(serde_json::from_value(json!({
                     "install":"missing",
                     "host":{"active": HEXLOWER.encode(&Sha256::digest(b"linux-station-archive-0")),
                             "healthy":true, "outcome":"ready"}
@@ -2749,7 +2749,7 @@ async fn station_prune(standalone: bool, key: ArtifactKey) {
                 // running process. Only retention may use the previous ID.
                 let mut unreadable = node_report.clone();
                 unreadable.observed_at += TimeDelta::minutes(1);
-                unreadable.station_observation = Some(
+                unreadable.conn_server_observation = Some(
                     serde_json::from_value(json!({
                         "install":"missing", "host":{"outcome":"unknown"}
                     }))
@@ -2760,7 +2760,7 @@ async fn station_prune(standalone: bool, key: ArtifactKey) {
                 let latest = node_states.latest(&node_report.node).unwrap();
                 assert!(
                     latest
-                        .station_observation
+                        .conn_server_observation
                         .as_ref()
                         .unwrap()
                         .host
@@ -2886,10 +2886,10 @@ async fn station_prune(standalone: bool, key: ArtifactKey) {
             };
 
             // Once dev-host-1 converges to commits[6], a subsequent prune deletes commits[0].
-            if let Some(obs) = &mut node_report.station_observation {
+            if let Some(obs) = &mut node_report.conn_server_observation {
                 obs.host.as_mut().unwrap().active = Some(active.archive_sha256.clone());
             } else {
-                node_report.station = Some(digests[6].clone());
+                node_report.conn_server = Some(digests[6].clone());
             }
             node_report.observed_at = prune_now;
             node_states.record(node_report.clone(), prune_now);
@@ -2922,7 +2922,7 @@ async fn station_prune(standalone: bool, key: ArtifactKey) {
                         .reported_station_releases()
                         .contains(&active.archive_sha256)
                 );
-                node_report.station_observation.as_mut().unwrap().host = None;
+                node_report.conn_server_observation.as_mut().unwrap().host = None;
                 node_states.record(node_report, prune_now + TimeDelta::minutes(2));
                 assert!(node_states.reported_station_releases().is_empty());
             }

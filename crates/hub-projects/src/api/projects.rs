@@ -83,7 +83,7 @@ fn view(p: &Project) -> Value {
 async fn full_view(project: Project) -> ApiResult<Value> {
     let id = project.id;
     let mut value = view(&project);
-    value["nested_fleet"] = nested_fleet_view(db::nested_fleets::get(id).await?);
+    value["nested_fleet"] = json!(db::nested_fleets::get(id).await?);
     let enabled = db::extensions::enabled().await?;
     for extension in crate::extensions::registry().iter() {
         let names = extension.project_settings();
@@ -924,20 +924,8 @@ async fn update(
     .await
 }
 
-/// `nested_fleet` as the API shows it: the inner Hub's guest is `hub`, which storage and agent orders call `gateway`.
-fn nested_fleet_view(fleet: Option<NestedFleet>) -> Value {
-    let mut value = json!(fleet);
-    if let Some(guest) = value
-        .as_object_mut()
-        .and_then(|members| members.remove("gateway"))
-    {
-        value["hub"] = guest;
-    }
-    value
-}
-
 /// `nested_fleet` in an update: `null` for a plain Project, or the fleet's members only.
-fn nested_fleet(mut value: Value) -> ApiResult<Option<NestedFleet>> {
+fn nested_fleet(value: Value) -> ApiResult<Option<NestedFleet>> {
     if value.is_null() {
         return Ok(None);
     }
@@ -958,12 +946,6 @@ fn nested_fleet(mut value: Value) -> ApiResult<Option<NestedFleet>> {
                 nested_fleet::MEMBERS.join(", ")
             ),
         ));
-    }
-    if let Some(guest) = value
-        .as_object_mut()
-        .and_then(|members| members.remove("hub"))
-    {
-        value["gateway"] = guest;
     }
     let fleet: NestedFleet = serde_json::from_value(value)
         .map_err(|e| ApiError::validation("nested_fleet", e.to_string()))?;

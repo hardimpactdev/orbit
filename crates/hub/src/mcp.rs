@@ -276,7 +276,7 @@ fn initialize(params: &Value) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "Orbit Gateway", "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": {"name": "Orbit Hub", "version": env!("CARGO_PKG_VERSION")},
         "instructions": INSTRUCTIONS,
     })
 }

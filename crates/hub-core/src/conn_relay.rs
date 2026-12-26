@@ -420,24 +420,109 @@ fn unavailable() -> Refusal {
     )
 }
 
-/// The Conn observations consumer's resilient durable pull stream.
-pub type ObservationMessages = ConsumerPullStream;
+/// The Conn observations consumer's resilient durable pull stream, and the consumer it replaces while that one exists.
+pub struct ObservationMessages {
+    messages: ConsumerPullStream,
+    cutover: Option<Cutover>,
+}
+
+/// The replay that ends the consumer under its former name.
+struct Cutover {
+    stream: async_nats::jetstream::stream::Stream,
+    /// The last observation the former consumer delivered.
+    delivered: u64,
+}
+
+impl Cutover {
+    /// Deletes the former consumer once [`stream::HUB_CONN`] acknowledged everything that one had delivered. Answers
+    /// whether it is gone.
+    async fn finish(&self) -> anyhow::Result<bool> {
+        let info = self
+            .stream
+            .consumer_info(stream::HUB_CONN)
+            .await
+            .map_err(|error| anyhow::anyhow!("Conn observations consumer: {error}"))?;
+        if info.num_pending + info.num_ack_pending as u64 > 0
+            && info.ack_floor.stream_sequence < self.delivered
+        {
+            return Ok(false);
+        }
+        use async_nats::jetstream::{ErrorCode, stream::ConsumerErrorKind};
+        match self.stream.delete_consumer(stream::LEGACY_HUB_CONN).await {
+            Ok(_) => {}
+            // An earlier try whose answer was lost.
+            Err(error)
+                if matches!(error.kind(), ConsumerErrorKind::JetStream(error)
+                    if error.error_code() == ErrorCode::CONSUMER_NOT_FOUND) => {}
+            Err(error) => anyhow::bail!("delete {}: {error}", stream::LEGACY_HUB_CONN),
+        }
+        tracing::info!(
+            delivered = self.delivered,
+            "Conn observations replayed; former consumer deleted"
+        );
+        Ok(true)
+    }
+
+    /// [`Self::finish`] after each observation the relay settled, until the former consumer is gone. JetStream may count
+    /// an acknowledgement only after it answered, so the last one is looked at again.
+    async fn run(self, settled: &tokio::sync::Notify) {
+        loop {
+            match self.finish().await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "Conn observation cutover not finished"),
+            }
+            let _ = tokio::time::timeout(REDELIVER_AFTER, settled.notified()).await;
+        }
+    }
+}
 
 /// Makes or keeps the Gateway's durable Conn observations consumer and opens its pull stream.
+///
+/// The stream keeps observations by its limits, so both consumers can exist at once. A new one starts after the last
+/// observation the one under the former name acknowledged. What that one settled out of order comes again, and the
+/// extensions know those observations by their event ID.
 ///
 /// # Errors
 ///
 /// Returns the JetStream error when the stream, consumer or initial pull cannot be opened.
 pub async fn start_observations(state: &AppState) -> anyhow::Result<ObservationMessages> {
-    use async_nats::jetstream::consumer::{self, AckPolicy};
+    open_observations(&state.nats, &state.subject_prefix).await
+}
 
-    let stream = async_nats::jetstream::new(state.nats.clone())
-        .get_stream(stream::conn_observations(&state.subject_prefix))
+async fn open_observations(
+    nats: &async_nats::Client,
+    prefix: &str,
+) -> anyhow::Result<ObservationMessages> {
+    use async_nats::jetstream::{
+        consumer::{self, AckPolicy, DeliverPolicy},
+        context::ConsumerInfoErrorKind,
+    };
+
+    let stream = async_nats::jetstream::new(nats.clone())
+        .get_stream(stream::conn_observations(prefix))
         .await
         .map_err(|error| anyhow::anyhow!("Conn observations stream: {error}"))?;
+    let info = async |name: &str| match stream.consumer_info(name).await {
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == ConsumerInfoErrorKind::NotFound => Ok(None),
+        Err(error) => Err(anyhow::anyhow!(
+            "Conn observations consumer {name}: {error}"
+        )),
+    };
+    let former = info(stream::LEGACY_HUB_CONN).await?;
+    // The server refuses to change where a consumer started.
+    let deliver_policy = match (info(stream::HUB_CONN).await?, &former) {
+        (Some(current), _) => current.config.deliver_policy,
+        (None, Some(former)) => DeliverPolicy::ByStartSequence {
+            start_sequence: former.ack_floor.stream_sequence + 1,
+        },
+        (None, None) => DeliverPolicy::All,
+    };
     let consumer = stream
         .create_consumer(consumer::pull::Config {
-            durable_name: Some("gateway-conn".into()),
+            durable_name: Some(stream::HUB_CONN.into()),
+            deliver_policy,
             ack_policy: AckPolicy::Explicit,
             ack_wait: OBSERVATION_ACK_WAIT,
             max_ack_pending: 256,
@@ -445,9 +530,16 @@ pub async fn start_observations(state: &AppState) -> anyhow::Result<ObservationM
         })
         .await
         .map_err(|error| anyhow::anyhow!("Conn observations consumer: {error}"))?;
-    ConsumerPullStream::open_consumer(consumer)
+    let messages = ConsumerPullStream::open_consumer(consumer)
         .await
-        .map_err(|error| anyhow::anyhow!("Conn observations pull: {error}"))
+        .map_err(|error| anyhow::anyhow!("Conn observations pull: {error}"))?;
+    Ok(ObservationMessages {
+        messages,
+        cutover: former.map(|former| Cutover {
+            delivered: former.delivered.stream_sequence,
+            stream,
+        }),
+    })
 }
 
 /// Relays Conn observations to the extensions until the consumer ends.
@@ -466,14 +558,40 @@ pub async fn observations(state: &AppState) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// Always returns why the pull stream ended.
-pub async fn serve_observations(messages: ObservationMessages) -> anyhow::Result<()> {
-    relay_with(
+pub async fn serve_observations(observations: ObservationMessages) -> anyhow::Result<()> {
+    relay_observations(observations, |node, observation| async move {
+        deliver(&node, &observation).await
+    })
+    .await
+}
+
+async fn relay_observations<D, F>(
+    observations: ObservationMessages,
+    deliver: D,
+) -> anyhow::Result<()>
+where
+    D: Fn(String, conn::Observation) -> F,
+    F: Future<Output = anyhow::Result<bool>>,
+{
+    let ObservationMessages { messages, cutover } = observations;
+    let settled = tokio::sync::Notify::new();
+    let relay = relay_with(
         messages,
         HELD_TIMEOUT,
         |_| PullFailure::Fatal,
-        |node, observation| async move { deliver(&node, &observation).await },
-    )
-    .await?;
+        deliver,
+        || settled.notify_one(),
+    );
+    let cutover = async {
+        if let Some(cutover) = cutover {
+            cutover.run(&settled).await;
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        relayed = relay => relayed?,
+        () = cutover => {}
+    }
     anyhow::bail!("Conn observation subscription ended")
 }
 
@@ -560,12 +678,13 @@ fn next_hold_deadline<M>(lanes: &HashMap<u64, Lane<M>>) -> Option<tokio::time::I
 /// Reads `messages` until the stream ends or returns a fatal pull error. Each Instance's
 /// observations are delivered one at a time in stream order; an observation that must come back
 /// holds back later observations of its Instance up to `held_timeout` so an evicted sequence can
-/// never deadlock the lane.
+/// never deadlock the lane. `settled` is called after each observation was answered.
 async fn relay_with<M, E, C, D, F>(
     mut messages: impl futures::Stream<Item = Result<M, E>> + Unpin,
     held_timeout: Duration,
     classify: C,
     deliver: D,
+    settled: impl Fn(),
 ) -> anyhow::Result<()>
 where
     M: Delivery,
@@ -581,12 +700,13 @@ where
     loop {
         let next_expiry = next_hold_deadline(&lanes);
         tokio::select! {
-            Some((instance, sequence, settled)) = applying.next() => {
+            Some((instance, sequence, outcome)) = applying.next() => {
+                settled();
                 started.remove(&sequence);
                 let Entry::Occupied(mut lane) = lanes.entry(instance) else { continue };
                 let lane_state = lane.get_mut();
                 lane_state.applying = false;
-                if settled == Settle::Redeliver {
+                if outcome == Settle::Redeliver {
                     lane_state.held = Some(Held {
                         sequence,
                         until: tokio::time::Instant::now() + held_timeout,
@@ -649,7 +769,10 @@ where
                         continue;
                     }
                 };
-                let Some(pending) = pending_observation(message).await else { continue };
+                let Some(pending) = pending_observation(message).await else {
+                    settled();
+                    continue;
+                };
                 // JetStream may redeliver an observation that is still being delivered.
                 if started.contains(&pending.sequence) {
                     continue;
@@ -1004,6 +1127,7 @@ mod tests {
                     answers(&observation.event_id, attempt)
                 }
             },
+            || {},
         ));
         (send, seen, relay)
     }
@@ -1187,6 +1311,124 @@ mod tests {
         assert_eq!(settle(false, HOOK_DELIVERIES - 1), Settle::Redeliver);
         assert_eq!(settle(false, HOOK_DELIVERIES), Settle::Acknowledge);
         assert_eq!(settle(true, 1), Settle::Acknowledge);
+    }
+
+    async fn eventually(reached: impl AsyncFn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !reached().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("reached in time");
+    }
+
+    /// The rename of the observations consumer: the present one starts after what the former one had acknowledged without a
+    /// gap, so nothing is lost and only what that one had settled out of order comes twice. The former one goes once
+    /// everything it had delivered was replayed, and not before.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn observations_replay_on_the_renamed_consumer_before_the_former_one_goes() {
+        use async_nats::jetstream::{AckKind, consumer};
+
+        let nats = crate::bus::test_nats::Nats::start().await;
+        let client = nats.connect().await;
+        crate::bus::Bus::new(client.clone(), "orbit")
+            .setup()
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(client.clone());
+        let stream = js
+            .get_stream(stream::conn_observations("orbit"))
+            .await
+            .unwrap();
+        let store = async |event: &str| {
+            js.publish(
+                conn::observation_subject("orbit", "node-1"),
+                serde_json::to_vec(&observation(7, event)).unwrap().into(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        };
+        for event in ["done", "in-flight", "out-of-order", "waiting"] {
+            store(event).await;
+        }
+        let former: consumer::PullConsumer = stream
+            .create_consumer(consumer::pull::Config {
+                durable_name: Some(stream::LEGACY_HUB_CONN.into()),
+                ack_policy: consumer::AckPolicy::Explicit,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut delivered = former.fetch().max_messages(3).messages().await.unwrap();
+        for settle in [true, false, true] {
+            let message = delivered.next().await.unwrap().unwrap();
+            if settle {
+                message.double_ack().await.unwrap();
+            } else {
+                message.ack_with(AckKind::Progress).await.unwrap();
+            }
+        }
+        let former_exists = async || stream.consumer_info(stream::LEGACY_HUB_CONN).await.is_ok();
+
+        let relay = |hold: &'static str, seen: Arc<Mutex<Vec<String>>>| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let observations = open_observations(&client, "orbit").await.unwrap();
+                relay_observations(observations, move |_, observation| {
+                    seen.lock().unwrap().push(observation.event_id.clone());
+                    async move {
+                        if observation.event_id == hold {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(true)
+                    }
+                })
+                .await
+            })
+        };
+        // The first Hub stops while it replays: the former consumer stays.
+        let first = Arc::new(Mutex::new(Vec::new()));
+        let stopped = relay("out-of-order", Arc::clone(&first));
+        eventually(async || first.lock().unwrap().len() == 2).await;
+        assert_eq!(*first.lock().unwrap(), ["in-flight", "out-of-order"]);
+        assert!(former_exists().await);
+        stopped.abort();
+        let _ = stopped.await;
+        // Its held delivery comes back at once, not after the acknowledgement wait.
+        let present: consumer::PullConsumer = stream.get_consumer(stream::HUB_CONN).await.unwrap();
+        assert_eq!(present.cached_info().ack_floor.stream_sequence, 2);
+        stream.delete_consumer(stream::HUB_CONN).await.unwrap();
+
+        let second = Arc::new(Mutex::new(Vec::new()));
+        let serving = relay("", Arc::clone(&second));
+        eventually(async || !former_exists().await).await;
+        store("later").await;
+        eventually(async || {
+            second
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|event| event == "later")
+        })
+        .await;
+        assert_eq!(
+            *second.lock().unwrap(),
+            ["in-flight", "out-of-order", "waiting", "later"]
+        );
+        serving.abort();
+        let _ = serving.await;
+
+        // A restart keeps the present consumer and its place.
+        let third = Arc::new(Mutex::new(Vec::new()));
+        let restarted = relay("", Arc::clone(&third));
+        store("after-restart").await;
+        eventually(async || !third.lock().unwrap().is_empty()).await;
+        assert_eq!(*third.lock().unwrap(), ["after-restart"]);
+        restarted.abort();
     }
 
     /// Only the exact coded relay of a safe text keeps its code and text; every other error,

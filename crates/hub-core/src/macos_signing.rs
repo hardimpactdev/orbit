@@ -78,7 +78,7 @@ use orbit_proto::macos_signing::{
     MAX_CEF_UPSTREAM_BYTES, ObjectKey, Sha256Hex, SignBinaryTarget, SignBundleTarget,
     SignHelperTarget, SignOrder, SignReceipt, TRANSFER_TIMEOUT, TargetId, is_valid_apple_team_id,
     is_valid_binary_filename, is_valid_bundle_identifier, is_valid_release_version,
-    is_valid_source_commit,
+    is_valid_source_commit, same_signing_target,
 };
 use orbit_proto::object;
 use serde::{Deserialize, Serialize};
@@ -288,6 +288,7 @@ fn is_legacy_builtin_signing_target(target_id: &str) -> bool {
         target_id,
         "agent-station"
             | "station"
+            | "conn_server"
             | "commander"
             | "conn_gpui"
             | "orbit-app"
@@ -298,6 +299,7 @@ fn is_legacy_builtin_signing_target(target_id: &str) -> bool {
             | "remote_control"
             | "darwin-technician"
             | "darwin_technician"
+            | "darwin_agent"
             | "chromium-cef-arm64"
     )
 }
@@ -324,7 +326,10 @@ pub async fn resolve_signing_node_name_for(
         .filter(|node| {
             let known = state.node_states.known_roles(&node.name);
             known.supports(MACOS_APP_SIGN_CAPABILITY)
-                && known.apple_signing_targets.iter().any(|t| t == target_id)
+                && known
+                    .apple_signing_targets
+                    .iter()
+                    .any(|t| same_signing_target(t, target_id))
                 && selector.matches(node, &known)
         })
         .collect();
@@ -1041,7 +1046,6 @@ impl ApprovedPolicy {
                     | ApprovedHelper::ConnCefHostHelper
                     | ApprovedHelper::ConnCefHost
                     | ApprovedHelper::RemoteControlHelper => &[],
-                    ApprovedHelper::FactoryPortal => return Err("retired signing helper".into()),
                 };
                 if helper.allowed_entitlements() != expected_entitlements {
                     return Err(format!(
@@ -3550,12 +3554,6 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
     }
     retention::validate_storage_root_path(storage_root)?;
 
-    let binary_wire = serde_json::to_value(binary_policy.binary)
-        .ok()
-        .and_then(|val| val.as_str().map(str::to_owned))
-        .ok_or_else(|| {
-            SignError::Internal("approved binary policy did not serialize to a string".into())
-        })?;
     let bundle_wire = serde_json::to_value(app_policy.bundle)
         .ok()
         .and_then(|val| val.as_str().map(str::to_owned))
@@ -3564,8 +3562,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         })?;
 
     let candidate_ids = query_darwin_technician_operation_ids(
-        binary_policy.id,
-        &binary_wire,
+        binary_policy,
         app_policy.id,
         &bundle_wire,
         source_commit,
@@ -4008,7 +4005,7 @@ pub async fn verify_retained_station_signing(
     .with_bundle_id(operation.input["bundle_id"].as_str().unwrap_or_default())
     .map_err(|_| bad("stored Station identity is not approved"))?;
     release.helpers = ApprovedBundle::Station
-        .artifact_helper_layout(&helpers)
+        .helper_layout(&helpers)
         .map_err(|_| bad("stored Station helpers are not approved"))?;
     let artifact = ApprovedArtifact::App(release);
     let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
@@ -4042,8 +4039,7 @@ pub async fn verify_retained_station_signing(
 }
 
 async fn query_darwin_technician_operation_ids(
-    binary_policy_id: &str,
-    binary_wire: &str,
+    binary_policy: &ApprovedBinaryPolicy,
     app_policy_id: &str,
     bundle_wire: &str,
     source_commit: &str,
@@ -4059,10 +4055,10 @@ async fn query_darwin_technician_operation_ids(
            )
            AND (
              json_extract(params, '$.policy') = ?3
-             OR json_extract(params, '$.binary') = ?4
+             OR json_extract(params, '$.binary') IN (?4, ?7)
              OR json_extract(result, '$.policy') = ?3
-             OR json_extract(result, '$.binary') = ?4
-             OR json_extract(result, '$.receipt.binary') = ?4
+             OR json_extract(result, '$.binary') IN (?4, ?7)
+             OR json_extract(result, '$.receipt.binary') IN (?4, ?7)
              OR json_extract(params, '$.policy') = ?5
              OR json_extract(params, '$.bundle') = ?6
              OR json_extract(result, '$.policy') = ?5
@@ -4074,10 +4070,11 @@ async fn query_darwin_technician_operation_ids(
     .map_err(|err| SignError::Internal(err.to_string()))?
     .bind(action::MACOS_APP_SIGN)
     .bind(source_commit)
-    .bind(binary_policy_id)
-    .bind(binary_wire)
+    .bind(binary_policy.id)
+    .bind(binary_policy.binary.wire_name())
     .bind(app_policy_id)
     .bind(bundle_wire)
+    .bind(binary_policy.binary.former_wire_name())
     .select()
     .await
     .map_err(|err| SignError::Internal(err.to_string()))?;
@@ -4691,6 +4688,11 @@ where
     ))
 }
 
+/// Whether `value` of a stored Operation names `target`, under its present or its former name.
+fn stored_as<T: serde::de::DeserializeOwned + PartialEq>(value: Option<&Value>, target: T) -> bool {
+    value.is_some_and(|value| T::deserialize(value).is_ok_and(|stored| stored == target))
+}
+
 fn build_sign_order(
     artifact: &ApprovedArtifact,
     input: InputArchive,
@@ -4785,7 +4787,7 @@ fn validate_sign_order(artifact: &ApprovedArtifact, order: &SignOrder) -> Result
         }
         (ApprovedArtifact::GenericApp(release), SignOrder::App(app_order)) => {
             app_order.validate()?;
-            if app_order.bundle.as_str() != release.target_id().as_str()
+            if app_order.bundle != SignBundleTarget::from(release.target_id().clone())
                 || app_order.expected_bundle_id != release.bundle_id()
                 || app_order.helpers != release.helpers()
                 || app_order.signed_cef_runtime.is_some()
@@ -4797,7 +4799,7 @@ fn validate_sign_order(artifact: &ApprovedArtifact, order: &SignOrder) -> Result
             Ok(())
         }
         (ApprovedArtifact::GenericBinary(release), SignOrder::Binary(binary_order)) => {
-            if binary_order.binary.as_str() != release.target_id().as_str()
+            if binary_order.binary != SignBinaryTarget::from(release.target_id().clone())
                 || binary_order.expected_identifier != release.identifier()
             {
                 return Err(
@@ -5711,14 +5713,13 @@ fn validate_operation_input(
     match artifact {
         ApprovedArtifact::App(release) => {
             let policy = release.policy();
-            let expected_bundle = serde_json::to_value(policy.bundle).ok();
             let stored_helpers: Vec<ApprovedHelper> = inp
                 .get("helpers")
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .ok_or_else(|| {
                     bad("stored Operation input helpers field is missing or invalid".into())
                 })?;
-            if inp.get("bundle") != expected_bundle.as_ref()
+            if !stored_as(inp.get("bundle"), policy.bundle)
                 || inp.get("bundle_id").and_then(Value::as_str) != Some(release.bundle_id())
                 || stored_helpers != release.helpers()
                 || inp.get("release_version").and_then(Value::as_str)
@@ -5737,8 +5738,7 @@ fn validate_operation_input(
         }
         ApprovedArtifact::Binary(release) => {
             let policy = release.policy();
-            let expected_binary = serde_json::to_value(policy.binary).ok();
-            if inp.get("binary") != expected_binary.as_ref()
+            if !stored_as(inp.get("binary"), policy.binary)
                 || inp.get("binary_name").and_then(Value::as_str) != Some(policy.binary_name())
                 || inp.get("identifier").and_then(Value::as_str) != Some(release.identifier)
             {
@@ -5894,8 +5894,7 @@ fn validate_retained_operation_and_result(
         }
         ApprovedArtifact::Binary(release) => {
             let policy = release.policy();
-            let expected_binary = serde_json::to_value(policy.binary).ok();
-            if res.get("binary") != expected_binary.as_ref()
+            if !stored_as(res.get("binary"), policy.binary)
                 || res.get("binary_name").and_then(Value::as_str) != Some(policy.binary_name())
                 || res.get("identifier").and_then(Value::as_str) != Some(release.identifier)
             {
@@ -6451,11 +6450,14 @@ fn validate_signed_cef_json_field(
     }
 }
 
+/// The identity of one signing request. It is kept with the idempotency key and in every retained binding, so it keeps
+/// the target names from before the rename: with others, a commit that is already signed would be refused as another
+/// request under its key.
 #[derive(Serialize)]
 struct AppRequestFingerprint<'a> {
     scope: &'a str,
     policy: &'a str,
-    bundle: ApprovedBundle,
+    bundle: &'a str,
     repository: &'a str,
     release_version: &'a str,
     source_commit: &'a str,
@@ -6469,7 +6471,7 @@ struct AppRequestFingerprint<'a> {
 struct BinaryRequestFingerprint<'a> {
     scope: &'a str,
     policy: &'a str,
-    binary: ApprovedBinary,
+    binary: &'a str,
     repository: &'a str,
     source_commit: &'a str,
     input_sha256: &'a str,
@@ -6501,7 +6503,7 @@ fn artifact_fingerprint(
             let payload = AppRequestFingerprint {
                 scope: action::MACOS_APP_SIGN,
                 policy: policy.id,
-                bundle: policy.bundle,
+                bundle: policy.bundle.former_wire_name(),
                 repository: release.repository(),
                 release_version: release.release_version(),
                 source_commit: release.source_commit(),
@@ -6516,7 +6518,7 @@ fn artifact_fingerprint(
             let payload = BinaryRequestFingerprint {
                 scope: action::MACOS_APP_SIGN,
                 policy: policy.id,
-                binary: policy.binary,
+                binary: policy.binary.former_wire_name(),
                 repository: release.repository(),
                 source_commit: release.source_commit(),
                 input_sha256,

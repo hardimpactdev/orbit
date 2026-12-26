@@ -5,7 +5,7 @@
 //! The agent persists only [`StationIdentity`] to `<state>/conn-server.json` once the Station is
 //! verified and published under `/opt/<prefix>-runtime/conn-server/<commit>`, excludes the
 //! ephemeral `url` from plan digests and logs, and reports [`StationIdentity::digest`] in
-//! [`crate::state::NodeState::station`].
+//! [`crate::state::NodeState::conn_server`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -150,7 +150,7 @@ pub fn redact_url(url: &str) -> String {
 }
 
 /// The content-addressed identity of a Station release (persisted to `<state>/conn-server.json` and
-/// hashed into [`crate::state::NodeState::station`]). Contains no ephemeral download URL or secrets.
+/// hashed into [`crate::state::NodeState::conn_server`]). Contains no ephemeral download URL or secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationIdentity {
     /// 40-character lowercase hex Git commit SHA of the Station build.
@@ -183,7 +183,7 @@ impl StationIdentity {
     }
 
     /// Canonical SHA-256 hex digest of this identity (`v1:{commit}:{sha256}:{bytes}`), reported in
-    /// [`crate::state::NodeState::station`] for drift detection.
+    /// [`crate::state::NodeState::conn_server`] for drift detection.
     #[must_use]
     pub fn digest(&self) -> String {
         let canonical = format!("v1:{}:{}:{}", self.commit, self.sha256, self.bytes);
@@ -230,7 +230,7 @@ impl StationPin {
 }
 
 /// What a Technician observed about its host Station and the Conn Servers of its running Instances, reported in
-/// [`crate::state::NodeState::station_observation`]. Carries release IDs and states only: never a download URL, a
+/// [`crate::state::NodeState::conn_server_observation`]. Carries release IDs and states only: never a download URL, a
 /// session token or an error message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationObservation {

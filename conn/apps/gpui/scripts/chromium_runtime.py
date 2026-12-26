@@ -1428,7 +1428,7 @@ def build_contract(
 
     return {
         "schema_version": SCHEMA_VERSION,
-        "target": "commander-cef-runtime-darwin-arm64",
+        "target": "conn-cef-runtime-darwin-arm64",
         "cache_key": f"{pin.cef_version}-{pin.platform}",
         "decoupled_from_commander_app": True,
         "signing_policy": {

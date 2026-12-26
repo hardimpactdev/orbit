@@ -113,8 +113,8 @@ impl Readiness {
                     .send(Scope::Instance(id, Some(now.node.clone())));
             }
         };
-        if let Some(station) = &now.station_observation {
-            let previous = before.and_then(|report| report.station_observation.as_ref());
+        if let Some(station) = &now.conn_server_observation {
+            let previous = before.and_then(|report| report.conn_server_observation.as_ref());
             if let Some(active) = ready_host(station)
                 && (self
                     .hosts
@@ -546,7 +546,7 @@ mod tests {
         let mut events = ready.events.subscribe();
         let mut report: NodeState = serde_json::from_value(json!({
             "node":"mac", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
-            "station_observation":{"install":"current","host":{"active":"release-1","healthy":true,"outcome":"ready"}},
+            "conn_server_observation":{"install":"current","host":{"active":"release-1","healthy":true,"outcome":"ready"}},
             "vm_observations":{"7":VmObservation::stopped()}
         }))
         .unwrap();
@@ -558,7 +558,7 @@ mod tests {
         assert!(matches!(events.try_recv(), Ok(Scope::Instance(7, Some(node))) if node == "mac"));
         let before = report.clone();
         report
-            .station_observation
+            .conn_server_observation
             .as_mut()
             .unwrap()
             .host
@@ -594,7 +594,7 @@ mod tests {
             let mut events = ready.events.subscribe();
             let report = serde_json::from_value(json!({
                 "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
-                "station_observation":{"install":"missing",
+                "conn_server_observation":{"install":"missing",
                     "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
             }))
             .unwrap();
@@ -652,7 +652,7 @@ mod tests {
             let mut events = ready.events.subscribe();
             let report = serde_json::from_value(json!({
                 "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
-                "station_observation":{"install":"missing",
+                "conn_server_observation":{"install":"missing",
                     "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
             }))
             .unwrap();
@@ -728,7 +728,7 @@ mod tests {
             let mut events = ready.events.subscribe();
             let report = serde_json::from_value(json!({
                 "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
-                "station_observation":{"install":"missing",
+                "conn_server_observation":{"install":"missing",
                     "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
             }))
             .unwrap();
@@ -789,7 +789,7 @@ mod tests {
             let report = |active: &str, healthy: bool| {
                 serde_json::from_value(json!({
                 "node":"station-one","observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
-                "station_observation":{"install":"current","active":"instance-only",
+                "conn_server_observation":{"install":"current","active":"instance-only",
                     "host":{"active":active,"healthy":healthy,"outcome":"ready"}}
             })).unwrap()
             };
@@ -899,7 +899,7 @@ mod tests {
             let report = |active: &str| -> orbit_proto::state::NodeState {
                 serde_json::from_value(json!({
                     "node":"n1", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
-                    "station_observation":{"install":"current",
+                    "conn_server_observation":{"install":"current",
                         "host":{"active":active,"healthy":true,"outcome":"ready"}}
                 }))
                 .unwrap()
@@ -978,7 +978,7 @@ mod tests {
                 expect("guest", 12).await;
                 let report = serde_json::from_value(json!({
                     "node":"n1", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
-                    "station_observation":{
+                    "conn_server_observation":{
                         "install":"current",
                         "instances":{(id.to_string()):{"state":"current","target":"new"}}
                     }

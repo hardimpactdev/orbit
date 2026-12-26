@@ -457,8 +457,8 @@ async fn report(state: &TestState, installed: &[&str]) {
             pki: crate::pki::reported("n").await,
             runtimes: None,
             development_mail: None,
-            station: None,
-            station_observation: None,
+            conn_server: None,
+            conn_server_observation: None,
             // The bridge its websocket record and database server bind ([`fleet`]).
             bridge_address: Some("10.253.0.1".into()),
             apt_repositories: Default::default(),

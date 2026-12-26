@@ -136,6 +136,8 @@ When release artifact storage is configured, the Hub also publishes each retaine
 
 Earlier keys hold older releases and receive no new built-in ones. App delivery reads an earlier key only until the current key has a publication. Pruning protects the desired, installed, and rollback revisions under both keys.
 
+A Conn Server release that still contains the retired `Factory Portal.app` helper is no longer approved: it cannot be signed, delivered or reinstalled. A Mac that has one installed upgrades past it as usual.
+
 Automatic signing keys strictly by `(product, source_commit)` (`auto:agent-station:<commit>`, `auto:darwin-technician:<commit>`, and `auto:commander:<commit>`), with an independent settled watermark per product and precise CI provenance (`run_id`, `run_attempt`, job IDs, `artifact_id`, `artifact_digest_sha256`, and `input_sha256`) recorded in `activities` outside the key. If the same commit produces identical unsigned bytes again (or after a Hub restart following a lost reply), the Hub cryptographically re-verifies the retained files on disk and returns `RetainedOutcome::Replayed` without dispatching a second order to `mini`. If changed unsigned bytes or a changed `SignedCefRuntimeBinding` arrive for the same `(product, source_commit)`, the Hub refuses with `409 operation.idempotency_conflict`, never dispatches to `mini`, and leaves prior retained outputs untouched.
 
 | Prior state for key | Ephemeral mode | Retained mode (automatic Hub signing) |

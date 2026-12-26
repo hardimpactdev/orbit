@@ -311,3 +311,136 @@ async fn detach_waits_for_the_app_lock(app: Application) {
     let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
 }
+
+/// The previous release reserved `gateway` alone, so a fleet may have Orbit's row and an attached Project app called
+/// `hub`. After the upgrade the Project app works as before, and the reserved one stays refused under its own name.
+#[laravel::test(app = serving)]
+async fn a_project_app_called_hub_survives_the_reserved_name(app: Application) {
+    let s = state(&app).await;
+    runtime(Some(&s.bus.agent().unwrap().seal_key("ws"))).await;
+    for name in ["gateway", "hub"] {
+        wdb::create(name, name, name, "secret", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let project = wdb::get("hub").await.unwrap().unwrap();
+    let id =
+        crate::api::tests::instance_on("ws", "shop", "laravel-app", db::instances::status::ACTIVE)
+            .await;
+    wdb::set_target(id, project.id, Utc::now()).await.unwrap();
+
+    let (mut names, mut page) = (Vec::new(), String::new());
+    loop {
+        let uri = format!("/api/v1/websocket-apps?limit=1{page}");
+        let (status, body) = call(&s, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        names.push(body["data"][0]["name"].as_str().unwrap().to_owned());
+        let Some(cursor) = body["meta"]["next_cursor"].as_str() else {
+            break;
+        };
+        page = format!("&cursor={cursor}");
+    }
+    assert_eq!(names, ["gateway", "hub"]);
+
+    let done = run(&s, Method::POST, "/api/v1/websocket-apps/hub/rotate", None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        wdb::target(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_generation,
+        2
+    );
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/websocket-apps/hub", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "websocket.app_in_use");
+    for (method, uri) in [
+        (
+            Method::POST,
+            "/api/v1/websocket-apps/gateway/rotate".to_owned(),
+        ),
+        (Method::DELETE, "/api/v1/websocket-apps/gateway".to_owned()),
+        (
+            Method::PUT,
+            format!("/api/v1/instances/{id}/websocket-apps/gateway"),
+        ),
+    ] {
+        let (status, body) = call(&s, method, &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], "websocket.app_reserved", "{uri}");
+    }
+
+    let detach = format!("/api/v1/instances/{id}/websocket-apps/hub");
+    let done = run(&s, Method::DELETE, &detach, None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let done = run(&s, Method::DELETE, "/api/v1/websocket-apps/hub", None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    // The name is free now, so it is Orbit's.
+    let hub = wdb::get("hub").await.unwrap().unwrap();
+    assert!(hub.reserved && hub.app_id == "gateway");
+}
+
+/// An attachment waits for a Process change of its Instance without holding the app. When the Project app called `hub`
+/// goes in that time, the name means Orbit's own app, whose secret no Instance may get.
+#[laravel::test(app = serving)]
+async fn an_attachment_never_gets_the_reserved_app_the_name_came_to_mean(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    runtime(Some(&agent.seal_key("ws"))).await;
+    for name in ["gateway", "hub"] {
+        wdb::create(name, name, name, &format!("{name}-secret"), Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let v = wdb::version().await.unwrap();
+    wdb::record_node(&wdb::NodeRecord {
+        node: "ws".into(),
+        epoch: v.epoch,
+        revision: v.revision,
+        address: "10.0.0.7".into(),
+        bridge_address: Some("10.253.0.1".into()),
+        applied_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    let id =
+        crate::api::tests::instance_on("ws", "shop", "laravel-app", db::instances::status::ACTIVE)
+            .await;
+    let before = db::instances::get(id).await.unwrap().unwrap().environment;
+    let process = uuid::Uuid::new_v4();
+    s.locks.hold(
+        process,
+        crate::operations::kind::PROCESS_RESTART,
+        &[crate::operations::instances::instance_key(id)],
+    );
+
+    let uri = format!("/api/v1/instances/{id}/websocket-apps/hub");
+    let attach = call(&s, Method::PUT, &uri, None);
+    tokio::pin!(attach);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut attach)
+            .await
+            .is_err(),
+        "the attachment waits for the Process change"
+    );
+    let done = run(&s, Method::DELETE, "/api/v1/websocket-apps/hub", None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    s.locks.release(process);
+
+    let (status, body) = attach.await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "websocket.app_reserved");
+    assert!(wdb::target(id).await.unwrap().is_none());
+    let after = db::instances::get(id).await.unwrap().unwrap().environment;
+    assert_eq!(after, before);
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .all(|r| r.kind != action::INSTANCE_CONNECTION_ENVIRONMENT),
+        "the node gets no environment"
+    );
+}

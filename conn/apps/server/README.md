@@ -174,7 +174,7 @@ run publishes both with their `.sha256` files, never as Latest. See
 
 Main builds. A push to `main` that changes the Linux server runs
 `.github/workflows/conn-server-linux.yml`. A change selects the server when `release_selection.py`
-selects `station-linux-x86_64`, and conservatively when that is uncertain. That workflow builds
+selects `conn-server-linux-x86_64`, and conservatively when that is uncertain. That workflow builds
 this tarball with the locked musl and Node steps above (`conn-server-linux-build.yml`). It publishes
 the bytes unchanged to Orbit's rolling `builds-main` release as
 `https://github.com/hardimpactdev/orbit/releases/download/builds-main/conn-server-<sha>-linux-x86_64.tar.gz`,

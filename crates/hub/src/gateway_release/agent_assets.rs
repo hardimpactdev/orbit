@@ -436,7 +436,7 @@ pub(crate) async fn verify_darwin_pin(
         ));
     }
     if let Some(manifest) = release.manifest.as_deref()
-        && (manifest.component != "technician"
+        && (!["agent", "technician"].contains(&manifest.component.as_str())
             || manifest.platform != Platform::DarwinArm64.as_str()
             || !manifest.binary_sha256.as_deref().is_some_and(|binary| {
                 constant_time_eq(binary.as_bytes(), verified.binary_sha256.as_bytes())
@@ -1308,7 +1308,7 @@ mod tests {
         );
         let identity = |platform: &str, binary: &str| {
             Some(Box::new(db::tools::ReleaseManifest {
-                component: "technician".into(),
+                component: "agent".into(),
                 platform: platform.into(),
                 binary_sha256: Some(binary.into()),
             }))

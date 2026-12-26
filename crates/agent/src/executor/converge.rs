@@ -71,9 +71,9 @@ struct Params {
     /// The PHP and Bun minors the node's app roles serve: the default PHP minor and each minor an Instance selects.
     #[serde(default)]
     runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
-    /// The dynamic Conn Server ("Station") pin for either or both Linux installations.
-    #[serde(default)]
-    station: Option<orbit_proto::station::StationPin>,
+    /// The dynamic Conn Server pin for either or both Linux installations. An earlier Hub names it `station`.
+    #[serde(default, alias = "station")]
+    conn_server: Option<orbit_proto::station::StationPin>,
     /// The provider CLI releases the Hub approved. The node keeps them and installs no other CLI; an order without them
     /// keeps the set the node holds.
     #[serde(default)]
@@ -186,10 +186,9 @@ pub(super) fn converge_with_hooks(
         rs.validate()
             .map_err(|e| format!("invalid settings: {e}"))?;
     }
-    if let Some(station) = &p.station {
-        station
-            .validate()
-            .map_err(|e| format!("invalid station: {e}"))?;
+    if let Some(pin) = &p.conn_server {
+        pin.validate()
+            .map_err(|e| format!("invalid conn_server: {e}"))?;
     }
     if let Some(set) = &p.provider_clis {
         set.validate()
@@ -220,10 +219,10 @@ pub(super) fn converge_with_hooks(
         .effective();
     // Stage any incoming StationPin in memory only; `<state>/conn-server.json` is written only after
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
-    // When `p.station` is `None`, `s` keeps the persisted `<state>/conn-server.json` loaded by
+    // When `p.conn_server` is `None`, `s` keeps the persisted `<state>/conn-server.json` loaded by
     // `effective()` even when `p.runtimes` is `Some(...)`.
     let plan_settings = match p
-        .station
+        .conn_server
         .as_ref()
         .filter(|_| p.roles.iter().any(|r| r == "app-dev"))
     {
@@ -271,7 +270,7 @@ pub(super) fn converge_with_hooks(
         }
         if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
             if name == "app-dev" {
-                if let Some(pin) = &p.station
+                if let Some(pin) = &p.conn_server
                     && s.read_persisted_station().as_ref() != Some(&pin.identity)
                 {
                     s.save_station(&pin.identity)?;
@@ -307,7 +306,7 @@ pub(super) fn converge_with_hooks(
                 runtime_cli_changed |=
                     roles::runtime::agent_cli_step_changed(&plan_settings, &changed_names);
                 if name == "app-dev" {
-                    if let Some(pin) = &p.station
+                    if let Some(pin) = &p.conn_server
                         && let Err(error) = s.save_station(&pin.identity)
                     {
                         let _ = run.take_problems();
@@ -355,7 +354,7 @@ pub(super) fn converge_with_hooks(
     // A provider preparation failure leaves its own pending problem. Never
     // restart through a partially written or unreloaded environment.
     let station_problem = if p.host_station && prepared.is_ok() {
-        host.reconcile_station(p.station.as_ref().ok_or("missing host Station pin")?)
+        host.reconcile_station(p.conn_server.as_ref().ok_or("missing host Station pin")?)
             .err()
     } else {
         None
@@ -855,7 +854,7 @@ mod tests {
                         .retain(|d| !baseline.roles[name].drift.contains(d));
                     assert!(
                         !state
-                            .station_observation
+                            .conn_server_observation
                             .as_ref()
                             .unwrap()
                             .provider_cli_pending
@@ -1021,7 +1020,7 @@ mod tests {
         // Invalid commit SHA is refused before locking or mutating state.
         let bad_commit = json!({
             "roles": ["gateway"],
-            "station": {
+            "conn_server": {
                 "commit": "not-a-sha",
                 "sha256": "b".repeat(64),
                 "bytes": 1024,
@@ -1029,10 +1028,10 @@ mod tests {
             }
         });
         let err = converge_for_test(&ctx, &bad_commit).unwrap_err();
-        assert!(err.starts_with("invalid station:"), "{err}");
+        assert!(err.starts_with("invalid conn_server:"), "{err}");
         assert!(!err.contains("secret"), "{err}");
 
-        // Plaintext HTTP URL is refused.
+        // Plaintext HTTP URL is refused, also under the name an earlier Hub gives the pin.
         let bad_url = json!({
             "roles": ["gateway"],
             "station": {
@@ -1043,14 +1042,14 @@ mod tests {
             }
         });
         let err = converge_for_test(&ctx, &bad_url).unwrap_err();
-        assert!(err.starts_with("invalid station:"), "{err}");
+        assert!(err.starts_with("invalid conn_server:"), "{err}");
         assert!(!err.contains("secret"), "{err}");
 
         // Converging a non-app-dev role with a valid StationPin does not write conn-server.json
-        // and NodeState.station stays absent (truthful reporting: Station not installed).
+        // and NodeState.conn_server stays absent (truthful reporting: Station not installed).
         let valid_pin = json!({
             "roles": ["gateway"],
-            "station": {
+            "conn_server": {
                 "commit": "a".repeat(40),
                 "sha256": "b".repeat(64),
                 "bytes": 1024,
@@ -1058,7 +1057,7 @@ mod tests {
             }
         });
         let out = converge_for_test(&ctx, &valid_pin).unwrap();
-        assert!(out["state"].get("station").is_none(), "{out}");
+        assert!(out["state"].get("conn_server").is_none(), "{out}");
         assert!(!std::path::Path::new(&ctx.roles.station_path()).exists());
         assert!(!out.to_string().contains("secret"), "{out}");
 
@@ -1111,7 +1110,7 @@ mod tests {
         // Seed `<state>/conn-server.json` with Station A.
         ctx.roles.save_station(&pin_a).unwrap();
 
-        // (i) params.runtimes = Some(...), params.station = None must preserve persisted Station A
+        // (i) params.runtimes = Some(...), params.conn_server = None must preserve persisted Station A
         // in both plan_settings (app-dev install steps) and post-converge reconcile settings.
         let planned_station = std::cell::RefCell::new(None);
         let reconciled_station = std::cell::RefCell::new(None);
@@ -1147,7 +1146,7 @@ mod tests {
         assert_eq!(*reconciled_station.borrow(), Some(pin_a.clone()));
         assert_eq!(ctx.roles.read_persisted_station(), Some(pin_a.clone()));
 
-        // (ii) Upgrading Station A -> B with params.runtimes = None and params.station = Some(pin_B)
+        // (ii) Upgrading Station A -> B with params.runtimes = None and params.conn_server = Some(pin_B)
         // must reload `after.station == Some(pin_B)` for observe, reconcile, and the installed layout.
         let observed_after = std::cell::RefCell::new(None);
         let reconciled_after = std::cell::RefCell::new(None);
@@ -1156,7 +1155,7 @@ mod tests {
             &ctx,
             &json!({
                 "roles": ["app-dev"],
-                "station": {
+                "conn_server": {
                     "commit": pin_b.commit,
                     "sha256": pin_b.sha256,
                     "bytes": pin_b.bytes,
@@ -1182,7 +1181,7 @@ mod tests {
                 *observed_after.borrow_mut() = s.station.clone();
                 let mut state = observe(s, node, key);
                 // Simulate disk matching pin_b once installed.
-                state.station = s.station.as_ref().map(StationIdentity::digest);
+                state.conn_server = s.station.as_ref().map(StationIdentity::digest);
                 state
             },
             |_, s, _, conn_server_changed| {
@@ -1210,7 +1209,7 @@ mod tests {
             &ctx,
             &json!({
                 "roles": ["app-dev"],
-                "station": {
+                "conn_server": {
                     "commit": pin_b.commit,
                     "sha256": pin_b.sha256,
                     "bytes": pin_b.bytes,
@@ -1238,7 +1237,7 @@ mod tests {
                         },
                     );
                 }
-                state.station = s.station.as_ref().map(StationIdentity::digest);
+                state.conn_server = s.station.as_ref().map(StationIdentity::digest);
                 state
             },
             |_, s, _, _| {
@@ -1251,6 +1250,8 @@ mod tests {
         assert_eq!(out["roles"]["app-dev"]["status"], "unchanged");
         assert_eq!(ctx.roles.read_persisted_station(), Some(pin_b.clone()));
         assert_eq!(*reconciled_healed.borrow(), Some(pin_b.clone()));
+        assert_eq!(out["state"]["conn_server"], pin_b.digest());
+        // A Hub rolled back to before the rename reads this.
         assert_eq!(out["state"]["station"], pin_b.digest());
 
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
@@ -1315,7 +1316,7 @@ mod tests {
             .expect("prune");
         assert_eq!(keep.conn_server, None);
         assert_eq!(*reconciled.borrow(), Some(None));
-        assert!(out["state"].get("station").is_none(), "{out}");
+        assert!(out["state"].get("conn_server").is_none(), "{out}");
         assert_eq!(ctx.roles.read_persisted_station(), None);
 
         // The `conn` phase installs nothing either: an explicit missing-release error for both uses. A prefix of its

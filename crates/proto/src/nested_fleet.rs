@@ -22,12 +22,11 @@ pub const DEVICE: &str = "inner-pool";
 /// The most inner app nodes a Project names.
 pub const MAX_NODES: usize = 15;
 
-/// The members a request may name. The Hub's API calls [`NestedFleet::gateway`] `hub`; stored fleets and orders to an
-/// agent keep `gateway`.
+/// The members a request may name.
 pub const MEMBERS: [&str; 6] = ["api", "hub", "nodes", "inner_size", "memory", "swap"];
 
-/// The inner Gateway guest when the Project names none.
-pub const DEFAULT_GATEWAY: &str = "gateway";
+/// The inner Hub's guest when the Project names none.
+pub const DEFAULT_HUB: &str = "gateway";
 /// An inner volume's size when the Project names none (where the pool needs one: ZFS).
 pub const DEFAULT_INNER_SIZE: &str = "30GiB";
 /// A nested Instance's memory and swap limits when the Project names none.
@@ -73,8 +72,8 @@ pub fn volume(id: u64) -> String {
     format!("inner-{id}")
 }
 
-fn default_gateway() -> String {
-    DEFAULT_GATEWAY.to_owned()
+fn default_hub() -> String {
+    DEFAULT_HUB.to_owned()
 }
 
 /// A Project's inner Orbit fleet: where its Gateway answers, which guest runs it, the app nodes it manages, and how
@@ -88,9 +87,10 @@ fn default_gateway() -> String {
 pub struct NestedFleet {
     /// The inner Gateway's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.
     pub api: String,
-    /// The inner Gateway's guest, which also runs the API requests.
-    #[serde(default = "default_gateway")]
-    pub gateway: String,
+    /// The inner Hub's guest, which also runs the API requests. Written as `hub` only; stored fleets and an earlier Hub's
+    /// orders have it as `gateway`.
+    #[serde(default = "default_hub", alias = "gateway")]
+    pub hub: String,
     /// The inner app nodes, each a guest of that name the inner Gateway manages as a node of that name.
     pub nodes: Vec<String>,
     /// The inner volume's size; [`DEFAULT_INNER_SIZE`] when absent.
@@ -130,7 +130,7 @@ impl NestedFleet {
         if !api_url(&self.api) {
             return err("api", "must be http://<private IPv4>:<port> with no path");
         }
-        if !guest_name(&self.gateway) {
+        if !guest_name(&self.hub) {
             return err("hub", "must be an Incus container name");
         }
         if self.nodes.is_empty() || self.nodes.len() > MAX_NODES {
@@ -140,7 +140,7 @@ impl NestedFleet {
             if !guest_name(node) {
                 return err("nodes", "each must be an Incus container name");
             }
-            if self.nodes[..i].contains(node) || *node == self.gateway {
+            if self.nodes[..i].contains(node) || *node == self.hub {
                 return err("nodes", "must not repeat a name or name the hub");
             }
         }
@@ -158,7 +158,7 @@ impl NestedFleet {
 
     /// Every inner guest, the Gateway's first.
     pub fn guests(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.gateway.as_str()).chain(self.nodes.iter().map(String::as_str))
+        std::iter::once(self.hub.as_str()).chain(self.nodes.iter().map(String::as_str))
     }
 
     #[must_use]
@@ -227,7 +227,7 @@ mod tests {
     fn fleet() -> NestedFleet {
         NestedFleet {
             api: "http://10.232.2.11:8080".into(),
-            gateway: DEFAULT_GATEWAY.into(),
+            hub: DEFAULT_HUB.into(),
             nodes: vec!["app-dev".into(), "app-prod".into()],
             inner_size: Some("64GiB".into()),
             memory: Some("32GiB".into()),
@@ -248,7 +248,13 @@ mod tests {
         let parsed: NestedFleet =
             serde_json::from_value(serde_json::json!({"api": f.api, "nodes": ["app-dev"]}))
                 .unwrap();
-        assert_eq!(parsed.gateway, "gateway");
+        assert_eq!(parsed.hub, "gateway");
+        // A stored fleet, or an earlier Hub's order.
+        let stored: NestedFleet = serde_json::from_value(
+            serde_json::json!({"api": f.api, "gateway": "inner", "nodes": ["app-dev"]}),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&stored).unwrap()["hub"], "inner");
     }
 
     #[test]
@@ -259,7 +265,7 @@ mod tests {
             ("api", |f| f.api = "http://10.0.0.1:8080/api".into()),
             ("api", |f| f.api = "http://8.8.8.8:8080".into()),
             ("api", |f| f.api = "http://10.0.0.1".into()),
-            ("hub", |f| f.gateway = "-g".into()),
+            ("hub", |f| f.hub = "-g".into()),
             ("nodes", |f| f.nodes.clear()),
             ("nodes", |f| f.nodes.push("app-dev".into())),
             ("nodes", |f| f.nodes.push("gateway".into())),

@@ -22,7 +22,7 @@ curl -s -X POST -H "Content-Type: application/json" \
   - Unknown JSON-RPC methods return HTTP `404` with JSON-RPC error `-32601`.
 - **Handshake (`initialize`)**:
   - Speaks MCP protocol versions `2025-11-25`, `2025-06-18`, and `2025-03-26`. Returns the requested `protocolVersion` if supported, otherwise `2025-11-25`.
-  - Declares `capabilities.tools.listChanged: false` and `serverInfo.name: "Orbit Gateway"`. Does not push list-change notifications.
+  - Declares `capabilities.tools.listChanged: false` and `serverInfo.name: "Orbit Hub"`. Does not push list-change notifications.
 ### Tool catalogue
 
 `tools/list` returns the full Gateway tool catalogue in route registration order. Tools come from core API routes and routes registered by enabled [extensions](/concepts/extensions). Each entry includes its name, description, OpenAPI-derived input schema, and annotations. Credentials and other HTTP-only routes stay on the HTTP API.

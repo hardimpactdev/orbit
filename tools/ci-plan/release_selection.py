@@ -42,10 +42,10 @@ import publishing
 import surfaces
 
 HUB = "hub-linux-x86_64"
-TECHNICIAN_LINUX = "technician-linux-x86_64"
+AGENT_LINUX = "agent-linux-x86_64"
 AGENT_DARWIN = "agent-darwin-arm64"
 DNS_LINUX = "dns-linux-x86_64"
-STATION_LINUX = "station-linux-x86_64"
+CONN_SERVER_LINUX = "conn-server-linux-x86_64"
 CONN_SERVER_DARWIN = "conn-server-darwin-arm64"
 CONN_MACOS = "conn-darwin-arm64"
 COMMANDER_IOS = "commander-ios-arm64"
@@ -53,15 +53,15 @@ REMOTE_CONTROL = "remote-control-darwin-arm64"
 ORBIT_MACOS = "orbit-darwin-arm64"
 
 # Every shipped artifact, by stable ID. Hub is the Orbit Gateway, DNS the hub's standalone private DNS
-# server (orbit-dns, Linux only), and Orbit the macOS menu-bar app (Orbit.app). The Darwin artifacts are
-# named after Orbit Agent, Conn Server and Conn (GPUI). The Linux ones and Conn for iPhone still carry the
-# older component names: technician, station and commander.
+# server (orbit-dns, Linux only), and Orbit the macOS menu-bar app (Orbit.app). The others are
+# named after Orbit Agent, Conn Server and Conn (GPUI). Conn for iPhone still carries the older component name,
+# commander: the Hub's stored iOS pipeline finds its artifact by that prefix.
 COMPONENTS = {
     HUB: {"component": "hub", "platform": "linux-x86_64"},
-    TECHNICIAN_LINUX: {"component": "technician", "platform": "linux-x86_64"},
+    AGENT_LINUX: {"component": "agent", "platform": "linux-x86_64"},
     AGENT_DARWIN: {"component": "agent", "platform": "darwin-arm64"},
     DNS_LINUX: {"component": "dns", "platform": "linux-x86_64"},
-    STATION_LINUX: {"component": "station", "platform": "linux-x86_64"},
+    CONN_SERVER_LINUX: {"component": "conn-server", "platform": "linux-x86_64"},
     CONN_SERVER_DARWIN: {"component": "conn-server", "platform": "darwin-arm64"},
     CONN_MACOS: {"component": "conn", "platform": "darwin-arm64"},
     COMMANDER_IOS: {"component": "commander", "platform": "ios-arm64"},
@@ -75,8 +75,8 @@ OTHER_IDS = {
     AGENT_DARWIN: "technician-darwin-arm64",
     CONN_SERVER_DARWIN: "station-darwin-arm64",
     CONN_MACOS: "commander-darwin-arm64",
-    TECHNICIAN_LINUX: "agent-linux-x86_64",
-    STATION_LINUX: "conn-server-linux-x86_64",
+    AGENT_LINUX: "technician-linux-x86_64",
+    CONN_SERVER_LINUX: "station-linux-x86_64",
     COMMANDER_IOS: "conn-ios-arm64",
 }
 _LOGICAL_IDS = {other: name for name, other in OTHER_IDS.items()}
@@ -87,7 +87,7 @@ def logical_artifact(name):
     return _LOGICAL_IDS.get(name, name)
 
 
-STATION = (STATION_LINUX, CONN_SERVER_DARWIN)
+STATION = (CONN_SERVER_LINUX, CONN_SERVER_DARWIN)
 LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
 LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"
 # The names a diff from a commit before the rename still carries.
@@ -101,7 +101,7 @@ PACKAGING_ALIASES = {
 # Linux only (release-binaries, `dns_changed`).
 BINARY_ARTIFACTS = {
     "orbit-hub": (HUB,),
-    "orbit-agent": (TECHNICIAN_LINUX, AGENT_DARWIN),
+    "orbit-agent": (AGENT_LINUX, AGENT_DARWIN),
     "orbit-dns": (DNS_LINUX,),
 }
 assert set(BINARY_ARTIFACTS) == set(plan.BINARIES)
@@ -138,7 +138,7 @@ PACKAGING = {
     f"{IOS}/project.yml": ((COMMANDER_IOS,), "the iPhone app's XcodeGen spec"),
     f"{IOS}/scripts/build-core.sh": ((COMMANDER_IOS,), "builds ConnCore.xcframework from conn-ffi"),
     f"{IOS}/scripts/ios-bindings.sh": ((COMMANDER_IOS,), "generates the committed Swift bindings"),
-    **{path: ((STATION_LINUX,), why) for path, why in (
+    **{path: ((CONN_SERVER_LINUX,), why) for path, why in (
         (LINUX_SERVER_WORKFLOW, "builds, publishes and verifies the Linux Conn Server on main"),
         (LINUX_SERVER_BUILD, "the Linux Conn Server build and archive checks that main runs"),
         (f"{SERVER}/tools/release/conn-server-verify.sh",
@@ -153,8 +153,8 @@ PACKAGING_TREES = {
 # The release workflows' build jobs (and everything above `jobs:`, such as `env:`).
 RELEASE_WORKFLOWS = {
     ".github/workflows/ci.yml": {
-        "release-binaries": (HUB, TECHNICIAN_LINUX, DNS_LINUX), "release-agent-darwin": (AGENT_DARWIN,)},
-    ".github/workflows/conn-server-release.yml": {"linux": (STATION_LINUX,), "macos": (CONN_SERVER_DARWIN,)},
+        "release-binaries": (HUB, AGENT_LINUX, DNS_LINUX), "release-agent-darwin": (AGENT_DARWIN,)},
+    ".github/workflows/conn-server-release.yml": {"linux": (CONN_SERVER_LINUX,), "macos": (CONN_SERVER_DARWIN,)},
     ".github/workflows/apple-signing-inputs.yml": {
         "build-conn-server": (CONN_SERVER_DARWIN,),
         "build-conn": (CONN_MACOS,),
@@ -206,7 +206,7 @@ _APPLE = {"target_family": {"unix"}, "unix": True, "windows": False, "target_ven
           "target_env": {""}, "target_pointer_width": {"64"}, "target_endian": {"little"}}
 _DARWIN = ("aarch64-apple-darwin", {**_APPLE, "target_os": {"macos"}, "target_arch": {"aarch64"}, "target_abi": {""}})
 RUST_TARGETS = {
-    STATION_LINUX: (("x86_64-unknown-linux-musl", {
+    CONN_SERVER_LINUX: (("x86_64-unknown-linux-musl", {
         "target_family": {"unix"}, "unix": True, "windows": False, "target_vendor": {"unknown"},
         "target_env": {"musl"}, "target_pointer_width": {"64"}, "target_endian": {"little"},
         "target_os": {"linux"}, "target_arch": {"x86_64"}, "target_abi": {""}}),),
@@ -908,7 +908,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     _remote_control(root, paths, result, base)
     station = _station_verdict(result, before, selection)
     if station["selected"] and publishing.enabled("builds-main"):
-        current_releases.append(STATION_LINUX)
+        current_releases.append(CONN_SERVER_LINUX)
 
     # The simulation removes only the recipe's own cause. Orbit's binaries are what plan.py releases for
     # the same diff without core.yaml: a cause that belongs to no single path (a manifest or lockfile
@@ -976,7 +976,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
 
 # The workflows whose Linux jobs build the Linux Conn Server (RELEASE_WORKFLOWS).
 STATION_WORKFLOWS = tuple(path for path, jobs in RELEASE_WORKFLOWS.items()
-                          if any(STATION_LINUX in ids for ids in jobs.values()))
+                          if any(CONN_SERVER_LINUX in ids for ids in jobs.values()))
 
 
 def _station_verdict(result, before, selection):
@@ -987,7 +987,7 @@ def _station_verdict(result, before, selection):
     paths themselves, and a check-coverage fallback (surfaces.py running every check for a file no
     check reads) is no release input. Orbit-only doubts (Orbit.app, a crates/ path in no member)
     never reach its build."""
-    reasons = list(result.artifacts.get(STATION_LINUX, []))
+    reasons = list(result.artifacts.get(CONN_SERVER_LINUX, []))
     if selection.clean:
         reasons += [f"every check runs cold: {why}" for why in selection.full]
     reasons += [f"{path}: unknown path, selected conservatively" for path in sorted(selection.unknown)

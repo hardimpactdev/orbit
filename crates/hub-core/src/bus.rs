@@ -9,6 +9,10 @@
 //! The Gateway reads every receipt through one durable consumer and hands it to the job waiting
 //! for that order. A receipt nobody waits for yet, because the Gateway restarted and the job of
 //! its running Operation has not asked again, goes back to the stream and comes again shortly.
+//!
+//! That consumer is [`stream::HUB_RECEIPTS`]. A Hub from before the rename reads [`stream::LEGACY_HUB_RECEIPTS`] and
+//! cannot start while the other holds the work queue, so a started Hub keeps the one it finds. It moves the receipts
+//! only once no release can switch back ([`Bus::read_receipts_from`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -16,15 +20,19 @@ use std::time::Duration;
 
 use async_nats::jetstream::{self, consumer, stream as js_stream};
 use futures::StreamExt as _;
-use orbit_proto::jetstream::{Acknowledge, ConsumerPullStream, Verdict, settle as settle_delivery};
+use orbit_proto::jetstream::{
+    Acknowledge, ConsumerPullStream, PullBackoff, Verdict, settle as settle_delivery,
+};
 use orbit_proto::{ActionResult, Order, Receipt, rpc, stream, subject};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// How long the stream keeps an order no agent pulled.
 const ORDER_AGE: Duration = Duration::from_secs(24 * 3600);
 /// How long a pulled order may go without an acknowledgement or a progress acknowledgement
 /// before JetStream sends it again.
 pub(crate) const ACK_WAIT: Duration = Duration::from_secs(30);
+/// How long a move of the receipts waits for JetStream to confirm the last acknowledgement.
+const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 /// How soon a send tries again to store an order NATS did not take.
 const STORE_RETRY: Duration = Duration::from_secs(1);
 /// Maximum retry budget for transient `NoResponders` on a node that is online or undergoing a
@@ -104,6 +112,9 @@ pub struct Bus {
     prefix: String,
     waiters: Mutex<HashMap<String, Waiter>>,
     consumers: Mutex<HashSet<String>>,
+    /// The durable consumer the receipts are to be read from, and the one the router reads now.
+    receipts_wanted: watch::Sender<&'static str>,
+    receipts_read: watch::Sender<Option<&'static str>>,
     /// Tests: the agent that takes every order in place of JetStream.
     #[cfg(any(test, feature = "test-fixtures"))]
     agent: Option<std::sync::Arc<fake::Agent>>,
@@ -119,6 +130,8 @@ impl Bus {
             prefix: prefix.to_owned(),
             waiters: Mutex::default(),
             consumers: Mutex::default(),
+            receipts_wanted: watch::Sender::new(stream::HUB_RECEIPTS),
+            receipts_read: watch::Sender::new(None),
             #[cfg(any(test, feature = "test-fixtures"))]
             agent: None,
             #[cfg(any(test, feature = "test-fixtures"))]
@@ -190,7 +203,8 @@ impl Bus {
         self.agent.as_ref()
     }
 
-    /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them.
+    /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them. A receipts consumer
+    /// under its former name is kept too: the release that started this Hub may still switch back to one that reads it.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
         let work_queue = |name: String, subjects: String| js_stream::Config {
             name,
@@ -229,18 +243,110 @@ impl Bus {
             ))
             .await
             .map_err(|e| anyhow::anyhow!("receipts stream: {e}"))?;
-        receipts
-            .get_or_create_consumer(
-                stream::GATEWAY_RECEIPTS,
-                consumer::pull::Config {
-                    durable_name: Some(stream::GATEWAY_RECEIPTS.into()),
-                    ack_policy: consumer::AckPolicy::Explicit,
-                    ack_wait: ACK_WAIT,
-                    ..Default::default()
-                },
-            )
+        let name = match receipts.consumer_info(stream::LEGACY_HUB_RECEIPTS).await {
+            Ok(_) => stream::LEGACY_HUB_RECEIPTS,
+            Err(e) if missing_consumer(&e) => stream::HUB_RECEIPTS,
+            Err(e) => anyhow::bail!("receipts consumer: {e}"),
+        };
+        let consumer = receipts_consumer(&receipts, name).await?;
+        self.receipts_wanted.send_replace(name);
+        Ok(consumer)
+    }
+
+    /// Has the router read the receipts from the durable consumer `name` ([`stream::HUB_RECEIPTS`] or
+    /// [`stream::LEGACY_HUB_RECEIPTS`]), and waits until it does. Nothing happens when it already does. A router that has
+    /// not started yet starts with the move.
+    ///
+    /// # Errors
+    ///
+    /// The move failed or took too long. The router goes on with the consumer there is.
+    pub async fn read_receipts_from(&self, name: &'static str) -> Result<(), String> {
+        let mut read = self.receipts_read.subscribe();
+        self.receipts_wanted.send_replace(name);
+        if read.borrow().is_none() {
+            return Ok(());
+        }
+        let mut wanted = self.receipts_wanted.subscribe();
+        let moved = async {
+            tokio::select! {
+                biased;
+                read = read.wait_for(|read| *read == Some(name)) => read.is_ok(),
+                // The router gave the move up, or another caller asked for the other one.
+                _ = wanted.wait_for(|wanted| *wanted != name) => false,
+            }
+        };
+        match tokio::time::timeout(ACK_WAIT, moved).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("the receipts could not be moved to {name}")),
+            Err(_) => Err(format!("receipts are not read from {name} yet")),
+        }
+    }
+
+    /// Moves the receipts from the durable consumer `from` to `to` after the router stopped reading `from`. `settled`
+    /// is the last receipt it acknowledged.
+    ///
+    /// The work queue refuses a second consumer, so `from` goes first. JetStream applies acknowledgements in the order
+    /// they were sent: once it confirms `settled` again, every receipt a job took has left the stream. What stays there
+    /// is unsettled, and `to` delivers all of it. A Hub that stops in between makes the missing consumer at its start.
+    async fn move_receipts(
+        &self,
+        from: &str,
+        to: &str,
+        settled: Option<impl Acknowledge>,
+    ) -> anyhow::Result<jetstream::consumer::PullConsumer> {
+        if let Some(settled) = settled {
+            // Unconfirmed, a settled receipt may only come once more, to nobody who waits for it.
+            match tokio::time::timeout(CONFIRM_WAIT, settled.acknowledge_confirmed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(%err, from, "receipt acknowledgement not confirmed"),
+                Err(_) => tracing::warn!(from, "receipt acknowledgement not confirmed in time"),
+            }
+        }
+        let receipts = self
+            .js
+            .get_stream(stream::receipts(&self.prefix))
             .await
-            .map_err(|e| anyhow::anyhow!("receipts consumer: {e}"))
+            .map_err(|e| anyhow::anyhow!("receipts stream: {e}"))?;
+        receipts
+            .delete_consumer(from)
+            .await
+            .map_err(|e| anyhow::anyhow!("delete receipts consumer {from}: {e}"))?;
+        let consumer = receipts_consumer(&receipts, to).await?;
+        tracing::info!(from, to, "receipts moved to another durable consumer");
+        Ok(consumer)
+    }
+
+    /// The one consumer to go on with after a move from `from` to `to` that failed: `from` while it exists, else `to`.
+    /// Asks until the broker answers, as a pull does, for without receipts no Operation can finish.
+    async fn recover_receipts(
+        &self,
+        from: &'static str,
+        to: &'static str,
+    ) -> (jetstream::consumer::PullConsumer, &'static str) {
+        let mut backoff = PullBackoff::default_pull();
+        loop {
+            let found = async {
+                let receipts = self
+                    .js
+                    .get_stream(stream::receipts(&self.prefix))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("receipts stream: {e}"))?;
+                let name = match receipts.consumer_info(from).await {
+                    Ok(_) => from,
+                    Err(e) if missing_consumer(&e) => to,
+                    Err(e) => anyhow::bail!("receipts consumer {from}: {e}"),
+                };
+                anyhow::Ok((receipts_consumer(&receipts, name).await?, name))
+            };
+            match found.await {
+                Ok(found) => return found,
+                Err(err) => {
+                    let delay = backoff.next_delay();
+                    tracing::warn!(%err, ?delay, "could not find the receipts consumer; retrying");
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
     }
 
     /// Makes the durable consumer the node's agent pulls its orders from, once per node.
@@ -570,25 +676,75 @@ impl Bus {
     /// Operation an order id names, what becomes of a receipt nobody waits for yet
     /// ([`ReceiptFate`]): one for a queued or running Operation is kept for the job that resumes
     /// it, and one whose Operation could not be read comes back later.
+    ///
+    /// When [`Bus::read_receipts_from`] asks for the other durable consumer, it settles the receipt at hand, moves the
+    /// rest there and reads on. A move that fails never ends it: it goes on with the consumer there is.
     pub async fn route_receipts<F, Fut>(
         &self,
-        consumer: jetstream::consumer::PullConsumer,
+        mut consumer: jetstream::consumer::PullConsumer,
         fate: F,
     ) -> anyhow::Result<()>
     where
         F: Fn(String) -> Fut,
         Fut: Future<Output = ReceiptFate>,
     {
-        let messages = ConsumerPullStream::from_consumer(consumer);
-        self.route_receipt_stream(messages, fate).await
+        let mut reading = if consumer.cached_info().name == stream::LEGACY_HUB_RECEIPTS {
+            stream::LEGACY_HUB_RECEIPTS
+        } else {
+            stream::HUB_RECEIPTS
+        };
+        // Set after a failed move: JetStream may still carry out a deletion whose answer was lost.
+        let mut unsure = false;
+        loop {
+            self.receipts_read.send_replace(Some(reading));
+            let mut asked = self.receipts_wanted.subscribe();
+            let interrupted = Box::pin(async move {
+                let asked = asked.wait_for(|name| *name != reading);
+                if unsure {
+                    let _ = tokio::time::timeout(ACK_WAIT, asked).await;
+                } else {
+                    let _ = asked.await;
+                }
+            });
+            let messages = ConsumerPullStream::from_consumer(consumer).take_until(interrupted);
+            let routed = self.route_receipt_stream(messages, &fate).await;
+            let to = *self.receipts_wanted.borrow();
+            let failed = match routed {
+                Ok(settled) if to != reading => {
+                    match self.move_receipts(reading, to, settled).await {
+                        Ok(moved) => {
+                            (consumer, reading, unsure) = (moved, to, false);
+                            continue;
+                        }
+                        Err(err) => Some(err),
+                    }
+                }
+                // The second look after a failed move.
+                Ok(_) if unsure => None,
+                Ok(_) => anyhow::bail!("receipt consumer ended"),
+                Err(err) if unsure => Some(err),
+                Err(err) => return Err(err),
+            };
+            unsure = failed.is_some();
+            if let Some(err) = failed {
+                tracing::warn!(%err, from = reading, "receipts were not moved; looking for their consumer");
+            }
+            (consumer, reading) = self
+                .recover_receipts(reading, other_receipts(reading))
+                .await;
+            // Tells the caller which one it is, and asks for no other move by itself.
+            self.receipts_read.send_replace(Some(reading));
+            self.receipts_wanted.send_replace(reading);
+        }
     }
 
-    /// Routes receipt deliveries from `messages`, settling each through [`settle_delivery`].
+    /// Routes receipt deliveries from `messages` until they end, settling each through [`settle_delivery`]. Answers the
+    /// last one it acknowledged.
     async fn route_receipt_stream<S, M, E, F, Fut>(
         &self,
         mut messages: S,
         fate: F,
-    ) -> anyhow::Result<()>
+    ) -> anyhow::Result<Option<M>>
     where
         S: futures::Stream<Item = Result<M, E>> + Unpin,
         M: ReceiptDelivery,
@@ -596,6 +752,7 @@ impl Bus {
         F: Fn(String) -> Fut,
         Fut: Future<Output = ReceiptFate>,
     {
+        let mut acknowledged = None;
         while let Some(message) = messages.next().await {
             let message = message.map_err(|e| anyhow::anyhow!("receipts: {e}"))?;
             let Some(node) =
@@ -621,11 +778,42 @@ impl Bus {
                 Delivery::Unclaimed => Some(fate(order.clone()).await),
                 Delivery::Taken | Delivery::WrongNode => None,
             };
-            let delivered = message.delivered();
-            settle_receipt(&message, verdict(delivery, fate, delivered), &order).await;
+            let verdict = verdict(delivery, fate, message.delivered());
+            settle_receipt(&message, verdict, &order).await;
+            if verdict == Verdict::Ack {
+                acknowledged = Some(message);
+            }
         }
-        anyhow::bail!("receipt consumer ended")
+        Ok(acknowledged)
     }
+}
+
+/// The other name of the receipts consumer.
+fn other_receipts(name: &str) -> &'static str {
+    if name == stream::HUB_RECEIPTS {
+        stream::LEGACY_HUB_RECEIPTS
+    } else {
+        stream::HUB_RECEIPTS
+    }
+}
+
+/// Makes the durable consumer `name` of the receipts stream, or keeps it.
+async fn receipts_consumer(
+    receipts: &js_stream::Stream,
+    name: &str,
+) -> anyhow::Result<jetstream::consumer::PullConsumer> {
+    receipts
+        .get_or_create_consumer(
+            name,
+            consumer::pull::Config {
+                durable_name: Some(name.to_owned()),
+                ack_policy: consumer::AckPolicy::Explicit,
+                ack_wait: ACK_WAIT,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("receipts consumer {name}: {e}"))
 }
 
 /// What the receipt router reads from one JetStream delivery.
@@ -1240,12 +1428,21 @@ pub mod test_nats {
 
     impl Nats {
         pub async fn start() -> Self {
+            Self::start_with("").await
+        }
+
+        /// [`Self::start`] with `config` as its config file.
+        pub async fn start_with(config: &str) -> Self {
             let bin = std::env::var("ORBIT_TEST_NATS_SERVER")
                 .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
             let store = tempfile::tempdir().expect("create a NATS fixture directory");
             let ports = store.path().join("ports");
             std::fs::create_dir(&ports).expect("create the ports directory");
+            let file = store.path().join("nats.conf");
+            std::fs::write(&file, config).expect("write the NATS config");
             let child = std::process::Command::new(bin)
+                .arg("-c")
+                .arg(file)
                 .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
                 .arg(store.path().join("store"))
                 .arg("--ports_file_dir")
@@ -1265,6 +1462,14 @@ pub mod test_nats {
 
         pub async fn connect(&self) -> async_nats::Client {
             async_nats::connect(&self.url)
+                .await
+                .expect("connect to the test NATS server")
+        }
+
+        /// [`Self::connect`] as `user` of the config, whose password is its name.
+        pub async fn connect_as(&self, user: &str) -> async_nats::Client {
+            async_nats::ConnectOptions::with_user_and_password(user.into(), user.into())
+                .connect(&self.url)
                 .await
                 .expect("connect to the test NATS server")
         }
@@ -1502,6 +1707,185 @@ mod tests {
         );
     }
 
+    /// Stores a receipt of `order` from node `beast`, as its agent does.
+    async fn store_receipt(js: &jetstream::Context, order: &str) {
+        let receipt = Receipt {
+            order: order.into(),
+            result: ActionResult::success(uuid::Uuid::nil(), json!({"ran": order})),
+        };
+        js.publish(
+            subject::receipts("orbit", "beast"),
+            serde_json::to_vec(&receipt).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    }
+
+    /// The rename of the receipts consumer, on a fleet whose former Hub left one receipt delivered but unsettled and one
+    /// undelivered. The new Hub reads on under the former name, so that Hub can still take over again. The handover then
+    /// moves every unsettled receipt and no settled one, with one consumer on the work queue at any time, and back.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn receipts_move_to_the_renamed_consumer_without_loss_or_a_second_claim() {
+        let nats = Nats::start().await;
+        let js = jetstream::new(nats.connect().await);
+        let receipts = js
+            .create_stream(js_stream::Config {
+                name: stream::receipts("orbit"),
+                subjects: vec![subject::receipts_all("orbit")],
+                retention: js_stream::RetentionPolicy::WorkQueue,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let former = receipts_consumer(&receipts, stream::LEGACY_HUB_RECEIPTS)
+            .await
+            .unwrap();
+        // Why the former name stays until no release can switch back.
+        receipts_consumer(&receipts, stream::HUB_RECEIPTS)
+            .await
+            .expect_err("a work queue takes one consumer");
+        for order in ["op.in-flight", "op.waiting"] {
+            store_receipt(&js, order).await;
+        }
+        let mut delivered = former.fetch().max_messages(1).messages().await.unwrap();
+        let in_flight = delivered.next().await;
+        assert!(in_flight.unwrap().is_ok(), "delivered and never settled");
+
+        let bus = std::sync::Arc::new(Bus::new(nats.connect().await, "orbit"));
+        let consumer = bus.setup().await.unwrap();
+        assert_eq!(consumer.cached_info().name, stream::LEGACY_HUB_RECEIPTS);
+        let unclaimed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (router, log) = (
+            std::sync::Arc::clone(&bus),
+            std::sync::Arc::clone(&unclaimed),
+        );
+        let routing = tokio::spawn(async move {
+            router
+                .route_receipts(consumer, |order| {
+                    log.lock().unwrap().push(order);
+                    async { ReceiptFate::Keep }
+                })
+                .await
+        });
+        let taken = async |order: &str| {
+            let result = bus.wait_for("beast", order);
+            tokio::time::timeout(Duration::from_secs(10), result)
+                .await
+                .expect("the receipt arrives")
+                .unwrap()
+                .output
+        };
+        let consumers = async || {
+            let names = receipts.consumer_names();
+            names.map(Result::unwrap).collect::<Vec<_>>().await
+        };
+        assert_eq!(taken("op.waiting").await, json!({"ran": "op.waiting"}));
+        assert_eq!(consumers().await, [stream::LEGACY_HUB_RECEIPTS]);
+
+        // Settled right before the move: its acknowledgement is still on the way.
+        let settled = bus.wait_for("beast", "op.settled");
+        store_receipt(&js, "op.settled").await;
+        settled.await.unwrap();
+        unclaimed.lock().unwrap().clear();
+        bus.read_receipts_from(stream::HUB_RECEIPTS).await.unwrap();
+        assert_eq!(consumers().await, [stream::HUB_RECEIPTS]);
+        assert_eq!(taken("op.in-flight").await, json!({"ran": "op.in-flight"}));
+        store_receipt(&js, "op.later").await;
+        assert_eq!(taken("op.later").await, json!({"ran": "op.later"}));
+
+        // Back for a Hub from before the rename, with nothing settled yet in this turn's queue.
+        store_receipt(&js, "op.kept").await;
+        bus.read_receipts_from(stream::LEGACY_HUB_RECEIPTS)
+            .await
+            .unwrap();
+        assert_eq!(consumers().await, [stream::LEGACY_HUB_RECEIPTS]);
+        assert_eq!(taken("op.kept").await, json!({"ran": "op.kept"}));
+        for order in ["op.waiting", "op.settled"] {
+            assert!(
+                !unclaimed.lock().unwrap().iter().any(|seen| seen == order),
+                "{order} came a second time"
+            );
+        }
+        assert!(!routing.is_finished());
+
+        // A Hub that stopped between the two steps left no consumer: the next one starts on the present name.
+        routing.abort();
+        receipts
+            .delete_consumer(stream::LEGACY_HUB_RECEIPTS)
+            .await
+            .unwrap();
+        let next = Bus::new(nats.connect().await, "orbit");
+        let consumer = next.setup().await.unwrap();
+        assert_eq!(consumer.cached_info().name, stream::HUB_RECEIPTS);
+    }
+
+    /// A broker that does not answer the deletion in time: the handover fails, the caller learns it, and the router goes on
+    /// with the former consumer. When the broker carries the deletion out after all, the router takes the present one.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn a_handover_the_broker_does_not_answer_never_ends_the_receipt_router() {
+        // A refused request is never answered, so it times out like one a busy broker drops.
+        let nats = Nats::start_with(&format!(
+            r#"authorization {{ users: [
+                {{ user: admin, password: admin }}
+                {{ user: hub, password: hub, permissions: {{ publish: {{
+                    allow: ">", deny: "$JS.API.CONSUMER.DELETE.ORBIT_RECEIPTS.{}" }} }} }}
+            ] }}"#,
+            stream::LEGACY_HUB_RECEIPTS
+        ))
+        .await;
+        let js = jetstream::new(nats.connect_as("admin").await);
+        let bus = std::sync::Arc::new(Bus::new(nats.connect_as("hub").await, "orbit"));
+        bus.setup().await.unwrap();
+        let receipts = js.get_stream(stream::receipts("orbit")).await.unwrap();
+        receipts
+            .delete_consumer(stream::HUB_RECEIPTS)
+            .await
+            .unwrap();
+        receipts_consumer(&receipts, stream::LEGACY_HUB_RECEIPTS)
+            .await
+            .unwrap();
+        let consumer = bus.setup().await.unwrap();
+        let router = std::sync::Arc::clone(&bus);
+        let routing = tokio::spawn(async move {
+            router
+                .route_receipts(consumer, |_| async { ReceiptFate::Keep })
+                .await
+        });
+        let takes = async |order: &str| {
+            let result = bus.wait_for("beast", order);
+            store_receipt(&js, order).await;
+            tokio::time::timeout(Duration::from_secs(20), result)
+                .await
+                .expect("the receipt arrives")
+                .unwrap();
+        };
+        let consumers = async || {
+            let names = receipts.consumer_names();
+            names.map(Result::unwrap).collect::<Vec<_>>().await
+        };
+        takes("op.before").await;
+
+        let refused = bus.read_receipts_from(stream::HUB_RECEIPTS).await;
+        assert!(refused.unwrap_err().contains("could not be moved"));
+        assert!(!routing.is_finished());
+        assert_eq!(consumers().await, [stream::LEGACY_HUB_RECEIPTS]);
+        takes("op.after-failure").await;
+
+        receipts
+            .delete_consumer(stream::LEGACY_HUB_RECEIPTS)
+            .await
+            .unwrap();
+        takes("op.after-late-deletion").await;
+        assert_eq!(consumers().await, [stream::HUB_RECEIPTS]);
+        bus.read_receipts_from(stream::HUB_RECEIPTS).await.unwrap();
+        assert!(!routing.is_finished());
+        routing.abort();
+    }
+
     struct FakeReceipt {
         subject: String,
         payload: Vec<u8>,
@@ -1624,6 +2008,7 @@ mod tests {
         let err = bus
             .route_receipt_stream(stream, |_| async { ReceiptFate::Keep })
             .await
+            .map(drop)
             .unwrap_err();
         assert!(err.to_string().contains("consumer deleted"), "{err:#}");
         assert_eq!(bad_subject_acks.sent(), [Sent::Term]);

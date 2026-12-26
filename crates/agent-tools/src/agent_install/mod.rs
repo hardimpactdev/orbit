@@ -69,8 +69,9 @@ pub const MANAGER: &str = "agent";
 pub const ORBIT_MANAGER: &str = "orbit";
 /// The agent Tool's package.
 pub const PACKAGE: &str = "orbit-agent";
-/// The release manifest component the agent Tool installs (`technician-<platform>` entries).
-pub const COMPONENT: &str = "technician";
+/// The release manifest component the agent Tool installs (`agent-<platform>` entries), and its name before the rename,
+/// which stored pins still have.
+pub const COMPONENTS: &[&str] = &["agent", "technician"];
 /// The argument that starts the binary as the swap: `orbit-agent agent-install-swap <plan>`.
 pub const SWAP_ARG: &str = "agent-install-swap";
 const VERSION_MARKER: &str = ".orbit-version";
@@ -240,8 +241,8 @@ fn pin(input: &ToolInput) -> Result<Pin<'_>, ToolError> {
         )
     })?;
     release.validate()?;
-    // A pin from the promoted release manifest must be this host's Technician build.
-    release.check_manifest(Some(COMPONENT), &tarball::host_platform())?;
+    // A pin from the promoted release manifest must be this host's Agent build.
+    release.check_manifest(Some(COMPONENTS), &tarball::host_platform())?;
     if release.unit.is_some() {
         return Err(ToolError::new(
             "tool.release_invalid",

@@ -1390,12 +1390,14 @@ pub(crate) async fn run_with_deps(
 ) -> Result<Value, ActionError> {
     let result = execute_install(env, fetcher, verifier, params, controls).await;
     match result {
-        Ok(receipt) => serde_json::to_value(receipt).map_err(|_| {
-            ActionError::coded(
-                error_code::STATE_FAILED,
-                "failed to encode macos.app_install receipt",
-            )
-        }),
+        Ok(receipt) => serde_json::to_value(receipt)
+            .map(|receipt| app_sign::answer_as_asked(params, receipt))
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::STATE_FAILED,
+                    "failed to encode macos.app_install receipt",
+                )
+            }),
         Err(err) => Err(sanitize_install_error(err)),
     }
 }
@@ -5360,7 +5362,6 @@ mod tests {
                 }
             } else {
                 match name {
-                    "Factory Portal.app" => ApprovedHelper::FactoryPortal.identifier().to_owned(),
                     "Conn Server.app" => override_id
                         .unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned()),
                     "Orbit.app" => {
@@ -6887,26 +6888,6 @@ mod tests {
         icon_bytes: Option<&[u8]>,
         extra_macos_binary: Option<&str>,
     ) -> (Vec<u8>, String) {
-        build_station_zip_with_portal(
-            bundle_id,
-            version,
-            commit,
-            icon_plist,
-            icon_bytes,
-            extra_macos_binary,
-            false,
-        )
-    }
-
-    fn build_station_zip_with_portal(
-        bundle_id: &str,
-        version: &str,
-        commit: &str,
-        icon_plist: Option<&str>,
-        icon_bytes: Option<&[u8]>,
-        extra_macos_binary: Option<&str>,
-        include_portal: bool,
-    ) -> (Vec<u8>, String) {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut cursor);
@@ -6960,61 +6941,6 @@ mod tests {
             )
             .unwrap();
             zip.write_all(b"export const ok = true;\n").unwrap();
-
-            if include_portal {
-                zip.add_directory("Conn Server.app/Contents/Helpers/", dir_opts)
-                    .unwrap();
-                zip.add_directory(
-                    "Conn Server.app/Contents/Helpers/Factory Portal.app/",
-                    dir_opts,
-                )
-                .unwrap();
-                zip.add_directory(
-                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/",
-                    dir_opts,
-                )
-                .unwrap();
-                zip.add_directory(
-                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/",
-                    dir_opts,
-                )
-                .unwrap();
-                zip.add_directory(
-                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/",
-                    dir_opts,
-                )
-                .unwrap();
-                zip.start_file(
-                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Info.plist",
-                    file_opts,
-                )
-                .unwrap();
-                zip.write_all(
-                    format!(
-                        r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.nckrtl.conn-screen</string>
-  <key>CFBundleExecutable</key><string>ConnScreen</string>
-  <key>CFBundleShortVersionString</key><string>{version}</string>
-</dict></plist>"#
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-                zip.start_file(
-                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
-                    exec_opts,
-                )
-                .unwrap();
-                zip.write_all(format!("#!/bin/sh\necho portal-{commit}\n").as_bytes())
-                    .unwrap();
-                zip.start_file(
-                    "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/com.nckrtl.conn-screen.plist",
-                    file_opts,
-                )
-                .unwrap();
-                zip.write_all(b"<plist><dict/></plist>\n").unwrap();
-            }
 
             zip.finish().unwrap();
         }
@@ -7159,16 +7085,15 @@ mod tests {
 
     #[tokio::test]
     async fn station_valid_bundle_installs_short_circuits_and_upgrades_with_rollback() {
-        // Upgrade from a signed release with the earlier bundle ID and the retired helper to a
-        // helper-free Station with the current ID.
-        let (v1_zip, v1_sha) = build_station_zip_with_portal(
+        // Upgrade from a signed release with the earlier bundle ID, on a Mac whose installed copy still has the retired
+        // helper, to a Conn Server with the current ID.
+        let (v1_zip, v1_sha) = build_station_zip(
             "com.nckrtl.conn-server",
             "0.8.1",
             COMMIT_V1,
             Some("AppIcon"),
             Some(b"icns-station-v1"),
             None,
-            true,
         );
         let (v2_zip, v2_sha) = build_station_zip(
             "dev.hardimpact.conn.server",
@@ -7231,9 +7156,12 @@ mod tests {
             },
         );
 
+        // What an earlier Agent installed inside the bundle.
+        const RETIRED_HELPER: &str =
+            "Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen";
         // A running legacy job must be left alone even when the bundle contains its binary.
         let retired_target = format!("gui/{uid}/com.nckrtl.conn-screen");
-        let retired_exec = live_app.join(ApprovedHelper::FactoryPortal.relative_path());
+        let retired_exec = live_app.join(RETIRED_HELPER);
         verifier.set_launchd_job(
             &retired_target,
             FakeLaunchdJob {
@@ -7259,18 +7187,20 @@ mod tests {
         );
         order_v1.expected_bundle_id = "com.nckrtl.conn-server".into();
         *verifier.bundle_id_override.lock().unwrap() = Some(order_v1.expected_bundle_id.clone());
-        let receipt_v1: AppInstallReceipt = serde_json::from_value(
-            run_with_deps(
-                &env,
-                &fetcher,
-                verifier.clone(),
-                &serde_json::to_value(&order_v1).unwrap(),
-                &RunControls::default(),
-            )
-            .await
-            .expect("station v1 install should succeed"),
+        // An earlier Hub, or a rolled back one, sends the former name and expects it back.
+        let mut former_order = serde_json::to_value(&order_v1).unwrap();
+        former_order["app"] = json!("station");
+        let answer = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &former_order,
+            &RunControls::default(),
         )
-        .unwrap();
+        .await
+        .expect("station v1 install should succeed");
+        assert_eq!(answer["app"], "station");
+        let receipt_v1: AppInstallReceipt = serde_json::from_value(answer).unwrap();
         assert_eq!(receipt_v1.app, ApprovedMacApp::Station);
         assert_eq!(receipt_v1.outcome, AppInstallOutcome::Installed);
         assert_eq!(receipt_v1.install_path, live_app.display().to_string());
@@ -7304,6 +7234,9 @@ mod tests {
         .unwrap();
         assert_eq!(receipt_same.outcome, AppInstallOutcome::Unchanged);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        fs::create_dir_all(retired_exec.parent().unwrap()).unwrap();
+        fs::write(&retired_exec, "#!/bin/sh\n").unwrap();
 
         // Upgrading to v2 (with CFBundleIconFile = AppIcon.icns) swaps atomically, kickstarts the
         // LaunchAgent onto PID 1003, and retains v1 rollback copy.
@@ -7362,21 +7295,7 @@ mod tests {
         assert!(prev_exec.contains(COMMIT_V1));
 
         let previous = rollback_slots[0].join("Conn Server.app");
-        assert!(
-            previous
-                .join(ApprovedHelper::FactoryPortal.relative_path())
-                .is_file()
-        );
-        *verifier.bundle_id_override.lock().unwrap() = Some(order_v1.expected_bundle_id.clone());
-        let spec = resolve_install_spec(&env, &order_v1).unwrap();
-        verify_bundle_against_order(
-            &previous,
-            &order_v1,
-            &spec,
-            verifier.as_ref(),
-            &RunControls::default(),
-        )
-        .expect("legacy rollback copy still verifies");
+        assert!(previous.join(RETIRED_HELPER).is_file());
         assert_eq!(
             *verifier.kickstart_calls.lock().unwrap(),
             [target.clone(), target]

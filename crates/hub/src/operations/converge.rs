@@ -647,7 +647,7 @@ async fn prepare(
     let standalone = !agent_fleet
         && observed
             .as_ref()
-            .and_then(|s| s.station_observation.as_ref())
+            .and_then(|s| s.conn_server_observation.as_ref())
             .is_some_and(|o| o.host.is_some());
     let station = if target.roles.iter().any(|(role, _)| role == "app-dev") || standalone {
         crate::gateway_release::station::station_target(&node).await?
@@ -816,7 +816,7 @@ async fn apply(
             if !work.roles.iter().any(|role| role == "app-dev") {
                 attach_station(&mut params, &target.node, &state.github_api).await?;
             }
-            if params.get("station").is_none() {
+            if params.get("conn_server").is_none() {
                 return Err(JobError::coded(
                     "conn.conn_server_release_missing",
                     "no verified host Station pin at dispatch",
@@ -1146,7 +1146,7 @@ pub(crate) async fn role_params(
         // Mint the ephemeral 35-minute presigned S3 GET URL ONLY at dispatch time inside the
         // sealed `node.converge` payload (never persisted to `operations`, `operation_steps`, or logs).
         // Without an active release at or above the reader-capable floor
-        // (`station::STATION_FLOOR_COMMIT`, by commit ancestry) the payload carries no `station`:
+        // (`station::STATION_FLOOR_COMMIT`, by commit ancestry) the payload carries no `conn_server`:
         // the agent keeps running existing Instances on their installed Station and refuses to
         // create new ones.
         if node.agent && node.platform == "linux" {
@@ -1167,7 +1167,7 @@ async fn attach_provider_clis(params: &mut Value, node: &str) -> Result<(), Stri
 
 async fn attach_station(params: &mut Value, node: &str, github_api: &str) -> Result<(), String> {
     match crate::gateway_release::station::mint_active_station_pin(github_api).await {
-        Ok(station) => params["station"] = json!(station),
+        Ok(pin) => params["conn_server"] = json!(pin),
         Err(err) if err.is_unavailable() => {
             tracing::warn!(
                 %node,

@@ -278,7 +278,7 @@ impl Unit {
             converge_with_hooks(
                 &self.host(),
                 &ctx,
-                &json!({"roles":[],"host_station":pin.is_some(),"provider_cli":true,"station":pin}),
+                &json!({"roles":[],"host_station":pin.is_some(),"provider_cli":true,"conn_server":pin}),
                 || Ok(()),
                 |_, _| unreachable!(),
                 |_, _| Ok(()),

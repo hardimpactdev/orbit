@@ -1464,7 +1464,7 @@ mod release_tests {
             source: "orbit-agent".into(),
             unit: None,
             manifest: Some(Box::new(ReleaseManifest {
-                component: "technician".into(),
+                component: "agent".into(),
                 platform: "linux-x86_64".into(),
                 binary_sha256: Some("b".repeat(64)),
             })),

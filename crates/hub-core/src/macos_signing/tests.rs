@@ -1555,6 +1555,40 @@ fn approved_technician(bytes: &[u8]) -> ApprovedBinaryRelease {
     .expect("valid approved Darwin Technician release")
 }
 
+/// The fingerprint of a signing request outlives the rename: it is stored with the idempotency key and in every retained
+/// binding, so another one for the same request would refuse a commit that is already signed.
+#[test]
+fn a_signing_fingerprint_keeps_the_names_it_was_stored_with() {
+    let sha = "a".repeat(64);
+    for (request, stored) in [
+        (
+            sample_station_artifact_request("k"),
+            format!(
+                r#"{{"scope":"macos.app_sign","policy":"agent-station","bundle":"station","repository":"{APPROVED_REPOSITORY}","release_version":"0.7.8","source_commit":"{SAMPLE_COMMIT}","input_sha256":"{sha}","input_bytes":7}}"#
+            ),
+        ),
+        (
+            sample_technician_request("k"),
+            format!(
+                r#"{{"scope":"macos.app_sign","policy":"darwin-technician","binary":"darwin_technician","repository":"{APPROVED_REPOSITORY}","source_commit":"{SAMPLE_COMMIT}","input_sha256":"{sha}","input_bytes":7}}"#
+            ),
+        ),
+    ] {
+        assert_eq!(
+            artifact_fingerprint(&request.artifact, &sha, 7),
+            HEXLOWER.encode(&Sha256::digest(stored.as_bytes())),
+            "{stored}"
+        );
+    }
+    // What such an Operation recorded still names the same target.
+    assert!(stored_as(Some(&json!("station")), ApprovedBundle::Station));
+    assert!(stored_as(
+        Some(&json!("conn_server")),
+        ApprovedBundle::Station
+    ));
+    assert!(!stored_as(Some(&json!("orbit")), ApprovedBundle::Station));
+}
+
 fn sample_technician_request(key: &str) -> SignArtifactRequest {
     SignArtifactRequest::new(approved_technician(UNSIGNED_TAR_GZ), key).expect("valid request")
 }
@@ -3601,7 +3635,7 @@ fn commander_approval_requires_valid_signed_cef_binding_and_preserves_existing_f
     let legacy_station_payload = serde_json::to_vec(&json!({
         "scope": action::MACOS_APP_SIGN,
         "policy": "agent-station",
-        "bundle": ApprovedBundle::Station,
+        "bundle": "station",
         "repository": APPROVED_REPOSITORY,
         "release_version": "0.7.8",
         "source_commit": SAMPLE_COMMIT,
@@ -3672,7 +3706,7 @@ fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_in
         COMMANDER_NESTED_CEF_HOST_HELPERS[..4].to_vec(),
         [
             COMMANDER_NESTED_CEF_HOST_HELPERS,
-            &[ApprovedHelper::FactoryPortal],
+            &[ApprovedHelper::RemoteControlHelper],
         ]
         .concat(),
         [
@@ -4867,7 +4901,7 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn verify_retained_station_signing_accepts_legacy_helper_and_rejects_mismatch(
+async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismatch(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -4932,36 +4966,40 @@ async fn verify_retained_station_signing_accepts_legacy_helper_and_rejects_misma
         .is_err()
     );
 
-    // Retained releases must match their original helper inventory in both directions.
-    let mut legacy_op = retained.signed.operation.clone();
-    legacy_op.input["helpers"] = json!(["factory_portal"]);
-    let mismatched_op = legacy_op.clone();
-    legacy_op.result.as_mut().expect("result")["receipt"]["signed_helpers"] =
-        json!(["factory_portal"]);
-
+    // An Operation recorded before the rename names the same bundle.
+    let mut former = retained.signed.operation.clone();
+    former.input["bundle"] = json!("station");
+    former.result.as_mut().expect("result")["receipt"]["bundle"] = json!("station");
     let verified = verify_retained_station_signing(
         &s,
         &caller,
-        &legacy_op,
+        &former,
         SAMPLE_COMMIT,
         sha256_hex(UNSIGNED_ZIP).as_str(),
     )
     .await
-    .expect("older Station with a signed helper must stay deliverable");
+    .expect("a release signed before the rename stays deliverable");
     assert_eq!(verified.signed_sha256, sha256_hex(SIGNED_ZIP));
     assert_eq!(verified.signed_bytes, SIGNED_ZIP.len() as u64);
 
-    // A receipt missing the original helper must fail closed.
-    let err = verify_retained_station_signing(
-        &s,
-        &caller,
-        &mismatched_op,
-        SAMPLE_COMMIT,
-        sha256_hex(UNSIGNED_ZIP).as_str(),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.code(), error_code::BAD_RECEIPT);
+    // One that still has the retired helper does not, whether or not its receipt lists it.
+    let mut unlisted = retained.signed.operation.clone();
+    unlisted.input["helpers"] = json!(["factory_portal"]);
+    let mut listed = unlisted.clone();
+    listed.result.as_mut().expect("result")["receipt"]["signed_helpers"] =
+        json!(["factory_portal"]);
+    for operation in [&unlisted, &listed] {
+        let err = verify_retained_station_signing(
+            &s,
+            &caller,
+            operation,
+            SAMPLE_COMMIT,
+            sha256_hex(UNSIGNED_ZIP).as_str(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), error_code::BAD_RECEIPT);
+    }
 }
 
 #[test]

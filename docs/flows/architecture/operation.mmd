@@ -46,9 +46,10 @@ sequenceDiagram
   %%> What it does:
   %%> - publishes a `Receipt` (`order`, `result`) to the `ORBIT_RECEIPTS` work-queue stream
   %%> - acknowledges the order only after JetStream stores the receipt
-  NATS->>Gateway: Deliver Receipt<br/>consumer gateway-receipts
+  NATS->>Gateway: Deliver Receipt<br/>consumer hub-receipts
   %%> What it does:
-  %%> - the Gateway's receipt router reads receipts from `gateway-receipts`, verifies the node matches the order, and hands the receipt to the waiting Operation job
+  %%> - the Gateway's receipt router reads receipts from `hub-receipts`, verifies the node matches the order, and hands the receipt to the waiting Operation job
+  %%> - the consumer was called `gateway-receipts`. A Hub that finds it keeps reading it until no release can switch back, then settles the receipt at hand, deletes it and reads the rest from `hub-receipts`: a work queue takes one of the two at a time, and an unsettled receipt stays in the stream
   alt action succeeds
     Gateway->>DB: Save state and finish<br/>status: succeeded
     %%> Result:

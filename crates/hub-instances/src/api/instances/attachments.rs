@@ -26,7 +26,7 @@ use crate::{
     db::{
         databases::{self as ddb, Database, Server},
         instances::{self as idb, Instance, status},
-        websockets::{self as wdb, GATEWAY_APP},
+        websockets as wdb,
     },
     operations::{
         self, JobResult,
@@ -526,6 +526,19 @@ async fn app(name: &str) -> ApiResult<wdb::App> {
         .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))
 }
 
+/// [`app`] for an attachment, which hands the Instance the app's secret: never Orbit's own app. A name can come to mean
+/// that one while an attachment waits ([`wdb::HUB_APP`]), so every lookup asks.
+async fn attachable_app(name: &str) -> ApiResult<wdb::App> {
+    let a = app(name).await?;
+    if a.reserved {
+        return Err(ApiError::conflict(
+            "websocket.app_reserved",
+            format!("websocket app {name} belongs to the Hub; create an app for the Instance"),
+        ));
+    }
+    Ok(a)
+}
+
 fn websocket_summary(i: &Instance, a: &wdb::App, operation: &str) -> Value {
     json!({
         "instance_id": i.id, "name": a.name, "keys": attach::REVERB_KEYS, "operation": operation,
@@ -537,13 +550,7 @@ async fn websocket_add(
     Extension(caller): Extension<Caller>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    let a = app(&name).await?;
-    if a.name == GATEWAY_APP {
-        return Err(ApiError::conflict(
-            "websocket.app_reserved",
-            format!("websocket app {name} belongs to the Gateway; create an app for the Instance"),
-        ));
-    }
+    attachable_app(&name).await?;
     super::wait_for_processes(&state, find(&id).await?.id).await?;
     let app_lock = attach::lock_websocket_app(&state, &name).await;
     let admitted = crate::api::transaction(async || {
@@ -553,7 +560,8 @@ async fn websocket_add(
                 "The websocket role is being relocated.",
             ));
         }
-        let a = app(&name).await?;
+        // Read again under the app's lock: what the wait let through counts, not what was there before.
+        let a = attachable_app(&name).await?;
         let i = find(&id).await?;
         let listener = websocket_listener(&i).await?;
         if let Some(listener) = &listener {
@@ -1268,7 +1276,7 @@ mod tests {
                 .unwrap();
             wdb::get("shop").await.unwrap().unwrap()
         };
-        let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/gateway"), None).await;
+        let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/hub"), None).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(code(&res), "websocket.app_reserved");
         let (status, res) = call(&s, Method::DELETE, &uri(id, "websocket-apps/shop"), None).await;

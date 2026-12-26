@@ -24,7 +24,7 @@ sequenceDiagram
   Note over G: Authenticate and check guards<br/>WireGuard peer · reserved check · Instance · listener
   %%> Guards:
   %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
-  %%> - WebSocket app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
+  %%> - WebSocket app exists (`404 not_found`) and is not the reserved `hub` app (`409 websocket.app_reserved`)
   %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
   %%> - an active websocket node has a configured listener (`409 websocket.runtime_unavailable`)
   alt already attached with matching stored values

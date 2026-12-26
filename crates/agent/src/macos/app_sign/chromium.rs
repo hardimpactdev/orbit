@@ -57,7 +57,7 @@ pub(super) const MAX_CEF_SIGNED_ZIP_BYTES_LOCAL: u64 = MAX_CEF_SIGNED_ZIP_BYTES;
 const MAX_CEF_EXTRACTED_BYTES_LOCAL: u64 = MAX_CEF_EXTRACTED_BYTES;
 
 const SCRIPT_RECEIPT_SCHEMA_VERSION: u64 = 2;
-const EXPECTED_SCRIPT_TARGET: &str = "commander-cef-runtime-darwin-arm64";
+const EXPECTED_SCRIPT_TARGET: &str = "conn-cef-runtime-darwin-arm64";
 const SCRIPT_IN_NAME: &str = "mini_sign_chromium_runtime.py";
 const UPSTREAM_IN_NAME: &str = "cef-upstream.tar.bz2";
 const SIGNED_ZIP_IN_NAME: &str = "cef-signed.zip";
