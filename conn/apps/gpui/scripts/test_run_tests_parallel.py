@@ -77,6 +77,25 @@ class FailureRecapTests(unittest.TestCase):
             "==> 5 test target(s) failed in 9.0s",
         ])
 
+    def test_a_panic_inside_a_dependency_keeps_its_line_and_drops_the_frames_in_its_message(self):
+        name = "tests::hub_hosts::hub_host_screen_survives_sleep_but_not_disable_or_disconnect"
+        path = "/opt/runner/home/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/scheduler-0.3.11/src/test.rs:194:17:"
+        out = (
+            f"---- {name} stdout ----\n\nthread '{name}' (54117271) panicked at {path}\n"
+            "Detected activity on another thread. Your test is not deterministic.\n"
+            "   0: backtrace::backtrace::trace::<<backtrace::capture::Backtrace>::create::{closure#0}>\n"
+            "   1: <backtrace::capture::Backtrace>::create\n             at /opt/runner/capture.rs:1:2\n"
+            "---- chain stdout ----\nthread 'chain' panicked at src/a.rs:1:2:\nfailed\nCaused by:\n   0: no route to host\n"
+        )
+        self.assertEqual(MOD.failure_recap([("conn-panel-device (lib)", 101, out)], 9.0).split("\n")[2:-1], [
+            f"  thread '{name}' (54117271) panicked at scheduler-0.3.11/src/test.rs:194:17:",
+            "  Detected activity on another thread. Your test is not deterministic.",
+            "  thread 'chain' panicked at src/a.rs:1:2:",
+            "  failed",
+            "  Caused by:",
+            "     0: no route to host",
+        ])
+
     def test_the_recap_is_bounded_and_still_names_what_does_not_fit(self):
         many = [f"suite::größe_{i}" for i in range(40)]
         out = cargo_output(*many, message="assertion failed: " + "détail " * 400)

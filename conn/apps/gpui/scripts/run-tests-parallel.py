@@ -82,6 +82,11 @@ TEST_HEADER = re.compile(r"---- (.+) stdout ----")
 TEST_FAILED = re.compile(r"test (.+?)(?: - should panic)? \.\.\. FAILED")
 CAUSES = ("panicked at ", "assertion ", "error[E", "fatal runtime error", "Traceback (most recent call last):")
 
+# A backtrace frame that a panic message carries itself, as GPUI's test scheduler prints it.
+FRAME = re.compile(r"\d+: (?:0x[0-9a-f]+ - )?[<\w]\S*::")
+# Where Cargo unpacks dependencies. Without it a panic inside one keeps its file and line in the recap.
+REGISTRY = re.compile(r"/\S*/registry/src/[^/\s]+/")
+
 # The label, exit code, seconds and output of one finished target.
 Result = tuple[str, int, float, str]
 
@@ -324,7 +329,7 @@ def _causes(lines: list[str]) -> list[list[str]]:
     block: list[str] | None = None
     for line in lines:
         text = line.strip()
-        if not text or text.startswith(("note: ", "stack backtrace:")):
+        if not text or text.startswith(("note: ", "stack backtrace:")) or FRAME.match(text):
             block = None
         elif "panicked at " in text or (
             block is None and not text.startswith("test ") and any(cause in text for cause in CAUSES)
@@ -375,7 +380,7 @@ def _entries(failures: list[tuple[str | None, list[str]]]) -> list[tuple[str | N
     """The recap lines of each failure, with the test's name unless its panic line already holds it."""
     entries = []
     for name, block in failures:
-        lines = [_clip(f"  {line}") for line in block]
+        lines = [_clip(f"  {REGISTRY.sub('', line)}") for line in block]
         if name is not None and not any(f"'{name}'" in line for line in lines[:1]):
             lines.insert(0, _clip(f"  ---- {name} stdout ----"))
         entries.append((name, lines))

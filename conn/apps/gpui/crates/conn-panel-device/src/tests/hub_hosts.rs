@@ -2,11 +2,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use conn_orbit::hub::BoxFuture;
+use conn_orbit::{HubError, HubRequest, HubResponse, HubTransport, OrbitFleetClient};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
 use crate::vm_stream::ScreenTarget;
+
+/// The Hub of a panel that shows a Mac's Screen, which never answers.
+///
+/// Such a panel reads the registry and connects the Screen on [`conn_ui::RT`], whose threads wake it whenever they get
+/// that far. The test scheduler fails a test woken from another thread unless parking is allowed. Without an answer
+/// those wakes change nothing the test asserts.
+fn silent_hub(cx: &TestAppContext) -> OrbitFleetClient {
+    struct Silent;
+
+    impl HubTransport for Silent {
+        fn send(&self, _: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    cx.executor().allow_parking();
+    OrbitFleetClient::new(Arc::new(Silent))
+}
 
 fn ready_node() -> conn_orbit::fleet::OrbitFleetNode {
     serde_json::from_value(json!({
@@ -45,11 +65,12 @@ fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (window, panel) = mount(cx);
     let vm = vm_candidate(&rt);
+    let hub = silent_hub(cx);
     let fleet = |nodes: Vec<conn_orbit::fleet::OrbitFleetNode>| crate::DeviceFleet {
         read: next_read(),
         nodes: Some(nodes),
         vms: vec![vm.clone()],
-        hub: Some(vm.hub.clone()),
+        hub: Some(hub.clone()),
         ..crate::DeviceFleet::default()
     };
     cx.update(|cx| {
@@ -86,9 +107,8 @@ fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
 /// Turning Screen off or losing the Mac ends it, and what the user or another viewer ended stays ended.
 #[gpui_kit::test]
 fn hub_host_screen_survives_sleep_but_not_disable_or_disconnect(cx: &mut TestAppContext) {
-    let rt = idle_runtime();
     let (window, panel) = mount(cx);
-    let hub = vm_candidate(&rt).hub;
+    let hub = silent_hub(cx);
     let hand = |cx: &mut TestAppContext,
                 change: &dyn Fn(&mut conn_orbit::fleet::OrbitFleetNode)| {
         let mut node = ready_node();
@@ -169,9 +189,6 @@ fn hub_host_screen_survives_sleep_but_not_disable_or_disconnect(cx: &mut TestApp
     reason = "tungstenite fixes the handshake callback error"
 )]
 async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
-    use conn_orbit::{
-        HubError, HubRequest, HubResponse, HubTransport, OrbitFleetClient, hub::BoxFuture,
-    };
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     struct Hub {
