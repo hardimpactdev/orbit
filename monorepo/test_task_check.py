@@ -339,7 +339,7 @@ class StaticLaneTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([s["step"] for s in report["steps"]], ["fmt", "callers", "clippy", "test"])
         for group, label in (("api-contract", "operations against docs/openapi.json"), ("orbit-docs", "flows check"),
-                             ("orbit-swamp", "proof coverage"), ("hub-inventory", "inventory (no catalogue)"),
+                             ("hub-inventory", "inventory (no catalogue)"),
                              ("hub-inventory", "gate test names"), ("tooling", "actionlint")):
             self.assertTrue(check.static_step(check.Step(group, label, ".", ["true"])))
         self.assertFalse(check.static_step(check.Step("orbit-docs", "flows build", ".", ["true"])))

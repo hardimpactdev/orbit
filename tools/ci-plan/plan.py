@@ -383,7 +383,6 @@ class Plan:
     releases: list[str]
     docs: bool
     proof: bool
-    swamp: bool = False
     nightly: bool = False  # the Core YAML nightly updater's feature-enabled clippy and tests
 
     def outputs(self):
@@ -401,7 +400,6 @@ class Plan:
             "dns_changed": "orbit-dns" in self.releases,
             "docs": self.docs,
             "proof": self.proof,
-            "swamp": self.swamp,
             "core_yaml_nightly": self.nightly,
         }
 
@@ -414,9 +412,9 @@ def plan(current, base, changed, full=False, *, releases_only=False):
     changed = {p for p in changed if not p.startswith(CORE_YAML_BINS)}
     # The contracts workspace's prose (README, each crate's PROVENANCE.md) is read by no build or
     # test. orbit-hub-shared-operations is a root member, so without this its provenance would test
-    # and release the Hub. Swamp still sees every contracts/ path (below).
+    # and release the Hub.
     prose = {p for p in changed if any(surfaces.match(p, glob) for glob in surfaces.CONTRACTS_INERT)}
-    swamp_paths, changed = changed, changed - prose
+    changed = changed - prose
     if "docs/openapi.json" in changed:
         # The Hub embeds and serves docs/openapi.json, and build.rs reads it to generate the
         # inputs checked by mcp_tests.rs. The fixtures in contracts/ reach Orbit only through
@@ -477,18 +475,14 @@ def plan(current, base, changed, full=False, *, releases_only=False):
         tests.add(PROOF)
     else:
         tests.discard(PROOF)
-    # The TypeScript bridge contract reaches neither the Hub nor Swamp: its own check runs it.
-    swamp = all_tests or "docs/openapi.json" in changed or any(
-        p.startswith(("swamp/", *surfaces.SWAMP_FIXTURES)) or (p.startswith("contracts/") and not p.startswith(surfaces.TYPESCRIPT))
-        for p in swamp_paths)
     # The Orbit docs job rebuilds the shared renderer, checks both sites' copies and exercises both
-    # chart corpora and both site adapters.
-    docs = any(p.startswith(("docs/", "tools/sequence-diagram/"))
+    # chart corpora and both site adapters. Its chart check reads the charts proofs/run.ts names.
+    docs = any(p.startswith(("docs/", "tools/sequence-diagram/")) or p == "proofs/run.ts"
                or surfaces.conn_renderer_input(p) for p in changed)
     return Plan(sorted(tests), sorted(tests & current.doctests),
                 binaries,
                 full or docs or ".github/workflows/ci.yml" in changed,
-                proof, swamp, nightly or CORE_YAML in tests)
+                proof, nightly or CORE_YAML in tests)
 
 
 def with_base(root, base, changed, full=False, *, releases_only=False):
@@ -517,7 +511,7 @@ def orbit_jobs(result):
     rust = outputs["rust"] or outputs["core_yaml_nightly"]
     return {job for job, run in (
         ("rust", rust), ("rust-clippy", rust), ("nats", bool(outputs["nats_packages"])),
-        ("macos-agent", outputs["macos_agent"]), ("docs", outputs["docs"]), ("swamp", outputs["swamp"]),
+        ("macos-agent", outputs["macos_agent"]), ("docs", outputs["docs"]),
     ) if run}
 
 
@@ -545,7 +539,7 @@ def outputs(orbit, selection):
 def plan_all(root):
     """A push without a base: every check, cold, every release."""
     current = metadata(root)
-    orbit = Plan(sorted(current.paths), sorted(current.doctests), list(BINARIES), True, True, True, True)
+    orbit = Plan(sorted(current.paths), sorted(current.doctests), list(BINARIES), True, True, True)
     return orbit, surfaces.everything(root, "no base to compare with", clean=True)
 
 

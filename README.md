@@ -28,7 +28,7 @@ contracts/             Shared OpenAPI exporter, wire definitions, fixtures, and 
 conn/                  Conn Server (conn/apps/server), shared Rust core (conn/crates), Mac (conn/apps/gpui), iPhone (conn/apps/ios)
 apps/remote-control    Remote Control desktop/screen service
 docs/                  Orbit Mintlify docs site and operation flow charts (docs/flows/<family>/<command>.mmd)
-swamp/proof/           Declarative operation & endpoint proofs (proofs/ holds a newer Bun suite on trial for select operations)
+proofs/                Live proofs of the operations on disposable Incus worlds (Bun)
 tools/ci-plan/         Shared CI and local check planner (monorepo/check.py)
 ```
 
@@ -36,7 +36,7 @@ tools/ci-plan/         Shared CI and local check planner (monorepo/check.py)
 
 1. **Contract first:** Draw or update the operation's Mermaid flow chart in `docs/flows/<family>/<command>.mmd` and regenerate flow data with `python3 docs/flows/build.py`.
 2. **Implement:** Build what the chart specifies while keeping the invariants in [docs/design/architecture-charter.md](docs/design/architecture-charter.md). Callers use the HTTP API or MCP; Orbit has no CLI.
-3. **Prove:** Add or update the operation's proof cases in `swamp/proof/<family>/<command>.cases.yaml` (and `proofs/` when that operation has a Bun proof), plus focused regression tests.
+3. **Prove:** Add or update the operation's Rust tests, and its live proof in [proofs/](proofs/README.md) when it changes a real machine.
 
 ## Local build & runtime notes
 

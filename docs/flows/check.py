@@ -7,8 +7,8 @@ Fails when:
 - a page places a chart that has no `docs/flows/<path>.mmd`;
 - a chart has a line the renderer (docs/sequence-diagram.js) does not draw: an arrow outside its `ARROWS` list, an unknown
   statement, a participant that is not declared, an unbalanced block, or a lane tone or icon it has no style for;
-- a Swamp proof spec (`swamp/proof/<family>/*.cases.yaml`) names a chart that does not exist, unless
-  docs/flows/uncharted.txt lists the spec. A listed spec whose chart exists fails too, so the list only shrinks.
+- a live proof (`chart` and `covers` in proofs/run.ts) names a chart that does not exist, unless
+  docs/flows/uncharted.txt lists it. A listed chart that exists fails too, so the list only shrinks.
 
 Check the supported Mermaid subset before publication and report source paths and line numbers.
 """
@@ -23,7 +23,7 @@ import build
 DOCS = build.DOCS
 FLOWS = build.FLOWS
 ROOT = DOCS.parent
-PROOFS = ROOT / 'swamp' / 'proof'
+CATALOG = ROOT / 'proofs' / 'run.ts'
 UNCHARTED = FLOWS / 'uncharted.txt'
 
 BLOCKS = ('alt', 'loop', 'opt', 'par')
@@ -35,7 +35,8 @@ LANE = re.compile(r'^%%\s*lane\s+(\w+)\s+(.*)$')
 OUTCOME = re.compile(r'^%%\s*outcome\b(.*)$')
 # Any Mermaid message, whatever its arrow: `A <arrow> B: text`. Tried only after the renderer's own arrows.
 OTHER_MESSAGE = re.compile(r'^\w+?\s*((?:<<)?--?(?:>>|>|x|\)|/\||\\|\|/|\\\\)?)\s*\w+\s*:')
-CHART = re.compile(r'^chart:\s*(\S+)\s*$', re.M)
+# A proof's own chart, or the charts it covers, in the catalog of proofs/run.ts.
+PROVED = re.compile(r'\bchart: "([^"]+)"|\bcovers: \[([^\]]*)\]')
 
 
 def renderer_arrows(source: str) -> list[str]:
@@ -195,38 +196,31 @@ def check_placements(charts: set[str]) -> list[str]:
 
 
 def uncharted() -> list[str]:
-    """The proof specs listed as having no chart yet, as paths under swamp/proof."""
+    """The charts listed as not drawn yet, though a proof names them."""
     if not UNCHARTED.is_file():
         return []
     return [line.strip() for line in UNCHARTED.read_text().splitlines() if line.strip() and not line.startswith('#')]
 
 
 def check_proofs(charts: set[str]) -> list[str]:
-    """Each proof spec names an existing chart, or docs/flows/uncharted.txt lists it."""
+    """Each live proof names existing charts, or docs/flows/uncharted.txt lists them."""
     problems = []
     listed = uncharted()
-    specs = sorted(PROOFS.glob('*/*.cases.yaml'))
-    names = {spec.relative_to(PROOFS).as_posix() for spec in specs}
+    named = {name for chart, covers in PROVED.findall(CATALOG.read_text())
+             for name in ([chart] if chart else re.findall(r'"([^"]+)"', covers))}
+    if not named:
+        problems.append('proofs/run.ts: no proof names a chart')
     if listed != sorted(set(listed)):
-        problems.append('docs/flows/uncharted.txt: keep the list sorted, each spec once')
-    for entry in listed:
-        if entry not in names:
-            problems.append(f'docs/flows/uncharted.txt: {entry} is not a proof spec; remove the line')
-    for spec in specs:
-        rel = spec.relative_to(PROOFS).as_posix()
-        where = f'swamp/proof/{rel}'
-        match = CHART.search(spec.read_text())
-        if not match:
-            problems.append(f'{where}: no `chart:`')
-            continue
-        chart = match.group(1).strip('"\'')
-        if chart in charts:
-            if rel in listed:
-                problems.append(f'docs/flows/uncharted.txt: {rel} now has chart {chart}; remove the line')
-        elif rel not in listed:
-            problems.append(
-                f'{where}: chart {chart} does not exist: draw docs/flows/{chart}.mmd before the operation is built'
-            )
+        problems.append('docs/flows/uncharted.txt: keep the list sorted, each chart once')
+    for chart in listed:
+        if chart not in named:
+            problems.append(f'docs/flows/uncharted.txt: no proof names {chart}; remove the line')
+        elif chart in charts:
+            problems.append(f'docs/flows/uncharted.txt: chart {chart} exists now; remove the line')
+    for chart in sorted(named - charts - set(listed)):
+        problems.append(
+            f'proofs/run.ts: chart {chart} does not exist: draw docs/flows/{chart}.mmd before the operation is built'
+        )
     return problems
 
 
@@ -268,7 +262,7 @@ def main() -> int:
     placed = set(build.placements())
     print(
         f'docs/flows: {len(charts)} chart(s) drawn by docs/sequence-diagram.js ({" ".join(arrows)}), '
-        f'{len(charts - placed)} not placed on a page, {len(uncharted())} proof spec(s) without a chart'
+        f'{len(charts - placed)} not placed on a page, {len(uncharted())} proved without a chart'
     )
     return 0
 
