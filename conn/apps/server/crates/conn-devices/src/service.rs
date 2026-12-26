@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use conn_hub_api::contract::device_relay::Action;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -18,6 +19,7 @@ use crate::{
     host::{Host, HostError, Ready},
     hub::{self, HubDevice},
     local::{LocalEnv, LocalHost},
+    macs::{CommandOwner, MacAccess, Macs},
     model::{Device, HostStatus, HostSummary, LOCAL_HOST_ID, LOCAL_HOST_LABEL, Session, State},
     ssh::{self, SshConfig, SshHost},
     tools::{self, Tool, blocking},
@@ -42,6 +44,8 @@ pub struct Config {
     pub cwd: PathBuf,
     pub environment_id: String,
     pub settings: Arc<dyn SettingsAccess>,
+    /// The Macs the device tools use. Without them agents have no devices.
+    pub macs: Option<MacAccess>,
 }
 
 impl std::fmt::Debug for Config {
@@ -64,21 +68,9 @@ fn flag(settings: &Map<String, Value>, key: &str) -> bool {
     settings.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// `agentAccessSettings(...).device`: support on, and agent access for the project or machine.
-pub fn agent_device_access(settings: &Map<String, Value>, project_id: Option<&str>) -> bool {
-    let project = project_id.and_then(|id| {
-        settings
-            .get("projectSettingsOverrides")?
-            .get(id)?
-            .get("enableAgentDeviceAccess")?
-            .as_bool()
-    });
-    flag(settings, "enableDeviceSupport")
-        && project.unwrap_or_else(|| flag(settings, "enableAgentDeviceAccess"))
-}
-
 pub(crate) struct Inner {
     config: Config,
+    macs: Option<Arc<Macs>>,
     local: Arc<LocalHost>,
     state: Mutex<State>,
     published: watch::Sender<Value>,
@@ -86,13 +78,6 @@ pub(crate) struct Inner {
     configured: Mutex<Vec<SshConfig>>,
     lifecycle: tokio::sync::Mutex<()>,
     discovery_details: Mutex<HashMap<String, String>>,
-    /// Launchers bound since start, by agent-device session.
-    launchers: Mutex<HashMap<String, String>>,
-    /// Held while launchers are bound, released or pruned, as upstream's `launcherLock`: each reads
-    /// the live sessions only after taking it, so a prune never deletes a new launcher.
-    launcher_lock: tokio::sync::Mutex<()>,
-    /// The bound on one launcher's `close`; tests shorten it.
-    release_timeout: Mutex<std::time::Duration>,
     /// `environment-id` as the file holds it: upstream hashes the raw text into a host's owner.
     environment_file: std::sync::OnceLock<String>,
     /// Turns true once the first `reconcile` added the saved hosts. Upstream builds its service
@@ -137,31 +122,28 @@ impl Devices {
         let devices = Self(Arc::new(Inner {
             local: local.clone(),
             hosts: Mutex::new(vec![Host::Local(local)]),
+            macs: config
+                .macs
+                .clone()
+                .map(|access| Arc::new(Macs::new(access))),
             config,
             state: Mutex::new(state),
             published,
             configured: Mutex::new(Vec::new()),
             lifecycle: tokio::sync::Mutex::new(()),
             discovery_details: Mutex::new(HashMap::new()),
-            launchers: Mutex::new(HashMap::new()),
-            launcher_lock: tokio::sync::Mutex::new(()),
-            release_timeout: Mutex::new(agent::RELEASE_TIMEOUT),
             environment_file: std::sync::OnceLock::new(),
             hosts_loaded: watch::Sender::new(false),
         }));
         let this = devices.clone();
         tokio::spawn(async move {
-            // Sessions live in memory: launchers a previous run left behind go.
             let state_dir = this.0.config.state_dir.clone();
-            let raw = {
-                let _guard = this.0.launcher_lock.lock().await;
-                let live = this.live_session_names();
-                blocking(move || {
-                    agent::prune_launchers(&state_dir, &live);
-                    std::fs::read_to_string(state_dir.join("environment-id")).ok()
-                })
-                .await
-            };
+            let raw = blocking(move || {
+                // Commands of earlier versions, which reach a device without asking the Hub.
+                let _ = std::fs::remove_dir_all(state_dir.join("device").join("targets"));
+                std::fs::read_to_string(state_dir.join("environment-id")).ok()
+            })
+            .await;
             if let Some(raw) = raw {
                 let _ = this.0.environment_file.set(raw);
             }
@@ -233,18 +215,10 @@ impl Devices {
     }
 
     fn publish(&self, update: impl FnOnce(&mut State)) {
-        let retired = {
-            let mut state = crate::lock(&self.0.state);
-            let before = state.sessions.clone();
-            update(&mut state);
-            state.revision += 1;
-            self.0.published.send_replace(state.to_json());
-            before.iter().any(|s| !state.sessions.contains(s))
-        };
-        if retired {
-            let this = self.clone();
-            tokio::spawn(async move { this.prune_launchers().await });
-        }
+        let mut state = crate::lock(&self.0.state);
+        update(&mut state);
+        state.revision += 1;
+        self.0.published.send_replace(state.to_json());
     }
 
     /// `setHostStatus`.
@@ -780,7 +754,6 @@ impl Devices {
                 }
             }
             if shutdown {
-                self.release_launchers(&ending).await;
                 for session in &closing {
                     let Some(ready) = self.current_readiness(&session.host_id) else {
                         return Err(DeviceError::host(
@@ -950,174 +923,36 @@ impl Devices {
                 failed.get_or_insert(error);
             }
         }
+        if let Some(macs) = self.macs()
+            && let Err(error) = macs.cleanup_thread(thread_id).await
+        {
+            failed.get_or_insert(error);
+        }
         failed.map_or(Ok(()), Err)
     }
 
-    /// `agentTarget`: the agent-device flags that reach the device.
-    pub(crate) async fn agent_target(
-        &self,
-        thread_id: &str,
-        host_id: &str,
-        device_id: &str,
-    ) -> Result<(String, String, Vec<String>), DeviceError> {
-        self.loaded().await;
-        let host = self.resolve_host(Some(host_id))?;
-        let Some(ready) = self.agent_readiness_if_supported(Some(host_id)).await? else {
-            return Err(unavailable(
-                &host,
-                "Agent device access requires enabled device support, agent access, and an available simulator platform on this host.",
-            ));
-        };
-        let config_path = {
-            let _guard = self.0.lifecycle.lock().await;
-            if !self.still_current(&host) {
-                return Err(unavailable(
-                    &host,
-                    "Host configuration changed. Retry the operation.",
-                ));
-            }
-            let Some(agent) = ready.agent.clone() else {
-                return Err(unavailable(&host, "This host has no agent-device daemon."));
-            };
-            self.write_agent_config(host_id, &agent)
-                .await
-                .map_err(|cause| {
-                    DeviceError::operation("configure agent", "settings_failed", cause)
-                })?
-        };
-        let session = agent::session_name(thread_id, host_id, device_id);
-        Ok((
-            device_id.to_owned(),
-            session.clone(),
-            vec!["--config".into(), config_path, "--session".into(), session],
-        ))
+    pub(crate) fn macs(&self) -> Option<&Arc<Macs>> {
+        self.0.macs.as_ref()
     }
 
-    pub(crate) async fn write_agent_config(
-        &self,
-        host_id: &str,
-        agent: &crate::host::AgentEndpoint,
-    ) -> Result<String, String> {
-        let file = agent::config_path(&self.0.config.state_dir, host_id);
-        let endpoint = agent.clone();
-        let path = file.clone();
-        blocking(move || agent::write_config(&path, &endpoint))
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(file.display().to_string())
+    /// Whether this server can reach Macs for its agents. Which ones, only the Hub decides, on
+    /// each operation.
+    pub fn serves_agents(&self) -> bool {
+        self.macs().is_some()
     }
 
-    fn live_session_names(&self) -> Vec<String> {
-        self.snapshot()
-            .sessions
-            .iter()
-            .map(|s| agent::session_name(&s.thread_id, &s.host_id, &s.device_id))
-            .collect()
+    /// Whom the command with this handle answers to; `None` once it ended.
+    pub fn command_owner(&self, handle: &str) -> Option<CommandOwner> {
+        self.macs()?.command_owner(handle)
     }
 
-    /// `agentLauncher`: the command agents run for one session; `None` once it closed.
-    pub(crate) async fn agent_launcher(
-        &self,
-        thread_id: &str,
-        host_id: &str,
-        device_id: &str,
-        target_args: Vec<String>,
-    ) -> Result<Option<String>, DeviceError> {
-        let local = |reason: &str| DeviceError::host(LOCAL_HOST_ID, Some(LOCAL_HOST_LABEL), reason);
-        let session = agent::session_name(thread_id, host_id, device_id);
-        let node = blocking(|| crate::process::resolve_node(None))
-            .await
-            .ok_or_else(|| local(&crate::host::node_missing("Device automation")))?;
-        let tool = tools::ensure(&self.0.config.base_dir, Tool::Agent)
-            .await
-            .map_err(|e| {
-                DeviceError::operation(
-                    "install agent CLI",
-                    "command_failed",
-                    e.message(Tool::Agent),
-                )
-            })?;
-        // The session is checked under the launcher lock, so a prune that runs meanwhile either
-        // sees it live or finishes before the launcher is written.
-        let _guard = self.0.launcher_lock.lock().await;
-        if !self.live_session_names().contains(&session) {
-            return Ok(None);
+    /// Runs one action of the command with this handle on its device. The caller has checked its
+    /// owner.
+    pub async fn run_command(&self, handle: &str, action: Action) -> Result<(), DeviceError> {
+        match self.macs() {
+            Some(macs) => macs.act(handle, action).await,
+            None => Err(DeviceError::tool(crate::command::ENDED)),
         }
-        let (state_dir, node_text, entry) = (
-            self.0.config.state_dir.clone(),
-            node.display().to_string(),
-            tool.entry.display().to_string(),
-        );
-        let bound_session = session.clone();
-        let launcher = blocking(move || {
-            agent::bind_launcher(&state_dir, &node_text, &entry, &bound_session, &target_args)
-        })
-        .await
-        .map_err(|_| local("Could not prepare the agent-device launcher."))?;
-        crate::lock(&self.0.launchers).insert(session, launcher.clone());
-        Ok(Some(launcher))
-    }
-
-    /// Ends the agent-device sessions behind `launchers` all at once, as upstream does
-    /// (`concurrency: "unbounded"`): a launcher lock held for the releases lasts one close
-    /// timeout, however many hang.
-    async fn release_all(&self, launchers: Vec<String>) {
-        if launchers.is_empty() {
-            return;
-        }
-        let Some(node) = blocking(|| crate::process::resolve_node(None)).await else {
-            return;
-        };
-        let node = node.display().to_string();
-        let timeout = *crate::lock(&self.0.release_timeout);
-        let mut releasing = tokio::task::JoinSet::new();
-        for launcher in launchers {
-            let node = node.clone();
-            releasing
-                .spawn(async move { agent::release_launcher(&node, &launcher, timeout).await });
-        }
-        while releasing.join_next().await.is_some() {}
-    }
-
-    async fn release_launchers(&self, sessions: &[Session]) {
-        let _guard = self.0.launcher_lock.lock().await;
-        let launchers: Vec<String> = {
-            let mut bound = crate::lock(&self.0.launchers);
-            sessions
-                .iter()
-                .filter_map(|session| {
-                    bound.remove(&agent::session_name(
-                        &session.thread_id,
-                        &session.host_id,
-                        &session.device_id,
-                    ))
-                })
-                .collect()
-        };
-        self.release_all(launchers).await;
-    }
-
-    /// Ends the agent-device sessions of retired device sessions and removes their launchers.
-    /// The live sessions are read after the launcher lock is taken.
-    async fn prune_launchers(&self) {
-        let _guard = self.0.launcher_lock.lock().await;
-        let live = self.live_session_names();
-        let retired: Vec<String> = {
-            let mut launchers = crate::lock(&self.0.launchers);
-            let gone: Vec<String> = launchers
-                .keys()
-                .filter(|session| !live.contains(session))
-                .cloned()
-                .collect();
-            gone.iter()
-                .filter_map(|session| launchers.remove(session))
-                .collect()
-        };
-        self.release_all(retired).await;
-        // Sessions opened while the releases ran are live too.
-        let live = self.live_session_names();
-        let state_dir = self.0.config.state_dir.clone();
-        blocking(move || agent::prune_launchers(&state_dir, &live)).await;
     }
 
     /// Follows `deviceHosts`: removed or changed hosts stop, new ones are added.
@@ -1232,6 +1067,9 @@ impl Devices {
         let mut stopping = tokio::task::JoinSet::new();
         for host in self.hosts() {
             stopping.spawn(async move { host.stop().await });
+        }
+        if let Some(macs) = self.macs().cloned() {
+            stopping.spawn(async move { macs.close_all().await });
         }
         while stopping.join_next().await.is_some() {}
     }
@@ -1367,6 +1205,7 @@ mod tests {
             cwd: dir.clone(),
             environment_id: "env-1".into(),
             settings: Arc::new(TestSettings(watch::Sender::new(0))),
+            macs: None,
             state_dir,
         });
         (devices, dir)
@@ -1380,88 +1219,6 @@ mod tests {
             platform: "ios".into(),
             opened_at: "2026-11-19T00:00:00.000Z".into(),
         }
-    }
-
-    /// A prune that waits for the launcher lock while a device opens reads the sessions after
-    /// it gets the lock, so the new launcher stays. A prune that read them first (before the
-    /// lock, or before awaiting releases) would delete it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_waiting_prune_keeps_a_launcher_bound_meanwhile() {
-        let (devices, dir) = devices("prune");
-        // Let the start task finish its own prune.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let guard = devices.0.launcher_lock.lock().await;
-        let pruning = tokio::spawn({
-            let devices = devices.clone();
-            async move { devices.prune_launchers().await }
-        });
-        tokio::task::yield_now().await;
-        let opened = session("thread-new");
-        devices.publish(|s| s.sessions.push(opened.clone()));
-        let name = agent::session_name(&opened.thread_id, &opened.host_id, &opened.device_id);
-        let launcher = agent::bind_launcher(devices.state_dir(), "/node", "/entry.mjs", &name, &[])
-            .unwrap_or_default();
-        crate::lock(&devices.0.launchers).insert(name.clone(), launcher.clone());
-        drop(guard);
-        let _ = pruning.await;
-        assert!(
-            std::path::Path::new(&launcher).exists(),
-            "the new launcher stays"
-        );
-        assert!(
-            crate::lock(&devices.0.launchers).contains_key(&name),
-            "still bound"
-        );
-        // Once its session retires, the launcher goes.
-        devices.publish(|s| s.sessions.clear());
-        devices.prune_launchers().await;
-        assert!(
-            !std::path::Path::new(&launcher).exists(),
-            "a retired launcher goes"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Retired launchers whose `close` hangs are released together: a `device_open` waiting for
-    /// the launcher lock waits about one close timeout, not one per launcher.
-    #[tokio::test(flavor = "current_thread")]
-    async fn hanging_closes_hold_the_launcher_lock_for_one_timeout() {
-        if crate::process::find_on_path("node", None).is_none() {
-            eprintln!("no node on PATH: skipped");
-            return;
-        }
-        let (devices, dir) = devices("hang");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let timeout = std::time::Duration::from_millis(600);
-        *crate::lock(&devices.0.release_timeout) = timeout;
-        for n in 0..4 {
-            let name = format!("t3-hanging{n}");
-            let launcher =
-                agent::bind_launcher(devices.state_dir(), "/node", "/entry.mjs", &name, &[])
-                    .unwrap_or_default();
-            // `close` never ends: the release waits out its timeout.
-            let script =
-                std::path::Path::new(&launcher).with_file_name("agent-device-launcher.mjs");
-            std::fs::write(script, "setInterval(() => {}, 1000);\n").unwrap_or_default();
-            crate::lock(&devices.0.launchers).insert(name, launcher);
-        }
-        let pruning = tokio::spawn({
-            let devices = devices.clone();
-            async move { devices.prune_launchers().await }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let started = std::time::Instant::now();
-        let guard = devices.0.launcher_lock.lock().await;
-        let waited = started.elapsed();
-        drop(guard);
-        let _ = pruning.await;
-        assert!(
-            waited < timeout * 2,
-            "waited {waited:?} for the lock; four closes in a row would take {:?}",
-            timeout * 4
-        );
-        assert!(crate::lock(&devices.0.launchers).is_empty(), "all released");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Settings a test can change while the service runs.
@@ -1502,6 +1259,7 @@ mod tests {
             cwd: dir.clone(),
             environment_id: "env-1".into(),
             settings: settings.clone(),
+            macs: None,
             state_dir,
         });
         (devices, settings, dir)

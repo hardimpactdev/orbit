@@ -214,7 +214,7 @@ Instances belongs to #155. The contract, failure handling and consumer rules are
 | `conn-server`           | Binary: HTTP, `/ws` session, pairing, method table, handlers          |
 | `conn-support`          | Helpers several crates share: time, hex, base64, SHA-256 and HMAC, atomic writes, v4 ids, the upstream secret store, URL text |
 | `conn-features`         | Scheduled tasks (webhook tasks too) and the Conn-only areas beside the engine; see its README |
-| `conn-devices`          | Device hosts (this machine, a Mac over SSH): `device.*`, the hub proxy rules, the device tools |
+| `conn-devices`          | The device tools on the Macs Orbit permits, and the Device panel's hosts: `device.*`, the hub proxy rules |
 
 Dependencies point one way: `conn-server` → `conn-engine` → `conn-provider` → `conn-contract`;
 `conn-provider-claude` → `conn-provider`; `conn-server` → `conn-ws`. `conn-ws` and

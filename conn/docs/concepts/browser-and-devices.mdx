@@ -1,11 +1,11 @@
 ---
 title: "Browser, Devices & Web Panels"
-description: "Collaborative Chromium browser (CEF + CDP), shared iOS/Android Device panel (agent-device), and bundled or Orbit-hosted web-panel add-ons."
+description: "Collaborative Chromium browser (CEF + CDP), iOS and Android devices on permitted Macs, and bundled or Orbit-hosted web-panel add-ons."
 ---
 
 Conn brings web browsers, mobile simulators, and custom web-panel add-ons **into the same thread workspace** so users watch agents inspect apps live, step in to click or sign in at any moment, and leave pinned UI annotations directly on elements.
 
-Click any message in the interactive sequence diagram below to see both the collaborative browser and Device panel flows:
+Click any message in the interactive sequence diagram below to see both the collaborative browser and device flows:
 
 <div className="flow-at" data-chart="browser-and-devices"></div>
 
@@ -31,14 +31,19 @@ Agents never see passwords or TOTP secrets in tool responses or chat history:
 
 Users can drop numbered pins (`#1`, `#2`, …) on UI elements in the Browser or Device panel capturing element selectors, component `file:line`, page URL, and screenshots. Agents work through them via `annotations_list`, `annotations_claim`, `annotations_complete`, and `annotations_release` (with `question: true` to bounce an ambiguous pin back to the user).
 
-## Device panel (`conn-devices` + `agent-device`)
+## Devices for agents (`conn-devices`)
 
-When a thread builds or tests iOS or Android apps — including from a **Linux Orbit container** talking to a **remote Mac host over SSH** — `apps/server/crates/conn-devices` coordinates live simulators inside Desktop's Device panel:
+An agent in a **Linux Orbit Instance** uses the simulators and emulators of the Macs whose "Allow agents to use devices" setting is on in Orbit. Conn Server sends each operation through the Instance's host, and the Hub decides it again every time. No setting in Conn grants or withholds access, and nothing is installed in the Instance.
 
-1. **`device_list`:** Discovers iOS Simulators and Android Emulators across every configured local and SSH device host, plus what is already open in this thread.
-2. **`device_open(hostId, deviceId)`:** Boots the simulator if needed, streams it into Desktop's Device panel, and returns a pinned **`agent-device` CLI invocation**.
-3. **Driving & screenshots:** Agents use the returned `agent-device` command for launches, deep links, taps, typing, alerts, and recordings, and call `device_screenshot` to view the screen. Raw `xcrun simctl` / `adb` remain reserved for builds, installs, port forwards, logs, and media/cert tasks that `agent-device` does not perform.
-4. **`device_close`:** Detaches the device from the thread panel (optionally shutting down the simulator with `shutdown: true`).
+1. **`device_list`:** Lists the permitted Macs (`hostId` is `node:<name>`), what each can run, their devices, and what is open in this thread. A Mac that is offline, starting or refused says so.
+2. **`device_open(hostId, deviceId)`:** Boots the device if needed, opens a session for this thread and returns a command bound to it.
+3. **The command:** `launch`, `tap`, `swipe`, `text` and `button`. It runs only in the thread and agent session that opened the device and takes no other target.
+4. **`device_screenshot`:** Returns the screen as a PNG. Its pixels are the command's coordinates.
+5. **`device_close`:** Ends the session and its command. The device keeps running.
+
+The command also ends when the device is opened again, when the user turns access off, and when the thread ends or Conn Server restarts.
+
+The Device panel keeps its own hosts, this machine and Macs over SSH. It does not show the devices agents open.
 
 ## Web-panel add-ons and `conn-panel-proto`
 
@@ -56,7 +61,7 @@ Conn supports three extensibility paths for side panels:
 
 <CardGroup cols={2}>
   <Card title="Browser & Devices Flow" icon="workflow" href="/flows/browser-and-devices">
-    Dedicated flow page with security lock and SSH device host notes.
+    Dedicated flow page with security lock and device access notes.
   </Card>
   <Card title="MCP Tools Reference" icon="wrench" href="/reference/mcp-tools">
     Complete catalog of preview, device, annotation, and panel tools.

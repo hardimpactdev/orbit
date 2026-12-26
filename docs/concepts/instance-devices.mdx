@@ -16,6 +16,10 @@ Each condition is checked again before every operation, when its turn comes, so 
 
 It works whether [AI Router](/concepts/ai-router) model forwarding is on or off. VMs on a Mac do not use this route.
 
+## In a Conn thread
+
+A thread's main agent uses the tools `device_list`, `device_open`, `device_screenshot` and `device_close`. The Mac `mini` is `hostId` `node:mini`. `device_open` returns a command for the operations' actions, which works only in that thread and agent session, for that device. Conn Server calls the door for all of them, so the conditions above hold for each tool call and each command.
+
 ## Call the door
 
 Conn Server in a development Instance already has both values in its environment:

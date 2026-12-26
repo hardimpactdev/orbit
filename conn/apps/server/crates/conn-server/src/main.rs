@@ -16,6 +16,16 @@ fn main() -> ExitCode {
             .collect::<Vec<_>>();
         std::process::exit(conn_server::cli::acp_mcp_call(&args));
     }
+    // The command `device_open` gives an agent.
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(conn_devices::command::SUBCOMMAND))
+    {
+        let args: Vec<String> = std::env::args_os()
+            .skip(2)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        std::process::exit(conn_devices::command::main(&args));
+    }
     // Antigravity's `PreInvocation` hook: ends a goal turn that waits for delegated work.
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(

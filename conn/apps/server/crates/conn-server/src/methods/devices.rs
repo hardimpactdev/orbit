@@ -238,6 +238,13 @@ impl conn_devices::SettingsAccess for EnvironmentSettings {
 /// Starts the device service for this environment. Tools install under the upstream home, the
 /// parent of the state folder (`<home>/userdata`).
 pub(crate) fn start(environment: std::sync::Arc<crate::environment::Environment>) -> Devices {
+    start_with(environment, crate::orbit_link::mac_access())
+}
+
+pub(crate) fn start_with(
+    environment: std::sync::Arc<crate::environment::Environment>,
+    macs: Option<conn_devices::MacAccess>,
+) -> Devices {
     let state_dir = environment.state_dir.clone();
     let base_dir = state_dir
         .parent()
@@ -247,6 +254,7 @@ pub(crate) fn start(environment: std::sync::Arc<crate::environment::Environment>
         cwd: environment.cwd.clone(),
         environment_id: environment.environment_id().to_owned(),
         settings: std::sync::Arc::new(EnvironmentSettings(environment.clone())),
+        macs,
         state_dir,
     })
 }

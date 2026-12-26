@@ -21,7 +21,7 @@ pub(crate) mod attachments;
 mod background;
 mod brief_proposal;
 mod create_threads;
-mod devices;
+pub(crate) mod devices;
 mod html;
 mod issues;
 mod manage;
@@ -367,7 +367,9 @@ async fn call_in(cx: &Cx<'_>, name: &str, args: Args) -> ToolResult {
             let tools = crate::lock(&service.exposure).search(
                 &caller.provider_session_id,
                 str_arg(&args, "query").unwrap_or_default(),
-                |name| crate::catalog::offered_to_agent(name, caller),
+                |name| {
+                    crate::catalog::offered_to_agent(name, caller) && service.shows(name, cx.caller)
+                },
             );
             Ok(json!({"tools": tools}))
         }

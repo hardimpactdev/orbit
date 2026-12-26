@@ -299,10 +299,10 @@ impl Host {
                 ),
             device: !review
                 && !session.subagent
-                && conn_devices::agent_device_access(
-                    &self.environment.settings.raw(),
-                    session.project_id.as_deref(),
-                ),
+                && self
+                    .features()
+                    .and_then(|features| features.devices.as_ref())
+                    .is_some_and(conn_devices::Devices::serves_agents),
             thread_id: session.thread_id,
             provider_instance_id: session.provider_instance_id,
             subagent: session.subagent,
@@ -2015,7 +2015,7 @@ mod tests {
         host.environment
             .settings
             .update(
-                json!({"enableDeviceSupport":true,"enableAgentDeviceAccess":true,"enableAgentBrowserAccess":true}),
+                json!({"enableDeviceSupport":false,"enableAgentDeviceAccess":false,"enableAgentBrowserAccess":true}),
                 None,
             )
             .unwrap();
@@ -2034,8 +2034,20 @@ mod tests {
             "127.0.0.1:9".parse().unwrap(),
         )
         .unwrap();
+        let macs = conn_devices::MacAccess {
+            door: "http://127.0.0.1:9".into(),
+            credential: "synthetic".into(),
+            program: "conn-server".into(),
+        };
         host.attach(EngineHooks {
             mcp: Some(service.clone()),
+            features: crate::feature_ports::ServerFeatures {
+                devices: Some(crate::methods::devices::start_with(
+                    host.environment.clone(),
+                    Some(macs),
+                )),
+                ..Default::default()
+            },
             ..EngineHooks::default()
         })
         .unwrap();

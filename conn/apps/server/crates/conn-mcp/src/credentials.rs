@@ -20,7 +20,8 @@ pub struct ThreadCredentialRequest {
     pub thread_id: String,
     pub provider_instance_id: String,
     pub preview: bool,
-    /// Device tools, captured when the provider session starts (`agentAccessSettings`).
+    /// Device tools: a main thread of a server that reaches Macs. No setting here grants or
+    /// withholds them; the Hub decides per Mac, on each operation.
     pub device: bool,
     /// A delegated child task.
     pub subagent: bool,
@@ -117,6 +118,19 @@ impl Credentials {
                 && caller.preview == request.preview
                 && caller.device == request.device
         })
+    }
+
+    /// The caller of `provider_session_id` while its token still resolves.
+    pub(crate) fn live(&self, provider_session_id: &str) -> Option<ThreadCaller> {
+        let now = Mark::now();
+        self.records
+            .values()
+            .find(|record| {
+                record.caller.provider_session_id == provider_session_id
+                    && !record.expired
+                    && record.last_alive.elapsed_to(&now) <= LIVENESS
+            })
+            .map(|record| record.caller.clone())
     }
 
     pub(crate) fn mark_subagent(&mut self, thread_id: &str) {
