@@ -59,9 +59,7 @@ use conn_client::screen::{
 };
 use conn_state::PanelOwner;
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::chrome::{
-    self, CONTROL_RADIUS_PX, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
-};
+use conn_ui::chrome::{self, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX};
 use conn_ui::color::to_hsla;
 use conn_ui::controls::{disabled_pill_switch, pill_switch_labeled};
 use conn_ui::icons::superhero_icon;
@@ -75,14 +73,18 @@ use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
     FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyUpEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
-    Point, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, Task, UTF16Selection,
-    Window, canvas, div, point, px, size,
+    Point, ScrollDelta, ScrollEvent, Styled, Subscription, Task, UTF16Selection, Window, canvas,
+    div, point, px, size,
 };
 
 use super::DevicePanel;
+use super::layout::{
+    Card, Label, Look, Palette, button, copy, note, row, section, section_header, tile,
+};
+use super::macs::Tone;
 use super::ui::{
     DeviceMenuEntry, DeviceMenuRow, MenuAnchor, PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX,
-    compact_outline_button, device_dropdown_menu, outline_sm_button,
+    device_dropdown_menu,
 };
 use super::vm_capture::{Capture, PERMISSION_LABEL, place_viewport};
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
@@ -114,9 +116,6 @@ const SWITCHER_HEIGHT_PX: f32 = 24.0;
 /// The Virtual Machines list and the window's Remote Control sessions, kept on [`DevicePanel`].
 pub(super) struct VmState {
     entries: Vec<ScreenTarget>,
-    /// Set when the user clicked "Find VMs" or "Refresh", so an empty result ends in a visible
-    /// "No Mac VMs found on your nodes" state instead of disappearing silently.
-    pub(super) searched: bool,
 
     /// The last generation handed out. It only grows, so none ever repeats.
     next_gen: u64,
@@ -217,7 +216,6 @@ impl VmState {
         });
         Self {
             entries: Vec::new(),
-            searched: false,
             next_gen: 0,
             sessions: HashMap::new(),
             shown: None,
@@ -376,7 +374,7 @@ const fn screen_button(button: MouseButton, raw_input: bool) -> Option<ScreenBut
 
 impl DevicePanel {
     /// Replace the list of ready Hub screens and close the sessions whose target disappeared.
-    pub fn set_screen_candidates(
+    pub(super) fn set_screen_candidates(
         &mut self,
         candidates: Vec<impl Into<ScreenTarget>>,
         cx: &mut Context<'_, Self>,
@@ -398,12 +396,6 @@ impl DevicePanel {
         cx.notify();
     }
 
-    pub(crate) fn vm_find(&mut self, cx: &mut Context<'_, Self>) {
-        self.vm.searched = true;
-        cx.emit(super::RefreshVirtualMachines);
-        cx.notify();
-    }
-
     /// Shows the screen `owner` opened while `shown`. Owner and visibility land together before
     /// the sessions follow them once: the same target stays or resumes, another one parks it,
     /// and none (or a hidden panel) parks it too.
@@ -420,9 +412,6 @@ impl DevicePanel {
         // on another environment.
         self.vm_dismiss_switcher(cx);
         self.vm.owner = owner;
-        if self.screen_visible && !shown {
-            self.vm.searched = false;
-        }
         self.screen_visible = shown;
         self.vm_follow_selection(cx);
     }
@@ -431,6 +420,7 @@ impl DevicePanel {
     /// thread may have opened the same target.
     pub fn forget_owner(&mut self, owner: &PanelOwner, cx: &mut Context<'_, Self>) {
         let owner = Some(owner.clone());
+        self.forget_device(&owner);
         if self.vm.selected_by_thread.remove(&owner).is_some() && self.vm.owner == owner {
             self.vm_follow_selection(cx);
             cx.notify();
@@ -1450,153 +1440,69 @@ impl DevicePanel {
         cx.stop_propagation();
     }
 
-    /// The **Virtual Machines** section above the device list, or `None` while there is
-    /// nothing to show.
+    /// The Mac VMs that accept viewers, or `None` without one. They have no switches: a running one shares its screen.
     pub(super) fn render_vm_section(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
-        if self.vm.entries.is_empty() && !self.vm.searched {
+        let palette = Palette::of(&self.tokens);
+        let mut card = Card::new(&palette);
+        for target in &self.vm.entries {
+            let ScreenTarget::Instance(vm) = target else {
+                continue;
+            };
+            let key = target.key();
+            let mut subtitle = vec![vm.host.as_deref().unwrap_or("Orbit")];
+            if vm.current {
+                subtitle.push("this thread");
+            }
+            subtitle.push("Screen ready");
+            let open = button(
+                &palette,
+                Look::Plain,
+                Label {
+                    id: format!("vm-row-{key}").into(),
+                    spoken: format!("Open {} screen", vm.label).into(),
+                    icon: Some("superhero/arrow-up-right.svg"),
+                    text: "Open",
+                },
+                &self.tokens,
+                false,
+                cx.listener({
+                    let key = key.clone();
+                    move |panel, _, window, cx| panel.open_screen(&key, window, cx)
+                }),
+            );
+            card = card.row(
+                row(format!("device-vm-{key}"), vm.label.clone(), false)
+                    .child(tile(&palette, "superhero/desktop.svg", Tone::Muted))
+                    .child(
+                        copy(&palette, vm.label.clone())
+                            .child(note(&palette, subtitle.join(" · ")).truncate()),
+                    )
+                    .child(open),
+            );
+        }
+        if card.is_empty() {
             return None;
         }
-        let tokens = &self.tokens;
-        let entity = cx.entity();
-        let fg = to_hsla(tokens.foreground);
-        let muted = to_hsla(tokens.muted_foreground);
-        let divider = to_hsla(tokens.shell_divider);
+        let title = "Virtual Machines";
+        let header = section_header(&palette, Some("superhero/desktop.svg"), title);
+        Some(section("vm-section", title, header, card))
+    }
 
-        let mut card = v_flex()
-            .w_full()
-            .overflow_hidden()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(chrome::alpha(tokens.border, 0.70))
-            .bg(to_hsla(tokens.shell_card));
-        if self.vm.entries.is_empty() {
-            let (id, a11y_id, text) = (
-                "vm-empty-state",
-                "panel.device.vm-empty",
-                "No Mac VMs found on your nodes",
-            );
-            card = card.child(
-                div()
-                    .id(id)
-                    .a11y(gpui_kit::Role::Status, a11y_id, text)
-                    .px(px(12.0))
-                    .py(px(12.0))
-                    .text_size(px(XS_TEXT_PX))
-                    .line_height(px(XS_LINE_HEIGHT_PX))
-                    .text_color(muted)
-                    .child(text)
-                    .test_support(),
-            );
+    /// Whether the Hub lists the screen `key` as ready to open.
+    pub(super) fn has_screen(&self, key: &str) -> bool {
+        self.vm.entries.iter().any(|target| target.key() == key)
+    }
+
+    /// Opens the listed screen `key`. A fleet update may have removed it since its row was drawn.
+    pub(super) fn open_screen(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(target) = self.vm.entries.iter().find(|target| target.key() == key) {
+            self.vm_open(target.clone(), window, cx);
         }
-        for (idx, candidate) in self.vm.entries.iter().enumerate() {
-            let key = candidate.key();
-            let source = match candidate {
-                ScreenTarget::Instance(vm) => vm.host.as_deref().unwrap_or("Orbit"),
-                ScreenTarget::Node { .. } => "Hub",
-            };
-            let action = format!("Open {} screen", candidate.label());
-            let mut subtitle = vec![source.to_owned()];
-            if candidate.current() {
-                subtitle.push("this thread".to_owned());
-            }
-            subtitle.push("Screen ready".to_owned());
-            let entity_open = entity.clone();
-            card = card.child(
-                h_flex()
-                    .id(SharedString::from(format!("vm-row-{key}")))
-                    .a11y_button(
-                        SharedString::from(format!("panel.device.vm.{key}")),
-                        SharedString::from(action),
-                    )
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(to_hsla(tokens.shell_highlight)))
-                    .when(idx > 0, |el| el.border_t_1().border_color(divider))
-                    .on_click(move |_, window, cx| {
-                        entity_open.update(cx, |p, cx| {
-                            // A fleet update may have removed the row since it was painted.
-                            if let Some(vm) = p.vm.entries.iter().find(|vm| vm.key() == key) {
-                                p.vm_open(vm.clone(), window, cx);
-                            }
-                        });
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .size(px(32.0))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(CONTROL_RADIUS_PX))
-                            .border_1()
-                            .border_color(chrome::alpha(tokens.border, 0.60))
-                            .child(superhero_icon("superhero/desktop.svg", 16.0, muted)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(SM_TEXT_PX))
-                                    .line_height(px(SM_LINE_HEIGHT_PX))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .child(candidate.label().to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(XS_TEXT_PX))
-                                    .line_height(px(XS_LINE_HEIGHT_PX))
-                                    .text_color(muted)
-                                    .child(subtitle.join(" · ")),
-                            ),
-                    )
-                    .child(superhero_icon("superhero/arrow-up-right.svg", 16.0, muted))
-                    .test_support(),
-            );
-        }
-
-        let entity_refresh = entity;
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(8.0))
-            .text_size(px(SM_TEXT_PX))
-            .line_height(px(SM_LINE_HEIGHT_PX))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(muted)
-            .child(superhero_icon("superhero/desktop.svg", 16.0, muted))
-            .child(div().flex_1().child("Virtual Machines"))
-            .child(
-                compact_outline_button(
-                    "vm-refresh-list",
-                    Some("superhero/refresh.svg"),
-                    "Refresh",
-                    tokens,
-                    false,
-                    move |_, _, cx| entity_refresh.update(cx, |p, cx| p.vm_find(cx)),
-                )
-                .test_support(),
-            );
-
-        Some(
-            v_flex()
-                .id("vm-section")
-                .a11y_group("panel.device.vm-list", "Virtual Machines")
-                .w_full()
-                .gap(px(12.0))
-                .child(header)
-                .child(card)
-                .test_support()
-                .into_any_element(),
-        )
     }
 
     /// The open VM's toolbar and live desktop.
@@ -1982,6 +1888,7 @@ impl DevicePanel {
                     label: target.label().to_owned().into(),
                     icon: Some("superhero/desktop.svg"),
                     detail: parked.then(|| "Parked".into()),
+                    checkbox: false,
                     checked: self.vm.selected_key() == Some(&key),
                     destructive: false,
                     on_select: Box::new(move |window, cx| {
@@ -1997,27 +1904,6 @@ impl DevicePanel {
             ));
         }
         anchor.into_any_element()
-    }
-
-    /// A small "Find VMs" button for the device list footer while no VM section is shown.
-    pub(super) fn render_vm_refresh_hint(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
-        if !self.vm.entries.is_empty() || self.vm.searched {
-            return None;
-        }
-        let entity = cx.entity();
-        Some(
-            outline_sm_button(
-                "vm-find",
-                Some("superhero/desktop.svg"),
-                "Find VMs",
-                &self.tokens,
-                false,
-                move |_, _, cx| entity.update(cx, |p, cx| p.vm_find(cx)),
-            )
-            .conn_tooltip("Look for running Mac VMs with screen sharing", &self.tokens)
-            .test_support()
-            .into_any_element(),
-        )
     }
 }
 

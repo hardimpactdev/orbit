@@ -326,8 +326,6 @@
       "conn/apps/gpui/crates/conn-panel-browser/src/addons.rs": {"gateway": 5, "gateway-migration": 3},
       "conn/apps/gpui/crates/conn-panel-browser/src/fixtures/orbit/conn-panel.json": {"Gateway": 1},
       "conn/apps/gpui/crates/conn-panel-browser/src/web_panel.rs": {"gateway": 3},
-      "conn/apps/gpui/crates/conn-panel-device/src/hosts.rs": {"gateway": 3},
-      "conn/apps/gpui/crates/conn-panel-device/src/logic.rs": {"gateway": 4},
       "conn/apps/gpui/crates/conn-panel-files/assets/diagram.js": {"gateway": 9},
       "conn/apps/gpui/crates/conn-panel-service/src/overrides.rs": {"gateway": 3},
       "conn/apps/gpui/crates/conn-settings-ui/src/lib.rs": {"Gateway": 1},

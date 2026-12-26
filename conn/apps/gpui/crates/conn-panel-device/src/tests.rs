@@ -1,7 +1,6 @@
-//! Headless renders of the Device panel's loading and failure states.
+//! Headless renders of the Devices panel and its Remote Control sessions.
 
 use conn_client::screen::{KeyPhase, ScreenClientMessage, mods};
-use conn_contract::DeviceServiceState;
 use conn_theme::Tokens;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -14,41 +13,6 @@ use super::DevicePanel;
 use super::vm_session::RemoteControlSession;
 use super::vm_stream::{VmEvent, VmStatus};
 use conn_ui::theme::apply_kit_theme;
-
-const HUB_DETAIL: &str = "Device support failed during waiting for the device hub to answer.";
-
-/// The state `device.list` answers with when the local device hub never answered.
-fn state(status: &str, revision: i64) -> DeviceServiceState {
-    let detail = (status == "failed").then_some(HUB_DETAIL);
-    serde_json::from_value(json!({
-        "supportsHostRetry": true,
-        "supportsToolUpdate": true,
-        "supportsToolInspection": true,
-        "hosts": [{
-            "id": "local",
-            "label": "This Mac",
-            "platforms": [
-                { "platform": "ios", "available": true },
-                { "platform": "android", "available": false, "reason": "Android SDK not found." },
-            ],
-            "hubInstalled": true,
-            "agentDeviceInstalled": true,
-            "kind": "local",
-        }],
-        "hostStatus": status,
-        "hostStatusDetail": detail,
-        "hostStatuses": { "local": { "status": status, "detail": detail } },
-        "devices": [],
-        "sessions": [],
-        "onboardingCompleted": true,
-        "agentAccessEnabled": true,
-        "hubBasePath": "/api/device-hub",
-        "revision": revision,
-        "easHosts": [],
-        "simlockHosts": [],
-    }))
-    .expect("device state decodes")
-}
 
 fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<DevicePanel>) {
     mount_wide(cx, 900.0)
@@ -70,7 +34,7 @@ fn mount_wide(cx: &mut TestAppContext, width: f32) -> (AnyWindowHandle, Entity<D
         };
         gpui_kit::open_window(options, cx, |window, cx| {
             window.activate_window();
-            cx.new(|cx| DevicePanel::new(tokens, None, window, cx))
+            cx.new(|cx| DevicePanel::new(tokens, window, cx))
         })
         .expect("window opens")
     });
@@ -89,249 +53,17 @@ fn labels(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
     .expect("window")
 }
 
-fn apply(cx: &mut TestAppContext, panel: &Entity<DevicePanel>, next: DeviceServiceState) {
-    cx.update(|cx| panel.update(cx, |panel, cx| panel.apply_device_state(next, cx)));
-}
-
-#[gpui_kit::test]
-fn a_failed_local_host_leaves_finding_devices_for_its_error_and_retry(cx: &mut TestAppContext) {
-    let (window, panel) = mount(cx);
-
-    // The hub is starting: the loading view.
-    apply(cx, &panel, state("starting", 1));
-    let starting = labels(cx, window);
-    assert!(!starting.iter().any(|l| l == HUB_DETAIL), "{starting:?}");
-    assert!(!starting.iter().any(|l| l == "Retry"), "{starting:?}");
-    assert!(cx.update(|cx| panel.read(cx).loading_for_test()));
-
-    // `device.list` answers with the failure: the error and one Retry replace the progress.
-    apply(cx, &panel, state("failed", 3));
-    let failed = labels(cx, window);
-    assert!(!cx.update(|cx| panel.read(cx).loading_for_test()));
-    assert_eq!(
-        failed.iter().filter(|l| *l == HUB_DETAIL).count(),
-        1,
-        "{failed:?}"
-    );
-    assert_eq!(
-        failed.iter().filter(|l| *l == "Retry").count(),
-        1,
-        "{failed:?}"
-    );
-
-    // A late, older "starting" state from the other channel does not bring the progress back.
-    apply(cx, &panel, state("starting", 2));
-    assert!(!cx.update(|cx| panel.read(cx).loading_for_test()));
-    assert!(labels(cx, window).iter().any(|l| l == HUB_DETAIL));
-}
-
-#[gpui_kit::test]
-fn a_failed_device_list_while_starting_shows_the_error_and_retry(cx: &mut TestAppContext) {
-    let (window, panel) = mount(cx);
-    apply(cx, &panel, state("starting", 1));
-    cx.update(|cx| {
-        panel.update(cx, |panel, cx| {
-            panel.list_pending = false;
-            panel.record_list_error("The device list did not answer within 120 seconds.".into());
-            cx.notify();
-        });
-    });
-    let shown = labels(cx, window);
-    assert!(cx.update(|cx| panel.read(cx).loading_for_test()));
-    assert!(
-        shown
-            .iter()
-            .any(|l| l == "The device list did not answer within 120 seconds."),
-        "{shown:?}"
-    );
-    assert!(shown.iter().any(|l| l == "Retry"), "{shown:?}");
-}
-
-/// A connection to a server that never answers, and its event receiver to keep alive.
-fn dead_connection(
-    rt: &tokio::runtime::Runtime,
-) -> (
-    conn_client::Connection,
-    tokio::sync::mpsc::Receiver<conn_client::ClientEvent>,
-) {
-    conn_client::Connection::start(
-        conn_client::ServerConfig {
-            http_base_url: url::Url::parse("http://127.0.0.1:9/").expect("url"),
-            credential: conn_client::Credential::Bearer("test-token".to_owned()),
-        },
-        rt.handle(),
-    )
-}
-
-/// A runtime no other thread drives: its connections queue every call and stream until a test
-/// runs it on its own thread, so nothing wakes the panel's tasks from another thread, which the
-/// test scheduler rejects.
+/// A runtime that runs nothing by itself.
 fn idle_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime")
 }
-
-#[gpui_kit::test]
-fn a_new_connection_subscribes_again_and_leaves_finding_devices(cx: &mut TestAppContext) {
-    let rt = idle_runtime();
-    let (window, panel) = mount(cx);
-    let (a, _a_events) = dead_connection(&rt);
-    let (b, _b_events) = dead_connection(&rt);
-
-    // None -> A: the panel subscribes on A instead of keeping "Not connected to server.".
-    let a_generation = cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            p.set_connection(Some(a.clone()), cx);
-            assert!(p.connection.as_ref().is_some_and(|c| c.same_connection(&a)));
-            assert!(p.list_pending, "device.list asks A");
-            assert_eq!(p.state_error, None);
-            assert!(p.loading_for_test());
-            assert!(p.stream_id.is_some(), "subscribed on A");
-            p.stream_generation
-        })
-    });
-
-    // A answers, then A -> B: every A-scoped field starts over and B is asked afresh.
-    apply(cx, &panel, state("ready", 7));
-    cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            p.retrying_host_id = Some("local".to_owned());
-            p.list_error = Some("old".to_owned());
-            p.set_connection(Some(b.clone()), cx);
-            assert!(p.connection.as_ref().is_some_and(|c| c.same_connection(&b)));
-            assert!(p.stream_id.is_some(), "subscribed on B");
-            assert_ne!(
-                p.stream_generation, a_generation,
-                "A's stream stops applying"
-            );
-            assert!(!p.loaded && !p.probed_once && p.applied_revision.is_none());
-            assert!(p.list_pending, "device.list asks B");
-            assert_eq!(p.list_error, None);
-            assert_eq!(p.retrying_host_id, None);
-            assert!(p.loading_for_test());
-        });
-    });
-
-    // B answers: the loading view gives way to the picker, even with an older revision than A's.
-    apply(cx, &panel, state("ready", 1));
-    assert!(!cx.update(|cx| panel.read(cx).loading_for_test()));
-    let shown = labels(cx, window);
-    assert!(!shown.iter().any(|l| l == "Finding devices…"), "{shown:?}");
-    rt.shutdown_background();
-}
-
-#[gpui_kit::test]
-fn replies_from_a_connection_the_panel_left_change_nothing(cx: &mut TestAppContext) {
-    let rt = idle_runtime();
-    let (_window, panel) = mount(cx);
-    let (a, _a_events) = dead_connection(&rt);
-    let (b, _b_events) = dead_connection(&rt);
-
-    // On A: a host form is open mid-save, and `device.list` is in flight.
-    let a_epoch = cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            p.set_connection(Some(a.clone()), cx);
-            p.host_config = Some(super::HostConfigScreen::Overview);
-            p.host_saving = true;
-            p.host_error = Some("A's error".to_owned());
-            p.connection_epoch
-        })
-    });
-
-    // A -> B: A's host forms, which may hold its tokens, close and B's `device.list` starts.
-    cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            p.set_connection(Some(b.clone()), cx);
-            assert_ne!(p.connection_epoch, a_epoch);
-            assert!(p.host_config.is_none() && !p.host_saving && p.host_error.is_none());
-            assert!(p.list_pending, "device.list asks B");
-        });
-    });
-
-    // A fails its queued `device.list` now: B neither shows A's error nor stops waiting.
-    a.close();
-    rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await });
-    cx.run_until_parked();
-    cx.update(|cx| {
-        let p = panel.read(cx);
-        assert_eq!(p.state_error, None, "A's failure stays off B");
-        assert!(p.list_pending, "B's own device.list still decides");
-        assert!(p.loading_for_test());
-    });
-
-    // B -> A: the same connection again is a new epoch, so A's older replies stay dropped.
-    cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            let b_epoch = p.connection_epoch;
-            p.set_connection(Some(a.clone()), cx);
-            assert_ne!(p.connection_epoch, b_epoch);
-            assert_ne!(p.connection_epoch, a_epoch);
-        });
-    });
-    rt.shutdown_background();
-}
-
-#[gpui_kit::test]
-fn the_same_healthy_connection_keeps_its_state(cx: &mut TestAppContext) {
-    let rt = idle_runtime();
-    let (_window, panel) = mount(cx);
-    let (a, _events) = dead_connection(&rt);
-    cx.update(|cx| panel.update(cx, |p, cx| p.set_connection(Some(a.clone()), cx)));
-    apply(cx, &panel, state("ready", 1));
-
-    cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            let (stream, generation) = (p.stream_id, p.stream_generation);
-            p.set_connection(Some(a.clone()), cx);
-            assert_eq!((p.stream_id, p.stream_generation), (stream, generation));
-            assert!(p.loaded, "a no-op sync keeps the state");
-
-            // The same connection after the load failed: it subscribes again.
-            p.state_error = Some("The device list did not answer.".to_owned());
-            p.set_connection(Some(a.clone()), cx);
-            assert_ne!(p.stream_generation, generation);
-            assert_eq!(p.state_error, None);
-            assert!(p.list_pending);
-        });
-    });
-    rt.shutdown_background();
-}
-
-#[gpui_kit::test]
-fn a_state_stream_that_ends_before_any_state_shows_an_error_and_retry(cx: &mut TestAppContext) {
-    let rt = idle_runtime();
-    let (window, panel) = mount(cx);
-    let (a, _events) = dead_connection(&rt);
-    cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            p.set_connection(Some(a.clone()), cx);
-            let generation = p.stream_generation;
-
-            // `device.list` may still answer: no error yet, but the stream is gone.
-            p.state_stream_ended(generation, Some("missing field `revision`".to_owned()), cx);
-            assert_eq!(p.state_error, None);
-            assert_eq!(p.stream_id, None);
-
-            // A stream of an older subscription changes nothing.
-            p.list_pending = false;
-            p.state_stream_ended(generation.wrapping_sub(1), None, cx);
-            assert_eq!(p.state_error, None);
-
-            // Nothing left to answer: the load fails with the reason.
-            p.state_stream_ended(generation, Some("missing field `revision`".to_owned()), cx);
-            assert_eq!(
-                p.state_error.as_deref(),
-                Some("The device state could not be read: missing field `revision`")
-            );
-        });
-    });
-    let shown = labels(cx, window);
-    assert!(cx.update(|cx| panel.read(cx).loading_for_test()));
-    assert!(shown.iter().any(|l| l == "Retry"), "{shown:?}");
-    assert!(!shown.iter().any(|l| l == "Finding devices…"), "{shown:?}");
-    rt.shutdown_background();
+/// Names one more read of the registry ([`crate::DeviceFleet::read`]).
+fn next_read() -> u64 {
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A loopback Hub that never grants a session.
@@ -355,7 +87,6 @@ fn lists_mac_vms_and_opens_one_without_device_chrome(cx: &mut TestAppContext) {
         .build()
         .expect("runtime");
     let (window, panel) = mount(cx);
-    apply(cx, &panel, state("ready", 1));
     cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
     let candidate = vm_candidate(&rt);
     cx.update(|cx| {
@@ -433,7 +164,6 @@ fn open_vm(
     panel: &Entity<DevicePanel>,
     candidate: super::ScreenCandidate,
 ) {
-    apply(cx, panel, state("ready", 1));
     cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
     cx.update_window(window, |_, window, cx| {
         panel.update(cx, |p, cx| {
@@ -953,7 +683,7 @@ fn select_vm(
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
             p.set_visible(false, cx);
-            let target = super::ScreenTarget::from(candidate);
+            let target = super::vm_stream::ScreenTarget::from(candidate);
             let key = target.key();
             p.vm.sessions
                 .insert(key.clone(), RemoteControlSession::new(target));
@@ -1064,37 +794,6 @@ fn the_open_vm_closes_when_its_target_leaves_or_changes(cx: &mut TestAppContext)
     hand(cx, Vec::new());
     assert!(!selected(cx), "a removed VM closes");
     rt.shutdown_background();
-}
-
-#[gpui_kit::test]
-fn find_vms_with_zero_candidates_shows_no_mac_vms_found(cx: &mut TestAppContext) {
-    let (window, panel) = mount(cx);
-    apply(cx, &panel, state("ready", 1));
-    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
-
-    // Before clicking Find VMs with zero candidates, the footer offers Find VMs and no empty
-    // card clutters the panel.
-    let before = labels(cx, window);
-    assert!(
-        before.iter().any(|l| l == "Find VMs"),
-        "footer shows Find VMs: {before:?}"
-    );
-    assert!(
-        !before.iter().any(|l| l == "No Mac VMs found on your nodes"),
-        "empty notice stays hidden until Find VMs runs: {before:?}"
-    );
-
-    // Clicking Find VMs with zero candidates ends in the visible empty state.
-    cx.update(|cx| panel.update(cx, |p, cx| p.vm_find(cx)));
-    let after = labels(cx, window);
-    assert!(
-        after.iter().any(|l| l == "Virtual Machines"),
-        "section stays visible after Find VMs: {after:?}"
-    );
-    assert!(
-        after.iter().any(|l| l == "No Mac VMs found on your nodes"),
-        "shows empty state after Find VMs: {after:?}"
-    );
 }
 
 #[gpui_kit::test]
@@ -1246,6 +945,15 @@ fn panel_teardown_announces_lost_focus(cx: &mut TestAppContext) {
     rt.shutdown_background();
 }
 
+/// Gives the shown thread a running simulator, as opening its row does.
+fn open_simulator(cx: &mut TestAppContext, panel: &Entity<DevicePanel>) {
+    let device = serde_json::from_value(json!({
+        "id": "sim-1", "platform": "ios", "name": "iPhone", "running": true,
+    }))
+    .expect("device");
+    cx.update(|cx| panel.update(cx, |p, cx| p.select_device("mini", device, cx)));
+}
+
 #[test]
 fn only_an_uncancelled_stream_is_live() {
     use super::stream_live;
@@ -1262,6 +970,8 @@ fn a_panel_without_a_stream_has_no_active_stream(cx: &mut TestAppContext) {
     assert!(!cx.read(|cx| panel.read(cx).has_active_stream()));
 }
 
+mod devices_native;
+mod devices_streams;
 mod hub_hosts;
 mod vm_capture;
 mod vm_pool;
@@ -1655,23 +1365,7 @@ fn a_parked_session_ends_cleanly_when_it_closes_or_its_target_leaves(cx: &mut Te
 fn hiding_still_tears_down_a_simulator_stream_while_the_mac_screen_parks(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (_window, panel) = parkable_vm(cx, &rt, true);
-    let mut next = state("ready", 2);
-    next.devices = vec![
-        serde_json::from_value(json!({
-            "hostId": "local", "id": "sim-1", "platform": "ios", "name": "iPhone",
-            "version": "27.0", "booted": true, "physical": false,
-        }))
-        .expect("device"),
-    ];
-    next.sessions = vec![
-        serde_json::from_value(json!({
-            "threadId": "t1", "hostId": "local", "deviceId": "sim-1", "platform": "ios",
-            "openedAt": "2026-12-24T00:00:00Z",
-        }))
-        .expect("session"),
-    ];
-    apply(cx, &panel, next);
-    cx.update(|cx| panel.update(cx, |p, cx| p.set_thread(None, Some("t1".to_owned()), cx)));
+    open_simulator(cx, &panel);
     assert!(
         cx.read(|cx| panel.read(cx).desired_stream_target().is_some()),
         "the simulator streams while shown"
@@ -1788,23 +1482,7 @@ fn a_parked_takeover_waits_for_reconnect_across_other_targets(cx: &mut TestAppCo
 fn an_overlay_stops_the_simulator_stream_but_not_the_mac_screen(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (_window, panel) = parkable_vm(cx, &rt, true);
-    let mut next = state("ready", 2);
-    next.devices = vec![
-        serde_json::from_value(json!({
-            "hostId": "local", "id": "sim-1", "platform": "ios", "name": "iPhone",
-            "version": "27.0", "booted": true, "physical": false,
-        }))
-        .expect("device"),
-    ];
-    next.sessions = vec![
-        serde_json::from_value(json!({
-            "threadId": "t1", "hostId": "local", "deviceId": "sim-1", "platform": "ios",
-            "openedAt": "2026-12-24T00:00:00Z",
-        }))
-        .expect("session"),
-    ];
-    apply(cx, &panel, next);
-    cx.update(|cx| panel.update(cx, |p, cx| p.set_thread(None, Some("t1".to_owned()), cx)));
+    open_simulator(cx, &panel);
     let simulator =
         |cx: &TestAppContext| cx.read(|cx| panel.read(cx).desired_stream_target().is_some());
     assert!(simulator(cx));

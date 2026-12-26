@@ -1418,6 +1418,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "conn-contract",
+ "conn-hub-api",
  "conn-proto",
  "conn-ws",
  "futures",
@@ -1621,7 +1622,6 @@ dependencies = [
  "conn-annotations",
  "conn-assets",
  "conn-client",
- "conn-contract",
  "conn-orbit",
  "conn-state",
  "conn-theme",

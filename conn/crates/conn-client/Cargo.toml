@@ -10,6 +10,8 @@ rust-version.workspace = true
 [dependencies]
 bytes = "1"
 conn-contract.workspace = true
+# The Mac device relay's typed requests (`device_hub`).
+conn-hub-api.workspace = true
 conn-proto.workspace = true
 conn-ws.workspace = true
 futures.workspace = true

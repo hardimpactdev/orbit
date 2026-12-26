@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::ScreenTarget;
+use crate::vm_stream::ScreenTarget;
 
 fn ready_node() -> conn_orbit::fleet::OrbitFleetNode {
     serde_json::from_value(json!({
@@ -44,29 +44,42 @@ fn hub_host_requires_an_online_opted_in_ready_mac() {
 fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (window, panel) = mount(cx);
-    apply(cx, &panel, state("ready", 1));
     let vm = vm_candidate(&rt);
-    let node = ScreenTarget::hub_host(&ready_node(), None, &vm.hub, rt.handle()).unwrap();
+    let fleet = |nodes: Vec<conn_orbit::fleet::OrbitFleetNode>| crate::DeviceFleet {
+        read: next_read(),
+        nodes: Some(nodes),
+        vms: vec![vm.clone()],
+        hub: Some(vm.hub.clone()),
+        ..crate::DeviceFleet::default()
+    };
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
+            p.set_fleet(fleet(vec![ready_node()]), cx);
             p.set_visible(true, cx);
-            p.set_screen_candidates(vec![vm.clone()], cx);
-            p.set_screen_candidates(vec![node, vm.into()], cx);
         })
     });
     let rows = labels(cx, window);
     for label in ["Open mini screen", "Open mac-vm-1 screen"] {
-        assert!(rows.iter().any(|row| row == label), "missing {label}");
+        assert_eq!(
+            rows.iter().filter(|row| *row == label).count(),
+            1,
+            "{label}"
+        );
     }
     cx.update_window(window, |_, w, cx| w.click("vm-row-node:mini", cx))
         .unwrap();
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
             assert_eq!(p.vm.selected_key().unwrap(), "node:mini");
-            p.set_screen_candidates(vec![vm_candidate(&rt)], cx);
+            p.set_fleet(fleet(Vec::new()), cx);
             assert!(p.vm.selected_key().is_none() && !p.has_active_stream());
         })
     });
+    assert!(
+        labels(cx, window)
+            .iter()
+            .any(|row| row == "Open mac-vm-1 screen")
+    );
 }
 
 #[tokio::test]

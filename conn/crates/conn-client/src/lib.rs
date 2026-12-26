@@ -31,9 +31,6 @@ mod wire_v3;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-pub use crate::device_hub::{
-    DEFAULT_DEVICE_HUB_BASE_PATH, DeviceHubAccess, DeviceHubVendor, mint_device_hub_access,
-};
 pub use crate::driver::AUTH_REJECTED_MESSAGE;
 pub use crate::history::{build_thread_history_url, is_invalid_history_cursor};
 pub use conn_proto::TransportKind;
@@ -506,49 +503,6 @@ impl Connection {
                 ClientError::Connection(format!("{task_label} task failed: {err}"))
             })?
         }
-    }
-
-    /// Mints a short-lived media ticket (`POST /api/auth/websocket-ticket/media`) for accessing
-    /// the device hub proxy (`/api/device-hub/vendor/...`) over HTTP, SSE, and WebSockets.
-    ///
-    /// Safe to await from any async executor (including GPUI's main executor).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Auth`] if no bearer token has been issued yet or the server rejects
-    /// it, [`ClientError::InvalidUrl`] if URL construction fails, [`ClientError::Codec`] if the
-    /// response JSON is invalid, or [`ClientError::Connection`] on transport errors.
-    pub async fn mint_device_hub_access(
-        &self,
-        hub_base_path: &str,
-        host_id: Option<&str>,
-    ) -> Result<DeviceHubAccess, ClientError> {
-        let token = self
-            .bearer
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .ok_or_else(|| {
-                ClientError::Auth("no bearer token available for device hub access yet".to_owned())
-            })?;
-        let http = self.http.clone();
-        let http_base_url = self.http_base_url.clone();
-        let hub_base_path = hub_base_path.to_owned();
-        let host_id = host_id.map(str::to_owned);
-        self.run_on_tokio(
-            async move {
-                mint_device_hub_access(
-                    &http,
-                    &http_base_url,
-                    &token,
-                    &hub_base_path,
-                    host_id.as_deref(),
-                )
-                .await
-            },
-            "device hub access",
-        )
-        .await
     }
 
     /// Looks up a Laravel definition on the server that owns this thread.
@@ -1509,8 +1463,8 @@ const _: () = {
     assert_send_sync::<ServerConfig>();
     assert_send_sync::<ClientEvent>();
     assert_send_sync::<StreamId>();
-    assert_send_sync::<DeviceHubAccess>();
-    assert_send_sync::<DeviceHubVendor>();
+    assert_send_sync::<device_hub::DeviceHubAccess>();
+    assert_send_sync::<device_hub::DeviceHubVendor>();
 };
 
 #[cfg(test)]

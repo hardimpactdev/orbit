@@ -218,7 +218,7 @@ pub struct ScreenCandidate {
 
 /// A VM or host Mac ready for Remote Control through the Hub.
 #[derive(Clone, Debug)]
-pub enum ScreenTarget {
+pub(super) enum ScreenTarget {
     Instance(ScreenCandidate),
     Node {
         name: String,
@@ -237,7 +237,7 @@ impl From<ScreenCandidate> for ScreenTarget {
 impl ScreenTarget {
     /// Build a direct host row from the Hub registry, independent of held connections.
     #[must_use]
-    pub fn hub_host(
+    pub(super) fn hub_host(
         node: &OrbitFleetNode,
         current_node: Option<&str>,
         hub: &OrbitFleetClient,

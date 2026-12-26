@@ -31,14 +31,23 @@ Agents never see passwords or TOTP secrets in tool responses or chat history:
 
 Users can drop numbered pins (`#1`, `#2`, …) on UI elements in the Browser or Device panel capturing element selectors, component `file:line`, page URL, and screenshots. Agents work through them via `annotations_list`, `annotations_claim`, `annotations_complete`, and `annotations_release` (with `question: true` to bounce an ambiguous pin back to the user).
 
-## Device panel (`conn-devices` + `agent-device`)
+## Devices panel
 
-When a thread builds or tests iOS or Android apps — including from a **Linux Orbit container** talking to a **remote Mac host over SSH** — `apps/server/crates/conn-devices` coordinates live simulators inside Desktop's Device panel:
+Conn Desktop's Devices panel shows the physical Macs of your Orbit fleet, whichever thread is open. Each Mac has two independent switches, both off by default:
+
+- **Screen** lets you see and control the Mac's desktop.
+- **Simulators** lists its iOS simulators and Android emulators. iOS needs Xcode on that Mac and Android its SDK; each works without the other.
+
+**Allow agents to use devices** is a separate permission per Mac, also off by default. Your own use does not depend on it. Only a device with Hub access can change these settings, and the panel shows what the Hub holds. The panel connects to each Mac directly over WireGuard with a new Hub token per connection. Phones on a cable are not offered.
+
+## Devices for agents (`conn-devices` + `agent-device`)
+
+When a thread builds or tests iOS or Android apps — including from a **Linux Orbit container** talking to a **remote Mac host over SSH** — `apps/server/crates/conn-devices` coordinates live simulators for its agent:
 
 1. **`device_list`:** Discovers iOS Simulators and Android Emulators across every configured local and SSH device host, plus what is already open in this thread.
-2. **`device_open(hostId, deviceId)`:** Boots the simulator if needed, streams it into Desktop's Device panel, and returns a pinned **`agent-device` CLI invocation**.
+2. **`device_open(hostId, deviceId)`:** Boots the simulator if needed and returns a pinned **`agent-device` CLI invocation**.
 3. **Driving & screenshots:** Agents use the returned `agent-device` command for launches, deep links, taps, typing, alerts, and recordings, and call `device_screenshot` to view the screen. Raw `xcrun simctl` / `adb` remain reserved for builds, installs, port forwards, logs, and media/cert tasks that `agent-device` does not perform.
-4. **`device_close`:** Detaches the device from the thread panel (optionally shutting down the simulator with `shutdown: true`).
+4. **`device_close`:** Detaches the device from the thread (optionally shutting down the simulator with `shutdown: true`).
 
 ## Web-panel add-ons and `conn-panel-proto`
 
