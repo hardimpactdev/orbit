@@ -738,18 +738,40 @@ fn excerpt_with_diagnostic_head(text: &str, max: usize) -> String {
     let avail = max - OMITTED.len();
     let tail_needs = first_failure_start(text, tail_start).map_or(0, |start| text.len() - start);
     let head_budget = ((avail * 3) / 5).min(avail.saturating_sub(tail_needs));
-    let cause = cause_start(text, anchor);
-    let head_start = failure_start(text, cause);
-    let head = whole_lines_prefix(&text[head_start..], head_budget);
-    // A head that stops above the cause says nothing.
-    if head_start + head.len() <= cause {
+    let Some((head_start, head)) = diagnostic_head(text, anchor, head_budget) else {
         return tail.to_owned();
-    }
+    };
     let end_start = whole_line_start(text.as_bytes(), avail - head.len());
     if end_start <= head_start + head.len() || end_start >= text.len() {
         return tail.to_owned();
     }
     format!("{head}{OMITTED}{}", &text[end_start..])
+}
+
+/// The start and text of the whole lines, at most `max` bytes, that say most about the failure whose diagnostic line
+/// starts at `anchor`. The lines above the cause are kept only when they push out neither the cause nor its message.
+fn diagnostic_head(text: &str, anchor: usize, max: usize) -> Option<(usize, &str)> {
+    let cause = cause_start(text, anchor);
+    let context = failure_start(text, cause);
+    let end_of_lines = |start: usize, count: usize| {
+        let lines = text[start..].split_inclusive('\n').take(count);
+        start + lines.map(str::len).sum::<usize>()
+    };
+    let with_message = end_of_lines(cause, 2);
+    let cause_alone = end_of_lines(cause, 1);
+    [
+        (context, with_message),
+        (cause, with_message),
+        (context, cause_alone),
+        (cause, cause_alone),
+        (anchor, end_of_lines(anchor, 1)),
+    ]
+    .into_iter()
+    .find_map(|(start, needed)| {
+        let head = whole_lines_prefix(&text[start..], max);
+        let needed = text[start..needed].trim_end_matches('\n').len();
+        (!head.is_empty() && head.len() >= needed).then_some((start, head))
+    })
 }
 
 /// Lines that state a failure's cause.
@@ -778,12 +800,17 @@ fn diagnostic_line_start(prefix: &str) -> Option<usize> {
     found.into_iter().flatten().next()
 }
 
-/// Where the first failure that lies wholly at or after `from` starts, with the line above it that names its target.
+/// Where the first failure whose cause lies at or after `from` starts, with the lines above it that are there too: its
+/// header or context, and the one that names its target.
 fn first_failure_start(text: &str, from: usize) -> Option<usize> {
     lines_with_offsets(&text[from..])
         .filter(|(_, line)| contains_any(line, CAUSES))
-        .map(|(offset, _)| failure_start(text, cause_start(text, from + offset)))
-        .find(|start| *start >= from)
+        .map(|(offset, _)| cause_start(text, from + offset))
+        .find(|cause| *cause >= from)
+        .map(|cause| {
+            let start = failure_start(text, cause);
+            if start >= from { start } else { cause }
+        })
         .map(|start| {
             previous_line(text, start)
                 .filter(|(above, line)| *above >= from && !is_blank(line))

@@ -925,6 +925,55 @@ fn an_early_failure_survives_summaries_and_over_32_kib_of_later_targets() {
 }
 
 #[test]
+fn a_long_line_above_a_panic_gives_way_to_the_panic_and_its_message() {
+    let frames: String = (0..90)
+        .map(|frame| {
+            format!("  {frame:2}: vm::frame_{frame}::a_long_symbol_name_that_pads_the_backtrace\n")
+        })
+        .collect();
+    let summary = format!(
+        "\nfailures:\n    vm::early\n\ntest result: FAILED. 0 passed; 1 failed\n{}",
+        passing_targets(40 * 1024)
+    );
+    let panic = "thread 'vm::early' panicked at crates/vm/src/lib.rs:194:17:\n";
+    let assertion = "assertion `left == right` failed: TOKEN=synthetic_secret_value\n";
+    let excerpt = |dump: usize, message: &str, later: &str| {
+        let excerpt = brief_excerpt(&format!(
+            "---- vm::early stdout ----\nresponse: {}\n{panic}{message}{later}##[error]Process completed with exit code 101.\n",
+            "ü".repeat(dump / 2)
+        ));
+        assert!(
+            excerpt.contains(&format!("Z {panic}")),
+            "dump {dump}:\n{excerpt}"
+        );
+        assert!(excerpt.ends_with("##[error]Process completed with exit code 101.\n"));
+        assert!(!excerpt.contains("synthetic_secret_value"));
+        excerpt
+    };
+    // Alone past the head's budget, past it only with the panic, and past it only with the message.
+    for dump in [40_000, 2200, 2050, 1950] {
+        for later in [&frames, &summary] {
+            let excerpt = excerpt(dump, assertion, later);
+            assert!(
+                excerpt.contains("Z assertion `left == right` failed: TOKEN=[REDACTED]\n"),
+                "dump {dump}:\n{excerpt}"
+            );
+            assert!(!excerpt.contains("response: "), "dump {dump}:\n{excerpt}");
+        }
+    }
+    // A tail that starts inside the long line still holds the whole failure.
+    let cut = format!("response\n{panic}{assertion}");
+    assert_eq!(first_failure_start(&cut, 4), Some(9));
+    // A line that fits stays, and a message that can never fit leaves the panic's location.
+    assert!(excerpt(200, assertion, &summary).contains("Z response: ü"));
+    excerpt(
+        200,
+        &format!("assertion failed: {}\n", "why ".repeat(2000)),
+        &summary,
+    );
+}
+
+#[test]
 fn a_diagnostic_line_is_chosen_by_kind_before_position() {
     let summary = "FAILURES:\nfailures:\n    a::b\ntest result: FAILED. 0 passed; 1 failed\n";
     for cause in [
