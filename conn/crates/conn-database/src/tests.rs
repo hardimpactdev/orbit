@@ -365,7 +365,7 @@ async fn live_round_trip(connection: DatabaseConnection) -> TestResult {
     let stacked = runner
         .run(&DatabaseRequest::query(
             connection.clone(),
-            "select 1; create table conn_gpui_probe (id int)",
+            "select 1; create table conn_probe (id int)",
         ))
         .await;
     assert!(stacked.error.is_some(), "stacked statements fail");

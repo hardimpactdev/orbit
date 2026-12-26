@@ -3012,7 +3012,7 @@ mod tests {
         }
         .digest();
 
-        // 1. No active S3 station (`desired.conn_server = None`) -> zero false drift whether
+        // 1. No active S3 Conn Server (`desired.conn_server = None`) -> zero false drift whether
         //    observed.conn_server is None or Some(...).
         let unconfigured = Desired {
             roles: vec!["database".into(), "app-dev".into(), "app-prod".into()],
@@ -3028,7 +3028,7 @@ mod tests {
         state.conn_server = Some(older_digest.clone());
         assert!(plan(&unconfigured, Some(&state), None, false).is_empty());
 
-        // 2. Active S3 station configured (`desired.conn_server = Some(desired_digest)`), node reports
+        // 2. Active S3 Conn Server configured (`desired.conn_server = Some(desired_digest)`), node reports
         //    older digest or None -> ONLY `app-dev` is drifted/planned; `database` & `app-prod`
         //    stay in_sync/unchanged.
         let with_conn_server = Desired {
@@ -3175,7 +3175,7 @@ mod tests {
             conn_server_rollout(&target, None),
             ConnServerRollout::Unknown
         );
-        // Older Technicians: the verified digest alone.
+        // Older Orbit Agents: the verified digest alone.
         assert_eq!(classify(t, None), ConnServerRollout::Current);
         assert_eq!(classify(None, None), ConnServerRollout::Missing);
         assert_eq!(classify(Some("other"), None), ConnServerRollout::Outdated);

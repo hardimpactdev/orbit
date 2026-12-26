@@ -443,7 +443,7 @@ pub(crate) mod tests {
 
     #[test]
     fn role_add_and_remove_record_the_role() {
-        // The gateway role installs nothing, so this runs no host steps.
+        // The Hub role installs nothing, so this runs no host steps.
         let ctx = ctx();
         let res = dispatch(&ctx, &req_with("role.add", json!({"role": "gateway"})));
         assert!(res.ok, "{res:?}");

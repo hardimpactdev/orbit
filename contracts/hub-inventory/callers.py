@@ -691,9 +691,9 @@ def boundary_problems(root: Path, data: dict) -> list[str]:
             problems.append(f"boundary changed: {entry['what']} ({entry['file']}) matches "
                             f"{found} times, not {entry['count']}; review the calls it lets "
                             f"through and update callers.json")
-    gateway = next((r["file"] for r in data["rows"] if r["site"]["kind"] == "allowlist"), None)
-    if gateway and (root / gateway).exists():
-        problems += allowlist_problems((root / gateway).read_text(encoding="utf-8"), gateway,
+    hub_client = next((r["file"] for r in data["rows"] if r["site"]["kind"] == "allowlist"), None)
+    if hub_client and (root / hub_client).exists():
+        problems += allowlist_problems((root / hub_client).read_text(encoding="utf-8"), hub_client,
                                        data.get("allowlist_helpers", {}))
     return problems
 

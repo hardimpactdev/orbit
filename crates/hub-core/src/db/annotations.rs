@@ -1824,7 +1824,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        let (t1, t2, t3) = (owner("t1"), owner("t2"), owner("t3"));
+        let (t1, t2, third) = (owner("t1"), owner("t2"), owner("t3"));
         let Transition::Done(claimed) = claim(a.id, &t1, "worker", &NoTasks, Utc::now())
             .await
             .unwrap()
@@ -1846,7 +1846,7 @@ mod tests {
                 a.id,
                 &t1,
                 claimed.revision,
-                &t3,
+                &third,
                 Binding::default(),
                 &NoTasks,
                 Utc::now()

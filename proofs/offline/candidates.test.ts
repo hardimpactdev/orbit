@@ -43,13 +43,13 @@ test("candidate package selectors match every Cargo manifest", () => {
 test("managed staging keeps A selected and B raw with a bare digest and distinct verified stamp", () => {
   const dir = mkdtempSync(tmpdir() + "/release-");
   try {
-    const gateway = dir + "/orbit-hub";
-    writeFileSync(gateway, binary(build_sha), { mode: 0o755 });
-    writeFileSync(gateway + "-b", binary(b.commit), { mode: 0o755 });
+    const hub = dir + "/orbit-hub";
+    writeFileSync(hub, binary(build_sha), { mode: 0o755 });
+    writeFileSync(hub + "-b", binary(b.commit), { mode: 0o755 });
     writeFileSync(dir + "/orbit-agent", "Agent");
     writeFileSync(dir + "/orbit-dns", "Resolver");
-    const release = { commit: b.commit, sha256: hash(gateway + "-b") };
-    const locked = { ...candidates, "orbit-hub": hash(gateway) };
+    const release = { commit: b.commit, sha256: hash(hub + "-b") };
+    const locked = { ...candidates, "orbit-hub": hash(hub) };
     const build = { build_sha, candidates: locked, release };
     writeFileSync(dir + "/" + manifest, JSON.stringify(build));
     expect(verifiedBuild(dir, true)).toEqual(build);
@@ -65,9 +65,9 @@ test("managed staging keeps A selected and B raw with a bare digest and distinct
       sha256: locked["orbit-hub"],
     });
     expect(texts[upload + "/sha256"]).toBe(release.sha256);
-    writeFileSync(gateway + "-b", binary(build_sha));
+    writeFileSync(hub + "-b", binary(build_sha));
     expect(() => verifiedBuild(dir, true)).toThrow("invalid Hub release pair");
-    release.sha256 = hash(gateway);
+    release.sha256 = hash(hub);
     writeFileSync(dir + "/" + manifest, JSON.stringify(build));
     expect(() => verifiedBuild(dir, true)).toThrow("invalid Hub release pair");
   } finally {

@@ -211,7 +211,7 @@ async fn the_bearer_goes_only_to_the_expected_environment() {
 }
 
 // Withdrawal on Tokio's paused clock, against a scripted fake Conn Server ([`conn_server`]). Each test
-// runs on one current-thread runtime, so the station, the client and the clock move in a fixed
+// runs on one current-thread runtime, so the Conn Server, the client and the clock move in a fixed
 // order, and "no further attempt" is checked across ten minutes of fake time.
 
 #[path = "support/conn_server.rs"]
@@ -226,7 +226,7 @@ const QUIET: Duration = Duration::from_secs(600);
 const DISPATCH: &str = "orchestration.dispatchCommand";
 
 /// The options Orbit connections use (`connect_linked` on Desktop, `orbit_server_id` on iPhone),
-/// on the JSON transport the fake station speaks.
+/// on the JSON transport the fake Conn Server speaks.
 fn orbit_options() -> StartOptions {
     StartOptions {
         stop_on_auth_rejection: true,
@@ -292,7 +292,7 @@ fn dispatch(conn: &Connection) -> tokio::task::JoinHandle<Result<serde_json::Val
     })
 }
 
-/// Lets fake time pass and checks the station saw no further connection.
+/// Lets fake time pass and checks the Conn Server saw no further connection.
 async fn stays_quiet(conn_server: &ConnServer, visits: usize) {
     tokio::time::sleep(QUIET).await;
     assert_eq!(

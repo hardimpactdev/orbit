@@ -431,14 +431,17 @@ fn live_turn_is_calm_and_ends_at_the_end_gap() {
     );
 
     // 6. Next turn preserves exact 41.5px inter-turn history layout gap and collapses cleanly to 28px.
-    let mut t3 = t.clone();
-    t3.working = true;
-    t3.entries.push(user("u-3", "Run several checks.", "run-3"));
-    t3.entries.push(assistant("a-3-interim", LONG, "run-3"));
-    t3.entries
+    let mut third = t.clone();
+    third.working = true;
+    third
+        .entries
+        .push(user("u-3", "Run several checks.", "run-3"));
+    third.entries.push(assistant("a-3-interim", LONG, "run-3"));
+    third
+        .entries
         .push(tool("t3-1", "scripts/check.sh", ItemStatus::Running));
-    timing(&mut t3, "t3-1", 0, false);
-    set_thread(&mut ctx, window, &app, t3.clone());
+    timing(&mut third, "t3-1", 0, false);
+    set_thread(&mut ctx, window, &app, third.clone());
     let a2_actions_bottom =
         f32::from(bounds_by_id(&mut ctx, window, "assistant-actions-a-2").bottom());
     let u3_top = f32::from(bounds_by_id(&mut ctx, window, "chat-user-u-3").top());
@@ -454,10 +457,10 @@ fn live_turn_is_calm_and_ends_at_the_end_gap() {
     );
 
     // Tool-only turn finishes: folds cleanly to `Worked for` at 28px with zero residual blank space.
-    t3.working = false;
-    *t3.entries.last_mut().unwrap() = tool("t3-1", "scripts/check.sh", ItemStatus::Completed);
-    timing(&mut t3, "t3-1", 0, true);
-    set_thread(&mut ctx, window, &app, t3.clone());
+    third.working = false;
+    *third.entries.last_mut().unwrap() = tool("t3-1", "scripts/check.sh", ItemStatus::Completed);
+    timing(&mut third, "t3-1", 0, true);
+    set_thread(&mut ctx, window, &app, third.clone());
     assert_gap(
         gap_below(&mut ctx, window, "work-header-work-group-t3-1"),
         28.0,
@@ -465,7 +468,7 @@ fn live_turn_is_calm_and_ends_at_the_end_gap() {
     );
 
     // Long reply (`streaming -> done`): 0px vertical shift on TurnComplete and exact 28px gap.
-    let mut t4 = t3.clone();
+    let mut t4 = third.clone();
     t4.working = true;
     t4.entries
         .push(user("u-4", "Give a detailed summary.", "run-4"));

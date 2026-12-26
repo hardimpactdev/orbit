@@ -158,9 +158,9 @@ class Background:
 class Fleet:
     """The inner fleet (`gateway`, `app-dev`, `app-prod`) inside a fan-out clone."""
 
-    def __init__(self, nodes, gateway_url=None, incus_project=None, outer_clone=None, outer_project=None):
+    def __init__(self, nodes, hub_url=None, incus_project=None, outer_clone=None, outer_project=None):
         self.nodes = nodes
-        self.gateway_url = (gateway_url or os.environ.get('ORBIT_PROOF_HUB_URL') or DEFAULT_HUB_URL).rstrip('/')
+        self.hub_url = (hub_url or os.environ.get('ORBIT_PROOF_HUB_URL') or DEFAULT_HUB_URL).rstrip('/')
         self.incus_project = incus_project or os.environ.get('ORBIT_PROOF_INCUS_PROJECT') or None
         self.outer_clone = outer_clone if outer_clone is not None else (os.environ.get('ORBIT_PROOF_CLONE') or None)
         self.outer_project = outer_project or os.environ.get('ORBIT_PROOF_CLONE_PROJECT') or 'orbit-instances-nested'
@@ -257,7 +257,7 @@ class Fleet:
         if query:
             qs = urllib.parse.urlencode(query, doseq=True)
             path = f'{path}?{qs}' if '?' not in path else f'{path}&{qs}'
-        url = self.gateway_url + path
+        url = self.hub_url + path
 
         headers = {'Accept': 'application/json, text/event-stream'}
         headers.update({str(k): str(v) for k, v in (request.get('headers') or {}).items()})
@@ -582,7 +582,7 @@ class Fleet:
         status = self.api({'method': 'GET', 'path': '/api/v1/hub/status'}).get('body', {}).get('data')
         nodes = self.api({'method': 'GET', 'path': '/api/v1/nodes'}).get('body', {}).get('data') or []
         return {
-            'gateway_url': self.gateway_url,
+            'hub_url': self.hub_url,
             'gateway': status,
             'nodes': [{'name': n.get('name'), 'host': n.get('host'), 'online': n.get('online'), 'roles': n.get('roles')} for n in nodes],
         }
@@ -615,8 +615,8 @@ def discover(incus_project=None, outer_clone=None, outer_project=None):
         if not ipv4:
             raise FleetError(f'inner container {role!r} has no IPv4 address')
         nodes[role] = {'instance': role, 'name': role, 'ip': ipv4}
-    gateway_url = os.environ.get('ORBIT_PROOF_HUB_URL') or f"http://{nodes['gateway']['ip']}:8080"
-    return Fleet(nodes, gateway_url=gateway_url, incus_project=incus_project, outer_clone=clone, outer_project=clone_proj)
+    hub_url = os.environ.get('ORBIT_PROOF_HUB_URL') or f"http://{nodes['gateway']['ip']}:8080"
+    return Fleet(nodes, hub_url=hub_url, incus_project=incus_project, outer_clone=clone, outer_project=clone_proj)
 
 
 def from_environment(outer_clone=None, outer_project=None):

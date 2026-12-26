@@ -1372,7 +1372,9 @@ mod tests {
             install_scope: MacAppInstallScope::Applications,
             restart_if_running: false,
         };
-        conn_server_order.validate().expect("valid station order");
+        conn_server_order
+            .validate()
+            .expect("valid Conn Server order");
 
         let wire = serde_json::to_value(&conn_server_order).expect("serialize");
         assert_eq!(wire["app"], json!("conn_server"));
@@ -1386,14 +1388,14 @@ mod tests {
         assert!(wire.get("expected_cef_runtime").is_none());
         let decoded: AppInstallOrder = serde_json::from_value(wire).expect("deserialize");
         assert_eq!(decoded, conn_server_order);
-        decoded.validate().expect("decoded station order valid");
+        decoded.validate().expect("decoded Conn Server order valid");
 
         // UserApplications scope is also valid for Conn Server.
         let mut user_scope_order = conn_server_order.clone();
         user_scope_order.install_scope = MacAppInstallScope::UserApplications;
         user_scope_order
             .validate()
-            .expect("station user_applications scope valid");
+            .expect("Conn Server user_applications scope valid");
 
         // Conn Server must reject expected_cef_runtime.
         let mut with_cef = conn_server_order.clone();
@@ -1428,7 +1430,7 @@ mod tests {
         };
         receipt
             .validate_against(&conn_server_order)
-            .expect("valid station receipt");
+            .expect("valid Conn Server receipt");
 
         for conn_mac_path in ["/Applications/Conn.app", "/Applications/Commander.app"] {
             let mut wrong_path = receipt.clone();
@@ -1442,7 +1444,7 @@ mod tests {
         };
         user_receipt
             .validate_against(&user_scope_order)
-            .expect("valid user_applications station receipt");
+            .expect("valid user_applications Conn Server receipt");
     }
 
     #[test]

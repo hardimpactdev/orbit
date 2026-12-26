@@ -2615,7 +2615,7 @@ mod tests {
                     green: Some(GREEN.into()),
                 })
             },
-            async |_| panic!("newer gateway commit already admitted"),
+            async |_| panic!("newer Hub commit already admitted"),
             async |_, _| panic!("unexpected pin lookup"),
         )
         .await

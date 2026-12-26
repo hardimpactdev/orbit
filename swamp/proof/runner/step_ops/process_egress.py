@@ -118,7 +118,7 @@ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, time
 def confined_process_log_follow(run, args):
     actor = int(args['actor'])
     path = f'/?orbit-follow-{actor}'
-    url = f'{run.fleet.gateway_url}/api/v1/processes/{actor}/logs?follow=true&lines=1'
+    url = f'{run.fleet.hub_url}/api/v1/processes/{actor}/logs?follow=true&lines=1'
     guest = run.fleet.nodes['gateway']['instance']
     reader = run.fleet._incus_cmd('exec', guest, '--', 'timeout', '25', 'python3', '-c',
                                  FOLLOW_LOG, url, f'GET {path} HTTP/')

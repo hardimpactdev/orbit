@@ -148,16 +148,16 @@ class WorkflowPublicationTests(unittest.TestCase):
         publish = publishing.enabled("builds-main")
         self.assertIs(publish, True)
 
-        def outputs(gateway, agent):
-            releases = [n for n, on in (("orbit-hub", gateway), ("orbit-agent", agent)) if on]
+        def outputs(hub, agent):
+            releases = [n for n, on in (("orbit-hub", hub), ("orbit-agent", agent)) if on]
             return {"selected": json.dumps(sorted(CHECK_JOBS)), "releases": json.dumps(releases),
-                    "hub_changed": gateway, "agent_changed": agent, "publish": publish}
+                    "hub_changed": hub, "agent_changed": agent, "publish": publish}
 
-        for gateway, agent, expected in ((True, False, ("release-binaries", "publish")),
+        for hub, agent, expected in ((True, False, ("release-binaries", "publish")),
                                          (False, True, gate.RELEASE_JOBS), (True, True, gate.RELEASE_JOBS),
                                          (False, False, ())):
-            with self.subTest(gateway=gateway, agent=agent):
-                out = outputs(gateway, agent)
+            with self.subTest(hub=hub, agent=agent):
+                out = outputs(hub, agent)
                 needs = simulate_ci(out)
                 self.assertEqual({job for job in gate.RELEASE_JOBS if needs[job]["result"] == "success"}, set(expected))
                 self.assertEqual(required(needs, out), [])

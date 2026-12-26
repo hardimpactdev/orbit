@@ -10,8 +10,8 @@
 //   GET  /api/v1/operations/{uuid}                        operation:show
 //   POST /api/v1/operations/{uuid}/cancel                 202, then the Operation ends cancelled
 //   POST /api/v1/instances/{instance}/wake                202 instance.wake Operation
-// Handlers: crates/hub/src/api/conn.rs, crates/gateway-core/src/api/operations.rs,
-// crates/gateway-instances/src/api/instances{,/power}.rs, crates/gateway-nodes/src/api/nodes.rs and
+// Handlers: crates/hub/src/api/conn.rs, crates/hub-core/src/api/operations.rs,
+// crates/hub-instances/src/api/instances{,/power}.rs, crates/hub-nodes/src/api/nodes.rs and
 // crates/ext-conn/src/profiles.rs at the Orbit root; the contract is dev/conn-client.md.
 // The retired routes (environment list, pairings, Conn-only branch and name checks) answer 404 and
 // are counted, so a client that still calls them is visible.
@@ -19,7 +19,7 @@
 // LEGACY_PAIRING_V0 is the pre-cutover Hub this fixture used to serve (an environment list and
 // single-use pairing links). It is kept, labelled, only to replay old client builds.
 //
-// Operations take the producer's public shape (crates/hub/src/api/conn.rs, gateway-core's
+// Operations take the producer's public shape (crates/hub/src/api/conn.rs, hub-core's
 // operations/conn.rs and api/operations.rs): a random v4 UUID, the Instance's node, the input
 // {held_id, instance_id, consumer} with consumer_identity removed, and the result
 // {instance_id, consumer, session_id}. held_id is the held row's own id, not an Operation counter.

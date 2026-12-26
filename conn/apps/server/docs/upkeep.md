@@ -9,7 +9,7 @@ recordings, fake providers and recording stubs. No check calls a model.
   (`tools/ci-plan/surfaces.py`, shared with `monorepo/check.py`). It selects the Conn Server
   when a change touches `conn/apps/server/**`, `conn/rustfmt.toml`, `conn/.cargo/`, a crate
   the server uses through a path dependency, Orbit's NATS wire (`crates/proto/`,
-  `crates/gateway-websockets/`), the release workflow's toolchain pin, or the CI definitions.
+  `crates/hub-websockets/`), the release workflow's toolchain pin, or the CI definitions.
   A main push runs what its diff selects, unless a pull request already proved the same tree.
 - `conn-server-checks.yml` (`tools/check.sh`), called by `ci.yml`: two jobs, `--group rust`
   (format, clippy, tests, decode check, hub-api, cargo deny, sealed run) and

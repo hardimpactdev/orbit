@@ -30,8 +30,8 @@ use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, Status, idempotency as idb};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-const UNSIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-release-unsigned-station";
-const SIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-release-signed-station-ok";
+const UNSIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-release-unsigned-conn-server";
+const SIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-release-signed-conn-server-ok";
 const NICK_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 6);
 const NICK_WG_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const TEST_NOW: i64 = 1_797_353_200;
@@ -98,7 +98,7 @@ fn approved_conn_server(bytes: &[u8]) -> ApprovedRelease {
         COMMIT,
         sha256_hex(bytes),
     )
-    .expect("valid approved station release")
+    .expect("valid approved Conn Server release")
 }
 
 fn signing_app_with_version(
@@ -220,7 +220,7 @@ async fn seed_nick(grant_hub: bool, grant_mini: bool) {
     if grant_hub {
         db::access::add_grant(OPERATOR_NODE, SERVING_NODE, now)
             .await
-            .expect("grant operator -> gateway");
+            .expect("grant operator -> Hub");
     }
     if grant_mini {
         db::access::add_grant(OPERATOR_NODE, SIGNING_HOST, now)
@@ -823,7 +823,7 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
 
-    // Ordinary macOS peer with WG key and grants to BOTH gateway and mini is refused.
+    // Ordinary macOS peer with WG key and grants to BOTH Hub and mini is refused.
     let other_mac_ip = Ipv4Addr::new(10, 44, 0, 55);
     db::sql(
         "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, wireguard_public_key, created_at)
@@ -871,7 +871,7 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
 
-    // Grant only to active gateway (`hub-2`), missing `mini` grant -> refused.
+    // Grant only to active Hub (`hub-2`), missing `mini` grant -> refused.
     db::access::add_grant(OPERATOR_NODE, "hub-2", Utc::now())
         .await
         .expect("grant nick -> hub-2");
@@ -1780,7 +1780,7 @@ async fn release_layer_signs_conn_server_refuses_conn_mac_and_enforces_hub_autho
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["error"]["code"], error_code::POLICY_VIOLATION);
 
-    // Core release signing STILL refuses `nick` (even with grants to gateway and mini) and CI peers.
+    // Core release signing STILL refuses `nick` (even with grants to Hub and mini) and CI peers.
     let ci_ip = Ipv4Addr::new(10, 44, 0, 55);
     db::access::insert_operator_node("ci-peer", &ci_ip.to_string(), "linux", Utc::now())
         .await
@@ -1825,7 +1825,7 @@ async fn release_layer_signs_conn_server_refuses_conn_mac_and_enforces_hub_autho
         &out_path,
     )
     .await
-    .expect("station signing succeeds");
+    .expect("Conn Server signing succeeds");
     assert_eq!(signed.archive, SIGNED_ZIP);
     assert_eq!(std::fs::read(&out_path).expect("signed zip"), SIGNED_ZIP);
     assert_eq!(agent.runs().len(), 1);
@@ -1885,7 +1885,7 @@ async fn repeated_requests_never_return_200_json_and_preserve_http_status_and_co
     assert_eq!(agent.runs().len(), 1);
 
     // 3. Reusing the key with different ZIP bytes returns 409 operation.idempotency_conflict.
-    let other_zip = b"PK\x03\x04different-unsigned-station-zip";
+    let other_zip = b"PK\x03\x04different-unsigned-conn-server-zip";
     let conflict = sign_approved_release_bytes(
         &s,
         &hub,

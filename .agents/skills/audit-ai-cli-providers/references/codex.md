@@ -9,7 +9,7 @@ In `crates/conn-provider-codex/src/` follow `launch.rs`, `client.rs` and `sessio
 
 From `conn/apps/server/` use [the launcher](../../../../conn/apps/server/tools/upkeep/codex-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, a Linux x86_64 Conn Server binary (static or linked only against standard glibc/libgcc/libm; read-only binaries such as mode `0400` are staged as a private executable copy), GNU tar and noninteractive sudo for private namespaces and a temporary root. Run the launcher as the ordinary user. If isolation fails, stop and report the gap.
 
-Always pass **absolute paths** for `STATE`, `STATION`, cache directories and archives.
+Always pass **absolute paths** for `STATE`, `CONN_SERVER`, cache directories and archives.
 
 - **`--from-state` (exact-URL download on host):** Validates the scanner state checksum, exact pinned `rust-v<version>` GitHub asset URLs and SHA-256 digests, and downloads those exact URLs on the host before entering the offline loopback-only namespace (never querying moving `releases/latest`).
 - **`--from-state` + `--cache-dir` (may download):** Reuses verified `<version>.tar.gz` archives from `CACHE_DIR` when present and downloads only missing ones from the exact pinned URL.
@@ -18,7 +18,7 @@ Always pass **absolute paths** for `STATE`, `STATION`, cache directories and arc
 ```bash
 # Only with authorized host downloads, from conn/apps/server/
 tools/upkeep/codex-proof.sh --self-test
-tools/upkeep/codex-proof.sh --release-check --from-state "${STATE:?}" "${STATION:?}"
+tools/upkeep/codex-proof.sh --release-check --from-state "${STATE:?}" "${CONN_SERVER:?}"
 ```
 
 For a new model on unchanged packages, use [`--model`](models.md#codex): one pinned release, with the ID and its levels as arguments.
@@ -32,7 +32,7 @@ For a fully offline historical repeat, set `ARCHIVES` to the absolute directory 
   dir=${ARCHIVES:?}
   tools/upkeep/codex-proof.sh --self-test
   pair=(
-    "${STATION:?}"
+    "${CONN_SERVER:?}"
     0.177.1 adddda54e486a41e38b700771d4bb0da1a1d51cc77a2b57dbd0ebfb08f06abf3 "$dir/0.177.1.tar.gz"
     0.177.4 5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9 "$dir/0.177.4.tar.gz"
   )

@@ -2072,7 +2072,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            "retain-legacy-technician-tar",
+            "retain-legacy-agent-tar",
         )
         .unwrap();
         sign_artifact_retained_bytes(&signing_state, &caller, tar_req, &unsigned_tar, &store)

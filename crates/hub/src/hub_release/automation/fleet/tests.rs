@@ -3575,7 +3575,7 @@ async fn newer_verified_green_commit_auto_heals_fleet_rollout_failed_pause(app: 
     let work = check(&base, HUB, Some(NEXT), Some(NEXT)).await;
     assert!(
         !paused().await,
-        "newer green gateway commit must clear fleet_rollout_failed pause"
+        "newer green Hub commit must clear fleet_rollout_failed pause"
     );
     let Work::Hub(op) = work else {
         panic!("expected Hub release admission for newer commit, got {work:?}");

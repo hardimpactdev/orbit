@@ -110,7 +110,7 @@ class FakeFleet:
 
     def __init__(self, documents=(), failing=False):
         self.nodes = {role: {'instance': role, 'name': role, 'ip': ip} for role, ip in path.CLONE_ADDRESSES.items()}
-        self.gateway_url = path.HUB_URL
+        self.hub_url = path.HUB_URL
         self.documents = list(documents)
         self.calls = []
         self.failing = failing
@@ -228,7 +228,7 @@ class GuardTest(unittest.TestCase):
 
     def test_a_foreign_hub_is_refused_before_any_guest_command(self):
         fleet = FakeFleet()
-        fleet.gateway_url = 'http://gateway.example:8080'
+        fleet.hub_url = 'http://gateway.example:8080'
         with tempfile.NamedTemporaryFile('w') as marker:
             marker.write(self.MARKER)
             marker.flush()
@@ -242,7 +242,7 @@ class GuardTest(unittest.TestCase):
 
 class ConnServerAndCutTest(unittest.TestCase):
     def test_a_conn_server_call_runs_as_agent_in_the_copy_and_carries_no_token(self):
-        command, stdin = path.conn_server_command(41, {'station': path.STATION, 'base_dir': '/home/agent/.conn/instance-41',
+        command, stdin = path.conn_server_command(41, {'binary': path.CONN_SERVER_BINARY, 'base_dir': '/home/agent/.conn/instance-41',
                                                    'tool': 'conn_thread_interrupt', 'arguments': {'threadId': THREAD}})
         words = shlex.split(command)
         self.assertEqual(words[:4], ['incus', 'exec', '--project', 'orbit-instances'])

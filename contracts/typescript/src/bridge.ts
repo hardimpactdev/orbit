@@ -67,7 +67,7 @@ export interface CallOptions {
 }
 
 /** The Hub URL of an eligible operation with its path parameters filled in. */
-export function gatewayUrl<Id extends EligibleOperationId>(id: Id, params: PathParams<Id>): string {
+export function hubUrl<Id extends EligibleOperationId>(id: Id, params: PathParams<Id>): string {
   const route = scope.eligible[id];
   const values = params as Record<string, unknown>;
   const path = route.path.replace(/\{([^}]+)\}/g, (_, name: string) => {
@@ -102,7 +102,7 @@ export async function call<Id extends EligibleOperationId>(
   const route = scope.eligible[id];
   const request: BridgeRequest = {
     method: route.method,
-    url: gatewayUrl(id, params),
+    url: hubUrl(id, params),
     headers: [{ name: "Accept", value: "application/json" }],
     body: null,
     timeoutMs: options.timeoutMs ?? 15000,

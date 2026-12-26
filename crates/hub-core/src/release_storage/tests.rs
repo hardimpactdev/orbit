@@ -644,7 +644,7 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
     let sha = commit_sha(0xab);
     let cmd = ArtifactKey::former_macos_conn()
         .object_paths(&sha, "conn-commander-macos-arm64.zip")
-        .expect("commander paths");
+        .expect("Conn paths");
     assert_eq!(cmd.prefix, format!("macos/commander/{sha}/"));
     assert_eq!(
         cmd.archive_key,
@@ -1323,7 +1323,7 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
         for idx in 1u8..=9 {
             let commit = commit_sha(idx);
             let filename = format!("orbit-agent-{commit}-darwin-arm64.tar.gz");
-            let bytes = gzip_fixture(&format!("technician-build-{idx}"));
+            let bytes = gzip_fixture(&format!("agent-build-{idx}"));
             let digest = sha256_hex(&bytes);
             let file_path = tmp.path().join(&filename);
             std::fs::write(&file_path, &bytes).expect("write");
@@ -2146,7 +2146,7 @@ pub(crate) async fn assert_release_pruner_ignores_hub_backups() {
             .await;
             assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
             let st = mock.state.lock().expect("state");
-            // The prune really ran: stale technician revisions beyond max=1 are gone.
+            // The prune really ran: stale Orbit Agent revisions beyond max=1 are gone.
             assert_eq!(
                 st.objects
                     .keys()
@@ -2215,7 +2215,7 @@ async fn scoped_local_prune_for_conn_mac_never_touches_conn_server_directories()
                 "commander",
                 "dev.hardimpact.conn",
                 &commit_sha(0x10 + idx),
-                format!("PK\x03\x04commander-{idx}").as_bytes(),
+                format!("PK\x03\x04conn-mac-{idx}").as_bytes(),
                 idx,
             );
             conn_mac_ops.push(cmd_op);
@@ -2228,7 +2228,7 @@ async fn scoped_local_prune_for_conn_mac_never_touches_conn_server_directories()
                 "agent-station",
                 "com.nckrtl.conn-server",
                 &commit_sha(0x20 + idx),
-                format!("PK\x03\x04station-{idx}").as_bytes(),
+                format!("PK\x03\x04conn-server-{idx}").as_bytes(),
                 idx,
             );
             conn_server_ops.push(sta_op);
@@ -2247,7 +2247,7 @@ async fn scoped_local_prune_for_conn_mac_never_touches_conn_server_directories()
         .await;
 
         assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
-        // Exactly 2 old commander dirs pruned (5 remain), and ALL 7 station dirs MUST remain untouched!
+        // Exactly 2 old Conn dirs pruned (5 remain), and ALL 7 Conn Server dirs MUST remain untouched!
         assert_eq!(report.pruned_local_dirs.len(), 2);
         let remaining_conn_mac = conn_mac_ops
             .iter()
@@ -2257,7 +2257,7 @@ async fn scoped_local_prune_for_conn_mac_never_touches_conn_server_directories()
         for sta_op in &conn_server_ops {
             assert!(
                 root.join(sta_op.to_string()).exists(),
-                "station dir {sta_op} must NOT be touched by conn-mac-scoped prune"
+                "Conn Server dir {sta_op} must NOT be touched by conn-mac-scoped prune"
             );
         }
     })
@@ -2310,7 +2310,7 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_orbi
             for idx in 1u8..=9 {
                 let commit = commit_sha(0x50 + idx);
                 let filename = "conn-commander-macos-arm64.zip";
-                let bytes = format!("PK\x03\x04commander-release-{idx}").into_bytes();
+                let bytes = format!("PK\x03\x04conn-mac-release-{idx}").into_bytes();
                 let digest = sha256_hex(&bytes);
                 let file_path = tmp.path().join(format!("commander-{idx}.zip"));
                 std::fs::write(&file_path, &bytes).expect("write");
@@ -2346,7 +2346,7 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_orbi
                 base_time,
             )
             .await
-            .expect("enroll commander");
+            .expect("enroll Conn");
             db::tools::mark_orbit_app_installed(tool.id, &shas[1], None, false, base_time)
                 .await
                 .expect("install r2");
@@ -2378,7 +2378,7 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_orbi
                 .artifacts
                 .iter()
                 .find(|a| a.artifact_key == "macos/commander")
-                .expect("commander summary");
+                .expect("Conn summary");
 
             // ONLY r1 (shas[0]) is pruned! r2, r3, r4 (ledger pins) + r5..r9 (Top-5) stay in S3!
             assert_eq!(summary.pruned_s3_revisions, vec![shas[0].clone()]);
@@ -2472,7 +2472,7 @@ async fn max5_pruner_protects_conn_server_revisions_from_orbit_conn_server_tool(
             for idx in 1u8..=9 {
                 let commit = commit_sha(0x70 + idx);
                 let filename = "conn-station-macos-arm64.zip";
-                let bytes = format!("PK\x03\x04station-release-{idx}").into_bytes();
+                let bytes = format!("PK\x03\x04conn-server-release-{idx}").into_bytes();
                 let digest = sha256_hex(&bytes);
                 let file_path = tmp.path().join(format!("station-{idx}.zip"));
                 std::fs::write(&file_path, &bytes).expect("write");
@@ -2492,7 +2492,7 @@ async fn max5_pruner_protects_conn_server_revisions_from_orbit_conn_server_tool(
                 };
                 publish_artifact_with_options(&s3, &req, 64 * 1024, pub_time)
                     .await
-                    .expect("publish station");
+                    .expect("publish Conn Server");
                 shas.push(commit);
             }
 
@@ -2502,21 +2502,21 @@ async fn max5_pruner_protects_conn_server_revisions_from_orbit_conn_server_tool(
             let tool = db::tools::ensure_orbit_app_enrolled(
                 "workstation-mac-2",
                 "station",
-                Some("Agent Station"),
+                Some("Conn Server"),
                 base_time,
             )
             .await
-            .expect("enroll station");
+            .expect("enroll Conn Server");
             db::tools::mark_orbit_app_installed(tool.id, &shas[1], None, false, base_time)
                 .await
-                .expect("install station r2");
+                .expect("install Conn Server r2");
             db::tools::mark_orbit_app_installed(tool.id, &shas[2], None, false, base_time)
                 .await
-                .expect("install station r3");
+                .expect("install Conn Server r3");
             assert!(
                 db::tools::claim_orbit_app_delivery(tool.id, &shas[3], false, base_time)
                     .await
-                    .expect("claim station r4")
+                    .expect("claim Conn Server r4")
             );
 
             let report = run_prune(
@@ -2538,14 +2538,14 @@ async fn max5_pruner_protects_conn_server_revisions_from_orbit_conn_server_tool(
                 .artifacts
                 .iter()
                 .find(|a| a.artifact_key == "macos/station")
-                .expect("station summary");
+                .expect("Conn Server summary");
 
-            // ONLY r1 (shas[0]) is pruned! r2, r3, r4 (station ledger pins) + r5..r9 (Top-5) survive!
+            // ONLY r1 (shas[0]) is pruned! r2, r3, r4 (Conn Server ledger pins) + r5..r9 (Top-5) survive!
             assert_eq!(summary.pruned_s3_revisions, vec![shas[0].clone()]);
             for (idx, sha) in shas.iter().enumerate().skip(1) {
                 assert!(
                     summary.kept_revisions.contains(sha),
-                    "expected station r{} ({}) to remain kept; kept={:?}",
+                    "expected Conn Server r{} ({}) to remain kept; kept={:?}",
                     idx + 1,
                     sha,
                     summary.kept_revisions
@@ -2554,7 +2554,7 @@ async fn max5_pruner_protects_conn_server_revisions_from_orbit_conn_server_tool(
             for pin_idx in [1usize, 2, 3] {
                 assert!(
                     summary.pinned_revisions.contains(&shas[pin_idx]),
-                    "expected station r{} ({}) in pinned_revisions; pinned={:?}",
+                    "expected Conn Server r{} ({}) in pinned_revisions; pinned={:?}",
                     pin_idx + 1,
                     shas[pin_idx],
                     summary.pinned_revisions
@@ -2571,12 +2571,12 @@ async fn max5_pruner_protects_conn_server_revisions_from_orbit_conn_server_tool(
                 .collect();
             assert!(
                 !remaining_keys.iter().any(|k| k.contains(&shas[0])),
-                "unpinned station r1 objects must be deleted from S3"
+                "unpinned Conn Server r1 objects must be deleted from S3"
             );
             for pin_idx in [1usize, 2, 3] {
                 assert!(
                     remaining_keys.iter().any(|k| k.contains(&shas[pin_idx])),
-                    "pinned station r{} objects must survive in S3",
+                    "pinned Conn Server r{} objects must survive in S3",
                     pin_idx + 1
                 );
             }
@@ -2644,7 +2644,7 @@ async fn conn_server_prune(standalone: bool, key: ArtifactKey) {
             for idx in 0u8..7 {
                 let commit = commit_sha(0x60 + idx);
                 let filename = format!("orbit-station-{commit}-linux-x86_64.tar.gz");
-                let payload = format!("linux-station-archive-{idx}");
+                let payload = format!("linux-conn-server-archive-{idx}");
                 let archive_path = tmp.path().join(&filename);
                 std::fs::write(&archive_path, payload.as_bytes()).expect("write archive");
                 let sha256 = HEXLOWER.encode(&Sha256::digest(payload.as_bytes()));
@@ -2668,7 +2668,7 @@ async fn conn_server_prune(standalone: bool, key: ArtifactKey) {
                     published_at,
                 )
                 .await
-                .expect("publish linux station");
+                .expect("publish linux Conn Server");
 
                 let record = outcome.record();
                 assert_eq!(record.artifact_key, key_str);
@@ -2679,7 +2679,7 @@ async fn conn_server_prune(standalone: bool, key: ArtifactKey) {
                 );
                 let id = record
                     .conn_server_identity()
-                    .expect("valid station identity");
+                    .expect("valid Conn Server identity");
                 digests.push(id.digest());
                 commits.push(commit);
             }
@@ -2745,7 +2745,7 @@ async fn conn_server_prune(standalone: bool, key: ArtifactKey) {
                 node_report.conn_server = None;
                 node_report.conn_server_observation = Some(serde_json::from_value(json!({
                     "install":"missing",
-                    "host":{"active": HEXLOWER.encode(&Sha256::digest(b"linux-station-archive-0")),
+                    "host":{"active": HEXLOWER.encode(&Sha256::digest(b"linux-conn-server-archive-0")),
                             "healthy":true, "outcome":"ready"}
                 })).unwrap());
             }

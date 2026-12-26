@@ -267,7 +267,7 @@ class FleetRemoveTest(unittest.TestCase):
               patch.object(fleet, "api", return_value=(200, {"data": []})) as api,
               patch.object(fleet, "wait_online", side_effect=AssertionError("duplicate poll"))):
             self.assertEqual(fleet.join(), 0)
-            self.assertEqual(agent.call_args_list.count(call(fleet.GATEWAY)), 1)
+            self.assertEqual(agent.call_args_list.count(call(fleet.HUB_GUEST)), 1)
             self.assertEqual(node.call_args_list, [call(name) for name in fleet.NODES])
             self.assertEqual(api.call_args_list, [
                 call("GET", f"/operations?status=running&node={scope}&limit=50")

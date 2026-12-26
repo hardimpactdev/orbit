@@ -28,7 +28,7 @@ class FakeFleet:
             'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
             'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
         }
-        self.gateway_url = 'http://10.232.2.11:8080'
+        self.hub_url = 'http://10.232.2.11:8080'
         self.responses = list(responses or [])
         self.sh_responses = list(sh_responses or [])
         self.api_calls = []
@@ -64,7 +64,7 @@ class FakeFleet:
         return {'snapshot': snapshot, 'secs': 0.1}
 
     def fingerprint(self):
-        return {'gateway_url': self.gateway_url, 'nodes': []}
+        return {'hub_url': self.hub_url, 'nodes': []}
 
     def attest_placement(self):
         return {'ok': True, 'failure': None, 'problems': [], 'processes': [], 'participating': [], 'roles': {}}
@@ -871,7 +871,7 @@ class RunnerExecutionTest(unittest.TestCase):
             'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
             'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
         }
-        fleet = fleet_module.Fleet(nodes, gateway_url='http://10.232.2.11:8080')
+        fleet = fleet_module.Fleet(nodes, hub_url='http://10.232.2.11:8080')
         calls = []
         responses = [
             {'status': 200, 'body': {'data': {'name': 'app-prod', 'online': False}}},
@@ -900,10 +900,10 @@ class RunnerExecutionTest(unittest.TestCase):
 
     def test_wait_nodes_online_waits_for_agents_and_ignores_the_serving_record(self):
         fleet = fleet_module.Fleet(FakeFleet().nodes)
-        gateway = {'name': 'gateway', 'agent': {'state': 'agentless', 'since': None}, 'online': False}
+        hub_node = {'name': 'gateway', 'agent': {'state': 'agentless', 'since': None}, 'online': False}
         responses = [
-            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {'state': 'offline', 'since': None}, 'online': False}]}},
-            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {'state': 'online', 'since': None}, 'online': True}]}},
+            {'status': 200, 'body': {'data': [hub_node, {'name': 'app-dev', 'agent': {'state': 'offline', 'since': None}, 'online': False}]}},
+            {'status': 200, 'body': {'data': [hub_node, {'name': 'app-dev', 'agent': {'state': 'online', 'since': None}, 'online': True}]}},
         ]
         with patch.object(fleet, 'api', side_effect=responses) as api, patch.object(fleet_module.time, 'sleep') as sleep:
             fleet.wait_nodes_online(seconds=5)
@@ -1092,9 +1092,9 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
         import sqlite3
 
         with sqlite3.connect(path) as connection:
-            latest, gateway_sha, agent_sha = connection.execute(
+            latest, hub_sha, agent_sha = connection.execute(
                 'SELECT latest, last_rolled_out_hub_sha, last_rolled_out_agent_sha FROM hub_fleet_rollout').fetchone()
-        return json.loads(latest), gateway_sha, agent_sha
+        return json.loads(latest), hub_sha, agent_sha
 
     def test_the_unhealthy_release_reaches_the_switch(self):
         import re
@@ -1123,11 +1123,11 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
             before = datetime.now(timezone.utc)
             done = subprocess.run([sys.executable, '-I', '-c', slice5.RETRY_DUE, path], capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
-            latest, gateway_sha, agent_sha = self.read_rollout(path)
+            latest, hub_sha, agent_sha = self.read_rollout(path)
             due = datetime.fromisoformat(latest.pop('next_retry_at'))
             self.assertLessEqual(abs((due - before).total_seconds()), 5)
             self.assertEqual(latest, {k: v for k, v in deferred.items() if k != 'next_retry_at'})
-            self.assertEqual((gateway_sha, agent_sha), ('g0', 'a0'))
+            self.assertEqual((hub_sha, agent_sha), ('g0', 'a0'))
 
     def test_retry_due_refuses_anything_but_a_stored_deferred_retry(self):
         import step_ops.slice5 as slice5

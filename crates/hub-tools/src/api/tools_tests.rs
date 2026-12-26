@@ -2813,7 +2813,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         let cmd_id = answer["data"]["id"].as_i64().unwrap();
         assert_eq!(answer["data"]["manager"], "orbit");
         assert_eq!(answer["data"]["package"], "commander");
-        assert_eq!(answer["data"]["display_name"], "Commander");
+        assert_eq!(answer["data"]["display_name"], "Conn for Mac");
         assert_eq!(answer["data"]["status"], "pending");
         assert_eq!(answer["data"]["owned"], true);
         assert_eq!(*wake_calls.lock().unwrap(), vec![true]);

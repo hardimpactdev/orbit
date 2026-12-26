@@ -10,7 +10,7 @@ nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorep
 | `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document (12 generated, 4 Rust contract, 30 unsupported), and what Conn code really calls. |
 | `tests/release-2214.txt` | The 46 ids of release 2214 with the method and path each had then: a frozen regression fixture, never counted as coverage. `tests/pin.rs` checks that `operations.txt` decides each one, and `contracts/hub_inventory.py` joins it as history. |
 | `src/types.rs` | Generated serde types (typify) for every schema those operations use. |
-| `src/ops.rs` | Generated: one struct per operation, implementing `GatewayOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
+| `src/ops.rs` | Generated: one struct per operation, implementing `HubOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
 | `src/contract.rs` | Hand-written: the Rust-defined operations re-exported from `orbit-hub-shared-operations`, with their method, auth and filled-in path, for a client's own transport. `conn-orbit` sends `instance-wake` and `conn-me` with it. |
 | `src/held_session.rs` | Hand-written: the transport-free held-session read (`conn-environment-session`, then its `conn.session_hold` Operation through `operation-show`) that `conn-orbit` and `conn-server` drive. It uses the two operations' Rust definitions, not generated code. |
 | `tests/contract.rs` | The document against those Rust definitions: path, method, parameters, statuses, codes, bodies, examples, and the schemas' fields, required and nullable fields, types and enums. |
@@ -19,7 +19,7 @@ nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorep
 No HTTP client. A caller builds an operation value and sends it through its own transport:
 
 ```rust
-use conn_hub_api::{GatewayOperation, ops::OperationCancel};
+use conn_hub_api::{HubOperation, ops::OperationCancel};
 
 let op = OperationCancel { operation: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81".to_owned() };
 let target = op.path_and_query(); // "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81/cancel"

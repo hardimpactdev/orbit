@@ -2299,7 +2299,7 @@ async fn auth_negative_controls_fail_closed_and_expose_no_token_or_jwt_endpoints
             assert_eq!(st.jit_configs_minted, 0, "{label}: zero JIT mints");
             assert!(
                 s.bus.agent().unwrap().runs().is_empty(),
-                "{label}: zero technician orders"
+                "{label}: zero Orbit Agent orders"
             );
             assert!(
                 st.all_created_scale_sets_deleted(),
@@ -2496,7 +2496,7 @@ async fn correlation_negative_controls_fail_closed_with_zero_jit_and_verified_te
             assert_eq!(st.jit_configs_minted, 0, "{label}: zero JIT mints");
             assert!(
                 s.bus.agent().unwrap().runs().is_empty(),
-                "{label}: zero technician orders"
+                "{label}: zero Orbit Agent orders"
             );
             assert!(
                 st.all_owned_sessions_deleted(),

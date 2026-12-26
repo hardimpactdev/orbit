@@ -819,8 +819,8 @@ struct ResolvedOrbitMacApp {
 
 fn builtin_orbit_macos_app_display_name(slug: &str) -> Option<&'static str> {
     match slug {
-        "commander" => Some("Commander"),
-        "station" => Some("Agent Station"),
+        "commander" => Some("Conn for Mac"),
+        "station" => Some("Conn Server"),
         "orbit" => Some("Orbit"),
         "remote-control" => Some("Orbit Remote Control"),
         _ => None,

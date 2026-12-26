@@ -34,7 +34,7 @@ HUB_URL = 'http://10.232.2.11:8080'
 INCUS_PROJECT = 'orbit-instances'
 AGENT_UID = 2750
 STATE_PARENT = '/home/agent/.conn'
-STATION = '/opt/conn-server/current/conn-server'
+CONN_SERVER_BINARY = '/opt/conn-server/current/conn-server'
 CUT_TABLE = 'orbit_proof_relay_cut'
 EVENT_TYPES = {
     'waiting_for_input': ('input', 'approval'),
@@ -127,7 +127,7 @@ def event_path_guard(run, args):
     problems = marker_problems(MARKER.read_text(), socket.gethostname())
     if any(key.startswith(('ORBIT_PROOF_HUB_URL', 'ORBIT_PROOF_CLONE', 'INCUS_REMOTE')) for key in os.environ):
         problems.append('the proof uses the clone-local Incus and Hub, not an override')
-    if run.fleet.gateway_url.rstrip('/') != HUB_URL:
+    if run.fleet.hub_url.rstrip('/') != HUB_URL:
         problems.append(f'the Hub URL is not the clone gateway {HUB_URL}')
     for role, address in CLONE_ADDRESSES.items():
         if run.fleet.nodes.get(role, {}).get('ip') != address:
@@ -154,7 +154,7 @@ def event_path_guard(run, args):
     if problems:
         raise steps.Infra('event_path_guard: ' + '; '.join(problems))
     run.evidence_text('event-path-guard.json', json.dumps({
-        'clone': socket.gethostname(), 'gateway_url': run.fleet.gateway_url, 'nats': 'nats://127.0.0.1:4222',
+        'clone': socket.gethostname(), 'hub_url': run.fleet.hub_url, 'nats': 'nats://127.0.0.1:4222',
         'agent_sha256': built_sha[0], 'node': node,
     }, indent=2, sort_keys=True))
     return []
@@ -166,9 +166,9 @@ def event_path_guard(run, args):
 CONN_SERVER_CALL = r'''
 import json, subprocess, sys, time, urllib.request
 req = json.load(sys.stdin)
-station, base = req['station'], req['base_dir']
+binary, base = req['binary'], req['base_dir']
 def cli(*args):
-    done = subprocess.run([station, *args, '--base-dir', base], capture_output=True, text=True, timeout=60)
+    done = subprocess.run([binary, *args, '--base-dir', base], capture_output=True, text=True, timeout=60)
     if done.returncode:
         raise SystemExit('the Conn Server CLI refused ' + ' '.join(args[:3]))
     return done.stdout
@@ -260,7 +260,7 @@ def conn_server(run, args):
     if bool(args.get('tool')) == bool(args.get('thread')):
         raise steps.Infra('conn_server: name a tool or a thread')
     node = args.get('on', 'app-dev')
-    request = {'station': STATION, 'base_dir': f"{STATE_PARENT}/instance-{int(args['instance'])}"}
+    request = {'binary': CONN_SERVER_BINARY, 'base_dir': f"{STATE_PARENT}/instance-{int(args['instance'])}"}
     if args.get('tool'):
         request.update(tool=str(args['tool']), arguments=args.get('arguments') or {})
     else:
@@ -277,7 +277,7 @@ def conn_server(run, args):
             break
         time.sleep(3)
     run.calls += 1
-    run.evidence_text(f'conn-station-{run.calls}.json', json.dumps({
+    run.evidence_text(f'conn-server-{run.calls}.json', json.dumps({
         'tool': args.get('tool'), 'thread': args.get('thread'), 'reply': reply}, indent=2, sort_keys=True))
     if not failures:
         for path, name in (args.get('save') or {}).items():

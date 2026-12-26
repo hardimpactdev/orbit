@@ -87,7 +87,7 @@ def logical_artifact(name):
     return _LOGICAL_IDS.get(name, name)
 
 
-STATION = (CONN_SERVER_LINUX, CONN_SERVER_DARWIN)
+CONN_SERVERS = (CONN_SERVER_LINUX, CONN_SERVER_DARWIN)
 LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
 LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"
 # The names a diff from a commit before the rename still carries.
@@ -110,7 +110,7 @@ assert set(BINARY_ARTIFACTS) == set(plan.BINARIES)
 # conn-server: release-tarball.mjs. conn-app, conn-browser-panel and conn-database (its
 # conn-database-helper bin): bundle-app.sh. conn-ffi: build-core.sh's ConnCore.xcframework.
 CONN_PRODUCTS = {
-    "conn/apps/server/crates/conn-server": STATION,
+    "conn/apps/server/crates/conn-server": CONN_SERVERS,
     "conn/apps/gpui/crates/conn-app": (CONN_MACOS,),
     "conn/crates/conn-browser-panel": (CONN_MACOS,),
     "conn/crates/conn-database": (CONN_MACOS,),
@@ -125,11 +125,11 @@ GPUI = "conn/apps/gpui"
 IOS = "conn/apps/ios"
 # Files the packaging scripts copy into, or run to make, a shipped artifact.
 PACKAGING = {
-    TARBALL: (STATION, "builds and packs the Conn Server release folder"),
-    f"{SERVER}/tools/sealed-env.mjs": (STATION, "the build environment release-tarball.mjs runs cargo and npm in"),
-    f"{SERVER}/crates/conn-preview/chrome.json": (STATION, "copied into the release folder by release-tarball.mjs"),
-    f"{SERVER}/tools/release/release.mjs": (STATION, "names and manifests the release files"),
-    f"{SERVER}/tools/release/release-lib.mjs": (STATION, "names and manifests the release files"),
+    TARBALL: (CONN_SERVERS, "builds and packs the Conn Server release folder"),
+    f"{SERVER}/tools/sealed-env.mjs": (CONN_SERVERS, "the build environment release-tarball.mjs runs cargo and npm in"),
+    f"{SERVER}/crates/conn-preview/chrome.json": (CONN_SERVERS, "copied into the release folder by release-tarball.mjs"),
+    f"{SERVER}/tools/release/release.mjs": (CONN_SERVERS, "names and manifests the release files"),
+    f"{SERVER}/tools/release/release-lib.mjs": (CONN_SERVERS, "names and manifests the release files"),
     MACOS_APP: ((CONN_SERVER_DARWIN,), "wraps the macOS folder in Conn Server.app"),
     f"{SERVER}/tools/release/sign-macos.sh": ((CONN_SERVER_DARWIN,), "signs Conn Server.app"),
     f"{GPUI}/icons/Conn.icns": ((CONN_MACOS, CONN_SERVER_DARWIN),
@@ -906,8 +906,8 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
         if older is not None:
             older.close()
     _remote_control(root, paths, result, base)
-    station = _conn_server_verdict(result, before, selection)
-    if station["selected"] and publishing.enabled("builds-main"):
+    conn_server = _conn_server_verdict(result, before, selection)
+    if conn_server["selected"] and publishing.enabled("builds-main"):
         current_releases.append(CONN_SERVER_LINUX)
 
     # The simulation removes only the recipe's own cause. Orbit's binaries are what plan.py releases for
@@ -970,7 +970,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
             "note": SIMULATION_NOTE,
         },
         "uncertainties": result.uncertainties,
-        "conn_server_linux": station,
+        "conn_server_linux": conn_server,
     }
 
 
@@ -1218,7 +1218,7 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
             shipped = sdk_host_files(root)
             rel = path.removeprefix(SDK_HOST + "/")
             if any(rel == f or rel.startswith(f + "/") for f in shipped) and not plan.test_path(path):
-                result.add(STATION, f"{path}: SDK host file release-tarball.mjs copies", path)
+                result.add(CONN_SERVERS, f"{path}: SDK host file release-tarball.mjs copies", path)
                 continue
         if path in surfaces.CONN_ALL:
             for ids in CONN_PRODUCTS.values():

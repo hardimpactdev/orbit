@@ -86,16 +86,16 @@ if (import.meta.main) {
   const candidates = builtCandidates(dir, build(build_sha, ["orbit-hub", "orbit-agent", "orbit-dns"]));
   // Cargo uses the same output name for both builds. Keep A and Agent at the
   // paths used by the firewall proof. Only B has a synthetic version stamp.
-  const gateway = dir + "/orbit-hub";
+  const hub = dir + "/orbit-hub";
   const commit = testStamp(build_sha);
-  renameSync(gateway, gateway + "-a");
+  renameSync(hub, hub + "-a");
   let release;
   try {
     const sha256 = builtHub(dir, build(commit, ["orbit-hub"]));
-    renameSync(gateway, gateway + "-b");
+    renameSync(hub, hub + "-b");
     release = { commit, sha256 };
   } finally {
-    renameSync(gateway + "-a", gateway);
+    renameSync(hub + "-a", hub);
   }
   checkRelease(dir, { build_sha, candidates, release });
   if (sha() !== build_sha) throw Error("checkout changed during build");

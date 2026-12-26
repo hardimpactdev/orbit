@@ -850,7 +850,7 @@ mod tests {
     fn a_role_is_in_sync_only_after_its_current_steps_were_applied() {
         let s = settings("sync");
         let key = SessionKey::new().unwrap();
-        // gateway installs nothing, so applying it touches nothing on the host.
+        // Hub installs nothing, so applying it touches nothing on the host.
         role::apply(
             &s,
             "gateway",

@@ -875,7 +875,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_conn_s
                     .clone()
                     .expect("agent installed");
                 let out_bucket = object::out_bucket("orbit", node);
-                let signed = b"PK\x03\x04signed-station-unblocked";
+                let signed = b"PK\x03\x04signed-conn-server-unblocked";
                 agent.put_object(
                     &out_bucket,
                     app_order.output_object.as_str(),
@@ -967,7 +967,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_conn_s
     assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
 
     // 3. Conn Server still signs cleanly on the same `mini` and database!
-    let unsigned_conn_server = b"PK\x03\x04unsigned-station-after-chromium-fail";
+    let unsigned_conn_server = b"PK\x03\x04unsigned-conn-server-after-chromium-fail";
     let zip_name = "conn-server-0.8.5-macos-arm64-unsigned.zip";
     let manifest_name = "conn-server-0.8.5-macos-arm64-unsigned.json";
     let manifest = serde_json::json!({

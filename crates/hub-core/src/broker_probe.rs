@@ -348,7 +348,7 @@ pub fn check_owner(
                     failures.push(fail(
                         "owner.no_single_hub",
                         format!(
-                            "a legacy co-located broker runs on the single gateway node, but {} nodes hold gateway",
+                            "a legacy co-located broker runs on the single Hub node, but {} nodes hold the Hub's role",
                             holders.len()
                         ),
                     ));
@@ -872,7 +872,7 @@ pub enum HostRead<'a> {
 impl std::fmt::Debug for HostRead<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Agent { .. } => f.write_str("Technician"),
+            Self::Agent { .. } => f.write_str("Agent"),
             Self::Local(_) => f.write_str("Local"),
         }
     }

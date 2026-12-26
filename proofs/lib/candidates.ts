@@ -54,14 +54,14 @@ export function checkRelease(
   },
 ) {
   const { build_sha, candidates, release } = build;
-  const gateway = dir + "/orbit-hub";
+  const hub = dir + "/orbit-hub";
   if (
     release?.commit !== testStamp(build_sha) ||
     release.sha256 === candidates["orbit-hub"] ||
-    hash(gateway + "-b") !== release.sha256 ||
-    hash(gateway) !== candidates["orbit-hub"] ||
-    command([gateway, "--version"]) !== "orbit-hub " + build_sha ||
-    command([gateway + "-b", "--version"]) !== "orbit-hub " + release.commit
+    hash(hub + "-b") !== release.sha256 ||
+    hash(hub) !== candidates["orbit-hub"] ||
+    command([hub, "--version"]) !== "orbit-hub " + build_sha ||
+    command([hub + "-b", "--version"]) !== "orbit-hub " + release.commit
   )
     throw Error("invalid Hub release pair");
   return release;

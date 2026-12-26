@@ -596,7 +596,7 @@ pub async fn run_macos_assignment(
             reasons.push(format!("hub cleanup unverified: {err}"));
         }
         if !tech_clean {
-            reasons.push("technician macos_native slot cleanup unverified or ambiguous".into());
+            reasons.push("Orbit Agent macos_native slot cleanup unverified or ambiguous".into());
         }
         let reason = reasons.join("; ");
         if let Err(err) =
@@ -1960,7 +1960,7 @@ async fn reconcile_agent_cleanup(
     if !record.phase.may_have_dispatched_order() && record.order_id.is_none() {
         mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
             .await
-            .map_err(|err| format!("failed to persist pre-dispatch technician cleanup: {err}"))?;
+            .map_err(|err| format!("failed to persist pre-dispatch Orbit Agent cleanup: {err}"))?;
         record.agent_cleanup_verified = true;
         return Ok(());
     }
@@ -2012,7 +2012,7 @@ async fn reconcile_agent_cleanup(
         CancelOrderReply::Fenced => {
             mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
                 .await
-                .map_err(|err| format!("failed to persist fenced technician cleanup: {err}"))?;
+                .map_err(|err| format!("failed to persist fenced Orbit Agent cleanup: {err}"))?;
             record.agent_cleanup_verified = true;
             Ok(())
         }
@@ -2054,7 +2054,7 @@ async fn reconcile_agent_cleanup(
                             )
                             .await
                             .map_err(|err| {
-                                format!("failed to persist fenced technician cleanup: {err}")
+                                format!("failed to persist fenced Orbit Agent cleanup: {err}")
                             })?;
                             record.agent_cleanup_verified = true;
                             Ok(())
@@ -2111,7 +2111,7 @@ async fn verify_and_persist_reconciled_receipt(
             mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
                 .await
                 .map_err(|err| {
-                    format!("failed to persist journaled fence technician cleanup: {err}")
+                    format!("failed to persist journaled fence Orbit Agent cleanup: {err}")
                 })?;
             record.agent_cleanup_verified = true;
             return Ok(());
@@ -2144,7 +2144,7 @@ async fn verify_and_persist_reconciled_receipt(
         }
         mdb::mark_agent_cleanup_verified(record.operation_id, Some(&res.slot), None, Utc::now())
             .await
-            .map_err(|err| format!("failed to persist verified technician cleanup: {err}"))?;
+            .map_err(|err| format!("failed to persist verified Orbit Agent cleanup: {err}"))?;
         record.agent_cleanup_verified = true;
         return Ok(());
     }
@@ -2153,7 +2153,7 @@ async fn verify_and_persist_reconciled_receipt(
         mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
             .await
             .map_err(|err| {
-                format!("failed to persist verified failure technician cleanup: {err}")
+                format!("failed to persist verified failure Orbit Agent cleanup: {err}")
             })?;
         record.agent_cleanup_verified = true;
         Ok(())

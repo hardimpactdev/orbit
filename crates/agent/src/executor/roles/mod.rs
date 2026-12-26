@@ -519,9 +519,9 @@ impl Settings {
     ) -> Result<(), String> {
         conn_server
             .validate()
-            .map_err(|e| format!("invalid station identity: {e}"))?;
+            .map_err(|e| format!("invalid Conn Server identity: {e}"))?;
         let bytes = serde_json::to_vec(conn_server)
-            .map_err(|e| format!("encode the station identity: {e}"))?;
+            .map_err(|e| format!("encode the Conn Server identity: {e}"))?;
         write_private(&self.state, &self.conn_server_path(), &bytes)?;
         self.remove_legacy_conn_server()
     }

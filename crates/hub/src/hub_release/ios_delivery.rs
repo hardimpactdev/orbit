@@ -1825,7 +1825,7 @@ async fn run_ios_delivery_operation_live(
         Err(err) => {
             let err = JobError::coded(
                 error_code::UNAVAILABLE,
-                format!("gateway release service unavailable: {err}"),
+                format!("Hub release service unavailable: {err}"),
             );
             sync_tool_on_error(&input, &err, Utc::now()).await;
             return Err(err);

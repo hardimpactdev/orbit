@@ -211,7 +211,7 @@ fn ordered(s: &TestState, n: usize) -> String {
 #[laravel::test(app = mac_app)]
 async fn tasks_queue_fifo_and_each_release_wakes_the_oldest(app: Application) {
     let (s, project) = fixture(&app).await;
-    let [t1, t2, t3, t4, t5] = [
+    let [t1, t2, third, t4, t5] = [
         todo(&s, project, json!({})).await,
         todo(&s, project, json!({})).await,
         todo(&s, project, json!({})).await,
@@ -225,7 +225,7 @@ async fn tasks_queue_fifo_and_each_release_wakes_the_oldest(app: Application) {
     assert_eq!(slots().await, 2);
 
     // The next starts wait, each Operation succeeding with the wait, and queue in the order they asked.
-    for (task, position) in [(&t3, 1), (&t4, 2), (&t5, 3)] {
+    for (task, position) in [(&third, 1), (&t4, 2), (&t5, 3)] {
         let record = begin(&app, &s, task).await;
         assert_eq!(record.status, db::Status::Succeeded, "{record:?}");
         assert_eq!(
@@ -241,7 +241,7 @@ async fn tasks_queue_fifo_and_each_release_wakes_the_oldest(app: Application) {
     // A cancel frees a slot once the VM is gone, and wakes the host's queue: the oldest queued start asks for its copy.
     cancel(&app, &s, &t1).await;
     created(&s, 1).await;
-    assert_eq!(Some(ordered(&s, 0)), reserved(&t3["id"]).await);
+    assert_eq!(Some(ordered(&s, 0)), reserved(&third["id"]).await);
     queued_at(&s, &t4, 1).await;
     queued_at(&s, &t5, 2).await;
     assert_eq!(slots().await, 2);
@@ -367,7 +367,7 @@ async fn tasks_a_host_at_its_own_vm_limit_requeues_at_the_original_place(app: Ap
 async fn tasks_a_changed_cap_keeps_running_clones_and_a_raise_wakes_the_queue(app: Application) {
     let (s, project) = fixture(&app).await;
     assert_eq!(set_cap(&s, json!(1)).await.0, StatusCode::OK);
-    let [t1, t2, t3] = [
+    let [t1, t2, third] = [
         todo(&s, project, json!({})).await,
         todo(&s, project, json!({})).await,
         todo(&s, project, json!({})).await,
@@ -390,13 +390,13 @@ async fn tasks_a_changed_cap_keeps_running_clones_and_a_raise_wakes_the_queue(ap
     assert_eq!(body["meta"]["skipped"], "node.unchanged");
     assert_eq!(show(&s, &t1["id"]).await["status"], "running");
     assert_eq!(slots().await, 2);
-    begin(&app, &s, &t3).await;
-    queued_at(&s, &t3, 1).await;
+    begin(&app, &s, &third).await;
+    queued_at(&s, &third, 1).await;
 
     // The release leaves the host at its cap of one, held by the second clone: the queue holds.
     cancel(&app, &s, &t1).await;
     assert_eq!(creates(&s).len(), 1);
-    queued_at(&s, &t3, 1).await;
+    queued_at(&s, &third, 1).await;
     assert_eq!(slots().await, 1);
 }
 

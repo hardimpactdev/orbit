@@ -2371,7 +2371,7 @@ pub struct RetainedDarwinAgent {
 
 impl fmt::Debug for RetainedDarwinAgent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RetainedDarwinTechnician")
+        f.debug_struct("RetainedDarwinAgent")
             .field("operation_id", &self.operation_id)
             .field("policy", &self.policy_id())
             .field("is_app_bundle", &self.is_app_bundle())

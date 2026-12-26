@@ -114,7 +114,7 @@ const STAGING_DIR_NAME: &str = "macos-signing-staging";
 /// Maximum Conn Server unsigned manifest JSON size inside the verified artifact ZIP (2 MiB).
 const MAX_CONN_SERVER_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum `Conn.app/Contents/Info.plist` size inside a verified Commander ZIP (256 KiB).
+/// Maximum `Conn.app/Contents/Info.plist` size inside a verified Conn ZIP (256 KiB).
 const MAX_CONN_MAC_INFO_PLIST_BYTES: u64 = 256 * 1024;
 
 /// Optional outer `Conn.app/Contents/MacOS/` executable for the lazily started panel service
@@ -1641,7 +1641,7 @@ fn extract_conn_server_outer_zip(
     let manifest: ConnServerUnsignedManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|err| {
             SignError::ValidationFailed(format!(
-                "invalid Station unsigned manifest {manifest_name:?}: {err}"
+                "invalid Conn Server unsigned manifest {manifest_name:?}: {err}"
             ))
         })?;
 
@@ -1734,13 +1734,13 @@ fn extract_conn_server_outer_zip(
 
     if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(SignError::ArchiveInvalid(
-            "extracted Station unsigned archive is missing PK local ZIP header".into(),
+            "extracted Conn Server unsigned archive is missing PK local ZIP header".into(),
         ));
     }
     let actual_bytes = zip_bytes.len() as u64;
     if manifest.zip.bytes != actual_bytes {
         return Err(SignError::ArchiveInvalid(format!(
-            "Station unsigned ZIP length {actual_bytes} does not match manifest bytes {}",
+            "Conn Server unsigned ZIP length {actual_bytes} does not match manifest bytes {}",
             manifest.zip.bytes
         )));
     }
@@ -6001,7 +6001,7 @@ pub(crate) async fn check_generic_signing_fleet_ready(
 /// Hub, Fleet, or Orbit built-in release automation.
 #[expect(
     clippy::too_many_arguments,
-    reason = "external pipeline reconciliation threads gateway state, db path, pipelines, inspection, timeouts, recovery, gate, and downloader"
+    reason = "external pipeline reconciliation threads Hub state, db path, pipelines, inspection, timeouts, recovery, gate, and downloader"
 )]
 pub(crate) async fn reconcile_external_pipelines<D, F, G, GF>(
     app_state: &AppState,

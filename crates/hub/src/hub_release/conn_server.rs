@@ -205,7 +205,7 @@ fn floor_verdict(commit: &str) -> Option<bool> {
     }
     floor_verdicts()
         .lock()
-        .expect("station floor verdict lock")
+        .expect("Conn Server floor verdict lock")
         .get(commit)
         .copied()
 }
@@ -213,7 +213,7 @@ fn floor_verdict(commit: &str) -> Option<bool> {
 fn record_floor_verdict(commit: &str, at_or_above: bool) {
     floor_verdicts()
         .lock()
-        .expect("station floor verdict lock")
+        .expect("Conn Server floor verdict lock")
         .insert(commit.to_owned(), at_or_above);
 }
 
@@ -520,7 +520,7 @@ where
         .s3(&http)
         .presign_get_at(&record.archive_key(), CONN_SERVER_PRESIGN_TTL_SECS, now)
         .map_err(|err| {
-            ConnServerPinError::Failed(format!("presign Linux Station archive: {err}"))
+            ConnServerPinError::Failed(format!("presign Linux Conn Server archive: {err}"))
         })?;
     let pin = ConnServerPin {
         identity,
@@ -551,18 +551,18 @@ async fn verify_conn_server_retained(
         Ok(Some(head)) if head.content_length == record.archive_bytes => {}
         Ok(Some(head)) => {
             return Err(format!(
-                "retained Linux Station archive {archive_key} has {} bytes, expected {}",
+                "retained Linux Conn Server archive {archive_key} has {} bytes, expected {}",
                 head.content_length, record.archive_bytes
             ));
         }
         Ok(None) => {
             return Err(format!(
-                "retained Linux Station archive {archive_key} is missing from S3"
+                "retained Linux Conn Server archive {archive_key} is missing from S3"
             ));
         }
         Err(err) => {
             return Err(format!(
-                "check retained Linux Station archive {archive_key}: {err}"
+                "check retained Linux Conn Server archive {archive_key}: {err}"
             ));
         }
     }
@@ -592,16 +592,17 @@ pub(crate) fn verify_conn_server_archive(path: &Path) -> Result<(), String> {
 }
 
 fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("stat station archive: {e}"))?;
+    let meta = fs::metadata(path).map_err(|e| format!("stat Conn Server archive: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_CONN_SERVER_BYTES {
         return Err(format!(
-            "station archive size {} is outside 1..={MAX_CONN_SERVER_BYTES}",
+            "Conn Server archive size {} is outside 1..={MAX_CONN_SERVER_BYTES}",
             meta.len()
         ));
     }
 
-    let file =
-        io::BufReader::new(fs::File::open(path).map_err(|e| format!("open station archive: {e}"))?);
+    let file = io::BufReader::new(
+        fs::File::open(path).map_err(|e| format!("open Conn Server archive: {e}"))?,
+    );
     let gz = flate2::bufread::GzDecoder::new(file).take(max_decompressed.saturating_add(1));
     let mut archive = tar::Archive::new(gz);
 
@@ -615,47 +616,47 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
 
     for (count, entry) in archive
         .entries()
-        .map_err(|e| format!("read station tar archive: {e}"))?
+        .map_err(|e| format!("read Conn Server tar archive: {e}"))?
         .enumerate()
     {
         if count >= MAX_ARCHIVE_INSPECT_ENTRIES {
             return Err(format!(
-                "station archive exceeds {MAX_ARCHIVE_INSPECT_ENTRIES} entries"
+                "Conn Server archive exceeds {MAX_ARCHIVE_INSPECT_ENTRIES} entries"
             ));
         }
-        let entry = entry.map_err(|e| format!("read station tar entry: {e}"))?;
+        let entry = entry.map_err(|e| format!("read Conn Server tar entry: {e}"))?;
         let kind = entry.header().entry_type();
         if kind == tar::EntryType::XGlobalHeader {
             continue;
         }
         if kind.is_symlink() || kind.is_hard_link() {
-            return Err("station archive contains forbidden link entry".into());
+            return Err("Conn Server archive contains forbidden link entry".into());
         }
         if !matches!(
             kind,
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::Directory
         ) {
             return Err(format!(
-                "station archive contains unsupported entry type {kind:?}"
+                "Conn Server archive contains unsupported entry type {kind:?}"
             ));
         }
 
         total_entry_bytes = total_entry_bytes.saturating_add(entry.size());
         if total_entry_bytes > max_decompressed {
             return Err(format!(
-                "station archive decompressed content exceeds {max_decompressed} bytes"
+                "Conn Server archive decompressed content exceeds {max_decompressed} bytes"
             ));
         }
 
         let entry_path = entry
             .path()
-            .map_err(|e| format!("invalid station tar entry path: {e}"))?;
+            .map_err(|e| format!("invalid Conn Server tar entry path: {e}"))?;
         let mut parts: Vec<&str> = Vec::new();
         for component in entry_path.components() {
             match component {
                 Component::Normal(part) => {
                     let s = part.to_str().ok_or_else(|| {
-                        "station archive entry path is not valid UTF-8".to_owned()
+                        "Conn Server archive entry path is not valid UTF-8".to_owned()
                     })?;
                     if s.is_empty()
                         || s == "."
@@ -664,14 +665,16 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
                         || s.bytes().any(|b| b == 0 || b.is_ascii_control())
                     {
                         return Err(format!(
-                            "station archive contains invalid path segment {s:?}"
+                            "Conn Server archive contains invalid path segment {s:?}"
                         ));
                     }
                     parts.push(s);
                 }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err("station archive contains path traversal or absolute entry".into());
+                    return Err(
+                        "Conn Server archive contains path traversal or absolute entry".into(),
+                    );
                 }
             }
         }
@@ -680,11 +683,11 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
             if kind == tar::EntryType::Directory {
                 continue;
             }
-            return Err("station archive contains unnamed non-directory entry".into());
+            return Err("Conn Server archive contains unnamed non-directory entry".into());
         };
         if parts.len() == 1 && kind != tar::EntryType::Directory {
             return Err(format!(
-                "station archive top-level entry {first:?} is not a directory"
+                "Conn Server archive top-level entry {first:?} is not a directory"
             ));
         }
 
@@ -693,7 +696,7 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
             Some(existing) if existing == first => {}
             Some(existing) => {
                 return Err(format!(
-                    "station archive has multiple top-level directories ({existing} and {first})"
+                    "Conn Server archive has multiple top-level directories ({existing} and {first})"
                 ));
             }
         }
@@ -708,22 +711,24 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
                     .mode()
                     .map_err(|e| format!("read conn-server mode: {e}"))?;
                 if size == 0 || (mode & 0o111) == 0 {
-                    return Err("station archive conn-server must be a non-empty executable".into());
+                    return Err(
+                        "Conn Server archive conn-server must be a non-empty executable".into(),
+                    );
                 }
                 has_conn_server = true;
             } else if rel == ["chrome.json"] {
                 if size == 0 {
-                    return Err("station archive chrome.json is empty".into());
+                    return Err("Conn Server archive chrome.json is empty".into());
                 }
                 has_chrome_json = true;
             } else if rel == ["sdk-host", "index.mjs"] {
                 if size == 0 {
-                    return Err("station archive sdk-host/index.mjs is empty".into());
+                    return Err("Conn Server archive sdk-host/index.mjs is empty".into());
                 }
                 has_sdk_host_index = true;
             } else if rel == ["sdk-host", "drivers", "claude.mjs"] {
                 if size == 0 {
-                    return Err("station archive sdk-host/drivers/claude.mjs is empty".into());
+                    return Err("Conn Server archive sdk-host/drivers/claude.mjs is empty".into());
                 }
                 has_sdk_host_claude = true;
             } else if rel
@@ -737,7 +742,7 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
             {
                 if size == 0 {
                     return Err(
-                        "station archive sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json is empty"
+                        "Conn Server archive sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json is empty"
                             .into(),
                     );
                 }
@@ -750,31 +755,31 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
     // oversized padding bombs past the tar EOF marker.
     let mut bounded = archive.into_inner();
     io::copy(&mut bounded, &mut io::sink())
-        .map_err(|e| format!("finish reading station gzip stream: {e}"))?;
+        .map_err(|e| format!("finish reading Conn Server gzip stream: {e}"))?;
     if bounded.limit() == 0 {
         return Err(format!(
-            "station archive decompressed stream exceeds {max_decompressed} bytes"
+            "Conn Server archive decompressed stream exceeds {max_decompressed} bytes"
         ));
     }
 
     if top_dir.is_none() {
-        return Err("station archive is empty".into());
+        return Err("Conn Server archive is empty".into());
     }
     if !has_conn_server {
-        return Err("station archive is missing executable conn-server".into());
+        return Err("Conn Server archive is missing executable conn-server".into());
     }
     if !has_chrome_json {
-        return Err("station archive is missing chrome.json".into());
+        return Err("Conn Server archive is missing chrome.json".into());
     }
     if !has_sdk_host_index {
-        return Err("station archive is missing sdk-host/index.mjs".into());
+        return Err("Conn Server archive is missing sdk-host/index.mjs".into());
     }
     if !has_sdk_host_claude {
-        return Err("station archive is missing sdk-host/drivers/claude.mjs".into());
+        return Err("Conn Server archive is missing sdk-host/drivers/claude.mjs".into());
     }
     if !has_sdk_host_pkg {
         return Err(
-            "station archive is missing sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"
+            "Conn Server archive is missing sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"
                 .into(),
         );
     }
@@ -853,7 +858,7 @@ async fn reconcile_once(
         Ok(state) if state.running() => {}
         Ok(_) => return ReconcileOutcome::Idle,
         Err(err) => {
-            tracing::warn!(%err, "linux station sync: could not read release automation state");
+            tracing::warn!(%err, "linux Conn Server sync: could not read release automation state");
             return ReconcileOutcome::Idle;
         }
     }
@@ -862,12 +867,12 @@ async fn reconcile_once(
         Ok(Some(cfg)) => cfg,
         Ok(None) => {
             tracing::debug!(
-                "linux station sync skipped: UpCloud S3 release artifact storage is not configured"
+                "linux Conn Server sync skipped: UpCloud S3 release artifact storage is not configured"
             );
             return ReconcileOutcome::Idle;
         }
         Err(err) => {
-            tracing::warn!(%err, "linux station sync: could not load release artifact storage config");
+            tracing::warn!(%err, "linux Conn Server sync: could not load release artifact storage config");
             return ReconcileOutcome::RetryAfter(SOURCE_ERROR_RETRY_DELAY);
         }
     };
@@ -875,7 +880,7 @@ async fn reconcile_once(
     let http = match http_client() {
         Ok(client) => client,
         Err(err) => {
-            tracing::warn!(%err, "linux station sync: could not build hardened S3 HTTP client");
+            tracing::warn!(%err, "linux Conn Server sync: could not build hardened S3 HTTP client");
             return ReconcileOutcome::RetryAfter(SOURCE_ERROR_RETRY_DELAY);
         }
     };
@@ -921,7 +926,7 @@ async fn reconcile_once(
             mirrored_commit = ?report.mirrored_commit,
             admitted = report.admitted_operations.len(),
             errors = ?report.errors,
-            "linux station sync completed with non-fatal warnings"
+            "linux Conn Server sync completed with non-fatal warnings"
         );
     } else if report.mirrored_commit.is_some()
         || !report.admitted_operations.is_empty()
@@ -942,7 +947,7 @@ async fn reconcile_once(
             failed = report.count(ConnServerRollout::Failed),
             unknown = report.count(ConnServerRollout::Unknown),
             rollout_complete = report.complete(),
-            "linux station sync completed"
+            "linux Conn Server sync completed"
         );
     }
 
@@ -1009,7 +1014,7 @@ async fn publish_and_prune_linux_conn_server(
             commit = %verified.commit,
             pruned_s3_revisions,
             errors = ?prune_report.errors,
-            "linux station S3 retention prune reported non-fatal warnings"
+            "linux Conn Server S3 retention prune reported non-fatal warnings"
         );
     }
 
@@ -1127,7 +1132,7 @@ where
             }
             Ok(None) => {
                 report.errors.push(format!(
-                    "station archive for {commit} vanished before download"
+                    "Conn Server archive for {commit} vanished before download"
                 ));
                 merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
             }
@@ -1281,7 +1286,7 @@ where
             ConnServerRollout::Current => {
                 backoff
                     .lock()
-                    .expect("station backoff lock")
+                    .expect("Conn Server backoff lock")
                     .clear_node(&node.name);
                 report.skipped_converged.push(node.name);
                 continue;
@@ -1291,7 +1296,7 @@ where
             ConnServerRollout::Deferred => {
                 backoff
                     .lock()
-                    .expect("station backoff lock")
+                    .expect("Conn Server backoff lock")
                     .clear_node(&node.name);
                 report.deferred.push(node.name);
                 merge_retry(&mut report.retry_after, OBSERVE_RETRY_DELAY);
@@ -1326,7 +1331,7 @@ where
         }
 
         let prev_op_id = {
-            let mut guard = backoff.lock().expect("station backoff lock");
+            let mut guard = backoff.lock().expect("Conn Server backoff lock");
             guard.reset_if_target_changed(&node.name, &target_digest);
             guard.last_op_id(&node.name)
         };
@@ -1349,12 +1354,12 @@ where
                             operation_id = %op.id,
                             commit = %identity.commit,
                             conn_server = conn_server.as_str(),
-                            "station converge succeeded without making the node's Conn Server current; applying backoff"
+                            "Conn Server converge succeeded without making the node's Conn Server current; applying backoff"
                         );
                     }
                     let delay = backoff
                         .lock()
-                        .expect("station backoff lock")
+                        .expect("Conn Server backoff lock")
                         .record_failure(&node.name, &target_digest, current_time(fixed_now));
                     report.skipped_backoff.push(node.name);
                     merge_retry(&mut report.retry_after, delay);
@@ -1363,7 +1368,7 @@ where
                 Ok(None) => {
                     let delay = backoff
                         .lock()
-                        .expect("station backoff lock")
+                        .expect("Conn Server backoff lock")
                         .record_failure(&node.name, &target_digest, current_time(fixed_now));
                     report.skipped_backoff.push(node.name);
                     merge_retry(&mut report.retry_after, delay);
@@ -1371,7 +1376,7 @@ where
                 }
                 Err(err) => {
                     report.errors.push(format!(
-                        "read previous station converge operation {op_id} for {}: {err}",
+                        "read previous Conn Server converge operation {op_id} for {}: {err}",
                         node.name
                     ));
                     merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
@@ -1383,7 +1388,7 @@ where
         let check_now = current_time(fixed_now);
         if let Some(next_at) = backoff
             .lock()
-            .expect("station backoff lock")
+            .expect("Conn Server backoff lock")
             .next_retry_at(&node.name)
             && check_now < next_at
         {
@@ -1407,7 +1412,7 @@ where
             Ok(false) => {}
             Err(err) => {
                 report.errors.push(format!(
-                    "check running operations on {} for station rollout: {err}",
+                    "check running operations on {} for Conn Server rollout: {err}",
                     node.name
                 ));
                 merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
@@ -1431,7 +1436,7 @@ where
                 let op_id = admitted.operation.id;
                 backoff
                     .lock()
-                    .expect("station backoff lock")
+                    .expect("Conn Server backoff lock")
                     .record_admitted(&node.name, &target_digest, op_id);
                 admitted.start(app_state);
                 report.admitted_operations.push((node.name, op_id));
@@ -1446,7 +1451,7 @@ where
             Err(err) => {
                 let delay = backoff
                     .lock()
-                    .expect("station backoff lock")
+                    .expect("Conn Server backoff lock")
                     .record_failure(&node.name, &target_digest, current_time(fixed_now));
                 report.errors.push(format!(
                     "admit Conn Server converge for {}: {} ({})",
@@ -1472,9 +1477,9 @@ where
     Fut3: Future<Output = Result<PublicationRecord, String>>,
 {
     let staging = tempfile::Builder::new()
-        .prefix("orbit-station-sync-")
+        .prefix("orbit-conn-server-sync-")
         .tempdir()
-        .map_err(|err| format!("create private station staging dir: {err}"))?;
+        .map_err(|err| format!("create private Conn Server staging dir: {err}"))?;
     let Some(download) =
         download_conn_server(commit.to_owned(), staging.path().to_path_buf()).await?
     else {
@@ -1485,7 +1490,7 @@ where
         .file
         .as_file()
         .metadata()
-        .map_err(|err| format!("stat downloaded station tarball: {err}"))?
+        .map_err(|err| format!("stat downloaded Conn Server tarball: {err}"))?
         .len();
     let identity = ConnServerIdentity {
         commit: commit.to_owned(),
@@ -1494,12 +1499,12 @@ where
     };
     identity
         .validate()
-        .map_err(|err| format!("downloaded station identity invalid: {err}"))?;
+        .map_err(|err| format!("downloaded Conn Server identity invalid: {err}"))?;
 
     let archive_path = download.file.path().to_path_buf();
     tokio::task::spawn_blocking(move || verify_conn_server_archive(&archive_path))
         .await
-        .map_err(|err| format!("station archive verify task panicked: {err}"))??;
+        .map_err(|err| format!("Conn Server archive verify task panicked: {err}"))??;
 
     let filename = Binary::ConnServer(Platform::LinuxX86_64).asset(commit);
     let record = publish_conn_server(VerifiedConnServerArchive {
@@ -1549,7 +1554,7 @@ async fn record_sync_audit(
     })
     .await
     {
-        tracing::debug!(%err, "failed to record linux station sync audit activity");
+        tracing::debug!(%err, "failed to record linux Conn Server sync audit activity");
     }
 }
 
@@ -1645,10 +1650,10 @@ pub(super) mod tests {
     }
 
     pub(in crate::hub_release) async fn seed_s3_storage_config(endpoint: &str) {
-        let access = db::encrypt("station-test-access-key".to_owned())
+        let access = db::encrypt("conn-server-test-access-key".to_owned())
             .await
             .expect("encrypt access");
-        let secret = db::encrypt("station-test-secret-key".to_owned())
+        let secret = db::encrypt("conn-server-test-secret-key".to_owned())
             .await
             .expect("encrypt secret");
         db::sql(
@@ -1955,7 +1960,7 @@ pub(super) mod tests {
                         "app-dev": {
                             "status": "failed",
                             "error_code": "conn_server.download_failed",
-                            "error": "simulated station fetch error",
+                            "error": "simulated Conn Server fetch error",
                         }
                     }
                 })),
@@ -2129,7 +2134,7 @@ pub(super) mod tests {
 
         let sent_pin: ConnServerPin =
             serde_json::from_value(converge_runs[0].params["conn_server"].clone())
-                .expect("station pin");
+                .expect("Conn Server pin");
         assert_eq!(sent_pin.validate(), Ok(()));
         assert_eq!(sent_pin.identity, expected_identity);
         assert!(
@@ -2912,7 +2917,7 @@ pub(super) mod tests {
                         .get("station")
                         .and_then(|v| serde_json::from_value::<ConnServerPin>(v.clone()).ok())
                         .map(|pin| pin.identity)
-                        .expect("station pin");
+                        .expect("Conn Server pin");
                     Ok(json!({
                         "roles": {"app-dev": {"status": "converged"}},
                         "state": {
@@ -3157,7 +3162,7 @@ pub(super) mod tests {
                     checked.lock().unwrap().push(record.revision.clone());
                     if missing.as_deref() == Some(record.revision.as_str()) {
                         Err(format!(
-                            "retained Linux Station archive {} is missing from S3",
+                            "retained Linux Conn Server archive {} is missing from S3",
                             record.archive_key()
                         ))
                     } else {
@@ -3483,7 +3488,7 @@ pub(super) mod tests {
         let handle = tokio::spawn(async move {
             coord_for_panic
                 .run_loop(|| async {
-                    panic!("simulated panic in station reconcile");
+                    panic!("simulated panic in Conn Server reconcile");
                 })
                 .await;
         });

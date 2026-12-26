@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn a_rotated_key_still_reads_and_the_values_move_to_the_new_key() {
-        let dir = std::env::temp_dir().join(format!("orbit-gateway-rotate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orbit-hub-rotate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gateway.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn apt_repository_auth_moves_to_the_new_key() {
         let dir =
-            std::env::temp_dir().join(format!("orbit-gateway-rotate-apt-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("orbit-hub-rotate-apt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gateway.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
@@ -514,7 +514,7 @@ mod tests {
     fn schedule_and_step_commands_move_to_the_new_key() {
         use crate::db::{schedules as sdb, steps};
         let dir =
-            std::env::temp_dir().join(format!("orbit-gateway-rotate-steps-{}", std::process::id()));
+            std::env::temp_dir().join(format!("orbit-hub-rotate-steps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gateway.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);

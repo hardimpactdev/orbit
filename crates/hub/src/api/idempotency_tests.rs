@@ -370,7 +370,7 @@ async fn route_create_replays_same_operation_and_refuses_changed_body(app: Appli
 
 #[test]
 fn replay_and_conflict_survive_a_hub_restart() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-idem-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("orbit-hub-idem-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("gateway.db");
     let app_key = Encrypter::generate_key(Cipher::Aes256Cbc);

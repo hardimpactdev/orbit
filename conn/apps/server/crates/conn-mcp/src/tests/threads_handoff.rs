@@ -1429,7 +1429,7 @@ fn codex_conn_server(name: &str, models: Vec<Value>) -> CodexConnServer {
     }
 }
 
-/// The work a station holds: threads listed, runs of each named thread, provider sessions
+/// The work a Conn Server holds: threads listed, runs of each named thread, provider sessions
 /// opened, and turns started.
 #[derive(Debug, PartialEq)]
 struct Work {

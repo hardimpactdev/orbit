@@ -12,7 +12,7 @@ const SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependen
 fn crates_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("the gateway lives in crates/")
+        .expect("the Hub lives in crates/")
         .to_path_buf()
 }
 

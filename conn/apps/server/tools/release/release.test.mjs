@@ -616,8 +616,8 @@ test("verify-release: a replaced, unattested, extra or moved file fails", () => 
 
 // ---- the Linux Conn Server on builds-main ---------------------------------------------------
 
-const STATION = "c".repeat(40);
-const SN = R.connServerNames(STATION);
+const CONN_SERVER_SHA = "c".repeat(40);
+const SN = R.connServerNames(CONN_SERVER_SHA);
 
 /** A minimal static x86-64 ELF that prints `conn-server <version>` and exits 0, or one that names
  * a program interpreter (dynamically linked). */
@@ -692,20 +692,20 @@ function connServerPair(options = {}, { sidecar } = {}) {
   return { out, archive, digest };
 }
 
-const checkConnServer = (out, extra = []) => cli(["check-station", out, "--sha", STATION, "--version", V, ...extra]);
+const checkConnServer = (out, extra = []) => cli(["check-conn-server", out, "--sha", CONN_SERVER_SHA, "--version", V, ...extra]);
 const VERIFY = NodePath.join(here, "conn-server-verify.sh");
 const runsHere = process.platform === "linux" && process.arch === "x64";
-const verify = (out, extra = []) => NodeChildProcess.spawnSync("bash", [VERIFY, out, STATION, V, ...extra], {
+const verify = (out, extra = []) => NodeChildProcess.spawnSync("bash", [VERIFY, out, CONN_SERVER_SHA, V, ...extra], {
   encoding: "utf8",
   env: { PATH: process.env.PATH, HOME: tmp() },
 });
 
-test("station: names are commit-keyed and refuse anything but a full lowercase commit", () => {
-  NodeAssert.deepEqual(SN, { archive: `conn-server-${STATION}-linux-x86_64.tar.gz`, sidecar: `conn-server-${STATION}-linux-x86_64.tar.gz.sha256` });
+test("conn-server: names are commit-keyed and refuse anything but a full lowercase commit", () => {
+  NodeAssert.deepEqual(SN, { archive: `conn-server-${CONN_SERVER_SHA}-linux-x86_64.tar.gz`, sidecar: `conn-server-${CONN_SERVER_SHA}-linux-x86_64.tar.gz.sha256` });
   for (const bad of ["C".repeat(40), "c".repeat(39), "", undefined, `${"c".repeat(40)}/..`]) NodeAssert.throws(() => R.connServerNames(bad), R.ReleaseError);
 });
 
-test("station: static ELF check accepts a static x86-64 executable and refuses the rest", () => {
+test("conn-server: static ELF check accepts a static x86-64 executable and refuses the rest", () => {
   NodeAssert.deepEqual(R.staticElfProblems(elf()), []);
   NodeAssert.match(R.staticElfProblems(elf({ dynamic: true })).join(), /program interpreter/);
   NodeAssert.match(R.staticElfProblems(elf({ machine: 183 })).join(), /not x86-64/);
@@ -788,7 +788,7 @@ mv "$CARGO_TARGET_DIR/fixture" "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/rele
   NodeAssert.doesNotMatch(result.stderr, /--version printed/);
 });
 
-test("station: check-station passes the real packager layout and binds the expected digest", () => {
+test("conn-server: check-conn-server passes the real packager layout and binds the expected digest", () => {
   const { out, digest } = connServerPair();
   const ok = checkConnServer(out, ["--sha256", digest]);
   NodeAssert.equal(ok.status, 0, ok.stderr);
@@ -798,7 +798,7 @@ test("station: check-station passes the real packager layout and binds the expec
   NodeAssert.match(other.stderr, /expected e{64}/);
 });
 
-test("station: corrupted, incomplete and wrong archives fail with a recomputed sidecar", () => {
+test("conn-server: corrupted, incomplete and wrong archives fail with a recomputed sidecar", () => {
   const cases = {
     "missing chrome.json": [{ drop: ["chrome.json"] }, /chrome.json: missing/],
     "missing runtime member": [{ drop: ["sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"] }, /claude-agent-sdk\/package.json: missing/],
@@ -827,7 +827,7 @@ test("station: corrupted, incomplete and wrong archives fail with a recomputed s
   NodeAssert.match(checkConnServer(out).stderr, /unreadable archive/);
 });
 
-test("station: only the strict sidecar and exactly the pair are accepted", () => {
+test("conn-server: only the strict sidecar and exactly the pair are accepted", () => {
   const good = connServerPair();
   const sidecars = {
     "packager name": (d) => `${d}  ${N.linuxTarball}\n`,
@@ -855,10 +855,10 @@ test("station: only the strict sidecar and exactly the pair are accepted", () =>
   NodeFS.rmSync(NodePath.join(good.out, "extra.txt"));
   NodeFS.rmSync(NodePath.join(good.out, SN.sidecar));
   NodeAssert.match(checkConnServer(good.out).stderr, /exactly/);
-  const wrongCommit = cli(["check-station", good.out, "--sha", "d".repeat(40), "--version", V]);
+  const wrongCommit = cli(["check-conn-server", good.out, "--sha", "d".repeat(40), "--version", V]);
   NodeAssert.equal(wrongCommit.status, 1);
   const wrongVersion = connServerPair();
-  NodeAssert.match(cli(["check-station", wrongVersion.out, "--sha", STATION, "--version", "9.9.9"]).stderr, /outside conn-server-9.9.9-linux-x64/);
+  NodeAssert.match(cli(["check-conn-server", wrongVersion.out, "--sha", CONN_SERVER_SHA, "--version", "9.9.9"]).stderr, /outside conn-server-9.9.9-linux-x64/);
 });
 
 test("conn-server-verify.sh: runs the extracted executable and SDK host after the read-only checks", { skip: !runsHere && "needs Linux x86-64" }, () => {
@@ -888,7 +888,7 @@ test("conn-server-verify.sh: runs the extracted executable and SDK host after th
 
 test("conn-server-verify.sh: refuses to run downloads while a GitHub token is set", () => {
   const { out } = connServerPair();
-  const result = NodeChildProcess.spawnSync("bash", [VERIFY, out, STATION, V], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmp(), GITHUB_TOKEN: "x" } });
+  const result = NodeChildProcess.spawnSync("bash", [VERIFY, out, CONN_SERVER_SHA, V], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmp(), GITHUB_TOKEN: "x" } });
   NodeAssert.equal(result.status, 1);
   NodeAssert.match(result.stderr, /token set/);
   NodeAssert.equal(NodeChildProcess.spawnSync("bash", [VERIFY, out], { encoding: "utf8" }).status, 2);

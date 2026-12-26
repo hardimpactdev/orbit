@@ -21,7 +21,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const OPERATION_FIELDS = ["created_at", "error", "error_code", "finished_at", "id", "input", "kind",
   "node", "poll_after_seconds", "result", "status"];
 
-function gateway(options = {}) {
+function startHub(options = {}) {
   const lines = [];
   const g = createHub({ servers: SERVERS, token: TOKEN, log: (l) => lines.push(l), ...options });
   return { g, lines };
@@ -36,19 +36,19 @@ function assertNoSecrets({ g, lines }) {
 }
 
 test("the current version is the default", () => {
-  assert.equal(gateway().g.version, CURRENT);
+  assert.equal(startHub().g.version, CURRENT);
   assert.throws(() => createHub({ servers: SERVERS, token: TOKEN, version: "v9" }), /Unknown/);
   assert.throws(() => createHub({ servers: SERVERS }), /token/);
 });
 
 test("me answers the current {name, profile} shape", async () => {
-  const { g } = gateway();
+  const { g } = startHub();
   const me = await g.handle("GET", "/api/v1/conn/me");
   assert.deepEqual(me, { status: 200, body: { data: { name: "phone", profile: null } }, headers: {} });
 });
 
 test("fleet lists are core pages the shared client decodes", async () => {
-  const { g } = gateway();
+  const { g } = startHub();
   // list_rows adds limit=200 and follows meta.next_cursor.
   const nodes = await g.handle("GET", "/api/v1/nodes?limit=200");
   const instances = await g.handle("GET", "/api/v1/instances?limit=200");
@@ -80,7 +80,7 @@ test("fleet lists are core pages the shared client decodes", async () => {
 });
 
 test("fleet states change power and registrations", async () => {
-  const { g } = gateway();
+  const { g } = startHub();
   g.setFleetState("stopped");
   assert.equal((await g.handle("GET", "/api/v1/instances")).body.data[0].power, "asleep");
   g.setFleetState("removed");
@@ -93,7 +93,7 @@ test("fleet states change power and registrations", async () => {
 test("discovery can be held until released", async () => {
   let release;
   const held = new Promise((resolve) => { release = resolve; });
-  const { g } = gateway({ beforeList: () => held });
+  const { g } = startHub({ beforeList: () => held });
   let done = false;
   const list = g.handle("GET", "/api/v1/instances").then((r) => { done = true; return r; });
   await new Promise((r) => setImmediate(r));
@@ -103,7 +103,7 @@ test("discovery can be held until released", async () => {
 });
 
 test("a node's server answers its held session at once, with no-store", async () => {
-  const t = gateway();
+  const t = startHub();
   const answer = await session(t.g, "primary");
   assert.equal(answer.status, 200);
   assert.equal(answer.headers["cache-control"], "no-store");
@@ -115,7 +115,7 @@ test("a node's server answers its held session at once, with no-store", async ()
 });
 
 test("an Instance hold is pending, then held after its Operation succeeds", async () => {
-  const t = gateway({ polls: 2 });
+  const t = startHub({ polls: 2 });
   const { g } = t;
   const started = await session(g, "linked");
   assert.equal(started.status, 202);
@@ -153,7 +153,7 @@ test("an Instance hold is pending, then held after its Operation succeeds", asyn
 });
 
 test("an asleep Instance's hold fails with conn.environment_asleep, and a new read starts again", async () => {
-  const t = gateway();
+  const t = startHub();
   const { g } = t;
   g.setFleetState("stopped");
   const first = (await session(g, "linked")).body.data;
@@ -173,7 +173,7 @@ test("an asleep Instance's hold fails with conn.environment_asleep, and a new re
 });
 
 test("a Hub restart interrupts a running hold", async () => {
-  const { g } = gateway();
+  const { g } = startHub();
   const op = (await session(g, "linked")).body.data;
   g.restart();
   const ended = (await show(g, op.id)).body.data;
@@ -186,7 +186,7 @@ test("a Hub restart interrupts a running hold", async () => {
 // The producer's identity fields: Uuid::new_v4 ids, the Instance's node, the public input without
 // consumer_identity, held_id from the held row (not the Operation sequence) and its result.
 test("hold Operations carry the producer's identity fields", async () => {
-  const { g } = gateway({ servers: { ...SERVERS,
+  const { g } = startHub({ servers: { ...SERVERS,
     other: { kind: "instance", instanceId: 23, label: "Other", url: "http://127.0.0.1:41004/", node: "second-node" } } });
   g.setFleetState("stopped");
   const wake = (await g.handle("POST", "/api/v1/instances/19/wake")).body.data;
@@ -217,7 +217,7 @@ test("hold Operations carry the producer's identity fields", async () => {
 });
 
 test("a cancelled hold reads cancelled, cannot be cancelled again, and a new read starts again", async () => {
-  const t = gateway({ polls: 3 });
+  const t = startHub({ polls: 3 });
   const { g } = t;
   const op = (await session(g, "linked")).body.data;
   const cancel = (id) => g.handle("POST", `/api/v1/operations/${id}/cancel`);
@@ -243,7 +243,7 @@ test("a cancelled hold reads cancelled, cannot be cancelled again, and a new rea
 });
 
 test("a refused environment answers every read until allowed, and starts no Operation", async () => {
-  const t = gateway();
+  const t = startHub();
   const { g } = t;
   const details = { consumer_node: { name: "phone" }, serving_node: { name: NODE } };
   g.refuse("linked", 403, "node_access.required", "Node access is required.", details);
@@ -270,7 +270,7 @@ const REFUSALS = [
 ];
 
 test("terminal session refusals keep their wire codes", async () => {
-  const { g } = gateway();
+  const { g } = startHub();
   const path = "/api/v1/conn/environments/linked/session";
   const cases = REFUSALS;
   for (const [status, code, message] of cases) {
@@ -292,7 +292,7 @@ test("terminal session refusals keep their wire codes", async () => {
 });
 
 test("operation:show refuses unknown and malformed ids with 404 not_found", async () => {
-  const { g } = gateway();
+  const { g } = startHub();
   for (const id of ["00000000-0000-4000-8000-000000000099", "42", "not-a-uuid"]) {
     const answer = await show(g, id);
     assert.deepEqual([answer.status, answer.body.error.code], [404, "not_found"]);
@@ -300,7 +300,7 @@ test("operation:show refuses unknown and malformed ids with 404 not_found", asyn
 });
 
 test("wake records an instance.wake Operation that wakes the Instance", async () => {
-  const { g } = gateway();
+  const { g } = startHub();
   g.setFleetState("stopped");
   const started = await g.handle("POST", "/api/v1/instances/19/wake");
   assert.equal(started.status, 202);
@@ -316,7 +316,7 @@ test("wake records an instance.wake Operation that wakes the Instance", async ()
 });
 
 test("retired discovery and pairing routes answer 404 and are counted", async () => {
-  const { g } = gateway();
+  const { g } = startHub();
   for (const [method, path] of [
     ["GET", "/api/v1/conn/environments"],
     ["POST", "/api/v1/conn/environments/linked/pairings"],
@@ -372,7 +372,7 @@ test("held-session answers match the shared contract fixture (contracts/conn-ses
     ["admin_session_expired", "environment_unavailable", "session_failed", "session_pending"],
     "a new contract case needs a decision here");
 
-  const { g } = gateway();
+  const { g } = startHub();
   matches(await session(g, "primary"), "held");
   const pending = await session(g, "linked");
   matches(pending, "pending");
@@ -380,7 +380,7 @@ test("held-session answers match the shared contract fixture (contracts/conn-ses
   const heldInstance = await session(g, "linked");
   matches(heldInstance, "held");
 
-  const asleep = gateway();
+  const asleep = startHub();
   asleep.g.setFleetState("stopped");
   const failed = await show(asleep.g, (await session(asleep.g, "linked")).body.data.id);
   matches(failed, "failed");
@@ -398,7 +398,7 @@ test("held-session answers match the shared contract fixture (contracts/conn-ses
 
 // The pre-cutover Hub, kept for replaying old builds only.
 test(`${LEGACY_PAIRING_V0}: environment list, pairing links and refused sleeping calls`, async () => {
-  const { g } = gateway({ version: LEGACY_PAIRING_V0 });
+  const { g } = startHub({ version: LEGACY_PAIRING_V0 });
   assert.deepEqual((await g.handle("GET", "/api/v1/conn/me")).body.data,
     { id: 1, name: "phone", wireguard_ip: "127.0.0.1" });
   const list = (await g.handle("GET", "/api/v1/conn/environments")).body.data;

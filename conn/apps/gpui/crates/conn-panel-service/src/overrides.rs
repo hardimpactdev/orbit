@@ -1,18 +1,18 @@
 //! Test overrides and the build channel that allows them.
 //!
 //! A development build lets its tests point a session's MCP host at another saved-servers file
-//! ([`SessionConfig::mcp_store_path`]) and the Nodes relay at another gateway, plain `http` on
+//! ([`SessionConfig::mcp_store_path`]) and the Nodes relay at another Hub, plain `http` on
 //! loopback included ([`NodesOverrides`]). A release build (`CONN_WEB_OFFICIAL_RELEASE=1`, so
 //! [`AppChannel::for_build`] is [`AppChannel::Release`]) refuses each, failing closed at run
 //! time: a session that names an MCP store is refused, and a service started with a gateway
-//! override does not start. It uses the desktop's own store and the Orbit gateway only.
+//! override does not start. It uses the desktop's own store and the Orbit Hub only.
 
 use conn_panel_service_proto::SessionConfig;
 use conn_web::AppChannel;
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// The gateway the Nodes relay reads `GET /api/v1/nodes` from.
+/// The Hub the Nodes relay reads `GET /api/v1/nodes` from.
 pub const ORBIT_NODES_URL: &str = "https://hub.orbit/api/v1/nodes";
 
 /// An override this build refuses.
@@ -45,9 +45,9 @@ impl NodesOverrides {
     /// loopback `http`.
     pub fn with_nodes_url(channel: AppChannel, url: &str) -> Result<Self, OverrideRefused> {
         if channel == AppChannel::Release {
-            return Err(OverrideRefused("the Nodes gateway"));
+            return Err(OverrideRefused("the Nodes Hub"));
         }
-        let parsed = url::Url::parse(url).map_err(|_| OverrideRefused("the Nodes gateway"))?;
+        let parsed = url::Url::parse(url).map_err(|_| OverrideRefused("the Nodes Hub"))?;
         let loopback = matches!(
             parsed.host(),
             Some(url::Host::Ipv4(ip)) if ip.is_loopback()
@@ -55,7 +55,7 @@ impl NodesOverrides {
         match parsed.scheme() {
             "https" => {}
             "http" if loopback => {}
-            _ => return Err(OverrideRefused("the Nodes gateway")),
+            _ => return Err(OverrideRefused("the Nodes Hub")),
         }
         Ok(Self {
             nodes_url: url.to_owned(),
@@ -154,7 +154,7 @@ mod tests {
         let hub = NodesOverrides::for_build("http://127.0.0.1:9/api/v1/nodes");
         if release {
             assert_eq!(store, Err(OverrideRefused("the MCP store path")), "store");
-            assert_eq!(hub, Err(OverrideRefused("the Nodes gateway")), "gateway");
+            assert_eq!(hub, Err(OverrideRefused("the Nodes Hub")), "gateway");
         } else {
             assert_eq!(
                 store,
@@ -167,7 +167,7 @@ mod tests {
                 "gateway"
             );
         }
-        // Without an override both builds use the desktop's own store and the Orbit gateway.
+        // Without an override both builds use the desktop's own store and the Orbit Hub.
         assert_eq!(
             mcp_store_path_for_build(&config(None)),
             Ok(conn_mcp_client::disk::store_path()),
@@ -184,7 +184,7 @@ mod tests {
         );
         assert!(
             NodesOverrides::with_nodes_url(AppChannel::Release, "https://other.test/n").is_err(),
-            "and any gateway"
+            "and any Hub"
         );
         assert!(
             mcp_store_path(AppChannel::Dev, &config(Some("relative/mcp.json"))).is_err(),

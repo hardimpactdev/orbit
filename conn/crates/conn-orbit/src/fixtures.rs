@@ -653,7 +653,7 @@ impl FixtureTransport {
                 return Ok(failure(
                     500,
                     "gateway.unhandled",
-                    "The gateway could not complete the request.",
+                    "The Hub could not complete the request.",
                 ));
             }
             let period = match request.query.get("period").map(String::as_str) {

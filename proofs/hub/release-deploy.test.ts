@@ -26,7 +26,7 @@ test(
       const a = { commit: w.build_sha, sha256: w.candidates["orbit-hub"] };
       const b = w.release!;
       const find = (guest: string) => initial.processes.find((p) => p.guest === guest)!;
-      const gateway = find("gateway");
+      const hub = find("gateway");
       const agent = find("node-a");
       const operation = (id: string) => get(w, "/operations/" + id);
       const rules = new Map<number, { id: string; label: string; port: string }>();
@@ -215,7 +215,7 @@ echo killed`,
           expect(release.message).toContain("SHA-256 does not match");
           const unchanged = hubSample(w);
           facts.push({ unchanged });
-          expect(unchanged.pid).toBe(gateway.pid);
+          expect(unchanged.pid).toBe(hub.pid);
           expect(unchanged.current).toBe(a.commit.slice(0, 12));
           expect(unchanged.process.sha256).toBe(a.sha256);
           expect(unchanged.loopback.version).toBe(a.commit);
@@ -576,7 +576,7 @@ mkdir -p hub-backups/proof; echo kept >hub-backups/proof/hub.db.age; touch -d '9
         const release = i ? await change(id) : undefined;
         const expected = i === 1 ? b : a;
         const pid = serving(expected);
-        if (!i) expect(pid).toBe(gateway.pid);
+        if (!i) expect(pid).toBe(hub.pid);
         const { version, database_ok, nats_connected } = get(w, "/hub/status");
         const { current_sha, current_release, pause } = get(w, "/hub/release-automation");
         facts.push({ id, version, database_ok, nats_connected, current_sha, pause });

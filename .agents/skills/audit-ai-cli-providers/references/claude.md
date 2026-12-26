@@ -12,7 +12,7 @@ Run the control pair. Change only the CLI with the locked SDK, or only the SDK w
 
 From `conn/apps/server/` use [the launcher](../../../../conn/apps/server/tools/upkeep/claude-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, GNU tar, git, a real `conn-server` binary and noninteractive sudo for private namespaces and a temporary root. Caller-side observation modes (`--from-state` and `--from-rerun`) download the exact pinned npm tarballs via `curl` before entering the offline sandbox; 13-argument mode is completely offline. Run the launcher as the ordinary user. It stages a private executable copy of the Conn Server binary without mutating the source (a mode `0400` binary works as-is). If isolation fails, stop and report the gap.
 
-Always pass **absolute paths** for `STATE`, `STATION`, rerun JSON files, and local archives. Run `--self-test` first.
+Always pass **absolute paths** for `STATE`, `CONN_SERVER`, rerun JSON files, and local archives. Run `--self-test` first.
 
 - Use `--from-state` for **single-side updates** (CLI-only or SDK-only — runs **exactly 2 distinct pairs**) as well as **dual-side updates** (both CLI and SDK changed — runs **4 distinct pairs**). The proof always verifies both declared archive digests and deduplicates identical version + actual archive bytes (even when `last_good` uses SHA-256 and `seen` uses npm SHA-512), and rejects changed bytes at the same version (`exit 2`).
 - Use `--from-rerun` **only when both** `claude-code` and `claude-agent-sdk` have pending updates, because `provider-releases --rerun <provider>` rejects providers with no pending update.
@@ -20,7 +20,7 @@ Always pass **absolute paths** for `STATE`, `STATION`, rerun JSON files, and loc
 ```bash
 # Only with authorized host downloads, from conn/apps/server/
 tools/upkeep/claude-proof.sh --self-test
-tools/upkeep/claude-proof.sh --from-state "${STATE:?}" "${STATION:?}"
+tools/upkeep/claude-proof.sh --from-state "${STATE:?}" "${CONN_SERVER:?}"
 ```
 
 For a new model on unchanged packages, use [`--model`](models.md#claude): one pinned CLI and SDK pair, with the ID and its levels as arguments.
@@ -30,7 +30,7 @@ When **both** `claude-code` and `claude-agent-sdk` have pending updates in `STAT
 ```bash
 # Run from the monorepo root (read-only against STATE; both providers must be pending).
 STATE=/abs/path/to/linux-x86_64.json
-STATION=/abs/path/to/conn-server
+CONN_SERVER=/abs/path/to/conn-server
 dir=$(/usr/bin/mktemp -d /tmp/claude-rerun.XXXXXXXX)
 trap '/usr/bin/rm -rf -- "$dir"' EXIT
 dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin provider-releases -- \
@@ -44,7 +44,7 @@ dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin 
 )
 ```
 
-For the fully offline historical proof, run from `conn/apps/server/` with absolute `STATION` and `ARCHIVES` paths. Stage the four official npm tarballs named below in `ARCHIVES`. The current CLI must also match its checked-in SHA-256. Keep all four version, integrity and archive triples in order.
+For the fully offline historical proof, run from `conn/apps/server/` with absolute `CONN_SERVER` and `ARCHIVES` paths. Stage the four official npm tarballs named below in `ARCHIVES`. The current CLI must also match its checked-in SHA-256. Keep all four version, integrity and archive triples in order.
 
 ```bash
 (
@@ -53,7 +53,7 @@ For the fully offline historical proof, run from `conn/apps/server/` with absolu
   tools/upkeep/claude-proof.sh --self-test
   printf '%s  %s\n' 99130257232466f5f88f078959bf61c7e337e3200c3cc1b7552f70802a17bd9a \
     "$dir/claude-code-linux-x64-2.1.346.tgz" | sha256sum -c -
-  tools/upkeep/claude-proof.sh "${STATION:?}" \
+  tools/upkeep/claude-proof.sh "${CONN_SERVER:?}" \
     2.1.337 sha256:707ad7e061a871d06bb8bc6ef2d0b8ea9b75402b106bfc31fae0b3e0806740e9 "$dir/claude-code-linux-x64-2.1.337.tgz" \
     2.1.346 sha512-Q6rFxBhRL4snF1iEsAVkDXGYQbSEDjgkbDmmtCBhFHYt1N3v0k7AB0R6MZFbqkUBvRclX5RD9lDNfYMqrPrM8w== "$dir/claude-code-linux-x64-2.1.346.tgz" \
     0.3.321 sha512-Smer/h/jQLTtT+l4sxaAUwZq7wif/9RzzuqltS5Gy+kAFo/iP89H7JHa8avhVT0xGkPBvBD/1Bbdg3pcArhQcw== "$dir/claude-agent-sdk-0.3.321.tgz" \

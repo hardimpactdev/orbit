@@ -18,7 +18,7 @@ pub struct NodeRequest {
 }
 
 /// The longest protocol line `nats-server` takes (its default `max_control_line`, which Orbit's brokers keep). It closes
-/// the connection a longer one arrives on, and the Gateway's is shared.
+/// the connection a longer one arrives on, and the Hub's is shared.
 const MAX_CONTROL_LINE: usize = 4096;
 
 fn direct_get_subject(stream: &str) -> String {

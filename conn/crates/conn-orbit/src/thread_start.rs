@@ -767,7 +767,7 @@ pub(crate) fn decode_operation(value: &Value, path: &str) -> ProfileResult<Orbit
     let result_environment_id = result
         .and_then(|r| r.get("conn").or_else(|| r.get("t3")))
         .and_then(Value::as_object)
-        .and_then(|t3| optional_text(t3.get("environment_id")));
+        .and_then(|upstream| optional_text(upstream.get("environment_id")));
     let result_branch = result.and_then(|r| optional_text(r.get("branch")));
     let result_base_branch = result.and_then(|r| optional_text(r.get("base_branch")));
     let completion_operation_id = result

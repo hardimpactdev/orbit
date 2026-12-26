@@ -31,7 +31,7 @@ Take the CLI version, URL and SHA-256 from `packages.claude-code` in `core.yaml`
 ```sh
 tools/upkeep/claude-proof.sh --self-test
 tools/upkeep/claude-proof.sh --model "${MODEL:?}" --efforts low,medium,high,xhigh,max --default-effort medium \
-  "${STATION:?}" "${CLI_VERSION:?}" "sha256:${CLI_SHA256:?}" "${ARCHIVES:?}/claude-code.tgz" \
+  "${CONN_SERVER:?}" "${CLI_VERSION:?}" "sha256:${CLI_SHA256:?}" "${ARCHIVES:?}/claude-code.tgz" \
   "${SDK_VERSION:?}" "${SDK_INTEGRITY:?}" "$ARCHIVES/claude-agent-sdk.tgz"
 ```
 
@@ -44,7 +44,7 @@ Take the version, URL and SHA-256 from `packages.codex`. From `conn/apps/server/
 ```sh
 tools/upkeep/codex-proof.sh --self-test
 tools/upkeep/codex-proof.sh --model "${MODEL:?}" --efforts low,medium,high --default-effort medium \
-  "${STATION:?}" "${CODEX_VERSION:?}" "${CODEX_SHA256:?}" "${ARCHIVES:?}/codex.tar.gz"
+  "${CONN_SERVER:?}" "${CODEX_VERSION:?}" "${CODEX_SHA256:?}" "${ARCHIVES:?}/codex.tar.gz"
 ```
 
 Codex runs with Orbit's provider shape and reads the ID from the stand-in's `/v1/models?client_version=` catalogue, as it does through the AI Router. A model outside its bundled catalog is listed only this way. The proof runs one turn per level and one without a level. Codex sends `ultra` as `max`, `persistent` as `disabled` and every other level, `none` included, by name. The proof expects that.

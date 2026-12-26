@@ -51,10 +51,10 @@ const BINARY_DIGEST_1: &str = "1010101010101010101010101010101010101010101010101
 const BINARY_DIGEST_2: &str = "2020202020202020202020202020202020202020202020202020202020202020";
 const BINARY_DIGEST_WRONG: &str =
     "9999999999999999999999999999999999999999999999999999999999999999";
-const UNSIGNED_CONN_SERVER_ZIP: &[u8] = b"PK\x03\x04unsigned-station-bundle-v1";
-const UNSIGNED_CONN_SERVER_ZIP_CHANGED: &[u8] = b"PK\x03\x04unsigned-station-bundle-v2-changed";
-const SIGNED_CONN_SERVER_ZIP: &[u8] = b"PK\x03\x04signed-station-bundle-ok";
-const SIGNED_CONN_MAC_ZIP: &[u8] = b"PK\x03\x04signed-commander-bundle-ok";
+const UNSIGNED_CONN_SERVER_ZIP: &[u8] = b"PK\x03\x04unsigned-conn-server-bundle-v1";
+const UNSIGNED_CONN_SERVER_ZIP_CHANGED: &[u8] = b"PK\x03\x04unsigned-conn-server-bundle-v2-changed";
+const SIGNED_CONN_SERVER_ZIP: &[u8] = b"PK\x03\x04signed-conn-server-bundle-ok";
+const SIGNED_CONN_MAC_ZIP: &[u8] = b"PK\x03\x04signed-conn-mac-bundle-ok";
 const SIGNED_REMOTE_CONTROL_ZIP: &[u8] = b"PK\x03\x04signed-remote-control";
 const SIGNED_ORBIT_ZIP: &[u8] = b"PK\x03\x04signed-orbit-bundle-ok";
 const CEF_ARCHIVE_SHA256_1: &str =
@@ -428,16 +428,13 @@ fn make_recording_signing_agent(
         match order {
             SignOrder::App(app_order) => {
                 if app_order.bundle == ApprovedBundle::ConnGpui {
-                    conn_mac_helpers
-                        .lock()
-                        .expect("commander helpers lock")
-                        .push(
-                            app_order
-                                .helpers
-                                .iter()
-                                .map(|h| h.as_builtin().expect("builtin helper"))
-                                .collect(),
-                        );
+                    conn_mac_helpers.lock().expect("Conn helpers lock").push(
+                        app_order
+                            .helpers
+                            .iter()
+                            .map(|h| h.as_builtin().expect("builtin helper"))
+                            .collect(),
+                    );
                 }
                 let signed_bytes: &[u8] =
                     match app_order.bundle.as_builtin().expect("builtin bundle") {
@@ -746,11 +743,11 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
             let st_rec = idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &st_key)
                 .await
                 .unwrap()
-                .expect("station key stored");
+                .expect("Conn Server key stored");
             let dt_rec = idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &dt_key)
                 .await
                 .unwrap()
-                .expect("technician key stored");
+                .expect("Orbit Agent key stored");
 
             let retained_root = retention_storage_root(&db_path).unwrap();
             let st_dir = retained_root.join(st_rec.operation_id.to_string());
@@ -803,7 +800,7 @@ async fn end_to_end_conn_server_and_agent_sign_retain_replay_and_refuse_changed_
             let st_row = rows
                 .iter()
                 .find(|r| r.properties["product"] == "agent-station")
-                .expect("station audit row");
+                .expect("Conn Server audit row");
             assert_eq!(st_row.properties["outcome"], "signed");
             assert_eq!(st_row.properties["run_id"], 1001);
             assert_eq!(st_row.properties["run_attempt"], 1);
@@ -3109,13 +3106,13 @@ async fn conn_mac_end_to_end_sign_retain_replay_restart_and_conflict_on_changed_
                 },
             )
             .await
-            .expect("commander first reconcile");
+            .expect("Conn first reconcile");
             assert_eq!(outcome, ReconcileOutcome::Idle);
             assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
             assert_eq!(downloads.load(Ordering::SeqCst), 1);
             // The exact verified layout reaches mini's order and its echoed receipt.
             assert_eq!(
-                *conn_mac_helpers.lock().expect("commander helpers lock"),
+                *conn_mac_helpers.lock().expect("Conn helpers lock"),
                 vec![CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS.to_vec()]
             );
 
@@ -3125,7 +3122,7 @@ async fn conn_mac_end_to_end_sign_retain_replay_restart_and_conflict_on_changed_
             let cmd_rec = idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &cmd_key)
                 .await
                 .unwrap()
-                .expect("commander key stored");
+                .expect("Conn key stored");
 
             let retained_root = retention_storage_root(&db_path).unwrap();
             let cmd_dir = retained_root.join(cmd_rec.operation_id.to_string());
@@ -3146,7 +3143,7 @@ async fn conn_mac_end_to_end_sign_retain_replay_restart_and_conflict_on_changed_
             let wm = watermarks
                 .get(SigningProduct::ConnMac.id())
                 .cloned()
-                .expect("commander watermark set");
+                .expect("Conn watermark set");
             assert_eq!(wm.source_commit, COMMIT_1);
             assert_eq!(wm.run_id, 8001);
             assert_eq!(wm.run_attempt, 1);
@@ -3160,10 +3157,10 @@ async fn conn_mac_end_to_end_sign_retain_replay_restart_and_conflict_on_changed_
                 &[SigningProduct::ConnMac],
                 fast_timeouts(),
                 || async { Ok(true) },
-                |_, _| async { panic!("commander steady-state must not re-download") },
+                |_, _| async { panic!("Conn steady-state must not re-download") },
             )
             .await
-            .expect("commander steady-state");
+            .expect("Conn steady-state");
             assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
 
             // Rebuilt identical unsigned bytes in a new CI run/attempt/artifact ID replays
@@ -3198,11 +3195,11 @@ async fn conn_mac_end_to_end_sign_retain_replay_restart_and_conflict_on_changed_
                 },
             )
             .await
-            .expect("commander rebuilt replay");
+            .expect("Conn rebuilt replay");
             assert_eq!(
                 mini_calls.load(Ordering::SeqCst),
                 1,
-                "commander rebuilt same-bytes must replay without re-signing"
+                "Conn rebuilt same-bytes must replay without re-signing"
             );
 
             // Simulate lost reply before audit row persisted, then restart Hub below.
@@ -3250,7 +3247,7 @@ async fn conn_mac_end_to_end_sign_retain_replay_restart_and_conflict_on_changed_
             },
         )
         .await
-        .expect("commander restart replay");
+        .expect("Conn restart replay");
         assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
 
         // 2. Changed unsigned bytes (different version string) for SAME `(Commander, COMMIT_1)` ->
@@ -3291,7 +3288,7 @@ async fn conn_mac_end_to_end_sign_retain_replay_restart_and_conflict_on_changed_
             },
         )
         .await
-        .expect("commander changed-bytes conflict");
+        .expect("Conn changed-bytes conflict");
         assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read(&cmd_retained_path).unwrap(), SIGNED_CONN_MAC_ZIP);
 
@@ -5930,10 +5927,10 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_conn_mac_and_conn_server()
         expected_cef.archive_bytes,
     ));
 
-    // Commander accepts both `Conn` and `Conn.icns` when non-empty `Conn.icns` is present.
+    // Conn accepts both `Conn` and `Conn.icns` when non-empty `Conn.icns` is present.
     let ok_default = make_conn_mac_inner_zip("0.8.0", COMMIT_1, pin, ConnMacBundleOpts::default());
     verify_conn_mac_unsigned_zip(&ok_default, "0.8.0", COMMIT_1, &expected_cef)
-        .expect("default Commander bundle with Conn icon should pass");
+        .expect("default Conn bundle with Conn icon should pass");
 
     let ok_suffix = make_conn_mac_inner_zip(
         "0.8.0",
@@ -5945,7 +5942,7 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_conn_mac_and_conn_server()
         },
     );
     verify_conn_mac_unsigned_zip(&ok_suffix, "0.8.0", COMMIT_1, &expected_cef)
-        .expect("Commander bundle with Conn.icns suffix should pass");
+        .expect("Conn bundle with Conn.icns suffix should pass");
 
     for (label, opts) in [
         (

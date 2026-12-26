@@ -104,8 +104,8 @@ const ERROR_PRESIGN_FAILED: &str = "macos_app_install.presign_failed";
 
 fn builtin_display_name(app: ApprovedMacApp) -> &'static str {
     match app {
-        ApprovedMacApp::ConnMac => "Commander",
-        ApprovedMacApp::ConnServer => "Agent Station",
+        ApprovedMacApp::ConnMac => "Conn for Mac",
+        ApprovedMacApp::ConnServer => "Conn Server",
         ApprovedMacApp::Orbit => "Orbit",
         ApprovedMacApp::RemoteControl => "Orbit Remote Control",
     }

@@ -29,7 +29,7 @@ class GuestFleet(fleet_module.Fleet):
     def __init__(self):
         super().__init__({role: {'instance': role, 'name': role, 'ip': ip} for role, ip in
                           zip(fleet_module.ROLES, ('10.232.2.11', '10.232.2.12', '10.232.2.13'), strict=True)},
-                         gateway_url='http://10.232.2.11:8080')
+                         hub_url='http://10.232.2.11:8080')
         # A matching `current` symlink: both staged builds are the expected ones.
         self.files = {('gateway', fleet_module.HUB_STAGED): HUB_SHA, ('gateway', fleet_module.AGENT_STAGED): AGENT_SHA}
         self.pids = {('gateway', fleet_module.HUB_UNIT): 101, ('app-dev', fleet_module.AGENT_UNIT): 201,

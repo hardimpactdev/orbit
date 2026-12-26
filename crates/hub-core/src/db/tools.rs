@@ -1620,7 +1620,7 @@ mod orbit_app_tests {
         let cmd = tdb::find_orbit_app("mac-mig", "commander")
             .await
             .unwrap()
-            .expect("commander backfilled");
+            .expect("Conn backfilled");
         assert_eq!(cmd.status, "installed");
         assert_eq!(cmd.display_name.as_deref(), Some("Commander"));
         assert_eq!(cmd.desired_version.as_deref(), Some(c2));
@@ -1633,7 +1633,7 @@ mod orbit_app_tests {
         let sta = tdb::find_orbit_app("mac-mig", "station")
             .await
             .unwrap()
-            .expect("station backfilled");
+            .expect("Conn Server backfilled");
         assert_eq!(sta.status, "updating");
         assert_eq!(sta.installed_version.as_deref(), Some(c2));
         assert_eq!(sta.previous_version.as_deref(), Some(c1));

@@ -30,7 +30,7 @@ export function OverviewTab({
   ) : (
     <span className="inline-flex items-center gap-1.5">
       <HeroIcon name="exclamation-circle" size={12} className="text-kit-warning" />
-      Can't reach gateway.orbit
+      Can't reach hub.orbit
     </span>
   );
 

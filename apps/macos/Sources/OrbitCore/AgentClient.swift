@@ -17,7 +17,7 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
         case .untrustedPeer(let msg): "Cannot verify Orbit Agent: \(msg)"
         case .ioFailed(let msg): "IPC I/O failed: \(msg)"
         case .daemonError(let msg): msg
-        case .hubUnreachable(let msg): "Can't reach the Hub at gateway.orbit: \(msg)"
+        case .hubUnreachable(let msg): "Can't reach the Hub at hub.orbit: \(msg)"
         case .endpointUnavailable(let msg), .hubRequest(let msg): msg
         case .unrecognizedIP(let msg):
             msg ?? "This Mac is not registered on the Hub."
@@ -43,12 +43,12 @@ public struct AgentClient: Sendable {
         self.socketPath = override.flatMap { $0.isEmpty ? nil : $0 } ?? Self.daemonSocket
         if let hubBaseURL {
             self.hubBaseURL = hubBaseURL
-        } else if let env = ProcessInfo.processInfo.environment["ORBIT_GATEWAY_URL"],
+        } else if let env = ProcessInfo.processInfo.environment["ORBIT_HUB_URL"],
                   let url = URL(string: env)
         {
             self.hubBaseURL = url
         } else {
-            self.hubBaseURL = URL(string: "https://gateway.orbit")!
+            self.hubBaseURL = URL(string: "https://hub.orbit")!
         }
     }
 

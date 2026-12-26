@@ -1507,7 +1507,7 @@ mod tests {
 
         let t1 = Utc::now();
         let t2 = t1 + chrono::Duration::seconds(5);
-        let t3 = t1 + chrono::Duration::seconds(10);
+        let third = t1 + chrono::Duration::seconds(10);
 
         store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "full", None, t1)
             .await
@@ -1544,7 +1544,7 @@ mod tests {
                 .scalar()
                 .await
                 .unwrap();
-        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", None, t3)
+        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", None, third)
             .await
             .unwrap();
         let after_a: Option<String> =

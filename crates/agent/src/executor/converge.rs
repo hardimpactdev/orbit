@@ -648,7 +648,7 @@ mod tests {
     #[test]
     fn an_in_sync_role_is_skipped_unless_full() {
         let ctx = ctx();
-        // gateway installs nothing, so converging it touches nothing on the host.
+        // Hub installs nothing, so converging it touches nothing on the host.
         let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
         assert_eq!(out["roles"]["gateway"]["status"], "converged");
         assert!(out["state"]["roles"]["gateway"]["applied"].is_string());
@@ -1072,7 +1072,7 @@ mod tests {
         let digest = "b".repeat(64);
         assert!(roles::runtime::conn_server_step_changed(
             &s,
-            &[format!("fetch station {digest}").as_str()]
+            &[format!("fetch Conn Server {digest}").as_str()]
         ));
         assert!(roles::runtime::conn_server_step_changed(
             &s,
@@ -1327,7 +1327,7 @@ mod tests {
         // The `conn` phase installs nothing either: an explicit missing-release error for both uses. A prefix of its
         // own keeps a real runtime folder on the test host out of it.
         let mut s = ctx.roles.effective();
-        s.prefix = "orbit-station-fails-closed".into();
+        s.prefix = "orbit-conn-server-fails-closed".into();
         for purpose in [ConnServerUse::NewInstance, ConnServerUse::ExistingInstance] {
             let err = roles::runtime::ensure_host_conn_server(&s, purpose).unwrap_err();
             assert!(

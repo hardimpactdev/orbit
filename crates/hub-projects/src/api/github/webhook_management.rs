@@ -248,7 +248,7 @@ async fn hub_address(state: &AppState) -> ApiResult<IpAddr> {
     }
     Err(ApiError::conflict(
         "github.hub_unavailable",
-        "The active gateway node needs a WireGuard address.",
+        "The active Hub node needs a WireGuard address.",
     ))
 }
 

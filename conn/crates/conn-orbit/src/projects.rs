@@ -979,7 +979,7 @@ mod tests {
 
     impl HubTransport for MockHub {
         fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
-            let res = (self.handler.lock().expect("mock gateway lock poisoned"))(request);
+            let res = (self.handler.lock().expect("mock Hub lock poisoned"))(request);
             Box::pin(async move { res })
         }
     }
@@ -1200,7 +1200,7 @@ mod tests {
         let err = OrbitProjectsClient::new(err_transport)
             .list_projects()
             .await
-            .expect_err("expected gateway error");
+            .expect_err("expected Hub error");
         assert_eq!(
             err,
             ProfileError::Hub {

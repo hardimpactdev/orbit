@@ -242,14 +242,14 @@ test("a stale world cannot reset a replacement peer", async () => {
 
 function stageCandidates(dir: string) {
   const build_sha = command(["git", "rev-parse", "HEAD"]);
-  const gateway = "#!/bin/sh\necho orbit-hub " + build_sha + "\n";
-  writeFileSync(dir + "/orbit-hub", gateway, { mode: 0o755 });
+  const hub = "#!/bin/sh\necho orbit-hub " + build_sha + "\n";
+  writeFileSync(dir + "/orbit-hub", hub, { mode: 0o755 });
   writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
   writeFileSync(dir + "/orbit-dns", "candidate resolver", { mode: 0o755 });
   const output = (name: string) =>
     JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
   const commit = testStamp(build_sha);
-  writeFileSync(dir + "/orbit-hub-b", gateway.replace(build_sha, commit), { mode: 0o755 });
+  writeFileSync(dir + "/orbit-hub-b", hub.replace(build_sha, commit), { mode: 0o755 });
   const release = { commit, sha256: hash(dir + "/orbit-hub-b") };
   const candidates = builtCandidates(dir, ["orbit-hub", "orbit-agent", "orbit-dns"].map(output).join("\n"));
   writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates, release }));

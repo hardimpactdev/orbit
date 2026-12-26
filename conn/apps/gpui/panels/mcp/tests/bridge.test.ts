@@ -2775,7 +2775,7 @@ describe("review 4361 invariants", () => {
           ? store.getState().connect()
           : handleToolCall("connect_server", { serverId: "b" }, store);
       const req = await live.fake.next(action);
-      // Host opens replacement, then gateway drops the response with HTTP 502.
+      // Host opens replacement, then Hub drops the response with HTTP 502.
       live.handlers[action]!(req.body);
       req.reply({ status: 502, body: { error: "bad gateway" } });
       if (action === "connect") await reconnect;

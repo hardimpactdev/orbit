@@ -40,7 +40,7 @@ import sys
 import time
 
 API = "http://10.232.2.11:8080/api/v1"
-GATEWAY = "gateway"
+HUB_GUEST = "gateway"
 AGENT = "/opt/orbit-agent"
 RUNTIME = "/opt/orbit-runtime"
 HUB_UNIT = "orbit-hub.service"
@@ -78,7 +78,7 @@ def api(method, path, body=None):
             "--request", method, "--write-out", "\n%{http_code}"]
     if body is not None:
         args += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
-    response = guest(GATEWAY, *args, API + path, input_text=json.dumps(body) if body is not None else None)
+    response = guest(HUB_GUEST, *args, API + path, input_text=json.dumps(body) if body is not None else None)
     raw, _, status = response.stdout.rpartition("\n")
     if not raw:
         return int(status), None
@@ -277,9 +277,9 @@ printf '%s\n' "$version" "$agent_hash" "$staged_hash" "$pid" "$live"
 
 
 def inspect_guest(name):
-    unit = HUB_UNIT if name == GATEWAY else AGENT_UNIT
+    unit = HUB_UNIT if name == HUB_GUEST else AGENT_UNIT
     agent = f"{AGENT}/current/bin/orbit-agent"
-    staged = f"{RUNTIME}/current/bin/orbit-hub" if name == GATEWAY else agent
+    staged = f"{RUNTIME}/current/bin/orbit-hub" if name == HUB_GUEST else agent
     result = guest(name, "sh", "-c", INSPECT, "inspect", unit, staged, agent, f"{AGENT}/current", check=False)
     fields = result.stdout.splitlines() if result.returncode == 0 else []
     version, agent_hash, staged_hash, raw, live = fields if len(fields) == 5 else [""] * 5
@@ -300,7 +300,7 @@ def inspect_guest(name):
 
 
 def inspect_fleet(nodes):
-    names = [GATEWAY, *nodes]
+    names = [HUB_GUEST, *nodes]
     with ThreadPoolExecutor(max_workers=3) as pool:
         return dict(zip(names, pool.map(inspect_guest, names)))
 
@@ -308,16 +308,16 @@ def inspect_fleet(nodes):
 def attest(nodes=None, *, observations=None):
     """Running-binary attestation of the Hub and each participating Orbit Agent. Returns (exit code, evidence)."""
     observations = observations or inspect_fleet(nodes or NODES)
-    hub_expected = observations[GATEWAY]["staged"]
-    agent_expected = observations[GATEWAY]["agent"][1]
-    targets = [(GATEWAY, "hub", HUB_UNIT, hub_expected, f"{RUNTIME}/current/bin/orbit-hub")]
+    hub_expected = observations[HUB_GUEST]["staged"]
+    agent_expected = observations[HUB_GUEST]["agent"][1]
+    targets = [(HUB_GUEST, "hub", HUB_UNIT, hub_expected, f"{RUNTIME}/current/bin/orbit-hub")]
     targets += [(name, "technician", AGENT_UNIT, agent_expected, f"{AGENT}/current/bin/orbit-agent")
                 for name in (nodes or list(NODES))]
     processes = []
     for name, role, unit, expected, staged in targets:
         running = observations[name]
         if expected is None:
-            status, problem = "unobservable", f"no staged {staged} in {GATEWAY} to compare with"
+            status, problem = "unobservable", f"no staged {staged} in {HUB_GUEST} to compare with"
         elif running["digest"] is None:
             status, problem = "unobservable", running["problem"]
         elif running["digest"] != expected:
@@ -374,10 +374,10 @@ def finish_publish(publications, observations, healthy, *, defer=False):
     return 0
 
 
-def agent_current(name, gateway, running):
+def agent_current(name, hub_agent, running):
     """Puts the Hub's agent on the node: a new version next to the old one, `current` flipped, the unit restarted
     when already installed (a fresh unjoined guest gets the unit during node:add)."""
-    version, digest = gateway
+    version, digest = hub_agent
     if not version or not digest:
         sys.exit(f"the inner gateway has no {AGENT}/current/bin/orbit-agent (orbit-runtime-refresh makes it)")
     _, have_digest = running["agent"]
@@ -390,7 +390,7 @@ def agent_current(name, gateway, running):
         return True
     if not re.fullmatch("[0-9a-f]{12}", version):
         sys.exit("invalid Hub agent build name")
-    binary = subprocess.run(["incus", "file", "pull", f"{GATEWAY}{AGENT}/current/bin/orbit-agent", "-"],
+    binary = subprocess.run(["incus", "file", "pull", f"{HUB_GUEST}{AGENT}/current/bin/orbit-agent", "-"],
                             capture_output=True, check=True).stdout
     if sha256(binary) != digest:
         sys.exit("the agent changed while it was read")
@@ -419,7 +419,7 @@ def agents():
             sys.exit(f"{name}: unknown to the inner Hub; join the fleet first (fanout-fleet.py join)")
         if observations is None:
             observations = inspect_fleet(NODES)
-        switched = agent_current(name, observations[GATEWAY]["agent"], observations[name])
+        switched = agent_current(name, observations[HUB_GUEST]["agent"], observations[name])
         if isinstance(switched, Publication):
             publications[name] = switched
         if not switched and n.get("online"):
@@ -458,7 +458,7 @@ def join(*, defer=False):
         # refuse the subjects an older agent publishes on, so an older agent never comes online.
         if observations is None:
             observations = inspect_fleet(NODES)
-        switched = agent_current(name, observations[GATEWAY]["agent"], observations[name])
+        switched = agent_current(name, observations[HUB_GUEST]["agent"], observations[name])
         if isinstance(switched, Publication):
             publications[name] = switched
         if switched:
@@ -508,7 +508,7 @@ def check(observations=None, healthy=None):
         observations = None
     states_by_node = {name: (healthy or {}).get(name) or wait_online(name, ONLINE_WAIT) for name in NODES}
     observations = observations or inspect_fleet(NODES)
-    gw_version, gw_digest = observations[GATEWAY]["agent"]
+    gw_version, gw_digest = observations[HUB_GUEST]["agent"]
     for name, spec in NODES.items():
         n = states_by_node[name]
         version, digest = observations[name]["agent"]

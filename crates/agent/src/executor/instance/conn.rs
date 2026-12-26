@@ -3400,66 +3400,67 @@ mod tests {
     #[test]
     fn upstream_leftovers_go_only_from_an_idle_container_running_its_own_conn_server() {
         use std::os::unix::fs::PermissionsExt as _;
-        // `base` is the folder the running Conn Server serves; `t3` the state `t3.service` is in after a stop.
-        let case = |stale: bool, turns: Result<TurnActivity, String>, base: &str, t3: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
-            let paths = [at("t3.service"), at("wants"), at(".t3"), at("config-t3")];
-            let kept = at(".conn");
-            std::fs::create_dir(&kept).unwrap();
-            if stale {
-                std::fs::write(&paths[0], "[Service]\n").unwrap();
-                std::os::unix::fs::symlink("/nonexistent/t3.service", &paths[1]).unwrap();
-                std::fs::create_dir_all(format!("{}/userdata", paths[2])).unwrap();
-                // A link goes; what it points to stays.
-                std::os::unix::fs::symlink(&kept, &paths[3]).unwrap();
-            }
-            std::fs::create_dir_all(at("proc/42")).unwrap();
-            let cmdline = format!("conn-server\0serve\0--base-dir\0{base}\0--no-browser\0");
-            std::fs::write(at("proc/42/cmdline"), cmdline).unwrap();
-            std::fs::create_dir(at("bin")).unwrap();
-            let log = at("log");
-            let stub = format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
+        // `base` is the folder the running Conn Server serves; `upstream` the state `t3.service` is in after a stop.
+        let case =
+            |stale: bool, turns: Result<TurnActivity, String>, base: &str, upstream: &str| {
+                let dir = tempfile::tempdir().unwrap();
+                let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+                let paths = [at("t3.service"), at("wants"), at(".t3"), at("config-t3")];
+                let kept = at(".conn");
+                std::fs::create_dir(&kept).unwrap();
+                if stale {
+                    std::fs::write(&paths[0], "[Service]\n").unwrap();
+                    std::os::unix::fs::symlink("/nonexistent/t3.service", &paths[1]).unwrap();
+                    std::fs::create_dir_all(format!("{}/userdata", paths[2])).unwrap();
+                    // A link goes; what it points to stays.
+                    std::os::unix::fs::symlink(&kept, &paths[3]).unwrap();
+                }
+                std::fs::create_dir_all(at("proc/42")).unwrap();
+                let cmdline = format!("conn-server\0serve\0--base-dir\0{base}\0--no-browser\0");
+                std::fs::write(at("proc/42/cmdline"), cmdline).unwrap();
+                std::fs::create_dir(at("bin")).unwrap();
+                let log = at("log");
+                let stub = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
                  *MainPID*) printf 'ActiveState=active\\nMainPID=42\\n' ;;\n\
-                 show*) echo {t3} ;;\n\
+                 show*) echo {upstream} ;;\n\
                  stop*) exit 5 ;;\n\
                  esac\n"
-            );
-            std::fs::write(at("bin/systemctl"), stub).unwrap();
-            let mode = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(at("bin/systemctl"), mode).unwrap();
-            let run = |_: u64, argv: &[&str]| {
-                let out = std::process::Command::new(argv[0])
-                    .args(&argv[1..])
-                    .env("PATH", format!("{}:/usr/bin:/bin", at("bin")))
-                    .output()
-                    .unwrap();
-                if out.status.success() {
-                    Ok(String::from_utf8(out.stdout).unwrap())
-                } else {
-                    Err(String::from_utf8(out.stderr).unwrap())
-                }
+                );
+                std::fs::write(at("bin/systemctl"), stub).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(at("bin/systemctl"), mode).unwrap();
+                let run = |_: u64, argv: &[&str]| {
+                    let out = std::process::Command::new(argv[0])
+                        .args(&argv[1..])
+                        .env("PATH", format!("{}:/usr/bin:/bin", at("bin")))
+                        .output()
+                        .unwrap();
+                    if out.status.success() {
+                        Ok(String::from_utf8(out.stdout).unwrap())
+                    } else {
+                        Err(String::from_utf8(out.stderr).unwrap())
+                    }
+                };
+                let probed = std::cell::Cell::new(false);
+                let result = cleanup_upstream_with(
+                    7,
+                    &at("proc"),
+                    &paths.each_ref().map(String::as_str),
+                    run,
+                    || {
+                        probed.set(true);
+                        turns
+                    },
+                );
+                let left = paths
+                    .iter()
+                    .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                    .count();
+                assert!(std::path::Path::new(&kept).is_dir());
+                let calls = std::fs::read_to_string(&log).unwrap_or_default();
+                (result, left, probed.get(), calls)
             };
-            let probed = std::cell::Cell::new(false);
-            let result = cleanup_upstream_with(
-                7,
-                &at("proc"),
-                &paths.each_ref().map(String::as_str),
-                run,
-                || {
-                    probed.set(true);
-                    turns
-                },
-            );
-            let left = paths
-                .iter()
-                .filter(|p| std::fs::symlink_metadata(p).is_ok())
-                .count();
-            assert!(std::path::Path::new(&kept).is_dir());
-            let calls = std::fs::read_to_string(&log).unwrap_or_default();
-            (result, left, probed.get(), calls)
-        };
         let own = "/home/agent/.conn/instance-7";
         let idle = || Ok(TurnActivity::Idle);
 

@@ -380,7 +380,7 @@ async fn seed_sqlite() {
         quarantined,
         true,
         false,
-        "technician cleanup unverified",
+        "Orbit Agent cleanup unverified",
         now,
     )
     .await
@@ -496,7 +496,7 @@ fn assert_sqlite_parts(data: &Value) {
     assert_eq!(proofs[0]["repository"], "hardimpactdev/orbit");
     assert_eq!(
         proofs[0]["quarantine_reason"],
-        "technician cleanup unverified"
+        "Orbit Agent cleanup unverified"
     );
 
     let sets = data["scalesets"]["macos_sets"].as_array().unwrap();
@@ -801,7 +801,7 @@ fn quarantine_reasons_keep_prose_and_drop_identifiers() {
         "session [REDACTED] gone ([REDACTED])"
     );
     for kept in [
-        "technician cleanup unverified",
+        "Orbit Agent cleanup unverified",
         "Scale Set orbit-ci-sabre-1 on node sabre timed out after 120s",
         "assignment orbit-mac-busy in phase WaitingCompletion lacks persisted order_id",
     ] {

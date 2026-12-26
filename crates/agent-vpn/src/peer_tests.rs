@@ -1391,20 +1391,20 @@ fn withdrawing_lan_route_demotes_promoted_peer_immediately_while_unrelated_route
         source_ip: Some("192.168.7.10".parse().unwrap()),
     };
     f.kernel.set_endpoint_route(peer_ip, Some(route_a));
-    let t3 = t2 + std::time::Duration::from_secs(20);
+    let third = t2 + std::time::Duration::from_secs(20);
     assert_eq!(
-        probe_lan_peers_at(&f.host, t3).unwrap(),
+        probe_lan_peers_at(&f.host, third).unwrap(),
         ProbeOutcome::NeedsSettle
     );
     f.kernel.set_traffic(
         "orbit",
         &peer_key,
-        Some(t3 + std::time::Duration::from_secs(1)),
+        Some(third + std::time::Duration::from_secs(1)),
         5,
         5,
     );
     assert_eq!(
-        settle_lan_peers_at(&f.host, t3 + LAN_PROBE_DEADLINE).unwrap(),
+        settle_lan_peers_at(&f.host, third + LAN_PROBE_DEADLINE).unwrap(),
         SettleOutcome::Changed
     );
     assert_eq!(
@@ -1424,7 +1424,7 @@ fn withdrawing_lan_route_demotes_promoted_peer_immediately_while_unrelated_route
         source_ip: Some("192.168.7.99".parse().unwrap()),
     };
     f.kernel.set_endpoint_route(peer_ip, Some(route_b));
-    let t4 = t3 + std::time::Duration::from_secs(15);
+    let t4 = third + std::time::Duration::from_secs(15);
     assert_eq!(
         probe_lan_peers_at(&f.host, t4).unwrap(),
         ProbeOutcome::NeedsSettle

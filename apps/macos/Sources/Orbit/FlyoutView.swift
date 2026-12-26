@@ -252,7 +252,7 @@ struct FlyoutView: View {
     private var orbitNetworkValue: String {
         if state.connectingNetworkId != nil { return "Connecting…" }
         if let active = state.activeNetwork {
-            return state.isOnline ? active.name : "Can't reach gateway.orbit"
+            return state.isOnline ? active.name : "Can't reach hub.orbit"
         }
         if state.isOnline { return "Connected" }
         return "Not connected"

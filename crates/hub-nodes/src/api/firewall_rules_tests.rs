@@ -308,7 +308,7 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{port}: {res}");
         assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
     }
-    // NATS is the gateway node's port only.
+    // NATS is the Hub node's port only.
     let (status, res) = create(&state, "n1", json!({"action": "deny", "port": "4222"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
 }

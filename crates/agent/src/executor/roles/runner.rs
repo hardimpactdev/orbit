@@ -42,7 +42,7 @@ pub(super) fn describe(step: &Step) -> String {
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
-        Step::FetchConnServer { id, .. } => format!("fetch station {id}"),
+        Step::FetchConnServer { id, .. } => format!("fetch Conn Server {id}"),
         Step::RuntimeConnServer { id, .. } => format!("runtime conn-server {id}"),
         Step::RuntimeRelease {
             language, version, ..

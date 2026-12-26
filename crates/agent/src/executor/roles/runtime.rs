@@ -169,7 +169,7 @@ pub(crate) fn agent_cli_step_changed(s: &Settings, changed_steps: &[&str]) -> bo
 pub(crate) fn conn_server_step_changed(s: &Settings, changed_steps: &[&str]) -> bool {
     let root = root(s);
     changed_steps.iter().any(|step| {
-        step.starts_with("fetch station ")
+        step.starts_with("fetch Conn Server ")
             || step.starts_with("runtime conn-server ")
             || step.starts_with(&format!("link {root}/conn-server/current -> "))
     })

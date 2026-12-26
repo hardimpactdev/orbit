@@ -283,7 +283,7 @@ pub async fn run_proof(
             reasons.push(format!("hub cleanup unverified: {err}"));
         }
         if !tech_clean {
-            reasons.push("technician container cleanup unverified or ambiguous".into());
+            reasons.push("Orbit Agent container cleanup unverified or ambiguous".into());
         }
         let reason = reasons.join("; ");
         if let Err(err) =

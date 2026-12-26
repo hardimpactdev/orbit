@@ -25,7 +25,7 @@
 //!   `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` under root-owned
 //!   `/Library/Developer/CommandLineTools/usr/bin/python3 -I` (framework + 3 nested dylibs +
 //!   redistribution notices only, zero entitlements, library validation intact).
-//! - **Commander / Conn** (`ApprovedBundle::ConnGpui`): `.app` release signing target on a physical
+//! - **Conn** (`ApprovedBundle::ConnGpui`): `.app` release signing target on a physical
 //!   signing Mac gated on a Hub-verified [`SignedCefRuntimeBinding`](orbit_proto::macos_signing::SignedCefRuntimeBinding) matched exactly against
 //!   `Info.plist` (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and
 //!   post-sign,
@@ -7761,7 +7761,7 @@ mod tests {
             ..Faults::default()
         });
 
-        let out = run(&mini_root_host(), &objects, &runner, &params).expect("station signed");
+        let out = run(&mini_root_host(), &objects, &runner, &params).expect("Conn Server signed");
         let out_keys: BTreeSet<&str> = out
             .as_object()
             .expect("receipt object")
@@ -7894,7 +7894,7 @@ mod tests {
         let order: AppSignOrder = serde_json::from_value(params.clone()).expect("order");
         order
             .validate()
-            .expect("commander order with signed_cef_runtime must validate");
+            .expect("Conn order with signed_cef_runtime must validate");
 
         let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
         let runner = FakeRunner::with_faults(Faults {
@@ -8490,7 +8490,7 @@ mod tests {
         panel_service_in_host: bool,
     }
 
-    /// Builds a Commander ZIP in the nested `Contents/Helpers/Conn CEF Host.app` layout.
+    /// Builds a Conn ZIP in the nested `Contents/Helpers/Conn CEF Host.app` layout.
     fn conn_mac_nested_cef_host_zip(fixture: &NestedCefHostFixture) -> Vec<u8> {
         let (name, executable, id) = if fixture.retained {
             ("Commander", "conn-app", "com.nckrtl.conn")
@@ -10942,10 +10942,10 @@ mod tests {
             },
         ]);
         for (label, zip) in [
-            ("station_missing_icon_key", conn_server_missing_key),
-            ("station_wrong_icon_key", conn_server_wrong_key),
-            ("station_missing_icns", conn_server_missing_icns),
-            ("station_empty_icns", conn_server_empty_icns),
+            ("conn_server_missing_icon_key", conn_server_missing_key),
+            ("conn_server_wrong_icon_key", conn_server_wrong_key),
+            ("conn_server_missing_icns", conn_server_missing_icns),
+            ("conn_server_empty_icns", conn_server_empty_icns),
         ] {
             let params = order_json(ApprovedBundle::ConnServer, vec![], &zip);
             let err = run(
@@ -10958,7 +10958,7 @@ mod tests {
             assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
         }
 
-        // 3. Commander accepts `Conn.icns` suffix and rejects missing/wrong key or missing/empty Conn.icns.
+        // 3. Conn accepts `Conn.icns` suffix and rejects missing/wrong key or missing/empty Conn.icns.
         let cef = fake_macho(b"conn-web-standalone-helper");
         let good_gpui_plist = conn_mac_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
         let gpui_suffix_zip = conn_mac_zip_with_helpers(
@@ -10981,7 +10981,7 @@ mod tests {
             &FakeRunner::new(),
             &params,
         )
-        .expect("Commander with CFBundleIconFile=Conn.icns should succeed");
+        .expect("Conn with CFBundleIconFile=Conn.icns should succeed");
 
         let gpui_missing_key = conn_mac_zip_with_helpers(
             &good_gpui_plist.replace("\n  <key>CFBundleIconFile</key><string>Conn</string>", ""),

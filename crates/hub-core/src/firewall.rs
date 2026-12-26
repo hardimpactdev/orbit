@@ -832,7 +832,7 @@ mod tests {
         assert_eq!(hit("15000:16000"), Some("database-server"));
         assert_eq!(hit("1:65535"), Some("ssh"));
         assert_eq!(hit("8443"), None);
-        // NATS is protected only where the gateway or nats role is.
+        // NATS is protected only where the Hub or nats role is.
         assert_eq!(
             guard(
                 &protected(&[], HubPorts::default(), NodePorts::default(), &[]),

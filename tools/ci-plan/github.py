@@ -38,7 +38,7 @@ class LinuxServerWorkflow:
     verify: str
 
 
-STATION = LinuxServerWorkflow(
+FORMER_CONN_SERVER = LinuxServerWorkflow(
     ".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml",
     "Linux Station archive",
     ("Linux Station archive / Linux Station archive",
@@ -57,7 +57,7 @@ CONN_SERVER = LinuxServerWorkflow(
     "Select Linux Conn Server", "Verify Linux Conn Server archive",
 )
 # CONN_SERVER is the live workflow. STATION names the runs of commits before the rename.
-SERVER_WORKFLOWS = {spec.path: spec for spec in (CONN_SERVER, STATION)}
+SERVER_WORKFLOWS = {spec.path: spec for spec in (CONN_SERVER, FORMER_CONN_SERVER)}
 
 # Every input that defines what a run checks and how Required checks judges it: the root
 # workflow, each workflow it calls, the selector and gate (tools/ci-plan), the import record and
@@ -754,7 +754,7 @@ def publish(directory, sha, packages, *, channel=MAIN):
 # Each build is published under two names with the same bytes: `conn-server-<sha>`, which the Hub
 # resolves first, and `orbit-station-<sha>`, which Hubs and nodes from before the rename still need.
 
-STATION_REPOSITORY = "hardimpactdev/orbit"
+CONN_SERVER_REPOSITORY = "hardimpactdev/orbit"
 CONN_SERVER_WORKFLOW = CONN_SERVER.path
 CONN_SERVER_PLATFORM = "linux-x86_64"
 # The name the build stages and verifies, then the older name co-published from the same bytes.
@@ -773,7 +773,7 @@ LOCK_STALE_SECONDS = 60 * 60
 HOLDER = re.compile(r"[1-9][0-9]*-[1-9][0-9]*-(?:publish|prune)")
 
 
-def download_url(name, channel=MAIN, repository=STATION_REPOSITORY):
+def download_url(name, channel=MAIN, repository=CONN_SERVER_REPOSITORY):
     """The public download URL of `name` on the channel's own release, never another channel's."""
     return f"https://github.com/{repository}/releases/download/{quote(channel.tag)}/{quote(name)}"
 
@@ -811,7 +811,7 @@ def conn_server_trusted_run(sha, environ=None):
     if not COMMIT.fullmatch(sha or ""):
         raise ConnServerError(f"not a full lowercase commit: {sha!r}")
     wanted = {
-        "GITHUB_REPOSITORY": STATION_REPOSITORY,
+        "GITHUB_REPOSITORY": CONN_SERVER_REPOSITORY,
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": f"refs/heads/{BRANCH}",
         "GITHUB_SHA": sha,
@@ -820,7 +820,7 @@ def conn_server_trusted_run(sha, environ=None):
         if environ.get(key) != value:
             raise ConnServerError(f"{key} is {environ.get(key)!r}, not {value!r}: only a main push publishes the Conn Server")
     for spec in SERVER_WORKFLOWS.values():
-        if environ.get("GITHUB_WORKFLOW_REF") == f"{STATION_REPOSITORY}/{spec.path}@refs/heads/{BRANCH}":
+        if environ.get("GITHUB_WORKFLOW_REF") == f"{CONN_SERVER_REPOSITORY}/{spec.path}@refs/heads/{BRANCH}":
             return spec
     raise ConnServerError("GITHUB_WORKFLOW_REF is not a trusted Linux Conn Server publisher on main")
 
@@ -853,8 +853,8 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
     def canonical(run):
         return (field(run, "path") == WORKFLOW and field(run, "event") == "push" and field(run, "head_sha") == sha
                 and field(run, "head_branch") == BRANCH
-                and field(run, "repository", "full_name") == STATION_REPOSITORY
-                and field(run, "head_repository", "full_name") == STATION_REPOSITORY
+                and field(run, "repository", "full_name") == CONN_SERVER_REPOSITORY
+                and field(run, "head_repository", "full_name") == CONN_SERVER_REPOSITORY
                 and type(field(run, "id")) is int and type(field(run, "run_number")) is int)
 
     while True:
@@ -1205,13 +1205,13 @@ def main():
     delivery.add_argument("directory", type=Path)
     delivery.add_argument("sha")
     delivery.add_argument("packages", type=json.loads)
-    station = commands.add_parser("conn-server-publish")
-    station.add_argument("directory", type=Path)
-    station.add_argument("sha")
-    station.add_argument("--sha256")
+    conn_server = commands.add_parser("conn-server-publish")
+    conn_server.add_argument("directory", type=Path)
+    conn_server.add_argument("sha")
+    conn_server.add_argument("--sha256")
     retention = commands.add_parser("conn-server-prune")
     retention.add_argument("sha")
-    for writer in (delivery, station, retention):
+    for writer in (delivery, conn_server, retention):
         # Off by default: production keeps builds-main. A rehearsal writes only builds-rehearsal,
         # behind its own builds-rehearsal switch.
         writer.add_argument("--rehearsal", action="store_true")

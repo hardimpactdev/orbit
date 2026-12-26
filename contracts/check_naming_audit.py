@@ -167,6 +167,9 @@ REQUIRED = (
     ("dev.hardimpact.orbit.agent", "crates/agent-tools/src/agent_install/launchd.rs",
      'DEFAULT_UNIT: &str = "dev.hardimpact.orbit.agent"'),
     ("/nodes/{node}/agent", "docs/openapi.json", '"/api/v1/nodes/{node}/agent": {'),
+    # The subject is built from two parts: the default prefix, which a Hub and its agents use unless told otherwise, and
+    # the formatter.
+    ("orbit.agent.", "crates/proto/src/lib.rs", 'DEFAULT_SUBJECT_PREFIX: &str = "orbit";'),
     ("orbit.agent.", "crates/proto/src/lib.rs", 'format!("{prefix}.agent.{node}.orders")'),
     ("ORBIT_AGENT_", "crates/agent/src/main.rs", 'var("ORBIT_AGENT_UNIT"'),
     ("conn-server", "conn/apps/server/crates/conn-server/Cargo.toml", 'name = "conn-server"'),
@@ -186,7 +189,8 @@ REQUIRED = (
 def tracked(root: Path) -> list[str]:
     """Every path Git tracks: files, symbolic links and submodules."""
     listed = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True).stdout
-    return [p for p in listed.decode("utf-8", "surrogateescape").split("\0") if p]
+    # A path with an open merge conflict is listed once per side.
+    return list(dict.fromkeys(p for p in listed.decode("utf-8", "surrogateescape").split("\0") if p))
 
 
 def read_text(path: Path) -> str:

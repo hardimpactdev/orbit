@@ -90,13 +90,13 @@ const sudoRead = (pid) => {
 const samples = [];
 const sample = (label, pid) => {
   const own = rollup(NodeFS.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8"));
-  const t3 = upstreamPids.map((p) => rollup(sudoRead(p)).Pss_Anon).filter((v) => v !== undefined);
-  samples.push({ label, ...own, t3 });
+  const upstream = upstreamPids.map((p) => rollup(sudoRead(p)).Pss_Anon).filter((v) => v !== undefined);
+  samples.push({ label, ...own, upstream });
   const upstreamText =
-    t3.length === 0
+    upstream.length === 0
       ? ""
-      : `; upstream Pss_Anon ${t3.map((v) => v.toFixed(0)).join(", ")} MiB (mean ${(
-          t3.reduce((a, b) => a + b, 0) / t3.length
+      : `; upstream Pss_Anon ${upstream.map((v) => v.toFixed(0)).join(", ")} MiB (mean ${(
+          upstream.reduce((a, b) => a + b, 0) / upstream.length
         ).toFixed(0)})`;
   console.log(
     `${label}: ${KEYS.map((k) => `${k} ${own[k]?.toFixed(1)}`).join(", ")} MiB${upstreamText}`,

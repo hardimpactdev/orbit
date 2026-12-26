@@ -285,18 +285,18 @@ class MoveTests(Fixture):
 
     def test_the_serving_release_moves_and_the_retained_one_stays_for_a_rollback(self):
         self.migrate()
-        hub, gateway = self.at("/opt/PREFIX-hub"), self.at("/opt/PREFIX-gateway")
+        hub, former = self.at("/opt/PREFIX-hub"), self.at("/opt/PREFIX-gateway")
         self.assertEqual(os.readlink(hub / "current"), RELEASE)
         manifest = json.loads((hub / RELEASE / "release.json").read_text())
         binary = (hub / RELEASE / "bin/orbit-hub").read_bytes()
         self.assertEqual(manifest, {"commit": COMMIT, "sha256": hashlib.sha256(binary).hexdigest()})
         # The Hub refuses a commit that both layouts hold, staged or retained.
-        self.assertFalse((gateway / RELEASE).exists())
-        self.assertFalse((gateway / "artifacts" / COMMIT).exists())
+        self.assertFalse((former / RELEASE).exists())
+        self.assertFalse((former / "artifacts" / COMMIT).exists())
         self.assertEqual((hub / RELEASE / "backups/op-0/gateway.db").read_text(), "older backup")
         # The rollback target, its snapshot and the unit that runs it.
-        self.assertTrue((gateway / RETAINED / "bin/orbit-gateway").is_file())
-        self.assertEqual((gateway / RETAINED / "backups/op-1/gateway.db").read_text(), "historical backup")
+        self.assertTrue((former / RETAINED / "bin/orbit-gateway").is_file())
+        self.assertEqual((former / RETAINED / "backups/op-1/gateway.db").read_text(), "historical backup")
         dropin = self.at(f"/etc/systemd/system/{self.former_unit}.d/50-hub-migration.conf").read_text()
         self.assertEqual(dropin, f"[Unit]\nConflicts={self.hub_unit}\n\n[Service]\nReadWritePaths=-/opt/{self.prefix}-hub\n")
 

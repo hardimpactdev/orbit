@@ -85,7 +85,7 @@ async fn observed(task: i64, number: i64) {
     }
 }
 
-/// Every query of a page is the same for no, 1 and 100 rows, ended and running ones. The gateway's `tasks_page_tests` prove
+/// Every query of a page is the same for no, 1 and 100 rows, ended and running ones. The Hub's `tasks_page_tests` prove
 /// it with the real Host's queries.
 #[laravel::test(app = crate::workflow::wake_tests::app)]
 async fn a_page_runs_the_same_queries_for_0_1_and_100_rows(_app: Application) {

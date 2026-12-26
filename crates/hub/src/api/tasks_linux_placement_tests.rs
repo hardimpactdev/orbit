@@ -536,8 +536,8 @@ async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(a
 
     // 2. Feature `instance:create` + `task:start` racing for the single slot on `beast` (`task_slots = 1`).
     // A feature create is never blocked by `task_slots` and never takes the slot, so the task always admits.
-    let t3 = todo_task(&s, project).await;
-    let path3 = format!("{T}/{t3}/start");
+    let third = todo_task(&s, project).await;
+    let path3 = format!("{T}/{third}/start");
     let ((fst, fbody), (tst, tbody)) = tokio::join!(
         call(
             &s,
@@ -550,13 +550,13 @@ async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(a
     assert_eq!(fst, StatusCode::ACCEPTED, "{fbody}");
     assert_eq!(tst, StatusCode::ACCEPTED, "{tbody}");
     finished(&s, fbody["data"]["id"].as_str().unwrap()).await;
-    let copy = wait_task_copy(project, &t3).await;
+    let copy = wait_task_copy(project, &third).await;
     let created = wait_create_for(&s, copy.id).await;
     assert_eq!(created["status"], "succeeded", "{created}");
     assert_eq!(copy.source_instance_id, Some(default_id));
     assert_eq!(copy.node, "beast");
     assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
-    assert_eq!(show(&s, &t3).await["start_waiting"], Value::Null);
+    assert_eq!(show(&s, &third).await["start_waiting"], Value::Null);
 }
 
 /// `task_slots` counts awake task Instances only: a node at its limit of task Instances queues the next start with no

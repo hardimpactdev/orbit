@@ -33,7 +33,7 @@
 //! protocol version, `--test-exit-already-running-once <marker>` exits 75 at once, consuming
 //! the marker file, when it exists, and `--test-hub-url <url>` with `--test-hub-address <ip>`
 //! (repeatable) replace the Orbit Hub `/api/send` screens with a fixed one that never resolves,
-//! and `--test-nodes-url <url>` reads the Nodes relay's list from another gateway (`https`, or
+//! and `--test-nodes-url <url>` reads the Nodes relay's list from another Hub (`https`, or
 //! `http` on loopback). A release build refuses each at run time (`overrides`).
 
 #![forbid(unsafe_code)]

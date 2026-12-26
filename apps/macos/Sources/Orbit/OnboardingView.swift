@@ -181,7 +181,7 @@ struct OnboardingView: View {
             hero(
                 icon: .warning,
                 iconColor: .orbitWarning,
-                title: "Can't reach gateway.orbit",
+                title: "Can't reach hub.orbit",
                 detail: "Import a WireGuard configuration to join your Orbit network. Orbit runs the tunnel itself."
             )
         }
@@ -203,7 +203,7 @@ struct OnboardingView: View {
             hero(
                 icon: .warning,
                 iconColor: .orbitWarning,
-                title: state.checkError ?? "Checking gateway.orbit…",
+                title: state.checkError ?? "Checking hub.orbit…",
                 detail: state.checkError?.contains("/nodes/whoami") == true
                     ? "Update the Hub to enable /api/v1/nodes/whoami, then try again."
                     : "Add this Mac's IP address to a node on the Hub, then try again."
@@ -264,9 +264,9 @@ struct OnboardingView: View {
     private var footerStatus: String {
         switch step {
         case .join:
-            importedFile == nil ? "Waiting for gateway.orbit…" : ""
+            importedFile == nil ? "Waiting for hub.orbit…" : ""
         case .check:
-            state.hubReachable == true ? "Connected to gateway.orbit" : "Checking gateway.orbit…"
+            state.hubReachable == true ? "Connected to hub.orbit" : "Checking hub.orbit…"
         case .enroll, .done:
             ""
         }

@@ -1113,17 +1113,17 @@ class GitHubTests(unittest.TestCase):
 
     def test_a_hub_publish_uploads_both_names_and_keeps_20_pairs_of_each(self):
         sha = "a" * 40
-        gateways = [{"id": i * 2 + extra, "name": f"orbit-gateway-{i:040x}-linux-x86_64{ext}",
+        former_assets = [{"id": i * 2 + extra, "name": f"orbit-gateway-{i:040x}-linux-x86_64{ext}",
                      "created_at": f"2026-11-{i + 1:02}", "state": "uploaded"}
                     for i in range(github.KEEP_BUILDS) for extra, ext in enumerate(("", ".sha256"))]
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            hub, gateway = self.hub_directory(directory, sha)
+            hub, former = self.hub_directory(directory, sha)
             published = [{"id": 900 + i, "name": name, "created_at": "2026-12-01", "state": "uploaded"}
-                         for i, name in enumerate((hub, f"{hub}.sha256", gateway, f"{gateway}.sha256"))]
+                         for i, name in enumerate((hub, f"{hub}.sha256", former, f"{former}.sha256"))]
             with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
                   patch.object(github, "rolling_release", return_value=1),
-                  patch.object(github, "assets", side_effect=[gateways, gateways + published]),
+                  patch.object(github, "assets", side_effect=[former_assets, former_assets + published]),
                   patch.object(github, "upload") as upload,
                   patch.object(github, "gh") as gh):
                 github.publish(directory, sha, ["orbit-hub"])
@@ -1213,7 +1213,7 @@ class GitHubTests(unittest.TestCase):
 
     def test_first_publish_uploads_only_linux_assets_and_preserves_historical_darwin(self):
         sha = "a" * 40
-        gateway = f"orbit-gateway-{sha}-linux-x86_64"
+        former = f"orbit-gateway-{sha}-linux-x86_64"
         linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
         darwin = f"orbit-agent-{sha}-darwin-arm64.zip"
 
@@ -1235,7 +1235,7 @@ class GitHubTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            self.publish_directory(directory, sha, [gateway, linux, darwin])
+            self.publish_directory(directory, sha, [former, linux, darwin])
             darwin_checksum_before = (directory / f"{darwin}.sha256").read_text()
             with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
                   patch.object(github, "rolling_release", return_value=1),
@@ -1244,7 +1244,7 @@ class GitHubTests(unittest.TestCase):
                   patch.object(github, "gh") as gh):
                 github.publish(directory, sha, ["orbit-gateway", "orbit-agent"])
             uploaded = [call.args[1].name for call in upload.call_args_list]
-            self.assertEqual(uploaded, [linux, f"{linux}.sha256", gateway, f"{gateway}.sha256"])
+            self.assertEqual(uploaded, [linux, f"{linux}.sha256", former, f"{former}.sha256"])
             self.assertEqual((directory / f"{darwin}.sha256").read_text(), darwin_checksum_before)
             # Only the excess oldest Linux agent pair (ids for i=0) is pruned; no historical Darwin asset is deleted.
             deleted_paths = [call.args[3] for call in gh.call_args_list]
@@ -1432,7 +1432,7 @@ class ConnServerPublisherTests(unittest.TestCase):
         # Every name the publisher writes for the commit, in upload order.
         self.published = [name for pair in github.conn_server_pairs(CONN_SERVER_SHA) for name in pair]
 
-    def stage(self, data=b"station archive bytes", sha=CONN_SERVER_SHA, extra=(), sidecar=None):
+    def stage(self, data=b"conn-server archive bytes", sha=CONN_SERVER_SHA, extra=(), sidecar=None):
         folder = Path(tempfile.mkdtemp(dir=self.tmp))
         archive, side = github.conn_server_names(sha)
         (folder / archive).write_bytes(data)
@@ -1471,7 +1471,7 @@ class ConnServerPublisherTests(unittest.TestCase):
         self.assertEqual(self.run_publish(release, folder, expected=digest), digest)
         self.assertEqual(release.names(), sorted(self.published))
         for archive, sidecar in github.conn_server_pairs(CONN_SERVER_SHA):
-            self.assertEqual(release.data(archive), b"station archive bytes")
+            self.assertEqual(release.data(archive), b"conn-server archive bytes")
             self.assertEqual(release.data(sidecar), f"{digest}  {archive}\n".encode())
         self.assertEqual(github.CONN_SERVER_LOCK, "conn-server-publish.lock")
         self.assertEqual(release.writes, [("lock", "900-1-publish"), *(("upload", name) for name in self.published),
@@ -1481,7 +1481,7 @@ class ConnServerPublisherTests(unittest.TestCase):
         legacy, legacy_sidecar = github.conn_server_names(CONN_SERVER_SHA, "orbit-station")
         release = FakeRelease()
         folder, digest = self.stage()
-        release.add(legacy, b"station archive bytes")
+        release.add(legacy, b"conn-server archive bytes")
         release.add(legacy_sidecar, f"{digest}  {legacy}\n".encode())
         self.run_publish(release, folder)
         self.assertEqual([w for w in release.writes if w[0] == "upload"],
@@ -1559,13 +1559,13 @@ class ConnServerPublisherTests(unittest.TestCase):
             "gateway asset": dict(extra=(f"orbit-gateway-{CONN_SERVER_SHA}-linux-x86_64",)),
             "darwin platform": dict(extra=(f"orbit-station-{CONN_SERVER_SHA}-darwin-arm64.tar.gz",)),
             "tampered sidecar": dict(sidecar=b"0" * 64 + f"  {self.archive}\n".encode()),
-            "uppercase digest": dict(sidecar=github.hashlib.sha256(b"station archive bytes").hexdigest().upper().encode()
+            "uppercase digest": dict(sidecar=github.hashlib.sha256(b"conn-server archive bytes").hexdigest().upper().encode()
                                      + f"  {self.archive}\n".encode()),
-            "one space": dict(sidecar=github.hashlib.sha256(b"station archive bytes").hexdigest().encode()
+            "one space": dict(sidecar=github.hashlib.sha256(b"conn-server archive bytes").hexdigest().encode()
                               + f" {self.archive}\n".encode()),
-            "no newline": dict(sidecar=github.hashlib.sha256(b"station archive bytes").hexdigest().encode()
+            "no newline": dict(sidecar=github.hashlib.sha256(b"conn-server archive bytes").hexdigest().encode()
                                + f"  {self.archive}".encode()),
-            "packager name": dict(sidecar=github.hashlib.sha256(b"station archive bytes").hexdigest().encode()
+            "packager name": dict(sidecar=github.hashlib.sha256(b"conn-server archive bytes").hexdigest().encode()
                                   + b"  conn-server-0.7.5-linux-x64.tar.gz\n"),
         }
         for label, options in cases.items():
@@ -1919,8 +1919,8 @@ class ConnServerPublisherTests(unittest.TestCase):
                  for i, n in enumerate(github.conn_server_names(unknown))]
         incomplete = history[-1]
         rows = [r for r in rows if r["name"] != github.conn_server_names(incomplete)[1]]  # oldest lacks its sidecar
-        gateway = {"id": 999, "name": f"orbit-gateway-{history[-1]}-linux-x86_64", "state": "uploaded", "created_at": "2026"}
-        rows.append(gateway)
+        former = {"id": 999, "name": f"orbit-gateway-{history[-1]}-linux-x86_64", "state": "uploaded", "created_at": "2026"}
+        rows.append(former)
         complete = [c for c in history if c != incomplete]
         pruned = list(github.conn_server_prunable(rows, history, {history[0]}))
         pruned_commits = [github.CONN_SERVER_ASSET.fullmatch(pair[0]["name"])["commit"] for pair in pruned]
@@ -1929,7 +1929,7 @@ class ConnServerPublisherTests(unittest.TestCase):
             self.assertTrue(pair[0]["name"].endswith(".sha256"))  # sidecar first
         self.assertNotIn(unknown, pruned_commits)
         self.assertNotIn(incomplete, pruned_commits)
-        self.assertNotIn(gateway, [a for pair in pruned for a in pair])
+        self.assertNotIn(former, [a for pair in pruned for a in pair])
         # The commit being published is protected even when history ranks it past the window.
         self.assertNotIn(complete[-1], [github.CONN_SERVER_ASSET.fullmatch(p[0]["name"])["commit"]
                                         for p in github.conn_server_prunable(rows, history, {complete[-1]})])
@@ -2141,11 +2141,11 @@ class ConnServerProtectedChecksTests(unittest.TestCase):
            "GITHUB_SHA": MAIN_SHA, "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/conn-server-linux.yml@refs/heads/main"}
 
     @staticmethod
-    def passing(*, station="success", reproduce="success", compare="success", required="success", verdict="success", graphs="success"):
+    def passing(*, conn_server="success", reproduce="success", compare="success", required="success", verdict="success", graphs="success"):
         rows = [{"name": "Plan and format", "conclusion": "success"},
                 {"name": github.VERDICT, "conclusion": verdict},
                 {"name": github.CHECK, "conclusion": required}]
-        for name, state in zip(github.CONN_SERVER_CHECKS, (station, reproduce, compare, graphs)):
+        for name, state in zip(github.CONN_SERVER_CHECKS, (conn_server, reproduce, compare, graphs)):
             if state is not None:
                 rows.append({"name": name, "conclusion": state})
         return rows
@@ -2189,7 +2189,7 @@ class ConnServerProtectedChecksTests(unittest.TestCase):
         # The live publisher, and the name it had on older commits, each as one whole contract.
         self.assertEqual(github.conn_server_trusted_run(MAIN_SHA, self.ENV), github.CONN_SERVER)
         self.assertEqual(github.conn_server_trusted_run(
-            MAIN_SHA, self.ENV | {"GITHUB_WORKFLOW_REF": ref.replace("conn-server-linux", "station-linux")}), github.STATION)
+            MAIN_SHA, self.ENV | {"GITHUB_WORKFLOW_REF": ref.replace("conn-server-linux", "station-linux")}), github.FORMER_CONN_SERVER)
         self.assertTrue((Path(__file__).resolve().parents[2] / github.CONN_SERVER.path).is_file())
         self.assertTrue((Path(__file__).resolve().parents[2] / github.CONN_SERVER.build).is_file())
 
@@ -2608,20 +2608,20 @@ class RehearsalChannelTests(unittest.TestCase):
         """Both releases exist; builds-main already holds this commit's Hub pair and a full
         retention window, so any cross-channel read, retry or prune would show."""
         fake = TwoReleases()
-        gateway = f"orbit-gateway-{self.SHA}-linux-x86_64"
+        former = f"orbit-gateway-{self.SHA}-linux-x86_64"
         main_bytes = b"production gateway"
-        fake.add(github.TAG, gateway, main_bytes)
-        fake.add(github.TAG, f"{gateway}.sha256",
-                 f"{github.hashlib.sha256(main_bytes).hexdigest()}  {gateway}\n".encode())
+        fake.add(github.TAG, former, main_bytes)
+        fake.add(github.TAG, f"{former}.sha256",
+                 f"{github.hashlib.sha256(main_bytes).hexdigest()}  {former}\n".encode())
         for i in range(github.KEEP_BUILDS + 3):
             name = f"orbit-gateway-{i:040x}-linux-x86_64"
             fake.add(github.TAG, name, b"old", created_at=f"2026-11-{i + 1:02}T00:00:00Z")
             fake.add(github.TAG, f"{name}.sha256", b"old", created_at=f"2026-11-{i + 1:02}T00:00:00Z")
         archive, sidecar = github.conn_server_names(self.SHA)
-        fake.add(github.TAG, archive, b"production station")
+        fake.add(github.TAG, archive, b"production conn-server")
         fake.add(github.TAG, sidecar, b"production sidecar")
         fake.release(github.REHEARSAL_TAG)
-        return fake, gateway
+        return fake, former
 
     def stage_hub(self, data=b"rehearsal gateway"):
         folder = Path(tempfile.mkdtemp(dir=self.tmp))
@@ -2630,7 +2630,7 @@ class RehearsalChannelTests(unittest.TestCase):
         (folder / f"{name}.sha256").write_text(f"{github.hashlib.sha256(data).hexdigest()}  {name}\n")
         return folder
 
-    def stage_conn_server(self, data=b"rehearsal station"):
+    def stage_conn_server(self, data=b"rehearsal conn-server"):
         folder = Path(tempfile.mkdtemp(dir=self.tmp))
         archive, sidecar = github.conn_server_names(self.SHA)
         (folder / archive).write_bytes(data)
@@ -2702,7 +2702,7 @@ class RehearsalChannelTests(unittest.TestCase):
 
     def test_rehearsal_publish_uploads_retries_and_prunes_only_builds_rehearsal(self):
         self.switches(main=True, rehearsal=True)
-        fake, gateway = self.fleet()
+        fake, former = self.fleet()
         before = fake.snapshot(github.TAG)
         # A full rehearsal retention window plus three older pairs, all on builds-rehearsal.
         for i in range(github.KEEP_BUILDS + 3):
@@ -2714,36 +2714,36 @@ class RehearsalChannelTests(unittest.TestCase):
         self.assertEqual(fake.snapshot(github.TAG), before)
         self.assertEqual({tag for tag, _, _ in fake.writes}, {github.REHEARSAL_TAG})
         # Its own bytes, not production's: builds-main's published pair was neither read nor reused.
-        self.assertEqual(fake.writes[:2], [(github.REHEARSAL_TAG, "upload", gateway),
-                                           (github.REHEARSAL_TAG, "upload", f"{gateway}.sha256")])
+        self.assertEqual(fake.writes[:2], [(github.REHEARSAL_TAG, "upload", former),
+                                           (github.REHEARSAL_TAG, "upload", f"{former}.sha256")])
         rehearsal_rows = {row["name"]: row for row in fake.snapshot(github.REHEARSAL_TAG)}
-        self.assertEqual(rehearsal_rows[gateway]["data"], b"rehearsal gateway")
+        self.assertEqual(rehearsal_rows[former]["data"], b"rehearsal gateway")
         self.assertEqual(len([w for w in fake.writes if w[1] == "delete"]), 8)  # 24 complete pairs, keep 20
-        self.assertTrue(all(w[2].startswith("orbit-gateway-") and w[2] != gateway
+        self.assertTrue(all(w[2].startswith("orbit-gateway-") and w[2] != former
                             for w in fake.writes if w[1] == "delete"))
 
         # A retry pairs the checksum with the rehearsal release's own published digest.
-        rehearsal_digest = rehearsal_rows[gateway]["digest"]
+        rehearsal_digest = rehearsal_rows[former]["digest"]
         release = fake.releases[github.REHEARSAL_TAG]
-        release["rows"] = [row for row in release["rows"] if row["name"] != f"{gateway}.sha256"]
+        release["rows"] = [row for row in release["rows"] if row["name"] != f"{former}.sha256"]
         fake.writes.clear()
         folder = self.stage_hub(b"different rebuilt bytes")
         with patch.object(github, "gh", fake.gh):
             github.publish(folder, self.SHA, ["orbit-gateway"], channel=github.REHEARSAL)
-        self.assertEqual(fake.writes, [(github.REHEARSAL_TAG, "upload", f"{gateway}.sha256")])
-        self.assertEqual((folder / f"{gateway}.sha256").read_text(),
-                         f"{rehearsal_digest.removeprefix('sha256:')}  {gateway}\n")
+        self.assertEqual(fake.writes, [(github.REHEARSAL_TAG, "upload", f"{former}.sha256")])
+        self.assertEqual((folder / f"{former}.sha256").read_text(),
+                         f"{rehearsal_digest.removeprefix('sha256:')}  {former}\n")
         self.assertEqual(fake.snapshot(github.TAG), before)
 
     def test_production_publish_ignores_rehearsal_assets(self):
         self.switches(main=True, rehearsal=True)
-        fake, gateway = self.fleet()
+        fake, former = self.fleet()
         # Remove production's checksum: production must finish its pair from builds-main's own digest,
         # never the rehearsal release's identically named asset.
         main = fake.releases[github.TAG]
-        main["rows"] = [row for row in main["rows"] if row["name"] != f"{gateway}.sha256"]
-        fake.add(github.REHEARSAL_TAG, gateway, b"rehearsal gateway")
-        fake.add(github.REHEARSAL_TAG, f"{gateway}.sha256", b"rehearsal sidecar")
+        main["rows"] = [row for row in main["rows"] if row["name"] != f"{former}.sha256"]
+        fake.add(github.REHEARSAL_TAG, former, b"rehearsal gateway")
+        fake.add(github.REHEARSAL_TAG, f"{former}.sha256", b"rehearsal sidecar")
         rehearsal_before = fake.snapshot(github.REHEARSAL_TAG)
         folder = self.stage_hub(b"rebuild")
         with patch.object(github, "gh", fake.gh):
@@ -2751,7 +2751,7 @@ class RehearsalChannelTests(unittest.TestCase):
         self.assertEqual(fake.snapshot(github.REHEARSAL_TAG), rehearsal_before)
         self.assertEqual({tag for tag, _, _ in fake.writes}, {github.TAG})
         production = github.hashlib.sha256(b"production gateway").hexdigest()
-        self.assertEqual((folder / f"{gateway}.sha256").read_text(), f"{production}  {gateway}\n")
+        self.assertEqual((folder / f"{former}.sha256").read_text(), f"{production}  {former}\n")
 
     def test_rehearsal_conn_server_publish_and_prune_stay_on_builds_rehearsal(self):
         self.switches(main=True, rehearsal=True)
@@ -2767,7 +2767,7 @@ class RehearsalChannelTests(unittest.TestCase):
             # builds-main already has this commit's pair with other bytes; a rehearsal ignores it.
             digest = github.conn_server_publish(self.stage_conn_server(), self.SHA, channel=github.REHEARSAL)
             removed = github.conn_server_prune(self.SHA, channel=github.REHEARSAL)
-        self.assertEqual(digest, github.hashlib.sha256(b"rehearsal station").hexdigest())
+        self.assertEqual(digest, github.hashlib.sha256(b"rehearsal conn-server").hexdigest())
         self.assertEqual(fake.snapshot(github.TAG), before)
         self.assertEqual({tag for tag, _, _ in fake.writes}, {github.REHEARSAL_TAG})
         self.assertIn(archive, fake.names(github.REHEARSAL_TAG))

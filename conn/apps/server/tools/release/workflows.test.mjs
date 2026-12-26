@@ -501,7 +501,7 @@ function jobBlocks(text) {
 
 const envValue = (text, key) => new RegExp(`^ {2}${key}: "([^"]+)"`, "m").exec(text)?.[1];
 
-test("station: the shared build reuses the release Linux job's pins and locked steps", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
+test("conn-server: the shared build reuses the release Linux job's pins and locked steps", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
   const build = connServerFile("conn-server-linux-build.yml");
   const release = connServerFile("conn-server-release.yml");
   NodeAssert.equal(envValue(build, "RUST_TOOLCHAIN"), "1.99.1");
@@ -539,7 +539,7 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   NodeAssert.match(tarball, /SOURCE_DATE_EPOCH/);
 });
 
-test("station: hosted runners, pinned actions, no persisted credentials, writes only to publish and prune", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
+test("conn-server: hosted runners, pinned actions, no persisted credentials, writes only to publish and prune", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
   for (const name of ["conn-server-linux.yml", "conn-server-linux-build.yml"]) {
     const text = connServerFile(name);
     NodeAssert.doesNotMatch(text, /self-hosted|orbit-nick|orbit-mini|secrets\./, name);
@@ -552,12 +552,12 @@ test("station: hosted runners, pinned actions, no persisted credentials, writes 
     NodeAssert.ok(checkouts > 0);
     NodeAssert.equal([...text.matchAll(/persist-credentials: false/g)].length, checkouts, name);
   }
-  const station = connServerFile("conn-server-linux.yml");
-  const jobs = jobBlocks(station);
+  const connServer = connServerFile("conn-server-linux.yml");
+  const jobs = jobBlocks(connServer);
   NodeAssert.deepEqual(Object.keys(jobs), ["plan", "checks", "build", "publish", "verify", "prune"]);
   NodeAssert.match(jobs.checks, /github\.py conn-server-checks "\$GITHUB_SHA"/);
   NodeAssert.doesNotMatch(jobs.checks, /contents: write/);
-  NodeAssert.match(station, /^permissions: \{\}$/m);
+  NodeAssert.match(connServer, /^permissions: \{\}$/m);
   for (const [job, block] of Object.entries(jobs)) {
     NodeAssert.equal(/contents: write/.test(block), job === "publish" || job === "prune", job);
   }
@@ -568,17 +568,17 @@ test("station: hosted runners, pinned actions, no persisted credentials, writes 
   NodeAssert.match(jobs.verify, /tools\/release\/conn-server-verify\.sh "\$RUNNER_TEMP\/download" "\$GITHUB_SHA" "\$VERSION" "\$SHA256"/);
   NodeAssert.match(jobs.verify, /for product in conn-server orbit-station; do/);
   NodeAssert.match(jobs.verify, /printf '%s {2}%s\\n' "\$SHA256" "\$archive" \| cmp - "\$archive\.sha256"/);
-  NodeAssert.match(station, /^on:\n {2}push:\n {4}branches: \[main\]\n/m);
-  NodeAssert.doesNotMatch(station, /^concurrency:/m);
+  NodeAssert.match(connServer, /^on:\n {2}push:\n {4}branches: \[main\]\n/m);
+  NodeAssert.doesNotMatch(connServer, /^concurrency:/m);
 });
 
-test("station: the verifier and the commands the workflows run exist", () => {
+test("conn-server: the verifier and the commands the workflows run exist", () => {
   const verify = NodePath.join(here, "conn-server-verify.sh");
   NodeAssert.ok(NodeFS.statSync(verify).mode & 0o100, "conn-server-verify.sh is executable");
   const text = NodeFS.readFileSync(verify, "utf8");
-  for (const piece of ["release.mjs\" check-station", "sha256sum --check --strict", "--version", '"t":"ready"', "@anthropic-ai/claude-agent-sdk", "env -i \"HOME="]) {
+  for (const piece of ["release.mjs\" check-conn-server", "sha256sum --check --strict", "--version", '"t":"ready"', "@anthropic-ai/claude-agent-sdk", "env -i \"HOME="]) {
     NodeAssert.ok(text.includes(piece), piece);
   }
   const cli = NodeFS.readFileSync(NodePath.join(here, "release.mjs"), "utf8");
-  for (const command of ["check-archive", "check-station", "names"]) NodeAssert.match(cli, new RegExp(`case "${command}":`));
+  for (const command of ["check-archive", "check-conn-server", "names"]) NodeAssert.match(cli, new RegExp(`case "${command}":`));
 });

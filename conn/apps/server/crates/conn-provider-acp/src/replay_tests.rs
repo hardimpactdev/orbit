@@ -4924,8 +4924,8 @@ async fn antigravity_steer_reply_before_original_prompt_commits_original_deliver
             .start_turn(harness.turn_input_with_ordinal(3, "turn three", vec![ctx_a]))
             .await
             .expect("start_turn 3");
-        let t3 = harness.next_outbound().await;
-        let upstream_texts: Vec<&str> = t3["params"]["prompt"]
+        let third = harness.next_outbound().await;
+        let upstream_texts: Vec<&str> = third["params"]["prompt"]
             .as_array()
             .unwrap()
             .iter()
@@ -5184,8 +5184,8 @@ async fn antigravity_out_of_order_steers_preserve_newest_context_key_value() {
         .start_turn(harness.turn_input_with_ordinal(3, "request A", vec![ctx_k_a]))
         .await
         .expect("start_turn 3");
-    let t3 = harness.next_outbound().await;
-    let upstream_texts: Vec<&str> = t3["params"]["prompt"]
+    let third = harness.next_outbound().await;
+    let upstream_texts: Vec<&str> = third["params"]["prompt"]
         .as_array()
         .unwrap()
         .iter()

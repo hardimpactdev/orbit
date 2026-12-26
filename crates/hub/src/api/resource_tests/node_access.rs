@@ -564,7 +564,7 @@ async fn a_node_with_an_active_hub_role_has_no_control_plane_authority(app: Appl
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "a pending gateway role is no authority"
+        "a pending Hub role is no authority"
     );
     db::set_role("gw", "gateway", "active", Utc::now())
         .await
@@ -573,7 +573,7 @@ async fn a_node_with_an_active_hub_role_has_no_control_plane_authority(app: Appl
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "an active gateway role is no authority"
+        "an active Hub role is no authority"
     );
     // Grants still name the serving host, never the `gateway` role holder.
     let s = state(&app).await;

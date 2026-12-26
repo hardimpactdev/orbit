@@ -35,7 +35,7 @@ on:
 permissions: {}
 
 env:
-  STATION_REPOSITORY: hardimpactdev/orbit
+  CONN_SERVER_REPOSITORY: hardimpactdev/orbit
 
 jobs:
   plan:
@@ -227,7 +227,7 @@ jobs:
             for name in "$archive" "$archive.sha256"; do
               curl --fail --silent --show-error --location --retry 5 --retry-all-errors --proto '=https' \
                 -o "$folder/$name" \
-                "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/$name"
+                "https://github.com/$CONN_SERVER_REPOSITORY/releases/download/builds-main/$name"
             done
           done
       - name: Verify the downloaded pair
@@ -242,7 +242,7 @@ jobs:
           tools/release/conn-server-verify.sh "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"
           {
             echo "### Linux Conn Server verified for \`$GITHUB_SHA\`"
-            echo "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"
+            echo "https://github.com/$CONN_SERVER_REPOSITORY/releases/download/builds-main/conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"
             echo "conn-server $VERSION, sha256 $SHA256"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify the co-published orbit-station pair

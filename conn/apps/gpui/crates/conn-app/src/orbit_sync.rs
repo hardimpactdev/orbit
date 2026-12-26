@@ -183,7 +183,7 @@ struct HubServer(Arc<dyn conn_desktop::orbit::HubTransport>);
 
 impl std::fmt::Debug for HubServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HubGateway").finish_non_exhaustive()
+        f.debug_struct("HubServer").finish_non_exhaustive()
     }
 }
 

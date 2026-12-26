@@ -513,7 +513,7 @@ mod tests {
         use laravel::http::client;
         use serde_json::json;
 
-        // HEAD has a broken zero-byte station tarball; FAILED has a valid pair but failed check;
+        // HEAD has a broken zero-byte Conn Server tarball; FAILED has a valid pair but failed check;
         // GREEN has a complete valid Linux Conn Server pair spanning pages 1 & 2.
         let head_conn_server = format!("orbit-station-{HEAD}-linux-x86_64.tar.gz");
         let failed_conn_server = format!("orbit-station-{FAILED}-linux-x86_64.tar.gz");

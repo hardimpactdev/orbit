@@ -184,7 +184,7 @@ const vault = () => `ORBIT_BW_PATH=${bw}
 ORBIT_BW_SHA256=${hash("proofs/fixtures/vault.py")}`;
 
 async function configure(w: World, cidr: string) {
-  const gateway = hubDir(w);
+  const hub = hubDir(w);
   const unit = readFileSync("crates/agent/assets/systemd/nats-server.service", "utf8");
   const managed = !!w.release;
   const ip = w.ips.gateway;
@@ -233,11 +233,11 @@ ENV
 set -a
 source /etc/orbit/hub.env
 set +a
-echo '${managed ? "server_name: proof-gateway\n" : ""}listen: 0.0.0.0:4222
+echo '${managed ? "server_name: proof-hub\n" : ""}listen: 0.0.0.0:4222
 jetstream { store_dir: "/var/lib/nats" }
 ${managed ? "http: 127.0.0.1:8222" : ""}
 include "nats-auth.conf"' >/etc/nats/nats.conf
-${gateway}/orbit-hub nats-config >/etc/nats/nats-auth.conf
+${hub}/orbit-hub nats-config >/etc/nats/nats-auth.conf
 ${managed ? `echo 'max_connections: 43210' >>/etc/nats/nats-auth.conf` : ""}
 chown root:nats /etc/nats/{nats.conf,nats-auth.conf,ws.pem}
 chmod 0640 /etc/nats/{nats.conf,nats-auth.conf,ws.pem}
@@ -252,7 +252,7 @@ Wants=nats-server.service
 [Service]
 EnvironmentFile=/etc/orbit/hub.env
 ${managed ? "EnvironmentFile=-/opt/orbit-hub/current/proof.env" : ""}
-ExecStart=${gateway}/orbit-hub
+ExecStart=${hub}/orbit-hub
 Restart=on-failure
 RestartSec=2
 [Install]

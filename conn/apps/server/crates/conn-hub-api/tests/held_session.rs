@@ -796,7 +796,7 @@ fn unknown_operation_states_end_the_read() {
 #[test]
 fn a_hold_with_a_non_object_input_or_result_ends_the_read() {
     let contract = contract();
-    // The array the Hub answers for a `node.action` teardown (`orbit-gateway-core`
+    // The array the Hub answers for a `node.action` teardown (`orbit-hub-core`
     // `operation_show_answers_the_shared_node_action_fixtures`).
     let node_actions: Value = serde_json::from_str(
         &std::fs::read_to_string(format!(

@@ -55,8 +55,8 @@ A case that creates an Instance needs a verified Conn Server release on its node
 Run read-only cases against a standing fixture clone without resetting or mutating it:
 
 ```sh
-python3 swamp/proof/runner/runner.py family gateway --clone <fixture-clone> --read-only
-python3 swamp/proof/runner/runner.py slice --families gateway,operation,node,database,websocket,route,process,instance --clone <fixture-clone> --read-only
+python3 swamp/proof/runner/runner.py family hub --clone <fixture-clone> --read-only
+python3 swamp/proof/runner/runner.py slice --families hub,operation,node,database,websocket,route,process,instance --clone <fixture-clone> --read-only
 ```
 
 A read-only API step uses GET, HEAD, or OPTIONS and expects `request: none`. Run write methods and MCP proofs on a disposable clone. A failed assertion in `act` stops the case before it sends another request.

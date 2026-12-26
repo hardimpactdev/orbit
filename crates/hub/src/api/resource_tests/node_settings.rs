@@ -1266,7 +1266,7 @@ async fn an_admitted_hub_relocate_resumes_after_restart(app: Application) {
         agent.wait_for_held_receipt(),
     )
     .await
-    .expect("the restarted Hub resumes the admitted gateway relocation");
+    .expect("the restarted Hub resumes the admitted Hub relocation");
     for node in ["source", "target"] {
         assert!(state.locks.held(&Key::new(ResourceKind::Node, node)));
     }

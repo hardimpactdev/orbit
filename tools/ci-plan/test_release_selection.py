@@ -30,7 +30,7 @@ import surfaces
 
 ROOT = Path(__file__).resolve().parents[2]
 HUB_AND_AGENTS = {HUB, AGENT_LINUX, AGENT_DARWIN}
-STATIONS = {CONN_SERVER_LINUX, CONN_SERVER_DARWIN}
+CONN_SERVERS = {CONN_SERVER_LINUX, CONN_SERVER_DARWIN}
 _CACHE: dict = {}
 # The real graph and lockfile regression suite: opt-in, so the always-run plan job stays offline and fast.
 real_graph = unittest.skipUnless(os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
@@ -452,10 +452,10 @@ class ScenarioTests(unittest.TestCase):
 
     def test_conn_server_only_change_with_unchanged_recipes_selects_conn_server(self):
         result = select("conn/apps/server/helpers/sdk-host/index.mjs")
-        self.assertSelects(result, STATIONS)
-        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), STATIONS)
-        self.assertSelects(select("conn/apps/server/crates/conn-server/src/main.rs"), STATIONS)
-        self.assertSelects(select(rs.TARBALL), STATIONS)
+        self.assertSelects(result, CONN_SERVERS)
+        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), CONN_SERVERS)
+        self.assertSelects(select("conn/apps/server/crates/conn-server/src/main.rs"), CONN_SERVERS)
+        self.assertSelects(select(rs.TARBALL), CONN_SERVERS)
 
     def test_removed_mac_sources_are_covered_by_the_changed_packager(self):
         removed = f"{rs.SERVER}/macos/Removed/Package.swift"
@@ -529,7 +529,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_shipped_neighbours_of_licence_texts_still_select(self):
         # Playwright's licence text ships inside injected.js, which conn-preview and conn-preview-driver include.
-        self.assertSelects(select("conn/apps/server/crates/conn-preview/src/injected.js"), {*STATIONS, CONN_MACOS})
+        self.assertSelects(select("conn/apps/server/crates/conn-preview/src/injected.js"), {*CONN_SERVERS, CONN_MACOS})
         self.assertSelects(select("conn/apps/gpui/crates/conn-panel-files/assets/themes/ayu/ayu.json"),
                            {CONN_MACOS})
         self.assertSelects(select(f"{ASSETS}/icons/superhero/manifest.json"), {CONN_MACOS})
@@ -568,7 +568,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_a_packaged_file_inside_a_package_folder_is_not_shadowed(self):
         result = select("conn/apps/server/crates/conn-preview/chrome.json")
-        self.assertSelects(result, STATIONS)
+        self.assertSelects(result, CONN_SERVERS)
         self.assertIn("conn/apps/server/crates/conn-preview/chrome.json: copied into the release folder by "
                       "release-tarball.mjs", result["artifacts"][CONN_SERVER_LINUX])
 
@@ -623,7 +623,7 @@ class ScenarioTests(unittest.TestCase):
         # The wire types both products build: the Hub, the agent (through orbit-proto), Conn Server and both
         # Conn.
         result = select("contracts/hub-shared-operations/src/wire.rs")
-        self.assertSelects(result, {*HUB_AND_AGENTS, rs.REMOTE_CONTROL, *STATIONS, CONN_MACOS, CONN_IOS},
+        self.assertSelects(result, {*HUB_AND_AGENTS, rs.REMOTE_CONTROL, *CONN_SERVERS, CONN_MACOS, CONN_IOS},
                            HUB_AND_AGENTS)
         # The Hub's own wire types: the Hub, agent and Remote Control, no Conn Server and no Conn.
         result = select("contracts/hub-operations/src/task.rs")
@@ -657,8 +657,8 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(result["manifest_simulation"]["recipes"], {"core.yaml": ["changed"]})
         # Combined with a Conn Server change, the simulation keeps the genuine build.
         result = select(rs.CORE_YAML, "conn/apps/server/helpers/sdk-host/index.mjs")
-        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), STATIONS)
-        self.assertEqual(set(result["artifacts"]), STATIONS | HUB_AND_AGENTS | {rs.REMOTE_CONTROL})
+        self.assertEqual(set(result["manifest_simulation"]["artifacts"]), CONN_SERVERS)
+        self.assertEqual(set(result["artifacts"]), CONN_SERVERS | HUB_AND_AGENTS | {rs.REMOTE_CONTROL})
 
     def test_past_the_per_path_limit_the_simulation_still_removes_only_the_recipe(self):
         docs = [f"docs/bulk/page-{i:03}.mdx" for i in range(rs.PER_PATH_LIMIT + 1)]
@@ -779,14 +779,14 @@ def no_graph():
 class ConnServerLinuxOfflineTests(unittest.TestCase):
     """The Linux Conn Server decision for paths placed without Cargo: always run, also in the plan job."""
 
-    def station(self, *paths, **options):
+    def conn_server(self, *paths, **options):
         return rs.conn_server_linux(ROOT, list(paths), graph=no_graph, **options)
 
     def test_its_own_workflows_and_verifier_select_it(self):
         # A diff from before the rename still carries the station-linux names.
         for path in (".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml",
                      ".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml"):
-            result = self.station(path)
+            result = self.conn_server(path)
             self.assertTrue(result["selected"], path)
             self.assertTrue(any(reason.startswith(f"{path}:") for reason in result["reasons"]), result)
         self.assertEqual(rs.PACKAGING[f"{rs.SERVER}/tools/release/conn-server-verify.sh"][0], (CONN_SERVER_LINUX,))
@@ -797,23 +797,23 @@ class ConnServerLinuxOfflineTests(unittest.TestCase):
     def test_ci_definitions_the_selector_and_unknown_paths_select_it_conservatively(self):
         for path in ("tools/ci-plan/github.py", "tools/ci-plan/release_selection.py", ".github/workflows/ci.yml",
                      "brand-new/thing.txt"):
-            result = self.station(path)
+            result = self.conn_server(path)
             self.assertTrue(result["selected"], path)
             self.assertTrue(any("conservatively" in r or "every check runs cold" in r for r in result["reasons"]), result)
 
     def test_the_release_workflow_selects_it_unless_its_linux_job_is_unchanged(self):
         path = ".github/workflows/conn-server-release.yml"
-        without_base = self.station(path)
+        without_base = self.conn_server(path)
         self.assertTrue(without_base["selected"])
         self.assertTrue(any("uncertain" in r for r in without_base["reasons"]))
         if subprocess.run(["git", "diff", "--quiet", "HEAD", "--", path], cwd=ROOT).returncode:
             self.skipTest("working tree differs from HEAD in the release workflow")
-        self.assertEqual(self.station(path, base="HEAD"), {"selected": False, "reasons": []})
+        self.assertEqual(self.conn_server(path, base="HEAD"), {"selected": False, "reasons": []})
 
     def test_orbit_only_docs_only_and_orbit_app_changes_do_not_select_it(self):
         for paths in (["docs/concepts/vpn.mdx", "README.md"], ["crates/hub/src/lib.rs"],
                       ["apps/macos/Sources/Orbit/OrbitMacApp.swift"], ["AGENTS.md"]):
-            self.assertEqual(self.station(*paths), {"selected": False, "reasons": []}, paths)
+            self.assertEqual(self.conn_server(*paths), {"selected": False, "reasons": []}, paths)
         # Orbit's own instructions: ordinary prose, not one of the exemptions no checks input may name.
         self.assertFalse(surfaces.is_prose("AGENTS.md"))
 

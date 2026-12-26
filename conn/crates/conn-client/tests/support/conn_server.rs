@@ -1,7 +1,7 @@
 //! A scripted fake Conn Server for reconnect and withdrawal tests on Tokio's paused clock.
 //!
 //! Every TCP connection the client opens is one visit and is counted, whatever happens to it.
-//! The station plays the next scripted [`Visit`]; once the script runs out it refuses with
+//! The Conn Server plays the next scripted [`Visit`]; once the script runs out it refuses with
 //! `503`, so a client that keeps trying is still counted and still gets nothing. It runs on the
 //! test's own runtime: on a current-thread runtime with a paused clock, loopback I/O is ready
 //! before the clock may advance, so the script runs in a fixed order.
@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::http;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-/// What the station does with one connection.
+/// What the Conn Server does with one connection.
 #[derive(Debug, Clone)]
 pub(crate) enum Visit {
     /// Refuses the WebSocket handshake with `status` and a Hub-style error `code`.
@@ -60,7 +60,7 @@ struct Shared {
     answered: AtomicUsize,
 }
 
-/// A running fake station. Dropping it leaves the listener task running until the test ends.
+/// A running fake Conn Server. Dropping it leaves the listener task running until the test ends.
 #[derive(Clone)]
 pub(crate) struct ConnServer {
     pub(crate) url: url::Url,
@@ -112,7 +112,7 @@ impl ConnServer {
         lock(&self.shared.bearers).clone()
     }
 
-    /// Requests the station answered.
+    /// Requests the Conn Server answered.
     pub(crate) fn answered(&self) -> usize {
         self.shared.answered.load(Ordering::SeqCst)
     }

@@ -195,7 +195,7 @@ fn narrow_static_policies_keep_conn_server_operable_and_refuse_conn_mac_executio
     assert!(ReleaseTarget::ConnServer.is_release_signing_enabled());
     conn_server
         .verify_requirements()
-        .expect("station policy valid");
+        .expect("Conn Server policy valid");
     assert_eq!(
         conn_server.designated_requirement(TRUSTED_TEAM_ID),
         format!(
@@ -253,7 +253,7 @@ fn narrow_static_policies_keep_conn_server_operable_and_refuse_conn_mac_executio
     );
     conn_mac
         .verify_requirements()
-        .expect("commander policy with all four layouts valid");
+        .expect("Conn policy with all four layouts valid");
     // Every layout lists its helpers in inside-out signing order (derived `Ord`).
     for layout in conn_mac.helper_layouts {
         let mut sorted = layout.to_vec();
@@ -416,7 +416,7 @@ fn narrow_static_policies_keep_conn_server_operable_and_refuse_conn_mac_executio
     );
     conn_mac
         .verify_requirements()
-        .expect("commander policy retains strict Developer ID requirements");
+        .expect("Conn policy retains strict Developer ID requirements");
 
     let err = ApprovedRelease::new(
         ReleaseTarget::ConnMac,
@@ -532,7 +532,7 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         .expect("insert ci-runner");
     db::access::add_grant("ci-runner", SERVING_NODE, Utc::now())
         .await
-        .expect("grant to gateway");
+        .expect("grant to Hub");
     db::access::add_grant("ci-runner", SIGNING_HOST, Utc::now())
         .await
         .expect("grant to mini");
@@ -587,7 +587,7 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         .expect("set address");
     db::set_role("hub-2", "gateway", "active", Utc::now())
         .await
-        .expect("activate gateway role");
+        .expect("activate Hub role");
     let hub2 = access::caller("10.44.0.8".parse().expect("ip"))
         .await
         .expect("lookup")
@@ -611,7 +611,7 @@ async fn conn_server_signing_sends_release_metadata_cleans_objects_and_rejects_r
     let conn_server_req = sample_request("conn-server-0.7.8");
     let signed = sign_release_bytes(&s, &caller, conn_server_req.clone(), UNSIGNED_ZIP)
         .await
-        .expect("station signing succeeds");
+        .expect("Conn Server signing succeeds");
     assert_eq!(signed.operation.status, Status::Succeeded);
     assert_eq!(signed.operation.node, SIGNING_HOST);
     assert_eq!(signed.operation.kind, action::MACOS_APP_SIGN);
@@ -1768,7 +1768,7 @@ fn darwin_agent_policy_and_binding_validation_keep_conn_mac_refused() {
     assert!(tech.is_release_signing_enabled());
     assert!(BinaryTarget::DarwinAgent.is_release_signing_enabled());
     tech.verify_requirements()
-        .expect("darwin technician policy valid");
+        .expect("Darwin Agent policy valid");
     assert_eq!(
         tech.designated_requirement(TRUSTED_TEAM_ID),
         format!(
@@ -1783,7 +1783,7 @@ fn darwin_agent_policy_and_binding_validation_keep_conn_mac_refused() {
         SAMPLE_COMMIT,
         digest.clone(),
     )
-    .expect("valid technician binding");
+    .expect("valid Orbit Agent binding");
     assert_eq!(ok.source_commit(), SAMPLE_COMMIT);
     assert_eq!(ok.expected_input_sha256(), &digest);
 
@@ -1875,7 +1875,7 @@ async fn darwin_agent_ephemeral_signing_verifies_receipt_rejects_wrong_format_an
     let req = sample_agent_request("agent-ephemeral-1");
     let signed = sign_artifact_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ)
         .await
-        .expect("technician signing succeeds");
+        .expect("Orbit Agent signing succeeds");
     assert_eq!(signed.operation.status, Status::Succeeded);
     assert_eq!(signed.operation.node, SIGNING_HOST);
     assert_eq!(signed.operation.kind, action::MACOS_APP_SIGN);
@@ -2081,7 +2081,7 @@ async fn retained_signing_persists_owner_only_files_replays_conn_server_and_agen
     let first =
         sign_artifact_retained_bytes(&s, &caller, conn_server_req.clone(), UNSIGNED_ZIP, &store)
             .await
-            .expect("retained station signing succeeds");
+            .expect("retained Conn Server signing succeeds");
     assert_eq!(first.outcome, RetainedOutcome::Signed);
     assert_eq!(first.signed.archive, SIGNED_ZIP);
     assert_eq!(first.signed.operation.status, Status::Succeeded);
@@ -2122,7 +2122,7 @@ async fn retained_signing_persists_owner_only_files_replays_conn_server_and_agen
     let replayed =
         sign_artifact_retained_bytes(&s, &caller, conn_server_req.clone(), UNSIGNED_ZIP, &store)
             .await
-            .expect("retained station replay succeeds");
+            .expect("retained Conn Server replay succeeds");
     assert_eq!(replayed.outcome, RetainedOutcome::Replayed);
     assert_eq!(replayed.signed.operation.id, first.signed.operation.id);
     assert_eq!(replayed.signed.receipt, first.signed.receipt);
@@ -2152,7 +2152,7 @@ async fn retained_signing_persists_owner_only_files_replays_conn_server_and_agen
     let tech_first =
         sign_artifact_retained_bytes(&s, &caller, tech_req.clone(), UNSIGNED_TAR_GZ, &store)
             .await
-            .expect("retained technician signing succeeds");
+            .expect("retained Orbit Agent signing succeeds");
     assert_eq!(tech_first.outcome, RetainedOutcome::Signed);
     assert_eq!(tech_first.signed.archive, SIGNED_TAR_GZ);
     assert_eq!(
@@ -2167,7 +2167,7 @@ async fn retained_signing_persists_owner_only_files_replays_conn_server_and_agen
 
     let tech_replay = sign_artifact_retained_bytes(&s, &caller, tech_req, UNSIGNED_TAR_GZ, &store)
         .await
-        .expect("retained technician replay succeeds");
+        .expect("retained Orbit Agent replay succeeds");
     assert_eq!(tech_replay.outcome, RetainedOutcome::Replayed);
     assert_eq!(
         tech_replay.signed.operation.id,
@@ -3950,9 +3950,9 @@ async fn conn_mac_retained_signing_carries_signed_cef_end_to_end_replays_and_con
             .is_none()
     );
     let conn_server_binding: Value = serde_json::from_slice(
-        &std::fs::read(&conn_server_res.retained.binding).expect("read station binding"),
+        &std::fs::read(&conn_server_res.retained.binding).expect("read Conn Server binding"),
     )
-    .expect("parse station binding");
+    .expect("parse Conn Server binding");
     assert!(conn_server_binding.get("signed_cef_runtime").is_none());
     assert!(
         conn_server_binding["receipt"]
@@ -4074,7 +4074,7 @@ async fn lookup_retained_darwin_agent_verifies_archive_vs_binary_digest_signatur
     let req = sample_agent_request("auto:darwin-technician:lookup-valid");
     let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
         .await
-        .expect("retained technician signing succeeds");
+        .expect("retained Orbit Agent signing succeeds");
     assert_eq!(agent.runs().len(), 1);
 
     // Take `mini` offline to prove lookup is strictly local, read-only, and never re-signs.
@@ -4196,7 +4196,7 @@ async fn lookup_retained_darwin_agent_ignores_other_products_commits_and_missing
         &store,
     )
     .await
-    .expect("station retained signing");
+    .expect("Conn Server retained signing");
     sign_artifact_retained_bytes(
         &s,
         &caller,
@@ -4916,11 +4916,11 @@ async fn verify_retained_conn_server_signing_refuses_the_retired_helper_and_a_mi
     let caller = hub_caller(&s).await.expect("hub caller");
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = dir.path().join("station-legacy-store");
-    let req = sample_conn_server_artifact_request("station-legacy-0.7.8");
+    let store = dir.path().join("conn-server-legacy-store");
+    let req = sample_conn_server_artifact_request("conn-server-legacy-0.7.8");
     let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_ZIP, &store)
         .await
-        .expect("retained station signing succeeds");
+        .expect("retained Conn Server signing succeeds");
 
     let helper_free = ApprovedRelease::new(
         ReleaseTarget::ConnServer,

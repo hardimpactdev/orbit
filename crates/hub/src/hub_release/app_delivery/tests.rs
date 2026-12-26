@@ -934,17 +934,17 @@ async fn publish_conn_server_release(
         }),
     )
     .await
-    .expect("record station signing op");
+    .expect("record Conn Server signing op");
     let mut finished_sign = sign_op.clone();
     finished_sign.status = Status::Succeeded;
     finished_sign.finished_at = Some(published_at);
     db::finish_operation(&finished_sign)
         .await
-        .expect("finish station signing op");
+        .expect("finish Conn Server signing op");
 
     let paths = ArtifactKey::macos_conn_server()
         .object_paths(commit, "conn-server-macos-arm64.zip")
-        .expect("station paths");
+        .expect("Conn Server paths");
     let sign_op_id_str = sign_op.id.to_string();
     storage_config::record_publication(&NewPublication {
         artifact_key: &ArtifactKey::macos_conn_server().as_str(),
@@ -957,7 +957,7 @@ async fn publish_conn_server_release(
         published_at,
     })
     .await
-    .expect("record station publication");
+    .expect("record Conn Server publication");
 
     sign_op.id
 }
@@ -972,7 +972,9 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
         assert_eq!(kind, action::MACOS_APP_INSTALL);
         let order: AppInstallOrder =
             serde_json::from_value(params.clone()).expect("valid Conn Server AppInstallOrder");
-        order.validate().expect("station order passes validation");
+        order
+            .validate()
+            .expect("Conn Server order passes validation");
         let prev = if order.source_commit == COMMIT_V2 {
             Some(COMMIT_V1)
         } else {
@@ -1037,7 +1039,7 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
         let row = tools::find_orbit_app(node, "station")
             .await
             .unwrap()
-            .expect("station tool row");
+            .expect("Conn Server tool row");
         assert_eq!(row.status, "installed");
         assert_eq!(row.installed_version.as_deref(), Some(COMMIT_V1));
         assert!(row.previous_version.is_none());
@@ -1049,7 +1051,7 @@ async fn conn_server_delivers_upgrades_tracks_previous_and_resolves_unlinked_pub
         )
         .await
         .unwrap()
-        .expect("station idempotency key");
+        .expect("Conn Server idempotency key");
         assert_eq!(
             idemp.key,
             format!("auto:app-install:station:{node}:{COMMIT_V1}")
@@ -1423,7 +1425,7 @@ fn extract_meta_from_json_rejects_cef_binding_on_conn_server() {
         "release_version": "0.8.1",
     });
     let meta = extract_meta_from_json(&conn_server_spec, &conn_server_ok)
-        .expect("station meta without CEF must parse");
+        .expect("Conn Server meta without CEF must parse");
     assert_eq!(meta.release_version, "0.8.1");
     assert_eq!(meta.bundle_id, "com.nckrtl.conn-server");
     let mut harmonized = conn_server_ok;
@@ -1643,8 +1645,8 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
 
     // At t0 + 15m: nick/commander upgrades while mini/commander and both Conn Server installs remain
     // deferred for 5 more minutes!
-    let t3 = t0 + TimeDelta::minutes(15);
-    let r3 = reconcile_with_options(&app_state, &test_opts(t3)).await;
+    let third = t0 + TimeDelta::minutes(15);
+    let r3 = reconcile_with_options(&app_state, &test_opts(third)).await;
     assert_eq!(
         r3.apps[&ApprovedMacApp::ConnMac].installed,
         vec![DELIVERY_HOST]
@@ -2351,7 +2353,7 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
     let cmd_report = report
         .apps
         .get(&ApprovedMacApp::ConnMac)
-        .expect("commander report");
+        .expect("Conn report");
     let mut cmd_installed = cmd_report.installed.clone();
     cmd_installed.sort();
     assert_eq!(cmd_installed, vec!["other-mac", "workstation-mac"]);
@@ -2887,7 +2889,7 @@ async fn stale_node_state_does_not_reset_installed_at_and_succeeded_repair_key_s
     let tool_v1 = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await
         .unwrap()
-        .expect("commander tool row");
+        .expect("Conn tool row");
     let original_installed_at = tool_v1.installed_at.expect("installed_at recorded");
 
     // 2. Stale pre-install NodeState (observed_at <= installed_at) omitting `commander` MUST NOT

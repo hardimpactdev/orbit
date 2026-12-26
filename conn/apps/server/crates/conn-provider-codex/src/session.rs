@@ -5553,7 +5553,7 @@ done
             };
         let t1 = mk_turn("pt1", 1, "tu1");
         let t2 = mk_turn("pt2", 2, "tu2");
-        let t3 = mk_turn("pt3", 3, "tu3");
+        let third = mk_turn("pt3", 3, "tu3");
 
         // First rollback to tu1 reverts tu2 + tu3 (numTurns=2).
         session
@@ -5564,7 +5564,7 @@ done
                     provider_turn: t1.clone(),
                     app_run_ordinal: 1,
                 },
-                provider_thread_turns: vec![t1.clone(), t2.clone(), t3.clone()],
+                provider_thread_turns: vec![t1.clone(), t2.clone(), third.clone()],
             })
             .await
             .unwrap();
@@ -5579,7 +5579,7 @@ done
                     provider_turn: t1.clone(),
                     app_run_ordinal: 1,
                 },
-                provider_thread_turns: vec![t1.clone(), t2.clone(), t3.clone()],
+                provider_thread_turns: vec![t1.clone(), t2.clone(), third.clone()],
             })
             .await
             .unwrap();

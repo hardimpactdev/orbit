@@ -1325,7 +1325,7 @@ mod tests {
     }
 
     /// A window for a subject outside the node's inbox, or for one too long for a direct get, fails on the reply subject
-    /// before any direct get, the relay's own metadata read included. The Gateway keeps its connection.
+    /// before any direct get, the relay's own metadata read included. The Hub keeps its connection.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_window_for_a_refused_target_dispatches_no_direct_get() {

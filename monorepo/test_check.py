@@ -2003,8 +2003,8 @@ class TaskCheckProfile(unittest.TestCase):
             agent, = check.orbit_tests(["orbit-agent"], [], WORKSPACE)
             self.assertEqual(agent.argv, ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent",
                                           "--lib", "--bins", "--tests"])
-            gateway, = check.orbit_tests(["orbit-hub"], [], WORKSPACE)
-            self.assertEqual(gateway.argv, ["dev/cargo.sh", "test", "--locked", "-p", "orbit-hub",
+            hub, = check.orbit_tests(["orbit-hub"], [], WORKSPACE)
+            self.assertEqual(hub.argv, ["dev/cargo.sh", "test", "--locked", "-p", "orbit-hub",
                                             "--bins", "--tests"])
             _, docs = check.orbit_tests(["orbit-agent", "orbit-proto"], ["orbit-proto"], WORKSPACE)
             self.assertEqual(docs.argv, ["dev/cargo.sh", "test", "--locked", "--doc", "-p", "orbit-proto"])

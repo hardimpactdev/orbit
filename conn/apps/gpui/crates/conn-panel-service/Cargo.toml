@@ -27,7 +27,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "fs"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "=1.18.1", features = ["v4", "serde"] }
-# The Nodes relay checks its broker origin and test gateway with the WHATWG parser.
+# The Nodes relay checks its broker origin and test Hub with the WHATWG parser.
 url.workspace = true
 
 [dev-dependencies]

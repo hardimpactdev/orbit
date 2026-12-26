@@ -7198,7 +7198,7 @@ mod tests {
             &RunControls::default(),
         )
         .await
-        .expect("station v1 install should succeed");
+        .expect("Conn Server v1 install should succeed");
         assert_eq!(answer["app"], "station");
         let receipt_v1: AppInstallReceipt = serde_json::from_value(answer).unwrap();
         assert_eq!(receipt_v1.app, ApprovedMacApp::ConnServer);
@@ -7229,7 +7229,7 @@ mod tests {
                 &RunControls::default(),
             )
             .await
-            .expect("station idempotent re-run"),
+            .expect("Conn Server idempotent re-run"),
         )
         .unwrap();
         assert_eq!(receipt_same.outcome, AppInstallOutcome::Unchanged);
@@ -7270,7 +7270,7 @@ mod tests {
                 &RunControls::default(),
             )
             .await
-            .expect("station v2 upgrade"),
+            .expect("Conn Server v2 upgrade"),
         )
         .unwrap();
         assert_eq!(receipt_v2.outcome, AppInstallOutcome::Installed);

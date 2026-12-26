@@ -104,6 +104,21 @@ class RetiredNames(Tree):
         (self.root / "lost-gateway.md").symlink_to("nowhere.md")
         self.assertEqual(self.refused({"guide.md": "fine"}), ["commander-guide.md: `commander-guide`", "lost-gateway.md: `lost-gateway`"])
 
+    def test_a_file_with_an_open_merge_conflict_is_read_once(self):
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.test"]
+        self.write({"a.rs": "one\n"})
+        subprocess.run([*git, "commit", "-qm", "base"], cwd=self.root, check=True)
+        side = subprocess.run([*git, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "x"], cwd=self.root, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        self.write({"a.rs": "two\n"})
+        subprocess.run([*git, "commit", "-qm", "ours"], cwd=self.root, check=True)
+        ours = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run([*git, "checkout", "-q", side], cwd=self.root, check=True)
+        self.write({"a.rs": "Station\n"})
+        subprocess.run([*git, "commit", "-qm", "theirs"], cwd=self.root, check=True)
+        self.assertNotEqual(subprocess.run([*git, "merge", "-q", ours], cwd=self.root, capture_output=True).returncode, 0)
+        self.assertEqual(audit.tracked(self.root), ["a.rs"])
+
     def test_untracked_files_are_not_read(self):
         self.write({"a.md": "fine"})
         (self.root / "b.md").write_text("Commander")
@@ -206,13 +221,29 @@ class CurrentNames(Tree):
     def test_every_required_identifier_is_noticed_when_it_goes(self):
         for name, path, text in audit.REQUIRED:
             with self.subTest(name):
-                self.assertIn("{prefix}.agent." if name == "orbit.agent." else name.rstrip("/."), text)
+                if name != "orbit.agent.":  # built from two parts, tested below
+                    self.assertIn(name.rstrip("/."), text)
                 source = audit.read_text(audit.ROOT / path)
                 self.write({path: source.replace(text, "")})
                 self.assertEqual(len(audit.Audit(self.root, (), ((name, path, text),), {}).missing()), 1)
                 self.write({path: source})
                 self.assertEqual(audit.Audit(self.root, (), ((name, path, text),), {}).missing(), [])
                 (self.root / path).unlink()
+
+    def test_the_default_subject_needs_its_prefix_and_its_formatter(self):
+        """Either part alone changes `orbit.agent.`, also when the expected subjects in the crate's tests change with it."""
+        parts = tuple(r for r in audit.REQUIRED if r[0] == "orbit.agent.")
+        (path,) = {path for _, path, _ in parts}
+        source = audit.read_text(audit.ROOT / path)
+        self.assertEqual(self.audit({path: source}, required=parts).missing(), [])
+        for old, new in (('DEFAULT_SUBJECT_PREFIX: &str = "orbit"', 'DEFAULT_SUBJECT_PREFIX: &str = "fleet"'),
+                         ("{prefix}.agent.{node}.orders", "{prefix}.node.{node}.orders")):
+            with self.subTest(new):
+                self.assertIn(old, source)
+                changed = source.replace(old, new).replace('"orbit.agent.local.orders"', '"fleet.agent.local.orders"')
+                found = self.audit({path: changed}, required=parts).missing()
+                self.assertEqual(len(found), 1)
+                self.assertIn("the current identifier `orbit.agent.` is gone", found[0])
 
     def test_the_task_link_is_required_where_the_hub_writes_it(self):
         """The Mac app's tests hold the link as well: they stay as they are when the Hub stops writing it."""

@@ -215,7 +215,7 @@ mod live {
     async fn trusts_the_keychain_root_and_reads_me() {
         let hub = match OrbitHub::new() {
             Ok(hub) => hub,
-            Err(error) => panic!("gateway: {error}"),
+            Err(error) => panic!("Hub: {error}"),
         };
         let response = hub.send(&HubRequest::get("/me")).await;
         assert_eq!(response.map(|r| r.status), Ok(200));

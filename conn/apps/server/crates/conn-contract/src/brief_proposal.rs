@@ -4,7 +4,7 @@
 //! tool-output key, [`ORBIT_TASK_BRIEF_PROPOSAL_KEY`], never under `orbitTask`. Nothing here calls Hub or runs a
 //! proposed command.
 //!
-//! The station keeps version-one proposals readable. Save projects their criteria onto one
+//! The Conn Server keeps version-one proposals readable. Save projects their criteria onto one
 //! ordered task checklist. New proposals can supply the checklist directly.
 
 use std::collections::BTreeMap;
