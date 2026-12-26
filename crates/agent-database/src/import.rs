@@ -34,7 +34,7 @@ use super::dump::{Dialect, Escapes, Item, Refusal, Source, Splitter};
 use super::{privilege, session, valid_name_max};
 
 /// The largest dump the Gateway may store for one import, compressed or not.
-pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
+pub const DUMP_MAX: u64 = orbit_bulk::ticket::Kind::DatabaseDump.max_bytes();
 /// The load's hard limit from its start, rollback and recount included.
 const LOAD_LIMIT: Duration = orbit_proto::database_limits::IMPORT_LOAD;
 /// The part of the limit kept for the rollback and the recount.

@@ -10,6 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use orbit_bulk::staging::Capped;
 use orbit_docker::{Failure, Mount, MountKind, Port, Restart, Spec};
 
 use orbit_docker::reconcile::{self as docker, State};
@@ -594,9 +595,9 @@ pub fn stop(server: &Server) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Writes the tar archive of the stopped server's data volume into the new private file `file`. A running container
-/// is refused: only a stopped one holds a consistent volume.
-pub fn archive_volume(server: &Server, file: &Path) -> Result<(), String> {
+/// Writes the tar archive of the stopped server's data volume to `out`. A running container is refused: only a stopped
+/// one holds a consistent volume.
+pub fn archive_volume(server: &Server, out: &mut Capped) -> Result<(), String> {
     use futures::TryStreamExt as _;
     use std::io::Write as _;
 
@@ -615,13 +616,12 @@ pub fn archive_volume(server: &Server, file: &Path) -> Result<(), String> {
                 return Err(Failure::new("database.server_running"));
             }
             let write = |_| Failure::new("database.server_transfer_write_failed");
-            let mut out = private_file(file).map_err(write)?;
             let archive = client.archive(&found.id, server.driver.mount_target());
             futures::pin_mut!(archive);
             while let Some(chunk) = archive.try_next().await? {
                 out.write_all(&chunk).map_err(write)?;
             }
-            out.sync_all().map_err(write)
+            Ok(())
         },
     )
     .map_err(|error| error.to_string())
@@ -715,16 +715,6 @@ pub fn discard(server: &Server) -> Result<bool, String> {
     )
     .map_err(|error| error.to_string())?;
     Ok(removed)
-}
-
-/// Creates `path` for this node's agent alone; an existing file is refused.
-pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
 }
 
 /// The file's bytes in 1 MiB chunks.

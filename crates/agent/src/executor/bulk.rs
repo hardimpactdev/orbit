@@ -74,7 +74,7 @@ fn serve(lane: &Arc<Lane>, settings: &Settings, offer: &Offer) -> Result<String,
             }
         }
     };
-    lane.offer(&ticket, ended)?;
+    lane.offer(&ticket, ended);
     Ok(ticket.artifact_id.clone())
 }
 
@@ -158,7 +158,6 @@ pub fn bind(settings: &Settings) -> Option<std::net::TcpListener> {
 
 /// Goes on with the offers a former run of the agent stored, and drops the expired ones with their firewall rules.
 pub fn resume(lane: &Arc<Lane>, settings: &Settings) {
-    lane.sweep();
     if let Err(error) =
         firewall::remove_lan_peers_with_prefix(settings, firewall::BULK_LAN_PEER_PREFIX)
     {

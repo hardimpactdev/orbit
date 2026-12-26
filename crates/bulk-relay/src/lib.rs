@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use orbit_bulk::identity::Identity;
-use orbit_bulk::net::{self, BoxIo, HANDSHAKE};
+use orbit_bulk::net::{self, BoxIo, HANDSHAKE, Io};
 use orbit_bulk::rendezvous::{Join, MEET, Reply, Side};
 use orbit_bulk::ticket::{Mode, Verified};
 use orbit_bulk::{Error, code};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::time::Instant;
 
 /// The connections it holds, sources that wait for a destination included.
 const CONNECTIONS: usize = 512;
@@ -24,7 +25,7 @@ const CONNECTIONS: usize = 512;
 const TRANSFERS: usize = 32;
 /// The bytes in memory per direction of one transfer.
 const BUFFER: usize = 256 * 1024;
-/// How long an end may neither send nor take a byte.
+/// How long a transfer may go without a byte in either direction. A long download is silent in the other one.
 const IDLE: Duration = Duration::from_secs(120);
 
 /// What the relay needs to run, as `orbit-hub bulk-relay-config` prints it.
@@ -178,7 +179,7 @@ impl Relay {
     /// Hands a destination to its waiting source, which may still be on its way back after a lost connection.
     async fn meet(&self, dest: BoxIo, ticket: &Verified) -> Result<(), (BoxIo, Error)> {
         let mut arrivals = self.arrivals.subscribe();
-        let deadline = tokio::time::Instant::now() + MEET;
+        let deadline = Instant::now() + MEET;
         let mut dest = dest;
         loop {
             arrivals.mark_unchanged();
@@ -229,14 +230,7 @@ impl Relay {
             .max_bytes
             .saturating_add(ticket.max_bytes / 64)
             .saturating_add(1 << 20);
-        let (from_source, to_source) = tokio::io::split(source);
-        let (from_dest, to_dest) = tokio::io::split(dest);
-        let result = tokio::select! {
-            sent = pipe(from_source, to_dest, cap) => sent,
-            // The destination sends its handshake and one offset.
-            sent = pipe(from_dest, to_source, 1 << 20) => sent,
-        };
-        match result {
+        match splice(source, dest, cap).await {
             Ok(bytes) => {
                 tracing::info!(ticket = %ticket.ticket_id, artifact = %ticket.artifact_id, bytes, "relayed a transfer");
             }
@@ -248,20 +242,40 @@ impl Relay {
     }
 }
 
-/// Copies up to `cap` bytes with one fixed buffer. The next read waits until the last bytes were taken: that is the
-/// backpressure.
+/// Copies between both ends, up to `cap` bytes from the source, until one closes or nothing moves for [`IDLE`].
+async fn splice(source: impl Io, dest: impl Io, cap: u64) -> std::io::Result<u64> {
+    let (from_source, to_source) = tokio::io::split(source);
+    let (from_dest, to_dest) = tokio::io::split(dest);
+    let moved = Mutex::new(Instant::now());
+    let stalled = async {
+        loop {
+            let last = *moved.lock().expect("the activity lock is not poisoned");
+            if last.elapsed() >= IDLE {
+                return;
+            }
+            tokio::time::sleep_until(last + IDLE).await;
+        }
+    };
+    tokio::select! {
+        sent = pipe(from_source, to_dest, cap, &moved) => sent,
+        // The destination sends its handshake and one offset.
+        sent = pipe(from_dest, to_source, 1 << 20, &moved) => sent,
+        () = stalled => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "both ends stalled")),
+    }
+}
+
+/// Copies up to `cap` bytes with one fixed buffer and notes in `moved` when bytes did. The next read waits until the last
+/// bytes were taken: that is the backpressure.
 async fn pipe(
     mut from: impl tokio::io::AsyncRead + Unpin,
     mut to: impl tokio::io::AsyncWrite + Unpin,
     cap: u64,
+    moved: &Mutex<Instant>,
 ) -> std::io::Result<u64> {
-    let idle = || std::io::Error::new(std::io::ErrorKind::TimedOut, "an end stalled");
     let mut buffer = vec![0; BUFFER];
     let mut copied = 0;
     loop {
-        let n = tokio::time::timeout(IDLE, from.read(&mut buffer))
-            .await
-            .map_err(|_| idle())??;
+        let n = from.read(&mut buffer).await?;
         if n == 0 {
             let _ = to.shutdown().await;
             return Ok(copied);
@@ -272,12 +286,9 @@ async fn pipe(
                 "the transfer passed its ticket's size",
             ));
         }
-        tokio::time::timeout(IDLE, async {
-            to.write_all(&buffer[..n]).await?;
-            to.flush().await
-        })
-        .await
-        .map_err(|_| idle())??;
+        to.write_all(&buffer[..n]).await?;
+        to.flush().await?;
+        *moved.lock().expect("the activity lock is not poisoned") = Instant::now();
     }
 }
 
@@ -296,4 +307,27 @@ pub fn load(config: &Config) -> anyhow::Result<(Identity, [u8; 32])> {
         .and_then(|key| key.try_into().ok())
         .context("hub_public_key is not a 32-byte base64url key")?;
     Ok((identity, hub_key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The destination of a long download sends nothing after its offset. Only silence in both directions ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_outlives_the_silence_of_its_other_direction() {
+        let ((mut source, near), (far, mut dest)) = (tokio::io::duplex(64), tokio::io::duplex(64));
+        let relayed = tokio::spawn(splice(near, far, 1000));
+        let mut byte = [0; 1];
+        for sent in 0..5 {
+            tokio::time::sleep(IDLE * 2 / 3).await;
+            source.write_all(&[sent]).await.unwrap();
+            dest.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [sent]);
+        }
+        let idle = Instant::now();
+        let error = relayed.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(idle.elapsed().as_secs(), IDLE.as_secs());
+    }
 }

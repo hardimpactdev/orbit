@@ -328,7 +328,7 @@ pub fn server_transfer_export(
     settings: &Settings<'_>,
     params: &Value,
     stage: impl FnOnce(
-        &dyn Fn(&std::path::Path) -> Result<(), String>,
+        &dyn Fn(&mut orbit_bulk::staging::Capped) -> Result<(), String>,
     ) -> Result<orbit_bulk::staging::Stored, String>,
 ) -> Result<Value, String> {
     transfer::export(&transfer::Docker, settings, params, stage)

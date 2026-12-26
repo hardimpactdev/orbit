@@ -16,7 +16,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use orbit_bulk::staging::Stored;
+use orbit_bulk::staging::{Capped, Stored};
+use orbit_bulk::ticket::Kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -27,8 +28,8 @@ use super::{Settings, str_param, valid_slug};
 pub(crate) trait Host {
     /// Stops the server's own container.
     fn stop(&self, server: &Server) -> Result<(), String>;
-    /// Writes the archive of the stopped server's data volume into the new file `file`.
-    fn archive(&self, server: &Server, file: &Path) -> Result<(), String>;
+    /// Writes the archive of the stopped server's data volume to `out`.
+    fn archive(&self, server: &Server, out: &mut Capped) -> Result<(), String>;
     /// Whether any container of the server or its data volume exists.
     fn present(&self, server: &Server) -> Result<bool, String>;
     /// Makes the data volume from the archive `file`.
@@ -44,8 +45,8 @@ impl Host for Docker {
     fn stop(&self, server: &Server) -> Result<(), String> {
         database::stop(server)
     }
-    fn archive(&self, server: &Server, file: &Path) -> Result<(), String> {
-        database::archive_volume(server, file)
+    fn archive(&self, server: &Server, out: &mut Capped) -> Result<(), String> {
+        database::archive_volume(server, out)
     }
     fn present(&self, server: &Server) -> Result<bool, String> {
         database::present(server)
@@ -132,14 +133,14 @@ fn publish(path: &Path, body: &[u8]) -> Result<(), String> {
 // ---- database_server.transfer_export ----
 
 /// Params `{driver, slug, transfer}`. Takes the server off the active servers file, so a reboot does not start it again,
-/// stops its container and archives the stopped volume. `stage` has the archive written to a file it names and keeps it,
-/// immutable, for the destination. The container and its volume stay for a restore or the retire. Answers
+/// stops its container and archives the stopped volume. `stage` has the archive written to the file it makes and keeps
+/// it, immutable, for the destination. The container and its volume stay for a restore or the retire. Answers
 /// `{transfer, sha256, bytes}`.
 pub(crate) fn export(
     host: &impl Host,
     settings: &Settings<'_>,
     params: &Value,
-    stage: impl FnOnce(&dyn Fn(&Path) -> Result<(), String>) -> Result<Stored, String>,
+    stage: impl FnOnce(&dyn Fn(&mut Capped) -> Result<(), String>) -> Result<Stored, String>,
 ) -> Result<Value, String> {
     let server = named_server(settings, params)?;
     let transfer = transfer_param(params)?;
@@ -147,7 +148,7 @@ pub(crate) fn export(
         active.remove(&server.slug);
     })?;
     host.stop(&server)?;
-    let staged = stage(&|file| host.archive(&server, file))?;
+    let staged = stage(&|out| host.archive(&server, out))?;
     Ok(json!({"transfer": transfer, "sha256": staged.sha256, "bytes": staged.bytes}))
 }
 
@@ -166,7 +167,7 @@ fn expected(params: &Value) -> Result<Expected<'_>, String> {
     if !valid_sha256(sha256) {
         return Err("params.sha256 is 64 lowercase hexadecimal characters".into());
     }
-    let limit = orbit_proto::database_limits::SERVER_TRANSFER_BYTES;
+    let limit = Kind::DatabaseServerArchive.max_bytes();
     let bytes = params["bytes"]
         .as_u64()
         .filter(|b| (1..=limit).contains(b))
@@ -338,6 +339,8 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
 
+    use orbit_bulk::staging::Shelf;
+
     use super::*;
 
     /// A Docker stand-in that logs each call and holds whether the server is present.
@@ -363,9 +366,10 @@ mod tests {
             self.log(&format!("stop {}", server.container));
             Ok(())
         }
-        fn archive(&self, server: &Server, file: &Path) -> Result<(), String> {
+        fn archive(&self, server: &Server, out: &mut Capped) -> Result<(), String> {
+            use std::io::Write as _;
             self.log(&format!("archive {}", server.volume));
-            fs::write(file, &self.archive).map_err(|e| e.to_string())
+            out.write_all(&self.archive).map_err(|e| e.to_string())
         }
         fn present(&self, _: &Server) -> Result<bool, String> {
             Ok(*self.present.borrow())
@@ -467,10 +471,13 @@ mod tests {
                         node.active().is_empty(),
                         "the server left the active file first"
                     );
-                    let (file, stored) = node.staged(b"volume bytes");
-                    write(&file).unwrap();
-                    *sent.borrow_mut() = Some(fs::read(file).unwrap());
-                    Ok(stored)
+                    let dir = tempfile::tempdir().unwrap();
+                    let draft = Shelf::new(dir.path().to_owned()).draft(TRANSFER).unwrap();
+                    draft
+                        .fill(12, |out| write(out).map_err(orbit_bulk::Error::Local))
+                        .unwrap();
+                    *sent.borrow_mut() = Some(fs::read(draft.path()).unwrap());
+                    Ok(draft.commit(12).unwrap())
                 },
             )
             .unwrap();

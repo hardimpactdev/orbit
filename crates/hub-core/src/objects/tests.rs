@@ -97,18 +97,115 @@ fn a_write_once_name_takes_one_upload_and_never_another() {
         );
     }
     assert_eq!(read(&store, name), b"signed");
-    // Taken by the Hub, the name stays used: neither a ticket nor a new expectation opens it again.
-    store.remove(Place::Out(NODE), name).unwrap();
-    assert!(store.receive(NODE, &first, &stored(b"signed")).is_err());
+    // The job that takes the artifact deletes it, and so does its cleanup. The name stays used either way.
+    for _ in 0..3 {
+        store.remove(Place::Out(NODE), name).unwrap();
+        assert_used(&store, name);
+    }
+}
+
+/// Neither a ticket, a new one, nor a new expectation opens `name`, and nothing of its upload is left.
+fn assert_used(store: &Store, name: &str) {
     let expectation = Expectation {
         kind: Kind::MacosSigning,
         limit: 100,
         write_once: true,
     };
+    for id in ["t1", "t2"] {
+        let upload = store.receive(NODE, &ticket(id, name, true), &stored(b"signed"));
+        assert_eq!(refusal(upload), code::WRITE_ONCE);
+    }
+    assert_eq!(refusal(store.expected(NODE, name)), code::WRITE_ONCE);
     assert_eq!(
         refusal(store.expect(NODE, name, &expectation)),
         code::WRITE_ONCE
     );
+    let dir = store.shelf(Place::Out(NODE)).dir(name).unwrap();
+    let left: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [DELETED]);
+}
+
+#[test]
+fn a_cleanup_during_an_upload_ends_it_and_keeps_the_name_used() {
+    let (_dir, store) = store();
+    let name = "sign-out-0000001";
+    expect(&store, name, true);
+    let first = ticket("t1", name, true);
+    let mut upload = store.receive(NODE, &first, &stored(b"signed")).unwrap();
+    upload.accept(Block::new(b"signed".to_vec())).unwrap();
+    // The job and its cleanup both delete while the connection still writes.
+    store.remove(Place::Out(NODE), name).unwrap();
+    store.remove(Place::Out(NODE), name).unwrap();
+    assert_eq!(
+        refusal(store.receive(NODE, &ticket("t2", name, true), &stored(b"signed"))),
+        code::BUSY
+    );
+    assert_eq!(refusal(upload.finish()), code::WRITE_ONCE);
+    drop(upload);
+    assert_used(&store, name);
+}
+
+/// Deletions race uploads of the same name: whichever comes first, at most one upload is ever stored, and none after.
+#[test]
+fn racing_deletions_never_reopen_a_write_once_name() {
+    let (_dir, store) = store();
+    for round in 0..50 {
+        let name = &format!("sign-out-{round}");
+        expect(&store, name, true);
+        std::thread::scope(|scope| {
+            for id in ["t1", "t2"] {
+                let store = &store;
+                scope.spawn(move || {
+                    if let Ok(mut upload) =
+                        store.receive(NODE, &ticket(id, name, true), &stored(b"signed"))
+                    {
+                        let _ = upload.accept(Block::new(b"signed".to_vec()));
+                        let _ = upload.finish();
+                    }
+                });
+                scope.spawn(move || store.remove(Place::Out(NODE), name).unwrap());
+            }
+        });
+        assert_used(&store, name);
+    }
+}
+
+/// Nothing else happens on this Hub: no start, no new artifact and no sweep.
+#[tokio::test]
+async fn an_expired_artifact_gets_no_ticket_on_an_idle_hub() {
+    let (_dir, store) = store();
+    let (seed, dump) = ("seed-0001", "dump-0001");
+    let put = async |place, name, kind| {
+        store
+            .put(place, name, kind, &mut &b"data"[..], 9)
+            .await
+            .unwrap();
+    };
+    put(Place::SeedArchives, seed, Kind::SeedArchive).await;
+    put(Place::In("a"), dump, Kind::DatabaseDump).await;
+    store.link_seed("a", seed).unwrap();
+    expect(&store, "bundle-0001", false);
+    let age = |place, name: &str, file: &str| {
+        let path = store.shelf(place).dir(name).unwrap().join(file);
+        let past = std::time::SystemTime::now() - orbit_bulk::staging::MAX_AGE * 2;
+        File::open(path).unwrap().set_modified(past).unwrap();
+    };
+    age(Place::SeedArchives, seed, "manifest.json");
+    age(Place::In("a"), dump, "manifest.json");
+    age(Place::Out(NODE), "bundle-0001", "");
+
+    // The node's link expires with the seed it links.
+    assert_eq!(refusal(store.kept("a", seed)), code::MISSING);
+    assert_eq!(refusal(store.kept("a", dump)), code::MISSING);
+    assert_eq!(refusal(store.link_seed("b", seed)), code::MISSING);
+    assert_eq!(refusal(store.expected(NODE, "bundle-0001")), code::MISSING);
+    store.sweep();
+    for place in [Place::SeedArchives, Place::In("a"), Place::Out(NODE)] {
+        assert!(store.shelf(place).names().unwrap().is_empty(), "{place:?}");
+    }
 }
 
 #[test]

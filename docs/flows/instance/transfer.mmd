@@ -84,6 +84,7 @@ sequenceDiagram
       %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) into its transfer staging folder, immutable until `bulk.release` or the ticket's end
       S-->>GW: Receipt · sha256 · bytes
       Note over GW: Sign a transfer ticket<br/>this export only · source to destination · size and digest · record it
+      %%> An export the source reports as larger than 16 GiB gets no ticket (`instance.transfer_too_large`).
       GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.offer
       %%> What it does:
       %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays
@@ -157,6 +158,7 @@ sequenceDiagram
       %%> - leaves every source container and the shared volume in place; `old`, `prepare-instance-{id}`, `built-*` snapshots, and the bare mirror do not move
       S-->>GW: Receipt · sha256 · bytes
       Note over GW: Sign a transfer ticket<br/>this export only · source to destination · size and digest · record it
+      %%> An export the source reports as larger than 16 GiB gets no ticket (`instance.transfer_too_large`).
       GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.offer
       %%> What it does:
       %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays
@@ -236,6 +238,7 @@ sequenceDiagram
       %%> - exports the release container, `instance-{id}-shared`, the writable `workspace-{id}-<short sha>` volume, and the release state as one object of at most 16 GiB
       S-->>GW: Receipt · sha256 · bytes
       Note over GW: Sign a transfer ticket<br/>this export only · source to destination · size and digest · record it
+      %%> An export the source reports as larger than 16 GiB gets no ticket (`instance.transfer_too_large`).
       GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.offer
       %%> What it does:
       %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays

@@ -458,7 +458,7 @@ async fn before_cutover<'a>(
     let offer = match load_step(STEP_OFFER).await? {
         Some(offer) => offer,
         None => {
-            let offer = json!(crate::bulk::peer_offer(state, artifact).await?);
+            let offer = json!(crate::bulk::peer_offer(state, artifact, "instance.transfer").await?);
             record_step(STEP_OFFER, &offer).await?;
             offer
         }

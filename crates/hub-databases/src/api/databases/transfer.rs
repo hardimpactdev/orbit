@@ -324,7 +324,8 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
     let offer = match load_step(STEP_OFFER).await? {
         Some(offer) => offer,
         None => {
-            let offer = json!(crate::bulk::peer_offer(state, artifact).await?);
+            let offer =
+                json!(crate::bulk::peer_offer(state, artifact, "database.server_transfer").await?);
             record_step(STEP_OFFER, &offer).await?;
             offer
         }

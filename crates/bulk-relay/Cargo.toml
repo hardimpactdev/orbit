@@ -20,6 +20,7 @@ ed25519-dalek = { version = "2", default-features = false }
 orbit-bulk = { path = "../bulk" }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 sha2.workspace = true
 
 [lints]

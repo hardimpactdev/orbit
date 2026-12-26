@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use orbit_agent_database::import::{Download, ImportNode};
 use orbit_agent_database::{LanListener, Settings};
 use orbit_bulk::staging::Stored;
+use orbit_bulk::ticket::Kind;
 use orbit_bulk::{Error, code};
 use orbit_firewall::policy::LanDatabase;
 use orbit_proto::ActionError;
@@ -51,11 +52,9 @@ pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, St
     let lane = super::bulk::lane(ctx)?;
     let transfer = params["transfer"].as_str().unwrap_or_default();
     orbit_agent_database::server_transfer_export(&settings(ctx), params, |archive| {
-        lane.stage(
-            transfer,
-            orbit_proto::database_limits::SERVER_TRANSFER_BYTES,
-            |file| archive(file).map_err(Error::Local),
-        )
+        lane.stage(transfer, Kind::DatabaseServerArchive.max_bytes(), |out| {
+            archive(out).map_err(Error::Local)
+        })
         .map_err(|e| match e {
             Error::Local(message) => message,
             e if e.code() == Some(code::TOO_LARGE) => {

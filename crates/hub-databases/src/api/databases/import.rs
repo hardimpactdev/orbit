@@ -44,7 +44,7 @@ use crate::{
 };
 
 /// The largest dump one import takes, compressed or not: the agent's `DUMP_MAX`.
-pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
+pub const DUMP_MAX: u64 = orbit_bulk::ticket::Kind::DatabaseDump.max_bytes();
 /// How long the upload may take. The route reads its body as a stream, so it lifts the framework's 2 MB body limit
 /// ([`LimitBody::none`]) and its 30-second timeout; [`DUMP_MAX`] bounds the body instead.
 pub(super) fn upload_timeout() -> Timeout {

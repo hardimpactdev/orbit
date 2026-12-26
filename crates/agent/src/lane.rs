@@ -15,14 +15,12 @@ use std::time::{Duration, Instant};
 use orbit_bulk::identity::{Identity, NodeKey, Principal};
 use orbit_bulk::lane::{self, Server};
 use orbit_bulk::session::{Depot, Sink};
-use orbit_bulk::staging::{Shelf, Stored};
+use orbit_bulk::staging::{Capped, Shelf, Stored};
 use orbit_bulk::ticket::{Mode, Verified};
 use orbit_bulk::{Error, code};
 use orbit_proto::bulk::{Direction, Reply, Request};
 use tokio::task::AbortHandle;
 
-/// What nobody released or finished leaves after this long. No ticket lives longer.
-const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// A certificate is used this long, well within the day the Hub gives it.
 const IDENTITY_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 /// How long the Hub may take to answer one request, and how long this node keeps asking while it restarts.
@@ -136,6 +134,8 @@ pub struct Lane {
     identity: tokio::sync::Mutex<Option<(Identity, Instant)>>,
     out: Shelf,
     incoming: Shelf,
+    /// Answers the peers that dial in and the ones met at a relay, so one limit holds for both.
+    server: Arc<Server>,
     /// The tasks of each offered artifact: its waits at relays and its end.
     offers: Mutex<HashMap<String, Vec<AbortHandle>>>,
 }
@@ -150,15 +150,23 @@ impl Lane {
         state: &Path,
     ) -> Arc<Self> {
         let transfers = state.join("transfers");
+        let me = Principal::Node(node.to_owned());
+        let out = Shelf::new(transfers.join("out"));
+        let pinned = hub_key.clone();
         Arc::new(Self {
-            me: Principal::Node(node.to_owned()),
+            server: Server::with_key(
+                me.clone(),
+                move || pinned.get(),
+                Arc::new(Staged(out.clone())),
+            ),
+            me,
             hub: HubLink {
                 client,
                 subject: orbit_proto::subject::object_read(prefix, node),
             },
             hub_key,
             identity: tokio::sync::Mutex::default(),
-            out: Shelf::new(transfers.join("out")),
+            out,
             incoming: Shelf::new(transfers.join("in")),
             offers: Mutex::default(),
         })
@@ -175,8 +183,8 @@ impl Lane {
         &self.out
     }
 
-    /// Stages artifact `name`: `write` makes the file at the path it gets, at most `most` bytes. An order that comes back
-    /// after the artifact was whole answers the same artifact again.
+    /// Stages artifact `name`: `write` fills the file it gets with at most `most` bytes. An order that comes back after the
+    /// artifact was whole answers the same artifact again.
     ///
     /// # Errors
     /// `write`'s error, or the artifact could not be stored. Nothing stays then.
@@ -184,21 +192,26 @@ impl Lane {
         &self,
         name: &str,
         most: u64,
-        write: impl FnOnce(&Path) -> Result<(), Error>,
+        write: impl FnOnce(&mut Capped) -> Result<(), Error>,
     ) -> Result<Stored, Error> {
         self.sweep();
         if let Some(stored) = self.out.get(name)? {
             return Ok(stored);
         }
         let draft = self.out.draft(name)?;
-        write(&draft.path())?;
+        draft.fill(most, write)?;
         draft.commit(most)
     }
 
-    /// Removes what an ended transfer left a day ago. Runs before new files and at the agent's start.
-    pub fn sweep(&self) {
+    /// Removes what an ended transfer left a day ago, now and every hour.
+    pub fn keep_swept(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        orbit_bulk::runtime().spawn(lane::keep_swept(move || this.sweep()));
+    }
+
+    fn sweep(&self) {
         for shelf in [&self.out, &self.incoming] {
-            if let Err(error) = shelf.sweep(MAX_AGE) {
+            if let Err(error) = shelf.sweep() {
                 tracing::warn!(%error, "sweep the bulk artifacts");
             }
         }
@@ -315,7 +328,7 @@ impl Lane {
         let mut sink = self
             .incoming
             .incoming(&ticket.artifact_id, expected.clone())?;
-        // `bulk.fetch` brought all of it: opening it checked every block, and the source may have dropped its copy.
+        // `bulk.fetch` brought all of it: opening it checked every byte, and the source may have dropped its copy.
         if sink.offset() == expected.bytes {
             sink.finish()?;
             return Ok(sink.path());
@@ -406,22 +419,14 @@ impl Lane {
     }
 
     /// Waits at the ticket's relays for its destination, and runs `ended` once the ticket expires.
-    ///
-    /// # Errors
-    /// This node pinned no key.
-    pub fn offer(
-        self: &Arc<Self>,
-        ticket: &Verified,
-        ended: impl FnOnce() + Send + 'static,
-    ) -> Result<(), Error> {
-        let server = self.server()?;
+    pub fn offer(self: &Arc<Self>, ticket: &Verified, ended: impl FnOnce() + Send + 'static) {
         let left = u64::try_from(ticket.expires_at - orbit_bulk::now()).unwrap_or(0);
         let mut tasks: Vec<AbortHandle> = ticket
             .relay_endpoints
             .iter()
             .map(|&relay| {
                 let (server, ticket, lane) =
-                    (Arc::clone(&server), ticket.clone(), Arc::clone(self));
+                    (Arc::clone(&self.server), ticket.clone(), Arc::clone(self));
                 let wait = server.wait_at_relay(relay, ticket, move || {
                     let lane = Arc::clone(&lane);
                     async move { lane.identity().await }
@@ -439,7 +444,6 @@ impl Lane {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(ticket.artifact_id.clone(), tasks);
-        Ok(())
     }
 
     /// Ends the waits of an offered artifact. A transfer that runs goes on.
@@ -454,25 +458,11 @@ impl Lane {
         }
     }
 
-    fn server(&self) -> Result<Arc<Server>, Error> {
-        let key = self
-            .hub_key
-            .get()
-            .ok_or_else(|| Error::refused("bulk.hub_key_missing", "no Hub key is pinned"))?;
-        Ok(Server::new(
-            self.me.clone(),
-            key,
-            Arc::new(Staged(self.out.clone())),
-        ))
-    }
-
     /// Serves this node's staged artifacts on `listener`. A node without a pinned key answers no one until it has one.
     pub async fn listen(self: Arc<Self>, listener: std::net::TcpListener) -> Result<(), String> {
         let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-        let depot: Arc<dyn Depot> = Arc::new(Staged(self.out.clone()));
         let lane = Arc::clone(&self);
-        let key = self.hub_key.clone();
-        Server::with_key(self.me.clone(), move || key.get(), depot)
+        Arc::clone(&self.server)
             .listen(listener, move || {
                 let lane = Arc::clone(&lane);
                 async move { lane.identity().await }
@@ -507,10 +497,14 @@ mod tests {
 
     use super::*;
 
-    /// The import that follows a `bulk.fetch` uses the artifact this node holds: the source released its copy, and no
-    /// Hub, relay or source answers here.
-    #[test]
-    fn a_fetched_artifact_is_received_again_without_any_connection() {
+    /// Node `b`'s lane, whose Hub never answers, and the Hub's signing key.
+    fn lane(
+        dir: &Path,
+    ) -> (
+        tokio::runtime::Runtime,
+        Arc<Lane>,
+        ed25519_dalek::SigningKey,
+    ) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let client = runtime
             .block_on(
@@ -520,15 +514,15 @@ mod tests {
             )
             .unwrap();
         let hub = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
-        let dir = tempfile::tempdir().unwrap();
         let key = HubKey::new(Some(hub.verifying_key().to_bytes()));
-        let lane = Lane::new("b", client, "orbit", key, dir.path());
-        let bytes = vec![7; 3000];
-        let file = dir.path().join("content");
-        std::fs::write(&file, &bytes).unwrap();
-        let stored = Stored::of(&mut File::open(&file).unwrap(), 3000).unwrap();
+        let lane = Lane::new("b", client, "orbit", key, dir);
+        (runtime, lane, hub)
+    }
+
+    /// The ticket that moves `stored` from node `a` to node `b`.
+    fn ticket(stored: &Stored) -> Ticket {
         let now = orbit_bulk::now();
-        let ticket = Ticket {
+        Ticket {
             v: Ticket::version(),
             ticket_id: "t".into(),
             artifact_id: "transfer-1".into(),
@@ -544,7 +538,19 @@ mod tests {
             peer_endpoints: Vec::new(),
             relay_endpoints: Vec::new(),
         }
-        .sign(&hub);
+    }
+
+    /// The import that follows a `bulk.fetch` uses the artifact this node holds: the source released its copy, and no
+    /// Hub, relay or source answers here. A power cut may have torn the checkpoints.
+    #[test]
+    fn a_fetched_artifact_is_received_again_without_any_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, lane, hub) = lane(dir.path());
+        let bytes = vec![7; 3000];
+        let file = dir.path().join("content");
+        std::fs::write(&file, &bytes).unwrap();
+        let stored = Stored::of(&mut File::open(&file).unwrap(), 3000).unwrap();
+        let ticket = ticket(&stored).sign(&hub);
         let mut held = lane
             .incoming
             .incoming("transfer-1", stored.clone())
@@ -552,12 +558,62 @@ mod tests {
         held.accept(Block::new(bytes.clone())).unwrap();
         held.finish().unwrap();
 
-        let path = lane
-            .receive(&ticket, &stored, Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        let checkpoints = held.path().with_file_name("checkpoints");
+        for torn in [None, Some("{\"sha")] {
+            if let Some(torn) = torn {
+                std::fs::write(&checkpoints, torn).unwrap();
+            }
+            let path = lane
+                .receive(&ticket, &stored, Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
         lane.discard("transfer-1");
         assert!(lane.incoming.names().unwrap().is_empty());
+    }
+
+    /// A source that lies about its size reaches no disk, even with a ticket the Hub should not have signed.
+    #[test]
+    fn an_oversized_artifact_makes_no_file_on_either_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, lane, hub) = lane(dir.path());
+        let stored = Stored {
+            sha256: "a".repeat(64),
+            bytes: Kind::InstanceExport.max_bytes() + 1,
+        };
+        let error = lane
+            .receive(&ticket(&stored).sign(&hub), &stored, Duration::from_secs(5))
+            .unwrap_err();
+        assert_eq!(error.code(), Some(code::TICKET_INVALID));
+        assert!(lane.incoming.names().unwrap().is_empty());
+
+        let error = lane
+            .stage("transfer-1", 4, |out| {
+                use std::io::Write as _;
+                out.write_all(b"12345")
+                    .map_err(|e| Error::Local(e.to_string()))
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), Some(code::TOO_LARGE));
+        assert!(lane.out.names().unwrap().is_empty());
+    }
+
+    /// Every offer waits at its relays with the server that also answers the bulk port: they share its transfer slots.
+    #[test]
+    fn relayed_offers_use_the_listener_s_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, lane, hub) = lane(dir.path());
+        let stored = Stored {
+            sha256: "a".repeat(64),
+            bytes: 9,
+        };
+        let mut ticket = ticket(&stored);
+        ticket.relay_endpoints = vec!["127.0.0.1:1".parse().unwrap(); 2];
+        let key = hub.verifying_key().to_bytes();
+        let ticket = Verified::check(&ticket.sign(&hub), &key, orbit_bulk::now()).unwrap();
+        lane.offer(&ticket, || {});
+        assert_eq!(Arc::strong_count(&lane.server), 3);
+        lane.stop_offer("transfer-1");
     }
 
     #[test]

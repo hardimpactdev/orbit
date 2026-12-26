@@ -751,7 +751,7 @@ async fn serve(
         orbit_agent::lane::HubKey::new(hub_key),
         Path::new(&state_dir),
     );
-    lane.sweep();
+    lane.keep_swept();
     let ctx = Arc::new(nats::MacContext {
         hub_key: lane.hub_key().clone(),
         node: node.clone(),

@@ -203,7 +203,6 @@ impl Bus {
     /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them. A receipts consumer
     /// under its former name is kept too: the release that started this Hub may still switch back to one that reads it.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
-        self.retire_object_buckets().await?;
         let work_queue = |name: String, subjects: String| js_stream::Config {
             name,
             subjects: vec![subjects],
@@ -393,35 +392,6 @@ impl Bus {
             Err(e) if missing_consumer(&e) => Ok((0, 0)),
             Err(e) => Err(format!("consumer {name}: {e}")),
         }
-    }
-
-    /// Deletes the object buckets of a Hub from before the bulk lane. Artifacts take the lane now ([`crate::bulk`]):
-    /// nothing reads or writes a bucket, and its stream would stay on the broker's disk for good.
-    async fn retire_object_buckets(&self) -> anyhow::Result<()> {
-        use futures::TryStreamExt as _;
-        let names: Vec<String> = self
-            .js
-            .stream_names()
-            .try_collect()
-            .await
-            .map_err(|e| anyhow::anyhow!("list the streams: {e}"))?;
-        for name in names.iter().filter(|name| self.is_object_bucket(name)) {
-            self.js
-                .delete_stream(name)
-                .await
-                .map_err(|e| anyhow::anyhow!("delete {name}: {e}"))?;
-            tracing::info!(stream = %name, "deleted a retired object bucket");
-        }
-        Ok(())
-    }
-
-    fn is_object_bucket(&self, stream: &str) -> bool {
-        stream
-            .strip_prefix("OBJ_")
-            .and_then(|bucket| bucket.strip_prefix(&*self.prefix))
-            .is_some_and(|rest| {
-                rest == "-seed-archives" || rest.starts_with("-in-") || rest.starts_with("-out-")
-            })
     }
 
     /// Deletes the stored orders of `node`, so that no agent takes them any more.
@@ -1703,24 +1673,28 @@ mod tests {
         .unwrap();
     }
 
-    /// A Hub that starts over the bulk lane's predecessor deletes its fleet's object buckets, and no other stream.
+    /// The start deletes no bucket: one may hold a seed or an archive that a rollback to the release before the bulk lane
+    /// still needs, or belong to another fleet on this broker whose prefix starts with this one's. Each empties itself: its
+    /// objects expire after a day.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_setup_deletes_only_this_fleets_object_buckets() {
-        use futures::TryStreamExt as _;
+    async fn live_nats_setup_keeps_every_object_bucket() {
         let nats = Nats::start().await;
         let js = jetstream::new(nats.connect().await);
-        for bucket in [
+        let buckets = [
             "orbit-in-a",
-            "orbit-out-a",
             "orbit-seed-archives",
-            "orbit-alt-out-a",
+            "orbit-in-lab-out-a",
             "orbit-docs",
-        ] {
+        ];
+        for bucket in buckets {
             js.create_object_store(jetstream::object_store::Config {
                 bucket: bucket.into(),
                 ..Default::default()
             })
+            .await
+            .unwrap()
+            .put("seed", &mut &b"seed"[..])
             .await
             .unwrap();
         }
@@ -1728,10 +1702,14 @@ mod tests {
             .setup()
             .await
             .unwrap();
-        let mut left: Vec<String> = js.stream_names().try_collect().await.unwrap();
-        left.retain(|name| name.starts_with("OBJ_"));
-        left.sort();
-        assert_eq!(left, ["OBJ_orbit-alt-out-a", "OBJ_orbit-docs"]);
+        for bucket in buckets {
+            use tokio::io::AsyncReadExt as _;
+            let store = js.get_object_store(bucket).await.unwrap();
+            let mut bytes = Vec::new();
+            let mut object = store.get("seed").await.unwrap();
+            object.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"seed", "{bucket}");
+        }
     }
 
     /// Another node uses an order's id as its `Nats-Msg-Id` first, and the agent's own receipt is stored twice, as after

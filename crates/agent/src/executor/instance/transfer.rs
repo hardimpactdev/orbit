@@ -34,11 +34,11 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use orbit_agent::lane::Lane;
-use orbit_bulk::staging::Stored;
+use orbit_bulk::staging::{Capped, Stored};
+use orbit_bulk::ticket::Kind;
 use orbit_bulk::{Error, code};
 use orbit_proto::ActionError;
 use serde::Deserialize;
@@ -50,7 +50,7 @@ use super::{
 };
 
 /// The largest export a transfer moves, as Orbit's archive relay allowed.
-const BYTE_LIMIT: u64 = 16 << 30;
+const BYTE_LIMIT: u64 = Kind::InstanceExport.max_bytes();
 /// The longest an export, upload, download or import may take.
 const MOVE_SECONDS: u64 = 3600;
 
@@ -211,15 +211,6 @@ fn discard_container(project: &str, name: &str) -> Result<(), String> {
     .map_err(incus::incus_error)
 }
 
-fn create_archive(path: &Path) -> Result<File, String> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("create {}: {e}", path.display()))
-}
-
 /// Brings the source container to Stopped for its export and drops the address its NIC reserves. A container that is
 /// not stopped wakes through the power path first: a Frozen one is restored and unfrozen under the power lock, its swap
 /// limits closed and its asleep marker removed, so nothing of its sleep goes into the export. Then it stops. The reserved
@@ -251,12 +242,10 @@ fn export_params<'c>(ctx: &'c Context, params: &Value) -> Result<(ExportParams, 
 fn stage_export(
     lane: &Lane,
     transfer: &str,
-    write: impl FnOnce(&Path) -> Result<(), String>,
+    write: impl FnOnce(&mut Capped) -> Result<(), String>,
 ) -> Result<Value, String> {
     let staged = lane
-        .stage(transfer, BYTE_LIMIT, |file| {
-            write(file).map_err(Error::Local)
-        })
+        .stage(transfer, BYTE_LIMIT, |out| write(out).map_err(Error::Local))
         .map_err(|e| match e {
             Error::Local(message) => message,
             e if e.code() == Some(code::TOO_LARGE) => format!("instance.transfer_too_large: {e}"),
@@ -287,9 +276,9 @@ fn development_export(ctx: &Context, params: &Value) -> Result<Value, String> {
         || incus::unpin_address(None, &project, &name),
     )?;
     power_discard(ctx, p.instance_id)?;
-    stage_export(lane, &p.transfer, |file| {
+    stage_export(lane, &p.transfer, |out| {
         orbit_incus::Local::default()
-            .export_instance_zstd(&project, &name, &mut create_archive(file)?, deadline())
+            .export_instance_zstd(&project, &name, out, deadline())
             .map(drop)
             .map_err(incus::incus_error)
     })
@@ -441,9 +430,9 @@ fn span_reader(file: &Path, span: &Span) -> Result<std::io::Take<File>, String> 
 fn production_export(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let (p, lane) = export_params(ctx, params)?;
     let drained = release::transfer_drain(ctx, p.instance_id, &p.transfer, p.split_web)?;
-    let staged = stage_export(lane, &p.transfer, |file| {
+    let staged = stage_export(lane, &p.transfer, |out| {
         let local = orbit_incus::Local::default();
-        let mut bundle = Bundle::new(create_archive(file)?);
+        let mut bundle = Bundle::new(out);
         bundle.part(MANIFEST, |out| {
             out.write_all(&drained.manifest)
                 .map_err(|e| format!("write export: {e}"))
@@ -471,10 +460,7 @@ fn production_export(ctx: &Context, params: &Value) -> Result<Value, ActionError
                 .export_instance_zstd(&drained.project, &drained.container, out, deadline())
                 .map_err(incus::incus_error)
         })?;
-        bundle
-            .finish()?
-            .sync_all()
-            .map_err(|e| format!("write export: {e}"))
+        bundle.finish().map(drop)
     });
     Ok(staged?)
 }

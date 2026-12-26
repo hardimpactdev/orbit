@@ -33,6 +33,22 @@ pub enum Kind {
     IosDelivery,
 }
 
+impl Kind {
+    /// The most bytes one artifact of this kind holds. The Hub signs no ticket for more and no end takes one, so what a
+    /// node says about its own artifact never decides how much another disk stores.
+    #[must_use]
+    pub const fn max_bytes(self) -> u64 {
+        match self {
+            Self::InstanceExport | Self::SeedArchive => 16 << 30,
+            Self::DatabaseServerArchive => 64 << 30,
+            Self::DatabaseDump => 4 << 30,
+            Self::TaskBundle => 16 << 20,
+            Self::MacosSigning => 512 << 20,
+            Self::IosDelivery => 256 << 20,
+        }
+    }
+}
+
 /// Who moves the bytes where. The bytes always go from `source` to `dest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,7 +160,7 @@ impl Verified {
             || !valid_artifact(&ticket.artifact_id)
             || ticket.ticket_id.is_empty()
             || ticket.ticket_id.len() > 64
-            || ticket.max_bytes == 0
+            || !(1..=ticket.kind.max_bytes()).contains(&ticket.max_bytes)
             || ticket.sha256.as_deref().is_some_and(|s| !valid_sha256(s))
         {
             return Err(invalid("the ticket contradicts itself"));
@@ -271,6 +287,7 @@ pub(crate) mod tests {
             |t: &mut Ticket| t.source = Principal::Hub,
             |t: &mut Ticket| t.artifact_id = "../etc".into(),
             |t: &mut Ticket| t.max_bytes = 0,
+            |t: &mut Ticket| t.max_bytes = Kind::InstanceExport.max_bytes() + 1,
             |t: &mut Ticket| t.sha256 = Some("x".into()),
         ] {
             let mut ticket = ticket(1000);

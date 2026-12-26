@@ -205,7 +205,7 @@ Every failure maps to a stable machine-readable code and canonical non-2xx HTTP 
 | Private proof HTTP route timeout | 1,770 seconds (180 s body read + 180 s input staging + 180 s upload setup + 1,170 s operation + 30 s cleanup + 30 s margin) |
 | Private proof Ed25519 approval freshness | At most 300 seconds old and at most 30 seconds ahead of Hub UTC clock |
 | Private proof hard expiry | `2026-12-18T17:00:00Z` |
-| Cleanup delete bound per temporary object | 15 seconds (bucket TTL expires any leftover after 24 hours) |
+| Cleanup delete bound per temporary object | 15 seconds (the Hub's hourly sweep removes any leftover after 24 hours) |
 | `Idempotency-Key` format | 1 to 128 ASCII chars from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-` |
 
 Because `macos.app_sign` is not a public HTTP or MCP endpoint and is not listed in `docs/openapi.json`, it has no public OpenAPI Swamp proof spec; behavior is verified through deterministic Rust unit, GitHub provenance, and Hub release-automation tests. See [Operations](/concepts/operations) for shared JetStream order sealing, journal, and timeout rules, and [Automatic releases and fleet rollouts](/concepts/fleet-releases) for Hub and Agent fleet rollouts.

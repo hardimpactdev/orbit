@@ -584,6 +584,7 @@ async fn serve() -> anyhow::Result<()> {
             .await
             .context("resume the bulk offers")?;
     }
+    lane.keep_swept();
     if let Some(listener) = executor::bulk::bind(&config.roles) {
         let lane = std::sync::Arc::clone(&lane);
         orbit_bulk::runtime().spawn(async move {

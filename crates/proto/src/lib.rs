@@ -452,8 +452,6 @@ pub mod database_limits {
     pub const IMPORT_LOAD: Duration = Duration::from_secs(3600);
     /// The longest a database server transfer's archive, upload, download or restore of one data volume may take.
     pub const SERVER_TRANSFER: Duration = Duration::from_secs(3600);
-    /// The largest data volume archive a database server transfer moves.
-    pub const SERVER_TRANSFER_BYTES: u64 = 64 << 30;
 }
 
 /// How long ingress waits for public HTTPS and DNS cache expiry before it gives up.

@@ -34,9 +34,10 @@ sequenceDiagram
     %%> What it does:
     %%> - drops the slug from the node's active servers file, so a reboot does not start the server again
     %%> - stops the server's container: the cold stop is the write boundary for PostgreSQL, MySQL, and Valkey alike (downtime starts)
-    %%> - archives the stopped data volume `<prefix>-<slug>-data` into its transfer staging folder, immutable until `bulk.release` or the ticket's end; the volume itself stays untouched
+    %%> - archives the stopped data volume `<prefix>-<slug>-data` into its transfer staging folder, at most 64 GiB (`database.server_transfer_too_large`), immutable until `bulk.release` or the ticket's end; the volume itself stays untouched
     S-->>GW: Receipt · sha256 · bytes
     Note over GW: Sign a transfer ticket<br/>this archive only · source to destination · size and digest · record it
+    %%> An archive the source reports as larger than 64 GiB gets no ticket (`database.server_transfer_too_large`).
     GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.0
     %%> What it does:
     %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays

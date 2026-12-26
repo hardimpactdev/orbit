@@ -8,16 +8,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::SigningKey;
 use orbit_bulk::Error;
-use orbit_bulk::identity::{Identity, NodeKey, Principal};
+use orbit_bulk::identity::{Certificate, Identity, NodeKey, Principal};
 use orbit_bulk::lane::Server;
 use orbit_bulk::session::{Block, Depot, Sink};
 use orbit_bulk::staging::{Shelf, Stored};
 use orbit_bulk::ticket::{Kind, Mode, Ticket, Verified};
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
+};
 use tokio::net::{TcpListener, TcpStream};
 
 pub struct Fleet {
     root: String,
+    pub root_der: Certificate,
     issuer: Issuer<'static, KeyPair>,
     pub hub: SigningKey,
 }
@@ -26,13 +30,44 @@ impl Fleet {
     pub fn new() -> Self {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        let root = params.self_signed(&key).unwrap().pem();
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+        let root = params.self_signed(&key).unwrap();
         Self {
-            root,
+            root: root.pem(),
+            root_der: root.into(),
             issuer: Issuer::new(params, key),
             hub: SigningKey::from_bytes(&[3; 32]),
         }
+    }
+
+    /// A chain and PKCS #8 key for `principal` that a node makes with its intermediate CA, whose Cluster has the TLD
+    /// `invalid`.
+    pub fn forge(&self, principal: &Principal) -> (Vec<Certificate>, Vec<u8>) {
+        let node_key = KeyPair::generate().unwrap();
+        let mut node = CertificateParams::default();
+        node.distinguished_name
+            .push(DnType::CommonName, "Orbit Node CA c");
+        node.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        node.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        node.name_constraints = Some(NameConstraints {
+            permitted_subtrees: vec![GeneralSubtree::DnsName("invalid".into())],
+            excluded_subtrees: Vec::new(),
+        });
+        let intermediate = node.signed_by(&node_key, &self.issuer).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let leaf = Self::leaf(principal)
+            .signed_by(&key, &Issuer::new(node, node_key))
+            .unwrap();
+        (vec![leaf.into(), intermediate.into()], key.serialize_der())
+    }
+
+    fn leaf(principal: &Principal) -> CertificateParams {
+        let mut params = CertificateParams::new(vec![principal.dns_name()]).unwrap();
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        params
     }
 
     pub fn hub_key(&self) -> [u8; 32] {
@@ -41,13 +76,11 @@ impl Fleet {
 
     /// The certificate for the public key in `pem`, the way the Hub issues it.
     pub fn certify(&self, principal: &Principal, pem: &str) -> String {
-        let mut params = CertificateParams::new(vec![principal.dns_name()]).unwrap();
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
         let public = rcgen::SubjectPublicKeyInfo::from_pem(pem).unwrap();
-        params.signed_by(&public, &self.issuer).unwrap().pem()
+        Self::leaf(principal)
+            .signed_by(&public, &self.issuer)
+            .unwrap()
+            .pem()
     }
 
     pub fn identity(&self, principal: &Principal) -> Identity {

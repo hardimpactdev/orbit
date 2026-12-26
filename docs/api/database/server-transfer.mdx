@@ -72,4 +72,4 @@ After the switch, each step is tried again with fresh order IDs. When rebinding 
 | `422` | `validation.failed` | `"The request data is invalid."`: the body is invalid, names an unknown node or a node without a private IPv4 `host`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
-A transfer fails with `bulk.no_path` when the source has no private address for the destination and no relay is configured, and with `database.server_transfer_receive_failed` when no path carried the archive for two minutes. On the node, it can fail with `database.server_transfer_destination_exists` or `database.server_transfer_archive_mismatch`.
+A transfer fails with `bulk.no_path` when the source has no private address for the destination and no relay is configured, and with `database.server_transfer_receive_failed` when no path carried the archive for two minutes. On the node, it can fail with `database.server_transfer_destination_exists`, `database.server_transfer_archive_mismatch` or `database.server_transfer_too_large` (more than 64 GiB).

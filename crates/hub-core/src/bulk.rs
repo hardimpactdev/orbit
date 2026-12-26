@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use chrono::{TimeDelta, Utc};
 use orbit_bulk::identity::{Identity, NodeKey, Principal};
 use orbit_bulk::ticket::{Kind, Mode, Ticket};
-use orbit_bulk::{Error, HUB_PORT, lane};
+use orbit_bulk::{Error, HUB_PORT, code, lane};
 use orbit_proto::bulk::{Direction, Offer, Reply, Request};
 use orbit_proto::firewall::BULK_PEER_PORT;
 
@@ -102,8 +102,20 @@ struct Grant<'a> {
     relay_endpoints: Vec<SocketAddr>,
 }
 
-async fn sign(grant: Grant<'_>) -> Result<String, String> {
-    let key = db::hub_key::signing_key().await.map_err(db_err)?;
+async fn sign(grant: Grant<'_>) -> Result<String, Error> {
+    let most = grant.kind.max_bytes();
+    if grant.max_bytes > most {
+        return Err(Error::refused(
+            code::TOO_LARGE,
+            format_args!(
+                "the artifact holds {} bytes, not 1 to {most}",
+                grant.max_bytes
+            ),
+        ));
+    }
+    let key = db::hub_key::signing_key()
+        .await
+        .map_err(|e| Error::Local(db_err(e)))?;
     let now = Utc::now().timestamp();
     let ticket = Ticket {
         v: Ticket::version(),
@@ -170,11 +182,16 @@ async fn addresses(from: &str, to: &str) -> Result<Vec<Ipv4Addr>, String> {
 }
 
 /// Signs the ticket for a staged artifact between two nodes. The offer goes to the source ([`offer`]); its `ticket` also
-/// goes into the destination's order.
+/// goes into the destination's order. `family` names the errors, such as `instance.transfer`.
 ///
 /// # Errors
-/// `bulk.no_path` when neither an address nor a relay joins the two.
-pub async fn peer_offer(state: &AppState, artifact: PeerArtifact<'_>) -> Result<Offer, JobError> {
+/// `<family>_too_large` when the source reports more than an artifact of its kind holds, or `bulk.no_path` when neither an
+/// address nor a relay joins the two.
+pub async fn peer_offer(
+    state: &AppState,
+    artifact: PeerArtifact<'_>,
+    family: &str,
+) -> Result<Offer, JobError> {
     let settings = &state.bulk;
     let port = state
         .firewall_ports
@@ -216,7 +233,11 @@ pub async fn peer_offer(state: &AppState, artifact: PeerArtifact<'_>) -> Result<
         peer_endpoints,
         relay_endpoints: settings.relays.clone(),
     })
-    .await?;
+    .await
+    .map_err(|error| match error.code() {
+        Some(code::TOO_LARGE) => JobError::coded(format!("{family}_too_large"), error),
+        _ => error.to_string().into(),
+    })?;
     Ok(Offer { ticket, from })
 }
 
@@ -242,9 +263,7 @@ pub async fn fetch(
         .await
         .map_err(|error| {
             let code = match error.code() {
-                orbit_bulk::code::DIGEST_MISMATCH | orbit_bulk::code::WRONG_ARTIFACT => {
-                    "archive_mismatch"
-                }
+                code::DIGEST_MISMATCH | code::WRONG_ARTIFACT => "archive_mismatch",
                 code if code.starts_with("bulk.") => "receive_failed",
                 _ => return error,
             };
@@ -364,7 +383,7 @@ async fn hub_ticket(
             }
         }
     };
-    sign(grant).await.map_err(Error::Local)
+    sign(grant).await
 }
 
 /// Opens the Hub's bulk listener and answers the task that serves it on the bulk lane's own runtime.
@@ -374,7 +393,6 @@ async fn hub_ticket(
 pub async fn start(
     state: &AppState,
 ) -> anyhow::Result<impl Future<Output = String> + Send + 'static> {
-    state.artifacts.sweep();
     let hub_key = db::hub_key::signing_key()
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -390,6 +408,7 @@ pub async fn start(
     let listener = std::net::TcpListener::bind(address)
         .with_context(|| format!("listen on ORBIT_BULK_LISTEN {address}"))?;
     listener.set_nonblocking(true)?;
+    let artifacts = state.artifacts.clone();
     let server = lane::Server::new(Principal::Hub, hub_key, Arc::new(state.artifacts.clone()));
     Ok(async move {
         let serve = orbit_bulk::runtime().spawn(async move {
@@ -397,11 +416,13 @@ pub async fn start(
                 Ok(listener) => listener,
                 Err(error) => return format!("open the bulk listener: {error}"),
             };
-            server
-                .listen(listener, move || {
-                    std::future::ready(Ok::<Identity, String>(identity.clone()))
-                })
-                .await;
+            let serve = server.listen(listener, move || {
+                std::future::ready(Ok::<Identity, String>(identity.clone()))
+            });
+            tokio::select! {
+                () = serve => {}
+                () = lane::keep_swept(move || artifacts.sweep()) => {}
+            }
             "the bulk listener ended".to_owned()
         });
         serve

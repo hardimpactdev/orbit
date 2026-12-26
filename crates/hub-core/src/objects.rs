@@ -7,15 +7,19 @@
 //! - [`Place::SeedArchives`]: uploaded seed archives, which no node reads. [`hand_over`] links one into a node's place.
 //!
 //! A stored artifact never changes: an upload under its name is refused. A write-once name (`macos.app_sign`) is used up
-//! by the first ticket that writes to it, also when that upload failed or its artifact was deleted.
+//! by the first ticket that writes to it, also when that upload failed. A deleted upload leaves its name used
+//! ([`Store::remove`]), however often and whenever it is deleted.
+//!
+//! An artifact nobody took expires after a day ([`orbit_bulk::staging::MAX_AGE`]), also on an idle Hub: no ticket is
+//! signed for it and nothing opens it, and the hourly sweep ([`crate::bulk::start`]) frees its disk. A deleted name is
+//! remembered as long, which is longer than any ticket for it lives.
 
 pub mod screenshots;
 
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_nats::HeaderMap;
 use data_encoding::HEXLOWER;
@@ -31,10 +35,6 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use crate::AppState;
 use crate::node_requests::{NodeRequest, NodeRequests};
 
-/// An artifact nobody took leaves the store after a day (an abandoned transfer, a Hub that stopped mid-import). Longer
-/// than any ticket lives, so a used write-once name is never forgotten while a ticket could still name it.
-pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// How many node requests the Hub answers at once.
 const RELAY_CONCURRENCY: usize = 16;
 
@@ -46,6 +46,8 @@ const EXPECTED: &str = "expected.json";
 const KIND: &str = "kind.json";
 /// In an upload's folder: the first upload that wrote there ([`Claim`]).
 const CLAIM: &str = "claim.json";
+/// In an upload's folder: the Hub deleted the upload. No ticket or expectation opens the name again.
+const DELETED: &str = "deleted.json";
 
 /// What a node may write under one name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +88,8 @@ impl Place<'_> {
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
-    /// The uploads that are being written. Two connections never write one file.
+    /// The uploads that are being written or expected right now. Two connections never write one file. The lock on it also
+    /// orders a deletion against them.
     writing: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
@@ -165,18 +168,28 @@ impl Store {
     fn expect(&self, node: &str, name: &str, expectation: &Expectation) -> Result<(), Error> {
         self.sweep();
         let shelf = self.shelf(Place::Out(node));
+        let _writing = Writing::start(self, shelf.dir(name)?)?;
         if shelf.dir(name)?.exists() {
-            return Err(Error::refused(code::WRITE_ONCE, "the name was used before"));
+            return Err(name_used());
         }
         write_json(&shelf.make_dir(name)?.join(EXPECTED), expectation)
     }
 
     /// What the Hub expects from `node` under `name`, for a ticket to write it.
     pub(crate) fn expected(&self, node: &str, name: &str) -> Result<(Kind, u64, bool), Error> {
-        let dir = self.shelf(Place::Out(node)).dir(name)?;
-        let e: Expectation = read_json(&dir.join(EXPECTED))?
-            .ok_or_else(|| Error::refused(code::MISSING, "the Hub expects no such upload"))?;
-        Ok((e.kind, e.limit, e.write_once))
+        let shelf = self.shelf(Place::Out(node));
+        let dir = shelf.dir(name)?;
+        if dir.join(DELETED).exists() {
+            return Err(name_used());
+        }
+        let expected: Option<Expectation> = read_json(&dir.join(EXPECTED))?;
+        match expected {
+            Some(e) if !shelf.expired(name)? => Ok((e.kind, e.limit, e.write_once)),
+            _ => Err(Error::refused(
+                code::MISSING,
+                "the Hub expects no such upload",
+            )),
+        }
     }
 
     /// What the Hub keeps for `node` under `name`, for a ticket to read it.
@@ -198,6 +211,9 @@ impl Store {
     /// another one is refused once the artifact is stored or its name is write-once.
     fn receive(&self, node: &str, ticket: &Verified, artifact: &Stored) -> Result<Upload, Error> {
         let name = &ticket.artifact_id;
+        let shelf = self.shelf(Place::Out(node));
+        let dir = shelf.dir(name)?;
+        let writing = Writing::start(self, dir.clone())?;
         let (_, limit, write_once) = self.expected(node, name)?;
         if write_once != ticket.write_once || artifact.bytes > limit {
             return Err(Error::refused(
@@ -205,9 +221,6 @@ impl Store {
                 "the ticket is not for the upload the Hub expects",
             ));
         }
-        let shelf = self.shelf(Place::Out(node));
-        let dir = shelf.dir(name)?;
-        let writing = Writing::start(self, dir.clone())?;
         let claim = Claim {
             ticket_id: ticket.ticket_id.clone(),
             artifact: artifact.clone(),
@@ -225,7 +238,7 @@ impl Store {
         let sink = if same && stored.as_ref() == Some(artifact) {
             None
         } else if same && write_once && !dir.join("data").exists() {
-            return Err(Error::refused(code::WRITE_ONCE, "the name was used before"));
+            return Err(name_used());
         } else {
             if !same {
                 write_json(&dir.join(CLAIM), &claim)?;
@@ -235,25 +248,29 @@ impl Store {
         Ok(Upload {
             total: artifact.bytes,
             sink,
-            used_up: write_once.then_some((dir, claim)),
-            _writing: writing,
+            writing,
         })
     }
 
+    /// Removes artifact `name`. The name of an upload stays used until the sweep takes it. A connection that writes the
+    /// upload right now cannot complete it, and its files go when that connection ends.
     fn remove(&self, place: Place<'_>, name: &str) -> Result<(), Error> {
         let shelf = self.shelf(place);
-        let used: Option<Claim> = match place {
-            Place::Out(node) if matches!(self.expected(node, name), Ok((_, _, true))) => {
-                read_json(&shelf.dir(name)?.join(CLAIM))?
-            }
-            _ => None,
-        };
-        shelf.remove(name)?;
-        match used {
-            // The name stays used up until the sweep: no ticket for it outlives that.
-            Some(claim) => write_json(&shelf.make_dir(name)?.join(CLAIM), &claim),
-            None => Ok(()),
+        if !matches!(place, Place::Out(_)) {
+            return shelf.remove(name);
         }
+        let dir = shelf.dir(name)?;
+        let writing = lock(&self.writing);
+        if !dir.exists() {
+            return Ok(());
+        }
+        if !dir.join(DELETED).exists() {
+            write_json(&dir.join(DELETED), &())?;
+        }
+        if writing.contains(&dir) {
+            return Ok(());
+        }
+        clear_deleted(&dir)
     }
 
     /// Stores `bytes` as if `node` had uploaded them.
@@ -276,7 +293,7 @@ impl Store {
         }
     }
 
-    /// Removes what nobody took for a day. Runs before each new artifact and at the Hub's start, so nothing polls.
+    /// Removes what nobody took for a day. Runs before each new artifact, at the Hub's start and every hour.
     pub fn sweep(&self) {
         let mut shelves = vec![self.shelf(Place::SeedArchives)];
         for side in ["in", "out"] {
@@ -286,11 +303,33 @@ impl Store {
             shelves.extend(nodes.flatten().map(|node| Shelf::new(node.path())));
         }
         for shelf in shelves {
-            if let Err(error) = shelf.sweep(MAX_AGE) {
+            if let Err(error) = shelf.sweep() {
                 tracing::warn!(%error, "sweep the artifact store");
             }
         }
     }
+}
+
+fn name_used() -> Error {
+    Error::refused(code::WRITE_ONCE, "the name was used before")
+}
+
+/// Removes every file of a deleted upload but the mark that it was deleted.
+fn clear_deleted(dir: &Path) -> Result<(), Error> {
+    let cleared = std::fs::read_dir(dir).and_then(|entries| {
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name() != DELETED {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    });
+    cleared.map_err(|e| Error::Local(format!("clear {}: {e}", dir.display())))
+}
+
+fn lock(writing: &Mutex<HashSet<PathBuf>>) -> MutexGuard<'_, HashSet<PathBuf>> {
+    writing.lock().expect("the upload lock is not poisoned")
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
@@ -310,7 +349,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Error> {
     orbit_atomic_file::publish_file(path, &body, 0o600).map_err(|e| failed(e.to_string()))
 }
 
-/// Holds one upload's folder while a connection writes it.
+/// Holds one upload's folder while a connection writes it. When it ends, what was deleted meanwhile goes.
 #[derive(Debug)]
 struct Writing {
     all: Arc<Mutex<HashSet<PathBuf>>>,
@@ -320,10 +359,7 @@ struct Writing {
 impl Writing {
     fn start(store: &Store, dir: PathBuf) -> Result<Self, Error> {
         let all = Arc::clone(&store.writing);
-        let free = all
-            .lock()
-            .expect("the upload lock is not poisoned")
-            .insert(dir.clone());
+        let free = lock(&all).insert(dir.clone());
         if free {
             Ok(Self { all, dir })
         } else {
@@ -337,10 +373,13 @@ impl Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        self.all
-            .lock()
-            .expect("the upload lock is not poisoned")
-            .remove(&self.dir);
+        let mut all = lock(&self.all);
+        if self.dir.join(DELETED).exists()
+            && let Err(error) = clear_deleted(&self.dir)
+        {
+            tracing::warn!(%error, "a deleted upload stays until it expires");
+        }
+        all.remove(&self.dir);
     }
 }
 
@@ -349,9 +388,7 @@ struct Upload {
     total: u64,
     /// None when the artifact is stored already.
     sink: Option<Incoming>,
-    /// The folder and claim of a write-once name, which outlive a failed upload.
-    used_up: Option<(PathBuf, Claim)>,
-    _writing: Writing,
+    writing: Writing,
 }
 
 impl Sink for Upload {
@@ -370,15 +407,10 @@ impl Sink for Upload {
         let Some(sink) = &mut self.sink else {
             return Ok(());
         };
-        let finished = sink.finish();
-        if finished.is_err()
-            && let Some((dir, claim)) = &self.used_up
-        {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| Error::Local(format!("create {}: {e}", dir.display())))?;
-            write_json(&dir.join(CLAIM), claim)?;
+        if self.writing.dir.join(DELETED).exists() {
+            return Err(name_used());
         }
-        finished
+        sink.finish()
     }
 }
 
@@ -649,7 +681,7 @@ pub async fn take_verified_node_object(
     }
 }
 
-/// Deletes artifact `name` from `place`; a failure is only logged, as the artifact leaves after [`MAX_AGE`] anyway.
+/// Deletes artifact `name` from `place`; a failure is only logged, as the artifact expires after a day anyway.
 pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {

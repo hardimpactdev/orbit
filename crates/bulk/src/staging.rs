@@ -3,9 +3,12 @@
 //!
 //! While an artifact arrives, `checkpoints` lists the BLAKE3 digest of each block of `data` that was synced. A download
 //! that stopped, with its connection or its whole process, resumes after the last block that still matches.
+//!
+//! An artifact expires [`MAX_AGE`] after it became whole, or after its last byte arrived. From then on it is as good as
+//! absent; [`Shelf::sweep`] frees its disk. A file that is open then is read to its end.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write as _};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -19,6 +22,9 @@ use crate::{Error, code, valid_artifact};
 const DATA: &str = "data";
 const MANIFEST: &str = "manifest.json";
 const CHECKPOINTS: &str = "checkpoints";
+
+/// How long an artifact nobody released stays. No ticket lives longer.
+pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What a whole artifact is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +82,44 @@ fn missing_ok(result: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
+/// Creates `dir` and its missing parents, private to this user, and syncs each new name: a file synced inside survives a
+/// power cut only when its folder does.
+fn make_private(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let parent = match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    make_private(parent)?;
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    File::open(parent)?.sync_all()
+}
+
+/// Removes an artifact's own files from `dir` and leaves its user's.
+fn clear(dir: &Path) -> Result<(), Error> {
+    for file in [MANIFEST, DATA, CHECKPOINTS] {
+        let path = dir.join(file);
+        missing_ok(fs::remove_file(&path)).map_err(|e| local("remove", &path, e))?;
+    }
+    Ok(())
+}
+
+fn read_manifest(dir: &Path) -> Result<Option<Stored>, Error> {
+    let path = dir.join(MANIFEST);
+    match fs::read(&path) {
+        Ok(body) => serde_json::from_slice(&body)
+            .map(Some)
+            .map_err(|e| local("read", &path, e)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(local("read", &path, e)),
+    }
+}
+
 fn new_file(path: &Path) -> Result<File, Error> {
     OpenOptions::new()
         .read(true)
@@ -119,27 +163,35 @@ impl Shelf {
     /// [`Error::Local`].
     pub fn make_dir(&self, name: &str) -> Result<PathBuf, Error> {
         let dir = self.dir(name)?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| local("create", &dir, e))?;
+        make_private(&dir).map_err(|e| local("create", &dir, e))?;
         Ok(dir)
     }
 
-    /// The whole artifact `name`; none while it is absent or incomplete.
+    /// Whether artifact `name` is older than [`MAX_AGE`].
+    ///
+    /// # Errors
+    /// `name` cannot name a folder.
+    pub fn expired(&self, name: &str) -> Result<bool, Error> {
+        let dir = self.dir(name)?;
+        let modified = |file: &str| fs::metadata(dir.join(file)).and_then(|m| m.modified()).ok();
+        let touched = modified(MANIFEST).or_else(|| {
+            [DATA, CHECKPOINTS, ""]
+                .into_iter()
+                .filter_map(modified)
+                .max()
+        });
+        Ok(touched.is_some_and(|at| at.elapsed().is_ok_and(|age| age > MAX_AGE)))
+    }
+
+    /// The whole artifact `name`; none while it is absent or incomplete, or once it expired.
     ///
     /// # Errors
     /// [`Error::Local`].
     pub fn get(&self, name: &str) -> Result<Option<Stored>, Error> {
-        let path = self.dir(name)?.join(MANIFEST);
-        match fs::read(&path) {
-            Ok(body) => serde_json::from_slice(&body)
-                .map(Some)
-                .map_err(|e| local("read", &path, e)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(local("read", &path, e)),
+        if self.expired(name)? {
+            return Ok(None);
         }
+        read_manifest(&self.dir(name)?)
     }
 
     /// Opens the whole artifact `name` for reading.
@@ -177,7 +229,8 @@ impl Shelf {
         Incoming::open(self.make_dir(name)?, expected)
     }
 
-    /// Makes artifact `name` here the same file as `name` on shelf `from`, without copying its bytes.
+    /// Makes artifact `name` here the same files as `name` on shelf `from`, without copying its bytes. Both expire
+    /// together.
     ///
     /// # Errors
     /// [`code::MISSING`] when `from` does not hold it, or [`Error::Local`].
@@ -188,9 +241,12 @@ impl Shelf {
         }
         self.remove(name)?;
         let dir = self.make_dir(name)?;
-        fs::hard_link(from.dir(name)?.join(DATA), dir.join(DATA))
+        let origin = from.dir(name)?;
+        [DATA, MANIFEST]
+            .iter()
+            .try_for_each(|file| fs::hard_link(origin.join(file), dir.join(file)))
+            .and_then(|()| File::open(&dir)?.sync_all())
             .map_err(|e| local("link", &dir, e))?;
-        write_manifest(&dir, &stored)?;
         Ok(stored)
     }
 
@@ -223,19 +279,13 @@ impl Shelf {
             .collect())
     }
 
-    /// Removes every folder nothing touched for `age`.
+    /// Removes every expired folder.
     ///
     /// # Errors
     /// [`Error::Local`].
-    pub fn sweep(&self, age: Duration) -> Result<(), Error> {
-        let now = SystemTime::now();
+    pub fn sweep(&self) -> Result<(), Error> {
         for name in self.names()? {
-            let touched = [DATA, MANIFEST, CHECKPOINTS, ""]
-                .iter()
-                .filter_map(|file| fs::metadata(self.root.join(&name).join(file)).ok())
-                .filter_map(|meta| meta.modified().ok())
-                .max();
-            if touched.is_none_or(|at| now.duration_since(at).is_ok_and(|idle| idle > age)) {
+            if self.expired(&name)? {
                 tracing::info!(artifact = %name, "removing an expired bulk artifact");
                 self.remove(&name)?;
             }
@@ -258,6 +308,39 @@ fn seal(dir: &Path, data: &File, stored: &Stored) -> Result<(), Error> {
     write_manifest(dir, stored)
 }
 
+/// The file of an artifact this process writes. It refuses the first write past the limit, so an archive that is too
+/// large never fills the disk.
+#[derive(Debug)]
+pub struct Capped {
+    file: File,
+    at: u64,
+    limit: u64,
+    passed: bool,
+}
+
+impl Write for Capped {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.at.saturating_add(bytes.len() as u64) > self.limit {
+            self.passed = true;
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        let n = self.file.write(bytes)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for Capped {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.at = self.file.seek(to)?;
+        Ok(self.at)
+    }
+}
+
 /// An artifact this process writes. Dropped before [`Draft::commit`], it leaves nothing.
 #[derive(Debug)]
 pub struct Draft {
@@ -272,6 +355,31 @@ impl Draft {
     #[must_use]
     pub fn path(&self) -> PathBuf {
         self.dir.join(DATA)
+    }
+
+    /// Creates the file and has `write` fill it with at most `limit` bytes.
+    ///
+    /// # Errors
+    /// [`code::TOO_LARGE`] once `write` passed `limit`, `write`'s own error, or [`Error::Local`].
+    pub fn fill(
+        &self,
+        limit: u64,
+        write: impl FnOnce(&mut Capped) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut out = Capped {
+            file: new_file(&self.path())?,
+            at: 0,
+            limit,
+            passed: false,
+        };
+        let written = write(&mut out);
+        if out.passed {
+            return Err(Error::refused(
+                code::TOO_LARGE,
+                format_args!("an artifact holds 1 to {limit} bytes"),
+            ));
+        }
+        written
     }
 
     /// Reads the written file once for its digest and makes the artifact whole and immutable.
@@ -316,20 +424,21 @@ pub struct Incoming {
     dir: PathBuf,
     expected: Stored,
     data: File,
-    checkpoints: File,
+    /// None once the artifact is whole: nothing changes it any more.
+    checkpoints: Option<File>,
     sha256: Sha256,
     offset: u64,
 }
 
 impl Incoming {
     fn open(dir: PathBuf, expected: Stored) -> Result<Self, Error> {
+        if let Some(held) = Self::whole(&dir, &expected)? {
+            return Ok(held);
+        }
         if let Some(resumed) = Self::resume(&dir, &expected)? {
             return Ok(resumed);
         }
-        for file in [MANIFEST, DATA, CHECKPOINTS] {
-            let path = dir.join(file);
-            missing_ok(fs::remove_file(&path)).map_err(|e| local("remove", &path, e))?;
-        }
+        clear(&dir)?;
         let data = new_file(&dir.join(DATA))?;
         let path = dir.join(CHECKPOINTS);
         let mut checkpoints = new_file(&path)?;
@@ -342,10 +451,42 @@ impl Incoming {
             dir,
             expected,
             data,
-            checkpoints,
+            checkpoints: Some(checkpoints),
             sha256: Sha256::new(),
             offset: 0,
         })
+    }
+
+    /// The sealed artifact an earlier run received, checked by its length and SHA-256 alone and never changed: its source
+    /// may have dropped the only other copy. None when nothing whole and undamaged is here.
+    fn whole(dir: &Path, expected: &Stored) -> Result<Option<Self>, Error> {
+        if read_manifest(dir)?.as_ref() != Some(expected) {
+            return Ok(None);
+        }
+        let data_path = dir.join(DATA);
+        let mut data = match File::open(&data_path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            // It may be whole all the same: nothing here may touch it.
+            Err(e) => return Err(local("open", &data_path, e)),
+        };
+        // It is in use again: a sweep leaves it alone.
+        let path = dir.join(MANIFEST);
+        File::open(&path)
+            .and_then(|manifest| manifest.set_modified(SystemTime::now()))
+            .map_err(|e| local("touch", &path, e))?;
+        match Stored::of(&mut data, expected.bytes) {
+            Ok(held) if held == *expected => Ok(Some(Self {
+                dir: dir.to_owned(),
+                expected: held,
+                data,
+                checkpoints: None,
+                sha256: Sha256::new(),
+                offset: expected.bytes,
+            })),
+            Err(error @ Error::Local(_)) => Err(error),
+            _ => Ok(None),
+        }
     }
 
     /// The download an earlier run left, cut back to its last good block; none when it was for other content. Each block
@@ -365,7 +506,7 @@ impl Incoming {
             return Ok(None);
         }
         let data_path = dir.join(DATA);
-        // A whole artifact is sealed: it is checked again as a partial one, and is whole again once that ends.
+        // Only a sealed artifact the disk damaged is still sealed here ([`Self::whole`]): its good blocks count.
         let manifest = dir.join(MANIFEST);
         missing_ok(fs::remove_file(&manifest))
             .and_then(|()| {
@@ -380,6 +521,9 @@ impl Incoming {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(local("open", &data_path, e)),
         };
+        // It is in use again: a sweep leaves it alone.
+        data.set_modified(SystemTime::now())
+            .map_err(|e| local("touch", &data_path, e))?;
         let (mut sha256, mut offset, mut listed) = (Sha256::new(), 0, header.len());
         let mut buffer = vec![0; BLOCK];
         for line in lines {
@@ -403,18 +547,18 @@ impl Incoming {
             .write(true)
             .open(&path)
             .map_err(|e| local("open", &path, e))?;
-        std::io::Seek::seek(&mut data, std::io::SeekFrom::Start(offset))
+        data.seek(SeekFrom::Start(offset))
             .and_then(|_| data.set_len(offset))
             .map_err(|e| local("resume", &data_path, e))?;
         checkpoints
             .set_len(listed as u64)
-            .and_then(|()| std::io::Seek::seek(&mut checkpoints, std::io::SeekFrom::End(0)))
+            .and_then(|()| checkpoints.seek(SeekFrom::End(0)))
             .map_err(|e| local("resume", &path, e))?;
         Ok(Some(Self {
             dir: dir.to_owned(),
             expected: expected.clone(),
             data,
-            checkpoints,
+            checkpoints: Some(checkpoints),
             sha256,
             offset,
         }))
@@ -433,12 +577,16 @@ impl Sink for Incoming {
     }
 
     fn accept(&mut self, block: Block) -> Result<(), Error> {
+        let path = self.path();
+        let Some(checkpoints) = &mut self.checkpoints else {
+            return Err(local("write", &path, "the artifact is whole"));
+        };
         self.data
             .write_all(&block.bytes)
             .and_then(|()| self.data.sync_data())
-            .map_err(|e| local("write", &self.path(), e))?;
+            .map_err(|e| local("write", &path, e))?;
         // Not synced itself: a checkpoint a power cut loses only makes the resume start one block earlier.
-        self.checkpoints
+        checkpoints
             .write_all(format!("{}\n", block.hash.to_hex()).as_bytes())
             .map_err(|e| local("write", &self.dir.join(CHECKPOINTS), e))?;
         self.sha256.update(&block.bytes);
@@ -447,17 +595,27 @@ impl Sink for Incoming {
     }
 
     fn finish(&mut self) -> Result<(), Error> {
+        let Some(checkpoints) = &self.checkpoints else {
+            return Ok(());
+        };
         let sha256 = hex(&self.sha256.clone().finalize());
         if self.offset != self.expected.bytes || sha256 != self.expected.sha256 {
             // Every block matched what the source sent, so the source's bytes are wrong: none of them is worth keeping.
-            let _ = fs::remove_dir_all(&self.dir);
+            clear(&self.dir)?;
+            // It stays when its user keeps files there too.
+            let _ = fs::remove_dir(&self.dir);
             return Err(Error::refused(
                 code::DIGEST_MISMATCH,
                 "the received artifact is not the one that was announced",
             ));
         }
-        // The checkpoints stay: a process that restarts before it used the artifact finds it whole without a download.
-        seal(&self.dir, &self.data, &self.expected)
+        // Whoever hears that this succeeded may drop the only other copy: everything is on disk first.
+        checkpoints
+            .sync_all()
+            .map_err(|e| local("sync", &self.dir.join(CHECKPOINTS), e))?;
+        seal(&self.dir, &self.data, &self.expected)?;
+        self.checkpoints = None;
+        Ok(())
     }
 }
 
@@ -554,6 +712,31 @@ mod tests {
         assert_eq!(shelf.get("a").unwrap(), Some(stored(&bytes)));
     }
 
+    /// The source released its copy after the seal: no state of the checkpoints may cost a byte of this one.
+    #[test]
+    fn a_sealed_artifact_never_needs_its_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Shelf::new(dir.path().to_owned());
+        let bytes = content(BLOCK * 2 + 5);
+        let mut sink = shelf.incoming("a", stored(&bytes)).unwrap();
+        feed(&mut sink, &bytes, 3);
+        sink.finish().unwrap();
+        let path = dir.path().join("a").join(CHECKPOINTS);
+        let listed = fs::read_to_string(&path).unwrap();
+        for checkpoints in [Some(&listed[..listed.len() - 10]), Some(""), None] {
+            match checkpoints {
+                Some(torn) => fs::write(&path, torn).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            let mut sink = shelf.incoming("a", stored(&bytes)).unwrap();
+            assert_eq!(sink.offset(), bytes.len() as u64);
+            assert!(sink.accept(Block::new(vec![1])).is_err());
+            sink.finish().unwrap();
+            assert_eq!(fs::read(sink.path()).unwrap(), bytes);
+            assert_eq!(shelf.get("a").unwrap(), Some(stored(&bytes)));
+        }
+    }
+
     #[test]
     fn a_torn_checkpoint_line_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
@@ -612,16 +795,67 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_takes_only_what_expired() {
+    fn an_expired_artifact_is_absent_before_a_sweep_takes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, other) = (
+            Shelf::new(dir.path().join("a")),
+            Shelf::new(dir.path().join("b")),
+        );
+        for name in ["old-0001", "new-0001"] {
+            let draft = shelf.draft(name).unwrap();
+            fs::write(draft.path(), b"abc").unwrap();
+            draft.commit(3).unwrap();
+        }
+        other.link(&shelf, "old-0001").unwrap();
+        // A download that still gets blocks is not old, however long ago it began.
+        let bytes = content(BLOCK + 1);
+        let mut active = shelf.incoming("active-01", stored(&bytes)).unwrap();
+        feed(&mut active, &bytes, 1);
+        let age = |file: PathBuf| {
+            let past = SystemTime::now() - MAX_AGE - Duration::from_secs(1);
+            File::open(file).unwrap().set_modified(past).unwrap();
+        };
+        age(dir.path().join("a/old-0001").join(MANIFEST));
+        age(dir.path().join("a/active-01"));
+
+        let (mut open, _) = shelf.open("new-0001").unwrap();
+        for shelf in [&shelf, &other] {
+            assert_eq!(shelf.get("old-0001").unwrap(), None);
+            let error = shelf.open("old-0001").unwrap_err();
+            assert_eq!(error.code(), Some(code::MISSING));
+        }
+        let error = other.link(&shelf, "old-0001").unwrap_err();
+        assert_eq!(error.code(), Some(code::MISSING));
+        age(dir.path().join("a/new-0001").join(MANIFEST));
+        shelf.sweep().unwrap();
+        assert_eq!(shelf.names().unwrap(), ["active-01"]);
+        feed(&mut active, &bytes, 1);
+        active.finish().unwrap();
+        // The reader that had the file open reads it to its end.
+        let mut read = Vec::new();
+        open.read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"abc");
+    }
+
+    #[test]
+    fn a_draft_stops_at_the_first_write_past_its_limit() {
         let dir = tempfile::tempdir().unwrap();
         let shelf = Shelf::new(dir.path().to_owned());
         let draft = shelf.draft("export-01").unwrap();
-        fs::write(draft.path(), b"abc").unwrap();
-        draft.commit(3).unwrap();
-        shelf.sweep(Duration::from_secs(60)).unwrap();
-        assert_eq!(shelf.names().unwrap().len(), 1);
-        std::thread::sleep(Duration::from_millis(5));
-        shelf.sweep(Duration::ZERO).unwrap();
+        let path = draft.path();
+        let error = draft
+            .fill(5, |out| {
+                let io = |e: std::io::Error| Error::Local(e.to_string());
+                out.write_all(b"abcde").map_err(io)?;
+                // Rewriting what is there adds nothing.
+                out.seek(SeekFrom::Start(0)).map_err(io)?;
+                out.write_all(b"ABCDE").map_err(io)?;
+                out.write_all(b"f").map_err(io)
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), Some(code::TOO_LARGE));
+        assert_eq!(fs::read(path).unwrap(), b"ABCDE");
+        drop(draft);
         assert!(shelf.names().unwrap().is_empty());
     }
 }

@@ -10,7 +10,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-use crate::{Error, identity::Identity, identity::Principal};
+use crate::Error;
+use crate::identity::{Identity, Principal, direct};
 
 /// How long one endpoint has to accept a TCP connection, so a blackholed one does not hold up the next.
 const CONNECT: Duration = Duration::from_secs(3);
@@ -73,12 +74,20 @@ pub async fn secure<S: Io>(
     identity: &Identity,
 ) -> Result<tokio_rustls::client::TlsStream<S>, Error> {
     let name = peer.server_name().map_err(Error::Transport)?;
-    within(
+    let tls = within(
         HANDSHAKE,
         "TLS handshake",
         identity.connector().connect(name, stream),
     )
-    .await
+    .await?;
+    if direct(tls.get_ref().1.peer_certificates()).is_none() {
+        return Err(not_direct());
+    }
+    Ok(tls)
+}
+
+fn not_direct() -> Error {
+    Error::Transport("the Fleet Root CA did not issue the other end's certificate itself".into())
 }
 
 /// The server side of mutual TLS over `stream`, with the certificates the other end proved.
@@ -101,13 +110,10 @@ pub async fn accept_secure<S: Io>(
         identity.acceptor().accept(stream),
     )
     .await?;
-    let chain = tls
-        .get_ref()
-        .1
-        .peer_certificates()
-        .map(<[_]>::to_vec)
-        .unwrap_or_default();
-    Ok((tls, chain))
+    let leaf = direct(tls.get_ref().1.peer_certificates())
+        .cloned()
+        .ok_or_else(not_direct)?;
+    Ok((tls, vec![leaf]))
 }
 
 /// Accepts connections until `listener` fails for good, at most `limit` at once. A connection past the limit waits in

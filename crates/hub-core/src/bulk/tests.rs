@@ -74,7 +74,9 @@ async fn a_peer_ticket_names_the_lan_before_wireguard_and_then_the_relay(
         relays: vec![relay],
         ..Settings::default()
     });
-    let offer = peer_offer(&state, artifact("a", "b")).await.unwrap();
+    let offer = peer_offer(&state, artifact("a", "b"), "instance.transfer")
+        .await
+        .unwrap();
     let ticket = checked(&offer.ticket).await;
     let at = |ip: &str| format!("{ip}:4460").parse::<SocketAddr>().unwrap();
     assert_eq!(ticket.peer_endpoints, [at("192.168.6.1"), at("10.44.0.1")]);
@@ -86,7 +88,9 @@ async fn a_peer_ticket_names_the_lan_before_wireguard_and_then_the_relay(
     );
     assert_eq!((ticket.sha256.as_deref(), ticket.max_bytes), (Some(SHA), 9));
 
-    let offer = peer_offer(&state, artifact("a", "far")).await.unwrap();
+    let offer = peer_offer(&state, artifact("a", "far"), "instance.transfer")
+        .await
+        .unwrap();
     assert_eq!(
         checked(&offer.ticket).await.peer_endpoints,
         [at("10.44.0.1")]
@@ -111,15 +115,43 @@ async fn a_peer_ticket_names_the_lan_before_wireguard_and_then_the_relay(
         force_relay: true,
         ..Settings::default()
     });
-    let offer = peer_offer(&state, artifact("a", "b")).await.unwrap();
+    let offer = peer_offer(&state, artifact("a", "b"), "instance.transfer")
+        .await
+        .unwrap();
     assert!(checked(&offer.ticket).await.peer_endpoints.is_empty() && offer.from.is_empty());
 
     state.bulk = Arc::new(Settings {
         force_relay: true,
         ..Settings::default()
     });
-    let error = peer_offer(&state, artifact("a", "b")).await.unwrap_err();
+    let error = peer_offer(&state, artifact("a", "b"), "instance.transfer")
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), "bulk.no_path");
+}
+
+/// The Hub believes no size a source reports past what its kind of artifact holds.
+#[laravel::test(app = crate::testing::testing)]
+async fn an_oversized_artifact_gets_no_ticket(app: laravel::Application) {
+    let state = (*crate::testing::state(&app).await).clone();
+    node("a", "10.44.0.1", None).await;
+    node("b", "10.44.0.2", None).await;
+    for (kind, family) in [
+        (Kind::InstanceExport, "instance.transfer"),
+        (Kind::DatabaseServerArchive, "database.server_transfer"),
+    ] {
+        let sized = |bytes| PeerArtifact {
+            kind,
+            bytes,
+            ..artifact("a", "b")
+        };
+        let most = kind.max_bytes();
+        peer_offer(&state, sized(most), family).await.unwrap();
+        let error = peer_offer(&state, sized(most + 1), family)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), format!("{family}_too_large"));
+    }
 }
 
 /// A node gets a certificate for its own name and tickets for its own artifacts, whatever it asks.

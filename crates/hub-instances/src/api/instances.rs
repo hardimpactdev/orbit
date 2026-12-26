@@ -312,7 +312,7 @@ fn check_create_databases(e: &mut Errors, value: &Value) -> Vec<AttachDatabase> 
 }
 
 /// The largest seed archive, as the transfer of an Instance's export allows.
-pub const SEED_ARCHIVE_LIMIT: u64 = 16 << 30;
+pub const SEED_ARCHIVE_LIMIT: u64 = orbit_bulk::ticket::Kind::SeedArchive.max_bytes();
 
 /// A seed archive's object name, as `POST /seed-archives` gave it: 8 to 64 letters, digits, `-` or `_`.
 pub fn valid_archive_name(n: &str) -> bool {

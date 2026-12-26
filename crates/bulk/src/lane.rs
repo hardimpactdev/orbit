@@ -28,6 +28,8 @@ const CONNECTIONS: usize = 64;
 const NO_PROGRESS: Duration = Duration::from_secs(120);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(5);
+/// How often each process looks for expired artifacts.
+const SWEEP: Duration = Duration::from_secs(60 * 60);
 
 /// The bulk lane's own runtime: two threads for the network and TLS, and a bounded pool for files.
 pub fn runtime() -> &'static Handle {
@@ -43,6 +45,17 @@ pub fn runtime() -> &'static Handle {
                 .expect("the bulk runtime starts")
         })
         .handle()
+}
+
+/// Runs `sweep` now and every hour, so an artifact leaves an idle process too.
+pub async fn keep_swept(sweep: impl Fn() + Clone + Send + 'static) {
+    let mut hour = tokio::time::interval(SWEEP);
+    loop {
+        hour.tick().await;
+        if let Err(error) = tokio::task::spawn_blocking(sweep.clone()).await {
+            tracing::warn!(%error, "a sweep of the bulk artifacts ended");
+        }
+    }
 }
 
 /// How a transfer went.
@@ -346,5 +359,26 @@ impl Server {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_process_sweeps_every_hour() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let sweep = {
+            let runs = Arc::clone(&runs);
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let hours = SWEEP * 3 + Duration::from_secs(60);
+        let _ = tokio::time::timeout(hours, keep_swept(sweep)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
     }
 }

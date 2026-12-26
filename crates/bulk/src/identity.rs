@@ -1,6 +1,9 @@
 //! Who is at the other end: a leaf certificate under the Fleet Root CA that names one [`Principal`]. Both ends present
 //! one (mutual TLS 1.3) and each compares the other's with the principal its ticket names.
 //!
+//! Only the Fleet Root CA itself certifies a principal. Nodes hold intermediate CAs of the same root for their sites, so
+//! a chain through any intermediate proves nothing here, whatever names it may sign ([`direct`]).
+//!
 //! A node makes its key in memory and the Hub certifies the public half over the node's own NATS subject, so no private
 //! key crosses the wire or reaches a disk.
 
@@ -31,6 +34,15 @@ impl std::fmt::Display for Principal {
             Self::Hub => f.write_str("the Hub"),
             Self::Relay => f.write_str("the relay"),
         }
+    }
+}
+
+/// The leaf of `chain` when it is all the other end presented: the handshake then checked it against the root alone.
+#[must_use]
+pub fn direct<'a, 'c>(chain: Option<&'a [CertificateDer<'c>]>) -> Option<&'a CertificateDer<'c>> {
+    match chain {
+        Some([leaf]) => Some(leaf),
+        _ => None,
     }
 }
 
@@ -67,7 +79,7 @@ impl Principal {
     /// Whether the end that presented `chain` proved to be this principal. The handshake already checked the chain.
     #[must_use]
     pub fn presented(&self, chain: Option<&[CertificateDer<'_>]>) -> bool {
-        let Some(leaf) = chain.and_then(<[_]>::first) else {
+        let Some(leaf) = direct(chain) else {
             return false;
         };
         let Ok(name) = self.server_name() else {
