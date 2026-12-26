@@ -18,8 +18,8 @@ use super::transfer::{SeedArchive, import_seed_archive, own_seed_workspace, prep
 use super::{
     AGENT_UID, CopyFrom, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent,
     bridge_gateway, checkout, container_name, copy, copy_seed, create_from_image, exec, fetch,
-    git_at, git_error, in_workspace, incus, mail, mark_checkout, mirror, nested, own_machine_id,
-    parse, project_mailer, pull_file, push_file, remote_head, snapshot, step_command::StepCommand,
+    git_at, git_error, in_workspace, incus, mail, mark_checkout, mirror, nested, parse,
+    project_mailer, pull_file, push_file, remote_head, snapshot, step_command::StepCommand,
     valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
@@ -1345,7 +1345,7 @@ impl Machine for Container<'_> {
                     // default: keep Incus's normal last-power-state behavior.
                     let _ = incus::set_boot_autostart(&self.project, &self.name, None)?;
                 }
-                own_machine_id(&self.project, &self.name)?;
+                super::write_machine_id(&self.project, &self.name, &present)?;
                 // The seed holds its default's unit and proxy port; the copy starts with its own.
                 if let Some(conn) = &self.conn {
                     super::conn::prepare_copy(
@@ -1366,6 +1366,7 @@ impl Machine for Container<'_> {
                 &self.project,
                 &self.name,
                 unshift.as_ref().map(|(p, i)| (p.as_str(), i.as_str())),
+                stopped,
             )?;
             unshift_start_ms = elapsed_ms();
             super::wait_systemd(&self.project, &self.name)?;

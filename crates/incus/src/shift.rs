@@ -169,7 +169,14 @@ impl Walk<'_> {
         let owner = (uid, gid) != (held.st_uid, held.st_gid);
         let path = proc_path(file);
         let mut attributes = Vec::new();
-        if !link {
+        // Most files have no xattrs. Only a successful empty list proves we can skip
+        // all three reads. On an error use the original per-attribute checks.
+        if !link
+            && !matches!(
+                rustix::fs::listxattr(path.as_str(), &mut [0_u8; 1][..]),
+                Ok(0)
+            )
+        {
             for name in [CAPABILITY, ACCESS_ACL, DEFAULT_ACL] {
                 if let Some(value) = get(&path, name)? {
                     attributes.push((name, value));
@@ -185,8 +192,8 @@ impl Walk<'_> {
                 Some(Gid::from_raw(gid)),
                 AtFlags::EMPTY_PATH,
             )?;
-            if !link {
-                // A chown clears set-id bits: the mode goes back as it was.
+            if !link && held.st_mode & 0o6000 != 0 {
+                // chown can clear set-ID bits. Ordinary permission bits survive it.
                 rustix::fs::chmod(path.as_str(), Mode::from_raw_mode(held.st_mode & 0o7777))?;
             }
             changed = true;
