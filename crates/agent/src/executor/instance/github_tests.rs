@@ -502,7 +502,17 @@ fn running_guest() -> Fake {
         assert_eq!(argv[..4], ["mv", "-f", "-T", "--"]);
         orbit_incus::fake::ExecReply::default()
     });
-    incus.put_guest_file(&file_url("/usr/local/bin"), (0, 0, 0o755), b"");
+    Local::at(&incus.socket())
+        .make_dir(
+            FilePath::new(PROJECT, INSTANCE, "/usr/local/bin").unwrap(),
+            FileOwner {
+                uid: 0,
+                gid: 0,
+                mode: 0o755,
+            },
+            Instant::now() + WAIT,
+        )
+        .unwrap();
     incus
 }
 
@@ -539,6 +549,15 @@ fn the_unrestricted_helpers_are_published_root_owned_and_never_written_through_a
     let (owner, _) = incus.guest_file(&file_url("/usr/local/libexec")).unwrap();
     assert_eq!(owner, (0, 0, 0o755), "the missing folder is made root's");
 
+    // A seed with both exact files needs no staging or replacement.
+    let before = incus.calls().len();
+    write_helpers(&local, PREFIX, PROJECT, INSTANCE).unwrap();
+    assert!(
+        incus.calls()[before..]
+            .iter()
+            .all(|call| call.method == "GET" || call.method == "HEAD")
+    );
+
     // A link at either path is refused, and what it points at is not written.
     for file in [git_helper(), GH_WRAPPER.to_owned()] {
         let incus = running_guest();
@@ -564,7 +583,6 @@ fn a_stopped_instance_gets_fresh_root_owned_helpers_without_exec() {
     let incus = Fake::new();
     incus.insert(INSTANCE_API, json!({"name": INSTANCE, "status": "Stopped"}));
     incus.on_exec(|_, argv| panic!("a stopped Instance runs no command: {argv:?}"));
-    incus.put_guest_file(&file_url("/usr/local/bin"), (0, 0, 0o755), b"");
     incus.put_guest_file(&file_url(GH_WRAPPER), (1000, 1000, 0o700), b"seed body");
     let local = Local::at(&incus.socket());
     write_helpers(&local, PREFIX, PROJECT, INSTANCE).unwrap();

@@ -466,7 +466,7 @@ fn ensure_parents(
     Ok(())
 }
 
-fn ensure_file(
+pub(super) fn ensure_file(
     client: &Local,
     path: FilePath<'_>,
     owner: FileOwner,

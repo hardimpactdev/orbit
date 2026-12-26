@@ -923,7 +923,7 @@ fn wake_container_with_ready(
             "wake refreshed"
         );
         let woke = woke.and_then(|(how, outcome)| {
-            if env.is_some() || websocket_env.is_some() {
+            if how != "booted" && (env.is_some() || websocket_env.is_some()) {
                 wait_systemd(&project, &name)?;
             }
             if let Some(websocket_env) = websocket_env {
@@ -1201,6 +1201,10 @@ pub fn ensure_created_awake(ctx: &Context, instance_id: u64) -> Result<(), Strin
 
 fn wake_and_wait(ctx: &Context, instance_id: u64, wake: Wake<'_>) -> Result<(), String> {
     let (how, _) = wake_container(ctx, instance_id, wake)?;
+    // The boot path already waited for systemd before the readiness probe.
+    if how == "booted" {
+        return Ok(());
+    }
     let t = std::time::Instant::now();
     wait_systemd(
         &project_of(&ctx.roles, instance_id)?,

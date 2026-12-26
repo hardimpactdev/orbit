@@ -444,12 +444,21 @@ async fn process_target(
         .await
         .map_err(|e| e.to_string())?
         == Some(true);
+    Ok(process_plan_target(i, p, for_create, staged))
+}
+
+fn process_plan_target(
+    i: &Instance,
+    p: &Project,
+    for_create: bool,
+    staged: bool,
+) -> jobs::InstanceTarget {
     let role = if i.is_default() || staged {
         jobs::InstanceRole::Default
     } else {
         jobs::InstanceRole::Copy
     };
-    Ok(jobs::InstanceTarget {
+    jobs::InstanceTarget {
         instance_id: i.id,
         node: i.node.clone(),
         project_id: p.id,
@@ -457,7 +466,7 @@ async fn process_target(
         application: application(i, p),
         clone_source: i.source_instance_id,
         for_create,
-    })
+    }
 }
 
 /// FrankenPHP's root and application folder; none for a Project that serves no web.
@@ -584,7 +593,8 @@ async fn create_phases(
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
                     .await?
                     .map(|t| t.token);
-            let conn = conn_params(&i, &p).await?;
+            let domain = instance_domain(&i).await?;
+            let conn = conn_params(&i, &p, domain.as_deref()).await?;
             if let Some(archive) = &seed_archive {
                 seed_archive_on_node(state, &i.node, archive).await?;
             }
@@ -592,12 +602,17 @@ async fn create_phases(
             // The node serves the Instance's PHP and Bun minors before the container records them.
             let runtime = runtime_selection(&i).await?;
             crate::operations::ensure_runtimes(state, &i.node).await?;
-            let plan = jobs::plan_instance_processes(&process_target(&i, &p, true).await?).await?;
-            let nested = nested_fleet(&i, &p).await?;
-            let candidate = crate::db::nested_fleets::instance(i.id)
+            let membership = crate::db::nested_fleets::instance(i.id)
                 .await
-                .map_err(db_err)?
-                == Some(true);
+                .map_err(db_err)?;
+            let candidate = membership == Some(true);
+            let plan = jobs::plan_instance_processes(&process_plan_target(&i, &p, true, candidate))
+                .await?;
+            let nested = if membership.is_some() {
+                crate::db::nested_fleets::get(p.id).await.map_err(db_err)?
+            } else {
+                None
+            };
             let adopt = if candidate {
                 Some(stage_source(&i.node).await?)
             } else {
@@ -620,7 +635,7 @@ async fn create_phases(
                 "steps": steps,
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),
-                "dev_env": {"domain": instance_domain(&i).await?},
+                "dev_env": {"domain": domain},
                 // A staged default takes its seed as the default does.
                 "seed": i.is_default() || candidate,
                 "php_index": php_index_policy(&i, &p),
@@ -913,7 +928,7 @@ async fn vm_create_params(
         "source_token": source_token,
         "base_branch": base_branch,
         "agent_home_files": files,
-        "conn": conn_params(i, p).await?,
+        "conn": conn_params(i, p, instance_domain(i).await?.as_deref()).await?,
         "remote_control": remote_control_params(state, i).await?,
     }))
 }
@@ -1128,7 +1143,7 @@ async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, Job
 
 /// What `instance.create` sends for the Instance's Conn Server: the node address and port reserved at admission, the
 /// server's label `<instance>.<project slug>` and the workspace project's title.
-async fn conn_params(i: &Instance, p: &Project) -> Result<Value, JobError> {
+async fn conn_params(i: &Instance, p: &Project, domain: Option<&str>) -> Result<Value, JobError> {
     let env = crate::db::conn::get(i.id)
         .await
         .map_err(db_err)?
@@ -1138,13 +1153,13 @@ async fn conn_params(i: &Instance, p: &Project) -> Result<Value, JobError> {
                 "the Instance has no Conn Server port",
             )
         })?;
-    publication(i, p, &i.node, env.port).await
+    publication(i, p, &i.node, env.port, domain).await
 }
 
 /// Where a transfer's destination publishes the Instance's Conn Server: its address and the port reserved there.
 pub async fn conn_publication(i: &Instance, node: &str, port: u16) -> Result<Value, JobError> {
     let p = project_by_id(i.project_id).await?;
-    publication(i, &p, node, port).await
+    publication(i, &p, node, port, instance_domain(i).await?.as_deref()).await
 }
 
 async fn publication(
@@ -1152,21 +1167,14 @@ async fn publication(
     p: &Project,
     node: &str,
     port: u16,
+    domain: Option<&str>,
 ) -> Result<Value, crate::operations::JobError> {
     let host = crate::db::get_node(node)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("node {node} was removed"))?
         .host;
-    let domain = instance_domain(i).await?;
-    Ok(publication_payload(
-        i,
-        p,
-        &host,
-        node,
-        port,
-        domain.as_deref(),
-    ))
+    Ok(publication_payload(i, p, &host, node, port, domain))
 }
 
 /// The `conn` order: where the proxy listens, the server's label and title, and the Instance's Orbit identity, which

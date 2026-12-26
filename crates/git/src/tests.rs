@@ -3848,6 +3848,22 @@ fn counted_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::
 }
 
 #[test]
+fn seed_cleanliness_counts_untracked_and_tracked_changes() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let clean = || worktree_clean(&s.system, tree.to_str().unwrap(), None).unwrap();
+    assert!(clean());
+    let extra = tree.join("extra");
+    std::fs::write(&extra, "new").unwrap();
+    assert!(!clean());
+    std::fs::remove_file(extra).unwrap();
+    std::fs::write(tree.join("a.txt"), "changed").unwrap();
+    assert!(!clean());
+    git(&tree, &["add", "a.txt"]);
+    assert!(!clean());
+}
+
+#[test]
 fn source_identity_matches_origin_without_disclosing_it_and_counts_gitlinks() {
     let s = scratch();
     let (tree, first, _) = work(&s);

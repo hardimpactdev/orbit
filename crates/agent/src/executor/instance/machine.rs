@@ -2135,9 +2135,9 @@ fi
     fn write_manifest(&mut self, commit: &str) -> Result<(), ActionError> {
         let started = Instant::now();
         let at = git_at(&self.project, &self.name)?;
-        let state = read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?;
+        let clean = orbit_git::worktree_clean(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))
+            .map_err(git_error)?;
         tracing::info!(worktree_ms = started.elapsed().as_millis(), "seed worktree");
-        let clean = !state.workspace.dirty && state.untracked == 0;
         let manifest = json!({
             "instance_id": self.id,
             "commit": commit,
