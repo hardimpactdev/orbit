@@ -152,7 +152,7 @@ cases:
               - {path: result.instances, equals: 1}
               - {path: result.address, not_null: true}
     expect:
-      # Single owner in the Gateway: the server record and its database name app-prod and the new address.
+      # Single owner in the Hub: the server record and its database name app-prod and the new address.
       - api:
           method: GET
           path: database-servers/proof-xfer-pg

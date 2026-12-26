@@ -2,10 +2,10 @@
 # and idempotent unregistration (DELETE /api/v1/conn/environments/{environment}).
 #
 # The registered server is a stub: no Conn Server installed on the gateway node serves its environment, so the
-# node's Technician refuses the held session (`conn.host_session_issue`) and the read answers
-# 409 conn.environment_unavailable. The Gateway never falls back to the server's pairing API: the stub serves no
+# node's Orbit Agent refuses the held session (`conn.host_session_issue`) and the read answers
+# 409 conn.environment_unavailable. The Hub never falls back to the server's pairing API: the stub serves no
 # `/api/auth/pairing-token` or `/oauth/token` and records that neither was asked. The issued, cached and revoked
-# session is proved by the Gateway's conn tests with a fake Technician.
+# session is proved by the Hub's conn tests with a fake Orbit Agent.
 command: conn:environment:register
 commands:
   - conn:environment:unregister
@@ -21,9 +21,9 @@ cases:
     exclusive: true
     covers:
       - "POST /api/v1/conn/environments verifies the host Conn Server, stores the environment, and answers its view"
-      - "GET /api/v1/conn/environments/{environment}/session issues only through the host node's Technician: with no Conn Server on the node serving the environment it refuses 409 conn.environment_unavailable, and asks the server for no pairing link or token exchange"
+      - "GET /api/v1/conn/environments/{environment}/session issues only through the host node's Orbit Agent: with no Conn Server on the node serving the environment it refuses 409 conn.environment_unavailable, and asks the server for no pairing link or token exchange"
       - "DELETE /api/v1/conn/environments/{environment} revokes held sessions, logs out the admin session, and removes the row"
-    summary: Register a stub host Conn Server on the gateway node, read a held session that its Technician cannot issue without any pairing mint, then unregister it cleanly.
+    summary: Register a stub host Conn Server on the gateway node, read a held session that its Orbit Agent cannot issue without any pairing mint, then unregister it cleanly.
     setup:
       - http_stub:
           as: conn_stub

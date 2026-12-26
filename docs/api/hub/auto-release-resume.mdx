@@ -8,7 +8,7 @@ description: "Resume automatic Hub releases after a failure pause."
 Clear the pause on [automatic releases and fleet rollouts](/concepts/fleet-releases). An enabled worker checks the source again and retries any outstanding rollout.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/hub/release-automation/resume"
+curl -s -X POST "$HUB/api/v1/hub/release-automation/resume"
 ```
 
 ## Behavior

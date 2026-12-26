@@ -38,7 +38,7 @@ cases:
     exclusive: true
     covers: [main, succeeded]
     timeout: 600
-    summary: Creating and then deleting an unused PostgreSQL server removes the server container and Gateway record.
+    summary: Creating and then deleting an unused PostgreSQL server removes the server container and Hub record.
     setup:
       - api:
           method: POST

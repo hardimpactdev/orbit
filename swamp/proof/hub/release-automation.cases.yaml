@@ -14,7 +14,7 @@ cases:
     batch: fresh-fleet
     exclusive: true
     covers: [status, fleet-status, enable, disable, resume-refusal]
-    summary: The clone can enable and disable native Gateway release automation and cannot resume without a pause.
+    summary: The clone can enable and disable native Hub release automation and cannot resume without a pause.
     act:
       - mcp:
           tool: hub-auto-release-enable

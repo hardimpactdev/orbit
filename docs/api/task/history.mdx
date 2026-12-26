@@ -9,7 +9,7 @@ Read what a task's agents did, attempt by attempt, after the task instance is go
 <Note>Hub stores an export only on a best-effort capture before it parks or removes an awake task instance. An attempt that was never captured reads `unavailable`, so an attempt may have no export. A capture that fails or ends part-way stores what it read as `incomplete`, possibly with no entries.</Note>
 
 ```bash
-curl -s "$GATEWAY/api/v1/tasks/1/history?limit=5"
+curl -s "$HUB/api/v1/tasks/1/history?limit=5"
 ```
 
 | Argument | Meaning |
@@ -33,7 +33,7 @@ Every `history`, of an attempt or a child thread, has one `status`:
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)). The answer holds conversation content, so the tasks extension checks Gateway access again.
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)). The answer holds conversation content, so the tasks extension checks Hub access again.
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Scope**: A task reads the attempts of its own agents, its subtasks' included. A subtask reads only the attempts of its own agents, as its [`task:show`](/api/task/show) evidence does. An attempt of another task is never read: naming one answers `404 not_found`, as an unknown attempt does.
 - **Passive**: The read uses stored records only. It never wakes the task instance, opens a Conn session, pulls metrics or starts an Operation.
@@ -47,7 +47,7 @@ Every `history`, of an attempt or a child thread, has one `status`:
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found, or `attempt` is not an attempt of the task. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `422` | `validation_failed` | Invalid task identifier, `attempt`, `limit` or `cursor`, or an unknown argument. |

@@ -202,7 +202,7 @@ cases:
     covers:
       - "With a client key, AI Router forwarding writes /etc/codex/config.toml into a development Instance: the bridge forwarder as Codex's provider, authenticated by an auth.command that prints ROUTER_TOKEN (no env_key, no token in the file)"
       - "The app-dev runtime folder gives every container the pinned Codex package: the Conn Server's PATH resolves codex to /opt/orbit-runtime/codex/0.180.0/bin/codex, with the Code Mode host codex-code-mode-host beside it"
-      - "Codex in the Conn Server's environment fetches GET /v1/models?client_version=<version> through the bridge forwarder and the Gateway relay, and lists the router's catalogue entries (models[].slug)"
+      - "Codex in the Conn Server's environment fetches GET /v1/models?client_version=<version> through the bridge forwarder and the Hub relay, and lists the router's catalogue entries (models[].slug)"
     summary: >-
       Configure AI Router against a stub that serves Codex's catalogue, create a development Instance, and run the
       container's Codex as the Conn Server would: it lists the stub's model through the forwarder.

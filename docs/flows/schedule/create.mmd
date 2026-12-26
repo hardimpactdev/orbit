@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Schedule target<br/>Instance container or node · systemd
   C->>GW: schedule:create<br/>POST /api/v1/schedules

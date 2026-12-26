@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane B icon=cloud pill=bus tone=teal
   %% lane D icon=server pill=records tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>live events · notices
-  participant D as Database<br/>Gateway records
+  participant D as Database<br/>Hub records
   C->>GW: tool:pin<br/>PATCH /api/v1/tools/{tool}
   %%> Request:
   %%> - JSON body `{pinned: true | false}` with no unknown fields

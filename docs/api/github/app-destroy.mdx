@@ -2,13 +2,13 @@
 title: "github:app:destroy"
 sidebarTitle: "github:app:destroy"
 openapi: "/openapi.json DELETE /api/v1/github/app"
-description: "Delete the GitHub App's stored identity, encrypted key, webhook secret, and installations from this Gateway."
+description: "Delete the GitHub App's stored identity, encrypted key, webhook secret, and installations from this Hub."
 ---
 
-Delete the GitHub App's identity, encrypted private key, encrypted webhook secret, installation list, and any pending registration from this Gateway.
+Delete the GitHub App's identity, encrypted private key, encrypted webhook secret, installation list, and any pending registration from this Hub.
 
 ```bash
-curl -sS -X DELETE "https://gateway.orbit/api/v1/github/app" \
+curl -sS -X DELETE "https://hub.orbit/api/v1/github/app" \
  
 ```
 
@@ -16,9 +16,9 @@ curl -sS -X DELETE "https://gateway.orbit/api/v1/github/app" \
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). Also available as MCP tool `github-app-destroy`.
 - **Activity**: Recorded as `github:app:destroy` without secrets. Makes no GitHub API call, no node contact, and starts no Operation.
-- **Local-only removal**: Deletes only this Gateway's copy of the App and any pending registration in a single database transaction. GitHub offers no API to delete an App registration, so the App stays on GitHub (and on any other owner) until deleted manually.
+- **Local-only removal**: Deletes only this Hub's copy of the App and any pending registration in a single database transaction. GitHub offers no API to delete an App registration, so the App stays on GitHub (and on any other owner) until deleted manually.
 - **Response (`200 OK`)**: Returns the forgotten App's public identity and `settings_url` (the GitHub page where the owner can delete the App registration), with `installations: []`, `installations_status: "unknown"`, `observed_at: null`, and no secrets.
-- **Missing App**: Returns `404 github.app_missing` if the Gateway has no stored App.
+- **Missing App**: Returns `404 github.app_missing` if the Hub has no stored App.
 
 ## Flow
 
@@ -34,5 +34,5 @@ curl -sS -X DELETE "https://gateway.orbit/api/v1/github/app" \
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
-| `404` | `github.app_missing` | The Gateway has no GitHub App. |
+| `404` | `github.app_missing` | The Hub has no GitHub App. |
 | `500` | `internal` | Internal database error. |

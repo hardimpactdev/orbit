@@ -1,5 +1,5 @@
 # Correction of an approved task on its open pull request (`task:request-changes`, POST
-# /api/v1/tasks/{task}/request-changes and MCP `task-request-changes`): checks the caller's Gateway access first, then
+# /api/v1/tasks/{task}/request-changes and MCP `task-request-changes`): checks the caller's Hub access first, then
 # validates the body before it looks up the task, refuses the legacy body that names only the deprecated
 # review_approval_id (422 tasks.head_sha_required), refuses every task that is not a top-level automated task waiting
 # for review on the head of its open published pull request, and never offers the action or a head on an ineligible
@@ -10,7 +10,7 @@
 # tasks.pull_request_not_open), a failed dequeue or unreadable GitHub (503 tasks.github_unavailable) with nothing
 # recorded, a replay after the pull request advanced, a conflicting replay (409 tasks.idempotency_conflict), and the
 # fixup round that wakes the sleeping copy, runs a fresh implementer, check and reviewer and fast-forwards the same pull
-# request are proven by the Gateway's isolated workflow tests in crates/hub/src/api/tasks_request_changes_tests.rs
+# request are proven by the Hub's isolated workflow tests in crates/hub/src/api/tasks_request_changes_tests.rs
 # and the merge queue tests in crates/hub/src/api/extensions_tests/tasks_merge. A pull request that closed or was
 # replaced during the round failing closed without a replacement is unit-tested in
 # crates/hub-projects/src/github/task_pr.rs, a rejected non-fast-forward push in
@@ -271,11 +271,11 @@ cases:
     batch: no-grant
     exclusive: true
     covers:
-      - "GET /api/v1/tasks/{task} from app-prod without Gateway access refuses 403 node_access.required, so the read never offers request_changes, a head_sha or a review_approval_id"
-      - "POST /api/v1/tasks/{task}/request-changes from app-prod without Gateway access refuses 403 node_access.required before the body is validated or a request_id replayed"
-      - "MCP task-request-changes from app-prod without Gateway access refuses 403 node_access.required"
+      - "GET /api/v1/tasks/{task} from app-prod without Hub access refuses 403 node_access.required, so the read never offers request_changes, a head_sha or a review_approval_id"
+      - "POST /api/v1/tasks/{task}/request-changes from app-prod without Hub access refuses 403 node_access.required before the body is validated or a request_id replayed"
+      - "MCP task-request-changes from app-prod without Hub access refuses 403 node_access.required"
       - "the refusals start no Operation and leave the task unchanged"
-    summary: Verify task:request-changes refuses a caller without Gateway access over HTTP and MCP, with no Operation and no change to the task.
+    summary: Verify task:request-changes refuses a caller without Hub access over HTTP and MCP, with no Operation and no change to the task.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}

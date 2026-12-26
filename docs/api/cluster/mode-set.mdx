@@ -8,17 +8,17 @@ description: "Switch an active Cluster between Router and direct-HTTPS routing w
 Select how clients reach an active Cluster's private names. In `router` mode, each name resolves to the Router's WireGuard address. In `direct` mode, each name resolves to its owner's WireGuard address. The owner accepts HTTPS clients from the WireGuard network. Cluster members get the same `10.44.x.x` answers on the LAN.
 
 ```bash
-curl -s -X PUT "$GATEWAY/api/v1/clusters/1/mode" -d '{"mode": "direct"}'
-curl -s -X PUT "$GATEWAY/api/v1/clusters/1/mode" -d '{"mode": "router", "router": "beast"}'
+curl -s -X PUT "$HUB/api/v1/clusters/1/mode" -d '{"mode": "direct"}'
+curl -s -X PUT "$HUB/api/v1/clusters/1/mode" -d '{"mode": "router", "router": "beast"}'
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Sync or async**: Returns `200 OK` when the Cluster is already in the requested mode, or `202 Accepted` with a `cluster.mode_set` Operation.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-mode-set`.
 - **Explicit only**: Only this request selects `direct`. A missing, failed or cleared Router never does. Leaving `direct` always names its Router.
-- **Capability**: Before changing anything, every member's Technician must report the direct-client capability in its probe answer. An older Technician fails the Operation with `cluster.direct_capability_missing`.
+- **Capability**: Before changing anything, every member's Orbit Agent must report the direct-client capability in its probe answer. An older Orbit Agent fails the Operation with `cluster.direct_capability_missing`.
 - **Proved names only**: Each name is probed by its owner on port 443 of its WireGuard address, trusting only the Fleet Root CA, first with a deny-all policy (expect a refusal) and then with the real policy (expect access). A Cluster TLD has no single owner, so `direct` refuses it (`cluster.direct_tld_ambiguous`). Private DNS never publishes an unproved direct answer.
 - **Staged cutover**: The current path keeps serving until the new one is proved and published, then Orbit waits the private DNS TTL plus one second before withdrawing the old path.
 - **Failure recovery**: A failure before publication restores the stored DNS answers, member policies and routing. If the cutover is interrupted after it recorded `direct` with `router_status: withdrawing`, run the same request again. The retry trusts nothing it staged before. It proves every name again while the retiring Router keeps serving, publishes the proved answers, and only then withdraws the Router.

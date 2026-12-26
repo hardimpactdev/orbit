@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/tools/{tool}"
 description: "Show one Tool and the Processes that run it."
 ---
 
-Use `tool:show` to read one [Tool](/concepts/tools) by its numeric ID, with the Processes that run its program. It reads only the Gateway's records and contacts no node.
+Use `tool:show` to read one [Tool](/concepts/tools) by its numeric ID, with the Processes that run its program. It reads only the Hub's records and contacts no node.
 
 ```sh
-curl https://gateway.example/api/v1/tools/7
+curl https://hub.example/api/v1/tools/7
 ```
 
 ## Response

@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Instance container<br/>journalctl
   C->>GW: schedule:logs<br/>GET /api/v1/schedules/{schedule}/logs
@@ -41,6 +41,6 @@ sequenceDiagram
       GW-->>C: 200 OK<br/>id · name · lines · output · truncated
     else agent error or timeout
       A--xGW: Error reply or timeout
-      GW--xC: 502 Bad Gateway<br/>agent schedule.* code or schedule.logs_failed
+      GW--xC: 502 Bad Hub<br/>agent schedule.* code or schedule.logs_failed
     end
   end

@@ -3,9 +3,9 @@ title: "Tools"
 description: "Optional host packages Orbit manages on a Node, signed apt repositories, release binaries, and the self-updating orbit-agent core Tool."
 ---
 
-A **Tool** is a host package or release binary that the Gateway manages on one Node, named by `(node, manager, package)`. Orbit registers only packages you install or adopt. A scan reports installed packages without taking them over.
+A **Tool** is a host package or release binary that the Hub manages on one Node, named by `(node, manager, package)`. Orbit registers only packages you install or adopt. A scan reports installed packages without taking them over.
 
-The Gateway owns intent: which Tools exist, which packages Orbit owns, and which versions are pinned. The desired version of each Tool, including `orbit-agent` and the Conn Server, lives only in the Gateway database. The agent on the Node carries out each step and reports what it found. The Gateway records the result and compares it with the state the agent reports, so [`node:converge`](/api/node/converge) sends only the Tools that differ and [`node:show`](/api/node/show) shows their drift.
+The Hub owns intent: which Tools exist, which packages Orbit owns, and which versions are pinned. The desired version of each Tool, including `orbit-agent` and the Conn Server, lives only in the Hub database. The agent on the Node carries out each step and reports what it found. The Hub records the result and compares it with the state the agent reports, so [`node:converge`](/api/node/converge) sends only the Tools that differ and [`node:show`](/api/node/show) shows their drift.
 
 ## Tool records
 
@@ -29,7 +29,7 @@ An apt repository record has its own `status`: `adding` while it is published, `
 
 | Endpoint | What it does |
 | --- | --- |
-| [`tool:list`](/api/tool/list), [`tool:show`](/api/tool/show) | Read a node's Tools from the Gateway. |
+| [`tool:list`](/api/tool/list), [`tool:show`](/api/tool/show) | Read a node's Tools from the Hub. |
 | [`tool:install`](/api/tool/install) | Install an apt package or release binary as a Tool Orbit owns. |
 | [`tool:adopt`](/api/tool/adopt) | Take ownership of an apt package that is already installed. |
 | [`tool:update`](/api/tool/update) | Change a Tool's version or source, including the agent's version. |
@@ -56,17 +56,17 @@ An apt repository record has its own `status`: `adding` while it is published, `
 
 Orbit separates policy from observed host state so clients stay in sync over [live events](/concepts/live-events) while physical macOS workstations stay useful offline.
 
-- **Policy flows down from the Gateway.** The Gateway owns which Tools and Processes are adopted, their `pinned` flags, and any version pins. Whenever policy changes (`tool:adopt`, `tool:pin`, `tool:install`, `tool:update`, `tool:remove`), the Gateway commits the record, publishes `tool.created`, `tool.updated`, or `tool.deleted` to live clients, and sends a node-scoped `orbit.agent.<node>.managed.changed` notice. `orbit-agent` re-fetches its managed inventory and persists a local policy cache on disk. It retries a failed fetch until one succeeds, and fetches again every 30 minutes in case a notice was lost.
-- **Observed reality flows up from the Node.** `orbit-agent` reads local CPU, memory, and disk directly from macOS and keeps one observed snapshot of installed versions, `available_version`, `needs_quit`, `updates_checked_at`, and Process state. Fast 30-second node state reports reuse cached update availability without hitting external registries; upstream outdated checks run on startup, every 30 minutes, after any local or Gateway mutation, on policy change, and on manual check.
+- **Policy flows down from the Hub.** The Hub owns which Tools and Processes are adopted, their `pinned` flags, and any version pins. Whenever policy changes (`tool:adopt`, `tool:pin`, `tool:install`, `tool:update`, `tool:remove`), the Hub commits the record, publishes `tool.created`, `tool.updated`, or `tool.deleted` to live clients, and sends a node-scoped `orbit.agent.<node>.managed.changed` notice. `orbit-agent` re-fetches its managed inventory and persists a local policy cache on disk. It retries a failed fetch until one succeeds, and fetches again every 30 minutes in case a notice was lost.
+- **Observed reality flows up from the Node.** `orbit-agent` reads local CPU, memory, and disk directly from macOS and keeps one observed snapshot of installed versions, `available_version`, `needs_quit`, `updates_checked_at`, and Process state. Fast 30-second node state reports reuse cached update availability without hitting external registries; upstream outdated checks run on startup, every 30 minutes, after any local or Hub mutation, on policy change, and on manual check.
 - **Orbit's own apps come from the record.** `orbit-agent` does not scan for the apps Orbit installs itself (manager `orbit`). The managed inventory carries their installed version, status and failed operation, and `Orbit.app` lists them with the label Orbit. A failed install or update stays visible there, even when no version was ever installed. `Orbit.app` offers no update for these apps.
-- **One local mutation lock, no backfilled Operations.** Local actions from `Orbit.app` (upgrading adopted tools or controlling managed Processes) execute directly in `orbit-agent` behind the same local mutex that serializes incoming Gateway orders, working identically online and offline. They do not create Gateway Operations or backfill `operations` or `activities`. Instead, `orbit-agent` pushes the refreshed snapshot straight to `Orbit.app` over local IPC and reports the new versions upward in node state.
-- **Reconciliation on reconnect.** When the Gateway receives updated observed state from a node, it refreshes only already-adopted Tools (never re-adopting Tools removed while offline), emits `tool.updated` only when a visible field changes (not on no-op check timestamp ticks), and never echoes `managed.changed` back to the node.
+- **One local mutation lock, no backfilled Operations.** Local actions from `Orbit.app` (upgrading adopted tools or controlling managed Processes) execute directly in `orbit-agent` behind the same local mutex that serializes incoming Hub orders, working identically online and offline. They do not create Hub Operations or backfill `operations` or `activities`. Instead, `orbit-agent` pushes the refreshed snapshot straight to `Orbit.app` over local IPC and reports the new versions upward in node state.
+- **Reconciliation on reconnect.** When the Hub receives updated observed state from a node, it refreshes only already-adopted Tools (never re-adopting Tools removed while offline), emits `tool.updated` only when a visible field changes (not on no-op check timestamp ticks), and never echoes `managed.changed` back to the node.
 
 <div className="flow-at" data-chart="tool/sync"></div>
 
 ## Ownership
 
-A Tool owns its package only when Orbit installed it or you adopted it with [`tool:adopt`](/api/tool/adopt). The record shows this as `owned`, and the Gateway sends it to the agent as `package_owned`.
+A Tool owns its package only when Orbit installed it or you adopted it with [`tool:adopt`](/api/tool/adopt). The record shows this as `owned`, and the Hub sends it to the agent as `package_owned`.
 
 - An install or converge never takes over a present package Orbit does not own (`tool.package_already_installed`). Adopt it first.
 - An update needs ownership (`tool.state_invalid`).
@@ -74,7 +74,7 @@ A Tool owns its package only when Orbit installed it or you adopted it with [`to
 
 ## Reserved packages
 
-Some apt packages belong to the Node itself, and no Tool may install, update, adopt, or remove them. The agent reports them in its node state, and the Gateway refuses a write to one before it records anything. The agent refuses it again on the Node.
+Some apt packages belong to the Node itself, and no Tool may install, update, adopt, or remove them. The agent reports them in its node state, and the Hub refuses a write to one before it records anything. The agent refuses it again on the Node.
 
 | Code | Packages |
 | --- | --- |
@@ -93,7 +93,7 @@ The agent checks apt's own candidate against the constraint; it never picks an o
 | --- | --- |
 | Install or converge | Refused: `tool.version_constraint_blocked`. Nothing changes. |
 | Update without a `desired_version` | Succeeds with `outcome: blocked_by_constraint`. The installed version stays. |
-| Any write with a `desired_version` | The Gateway refuses a `desired_version` outside the range (`422 tool.version_constraint_blocked`). |
+| Any write with a `desired_version` | The Hub refuses a `desired_version` outside the range (`422 tool.version_constraint_blocked`). |
 
 An installed version outside the constraint fails the write with `tool.installed_version_constraint_violated`, and one that cannot be compared with `tool.installed_version_unparseable`. A Tool keeps its constraint: an install or adoption that names another one is refused (`tool.constraint_conflict`). Release and agent Tools install their pinned version and take no constraint (`tool.constraint_invalid`). [`node:converge`](/api/node/converge) counts a Tool with a constraint as matching when the installed version is inside it.
 
@@ -107,7 +107,7 @@ An install or update reads the package with `dpkg-query`, updates the package in
 
 ## apt repositories
 
-A signed apt repository is a record of its own on one Node, added with [`tool:apt-repository-add`](/api/tool/apt-repository-add). Its definition has `name`, `uris`, `suites`, `components`, optional `architectures`, `signing_key.url`, the 40 or 64 hex primary `signing_key.fingerprint`, and an optional `auth` login for a private repository. The Gateway stores the login encrypted, sends it only in sealed orders to the agent, and never shows it.
+A signed apt repository is a record of its own on one Node, added with [`tool:apt-repository-add`](/api/tool/apt-repository-add). Its definition has `name`, `uris`, `suites`, `components`, optional `architectures`, `signing_key.url`, the 40 or 64 hex primary `signing_key.fingerprint`, and an optional `auth` login for a private repository. The Hub stores the login encrypted, sends it only in sealed orders to the agent, and never shows it.
 
 Publishing reads the signing key into a private folder before writing anything. The downloaded keyring must hold the recorded primary key (`tool.repository_key_mismatch`). Only the recorded key, with its subkeys, goes into the keyring apt trusts, so an unverified key never signs packages. When a vendor rotates to a new key, update the recorded fingerprint. Publishing then:
 
@@ -145,7 +145,7 @@ When a Process fails its check, the Tool goes back to its previous version and e
 - An apt Tool's previous version is installed again when the repository still offers it (`tool.upgrade_rolled_back`). When it does not, the new version stays and the action fails with `tool.rollback_unavailable`.
 - A switch back that fails, or a Process that also fails on the previous version, is `tool.rollback_failed`. The Node then needs a person.
 
-On `tool.upgrade_rolled_back` during [`tool:install`](/api/tool/install) or [`tool:update`](/api/tool/update) of an installed owned Tool, the Gateway restores the previous intent: the Tool stays `installed` at its previous version and pin, with `error_code: "tool.upgrade_rolled_back"`.
+On `tool.upgrade_rolled_back` during [`tool:install`](/api/tool/install) or [`tool:update`](/api/tool/update) of an installed owned Tool, the Hub restores the previous intent: the Tool stays `installed` at its previous version and pin, with `error_code: "tool.upgrade_rolled_back"`.
 
 An action that leaves the Tool `unchanged` cycles nothing.
 
@@ -161,15 +161,15 @@ It takes the release Tools' pin: an exact `desired_version` and `release: {url, 
 4. Once the receipt is sent, starts a swap in the transient unit `orbit-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more.
 5. When the new agent fails its checks, flips `current` back and starts the previous version again.
 
-The heartbeat reports the running version, the binary digest, and the swap outcome. The Gateway waits up to 80 seconds for a swap's result. It checks for drift using the running version and the binary digest confirmed when the release was applied or verified.
+The heartbeat reports the running version, the binary digest, and the swap outcome. The Hub waits up to 80 seconds for a swap's result. It checks for drift using the running version and the binary digest confirmed when the release was applied or verified.
 
-On macOS Nodes (`platform: "macos"`), `orbit-agent` accepts only a 40-character lowercase Git commit SHA in `desired_version` and the Gateway's own verified retained signed `darwin-arm64` pin (`source: "orbit-agent"`, no `unit`), refusing external URLs, Linux URLs, unsigned digests, or unready retained archives before admitting an Operation (`422 tool.release_invalid`, `409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, or `503 hub.agent_assets_disabled`). Dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` download grant, and settles only when the reported `binary_sha256` matches the verified signed executable digest (distinct from the signed tarball digest; mismatches fail with `tool.agent_runtime_drift`). See [macOS agent rollouts](/concepts/fleet-releases#macos-agent-rollouts).
+On macOS Nodes (`platform: "macos"`), `orbit-agent` accepts only a 40-character lowercase Git commit SHA in `desired_version` and the Hub's own verified retained signed `darwin-arm64` pin (`source: "orbit-agent"`, no `unit`), refusing external URLs, Linux URLs, unsigned digests, or unready retained archives before admitting an Operation (`422 tool.release_invalid`, `409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, or `503 hub.agent_assets_disabled`). Dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` download grant, and settles only when the reported `binary_sha256` matches the verified signed executable digest (distinct from the signed tarball digest; mismatches fail with `tool.agent_runtime_drift`). See [macOS agent rollouts](/concepts/fleet-releases#macos-agent-rollouts).
 
 ### macOS fixed-path activation and signature checks
 
 On macOS, `orbit-agent` keeps immutable versioned copies at `/opt/orbit-agent/<version>/bin/orbit-agent` and activates the running executable at a fixed root-owned path, `/opt/orbit-agent/live/bin/orbit-agent`, with `/opt/orbit-agent/current -> live`. Keeping the resolved LaunchDaemon binary path constant preserves macOS privacy trust across upgrades. Both `current` and `live` are reserved version names case-insensitively (preventing APFS alias collisions; the agent refuses them with `tool.release_invalid`, and any version colliding with `live` with `tool.agent_version_conflict`).
 
-Before staging `<version>` and again before activating `/opt/orbit-agent/live/bin/orbit-agent`, the macOS agent runs `/usr/bin/codesign` (bounded timeout and output cap, without echoing raw `codesign` output into errors or logs) to enforce the Darwin Technician signing policy: `codesign --verify --strict --verbose=2 --test-requirement`, `codesign -dvv` (rejecting ad-hoc signatures and requiring `Identifier=dev.hardimpact.orbit.agent` or the earlier `dev.hardimpact.orbit-agent`, `TeamIdentifier=9SVJ4SYB9B`, hardened runtime on every code directory, a secure timestamp, and the 3-certificate Apple Developer ID Application chain), exact embedded designated requirement (`codesign -d -r-`), and zero entitlements (`codesign -d --entitlements - --xml`). Any failure refuses activation with `tool.agent_signature_invalid` before touching the running binary or `live`.
+Before staging `<version>` and again before activating `/opt/orbit-agent/live/bin/orbit-agent`, the macOS agent runs `/usr/bin/codesign` (bounded timeout and output cap, without echoing raw `codesign` output into errors or logs) to enforce the Darwin Agent signing policy: `codesign --verify --strict --verbose=2 --test-requirement`, `codesign -dvv` (rejecting ad-hoc signatures and requiring `Identifier=dev.hardimpact.orbit.agent` or the earlier `dev.hardimpact.orbit-agent`, `TeamIdentifier=9SVJ4SYB9B`, hardened runtime on every code directory, a secure timestamp, and the 3-certificate Apple Developer ID Application chain), exact embedded designated requirement (`codesign -d -r-`), and zero entitlements (`codesign -d --entitlements - --xml`). Any failure refuses activation with `tool.agent_signature_invalid` before touching the running binary or `live`.
 
 During a swap, the one-shot LaunchDaemon `<unit>-install` stages a fresh executable inode into `/opt/orbit-agent/live/bin/orbit-agent` (refusing symlinks, wrong ownership, or group/world write bits), updates `live` markers, points `current -> live`, restarts the agent, and requires a fresh active PID running `/opt/orbit-agent/live/bin/orbit-agent` whose health file matches `pid`, `runtime_version`, `sha256`, and `exe` within 30 seconds and stays active for 5 more. If `current` disagrees with the running layout, prepare refuses with `tool.agent_runtime_drift`. On activation or health failure, the swap restores the previous version in its prior layout (`live` or versioned folder, re-verifying signature and digest when restoring `live`) and reports `rolled_back` (with `tool.agent_signature_invalid`, `tool.agent_replace_failed`, or `tool.agent_health_check_failed`) or `rollback_failed` (`tool.agent_rollback_failed`). Post-install cleanup sweeps stale `.orbit-agent.*.stage` files and keeps the active version, `previous`, any recorded recovery version, and versions held by running executables, skipping pruning during a same-version fixed-path swap.
 
@@ -198,7 +198,7 @@ A write that App Management blocks fails with `tool.app_management_denied`. The 
 
 ## Agent actions
 
-The Gateway sends these actions to the node's agent. Each result reports the installed version, its source, and digests so a repeat with the same intent is `unchanged` and the Gateway can compare it with the observer.
+The Hub sends these actions to the node's agent. Each result reports the installed version, its source, and digests so a repeat with the same intent is `unchanged` and the Hub can compare it with the observer.
 
 | Kind | Params | Result |
 | --- | --- | --- |

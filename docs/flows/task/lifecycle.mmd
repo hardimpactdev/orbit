@@ -1,6 +1,6 @@
 sequenceDiagram
   %% kind: tasks.lifecycle
-  %% internal: `tasks.lifecycle` names the whole journey of one task across its commands and Gateway reactions; it is not an Operation, HTTP endpoint or MCP tool. Each step names the chart that owns its detail: `task/update`, `task/start`, `task/publish-and-merge`, `task/complete` and `task/cancel`
+  %% internal: `tasks.lifecycle` names the whole journey of one task across its commands and Hub reactions; it is not an Operation, HTTP endpoint or MCP tool. Each step names the chart that owns its detail: `task/update`, `task/start`, `task/publish-and-merge`, `task/complete` and `task/cancel`
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane I icon=server pill=instance tone=amber
   %% lane GH icon=cloud pill=external tone=teal
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   participant I as Task Instance<br/>Conn Server · agents
   participant GH as GitHub<br/>pull request · webhooks
@@ -24,7 +24,7 @@ sequenceDiagram
   %%> - objectives belong to one task. Reject an empty list, repeated slug IDs or positions, blank titles or checks, missing verification, unsafe directories or directories without a command (422 validation_failed). Save by position with checked false.
   %%> - a task created in `todo` must already meet the todo brief contract (see `task/update`)
   %%> - Draft submission and provenance fields require backlog. Only a requested draft can advance automatically. A draft can have readiness issues.
-  %%> - a draft's `repo` must be the Project's GitHub repository (`422 tasks.repository_mismatch`), and a draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one
+  %%> - a draft's `repo` must be the Project's GitHub repository (`422 tasks.repository_mismatch`), and a draft with a `source_link` needs Hub access (`403 node_access.required`), so a task instance cannot submit one
   %%> - Replaying the same submission_id and normalized request returns the same task (201). A different request fails with 409 tasks.submission_conflict. Adding start: true requests the start once.
   %%> - `start: true` without a `submission_id` is refused `422 validation_failed`
   alt refused
@@ -35,26 +35,26 @@ sequenceDiagram
     %%> - `number`, the task's permanent number within its Project, from the Project's own counter in the same transaction. A refused or rolled-back create takes none, a replayed submission keeps its task's, and deleting a task never frees one. Clients build the short ID from the Project's current `code`; `id` stays the key everywhere
     %%> - a task created in `todo` records `todo_since` and `ready_at`
     %%> - in the same transaction, a draft's provenance and its submission keyed by caller, `submission_id` and request fingerprint; a refusal or failure records none of them. `base_ref` and `base_commit` are provenance only and pin no checkout
-    %%> - Save and start records start_requested_at once. After commit and on restart the Gateway promotes requested drafts that pass the todo checks. An invalid draft keeps its request and readiness issues until corrected. Ordinary drafts stay in backlog.
+    %%> - Save and start records start_requested_at once. After commit and on restart the Hub promotes requested drafts that pass the todo checks. An invalid draft keeps its request and readiness issues until corrected. Ordinary drafts stay in backlog.
     G-->>C: 201 Created<br/>status · todo_readiness
     %%> Result:
     %%> - a `backlog` task shows `todo_readiness`: whether it can move to `todo` and each issue that stops it
-    %%> - `provenance` shows a draft's recorded provenance; reads show its `source_link` only to a caller with Gateway access
+    %%> - `provenance` shows a draft's recorded provenance; reads show its `source_link` only to a caller with Hub access
     %%> - `start_requested_at` shows a requested start that has not gone through or failed for good, such as a Save and start waiting in `backlog`
   end
   opt read a task or list tasks
-    C->>G: task:show or task:list<br/>GET · same Gateway access as start, complete and cancel
+    C->>G: task:show or task:list<br/>GET · same Hub access as start, complete and cancel
     G->>D: Read task, reservation and Instance<br/>current Conn environment and agent binding
-    alt Gateway denies task access
+    alt Hub denies task access
       G--xC: 403 Forbidden
     else task ended or required Project, authority or Instance identity cannot be verified
       G-->>C: No actions
     else authorized open task
       Note over G: Offer move to todo on backlog readiness<br/>complete and cancel follow their command guards
       Note over G: Start follows the retry or todo guard<br/>check runner admission for a new Instance even when queued
-      G-->>C: Lifecycle, attention, readiness and actions<br/>independent of Station availability
+      G-->>C: Lifecycle, attention, readiness and actions<br/>independent of Conn Server availability
     end
-    Note over G: Report power, setup and instance_state separately without waking<br/>Station requires awake, ready, online, direct access and matching conversation
+    Note over G: Report power, setup and instance_state separately without waking<br/>Conn Server requires awake, ready, online, direct access and matching conversation
     %%> What it does:
     %%> - `hub.instance_state` tells `unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` and `unknown` apart; `waking` is a task wake only, never another Operation that holds the task instance (see `task/wake`)
     %%> - `hub.instance_id` names the verified task instance that state describes, and is null when none is verified, including for a restricted copy that exists under the task's reserved name before the task records it: that copy reads `creating`, grants nothing and is never wakeable
@@ -165,7 +165,7 @@ sequenceDiagram
       else Check passed
         opt automated task
           G->>GH: Publish the locally checked commit as a draft
-          %%> - Export and push through the Gateway only. A failed publication stops review. See task/publish-and-merge.
+          %%> - Export and push through the Hub only. A failed publication stops review. See task/publish-and-merge.
           opt any objective requires_hosted_ci
             GH-->>G: Settled CI for this head · include red results and sanitized job tails
           end
@@ -193,14 +193,14 @@ sequenceDiagram
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start` (a first watchdog stall also records one automatic `stalled_turn` retry before parking for `task:start`)
   %%> - when Conn reports a failed turn, `turn_failed` includes the error class and code Conn supplied, each shortened to one printable line. With neither, the message is "The agent turn failed in Conn." Only `task:start` resends the turn
   %%> - the watchdog allows 30 minutes without progress for live runs and unsettled background work. Command output, output file growth, changes to durable work and child thread progress reset the timer when Conn reports them, even if thread counts and the Git diff stay flat
-  %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the receipt instructions for its role; after the work settles, the Gateway reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Gateway missed the same way (see `task/park-and-wake`)
+  %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the receipt instructions for its role; after the work settles, the Hub reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Hub missed the same way (see `task/park-and-wake`)
   %%> - the one nudge and the `missing_receipt` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)
   %%> - the reminder gives the same conversation the ordered task objectives, evidence instructions for its role and a fresh handoff ID. A repair already in progress gets one such reminder if its earlier instructions lacked the task objectives
-  Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Gateway restart
+  Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Hub restart
   %%> What it does:
   %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the count and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
   %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the round count kept (see `task/start`)
-  %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit`
+  %%> - both live in the task's stored workflow record, so a Hub restart keeps them; the restart's recovery never sends a turn held by `review_limit`
   %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
   %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at zero with no rejected commit; an approval resets the count
   G->>D: Final approval · waiting_for_review<br/>approved commit · no publication after a recorded merge
@@ -232,7 +232,7 @@ sequenceDiagram
   alt own pull request merged
     GH-)G: Merged webhook or live confirmation
     G->>D: Record merge · stop publication
-    %%> - Ignore a known different base branch. Gateway startup resumes recorded merges. For a missed webhook task:complete can check the recorded publication while waiting_for_review.
+    %%> - Ignore a known different base branch. Hub startup resumes recorded merges. For a missed webhook task:complete can check the recorded publication while waiting_for_review.
     opt running or reviewing without confirmation of the published head on the default branch
       G->>D: Hold with pull_request_merged until approval or task:complete
     end

@@ -22,7 +22,7 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
      - **PostgreSQL.** Checks for active sessions, replication slots, prepared transactions, subscriptions and login dependencies outside the databases being removed. PostgreSQL also refuses a drop if a new connection opens before the drop runs.
      - **MySQL.** Checks for active sessions on each schema and refuses to remove a login with grants on a schema outside the removal. When the owner is shared, it revokes only the grants for the schemas and test pool that were removed.
      - **Valkey.** Deletes the recorded user with `ACL DELUSER` and saves the updated ACL to the volume.
-  5. On success, deletes the `database_connections` row (cascading `database_users` and expired `database_test_leases`) and marks the Operation `succeeded`. On failure, marks the Operation and database `failed`. Retry `database:destroy` to finish removal. If the Gateway restarts during removal, the Operation ends with `operation.interrupted` and the database is also marked `failed`.
+  5. On success, deletes the `database_connections` row (cascading `database_users` and expired `database_test_leases`) and marks the Operation `succeeded`. On failure, marks the Operation and database `failed`. Retry `database:destroy` to finish removal. If the Hub restarts during removal, the Operation ends with `operation.interrupted` and the database is also marked `failed`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow

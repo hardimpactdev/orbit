@@ -28,7 +28,7 @@ sequenceDiagram
   %% kind: database_server.create
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as database agent
   C->>G: POST database server<br/>SLUG --node
@@ -74,7 +74,7 @@ sequenceDiagram
   %% kind: database.create
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as database agent
   C->>G: database:create SLUG --server
@@ -116,7 +116,7 @@ sequenceDiagram
   %% kind: database_user.create
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as database agent
   C->>G: Create or rotate a user
@@ -151,7 +151,7 @@ sequenceDiagram
   %% kind: instance.database_add
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as app-dev agent
   C->>G: PUT instances/ID/database-connections/SLUG
@@ -204,11 +204,11 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
 ## Built code compared
 
 `origin/main` (`crates/agent/src/executor/database.rs`, `roles/database.rs`, `roles/access.rs`,
-`executor/instance/attach.rs`; Gateway `api/databases.rs`, `api/instances/attachments.rs`, `operations/attach.rs`):
+`executor/instance/attach.rs`; Hub `api/databases.rs`, `api/instances/attachments.rs`, `operations/attach.rs`):
 
 - **Matches:** the `database` role installs Docker only; `database:server:create` runs the server. Every order's
   credentials are sealed to the target node's X25519 seal key (`Order::sealed`) over the auth-callout NATS bus (open
-  question 4 is resolved). The Gateway generates the admin password and keeps it encrypted (`database_servers.root_password`);
+  question 4 is resolved). The Hub generates the admin password and keeps it encrypted (`database_servers.root_password`);
   the node gets it for the first start in a 0600 file on its tmpfs that the agent removes once the container exists, then
   checks an admin login over TCP, makes the container again without the password and checks again. The server publishes on
   the node's private address (its `host`, which must be a private IPv4 address) and on the Instance bridge's address, never
@@ -220,7 +220,7 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
   `pg_authid` for unknown users (`database.name_conflict`), needs `wal_level=logical` for replication, sets exact grants and
   default privileges, and checks login and grants. The first start uses `--auth-local=peer --auth-host=scram-sha-256`.
   `database_server.create`, `database_server.destroy`, `database.create`, `database.destroy`, and `database_user.create`
-  resume across Gateway restarts (`database_user.create` stores its password in `operation_secrets` while in flight).
+  resume across Hub restarts (`database_user.create` stores its password in `operation_secrets` while in flight).
 - **Differs:**
   - `DB_HOST` is the Instance bridge's address when the server runs on the Instance's node, else the server node's private
     address. Orbit always uses the server's WireGuard address.

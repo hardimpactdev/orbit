@@ -5,9 +5,9 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
-  participant C as Capture surface<br/>Chrome · Commander Browser · native app · Conn panel
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant C as Capture surface<br/>Chrome · Conn's browser · native app · Conn panel
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: Resolve a capture to its target<br/>POST /api/v1/annotations/resolve-target
   %%> Request:
   %%> - JSON body `{"origin": "https://HOST", "surface": "chrome" | "commander_browser", "expected_target": {"project_id": 3, "instance_id": 9}}`; `expected_target` and its `instance_id` are optional
@@ -32,7 +32,7 @@ sequenceDiagram
     %%> - native app: the one Project whose `app_bundle_ids` holds the lowercased bundle ID exactly (`app_bundle_id`)
     %%> - panel: the enabled Orbit panel registered now in the Conn profile the calling node is bound to, and the Project its `orbitProject` slug names (`panel`); an `orbitProjectId` naming another Project is `ambiguous`; no registration, a disabled conn extension or a slug naming no Project is `unresolved`
     %%> - two Projects declaring one value are `ambiguous`: never the first
-    %%> - access: the caller reaches the target's Project; for an Instance it also holds grants to the Instance's node and to its worker node when it has one, or has Gateway authority
+    %%> - access: the caller reaches the target's Project; for an Instance it also holds grants to the Instance's node and to its worker node when it has one, or has Hub authority
     %%> Not included:
     %%> - no proxy chain or cycle, private or plain-HTTP proxy, other upstream port, path or address
     %%> - no suffix, wildcard, parent-domain or Instance-name guess; `instances.domain` alone never matches

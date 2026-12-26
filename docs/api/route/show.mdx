@@ -16,7 +16,7 @@ description: "Show one Route with its domain, target, and status."
 <div className="flow-at" data-chart="route/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Handled directly in `orbit-gateway`.
+- Handled directly in `orbit-hub`.
 - Replaced separate custom-proxy and analytics batched selects with a single SQLite lookup by numeric `id` returning `{ data }` without `meta.request_id`.
 - Kept failed-call Activity row recording (`error_code`, `request_id`) in the chart as not built yet.
 </Accordion>

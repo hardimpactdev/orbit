@@ -8,7 +8,7 @@ description: "Set the provider instance, model and effort a task's implementer o
 You can change either role's family or explicit model ID any time before the task ends. This request sets the implementer to follow Astra. The response shows the saved family key. Orbit chooses a release when it needs a concrete model for the guard or a new turn.
 
 ```bash
-curl -s -X PUT "$GATEWAY/api/v1/tasks/1/models/implementer" \
+curl -s -X PUT "$HUB/api/v1/tasks/1/models/implementer" \
   -H "Content-Type: application/json" \
   -d '{ "expected_revision": 0, "provider_instance_id": "codex", "model": "astra", "effort": "high" }'
 ```
@@ -49,7 +49,7 @@ For Neon, Orbit provisions the default Antigravity instance as `antigravity`. It
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Which task**: A top-level task that has not ended. A subtask is refused (`409 tasks.subtask_lifecycle`) because its task owns the agents, and an ended task is refused (`409 tasks.ended`). A task in any other status takes the change.
 - **One selection per role**: The task keeps one selection for each role, with a `revision` that starts at `1` and grows by `1` with every change. Setting a role again replaces its provider instance, model and effort together, so the old effort never stays behind a new model.
@@ -62,13 +62,13 @@ For Neon, Orbit provisions the default Antigravity instance as `antigravity`. It
 
 ## How a selection takes effect
 
-The Gateway uses the [first selection set for the role](/concepts/tasks#models-for-the-implementer-and-the-reviewer) in task, Project, Hub and built-in order. For a family, it reads `effective` from the row for that provider and family in the [Hub catalog](/api/ai-router/model-list). That is the operator [pin](/api/ai-router/model-pin), else the [released version](/api/ai-router/model-release), so Astra can run 6.3 while its latest release is 6.10. To request one release regardless of both, use an explicit ID in the same field.
+The Hub uses the [first selection set for the role](/concepts/tasks#models-for-the-implementer-and-the-reviewer) in task, Project, Hub and built-in order. For a family, it reads `effective` from the row for that provider and family in the [Hub catalog](/api/ai-router/model-list). That is the operator [pin](/api/ai-router/model-pin), else the [released version](/api/ai-router/model-release), so Astra can run 6.3 while its latest release is 6.10. To request one release regardless of both, use an explicit ID in the same field.
 
 ```json
 { "expected_revision": 1, "provider_instance_id": "codex", "model": "gpt-6.3-astra", "effort": "high" }
 ```
 
-For each new turn, the Gateway freezes the provider instance, concrete ID and effort together before dispatch. It checks the guard and launches or configures the thread with that same ID. If the selection changes, the Gateway reconfigures the existing thread before sending the prompt, preserving the conversation. Only an accepted turn establishes which selection the thread runs. A refused change leaves the previous selection in effect, so the Gateway configures the thread again on retry.
+For each new turn, the Hub freezes the provider instance, concrete ID and effort together before dispatch. It checks the guard and launches or configures the thread with that same ID. If the selection changes, the Hub reconfigures the existing thread before sending the prompt, preserving the conversation. Only an accepted turn establishes which selection the thread runs. A refused change leaves the previous selection in effect, so the Hub configures the thread again on retry.
 
 ### Turn records and retries
 
@@ -86,22 +86,22 @@ Check `turns` in [`task:agent:list`](/api/task/agent-list) before retrying. Supp
 
 A release or pin can change between saving a family and dispatching a turn. The guard's origin determines what happens if the new ID is missing.
 
-- **Default guard** When the start omitted `allowed_models`, the Gateway can add the frozen ID at dispatch. It keeps existing IDs, `max_requests` and the request count.
-- **Requested or unknown origin** The list stays fixed. An edit outside it fails with `422 tasks.model_not_allowed`. If a later family selection falls outside it, the Gateway blocks dispatch and reports `turn_failed` with `model_not_allowed`. Choose an allowed explicit ID and retry the refused turn.
+- **Default guard** When the start omitted `allowed_models`, the Hub can add the frozen ID at dispatch. It keeps existing IDs, `max_requests` and the request count.
+- **Requested or unknown origin** The list stays fixed. An edit outside it fails with `422 tasks.model_not_allowed`. If a later family selection falls outside it, the Hub blocks dispatch and reports `turn_failed` with `model_not_allowed`. Choose an allowed explicit ID and retry the refused turn.
 
 ## Unavailable models and efforts
 
-The Gateway cannot resolve a family if the catalog is unavailable, the family is unknown, the provider is wrong (for example `claudeAgent` with `astra`), or the family has no effective release. The refusal says which case applies. If a pinned ID disappears, restore it, change the pin or clear it before retrying. If the released ID disappears or no version is released yet, restore it or [release a version](/api/ai-router/model-release). Orbit never substitutes another release. An explicit ID needs no catalog lookup.
+The Hub cannot resolve a family if the catalog is unavailable, the family is unknown, the provider is wrong (for example `claudeAgent` with `astra`), or the family has no effective release. The refusal says which case applies. If a pinned ID disappears, restore it, change the pin or clear it before retrying. If the released ID disappears or no version is released yet, restore it or [release a version](/api/ai-router/model-release). Orbit never substitutes another release. An explicit ID needs no catalog lookup.
 
-Conn Server checks the exact ID even when no effort is set. It refuses an unknown or disabled provider instance or an ID the instance does not offer. The Gateway and `orbit-agent` pass the effort unchanged. Conn Server maps it to the option the driver advertises for that model, such as `effort`, `reasoningEffort` or `thought_level`. The value must match an advertised choice. A model without an effort option refuses an effort.
+Conn Server checks the exact ID even when no effort is set. It refuses an unknown or disabled provider instance or an ID the instance does not offer. The Hub and `orbit-agent` pass the effort unchanged. Conn Server maps it to the option the driver advertises for that model, such as `effort`, `reasoningEffort` or `thought_level`. The value must match an advertised choice. A model without an effort option refuses an effort.
 
 A [Conn Server refusal](/api/task/start#when-the-conn-server-refuses-the-model) sets `needs_attention` with reason `turn_failed` and a message starting with `model_refused` or `effort_refused`. The thread keeps its earlier selection. Set a supported model or effort and [retry the refused turn](#turn-records-and-retries).
 
 ## Compatibility
 
-The Gateway and `orbit-agent` read the same turn format, so update them together. When one side is older than the other, `orbit-agent` or the Gateway refuses the turn, and the task shows the refusal (`validation.failed`, "the task:turn call is unreadable"). Orbit never substitutes a model to get past the mismatch.
+The Hub and `orbit-agent` read the same turn format, so update them together. When one side is older than the other, `orbit-agent` or the Hub refuses the turn, and the task shows the refusal (`validation.failed`, "the task:turn call is unreadable"). Orbit never substitutes a model to get past the mismatch.
 
-A Conn Server that is older than the Gateway's selection format does not apply the neutral effort. `orbit-agent` sees that the saved selection lacks the effort and refuses the thread before it sends anything: the task shows `effort_refused` with the text "The Conn Server did not apply the task's reasoning effort. Update the Conn Server." Update the Conn Server in the task Instance, or choose a selection without an effort.
+A Conn Server that is older than the Hub's selection format does not apply the neutral effort. `orbit-agent` sees that the saved selection lacks the effort and refuses the thread before it sends anything: the task shows `effort_refused` with the text "The Conn Server did not apply the task's reasoning effort. Update the Conn Server." Update the Conn Server in the task Instance, or choose a selection without an effort.
 
 ## Flow
 
@@ -111,7 +111,7 @@ A Conn Server that is older than the Gateway's selection format does not apply t
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another Operation or model change holds the task. Resend. |

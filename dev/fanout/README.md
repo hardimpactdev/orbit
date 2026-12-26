@@ -11,8 +11,8 @@ Beast ── zfs send over the LAN (192.168.6.x, never wg) ──> Shark orbit-b
 ```
 
 A base or clone is a container in Incus project `orbit-instances-nested` attached to `orbitinst0` with Orbit's inner fleet:
-`gateway` (10.232.2.11, NATS with WSS realtime on :8443 and the Rust Gateway on :8080), `app-dev` (.12) and `app-prod` (.13),
-the runtime folder `/srv/orbit-runtime` (Gateway and NATS, at `/opt/orbit-runtime` in `gateway`), the agent folder
+`gateway` (10.232.2.11, NATS with WSS realtime on :8443 and the Rust Hub on :8080), `app-dev` (.12) and `app-prod` (.13),
+the runtime folder `/srv/orbit-runtime` (Hub and NATS, at `/opt/orbit-runtime` in `gateway`), the agent folder
 `/srv/orbit-agent` (at `/opt/orbit-agent` in `gateway`, where `node:add` copies the agent from), a container-local Rust
 toolchain for `agent` pinned to `rust-toolchain.toml`, and the Orbit checkout `/srv/workspace` (`main` at `origin/main`,
 remote `origin` = `https://github.com/hardimpactdev/orbit.git`).
@@ -25,11 +25,11 @@ Sizes: the base (and so every clone) has a 32 GiB memory limit, 12 GiB swap, and
 4 GiB, `app-dev` 5 GiB and `app-prod` 28 GiB (the table in `inner-setup.sh`). Each production release container gets an 8 GiB
 limit, and Orbit's capacity check admits a deploy beside a running live release only with 2 x 8 + 8 + 1 = 25 GiB available on
 the node, so a clone runs a dev Instance and a production Instance and deploys it. Limits are ceilings, not reservations: an
-idle clone holds a few GiB, and the guard's memory floor stops new clones before the host runs short. The inner Gateway's
+idle clone holds a few GiB, and the guard's memory floor stops new clones before the host runs short. The inner Hub's
 `hub.env` has `ORBIT_DOMAIN_SUFFIX=test`, `ORBIT_REALTIME_URL=wss://10.232.2.11:8443`, and
 `ORBIT_NATS_WS_PEM=/etc/nats/ws.pem`, and the Fleet Root CA is trusted in `gateway`, `app-dev`, and `app-prod`.
 
-The inner fleet is joined: `app-dev` and `app-prod` came in through `node:add`, run the Gateway's agent from their own
+The inner fleet is joined: `app-dev` and `app-prod` came in through `node:add`, run the Hub's agent from their own
 `/opt/orbit-agent`, and have their roles active (`app-dev`: `app-dev`, `database`, `websocket`; `app-prod`: `app-prod`). Their
 agents pass `instance_proxy` (`http://10.232.2.1:3128`), so Instance containers and the Instance image build reach apt and
 GitHub through it. Every clone starts that way. None of them is an Orbit Instance: Orbit does not know them, and T3 (the Conn
@@ -42,8 +42,8 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
 | Script | What it does |
 | --- | --- |
 | `orbit-base.sh seed\|refresh\|snapshot\|status\|prune` | Beast: seed `orbit-base` once (fresh `inner-orbit-base` btrfs volume + fresh Ubuntu 26.04 inner guests); refresh = sizes, `hub.env`, `main`'s head, container-local Rust toolchain, runtime build, health + Fleet Root CA trust, fleet join, full converge, inner `base` snapshots, snapshot |
-| `fanout-fleet.py join\|agents\|converge\|check\|attest` | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined; `agents` puts the Gateway's agent on each node and waits for it online; `converge` runs one full `node.converge` of both nodes and fails when it fails; `check` prints one line per node and fails on a node whose staged agent differs from the Gateway's or on a failed attestation; `attest [--json] [node...]` hashes `/proc/<MainPID>/exe` of `orbit-hub.service` and each node's `orbit-agent.service` against the staged builds (exit 10 stale running binary, 12 unobservable, such as `MainPID` 0: an infrastructure failure) |
-| `orbit-runtime-refresh` | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/orbit-runtime` and `/srv/orbit-agent`, switch `current`, restart NATS and the Gateway |
+| `fanout-fleet.py join\|agents\|converge\|check\|attest` | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined; `agents` puts the Hub's agent on each node and waits for it online; `converge` runs one full `node.converge` of both nodes and fails when it fails; `check` prints one line per node and fails on a node whose staged agent differs from the Hub's or on a failed attestation; `attest [--json] [node...]` hashes `/proc/<MainPID>/exe` of `orbit-hub.service` and each node's `orbit-agent.service` against the staged builds (exit 10 stale running binary, 12 unobservable, such as `MainPID` 0: an infrastructure failure) |
+| `orbit-runtime-refresh` | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/orbit-runtime` and `/srv/orbit-agent`, switch `current`, restart NATS and the Hub |
 | `inner-setup.sh [limits]` | In a base (`/root/inner-setup.sh`): create the `inner` btrfs pool, `oe-nested`, and missing Ubuntu 26.04 guests + bootstrap `gateway` units; `limits` sets the existing guests' CPU, memory and swap to its table |
 | `orbit-host-copy.sh <shark\|sabre>` | From the Mac: copy or refresh `orbit-base` on Shark or Sabre with `zfs send` to the LAN address, incremental; rebind outer bridge IP (when different) and inner DNAT, then one full converge of the inner nodes before snapshotting |
 | `orbit-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | Relay a built runtime to a clone on a host that never builds (Sabre) |
@@ -75,7 +75,7 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
   table: they need not resolve. A route over the `orbit`/`wg` interface (`utun` on the Mac) is refused. Each transfer prints bytes,
   seconds and MB/s.
 - **Protected:** live Orbit Instances, systemd units, and `/var/lib/orbit*` are never touched.
-- **Bases from before `orbit-hub`:** a base whose inner Gateway still runs under its former unit name is not converted. `refresh` and
+- **Bases from before `orbit-hub`:** a base whose inner Hub still runs under its former unit name is not converted. `refresh` and
   `orbit-runtime-refresh` refuse it before they change its runtime: delete the base, `seed` it again, and make its clones again.
 
 ## Use
@@ -124,5 +124,5 @@ dev/fanout/fanout-build.sh shark --sync . --task <task> -- check --locked -p orb
 
 Inside a clone: `/srv/workspace` is the checkout. The inner fleet's SSH key is `/home/agent/.ssh/orbit-fleet`. Send API
 requests from the `gateway` guest to `http://10.232.2.11:8080`. After new commits that touch `crates/` or `Cargo.*`, run
-`orbit-clone.sh runtime <clone>` (Sabre: `orbit-host-copy.sh --runtime`) before a proof. It restarts the inner Gateway and
+`orbit-clone.sh runtime <clone>` (Sabre: `orbit-host-copy.sh --runtime`) before a proof. It restarts the inner Hub and
 NATS, trusts the Fleet Root CA, and gives every inner node the new agent and restarts it.

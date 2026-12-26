@@ -14,7 +14,7 @@ cases:
     covers:
       - "a lint-clean draft offers move_to_todo with a pending verdict or changes_requested"
       - "an unchanged title records no version, an objective edit records version 2, and a verdict on version 1 is refused with 409 tasks.brief_review_stale and details.current_version 2"
-      - "a Gateway reviewer name, a missing finding, an invalid task ID and an unknown task are refused with 422 or 404"
+      - "a Hub reviewer name, a missing finding, an invalid task ID and an unknown task are refused with 422 or 404"
       - "an approval of the current version over HTTP and MCP keeps todo_readiness ready and offers move_to_todo, and starts no Operation"
       - "an invalid edit with promotion returns 422 tasks.brief_invalid and preserves the approved version"
     summary: Record optional verdicts, reject stale reviews and check atomic promotion.

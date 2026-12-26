@@ -13,7 +13,7 @@ Browser endpoint opened from the URL returned by [`github:app:install`](/api/git
 - **Activity**: Not recorded in Activity (browser route). Makes no node contact and starts no Operation.
 - **Query parameter**: `state` (required, non-empty string).
 - **Guards**:
-  - Refuses with `422 github.registration_invalid` if `state` is missing or empty, if the Gateway already has a registered App, if no pending registration exists, if the registration has expired (1 hour), or if `SHA-256(state)` does not match.
+  - Refuses with `422 github.registration_invalid` if `state` is missing or empty, if the Hub already has a registered App, if no pending registration exists, if the registration has expired (1 hour), or if `SHA-256(state)` does not match.
 - **Response (`200 OK`)**: `Content-Type: text/html; charset=utf-8` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The HTML form posts `manifest` to `https://github.com/settings/apps/new?state={state}` (or `https://github.com/organizations/{owner}/settings/apps/new?state={state}` when `owner` was set) and submits automatically, with a fallback **Continue to GitHub** button.
 - **Manifest contents**: Sets `name`, `url` (`https://orbit.nckrtl.com`), `description`, `redirect_url` (`{hub_url}/api/v1/github/app/callback`), `callback_urls` (`/api/v1/github/oauth/callback` at `hub_url`, `https://hub.orbit` and `https://gateway.orbit`), `public: true`, `default_permissions` (`actions: read`, `actions_variables: write`, `administration: write`, `checks: read`, `contents: write`, `metadata: read`, `pull_requests: write`, `statuses: read`, `workflows: write`), and `hook_attributes: { "url": webhook_url, "active": true }` when `webhook_url` was passed to `github:app:install`. `actions_variables: write` lets the Hub publish its promoted release baseline (`ORBIT_PROMOTED_RELEASE_SHA256`); an installation that has not approved it keeps every other function, and the Hub reports that the GitHub App needs the repository Variables (write) permission.
 
@@ -35,6 +35,6 @@ After registration, you can configure, remove, or catch up on deliveries for the
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `422` | `github.registration_invalid` | Missing, mismatched, or expired `state`, or the Gateway already has a GitHub App. Run [`github:app:install`](/api/github/app-install) again. |
+| `422` | `github.registration_invalid` | Missing, mismatched, or expired `state`, or the Hub already has a GitHub App. Run [`github:app:install`](/api/github/app-install) again. |
 | `422` | `validation_failed` | Malformed query string. |
 | `500` | `internal` | Internal database error. |

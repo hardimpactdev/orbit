@@ -4,12 +4,12 @@ sidebarTitle: "task:wake"
 description: "Wake a sleeping Linux task instance or a parked macOS task VM on its original Mac."
 ---
 
-Use `POST /api/v1/tasks/{task}/wake` to inspect a sleeping task instance, for example to open its agents in Station. Orbit thaws or boots a Linux container or starts a parked macOS VM on its original Mac. Orbit also [wakes the task instance automatically](/concepts/tasks#a-waiting-task-gives-its-room-back) when a step needs it.
+Use `POST /api/v1/tasks/{task}/wake` to inspect a sleeping task instance, for example to open its agents in Conn Server. Orbit thaws or boots a Linux container or starts a parked macOS VM on its original Mac. Orbit also [wakes the task instance automatically](/concepts/tasks#a-waiting-task-gives-its-room-back) when a step needs it.
 
 Read the task with [`task:show`](/api/task/show) or [`task:list`](/api/task/list). When `hub.instance_state` is `asleep` and `hub.available_actions` includes `wake`, send the `hub.instance_id` from that read. Reading a task never wakes it.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/wake" \
+curl -s -X POST "$HUB/api/v1/tasks/1/wake" \
   -H 'Content-Type: application/json' \
   -d '{"request_id": "5d0c1f7e-2b8a-4c1e-9f3d-8a6b7c2e4f10", "instance_id": 42}'
 ```
@@ -25,20 +25,20 @@ Both fields are required, and the body takes no other field. The MCP tool `task-
 
 ## Who can wake a task
 
-The caller needs Gateway access, as for the other task lifecycle commands, and the node access that [`instance:wake`](/api/instance/wake) needs on the task instance's node (see [Authentication](/api/overview#authentication)). Read access alone never allows a wake. A caller without both is refused with `403` and never sees `wake` on a read. A caller with Gateway access but without node access still reads the task's `hub.instance_state`.
+The caller needs Hub access, as for the other task lifecycle commands, and the node access that [`instance:wake`](/api/instance/wake) needs on the task instance's node (see [Authentication](/api/overview#authentication)). Read access alone never allows a wake. A caller without both is refused with `403` and never sees `wake` on a read. A caller with Hub access but without node access still reads the task's `hub.instance_state`.
 
 ## Which tasks qualify
 
-The Gateway checks every condition again under the task lock, so a state that changed after the read is never acted on:
+The Hub checks every condition again under the task lock, so a state that changed after the read is never acted on:
 
 - The record is a top-level task that has not ended.
 - The task holds a task instance, and the Instance record still matches the task's binding: same Project, node and name, a restricted copy, not a production Instance.
 - The task instance is `active` and its power is known.
 - The task instance's ID is the `instance_id` of the request.
 
-Hub offers `wake` for a sleeping Linux container or a parked macOS VM when no Operation holds it. The Gateway checks capacity when you send the request. Parking runs `vmpal stop` and frees a running slot, but the VM stays pinned to its `host`. Waking it requires a slot on that Mac even if another Mac has the same template.
+Hub offers `wake` for a sleeping Linux container or a parked macOS VM when no Operation holds it. The Hub checks capacity when you send the request. Parking runs `vmpal stop` and frees a running slot, but the VM stays pinned to its `host`. Waking it requires a slot on that Mac even if another Mac has the same template.
 
-The Gateway returns `409 tasks.instance_unavailable` for an ended task or a task whose `hub.instance_state` is `unassigned`, `creating`, `failed`, `removing`, `missing` or `unknown`. During creation, an unbound copy has `hub.instance_id: null` and no `wake` action. A replacement has a different ID even if its name, node and Project match. The Gateway refuses the previous ID and records nothing.
+The Hub returns `409 tasks.instance_unavailable` for an ended task or a task whose `hub.instance_state` is `unassigned`, `creating`, `failed`, `removing`, `missing` or `unknown`. During creation, an unbound copy has `hub.instance_id: null` and no `wake` action. A replacement has a different ID even if its name, node and Project match. The Hub refuses the previous ID and records nothing.
 
 ## Outcomes
 
@@ -51,10 +51,10 @@ Every accepted request returns `202 Accepted` with a `tasks.wake` Operation, the
 | `waking`: a step requested a wake and capacity is now available | `202` with the new `tasks.wake` Operation | Same Operation | This starts the wake the step waits for, so the step resumes when it ends. |
 | `awake`, no pending step or publication retry and nothing holds it | `202` with a `tasks.wake` Operation that has already succeeded | Same Operation | Nothing is sent to the node. `outcome` is `already_awake`. |
 | Held by another Operation, with no pending step or publication retry | `409 instance.lifecycle_busy` | `isError: true`, status `409`, same code | Nothing is recorded. Repeat once it ends. |
-| Linux task slots full, or the pinned Mac offline or out of VM slots | `409 instance.task_capacity_reached` | `isError: true`, status `409`, same code | The Gateway records no wake and leaves retries unchanged. Repeat the request when capacity returns. |
+| Linux task slots full, or the pinned Mac offline or out of VM slots | `409 instance.task_capacity_reached` | `isError: true`, status `409`, same code | The Hub records no wake and leaves retries unchanged. Repeat the request when capacity returns. |
 | Not eligible (see above), or another task instance than `instance_id` | `409 tasks.instance_unavailable` | `isError: true`, status `409`, same code | Nothing is recorded. |
 | `request_id` already used for another task or another `instance_id` | `409 tasks.idempotency_conflict` | `isError: true`, status `409`, same code | Nothing is recorded. |
-| The Gateway cannot record the wake | `500 internal` | `isError: true`, status `500`, same code | The Operation fails, nothing is sent to the node, and the same `request_id` starts the wake once on a retry. |
+| The Hub cannot record the wake | `500 internal` | `isError: true`, status `500`, same code | The Operation fails, nothing is sent to the node, and the same `request_id` starts the wake once on a retry. |
 
 A successful Operation's result names `task_id`, `instance_id` and `outcome`. Poll [`operation:show`](/api/operation/show) with its ID until it ends. A wake is ready when the task instance is awake and its Conn Server answers.
 
@@ -66,15 +66,15 @@ A wake for inspection alone starts no new work, leaves the task's status and fla
 
 ## Retries and failures
 
-`request_id` makes the request safe to repeat. A request is the same one when `request_id`, the task and `instance_id` all match, and the comparison of `request_id` ignores letter case. The same request returns the Operation it first returned, after a lost response or a Gateway restart, and starts nothing again. That holds when the Operation failed, or when the task changed since. The same `request_id` on another task, or with another `instance_id`, returns `409 tasks.idempotency_conflict`, records nothing and never shows the other request's result.
+`request_id` makes the request safe to repeat. A request is the same one when `request_id`, the task and `instance_id` all match, and the comparison of `request_id` ignores letter case. The same request returns the Operation it first returned, after a lost response or a Hub restart, and starts nothing again. That holds when the Operation failed, or when the task changed since. The same `request_id` on another task, or with another `instance_id`, returns `409 tasks.idempotency_conflict`, records nothing and never shows the other request's result.
 
-The Gateway records the wake and your `request_id` together, before anything is sent to the node. When it cannot record them, for example because of a database failure, the Operation ends `failed`, the request answers with that error (`500 internal` for a database failure), and nothing is sent to the node. Send the same `request_id` again: it starts one new Operation, and exactly one wake. When a Gateway restart cuts off a wake Operation, the same `request_id` replays it as `failed`. Send a new `request_id` to try again while the task instance still qualifies.
+The Hub records the wake and your `request_id` together, before anything is sent to the node. When it cannot record them, for example because of a database failure, the Operation ends `failed`, the request answers with that error (`500 internal` for a database failure), and nothing is sent to the node. Send the same `request_id` again: it starts one new Operation, and exactly one wake. When a Hub restart cuts off a wake Operation, the same `request_id` replays it as `failed`. Send a new `request_id` to try again while the task instance still qualifies.
 
 If the Mac reports `instance.vm_limit_reached` **after acceptance**, the Operation fails with that code and Orbit releases the slot. The VM stays on its original Mac. The same `request_id` replays the failure. Send a new one to retry. Any pending automatic wake waits for the next capacity change without raising `wake_failed` or delaying work on other Macs.
 
 For other failures, such as `instance.wake_failed`, Orbit keeps the Mac slot if the VM may have started. A failed wake for inspection alone leaves the task unchanged. If a step shared the failed wake, Orbit flags the task `wake_failed`.
 
-The Gateway also checks the task instance again when the wake job runs, just before it sends the wake to the node. When the task now holds another task instance, the Operation ends `failed` with `tasks.instance_unavailable` and nothing is sent to the node.
+The Hub also checks the task instance again when the wake job runs, just before it sends the wake to the node. When the task now holds another task instance, the Operation ends `failed` with `tasks.instance_unavailable` and nothing is sent to the node.
 
 ## Behavior
 
@@ -91,14 +91,14 @@ The Gateway also checks the task instance again when the wake job runs, just bef
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access or node access to the task instance's node. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access or node access to the task instance's node. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another task command holds the task, or another delivery of the same `request_id` is in progress. |
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; wake its top-level task. |
 | `409` | `tasks.instance_unavailable` | The task has ended, never had a task instance, or its task instance is being created (also before the task records it), failed, is being removed, is missing, cannot be verified, or is not the task instance `instance_id` names. The same code ends a wake Operation whose task instance changed before the wake reached the node. |
 | `409` | `instance.lifecycle_busy` | Another Operation, such as a sleep or a deploy, holds the task instance. |
-| `409` | `instance.task_capacity_reached` | The Linux node has no free task slot, or the parked VM's original Mac is offline or has no free VM slot. The Gateway refuses the request before admission. |
+| `409` | `instance.task_capacity_reached` | The Linux node has no free task slot, or the parked VM's original Mac is offline or has no free VM slot. The Hub refuses the request before admission. |
 | `409` | `tasks.idempotency_conflict` | `request_id` was already used for another task or another `instance_id`. |
 | `422` | `validation_failed` | Invalid task ID, a missing, invalid or nil `request_id`, a missing, null, non-integer or `instance_id` below 1, or a field that `task:wake` does not take. |
-| `500` | `internal` | The Gateway could not record the wake. The Operation fails and nothing is sent to the node. |
+| `500` | `internal` | The Hub could not record the wake. The Operation fails and nothing is sent to the node. |

@@ -47,7 +47,7 @@ candidate Gateway, checks it equals the file and its `X-Orbit-OpenAPI-SHA256` he
 generation from it, and proves an unrelated edit passes while an incompatible schema edit fails.
 
 To take a Gateway change: review the `docs/openapi.json` diff, regenerate, and commit `src/`.
-`dev/regenerate-hub-api-pins.sh` does this and regenerates the TypeScript export too ([Gateway API pins](../../../../../AGENTS.md#gateway-api-pins)). `--check` fails until then when a generated operation changed. The generator
+`dev/regenerate-hub-api-pins.sh` does this and regenerates the TypeScript export too ([Hub API pins](../../../../../AGENTS.md#hub-api-pins)). `--check` fails until then when a generated operation changed. The generator
 also fails when a listed operation is gone from the document (mark it `unsupported` with its
 reason), when an `unsupported` one is served again (list it as generated), and when a `contract`
 one is not served at the method and path of its Rust definition.

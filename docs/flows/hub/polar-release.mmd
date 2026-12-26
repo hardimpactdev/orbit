@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane H icon=database pill=checks tone=green
   %% lane N icon=server pill=worker tone=amber
   participant O as Hub release automation<br/>Adopted, enabled, unpaused loop
-  participant G as Hub<br/>orbit-gateway · SQLite · lock map
+  participant G as Hub<br/>orbit-hub · SQLite · lock map
   participant H as GitHub CI provenance<br/>hardimpactdev/orbit · ci.yml
   participant N as Physical macOS host<br/>nick · orbit-agent · Polar ledger
   O->>G: Reconcile Polar iOS release or resume durable Operation after restart

@@ -13,7 +13,7 @@ cases:
   - id: unknown-environment-refused
     batch: fresh-fleet
     covers: [refused]
-    summary: Listing, filing, or unfiling in an unknown Conn environment returns 404 even with Gateway authority.
+    summary: Listing, filing, or unfiling in an unknown Conn environment returns 404 even with Hub authority.
     act:
       - api:
           method: GET

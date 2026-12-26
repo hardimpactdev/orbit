@@ -8,7 +8,7 @@ description: "Put an Instance to sleep to free its node's memory."
 Puts an Instance to sleep. The node freezes its container to free memory. A development container stops if its memory does not fit in swap. A production live release resumes service in that case. The next visit to one of its Routes wakes it again on its node (see [How a visit wakes the Instance](/concepts/sleep-transfer-and-logs#how-a-visit-wakes-the-instance)), and [`instance:wake`](/api/instance/wake) wakes it on request. The node's agent starts the same sleep for an Instance nobody visited for a whole idle window (see [How Orbit knows an Instance is idle](/concepts/sleep-transfer-and-logs#how-orbit-knows-an-instance-is-idle)).
 
 ```sh
-curl -X POST https://gateway.example/api/v1/instances/12/sleep
+curl -X POST https://hub.example/api/v1/instances/12/sleep
 ```
 
 ## Behavior
@@ -18,7 +18,7 @@ curl -X POST https://gateway.example/api/v1/instances/12/sleep
 - **Execution**: starts an `instance.sleep` Operation and returns `202 Accepted`. Publishes a sealed `instance.sleep` order (`<operation>.instance.sleep.0`) with the Instance's recorded `address`, which the node reserves on the container's network interface first so a container that sleep stops boots at the same address. The node then points the Instance's Routes at its agent's wake socket, and freezes or stops the container; a freeze that fails while the container still runs points the Routes back. A sleep the node could not finish (`instance.container_sleep_incomplete`) is followed by a wake (`<operation>.instance.wake.0`), so the Instance is not left unavailable.
 - **Result**: on success the Instance's `power` is `asleep` and the result holds the node's report: `sleep` (`frozen` or `stopped`), the memory plan and the bytes reclaimed.
 - **Repeating**: a sleep of a sleeping Instance is safe; the node holds one lock per Instance.
-- **Task instances**: the tasks extension starts the same Operation, with input `freeze_only: true`, to park a task that only waits on its pull request (see [A waiting task gives its room back](/concepts/tasks#a-waiting-task-gives-its-room-back)). Its order is `instance.sleep_frozen`, which never stops the container. When the memory does not fit in swap, the node thaws the container again and the sleep fails with `instance.sleep_would_stop`. A node agent without that action refuses it (`action.unknown`). A Gateway restart resumes this sleep under the same order and records the node's answer; any other sleep ends failed at a restart.
+- **Task instances**: the tasks extension starts the same Operation, with input `freeze_only: true`, to park a task that only waits on its pull request (see [A waiting task gives its room back](/concepts/tasks#a-waiting-task-gives-its-room-back)). Its order is `instance.sleep_frozen`, which never stops the container. When the memory does not fit in swap, the node thaws the container again and the sleep fails with `instance.sleep_would_stop`. A node agent without that action refuses it (`action.unknown`). A Hub restart resumes this sleep under the same order and records the node's answer; any other sleep ends failed at a restart.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -27,10 +27,10 @@ curl -X POST https://gateway.example/api/v1/instances/12/sleep
 
 <Accordion title="Changes from Orbit">
 - Replaced CLI, idle sweep, and Conn callers with `HTTP / MCP`.
-- Removed the pre-admission signed live-guest read and `409 instance.executor_unavailable`: admission checks Gateway records only, and the Operation checks node liveness and container presence on execution.
+- Removed the pre-admission signed live-guest read and `409 instance.executor_unavailable`: admission checks Hub records only, and the Operation checks node liveness and container presence on execution.
 - Replaced signed executor attempts and explicit journal-read RPC with sealed whole-action `instance.sleep` orders (`<operation>.instance.sleep.0`) on NATS JetStream (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - Added automatic recovery inside the Operation: `instance.container_sleep_incomplete` triggers `instance.wake` so the container is not left unavailable.
-- The node points the Instance's Routes at its agent's wake socket before the freeze, instead of an asleep marker that sends visits to the Gateway; no wake handler check or Route render precedes the sleep.
+- The node points the Instance's Routes at its agent's wake socket before the freeze, instead of an asleep marker that sends visits to the Hub; no wake handler check or Route render precedes the sleep.
 - The node's agent reads Caddy's per-host request counters once per sleep interval.
 - Conn-triggered sleep, task liveness guard (and last read of T3 threads), container schedule timer quiescing are kept in the flow as not built yet.
 </Accordion>

@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/tools"
 description: "List the Tools Orbit manages on a node, including the agent Tool."
 ---
 
-Use `tool:list` to see every [Tool](/concepts/tools) recorded for one node: what Orbit should have there and what the last action did. It reads only the Gateway's records. It contacts no node and starts no Operation. To see what the node reports right now, use [`node:show`](/api/node/show) for drift or [`tool:scan`](/api/tool/scan) for every installed package.
+Use `tool:list` to see every [Tool](/concepts/tools) recorded for one node: what Orbit should have there and what the last action did. It reads only the Hub's records. It contacts no node and starts no Operation. To see what the node reports right now, use [`node:show`](/api/node/show) for drift or [`tool:scan`](/api/tool/scan) for every installed package.
 
 ```sh
-curl "https://gateway.example/api/v1/tools?node=web-1"
+curl "https://hub.example/api/v1/tools?node=web-1"
 ```
 
 ## Query parameters

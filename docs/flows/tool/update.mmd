@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Target node<br/>apt · release · runtime folder
   C->>GW: tool:update<br/>POST /api/v1/tools/{tool}/update
@@ -17,12 +17,12 @@ sequenceDiagram
   Note over GW: Validate and record<br/>Tool: updating · tool.update
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), positive integer `tool` and known fields (`422 validation_failed`)
-  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`); on macOS `agent` requires a 40-char commit SHA and the Gateway's verified retained signed `darwin-arm64` pin (`409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, `503 hub.agent_assets_disabled`)
+  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`); on macOS `agent` requires a 40-char commit SHA and the Hub's verified retained signed `darwin-arm64` pin (`409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, `503 hub.agent_assets_disabled`)
   %%> - Orbit owns an installed package (`409 tool.state_invalid`), no synchronous node claim or node lifecycle (`node.add`/`node.remove`) holds the node, and no open Tool Operation already targets this Tool (`409 node.busy`)
   %%> - apt and release Tools run on Linux; the agent Tool runs on Linux and macOS (`422 tool.manager_unsupported`)
   %%> Result:
   %%> - when the node is free, stores the new intent, marks the Tool `updating`, publishes `tool.updated`, and starts a `running` `tool.update` Operation
-  %%> - when earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, split attachments, transfers, or database imports) or an independent writer (such as `node.converge` or another Tool write) holds the node, admits a `queued` `tool.update` in Hub FIFO order without mutating the Tool's pin or status until exclusive ownership is acquired and state is revalidated (a queued manual agent `tool.update` persists safe non-secret deferred intent and resumes in its original FIFO place on Gateway restart)
+  %%> - when earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, split attachments, transfers, or database imports) or an independent writer (such as `node.converge` or another Tool write) holds the node, admits a `queued` `tool.update` in Hub FIFO order without mutating the Tool's pin or status until exclusive ownership is acquired and state is revalidated (a queued manual agent `tool.update` persists safe non-secret deferred intent and resumes in its original FIFO place on Hub restart)
   %%> Reserved packages:
   %%> - a package a role installs or the host needs is never updated (`409 tool.package_role_owned`, `409 tool.package_protected`); `desired_version` stays inside the Tool's constraint (`422 tool.version_constraint_blocked`)
   alt refused
@@ -47,7 +47,7 @@ sequenceDiagram
       %%> The proxy socket unit holds both listening sockets. The successor inherits the same queues before the old process stops accepting. The retiring process, including a candidate that fails promotion, drains downloads, tunnels and model streams for up to 15 minutes. The previous process pauses accepts until the external readiness checks finish. If the promoted process stalls, the installer or converge signals the previous process directly to resume both queues and verifies both ports and the services response on the restored PID. Existing transfers keep running. During the drain, the previous process supervises the promoted child so both doors recover if it exits before the transfers finish. Rollback keeps the stable executable path for the next update.
       N-->>GW: Heartbeat<br/>install.id · outcome · runtime_version
       %%> What it does:
-      %%> - the Gateway waits up to 120 s for the heartbeat that reports this swap
+      %%> - the Hub waits up to 120 s for the heartbeat that reports this swap
       %%> - on macOS, dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` download grant, and requires the reported `binary_sha256` to match the verified signed executable digest distinct from the tarball digest (`tool.agent_runtime_drift` on mismatch)
       %%> - `installed` at the desired version succeeds; `rolled_back`, `rollback_failed`, a wrong version or no heartbeat fails
     end
@@ -58,7 +58,7 @@ sequenceDiagram
     else Process check rolled back
       Note over GW: Restore previous intent<br/>Tool: installed · error_code · tool.updated
       %%> Result:
-      %%> - on `tool.upgrade_rolled_back`, the previous version runs again, so the Gateway puts back the old version and pin with `error_code: tool.upgrade_rolled_back` and publishes `tool.updated`
+      %%> - on `tool.upgrade_rolled_back`, the previous version runs again, so the Hub puts back the old version and pin with `error_code: tool.upgrade_rolled_back` and publishes `tool.updated`
     else node offline, agent error, swap failure, or timeout
       Note over GW: Record failure<br/>Tool: failed · update · tool.updated
       %%> Result:

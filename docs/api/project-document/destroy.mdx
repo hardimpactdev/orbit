@@ -8,12 +8,12 @@ description: "Permanently remove a Project Document entry, its version history, 
 Permanently delete a folder or file, its SQLite version records, and all associated versioned objects in private S3 (queued outside the SQLite transaction).
 
 ```bash
-curl -s -X DELETE "$GATEWAY/api/v1/projects/acme/documents/12"
+curl -s -X DELETE "$HUB/api/v1/projects/acme/documents/12"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-destroy` when `documents` is enabled.
 
@@ -21,7 +21,7 @@ curl -s -X DELETE "$GATEWAY/api/v1/projects/acme/documents/12"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Project or document entry not found. |
 | `409` | `extension.disabled` | The `documents` extension switch is off. |
 | `422` | `validation.failed` | Invalid path identifier. |

@@ -8,7 +8,7 @@ description: "Compare task delivery, deploy failures and automated maintenance a
 Report task delivery for a period and the period before it, with trends, a breakdown by implementer model, and a summary per Project. Conn's Tasks panel reads this report.
 
 ```bash
-curl -s "$GATEWAY/api/v1/task-insights?period=7d&project_id=42"
+curl -s "$HUB/api/v1/task-insights?period=7d&project_id=42"
 ```
 
 In this excerpt from `data.current`, one of four tasks is automated maintenance. Three merged tasks have a settled deploy. One failed and one rolled back, so the deploy failure share is two thirds.
@@ -27,7 +27,7 @@ In this excerpt from `data.current`, one of four tasks is automated maintenance.
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-insights` when `tasks` is enabled.
 - Omit `project_id` to include all Projects. The default period is `30d`.
@@ -54,11 +54,11 @@ In this excerpt from `data.current`, one of four tasks is automated maintenance.
 | `pr_ready_to_enqueue_ms` | Median from latest ready for review to latest merge queue admission, when both times are recorded. |
 | `pr_queue_wait_ms` | Median from latest merge queue admission to merge, over merged rows with an observed merge queue admission (excludes direct merges and historical rows without queue admission times). |
 | `pr_first_pass` | Share of merged rows whose first conclusive CI result passed, with no feedback fixup, conflict round, failed Project check or commit pushed to the task branch outside Orbit. Tasks keeps only the first result on each task's pull request. Merged rows with no recorded first CI result are left out, whatever their rework. A draft's CI is not recorded. |
-| `touchless_share` | Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded `task:start`, `task:wake`, `task:turn`, `task:resolve-conflicts`, `task:complete`, `task:request-changes`, `task:model-set` or `task:cancel` after the task was ready, and with no person (a GitHub sender that is not a bot) converting its pull request to a draft, marking it ready for review, adding it to the merge queue, reopening it or removing it from the queue. Moving a task out of the backlog and `task:finish` do not count, nor does Orbit's own GitHub App. Tasks created before Orbit recorded task Activity targets are not judged, nor is a merge still waiting for its verified deploy or with no merge commit recorded to verify it by. |
+| `touchless_share` | Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded `task:start`, `task:wake`, `task:turn`, `task:resolve-conflicts`, `task:complete`, `task:request-changes`, `task:model-set` or `task:cancel` after the task was ready, and with no person (a GitHub sender that is not a bot) converting its pull request to a draft, marking it ready for review, adding it to the merge queue, reopening it or removing it from the queue. Moving a task out of the backlog and `task:finish` do not count, nor does Orbit's own GitHub App. Tasks created before Orbit recorded task Activity targets are not judged, nor is a merge still waiting for its verified deploy or with no merge commit recorded to verify it by. |
 | `review_rounds` | Review verdicts per reviewed subtask. |
 | `delivery_time_ms`, `deploy_wait_ms` | Median from ready to deployed, and from merged to deployed, over merged rows whose merge a verified live release contains. |
 
-The five deploy and maintenance fields appear in `current`, `previous` and each `daily` or `hourly` bucket. Older Gateways may omit them.
+The five deploy and maintenance fields appear in `current`, `previous` and each `daily` or `hourly` bucket. Older Hubs may omit them.
 
 Orbit groups each deploy outcome by the task's merge time. A later verification or rollback can change a past period's figures. One release can cover many merges, so a failed deploy cannot identify which task caused it. Automated maintenance excludes manual CI work and fixes made within another task. Neither share measures reverts or the fraction of commits.
 
@@ -88,6 +88,6 @@ Orbit groups each deploy outcome by the task's merge time. A later verification 
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `422` | `validation_failed` | Invalid query parameters. |

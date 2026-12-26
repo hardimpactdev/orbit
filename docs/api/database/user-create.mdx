@@ -20,7 +20,7 @@ description: "Create or update a scoped user login on a managed PostgreSQL or My
 - **Execution**:
   1. Validates the body, checks that the database exists, uses `pgsql` or `mysql`, and is `active`, verifies the server node is online (a presence put within the last 15 seconds) with an active `database` role, claims the per-server fence (`409 operation.target_busy`), and confirms `username` is neither an owner login on the server nor a user of another database on the server.
   2. Starts a `database_user.create` Operation and returns HTTP `202 Accepted`.
-  3. The Gateway sends the username, password and requested access to the Node in a sealed order.
+  3. The Hub sends the username, password and requested access to the Node in a sealed order.
   4. PostgreSQL applies the role and scoped grants in a transaction. MySQL grants `SELECT` or `ALL PRIVILEGES` on the database and restores the previous password verifier and grants if a recorded user's rotation fails. Both engines verify the resulting login.
   5. On success, upserts the user in `database_users` so calling again updates its password and privileges, and marks the Operation `succeeded`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
@@ -30,7 +30,7 @@ description: "Create or update a scoped user login on a managed PostgreSQL or My
 <div className="flow-at" data-chart="database/user-create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP`, plain `orbit-gateway` and `orbit-agent` naming, and the built admission refusal codes (`403`, `404`, `409`, `422`) including `Idempotency-Key` safe retries.
+- Replaced the CLI lane with `HTTP / MCP`, plain `orbit-hub` and `orbit-agent` naming, and the built admission refusal codes (`403`, `404`, `409`, `422`) including `Idempotency-Key` safe retries.
 - Added `operation:show` polling to match the async API contract.
 </Accordion>
 

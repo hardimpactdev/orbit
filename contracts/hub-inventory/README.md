@@ -1,6 +1,6 @@
-# Gateway operation inventory
+# Hub operation inventory
 
-One joined list of every Gateway operation: method, path and operationId, the crate and line that
+One joined list of every Hub operation: method, path and operationId, the crate and line that
 registers it, core or extension, MCP tool or HTTP only, access scope, admission, audit,
 idempotency, contract owner, Swamp and fixture evidence, Conn callers, and the release 2214 history
 with each gap's retirement owner. `../hub_inventory.py` builds it. No route is written down
@@ -50,9 +50,9 @@ the reason from `operations.txt`. `classified_non_calls` keeps the callers' non-
 bridge grants, fixtures, transports); `panel_bridge` names the grants that let an `api.send` panel forward
 any `/api/v1` request.
 
-The callers' `commander` decisions take part in the join. A Commander request that Hub does not
+The callers' `commander` decisions take part in the join. A Conn request that Hub does not
 serve and that has no valid decision fails `check` as a problem without an operation
-(`callers.md`, Commander decisions).
+(`callers.md`, Conn decisions).
 
 Each served operation gets a `use` summary: `in_tree` (`shipped`, `declared` for an allowlist arm
 or a Conn generated or contract consumer without a call site, `test-only`, or `none`), the
@@ -73,7 +73,7 @@ python3 -I contracts/hub_inventory.py report --json out.json # the whole invento
 python3 -I monorepo/check.py api-drift                          # Conn's list and pin, then the same summary
 ```
 
-To include the real router, export its catalogue first (one Gateway test, the same test binary
+To include the real router, export its catalogue first (one Hub test, the same test binary
 that `contracts/check-hub-api.sh` step 1 builds):
 
 ```sh

@@ -8,7 +8,7 @@ description: "Remove a node override or restore a platform’s built-in order."
 Remove a node override to inherit the current [fleet preferences](/api/tool/preferences).
 
 ```sh
-curl -X DELETE "https://gateway.example/api/v1/tool-preferences?node=mac-1"
+curl -X DELETE "https://hub.example/api/v1/tool-preferences?node=mac-1"
 ```
 
 To reset a platform, supply `platform=macos` or `platform=linux` in place of `node`. Node overrides stay in place. The response contains the effective settings even if there was nothing to remove.

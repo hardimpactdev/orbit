@@ -8,7 +8,7 @@ description: "List a Project's schedules, without their commands."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. Project schedules are ordered by `name`. Each item's `spec` leaves `command` out; use [`project:schedule:show`](/api/project-schedule/show) to read the command.
+- **Execution**: Reads the Hub database and returns `200 OK` with no node contact and no Operation. Project schedules are ordered by `name`. Each item's `spec` leaves `command` out; use [`project:schedule:show`](/api/project-schedule/show) to read the command.
 - **Query parameters** (unknown parameters are refused with `422 validation_failed`):
   - `limit`: optional integer from `1` to `200` (default `50`).
   - `cursor`: optional opaque cursor from the previous page's `meta.next_cursor`.

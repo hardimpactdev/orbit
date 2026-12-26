@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane Remote icon=server pill=peer-server tone=purple
   participant Parent as Parent Agent<br/>MCP caller thread
   participant Local as Local Conn Server<br/>conn-mcp · PeerLinks · remote_tasks
-  participant Orbit as Orbit Gateway<br/>/api/v1/conn/environments
+  participant Orbit as Orbit Hub<br/>/api/v1/conn/environments
   participant Remote as Remote Conn Server<br/>/mcp · delegate_task_launch
   Parent->>Local: Call delegate_task<br/>target.environmentId · prompt · model
   %%> Request:
@@ -16,7 +16,7 @@ sequenceDiagram
   %%> - `conn-mcp` verifies the caller is a live thread (sub-agents inherit narrowed permission caps so a remote child can never exceed parent modes)
   Local->>Orbit: Resolve held session<br/>GET /environments/{id}/session
   %%> Zero-card handoff:
-  %%> - `orbit_link.rs` calls Orbit Gateway over WireGuard HTTPS (no bearer; OS/Orbit CA via `rustls-platform-verifier`)
+  %%> - `orbit_link.rs` calls Orbit Hub over WireGuard HTTPS (no bearer; OS/Orbit CA via `rustls-platform-verifier`)
   %%> - Caches the returned `ConnHeldSession` in memory (max 256 held sessions, refreshed 60s before expiry); bearer never touches disk or logs
   %%> - Orbit authorizes the call. Old peer links in `peer-links.json` are ignored (peer-link pairing was retired in 2B-7)
   Orbit-->>Local: Target URL & held bearer<br/>ConnHeldSession

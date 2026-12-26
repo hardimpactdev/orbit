@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: metrics.enable
   autonumber
   participant C as HTTP / MCP
-  participant G as Gateway · Metrics
+  participant G as Hub · Metrics
   participant N as Metrics node
   C->>G: Enable Metrics on a node
   alt Invalid name, unknown node or busy stack

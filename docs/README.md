@@ -6,8 +6,8 @@ This site covers Orbit. For Conn or a cross-product change, start at the [reposi
 
 - `index.mdx`: Introduction and navigation hub
 - `mission.mdx`: Why Orbit exists, goals, and design principles
-- `concepts.mdx`: Core ideas: fleet, Gateway, nodes, roles, instances, and Operations
-- `architecture.mdx`: Gateway, node agent, NATS, SSH node bootstrap, and roles
+- `concepts.mdx`: Core ideas: fleet, Hub, nodes, roles, instances, and Operations
+- `architecture.mdx`: Hub, node agent, NATS, SSH node bootstrap, and roles
 - `tech-stack.mdx`: Rust workspace crates, runtime tools, and checks
 - `decisions.mdx`: Architecture decision record (ADR) lifecycle
 - `api/` and `openapi.json`: Versioned HTTP API reference
@@ -31,7 +31,7 @@ npx mint broken-links
 
 ## OpenAPI document
 
-`openapi.json` is the one copy of the Gateway's API document. The Gateway serves these bytes. Most of it is written by hand. The exporter in `contracts/hub-openapi` writes two kinds of slot from Rust definitions in `contracts/hub-shared-operations` and `contracts/hub-operations`:
+`openapi.json` is the one copy of the Hub's API document. The Hub serves these bytes. Most of it is written by hand. The exporter in `contracts/hub-openapi` writes two kinds of slot from Rust definitions in `contracts/hub-shared-operations` and `contracts/hub-operations`:
 
 - the operations defined there, each marked with `x-orbit-http-only`: the four Conn reads (`conn:environment:session`, `operation:show`, `instance:wake` and `conn:me`) in `hub-shared-operations`, and the Hub's own (`instance:resolve`, `project:destination:resolve`, `remote-control:token`, `remote-control:node-token` and `devices:node-token`) in `hub-operations`
 - the component schemas derived from wire types (`ConnHeldSession`, `ConnMe`, `Operation`, `OperationEnvelope`, `OperationStatus`, `ErrorResponse` and `KernelObservation`). The hand-written `Node` and `NodeMaintenanceReceipt` schemas both reference `KernelObservation`.
@@ -45,7 +45,7 @@ cargo run --locked -p orbit-hub-openapi -- --write   # rewrites the owned slots 
 cargo run --locked -p orbit-hub-openapi -- --check   # fails, listing JSON pointers, unless the file is the exporter's output
 ```
 
-The exporter works offline and reads no Gateway. It refuses an owned route the document lacks, a route defined twice, an owned `operationId` in another slot, a leftover derived operation, a path no operation owns, a missing component and a `$ref` that does not resolve.
+The exporter works offline and reads no Hub. It refuses an owned route the document lacks, a route defined twice, an owned `operationId` in another slot, a leftover derived operation, a path no operation owns, a missing component and a `$ref` that does not resolve.
 
 ## Flow charts
 

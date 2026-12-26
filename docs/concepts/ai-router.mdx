@@ -3,7 +3,7 @@ title: "AI Router"
 description: "Choose model families, hold a release, inspect provider quota and route container requests to CLIProxyAPI."
 ---
 
-**AI Router** (`ai-router`) is an Orbit [extension](/concepts/extensions) that connects your fleet to CLIProxyAPI. The Gateway publishes model choices and provider status. Clients send inference requests directly to AI Router through the services endpoint or the [node forwarder](#container-model-forwarder). The Gateway stays out of the inference path.
+**AI Router** (`ai-router`) is an Orbit [extension](/concepts/extensions) that connects your fleet to CLIProxyAPI. The Hub publishes model choices and provider status. Clients send inference requests directly to AI Router through the services endpoint or the [node forwarder](#container-model-forwarder). The Hub stays out of the inference path.
 
 ## Model families and released versions
 
@@ -42,24 +42,24 @@ Search also includes models outside the curated families, such as Hydrogen, Argo
 
 ### Catalog updates
 
-The Gateway publishes a NATS update when the catalog changes. Authorized NATS consumers watch the `catalog` key in `orbit_ai_router_snapshot` with history to receive the latest catalog on reconnect followed by changes. Each value matches the GET response’s `catalog` object. Use its revision to recognize updates already seen. The released versions are not part of this value. An unchanged collection, a repeated pin or release, and a release under a pin keep the same revision. A failed refresh leaves the last good snapshot in place. The catalog, updates and related diagnostics exclude account data and credentials.
+The Hub publishes a NATS update when the catalog changes. Authorized NATS consumers watch the `catalog` key in `orbit_ai_router_snapshot` with history to receive the latest catalog on reconnect followed by changes. Each value matches the GET response’s `catalog` object. Use its revision to recognize updates already seen. The released versions are not part of this value. An unchanged collection, a repeated pin or release, and a release under a pin keep the same revision. A failed refresh leaves the last good snapshot in place. The catalog, updates and related diagnostics exclude account data and credentials.
 
 ## Switch vs. setup and teardown
 
 Like every Orbit extension, AI Router separates its runtime switch from its configuration:
 
 1. **Enable the switch:** Call [`extension:enable`](/api/extension/enable) for `ai-router`. While the switch is off, every `ai-router:*` HTTP route returns `409 extension.disabled` and its MCP tools are omitted from `tools/list`.
-2. **Configure with `ai-router:setup`:** Call [`ai-router:setup`](/api/ai-router/setup) (`POST /api/v1/ai-router`) with the CLIProxyAPI base URL, management key, and client key. The Gateway stores the credentials encrypted in `ai_router_setups`, ensures the NATS KV bucket `orbit_ai_router_snapshot` exists, and signals the in-process collector to collect immediately.
+2. **Configure with `ai-router:setup`:** Call [`ai-router:setup`](/api/ai-router/setup) (`POST /api/v1/ai-router`) with the CLIProxyAPI base URL, management key, and client key. The Hub stores the credentials encrypted in `ai_router_setups`, ensures the NATS KV bucket `orbit_ai_router_snapshot` exists, and signals the in-process collector to collect immediately.
 3. **Disable without losing data:** Calling [`extension:disable`](/api/extension/disable) stops the collector and removes the node forwarder configuration, while keeping `ai_router_setups` intact. `APP_KEY` rotation continues to re-encrypt stored CLIProxyAPI credentials while the extension is off.
 4. **Teardown with `ai-router:destroy`:** Call [`ai-router:destroy`](/api/ai-router/destroy) (`DELETE /api/v1/ai-router`) to delete the setup record, stop the collector, and remove the `orbit_ai_router_snapshot` KV bucket with its pins and released versions.
 
 ## In-process collector and NATS KV snapshot
 
-When `ai-router` is enabled and configured, the Gateway runs the CLIProxyAPI collector in-process inside `crates/ext-ai-router`:
+When `ai-router` is enabled and configured, the Hub runs the CLIProxyAPI collector in-process inside `crates/ext-ai-router`:
 
-- **Collection:** Fetches provider accounts, quota, and models from CLIProxyAPI, normalizes model aliases, and writes a typed snapshot to the Gateway-owned NATS KV bucket `orbit_ai_router_snapshot`. Each collection also reads `/v8/management/routing/model-definitions/<channel>` once per provider, never once per account, for effort levels and context size. If any of these reads fails, the collection fails and the last good snapshot and revision stay in place.
+- **Collection:** Fetches provider accounts, quota, and models from CLIProxyAPI, normalizes model aliases, and writes a typed snapshot to the Hub-owned NATS KV bucket `orbit_ai_router_snapshot`. Each collection also reads `/v8/management/routing/model-definitions/<channel>` once per provider, never once per account, for effort levels and context size. If any of these reads fails, the collection fails and the last good snapshot and revision stay in place.
 - **On-demand refresh:** Setup and account-switch calls signal the collector immediately over an in-process notification channel (`tokio::sync::Notify`) so snapshots update without waiting for the next cadence interval.
-- **Clean shutdown:** Disabling or destroying the extension, or stopping the Gateway, cancels the collector loop cleanly.
+- **Clean shutdown:** Disabling or destroying the extension, or stopping the Hub, cancels the collector loop cleanly.
 - **No secrets in snapshots:** CLIProxyAPI management keys, client keys, and account tokens are never written to NATS KV, HTTP responses, or Activity records.
 
 ## Reading status, providers, models, and switching accounts
@@ -85,7 +85,7 @@ Each `app-dev` node runs an isolated Rust HTTP reverse forwarder (`orbit-ai-forw
 - **Placeholder keys in containers:** Development and task containers never hold real CLIProxyAPI keys. They send a container placeholder key to the node forwarder, which authenticates upstream to CLIProxyAPI on their behalf.
 - **Container identity on Linux:** On Linux nodes, the forwarder matches each connection's bridge source address to the live container that holds it, and admits a request only when its placeholder key belongs to that same container. The address lookup follows current container state, so a container that receives the address of a destroyed one never inherits the old container's identity. See [Forwarder refusals](#forwarder-refusals).
 - **Grok CLI support:** The forwarder answers `GET /v1/models` with `200` JSON for a container's model bearer key so Grok CLI (`grok agent stdio`) can list models before running. Containers receive `GROK_MODELS_BASE_URL=http://<forwarder>:8319/v1` and `GROK_AUTH_PROVIDER_COMMAND` reading the container's router token environment variable (never `XAI_API_KEY`).
-- **Node-safe guard push:** Per-instance and task model guard rules are stored in the Gateway-owned NATS KV bucket `<prefix>_ai_router_guards`. Nodes receive live updates over `sub.allow` on `$KV.<prefix>_ai_router_guards.>` and fetch one initial snapshot over Core NATS Request/Reply on startup or reconnect, without granting `$JS.API.*` permissions to nodes.
+- **Node-safe guard push:** Per-instance and task model guard rules are stored in the Hub-owned NATS KV bucket `<prefix>_ai_router_guards`. Nodes receive live updates over `sub.allow` on `$KV.<prefix>_ai_router_guards.>` and fetch one initial snapshot over Core NATS Request/Reply on startup or reconnect, without granting `$JS.API.*` permissions to nodes.
 - **Annotation routes** (planned): The same `:8319` listener is the Instance's Orbit-services door to the Hub's annotation routes. It forwards `POST` and `GET /api/v1/annotations`, `PATCH` and `DELETE /api/v1/annotations/{id}`, `POST /api/v1/annotations/{id}/claim`, `/complete`, `/release` and `/reassign`, and `PUT` and `GET /api/v1/annotations/{id}/screenshot` (at most 8 MiB, streamed), with the Hub paths unchanged. The caller sends the Instance credential as `Authorization: Bearer`. The node forwards the request as itself, with its node proof and `X-Orbit-Instance: <id>`, and the Hub narrows the caller to that Instance. `resolve-target`, task batches and realtime are not forwarded. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
 - **Switch gating:** Disabling or destroying `ai-router` removes the forwarder's bridge listener and container model environment configuration (`90-orbit-model.conf`) cleanly.
 

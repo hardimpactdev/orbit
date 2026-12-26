@@ -14,14 +14,14 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as app-dev Node<br/>Instance container · Caddy
   C->>GW: instance:wake<br/>POST /api/v1/instances/{instance}/wake
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/wake` and optional `Idempotency-Key` header
-  %%> - a visit to a sleeping Route (including a default kept stopped across a host reboot with `boot.autostart=false` whose startup recovery keeps its Routes on `wake.sock`) never comes here: Caddy sends it to the agent's `wake.sock`, which runs the same wake on the node, proxies the visit, and tells the Gateway (`orbit.agent.{node}.power`); after configured inactivity (`ORBIT_HIBERNATION_IDLE_SECONDS`) without interrupting recent visits, the idle sweep returns an authoritative default to sleep even when global `ORBIT_HIBERNATION_CONTAINER_SLEEP` is disabled
-  %%> - visits that arrive during a wake share it; when a production visit starts a wake that wakes the Instance, the agent counts it once in its node-local site metrics, with a bounded key for the path, the Varnish background refresh marker and the time until held visits are released. Development visits, joining visits, Schedule calendar wakes and this `instance:wake` do not count. The path is never logged or sent to the Gateway
+  %%> - a visit to a sleeping Route (including a default kept stopped across a host reboot with `boot.autostart=false` whose startup recovery keeps its Routes on `wake.sock`) never comes here: Caddy sends it to the agent's `wake.sock`, which runs the same wake on the node, proxies the visit, and tells the Hub (`orbit.agent.{node}.power`); after configured inactivity (`ORBIT_HIBERNATION_IDLE_SECONDS`) without interrupting recent visits, the idle sweep returns an authoritative default to sleep even when global `ORBIT_HIBERNATION_CONTAINER_SLEEP` is disabled
+  %%> - visits that arrive during a wake share it; when a production visit starts a wake that wakes the Instance, the agent counts it once in its node-local site metrics, with a bounded key for the path, the Varnish background refresh marker and the time until held visits are released. Development visits, joining visits, Schedule calendar wakes and this `instance:wake` do not count. The path is never logged or sent to the Hub
   Note over GW: Admit<br/>active · no lifecycle Operation
   %%> Guards:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
@@ -48,7 +48,7 @@ sequenceDiagram
       Note over GW: Record power: awake<br/>Operation succeeded
       %% not built yet: post-wake Conn session renewal, held session renewals/revokes, and dated session extension
       opt Conn session renewal and extension (not built yet)
-        Note over GW: Renew Gateway and held sessions<br/>extend dated sessions
+        Note over GW: Renew Hub and held sessions<br/>extend dated sessions
       end
     else instance.web_unready or failure
       A-->>GW: Failed receipt<br/>Routes stay on wake.sock

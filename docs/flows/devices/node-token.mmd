@@ -6,8 +6,8 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP<br/>API
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant T as Mac<br/>device relay
   C->>G: Request one device connection<br/>POST /api/v1/nodes/{node}/devices/token?scope=...
   %%> Request:
@@ -21,10 +21,10 @@ sequenceDiagram
   else agent scope
     G--xC: 403 devices.agent_refused
     %%> - reserved for an authenticated Instance its node vouches for. No route vouches for one yet, so every caller is refused, whatever `devices_allow_agents` says.
-  else read or operate with a grant to the node or Gateway authority
+  else read or operate with a grant to the node or Hub authority
     G->>D: Read the target node and viewer address
     D-->>G: Node records
-    alt unknown target with Gateway authority
+    alt unknown target with Hub authority
       G--xC: 404 not_found
     else target runs another platform
       G--xC: 409 node.unsupported_platform

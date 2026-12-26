@@ -10,7 +10,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=external tone=green
   participant T as Hints and timers<br/>publication · webhooks · startup · tick
-  participant G as Hub<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Actions observations
   participant GH as GitHub<br/>Actions REST API
   Note over G,D: One source per repository<br/>installation ID · repository ID
@@ -55,7 +55,7 @@ sequenceDiagram
   %%> - a head GitHub lists no jobs for yet is read again 30 seconds, 2 minutes and 10 minutes after that first read, then left to the scheduled pass; a retry read that fails still counts, so the retries stay bounded
   G->>GH: Mint or reuse a repository-scoped installation token<br/>actions read · metadata read
   %%> What it does:
-  %%> - uses the Gateway's in-memory installation-token cache, narrowed to the source's repository ID; the token is never stored or logged
+  %%> - uses the Hub's in-memory installation-token cache, narrowed to the source's repository ID; the token is never stored or logged
   alt authorization lost
     %% path: unknown
     GH--xG: 401 · 403 · 404 without rate-limit headers<br/>App gone · installation removed or suspended · repository not granted

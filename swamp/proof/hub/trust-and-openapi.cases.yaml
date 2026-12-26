@@ -98,7 +98,7 @@ cases:
     covers: [refused, agent-assets, darwin-signed]
     summary: >-
       GET /api/v1/hub/agent-assets/{commit}?platform=darwin-arm64 refuses commits without a verified
-      retained signed Darwin Technician archive with 409 hub.agent_asset_not_ready (or 503
+      retained signed Darwin Agent archive with 409 hub.agent_asset_not_ready (or 503
       hub.agent_assets_disabled when ORBIT_HUB_RELEASE_URL is unset) without unsigned fallback;
       darwin-arm64 downloads refuse missing, unbound, or invalid grants with 403 hub.agent_asset_forbidden.
     act:

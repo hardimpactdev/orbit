@@ -9,9 +9,9 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  # The Gateway regressions in crates/hub/src/gateway_release/automation/fleet/tests.rs prove this contract in
+  # The Hub regressions in crates/hub/src/gateway_release/automation/fleet/tests.rs prove this contract in
   # process. Nodes sort as app-dev, app-dev-2, app-prod, so app-dev is the canary. `gateway_restart: {retry_due: true}`
-  # moves the stored next_retry_at to now and restarts the Gateway, so the 30, 60 and 120 s waits stay deterministic.
+  # moves the stored next_retry_at to now and restarts the Hub, so the 30, 60 and 120 s waits stay deterministic.
 
   - id: busy-canary-swap-defers-then-retries-after-the-transfer
     batch: enrolled-nodes
@@ -24,7 +24,7 @@ cases:
     covers: [busy-swap, held-by-busy, deferred, no-forced-restart, transfer-intact, restart, retry, watermark-once]
     summary: >-
       A replica transfer refuses the canary's agent swap. Automation keeps the failed Operation, defers without a
-      pause or restart, survives a Gateway restart and, once the transfer finished, retries the same release in canary
+      pause or restart, survives a Hub restart and, once the transfer finished, retries the same release in canary
       order without operator action. The watermarks advance once.
     setup:
       - node_sh: {on: app-dev, cmd: readlink /opt/orbit-agent/current, save_stdout: agent_before}

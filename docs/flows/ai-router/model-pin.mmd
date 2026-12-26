@@ -6,11 +6,11 @@ sequenceDiagram
   %% lane G icon=gateway pill=policy tone=blue
   %% lane N icon=workflow pill=snapshot tone=green
   participant C as Operator<br/>HTTP
-  participant G as Gateway<br/>AI Router
+  participant G as Hub<br/>AI Router
   participant N as NATS<br/>KV and updates
   C->>G: ai-router:model:pin<br/>PATCH /api/v1/ai-router/models
   %%> Send `provider`, `family` and `model`. Use a concrete ID to pin a release or JSON `null` to clear the pin.
-  Note over G: Check WireGuard identity, origin,<br/>Gateway access and AI Router setup
+  Note over G: Check WireGuard identity, origin,<br/>Hub access and AI Router setup
   alt access denied
     G--xC: 403 peer.identity_unknown<br/>peer.origin_forbidden · node_access.required
   else extension off or setup missing

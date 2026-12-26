@@ -2,13 +2,13 @@ sequenceDiagram
   %% command: task:annotator-batch:create
   %% scope: one annotation batch for a Project's annotator task, from the owning Conn thread (Entry 1) or an external Annotator (Entry 2)
   %% internal: the delivery of held batches runs after the batch's commit and on the retries tick
-  %% not built yet: the Annotator Mac client and the Mac Commander view that send and show batches
+  %% not built yet: the Annotator Mac client and the Mac Conn view that send and show batches
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>owning thread · Annotator
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>tasks · reservations · batches
   C->>G: task:annotator-batch:create<br/>POST /api/v1/tasks/annotator-batches
   %%> Request:
@@ -17,11 +17,11 @@ sequenceDiagram
   %%> - HTTP only: there is no MCP tool
   Note over G: Validate and authorize<br/>before any transaction
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`)
   %%> - every field, no unknown member, `annotations` at most 12000 characters, `batch_id` 1 to 200 (`422 validation_failed`)
   %%> - Entry 1 requires both thread IDs; Entry 2 refuses them, so an external capture never attaches to a thread (`422 validation_failed`)
   %%> - the Project exists (`404 not_found`)
-  %%> - Entry 1: an identified caller (`403 peer.identity_unknown`) that reaches the Conn environment (`403 tasks.source_environment_denied`, missing or denied alike) and holds Gateway access (`403 node_access.required`)
+  %%> - Entry 1: an identified caller (`403 peer.identity_unknown`) that reaches the Conn environment (`403 tasks.source_environment_denied`, missing or denied alike) and holds Hub access (`403 node_access.required`)
   %%> - every check that asks the Host runs here: the transactions below ask it nothing
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422
@@ -39,7 +39,7 @@ sequenceDiagram
     %%> What it does:
     %%> - takes the Project's annotator reservation, one per `(project_id, annotator)`, in the database
     %%> - creates an interactive task in `backlog`: its title and brief from `title` and `brief` or from the annotations, cut to 160 and 8000 characters; without `objectives` one review objective, `annotations-addressed`
-    %%> - Entry 1 records the private source link `conn://thread/{environment}/{thread}`, read back only with Gateway access
+    %%> - Entry 1 records the private source link `conn://thread/{environment}/{thread}`, read back only with Hub access
     %%> - records the requested start (`start_requested_at`) and the batch as `created`
     %%> - a concurrent batch that took the Project first rolls this one back (`409 tasks.reservation_taken`; retry the batch)
     D-->>G: Committed

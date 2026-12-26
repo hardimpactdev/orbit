@@ -4,7 +4,7 @@ sequenceDiagram
   %% kind: instance.logs
   %% deviation: HTTP/MCP replaces CLI
   %% deviation: Bounded snapshot reads laravel.log over NATS JetStream instance.logs order and receipt, redacts secrets, and returns id, name, lines, and logs without a request ID
-  %% deviation: Streaming HTTP response (application/x-ndjson) over NATS JetStream log.streams_apply and orbit.logs.{node}.{stream} replaces Reverb WebSocket channels and three viewer-lease endpoints — the open HTTP response is the lease, renewed by the Gateway every 15 s
+  %% deviation: Streaming HTTP response (application/x-ndjson) over NATS JetStream log.streams_apply and orbit.logs.{node}.{stream} replaces Reverb WebSocket channels and three viewer-lease endpoints — the open HTTP response is the lease, renewed by the Hub every 15 s
   %% not built yet: signed orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -12,7 +12,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Target node<br/>Instance container
   C->>GW: instance:logs<br/>GET /api/v1/instances/{instance}/logs?lines&follow

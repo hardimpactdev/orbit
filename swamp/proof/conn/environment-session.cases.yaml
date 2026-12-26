@@ -111,7 +111,7 @@ cases:
     exclusive: true
     covers: [host, refused]
     summary: >-
-      A host Node's held session is issued only by that node's Technician. The gateway node's registered stub server
+      A host Node's held session is issued only by that node's Orbit Agent. The gateway node's registered stub server
       has no installed Conn Server serving its environment, so the read refuses 409 conn.environment_unavailable,
       records no held session, and asks the server for no pairing link or token exchange.
     setup:

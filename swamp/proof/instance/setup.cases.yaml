@@ -1,6 +1,6 @@
 # Swamp proof cases for Slice 4 `instance` family: `instance:setup`.
 # Ported from archived Orbit contract specs and scripts/check/endpoints/instance_setup.ts,
-# adapted to Gateway -> NATS -> agent running Project setup steps inside a dev Instance container.
+# adapted to Hub -> NATS -> agent running Project setup steps inside a dev Instance container.
 command: instance:setup
 chart: instance/setup
 target: app-dev
@@ -67,7 +67,7 @@ cases:
     batch: enrolled-nodes
     covers: [failed]
     timeout: 600
-    summary: A failing setup step causes instance:setup's Operation to end failed without crashing the agent or Gateway.
+    summary: A failing setup step causes instance:setup's Operation to end failed without crashing the agent or Hub.
     setup:
       - project_fixture:
           as: proj

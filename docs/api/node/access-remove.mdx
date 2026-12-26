@@ -2,18 +2,18 @@
 title: "node:access:remove"
 sidebarTitle: "node:access:remove"
 openapi: "/openapi.json DELETE /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}"
-description: "Revoke one node's access to another node through the Gateway and run removal hooks."
+description: "Revoke one node's access to another node through the Hub and run removal hooks."
 ---
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway authority (see [Authentication](/api/overview#authentication)).
-- **Purpose**: Revokes `consumer_node_id`'s (a node name) access to act on `serving_node_id` (a node name) through the Gateway.
+- **Authentication**: Authenticated by WireGuard peer identity with Hub authority (see [Authentication](/api/overview#authentication)).
+- **Purpose**: Revokes `consumer_node_id`'s (a node name) access to act on `serving_node_id` (a node name) through the Hub.
 - **Execution**:
   1. Serializes concurrent grant and removal requests for the same `(consumer, serving)` edge.
   2. In one transaction, verifies both `serving_node_id` and `consumer_node_id` exist as registered nodes (`404 not_found`), deletes the `node_access` grant if present, and runs every registered removal hook's `removed` step so nothing that depends on the grant outlives it.
-  3. After the commit, runs each hook's `revoke` step—also when `already_absent` is `true`, so repeating the removal finishes a revoke that failed earlier. If a revoke fails, returns HTTP `502` (`node_access.revoke_failed` with `details.consumer_node` and `details.serving_node`); the grant stays deleted. One hook drops the consumer's live Remote Control connections: it sends `remote_control.drop_peer` with the consumer's WireGuard address to the serving node when it is a Mac host, or to every Mac host when the serving node is the Gateway node. A host that cannot drop them appears in `details.failures[]` with kind `remote_control`. See [Remote Control tokens](/concepts/remote-control#revocation).
-  4. Returns HTTP `200 OK` with `consumer_node` (`{"name"}`), `serving_node` (`{"name"}`), `already_absent`, and `self_lockout` (`true` when the caller removed its own grant to the Gateway node and lacks control-plane authority).
+  3. After the commit, runs each hook's `revoke` step—also when `already_absent` is `true`, so repeating the removal finishes a revoke that failed earlier. If a revoke fails, returns HTTP `502` (`node_access.revoke_failed` with `details.consumer_node` and `details.serving_node`); the grant stays deleted. One hook drops the consumer's live Remote Control connections: it sends `remote_control.drop_peer` with the consumer's WireGuard address to the serving node when it is a Mac host, or to every Mac host when the serving node is the Hub node. A host that cannot drop them appears in `details.failures[]` with kind `remote_control`. See [Remote Control tokens](/concepts/remote-control#revocation).
+  4. Returns HTTP `200 OK` with `consumer_node` (`{"name"}`), `serving_node` (`{"name"}`), `already_absent`, and `self_lockout` (`true` when the caller removed its own grant to the Hub node and lacks control-plane authority).
 - **Idempotency**: Removing a grant that is already absent deletes nothing, runs any pending hook revokes, and returns HTTP `200 OK` with `already_absent: true`.
 
 ## Flow
@@ -29,7 +29,7 @@ description: "Revoke one node's access to another node through the Gateway and r
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or caller lacks Gateway authority. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or caller lacks Hub authority. |
 | `404` | `not_found` | Either `serving_node_id` or `consumer_node_id` does not exist. |
 | `502` | `node_access.revoke_failed` | The grant was deleted, but revoking dependent access failed; retry the removal to finish. |
 | `500` | `internal` | Internal database error. |

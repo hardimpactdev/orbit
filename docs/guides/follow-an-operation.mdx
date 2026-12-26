@@ -3,21 +3,21 @@ title: "Follow an Operation"
 description: "Handle HTTP 202 responses, poll operation:show using poll_after_seconds, inspect progress phases, resumed and interrupted outcomes, results, and error codes, and find unfinished Operations with operation:list."
 ---
 
-Every Orbit request that contacts a node runs asynchronously as an **Operation**. Following an Operation takes the same loop whether you call the HTTP API directly or drive Orbit through MCP tools: start the job, poll on the Gateway's schedule, read progress and the final outcome, and list unfinished work if you ever lose track of an ID.
+Every Orbit request that contacts a node runs asynchronously as an **Operation**. Following an Operation takes the same loop whether you call the HTTP API directly or drive Orbit through MCP tools: start the job, poll on the Hub's schedule, read progress and the final outcome, and list unfinished work if you ever lose track of an ID.
 
 ## Before you start
 
-- A running Orbit Gateway reachable from an authorized WireGuard node (examples below use `https://gateway.orbit`), or a coding agent connected to Orbit's MCP server.
+- A running Orbit Hub reachable from an authorized WireGuard node (examples below use `https://hub.orbit`), or a coding agent connected to Orbit's MCP server.
 
 <Steps>
   <Step title="Read the 202 Accepted reply" titleSize="h2">
-    When you call a mutating fleet endpoint—such as [`node:add`](/api/node/add), [`node:role:add`](/api/node/role-add), [`node:remove`](/api/node/remove), or [`instance:create`](/api/instance/create)—the Gateway validates your request first, records the Operation, and returns HTTP `202 Accepted` right away.
+    When you call a mutating fleet endpoint—such as [`node:add`](/api/node/add), [`node:role:add`](/api/node/role-add), [`node:remove`](/api/node/remove), or [`instance:create`](/api/instance/create)—the Hub validates your request first, records the Operation, and returns HTTP `202 Accepted` right away.
 
     For example, adding a role with [`node:role:add`](/api/node/role-add) (MCP tool: `node-role-add`) and an `Idempotency-Key` header so you can retry safely if the reply is lost:
 
     ```bash
     KEY="role-add-app-dev-database-1"
-    curl -sS -i -X POST "https://gateway.orbit/api/v1/nodes/app-dev/roles" \
+    curl -sS -i -X POST "https://hub.orbit/api/v1/nodes/app-dev/roles" \
       -H "Idempotency-Key: $KEY" \
       -H "Content-Type: application/json" \
       -d '{"role": "database"}'
@@ -48,16 +48,16 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     - `id`: the Operation UUID you will pass to `operation:show`.
     - `poll_after_seconds`: how many seconds to wait before checking again.
 
-    If the connection drops before you receive the `202 Accepted` reply, repeat the exact same request with the same `Idempotency-Key` (`$KEY`): the Gateway replays the original Operation instead of starting a second one, even across Gateway downtime. Reusing `$KEY` with a different target or body returns `409` (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry kinds); use a new key for a new change. See [Safe retries](/concepts/operations#safe-retries).
+    If the connection drops before you receive the `202 Accepted` reply, repeat the exact same request with the same `Idempotency-Key` (`$KEY`): the Hub replays the original Operation instead of starting a second one, even across Hub downtime. Reusing `$KEY` with a different target or body returns `409` (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry kinds); use a new key for a new change. See [Safe retries](/concepts/operations#safe-retries).
 
-    Closing the HTTP connection never cancels the Operation. The Gateway finishes the work in the background and saves the outcome.
+    Closing the HTTP connection never cancels the Operation. The Hub finishes the work in the background and saves the outcome.
   </Step>
 
   <Step title="Wait poll_after_seconds and poll operation:show" titleSize="h2">
     Sleep for `poll_after_seconds`, then call [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) with the Operation UUID. While `status` is `running`, `poll_after_seconds` starts at `2` seconds for the first 10 seconds, then grows by `1` second every `10` seconds up to a maximum of `15` seconds (reached at 140 seconds). Once finished, `poll_after_seconds` is `null`.
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/operations/4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
+    curl -sS "https://hub.orbit/api/v1/operations/4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
     ```
 
     Repeat the wait-and-poll cycle while `data.status` is `"queued"` or `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop. For multi-phase Operations such as `instance.create` and `instance.deploy`, `data.progress` lists each phase (`{phase, state, seconds}`) as the agent reports it. A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`.
@@ -65,7 +65,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     ```bash
     OP_ID="4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
     while true; do
-      RESP=$(curl -fsS --retry 5 --retry-connrefused "https://gateway.orbit/api/v1/operations/$OP_ID") || break
+      RESP=$(curl -fsS --retry 5 --retry-connrefused "https://hub.orbit/api/v1/operations/$OP_ID") || break
       STATUS=$(printf '%s' "$RESP" | jq -r '.data.status')
       WAIT=$(printf '%s' "$RESP" | jq -r '.data.poll_after_seconds // 0')
       if [ "$STATUS" != "queued" ] && [ "$STATUS" != "running" ]; then
@@ -89,9 +89,9 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     Once `poll_after_seconds` is `null`, the Operation is final and will not change again.
 
-    If the Gateway stops while the Operation is open, keep its UUID.
+    If the Hub stops while the Operation is open, keep its UUID.
 
-    - **Recovery.** When the Gateway returns, poll the same UUID. For example, a database server transfer can continue from its recorded steps. A manual deploy waiting for seed copies can stay queued.
+    - **Recovery.** When the Hub returns, poll the same UUID. For example, a database server transfer can continue from its recorded steps. A manual deploy waiting for seed copies can stay queued.
     - **Interruption.** If the Operation ends with `operation.interrupted`, check the affected resource and the error before starting another run.
 
     See [Operations](/concepts/operations#lifecycle-and-recovery) for what resumes and what each interrupted Operation leaves.
@@ -170,7 +170,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
   <Step title="Read errors and error codes" titleSize="h2">
     Errors appear in two places depending on whether the request failed before admission or during execution.
 
-    **Execution failure (`200 OK` from `operation:show` with `status: "failed"`):** The Gateway admitted the Operation, then the node, a timeout, or Gateway downtime stopped it. Read `data.error`:
+    **Execution failure (`200 OK` from `operation:show` with `status: "failed"`):** The Hub admitted the Operation, then the node, a timeout, or Hub downtime stopped it. Read `data.error`:
 
     ```json
     {
@@ -193,11 +193,11 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     ```
 
     What to do next depends on `data.error` and `data.kind`:
-    - If the Gateway reports `operation.interrupted`, check the [recovery rules](/concepts/operations#durable-operations). Use a new `Idempotency-Key` if you decide to start another run.
+    - If the Hub reports `operation.interrupted`, check the [recovery rules](/concepts/operations#durable-operations). Use a new `Idempotency-Key` if you decide to start another run.
     - If `node.add` failed after applying some roles, every unapplied role on the node is marked `failed`; retry each one with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove).
     - For any other execution error, fix the underlying cause before calling the endpoint again.
 
-    **Request or polling error (HTTP `4xx` or `5xx`):** The Gateway rejected the call and returned the standard error envelope with `error.code`, `error.message`, and optional `error.details`:
+    **Request or polling error (HTTP `4xx` or `5xx`):** The Hub rejected the call and returned the standard error envelope with `error.code`, `error.message`, and optional `error.details`:
 
     ```json
     {
@@ -218,16 +218,16 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     | `404` | `not_found` | Resource does not exist, or the Operation UUID is invalid. |
     | `409` | `<resource>.<reason>` | Resource conflict (such as `node.exists`, `node.busy`, `role.exists`, `role.busy`, `operation.idempotency_conflict`, or `websocket.idempotency_conflict`). |
     | `422` | `validation.failed` | Invalid field, filter, limit, cursor, or `Idempotency-Key` header (`error.details` lists per-field messages, including `details["Idempotency-Key"]`). |
-    | `500` | `internal` | Internal Gateway error. |
+    | `500` | `internal` | Internal Hub error. |
 
     To recover from a lost `202 Accepted` reply, repeat the exact same request with the same `Idempotency-Key`. For any other error, fix the underlying cause and send a new `Idempotency-Key` when starting a new request.
   </Step>
 
   <Step title="Find unfinished or interrupted Operations with operation:list" titleSize="h2">
-    If a session disconnects, a coding agent loses an Operation ID, or the Gateway comes back after downtime, list active and resumed Operations with [`operation:list`](/api/operation/list) (MCP tool: `operation-list`) filtered by `status=running`.
+    If a session disconnects, a coding agent loses an Operation ID, or the Hub comes back after downtime, list active and resumed Operations with [`operation:list`](/api/operation/list) (MCP tool: `operation-list`) filtered by `status=running`.
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/operations?status=running"
+    curl -sS "https://hub.orbit/api/v1/operations?status=running"
     ```
 
     Response (`200 OK`, newest first):
@@ -254,7 +254,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     List rows are compact summaries (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, and `poll_after_seconds`) that leave out `input`, `result`, and `progress` so a page stays small. `poll_after_seconds` follows the same 2–15 second backoff while `running` (`null` once finished). Read one Operation with [`operation:show`](/api/operation/show) for its compact public `input`, `progress`, and `result`.
 
-    To find Operations that Gateway downtime interrupted, list `status=failed` and check for `error` values beginning with `operation.interrupted`.
+    To find Operations that Hub downtime interrupted, list `status=failed` and check for `error` values beginning with `operation.interrupted`.
 
     Narrow the list with optional query parameters:
 

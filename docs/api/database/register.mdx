@@ -21,7 +21,7 @@ description: "Register an existing PostgreSQL or MySQL database and its non-elev
   3. Publishes a sealed `database.register` order (order ID `<operation>.database.register.0`, a budget of 15 minutes plus 5 minutes for each database and login it touches) to NATS JetStream (`orbit.agent.<node>.orders`) and waits for the journaled receipt (`orbit.agent.<node>.receipts`):
      - **PostgreSQL.** Verifies the named login owns the database and has a password. It refuses elevated role attributes and role memberships, checks the TCP login, and reads any built-in `C` or `C.UTF-8` locale.
      - **MySQL.** Verifies that the password-protected account at `%` has ownership grants on the schema and that no other host account uses the login. It checks the supplied password over TLS and uses `SHOW GRANTS` to refuse global privileges, grant options, roles and grants that cover the system credential schema.
-  4. On success, records the active connection with its encrypted password and any detected locale. It can then be attached, queried, imported into, or destroyed. On failure, the Gateway leaves no connection record.
+  4. On success, records the active connection with its encrypted password and any detected locale. It can then be attached, queried, imported into, or destroyed. On failure, the Hub leaves no connection record.
 - **Password handling.** Orbit seals the password to the Node for verification. A successful registration stores it encrypted on the connection.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 

@@ -29,7 +29,7 @@ The setup script calls the API from the registered serving address inside the `g
 exists first, so it runs again on a clone, a snapshot or a fresh fleet.
 
 The fleet needs `app-dev` with the app-dev, database and websocket roles active, `app-prod` with app-prod active, and the
-Gateway's `ORBIT_DOMAIN_SUFFIX=test` (in `/etc/orbit/hub.env` of the inner `gateway`), so both domains are private
+Hub's `ORBIT_DOMAIN_SUFFIX=test` (in `/etc/orbit/hub.env` of the inner `gateway`), so both domains are private
 Routes and Reverb's listener is `reverb.test`. A clone of the fan-out base has all of this, and room on `app-prod` for a
 production deploy beside a running release (dev/fanout/README.md, "Sizes").
 

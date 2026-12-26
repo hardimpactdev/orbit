@@ -8,13 +8,13 @@ description: "Retry provisioning, resume a held turn or retry publication of a c
 Entering `todo` requests a start automatically. Use `task:start` to retry or resume saved work. To inspect a sleeping Instance without requesting progress, use [task:wake](/api/task/wake).
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
+curl -s -X POST "$HUB/api/v1/tasks/1/start"
 ```
 
 To steer one more repair round after you know why a task got stuck, send [`guidance`](#guide-a-repair-round):
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/start" \
+curl -s -X POST "$HUB/api/v1/tasks/1/start" \
   -H 'Content-Type: application/json' \
   -d '{"guidance": "Keep the public signature. Fix the rounding in the total instead."}'
 ```
@@ -23,11 +23,11 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start" \
 
 If the Agent is restarting, Orbit retries the pending review with the same model selection. If a review reports `turn_failed` because read-only access is unavailable, update the Agent and Conn Server or select a supported reviewer provider before retrying. Orbit stops an older writable review before resuming the same checked candidate in a restricted conversation.
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-start` when `tasks` is enabled.
 - **Entering todo.** Creating a task in `todo` or moving it there records start intent in the same transaction. After commit, Orbit attempts provisioning unless blockers remain. A slot shortage or refreshing default can leave the task waiting.
-- **Startup recovery.** The Gateway rechecks requested drafts and dependencies, queues eligible unflagged todo tasks without a start request in `ready_at` order, and retries outstanding starts subject to admission. Ordinary drafts and held reviewer turns stay put. A running task bound to an Instance without a saved first turn flags `turn_failed`. Use `task:start` to queue it.
+- **Startup recovery.** The Hub rechecks requested drafts and dependencies, queues eligible unflagged todo tasks without a start request in `ready_at` order, and retries outstanding starts subject to admission. Ordinary drafts and held reviewer turns stay put. A running task bound to an Instance without a saved first turn flags `turn_failed`. Use `task:start` to queue it.
 - **Blockers**: A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the task holds no Instance, slot or queue place and is never flagged `start_failed`. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project: a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`), and a merge Orbit cannot check refuses the start with `409 tasks.blocker_unverified`. See [Wait for other tasks](/concepts/tasks#wait-for-other-tasks).
 - **First start.** Each attempt checks the saved [todo contract](/api/task/update#behavior) when reserving provisioning and again when binding the Instance and saving the first turn. This includes automatic retries, restart and release from a wait. Blocked and capacity-queued tasks can be edited or deleted until reserved. [Brief review](/api/task/brief-review) is optional. Recovery of running work continues on its Instance.
 - **`task:start` on a waiting task**: On a `todo` task whose start waits, `task:start` tries once more. The task keeps its place in its queue, and the start stores any new `allowed_models` or `max_requests`. It never makes a second copy. While the automatic start holds the task, `task:start` answers `409 extension.busy`.
@@ -42,7 +42,7 @@ If the Agent is restarting, Orbit retries the pending review with the same model
 
 Read the task’s [attention reason](/concepts/tasks#when-a-task-needs-attention) before choosing a retry.
 
-- **Retrying a publication**: On a task flagged `publish_failed` outside a conflict round, `task:start` publishes the checked commit again instead of starting the task: it exports the commit from the task's Instance, pushes it through the Gateway's GitHub App, and opens or updates the pull request (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`). Success records the pull request and clears the flag. A publication that fails again keeps the flag with the new error, and the Operation fails with that error. When the task instance sleeps, the Operation fails with `409 tasks.instance_waking` and the wake publishes once the task instance is awake. An idle automated Instance can park again. A recorded merge takes precedence over publication and starts guarded cleanup. See [task lifecycle](/concepts/tasks#while-the-pull-request-is-open).
+- **Retrying a publication**: On a task flagged `publish_failed` outside a conflict round, `task:start` publishes the checked commit again instead of starting the task: it exports the commit from the task's Instance, pushes it through the Hub's GitHub App, and opens or updates the pull request (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`). Success records the pull request and clears the flag. A publication that fails again keeps the flag with the new error, and the Operation fails with that error. When the task instance sleeps, the Operation fails with `409 tasks.instance_waking` and the wake publishes once the task instance is awake. An idle automated Instance can park again. A recorded merge takes precedence over publication and starts guarded cleanup. See [task lifecycle](/concepts/tasks#while-the-pull-request-is-open).
 - **Review limits.** The automated repair budget stays exhausted across starts. Interactive tasks can resume a held implementer turn. The start body rejects `evidence` with `422 validation_failed`.
 
 ### Guide a repair round
@@ -71,7 +71,7 @@ Orbit reuses the saved Instance for a running task. A first start uses the curre
 - **Runner admission.** `web_lab` disallows a task Mac override. `mac_runner` requires a Project runner. A Mac runner needs a VM template and the Project’s default branch. Pooled starts can wait for a compatible Mac. If no pool member qualifies, an offline node hint outside the pool can return `503 node.unavailable`. Only Projects without a declared execution policy may enter todo despite that refusal.
 - **One copy per task.** A start request assigns a stable name. Provisioning reserves it separately. Orbit checks for a matching copy before cloning. The task uses that Instance for every objective and repair.
 - **New Linux task branches** start at the seed commit when the default Instance tracks the Project's default branch, automatic deployment is enabled with a merge check, and the seed snapshot matches its full commit ID. This also applies on a verified replica. Otherwise, a new branch starts at the freshly fetched default branch when available. If the task branch already exists on the remote, Orbit checks it out.
-- **Waiting for the default**: When the Project's default is creating, deploying, failed or catching up, clone admission refuses `instance.default_seed_in_flight`. The task then waits instead of failing: `tasks.provision` succeeds with `result.waiting` (`code`, `message`), the task stays `todo`, and `task:show` shows `start_waiting` with `code`, `message` and `since`. This wait keeps the provisioning reservation even though it releases the task lock. When copy admission may have reopened, the Gateway starts `tasks.provision` again with the same reserved name and start policy. A wait also resumes after a Gateway restart.
+- **Waiting for the default**: When the Project's default is creating, deploying, failed or catching up, clone admission refuses `instance.default_seed_in_flight`. The task then waits instead of failing: `tasks.provision` succeeds with `result.waiting` (`code`, `message`), the task stays `todo`, and `task:show` shows `start_waiting` with `code`, `message` and `since`. This wait keeps the provisioning reservation even though it releases the task lock. When copy admission may have reopened, the Hub starts `tasks.provision` again with the same reserved name and start policy. A wait also resumes after a Hub restart.
 - **Start failures.** A failed automatic start can flag `start_failed`. Orbit retries transient failures within a limited budget. Use `task:start` for a manual retry. If the copy is ready but the first turn fails, inspect `turn_failed` instead.
 - **What reopens a wait**: After a change commits, core signals the tasks extension when a Project's default ends a create or deploy, when its automatic deployment's tick result changes (for example from `deploying` to `up_to_date`), when its automatic deployment is turned on or off or its merge check changes, or when [`instance:promote`](/api/instance/promote) makes another Instance the default (a promotion or a rollback). Each signal only rechecks clone admission, so a failed refresh or a seed behind the branch keeps the task waiting. A resumed `tasks.provision` records the same `waiting` or started result as a requested start.
 
@@ -87,7 +87,7 @@ Each role needs a model the Instance can use.
 
 - **Interactive tasks**: A task with `mode: interactive` and a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without a macOS runner, it starts on Linux only when its Project is web-serving (any type except `laravel-package` and `node-package`); otherwise `422 tasks.macos_runner_required`. After its first turn finishes, it pauses in interactive idle (`interactive.phase: idle`) until [`task:turn`](/api/task/turn) sends a follow-up edit or [`task:finish`](/api/task/finish) hands the candidate to check and review.
 - **Linux placement**: An interactive Linux task gets a restricted, writable copy of the Project's development `default`, placed exactly like every Linux task copy. Core picks the node when it creates the copy: the default's node or a node holding a ready replica of it, among nodes opted in with [`task_instances`](/api/node/update), with free [`task_slots`](/api/node/update). The copy counts against `task_slots`. When every eligible node is full, the start waits in the Linux first-in, first-out queue (`start_waiting.code` `instance.task_capacity_reached`) like any other Linux task. The start takes no node.
-- **Private preview**: An interactive Linux task's copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}` (such as `https://task-42-<uuid>.orbit`). The domain uses the task's stable reserved Instance name under the Gateway's configured private suffix, so it is the same on every retry. Core reserves it as the copy's own private `app` Route when it creates the copy, and publishes it before the copy is active. Its certificate chains to the [Fleet Root CA](/concepts/certificates), and it answers only on the private fleet network. `interactive.preview.url` and `result.preview_url` appear only once the copy is active and its Route is live. A domain that another Route already holds fails the start with `route.domain_conflict`. No copy is made and no other domain is tried. A failed copy withdraws its Route with it.
+- **Private preview**: An interactive Linux task's copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}` (such as `https://task-42-<uuid>.orbit`). The domain uses the task's stable reserved Instance name under the Hub's configured private suffix, so it is the same on every retry. Core reserves it as the copy's own private `app` Route when it creates the copy, and publishes it before the copy is active. Its certificate chains to the [Fleet Root CA](/concepts/certificates), and it answers only on the private fleet network. `interactive.preview.url` and `result.preview_url` appear only once the copy is active and its Route is live. A domain that another Route already holds fails the start with `route.domain_conflict`. No copy is made and no other domain is tried. A failed copy withdraws its Route with it.
 - **Publication.** The task has no GitHub credentials. Interactive work reaches publication only after [Finish](/api/task/finish), a passing check and independent approval.
 
 ## When the Conn Server refuses the model
@@ -119,11 +119,11 @@ The Conn Server's MCP error keeps its `code` and `message` for every client, and
 }
 ```
 
-`orbit-agent` relays it to the Gateway as the error `tasks.model_refused` or `tasks.effort_refused` with the text unchanged, and the Gateway maps that exact code back to the short code. The text is fixed wording from the Conn Server, with no part of the prompt, the user's input or the provider's answer in it.
+`orbit-agent` relays it to the Hub as the error `tasks.model_refused` or `tasks.effort_refused` with the text unchanged, and the Hub maps that exact code back to the short code. The text is fixed wording from the Conn Server, with no part of the prompt, the user's input or the provider's answer in it.
 
 ### When the task shows the generic failure
 
-`orbit-agent` and the Gateway each check the refusal before they pass it on. The code must be exactly `model_refused` or `effort_refused`, and the text must be one nonempty line of printable characters of at most 512 UTF-8 bytes, counted before the code is added. Anything else takes the generic `turn_failed` message, which names no cause:
+`orbit-agent` and the Hub each check the refusal before they pass it on. The code must be exactly `model_refused` or `effort_refused`, and the text must be one nonempty line of printable characters of at most 512 UTF-8 bytes, counted before the code is added. Anything else takes the generic `turn_failed` message, which names no cause:
 
 - an error without `task_refusal`, including the generic `invalid_request` code on its own
 - an unknown code, or a text that is blank, spans lines, has control characters or is 513 bytes or longer
@@ -132,7 +132,7 @@ The Conn Server's MCP error keeps its `code` and `message` for every client, and
 
 A refusal is never shortened to fit, never recognized from its English wording, and never replaced by the original error. Attention, live events and logs carry no prompt, credential, raw Conn Server answer or provider diagnostic.
 
-| Conn Server | `orbit-agent` | Gateway | Attention message |
+| Conn Server | `orbit-agent` | Hub | Attention message |
 | --- | --- | --- | --- |
 | sets `task_refusal` | relays it | maps it | Short code and refusal text |
 | sets `task_refusal` | does not relay it | any | Generic |
@@ -147,7 +147,7 @@ A refusal is never shortened to fit, never recognized from its English wording, 
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |

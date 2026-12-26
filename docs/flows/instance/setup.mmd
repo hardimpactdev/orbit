@@ -8,8 +8,8 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane A icon=server pill=agent tone=amber
   participant C as HTTP<br/>API client
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant A as Agent<br/>orbit-agent (app-dev)
   C->>G: Run setup steps<br/>POST /api/v1/instances/{instance}/setup
   %%> Request:

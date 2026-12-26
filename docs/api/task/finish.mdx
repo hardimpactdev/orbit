@@ -5,17 +5,17 @@ openapi: "/openapi.json POST /api/v1/tasks/{task}/finish"
 description: "Hand an idle interactive task's verified candidate commit to the normal check, review, and publication flow."
 ---
 
-Finish an active interactive task (`mode: interactive`) once edits are ready. The Gateway locks the latest verified delivery receipt commit and hands it once to the [delivery check](/concepts/tasks#checks-before-review) (`tasks.check`), independent reviewer, and pull request publication flow.
+Finish an active interactive task (`mode: interactive`) once edits are ready. The Hub locks the latest verified delivery receipt commit and hands it once to the [delivery check](/concepts/tasks#checks-before-review) (`tasks.check`), independent reviewer, and pull request publication flow.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/finish"
+curl -s -X POST "$HUB/api/v1/tasks/1/finish"
 ```
 
 Send no body or `{}` for a normal Finish. The latest delivery must include [evidence](/concepts/tasks#ordered-objectives) for every saved objective ID.
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-finish` when `tasks` is enabled.
 - **Idle with a delivery receipt**: Requires the interactive task to be `running`, idle (`interactive.phase` is `idle`), free of unanswered questions or failures, and holding a valid delivery receipt commit (`interactive.ready_to_finish` is `true`).
@@ -26,7 +26,7 @@ Send no body or `{}` for a normal Finish. The latest delivery must include [evid
 - **One guarded handoff.** Finish pins the latest delivery’s `candidate_commit` and marks the implementer done. [task:turn](/api/task/turn) then refuses further edits with `409 tasks.already_finishing`.
 - **Publication.** A passing check sends that commit to an independent read-only reviewer. Final approval triggers [publication](/concepts/tasks#while-the-pull-request-is-open). Finish has no publication option. With `auto_merge` off, a person merges.
 - **Preview after Finish**: An interactive Linux task keeps its copy and private preview through check, review and an open pull request. They go with the Instance on [`task:complete`](/api/task/complete) or [`task:cancel`](/api/task/cancel).
-- **Safe retries**: Pass `Idempotency-Key` or repeat `task:finish` after a disconnect or Gateway restart. An in-progress finish confirms the existing `candidate_commit` (`already_finishing: true`) without starting a second check, review, or publication, and resumes a check if a restart interrupted it before `tasks.check` started.
+- **Safe retries**: Pass `Idempotency-Key` or repeat `task:finish` after a disconnect or Hub restart. An in-progress finish confirms the existing `candidate_commit` (`already_finishing: true`) without starting a second check, review, or publication, and resumes a check if a restart interrupted it before `tasks.check` started.
 - **Asynchronous**: Returns HTTP `202 Accepted` with a `tasks.finish` Operation. On success its result names `task_id`, `candidate_commit`, `check_operation_id`, and `already_finishing`.
 
 ## Optional recovery after an initial dispatch failure
@@ -50,7 +50,7 @@ The restricted Instance must be awake and idle on its reserved branch. Orbit ver
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, turn, finish, cancel, or complete Operation holds the task. |

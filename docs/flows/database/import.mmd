@@ -10,8 +10,8 @@ sequenceDiagram
   %% lane PG icon=database pill=target tone=purple
   %% deviation: HTTP / MCP caller uploads dump in HTTP body streamed to JetStream object store instead of --file=PATH owned by node SSH user — eliminates host-file path checks and SSH file staging
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and one long JetStream database.import order dialing server private address replace docker.container.read and database.dump.load.* (ADR 0271)
-  participant G as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub and one long JetStream database.import order dialing server private address replace docker.container.read and database.dump.load.* (ADR 0271)
+  participant G as Hub<br/>orbit-hub
   participant O as Object store<br/>{prefix}-in-{node}
   participant A as Server node<br/>orbit-agent
   participant PG as Database server<br/>PostgreSQL · MySQL
@@ -53,8 +53,8 @@ sequenceDiagram
       %%> Checks:
       %%> - PostgreSQL: proves unprivileged database ownership, records `oid:postmaster_start` binding, and confirms zero relations outside system schemas (`database.not_empty`)
       %%> - MySQL (TLS required): proves `CURRENT_USER()` matches `'<owner>@%'`, `DATABASE()` matches, zero global privileges, roles or grants on the `mysql` schema, records `@@server_uuid`, `@@max_allowed_packet`, and `@@SESSION.sql_mode`, and confirms zero tables/views (`database.not_empty`)
-      %%> - opens the dump object through the Gateway's object relay (`orbit.agent.{node}.object`), which answers only on the node's own inbox; a missing object is `database.import_file_refused`
-      A->>O: Stream dump through the Gateway relay into the statement splitter<br/>gunzip · verify size and SHA-256
+      %%> - opens the dump object through the Hub's object relay (`orbit.agent.{node}.object`), which answers only on the node's own inbox; a missing object is `database.import_file_refused`
+      A->>O: Stream dump through the Hub relay into the statement splitter<br/>gunzip · verify size and SHA-256
       A->>PG: Load statements<br/>PG: 1 tx + COPY · MySQL: DELIMITER + sql_mode
       %%> Rules:
       %%> - 3,600 s hard limit including rollback/recount; never shells out to `psql` or `mysql`

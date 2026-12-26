@@ -9,22 +9,22 @@ Every node reaches the others through one WireGuard network. The node with the `
 
 Use `vpn-show` to inspect the hub, peers, and desired DNS zone. Set the hub address with `vpn-update` using the same address as the hub Node and the prefix of `ORBIT_WIREGUARD_CIDR`. Run `vpn-converge` to apply the first configuration. After the hub acknowledges it, Orbit pushes changes to its peer list and DNS zone as the records change.
 
-The Gateway records every peer and every private DNS record and sends the whole list to the hub with `vpn.converge`. The node agent on the hub then:
+The Hub records every peer and every private DNS record and sends the whole list to the hub with `vpn.converge`. The node agent on the hub then:
 
 - keeps the hub's private key on the node in `/etc/wireguard/orbit.key` (root only, mode `0600`), making it once if it is missing;
 - writes `/etc/wireguard/orbit.conf` with every peer and enables `orbit-vpn@orbit.service`, so a reboot brings them back, and keeps IPv4 forwarding on so peers reach each other through the hub;
 - changes the kernel's WireGuard interface in place over netlink, peer by peer: it adds, changes, or removes only the peers that differ, and every other peer keeps its tunnel;
 - serves the private DNS zone on UDP and TCP port 53 of the hub's WireGuard address.
 
-A peer the Gateway no longer lists is removed from the hub. A hub address change moves the address on the running interface; the peers stay loaded.
+A peer the Hub no longer lists is removed from the hub. A hub address change moves the address on the running interface; the peers stay loaded.
 
 ## A node's own tunnel
 
-Node converge restores each managed Linux Node's tunnel to the hub with `node.wireguard_converge`. The node writes `/etc/wireguard/orbit.conf` from the Gateway's input and changes only what differs on its kernel WireGuard interface, making the interface when it is missing. A node that lost its configuration or its interface gets it back this way.
+Node converge restores each managed Linux Node's tunnel to the hub with `node.wireguard_converge`. The node writes `/etc/wireguard/orbit.conf` from the Hub's input and changes only what differs on its kernel WireGuard interface, making the interface when it is missing. A node that lost its configuration or its interface gets it back this way.
 
 Orbit drives the Linux kernel's WireGuard directly. No node needs `wireguard-tools`, and restarting or upgrading `orbit-agent` never drops a tunnel. At boot, `orbit-vpn@orbit.service` runs `orbit-agent wireguard-up`, which applies the stored file, key and split DNS. On a node an older agent set up with `wg-quick@orbit`, the next converge takes over the running tunnel without restarting it, enables `orbit-vpn@orbit`, and disables `wg-quick@orbit` without stopping it.
 
-The private key never leaves the node. When the key file is missing, the node generates a new key pair, loads it into the running tunnel, and reports only the new public key (`key_created: true`). The Gateway then sends the hub the new key with `vpn.converge`.
+The private key never leaves the node. When the key file is missing, the node generates a new key pair, loads it into the running tunnel, and reports only the new public key (`key_created: true`). The Hub then sends the hub the new key with `vpn.converge`.
 
 ## Split DNS
 

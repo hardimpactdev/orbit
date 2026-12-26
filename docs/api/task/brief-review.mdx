@@ -7,7 +7,7 @@ description: "Record an optional independent verdict on a task brief."
 Use this optional step to record advice on risky or ambiguous work. To wait for feedback, save an ordinary `backlog` task without `start: true`. Have an independent reviewer read the current brief and submit a verdict for that version. Orbit does not dispatch a brief reviewer when you create or queue a task.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/brief-reviews" \
+curl -s -X POST "$HUB/api/v1/tasks/1/brief-reviews" \
   -H 'Content-Type: application/json' \
   -d '{"version": 2, "verdict": "approved", "reviewer": "brief-reviewer"}'
 ```
@@ -20,7 +20,7 @@ The response includes the task as [task:show](/api/task/show) returns it. This e
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-brief-review` when `tasks` is enabled.
 
@@ -42,9 +42,9 @@ The response includes the task as [task:show](/api/task/show) returns it. This e
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `tasks.not_a_task` | The record is a subtask. |
 | `409` | `tasks.brief_review_stale` | `version` is not the task's current brief version. |
-| `422` | `validation_failed` | Invalid task identifier or body, or a reviewer name the Gateway keeps for itself. |
+| `422` | `validation_failed` | Invalid task identifier or body, or a reviewer name the Hub keeps for itself. |

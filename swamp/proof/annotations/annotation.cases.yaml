@@ -2,7 +2,7 @@
 # POST/GET /api/v1/annotations, POST /api/v1/annotations/{annotation}/claim, /complete, /release and /reassign, and
 # PATCH and DELETE /api/v1/annotations/{annotation}: one owner thread's numbered annotations, with the destination
 # resolved again by the resolve-target rules at intake, two-level idempotency, an atomic claim, an idempotent
-# completion, a release with Station's summary and question semantics, a revision-fenced comment edit and
+# completion, a release with Conn Server's summary and question semantics, a revision-fenced comment edit and
 # reassignment, and tombstoned removal. Records only: no Operation starts.
 command: annotation:create
 commands:
@@ -74,7 +74,7 @@ cases:
     covers: [refused, validation, no-operation]
     summary: >-
       A malformed body, a raw target_project_id or an unknown field answers 422 validation.failed before any lookup; an
-      unknown Conn environment answers 404 for every command, even with Gateway authority. Nothing starts.
+      unknown Conn environment answers 404 for every command, even with Hub authority. Nothing starts.
     act:
       - api:
           method: POST

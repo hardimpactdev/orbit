@@ -7,15 +7,15 @@ This guide takes a Git repository from zero to a running development copy on an 
 
 ## Before you start
 
-- A running Orbit Gateway reachable from an authorized WireGuard node (examples below use `https://gateway.orbit`), or a coding agent connected to Orbit's MCP server.
+- A running Orbit Hub reachable from an authorized WireGuard node (examples below use `https://hub.orbit`), or a coding agent connected to Orbit's MCP server.
 - An online node with an active `app-dev` role (see [Add a node](/guides/add-a-node)). The examples below target a node named `app-dev`.
 
 <Steps>
   <Step title="Create a Project" titleSize="h2">
-    Register your repository with [`project:create`](/api/project/create) (MCP tool: `project-create`). This saves shared defaults in the Gateway and finishes immediately without contacting a node.
+    Register your repository with [`project:create`](/api/project/create) (MCP tool: `project-create`). This saves shared defaults in the Hub and finishes immediately without contacting a node.
 
     ```bash
-    curl -sS -X POST "https://gateway.orbit/api/v1/projects" \
+    curl -sS -X POST "https://hub.orbit/api/v1/projects" \
       -H "Content-Type: application/json" \
       -d '{
         "slug": "acme",
@@ -57,7 +57,7 @@ This guide takes a Git repository from zero to a running development copy on an 
     Add a queue worker that runs in both `development` and `production`:
 
     ```bash
-    curl -sS -X POST "https://gateway.orbit/api/v1/projects/acme/processes" \
+    curl -sS -X POST "https://hub.orbit/api/v1/projects/acme/processes" \
       -H "Content-Type: application/json" \
       -d '{
         "name": "queue",
@@ -93,7 +93,7 @@ This guide takes a Git repository from zero to a running development copy on an 
     A Project's first Instance must be its `default` Instance (pass `"name": "default"` or the Project's `default_branch`, `"main"`). Launch it on your `app-dev` node with [`instance:create`](/api/instance/create) (MCP tool: `instance-create`).
 
     ```bash
-    curl -sS -X POST "https://gateway.orbit/api/v1/instances" \
+    curl -sS -X POST "https://hub.orbit/api/v1/instances" \
       -H "Content-Type: application/json" \
       -d '{
         "project": "acme",
@@ -104,7 +104,7 @@ This guide takes a Git repository from zero to a running development copy on an 
       }'
     ```
 
-    The Gateway reserves the Instance and its Route, admits an `instance.create` Operation, and returns HTTP `202 Accepted`:
+    The Hub reserves the Instance and its Route, admits an `instance.create` Operation, and returns HTTP `202 Accepted`:
 
     ```json
     {
@@ -134,7 +134,7 @@ This guide takes a Git repository from zero to a running development copy on an 
     Poll [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) after `poll_after_seconds` until `status` is `succeeded` or `failed`. While running, `data.progress` lists each phase as the node reports it (`container`, `checkout`, `environment`, `steps`, `processes`, `start`, `seed`).
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/operations/7f3a1c8e-9b2d-4e5a-8c1f-6a2b3c4d5e6f"
+    curl -sS "https://hub.orbit/api/v1/operations/7f3a1c8e-9b2d-4e5a-8c1f-6a2b3c4d5e6f"
     ```
 
     See [Follow an Operation](/guides/follow-an-operation) for handling polling intervals, progress phases, and error states.
@@ -142,7 +142,7 @@ This guide takes a Git repository from zero to a running development copy on an 
     Once the Operation succeeds, inspect the Instance by its numeric `id` (`1`) with [`instance:show`](/api/instance/show) (MCP tool: `instance-show`):
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/instances/1"
+    curl -sS "https://hub.orbit/api/v1/instances/1"
     ```
 
     Response (`200 OK`):
@@ -180,12 +180,12 @@ This guide takes a Git repository from zero to a running development copy on an 
   </Step>
 
   <Step title="Attach a database or websocket app" titleSize="h2">
-    Instead of copying credentials by hand into `.env`, attach managed services through the Gateway. Each change starts a short Operation (`202 Accepted`) that writes the environment keys into the container's `.env`, cycles running units, and records the attachment without printing secret values. (Repeating an unchanged attachment returns `200 OK` with `changed: false`.)
+    Instead of copying credentials by hand into `.env`, attach managed services through the Hub. Each change starts a short Operation (`202 Accepted`) that writes the environment keys into the container's `.env`, cycles running units, and records the attachment without printing secret values. (Repeating an unchanged attachment returns `200 OK` with `changed: false`.)
 
     **Attach a database** (hosted on the same node) with [`instance:database:add`](/api/instance/database-add) (MCP tool: `instance-database-add`):
 
     ```bash
-    curl -sS -X PUT "https://gateway.orbit/api/v1/instances/1/database-connections/acme-dev" \
+    curl -sS -X PUT "https://hub.orbit/api/v1/instances/1/database-connections/acme-dev" \
       -H "Content-Type: application/json" \
       -d '{}'
     ```
@@ -218,7 +218,7 @@ This guide takes a Git repository from zero to a running development copy on an 
     **Attach a websocket app** with [`instance:websocket:add`](/api/instance/websocket-add) (MCP tool: `instance-websocket-add`, no request body):
 
     ```bash
-    curl -sS -X PUT "https://gateway.orbit/api/v1/instances/1/websocket-apps/acme"
+    curl -sS -X PUT "https://hub.orbit/api/v1/instances/1/websocket-apps/acme"
     ```
 
     Response (`202 Accepted` with an `instance.websocket_add` Operation):

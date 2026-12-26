@@ -154,7 +154,7 @@ cases:
     covers: [failed, capacity, release-unused]
     timeout: 900
     summary: >-
-      When the Gateway's capacity check refuses a deploy (deployment.node_capacity), live continues
+      When the Hub's capacity check refuses a deploy (deployment.node_capacity), live continues
       serving untouched, no candidate container or seal snapshot is created, and preparation stays frozen.
     setup:
       - prod_candidate_fixture: {as: cand}

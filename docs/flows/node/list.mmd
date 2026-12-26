@@ -7,14 +7,14 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI exit codes or text formatting) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label instead of Laravel API — plain Orbit naming
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub label instead of Laravel API — plain Orbit naming
+  participant GW as Hub<br/>orbit-hub
   C->>GW: node:list<br/>GET /api/v1/nodes
   %%> Request:
   %%> - `GET /api/v1/nodes` with optional `limit` (1 to 200, default 50) and `cursor`
   Note over GW: Check WireGuard peer and query<br/>WireGuard peer · limit · cursor
   %%> Requirements:
-  %%> - requires a valid WireGuard peer with Gateway authority or a node access grant
+  %%> - requires a valid WireGuard peer with Hub authority or a node access grant
   %%> - `limit` must be 1 to 200 and `cursor` must be valid
   alt caller refused
     %% path: access-refused
@@ -67,7 +67,7 @@ sequenceDiagram
         %% path: agent-offline
         Note over GW: Keep offline nodes and last state<br/>possibly_outdated: true · agent.since
         %%> Result:
-        %%> - once disconnected past the 10 s NATS grace window, `online` is `false`, `possibly_outdated` is `true`, `agent` is `offline` with `since` set to when the node went offline (persisted across Gateway restarts, or `null`), `health` is `offline`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
+        %%> - once disconnected past the 10 s NATS grace window, `online` is `false`, `possibly_outdated` is `true`, `agent` is `offline` with `since` set to when the node went offline (persisted across Hub restarts, or `null`), `health` is `offline`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
         %%> - no live probe or reachability check runs
       end
       GW-->>C: 200 Nodes<br/>data[] · meta.next_cursor

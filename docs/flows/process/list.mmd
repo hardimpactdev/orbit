@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label replaces Rust handler and PHP pass-through note
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label replaces Rust handler and PHP pass-through note
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: List Processes<br/>GET /api/v1/processes
   %%> Request:
   %%> - `GET /api/v1/processes`, optional `target_type` (`instance` or `node`) + `target_id` (one owner) or optional `node` (fleet list filtered by node), plus `limit` (1 to 200, default 50) and `cursor`

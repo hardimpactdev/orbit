@@ -6,7 +6,7 @@ place and retakes `seed-<commit>`. Existing clones do not change; new clones sta
 The chart is Orbit's `docs/cli/instance/container/deploy-default.mmd`, copied, with Swamp replaced by agent orders. Changes
 are marked `deviation:`.
 
-A default can [enable automatic deploys](/api/instance/auto-deploy-enable). The Gateway compares the branch target with the recorded seed commit, or the starting commit before it has a seed. Signed GitHub pushes and check or status updates wake the policy. Without a configured webhook, the Gateway checks each minute. An eligible commit starts the same `instance.deploy` action. Node convergence defers admission until the Operation finishes.
+A default can [enable automatic deploys](/api/instance/auto-deploy-enable). The Hub compares the branch target with the recorded seed commit, or the starting commit before it has a seed. Signed GitHub pushes and check or status updates wake the policy. Without a configured webhook, the Hub checks each minute. An eligible commit starts the same `instance.deploy` action. Node convergence defers admission until the Operation finishes.
 
 Orbit sources read:
 
@@ -25,7 +25,7 @@ sequenceDiagram
   %% kind: instance.deploy
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as app-dev agent
   participant K as Container<br/>default Instance
@@ -62,7 +62,7 @@ sequenceDiagram
     %%> - root's workspace pass gives the group what the owner has
     Note over G: Decide the steps to skip
     %%> - each step with `inputs` runs only when its inputs' object IDs or its command changed since its last passed run (.git/orbit-deploy-steps)
-    %%> deviation: the Gateway decides from a git.worktree.read answer, not a run-folder file
+    %%> deviation: the Hub decides from a git.worktree.read answer, not a run-folder file
     loop each dev deploy step not skipped
       G->>B: Run dev deploy step
       B->>A: instance.run_step (new)
@@ -113,7 +113,7 @@ sequenceDiagram
 | Seed | As in [create-default](create-default.md) | `seed-<commit>` exists; units active | Seed name | Yes |
 | Check | `git.worktree.read` (at); `systemd.unit.read` (at) | Commit and units | — | Yes (read only) |
 
-## What the Gateway records between orders
+## What the Hub records between orders
 
 - After the probe: whether there is anything to deploy.
 - After the checkout: the skip list, which decides the step orders it sends.
@@ -163,7 +163,7 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
 `origin/main` (`crates/agent/src/executor/instance/{machine.rs,phases.rs}`, `crates/hub/src/operations/instances.rs`,
 `crates/hub/src/api/instances.rs`):
 
-- **Matches:** `instance.deploy` is built for dev defaults, tracked in deployment history, and resumes across Gateway
+- **Matches:** `instance.deploy` is built for dev defaults, tracked in deployment history, and resumes across Hub
   restarts. Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). The
   agent runs `start`, `fetch` (verifying the branch's first-parent chain; `deployment.commit_not_on_branch`), `probe`
   (dirty -> `deployment.checkout_dirty`, wrong branch or diverged -> `deployment.branch_diverged`, ahead ->

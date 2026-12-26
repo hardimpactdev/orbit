@@ -7,18 +7,18 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
   participant C as HTTP<br/>WebSocket client
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant B as NATS JetStream<br/>ORBIT_EVENTS
   C->>G: realtime:auth<br/>POST /api/v1/realtime/auth
   %%> Request:
   %%> - `POST /api/v1/realtime/auth` with no body for fleet events
   %%> - optional `profile`: the caller's bound Conn profile ID, to also receive that profile's events
   %%> - optional `replay` with optional `after`: a replay cursor, the last stream sequence the client applied; needs `profile`
-  Note over G: Check WireGuard peer, origin & Gateway access<br/>403 on refusal
+  Note over G: Check WireGuard peer, origin & Hub access<br/>403 on refusal
   %%> Checks:
   %%> - requires active WireGuard peer identity (`403 peer.identity_unknown`)
   %%> - refuses cross-origin browser requests (`403 peer.origin_forbidden`)
-  %%> - requires Gateway access (`403 node_access.required`)
+  %%> - requires Hub access (`403 node_access.required`)
   Note over G: Check body, profile binding & replay cursor<br/>422 · 403 on refusal
   %%> Checks:
   %%> - the body is empty or an object with only `profile` and `replay` (`422 validation.failed`)

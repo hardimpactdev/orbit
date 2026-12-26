@@ -8,7 +8,7 @@ description: "Move a Hub annotation to another owner thread at an expected revis
 Moves the owner thread's annotation to another thread, only while it is still at `expected_revision`.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/annotations/12/reassign" \
+curl -s -X POST "$HUB/api/v1/annotations/12/reassign" \
   -H 'Content-Type: application/json' \
   -d '{"environment_id":"env-acme-dev","thread_id":"thread-1","expected_revision":2,
        "to":{"environment_id":"env-acme-dev","thread_id":"thread-9"},"task_id":41,"attempt_id":88}'
@@ -23,7 +23,7 @@ The Hub replaces any pending [delivery](/concepts/annotations#delivery-to-the-ow
 - **Revision fence**: When the annotation changed since `expected_revision`, nothing moves and the answer is `409 annotation.revision_conflict` with `details.current_revision`.
 - **Access to both owners**: The caller needs the direct access edge to the current and the new environment, and must reach the annotation's Project.
 - **Display binding**: `attempt_id` needs `task_id`, and binds only while its Tasks conversation row exists and Tasks is enabled.
-- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Hub authority alone does not reach another node's threads.
 - **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist. No list count, claim error, replay or conflict names it.
 - **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the capture.
 

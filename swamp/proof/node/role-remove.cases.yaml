@@ -34,7 +34,7 @@ cases:
   - id: gateway-authority-required
     batch: standing-fixture
     covers: [refused, auth]
-    summary: DELETE /api/v1/nodes/app-dev/roles/websocket from app-prod without Gateway authority returns 403 node_access.required and starts no Operation, as role add does.
+    summary: DELETE /api/v1/nodes/app-dev/roles/websocket from app-prod without Hub authority returns 403 node_access.required and starts no Operation, as role add does.
     act:
       - api:
           method: DELETE

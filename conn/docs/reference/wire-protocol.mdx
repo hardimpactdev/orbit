@@ -10,7 +10,7 @@ All real-time communication between Conn clients (`crates/conn-client` used by D
 ## Authentication and pairing
 
 1. **Pairing URL (manual servers):** Conn Server prints a single-use pairing URL (`http://<host>:<port>/pair#token=<code>`, valid 24 hours). Clients exchange the pairing code over HTTP for a long-lived session persisted in `<state-dir>/auth.json`. Conn Desktop and iPhone no longer pair with manual servers; they use the Orbit session handoff only.
-2. **Orbit session handoff:** For Orbit-managed containers and hosts, clients fetch a scoped session directly from Orbit Gateway (`GET /api/v1/conn/environments/{id}/session`) over WireGuard HTTPS with no pairing card.
+2. **Orbit session handoff:** For Orbit-managed containers and hosts, clients fetch a scoped session directly from Orbit Hub (`GET /api/v1/conn/environments/{id}/session`) over WireGuard HTTPS with no pairing card.
 3. **WebSocket ticket upgrade:** Before opening `/ws?orchestrationProtocol=2`, the client exchanges its HTTP session bearer for a short-lived WebSocket upgrade ticket.
 
 ## Binary WS v3 & QUIC transport (`orchestrationProtocol=3`)

@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant B as NATS<br/>Orders and requests
   participant N as Managed node<br/>orbit-agent
   C->>G: node-maintenance-run<br/>POST /api/v1/nodes/{node}/maintenance/run
@@ -26,7 +26,7 @@ sequenceDiagram
   else New pass
     G-->>C: 202 node.maintenance Operation
     Note over G: Claim the node lock and open a receipt
-    %%> - Nightly scheduled passes use the same job for online managed nodes except the Gateway's serving host (which still accepts on-demand runs). A stopped Gateway closes unfinished receipts as failed with operation.interrupted on startup.
+    %%> - Nightly scheduled passes use the same job for online managed nodes except the Hub's serving host (which still accepts on-demand runs). A stopped Hub closes unfinished receipts as failed with operation.interrupted on startup.
     alt Preparation failed
       Note over G: Record the prepare error
     else Managed node online

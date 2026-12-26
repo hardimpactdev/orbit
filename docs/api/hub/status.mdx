@@ -16,7 +16,7 @@ description: "Show Hub version, uptime, NATS state, database health, and node co
 <div className="flow-at" data-chart="hub/status"></div>
 
 <Accordion title="Changes from Orbit">
-- Removed the PHP and Rust handler contrast and used plain `orbit-gateway` naming.
+- Removed the PHP and Rust handler contrast and used plain `orbit-hub` naming.
 - Updated the database read and `200` response fields to match the current endpoint (`version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes`, returning `database_ok: false` and `nodes: null` if SQLite cannot be reached, in `data` without a `meta` wrapper); release and fleet targets are not built yet.
 </Accordion>
 

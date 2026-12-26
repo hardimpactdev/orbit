@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   C->>G: task:model-set<br/>PUT /api/v1/tasks/{task}/models/{role}
   %%> Request:
@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - MCP: `tools/call` `task-model-set` with `{ "task": <id>, "role": "...", "expected_revision": <n>, "provider_instance_id": "...", "model": "...", "effort"?: "..." }`
   Note over G: Authenticate and read the body<br/>switch · task · role · selection
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`)
   %%> - the body is a JSON object with no unknown field, and the role is `implementer` or `reviewer` (`422 validation_failed`)
   %%> - `expected_revision` is required and is a whole number of `0` or more (`422 validation_failed`)
   %%> - `provider_instance_id` has 1 to 64 characters from `A-Z a-z 0-9 _ . -` and starts with a letter or digit; `model` has 1 to 255 characters with no whitespace or control character and is stored exactly as sent, so a tiered ID such as `gemini-3-pro-high` or `claude-opus-5-5[1m]` is never normalized; `effort`, when sent, has 1 to 64 characters from `A-Z a-z 0-9 _ . -` (`422 validation_failed` with each field's messages)

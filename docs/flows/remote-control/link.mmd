@@ -2,7 +2,7 @@ sequenceDiagram
   autonumber
   participant M as macOS guest
   participant R as Remote Control
-  participant T as Host Technician
+  participant T as Host Orbit Agent
   Note over R: Serve viewers on TCP and UDP 3780 independently of the state link
   M-->>R: Read instance.json and watch for changes
   opt Missing or invalid Instance ID
@@ -39,7 +39,7 @@ sequenceDiagram
         end
         R->>T: ping every 5 seconds
         T-->>R: pong
-        opt Technician sends a ping
+        opt Orbit Agent sends a ping
           T->>R: ping
           R-->>T: pong
         end

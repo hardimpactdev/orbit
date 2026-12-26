@@ -9,7 +9,7 @@ Use the optional UpCloud [extension](/concepts/extensions) to filter traffic bef
 
 ## Connect and review
 
-All calls require Gateway authority. Use the HTTP API under `/api/v1` or the corresponding MCP tools.
+All calls require Hub authority. Use the HTTP API under `/api/v1` or the corresponding MCP tools.
 
 1. [Enable](/api/extension/enable) `upcloud`. Send a scoped bearer token in the protected `token` field of `PUT /upcloud`. Limit the token to the selected servers and trusted source addresses. It needs server and firewall reads and updates. Keep the token out of command arguments and chat.
 2. Check `GET /upcloud`. The connection starts as `unverified`. A successful preview verifies read access. Writes can still fail if the token lacks permission. **Manage UpCloud firewalls** (`manage_firewalls`) defaults to false.
@@ -39,7 +39,7 @@ Send `POST /upcloud/firewalls/{node}/preview`. This example uses documentation a
 
 Orbit checks the returned UUID and public IP against the server interfaces. The Node must have a matching public host address or matching private LAN address. Verify machine identity independently, especially on overlapping private networks. A name match alone is insufficient.
 
-The single-peer profile cannot protect Gateway hosts or VPN hubs. Orbit refuses these Nodes, including a serving Gateway without an agent or an assigned role. If a selected Node takes on either role, synchronization stops with `upcloud.unsupported` and the existing provider rules stay in place. Plan the additional transport paths independently before changing roles.
+The single-peer profile cannot protect Hub hosts or VPN hubs. Orbit refuses these Nodes, including a serving Hub without an agent or an assigned role. If a selected Node takes on either role, synchronization stops with `upcloud.unsupported` and the existing provider rules stay in place. Plan the additional transport paths independently before changing roles.
 
 Orbit requires both public directional defaults in the server response. If either is missing, the check returns `upcloud.provider` and Orbit makes no changes.
 
@@ -70,11 +70,11 @@ Use [Orbit firewall rules](/api/firewall-rule/create) as usual. In `enforce` mod
 
 An unrestricted host allow (`any` or a zero-length prefix) can serve private traffic. In `coexist` mode, even a scoped allow left in the Orbit table cannot establish what the external firewall accepts. Orbit omits these ambiguous allows and lists their IDs in `pending_allow_ids` while other verified rules keep syncing. Verify the external firewall and public intent first. To publish a pending allow, include its existing ID in `public_allow_ids` in a fresh preview and review the resulting chain before selecting again. Include any earlier approvals you still want. Reusing an ID for a different rule does not carry approval forward. Orbit refuses conflicting management paths and plans over 1,000 rules.
 
-Previews expire after ten minutes. A newer preview replaces the previous one. The Gateway checks the host and provider again before accepting the preview. If either policy changes, preview again. `positions` lists one-based positions to keep, replace, add or remove. The complete chain ends in inbound drop and outbound accept, including when the existing filter is on. A final unconditional rule matching the current directional default can be omitted on readback.
+Previews expire after ten minutes. A newer preview replaces the previous one. The Hub checks the host and provider again before accepting the preview. If either policy changes, preview again. `positions` lists one-based positions to keep, replace, add or remove. The complete chain ends in inbound drop and outbound accept, including when the existing filter is on. A final unconditional rule matching the current directional default can be omitted on readback.
 
 ## Check status and stop management
 
-`GET /upcloud/firewalls/{node}` returns the selection, last check, pending allows and ten latest change records. Times are Unix seconds. Orbit saves an encrypted snapshot before writing. Identical retries after a refusal reuse the snapshot and increment `attempts`. Responses omit provider comments. The Gateway checks selected Nodes on startup, after host and settings changes and every three minutes.
+`GET /upcloud/firewalls/{node}` returns the selection, last check, pending allows and ten latest change records. Times are Unix seconds. Orbit saves an encrypted snapshot before writing. Identical retries after a refusal reuse the snapshot and increment `attempts`. Responses omit provider comments. The Hub checks selected Nodes on startup, after host and settings changes and every three minutes.
 
 | Status | Meaning |
 | --- | --- |

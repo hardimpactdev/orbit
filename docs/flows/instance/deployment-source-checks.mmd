@@ -10,8 +10,8 @@ sequenceDiagram
   %% lane D icon=database pill=state tone=purple
   %% lane GH icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant GH as GitHub API<br/>ORBIT_GITHUB_API_URL
   C->>G: Read merge check runs<br/>GET /api/v1/instances/{instance}/deployment-source/checks?commit={sha}
   %%> Request:

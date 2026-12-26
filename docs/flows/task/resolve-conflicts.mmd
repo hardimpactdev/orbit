@@ -12,7 +12,7 @@ sequenceDiagram
   %% lane GH icon=cloud pill=external tone=teal
   %% lane I icon=server pill=instance tone=amber
   participant C as HTTP / MCP · webhook<br/>Resolve conflicts · signed event
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   participant GH as GitHub<br/>pull request · branch
   participant I as Task Instance<br/>Conn Server · agents · tasks.check
@@ -32,7 +32,7 @@ sequenceDiagram
     %%> - `POST /api/v1/tasks/{task}/resolve-conflicts` with no body and optional `Idempotency-Key`
     %%> - MCP: `tools/call` `task-resolve-conflicts` with `{ "task": <id> }`
     %%> Checks:
-    %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`), a task that exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
+    %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`), a task that exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
   end
   Note over G,D: Take the task lock and read the saved round<br/>one round per task · pull request · head · base
   %%> Checks:
@@ -150,7 +150,7 @@ sequenceDiagram
     %%> What it does:
     %%> - a sleeping or busy task instance is woken first in its own `tasks.wake` Operation, without the task lock (see `task/park-and-wake`); the round stays recorded with its turn pending, and the end of the wake fetches the base and sends the turn; a wake that fails flags `wake_failed`, and `task:start` or Resolve conflicts requests it again
     %%> - the node fetches the exact base commit into the task's checkout; the implementer, in its existing Conn conversation, merges that commit into the pinned head on the task's branch, resolves the conflicts and writes a delivery receipt
-    %%> - the Gateway records the dispatch with its client request ID before Conn sees it, so a retry or restart never sends the turn twice
+    %%> - the Hub records the dispatch with its client request ID before Conn sees it, so a retry or restart never sends the turn twice
     alt the turn cannot be delivered
       I--xG: Turn delivery failed
       G->>D: Flag needs_attention<br/>turn_failed · round kept

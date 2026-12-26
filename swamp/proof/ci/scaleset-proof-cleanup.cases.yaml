@@ -81,7 +81,7 @@ cases:
     batch: no-grant
     exclusive: true
     covers:
-      - "POST /api/v1/ci/scaleset/proof/cleanup from a peer without Gateway authority returns 403 node_access.required with no Operation"
+      - "POST /api/v1/ci/scaleset/proof/cleanup from a peer without Hub authority returns 403 node_access.required with no Operation"
     summary: An ungranted WireGuard peer (app-prod in no-grant) cannot invoke guarded Scale Set proof cleanup and starts no Operation.
     act:
       - api:

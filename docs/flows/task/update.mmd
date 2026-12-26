@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   C->>G: task:update<br/>PATCH /api/v1/tasks/{task}
   %%> Request:
@@ -14,7 +14,7 @@ sequenceDiagram
   %%> - MCP: `tools/call` `task-update` with `{ "task": <id>, ... }`
   Note over G: Authenticate and read the body<br/>switch · task · known fields
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`)
   %%> - the body is a JSON object (`422 validation_failed`) with at least one change (`422 tasks.update_required`); the task exists (`404 not_found`)
   %%> - every field is known for its record and well formed (`422 validation_failed` with each field's messages). Reject parent_id, subtasks and deliverables even when empty.
   %%> - the whole update runs in one transaction, so a refusal leaves the record unchanged

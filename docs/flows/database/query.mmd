@@ -10,7 +10,7 @@ sequenceDiagram
   %% deviation: combined separate read.mmd and write.mmd into one database/query chart; HTTP / MCP caller lane replaces CLI / MCP lane — single POST /query endpoint with write flag
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: a sealed database.query request/reply call and a JetStream database.write order dialing the server private address replace docker.container.read and database.sql.*
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant A as Server node<br/>orbit-agent
   %% not built yet: SQLite and registered external database queries, plus write-outcome recovery fence and MySQL drain check
   participant PG as Database server<br/>PostgreSQL · MySQL
@@ -19,7 +19,7 @@ sequenceDiagram
   %%> - `POST /api/v1/database-connections/{database}/query`
   %%> Input:
   %%> - JSON `{"sql": "...", "write": false}`; `write` accepts `true`, `false`, `1`, `0`, `"1"`, `"0"`, or `null`
-  %% deviation: SQL validation moved to orbit-agent so Gateway never inspects or stores SQL
+  %% deviation: SQL validation moved to orbit-agent so Hub never inspects or stores SQL
   Note over G: Authenticate, validate shape and check guards<br/>SQL driver · SQL not read or stored
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)

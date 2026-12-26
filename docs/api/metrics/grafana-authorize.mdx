@@ -8,7 +8,7 @@ description: "Check a WireGuard peer's Grafana access."
 Verify whether the calling WireGuard peer is authorized to access Grafana (`204 No Content` when admitted, `403` when refused).
 
 ```bash
-curl -s -i "$GATEWAY/api/v1/metrics/grafana/authorize"
+curl -s -i "$HUB/api/v1/metrics/grafana/authorize"
 ```
 
 ## Behavior

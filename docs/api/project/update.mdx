@@ -8,7 +8,7 @@ description: "Update one or more fields on a Project."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`. `null` clears `instructions`, `php_version`, `bun_version`, and `nested_fleet`, and, with the Tasks extension enabled, resets its Project settings `task_models`, `task_check`, and `task_runner`. `null` for any other field is rejected with `422`.
+- **Execution**: Updates the Project record in the Hub database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`. `null` clears `instructions`, `php_version`, `bun_version`, and `nested_fleet`, and, with the Tasks extension enabled, resets its Project settings `task_models`, `task_check`, and `task_runner`. `null` for any other field is rejected with `422`.
 - **Rules**:
   - Send at least one field to change: a Project field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`, `mail`, `php_version`, or `bun_version`), `nested_fleet`, or an extension's Project setting. An empty JSON object (`{}`) returns `422` (`project.update_required`). A request may change only `nested_fleet` or only an extension setting, such as `{"task_check": null}` with the Tasks extension enabled.
   - A `generic` Project can become a repository Project once, through a conversion request (see [Converting a generic Project](#converting-a-generic-project)). A repository Project can never become `generic`: sending `type: "generic"` to it fails validation.
@@ -30,7 +30,7 @@ description: "Update one or more fields on a Project."
   - A `slug` change is refused (`project.slug_projection_failed`).
   - A `root` change is refused while an Instance inherits the Project's root (`project.root_in_use`). Instances with their own root do not block it. A `monorepo` that stays a `monorepo` may change its `root` to `.` while no Instance that inherits it has a Route or is a production Instance. A change to a web root, from `.` or from another web root, is still refused while an Instance inherits the root.
 
-- **`nested_fleet`**: `null`, or `{api, nodes, hub?, inner_size?, memory?, swap?}`. `api` is the inner Gateway's `http://<private IPv4>:<port>`, and `nodes` lists the inner app nodes. The Project's plain Instances stay plain. A change applies at each nested Instance's next fleet phase. Clearing it while a nested Instance exists returns `409 project.nested_fleet_in_use`. See [Nested-fleet defaults](/concepts/projects-and-instances#nested-fleet-defaults).
+- **`nested_fleet`**: `null`, or `{api, nodes, hub?, inner_size?, memory?, swap?}`. `api` is the inner Hub's `http://<private IPv4>:<port>`, and `nodes` lists the inner app nodes. The Project's plain Instances stay plain. A change applies at each nested Instance's next fleet phase. Clearing it while a nested Instance exists returns `409 project.nested_fleet_in_use`. See [Nested-fleet defaults](/concepts/projects-and-instances#nested-fleet-defaults).
 - **Tasks settings**: with the [Tasks](/concepts/tasks) extension enabled, the request may set `task_models`, `task_check`, and `task_runner`, alone or with other fields. A null value restores the default. A cleared `task_check` leaves objective commands in place. `task_check` otherwise takes a nonblank command of at most 8192 bytes, containing no NUL characters. While the Tasks extension is disabled, any of these settings returns `409 extension.disabled`.
 
 ## Task models setting
@@ -48,7 +48,7 @@ Set a [model family or explicit ID](/concepts/tasks#when-a-family-becomes-a-conc
 
 - **Roles** Omit a role to keep its selection. Send `{"task_models":{"reviewer":null}}` to restore the reviewer's Hub default, or its built-in default if the Hub has none. Send `"task_models": null` to clear both Project selections.
 - **Selection** The [`task:model-set` field rules](/api/task/model-set#request) apply to `provider_instance_id`, `model` and optional `effort`. Omitting `effort` uses the model's own default.
-- **Order** A task override wins over the Project setting, followed by the Hub and built-in defaults. The Gateway resolves families before setting up the task guard and for each fresh turn. Changes leave frozen turns intact.
+- **Order** A task override wins over the Project setting, followed by the Hub and built-in defaults. The Hub resolves families before setting up the task guard and for each fresh turn. Changes leave frozen turns intact.
 - **Reading the defaults** [`project:show`](/api/project/show) returns the configured string, here `astra`, under `task_models`. Each role reports `source` as `project` for a Project selection or `default` for either inherited selection. Check [`task-models:show`](/api/task-models/show) to distinguish them.
 - **Refusals** An unknown role or field, or an invalid selection, returns `422 validation_failed`. Saving a family does not guarantee that its release will be available or [allowed at launch](/api/task/model-set#model-guard).
 

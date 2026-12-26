@@ -478,7 +478,7 @@ cases:
     batch: no-grant
     exclusive: true
     covers:
-      - "POST /api/v1/ci/scaleset/proof from a peer without Gateway authority returns 403 node_access.required with no Operation"
+      - "POST /api/v1/ci/scaleset/proof from a peer without Hub authority returns 403 node_access.required with no Operation"
     summary: An ungranted WireGuard peer (app-prod in no-grant) cannot admit a private Scale Set proof request and starts no Operation.
     act:
       - api:
@@ -512,7 +512,7 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     pending: >-
-      Synthetic fixture proof requires an isolated Gateway with an enrolled online Linux app-dev node named sabre,
+      Synthetic fixture proof requires an isolated Hub with an enrolled online Linux app-dev node named sabre,
       a configured synthetic GitHub App whose app_id differs from pinned 5011494, and loopback ORBIT_GITHUB_API_URL
       (never production or api.github.com); the default 3-guest fan-out clone enrolls app-dev/app-prod with no GitHub App.
       Offline synthetic coverage runs in crates/hub/src/api/scaleset_tests.rs.
@@ -545,11 +545,11 @@ cases:
     pending: >-
       Synthetic quarantine and Hub restart recovery proof requires an isolated loopback synthetic GitHub and Actions
       Service fixture (ORBIT_GITHUB_API_URL, never production), an enrolled synthetic sabre node, and controlled
-      Gateway restart injection; never run against production. Offline synthetic coverage runs in
+      Hub restart injection; never run against production. Offline synthetic coverage runs in
       crates/hub/src/api/scaleset_tests.rs.
     covers:
-      - "Private repository scope quarantines single-proof admission across restarts (409 ci.scaleset_quarantined, no blanket override) on unverified Hub or Technician cleanup"
+      - "Private repository scope quarantines single-proof admission across restarts (409 ci.scaleset_quarantined, no blanket override) on unverified Hub or Orbit Agent cleanup"
       - "Hub restart recovery validates durable private target pins and live private visibility, authenticates with repo-only admin tokens, verifies owned runner and Scale Set absence without replay or JIT re-minting, and returns scaleset.interrupted_recovered only when both sides verify clean"
-    summary: Prove fail-closed private-scope teardown quarantine and Gateway restart recovery without replay against an isolated synthetic fixture.
+    summary: Prove fail-closed private-scope teardown quarantine and Hub restart recovery without replay against an isolated synthetic fixture.
     act: []
     expect: []

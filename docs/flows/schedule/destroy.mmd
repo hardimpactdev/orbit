@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Instance container<br/>systemd · /etc/orbit/schedules
   C->>GW: schedule:destroy<br/>DELETE /api/v1/schedules/{schedule}
@@ -45,7 +45,7 @@ sequenceDiagram
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Delete Schedule record<br/>operation succeeded
       %%> Result:
-      %%> - deletes the Schedule row from the Gateway database and finishes `schedule.destroy` as `succeeded` with `{schedule_id, removed}`
+      %%> - deletes the Schedule row from the Hub database and finishes `schedule.destroy` as `succeeded` with `{schedule_id, removed}`
     else node offline, run active, error, or timeout
       N--xA: Removal failed or refused
       %%> When:

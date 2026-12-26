@@ -18,7 +18,7 @@ cases:
       - "GET /api/v1/pull-requests/lookup returns 404 not_found for an untracked repository"
       - "GET /api/v1/pull-requests/{project}/{number} returns 404 not_found for a missing project"
       - "POST /api/v1/pull-requests/refresh returns 202 with queued: true without starting an Operation"
-    summary: Verify pull request list, lookup, detail view, and refresh endpoints on a clean Gateway.
+    summary: Verify pull request list, lookup, detail view, and refresh endpoints on a clean Hub.
     act:
       - api:
           method: GET

@@ -8,7 +8,7 @@ description: "Update sections of a Conn profile's settings with per-section opti
 Patch one or more sections of a Conn profile's settings document (including `panels`) in a single transaction, checking each section's version and publishing a post-commit profile-change live event.
 
 ```bash
-curl -s -X PATCH "$GATEWAY/api/v1/conn/profiles/default/settings" \
+curl -s -X PATCH "$HUB/api/v1/conn/profiles/default/settings" \
   -H "Content-Type: application/json" \
   -d '{
     "sections": {
@@ -45,7 +45,7 @@ curl -s -X PATCH "$GATEWAY/api/v1/conn/profiles/default/settings" \
 
 The `panels` value is `{"schema": 2, "items": [...]}`, with at most 64 rows and 128 KiB in total. Each row has a unique `id` (1 to 64 lowercase letters, digits and hyphens) and `driver: "orbit"`. Optional `name`, `icon`, `enabled`, `needsProject`, `order` and `settings` keep their types, and fields Conn adds beyond these round-trip as sent.
 
-Conn no longer ships built-in panels, so a row with `driver: "builtin"` is refused with `422 validation.failed` on its `driver`. The Gateway never reads it as an Orbit row and never adds a URL or grant to it: remove the row and send the patch again. The Gateway removed such rows from stored profiles once, as it started, and advanced each changed profile's `panels` section and document version, so a client holding the old `panels` version gets `409` and reads the section again.
+Conn no longer ships built-in panels, so a row with `driver: "builtin"` is refused with `422 validation.failed` on its `driver`. The Hub never reads it as an Orbit row and never adds a URL or grant to it: remove the row and send the patch again. The Hub removed such rows from stored profiles once, as it started, and advanced each changed profile's `panels` section and document version, so a client holding the old `panels` version gets `409` and reads the section again.
 
 Each row is a web panel registered with Orbit:
 
@@ -63,11 +63,11 @@ Each row is a web panel registered with Orbit:
 - an HTTP loopback address, `localhost`, `127.0.0.1` or `[::1]`, with an explicit port from 1 to 65535, such as `http://127.0.0.1:5173/`; or
 - an HTTPS address with a valid host, an optional port from 1 to 65535 and no credentials, such as a development Instance's `https://<instance>.orbit.test/__orbit/vite/`.
 
-Any other `dev.url` is refused: plain HTTP to a host other than loopback, credentials in the address, a malformed host, or an invalid port. Conn Desktop gives a panel its bridge only at `url` and `dev.url`. The Gateway does not check that an HTTPS `dev.url` belongs to an Instance of `orbitProject`; Conn Desktop will (see [ADR 0280](/decisions/0280-allow-an-https-panel-dev-url)).
+Any other `dev.url` is refused: plain HTTP to a host other than loopback, credentials in the address, a malformed host, or an invalid port. Conn Desktop gives a panel its bridge only at `url` and `dev.url`. The Hub does not check that an HTTPS `dev.url` belongs to an Instance of `orbitProject`; Conn Desktop will (see [ADR 0280](/decisions/0280-allow-an-https-panel-dev-url)).
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)). A node that is not a Gateway admin may patch only the profile it is bound to.
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)). A node that is not a Hub admin may patch only the profile it is bound to.
 - **Extension switch**: Requires the `conn` extension to be enabled (`409 extension.disabled` when off).
 - **Per-section version check**: If any patched section's `version` does not match the current stored version, nothing is written and the request fails with HTTP `409` (`conn.settings_version_conflict`), naming the current versions.
 - **Validation**: Every section is validated before anything is written. Project, node and Conn environment references must exist, and new `attachedThreads` entries must be on Conn Servers the caller may see.
@@ -80,7 +80,7 @@ Any other `dev.url` is refused: plain HTTP to a host other than loopback, creden
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, missing Gateway access, or a profile the node is not bound to. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, missing Hub access, or a profile the node is not bound to. |
 | `404` | `not_found` | Profile not found. |
 | `409` | `extension.disabled` or `conn.settings_version_conflict` | The `conn` extension switch is off, or a section version conflicted with a concurrent update. |
 | `422` | `validation.failed` | Invalid section name or payload, such as a panel row that breaks a rule above, or an unknown Project, node or Conn environment reference. |

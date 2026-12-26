@@ -31,7 +31,7 @@ cases:
     exclusive: true
     covers: [main, succeeded, systemd-running, systemd-stopped]
     timeout: 300
-    summary: Destroying running and stopped systemd Processes removes their units on app-dev and deletes their Gateway rows.
+    summary: Destroying running and stopped systemd Processes removes their units on app-dev and deletes their Hub rows.
     setup:
       - api:
           method: POST

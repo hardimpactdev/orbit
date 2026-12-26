@@ -2,20 +2,20 @@
 title: "mcp:tools"
 sidebarTitle: "mcp:tools"
 openapi: "/openapi.json POST /mcp"
-description: "List and invoke Gateway tools over stateless JSON-RPC 2.0 on POST /mcp, filtering disabled extensions."
+description: "List and invoke Hub tools over stateless JSON-RPC 2.0 on POST /mcp, filtering disabled extensions."
 ---
 
-List and call Gateway tools over stateless JSON-RPC 2.0 on `POST /mcp`.
+List and call Hub tools over stateless JSON-RPC 2.0 on `POST /mcp`.
 
 ```bash
 curl -s -X POST -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
-  "$GATEWAY/mcp"
+  "$HUB/mcp"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)). The access check runs before tool dispatch.
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)). The access check runs before tool dispatch.
 - **Transport**: Single stateless JSON-RPC 2.0 endpoint at `POST /mcp`. No `GET` event stream and no `/mcp/search` endpoint are served.
   - Invalid JSON returns HTTP `400` with JSON-RPC error `-32700`.
   - Notifications (requests without `id` or with `id: null`) return HTTP `202 Accepted` with no body.
@@ -25,7 +25,7 @@ curl -s -X POST -H "Content-Type: application/json" \
   - Declares `capabilities.tools.listChanged: false` and `serverInfo.name: "Orbit Hub"`. Does not push list-change notifications.
 ### Tool catalogue
 
-`tools/list` returns the full Gateway tool catalogue in route registration order. Tools come from core API routes and routes registered by enabled [extensions](/concepts/extensions). Each entry includes its name, description, OpenAPI-derived input schema, and annotations. Credentials and other HTTP-only routes stay on the HTTP API.
+`tools/list` returns the full Hub tool catalogue in route registration order. Tools come from core API routes and routes registered by enabled [extensions](/concepts/extensions). Each entry includes its name, description, OpenAPI-derived input schema, and annotations. Credentials and other HTTP-only routes stay on the HTTP API.
 
 ### Tool calls
 

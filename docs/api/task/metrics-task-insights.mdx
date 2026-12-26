@@ -8,12 +8,12 @@ description: "Scrape Prometheus-format task delivery metrics."
 Scrape task delivery metrics in Prometheus exposition format.
 
 ```bash
-curl -s "$GATEWAY/api/v1/metrics/task-insights"
+curl -s "$HUB/api/v1/metrics/task-insights"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`metrics`](/concepts/metrics) extension (`409 extension.disabled` when off). With the [`tasks`](/concepts/tasks) extension off, the scrape answers `200` with an empty body.
 - **MCP**: Not available. The managed Prometheus reads it over HTTP.
 
@@ -21,5 +21,5 @@ curl -s "$GATEWAY/api/v1/metrics/task-insights"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `metrics` extension switch is off. |

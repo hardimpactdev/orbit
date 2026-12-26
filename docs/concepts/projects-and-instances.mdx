@@ -5,14 +5,14 @@ description: "How Orbit separates shared repository configuration (Projects) fro
 
 Orbit separates **what your software is** from **where it runs** using two concepts:
 
-- A **Project** is a repository and its shared runtime configuration stored in the Gateway.
+- A **Project** is a repository and its shared runtime configuration stored in the Hub.
 - An **Instance** is one running copy of a Project on a node—either a development container on an `app-dev` node or a production copy on an `app-prod` node.
 
 One Project can have many development Instances for branches or coding-agent tasks, alongside production Instances serving live traffic.
 
 ## Projects
 
-A Project holds the shared identity and defaults that every Instance of a repository inherits. Managing Projects is synchronous in the Gateway—creating, updating, or removing a Project makes no node contact and starts no [Operation](/concepts/operations).
+A Project holds the shared identity and defaults that every Instance of a repository inherits. Managing Projects is synchronous in the Hub—creating, updating, or removing a Project makes no node contact and starts no [Operation](/concepts/operations).
 
 | Field | Description |
 | --- | --- |
@@ -47,7 +47,7 @@ A Project also owns shared [Project processes](/concepts/processes#project-proce
 
 ### Instructions for agents
 
-A Project can carry optional Markdown guidance in its `instructions` field for every agent working on it, outside the Git repository. Because instructions belong to the Project in the Gateway rather than any branch or Instance, updates apply across branches without a commit and work for every Project type, including `generic`.
+A Project can carry optional Markdown guidance in its `instructions` field for every agent working on it, outside the Git repository. Because instructions belong to the Project in the Hub rather than any branch or Instance, updates apply across branches without a commit and work for every Project type, including `generic`.
 
 - **Limits:** `1` to `32,768` bytes (`32 KiB`) of UTF-8 text with no control characters other than tabs (`\t`) and line ends (`\n`, `\r`). Empty strings are refused; send `null` on [`project:update`](/api/project/update) to clear them. Skills are not stored in `instructions`.
 - **Editing:** Set `instructions` on [`project:create`](/api/project/create). Update or clear it on [`project:update`](/api/project/update). Omitting `instructions` keeps the stored text.
@@ -68,8 +68,8 @@ An **Instance** is one running copy of a repository Project in an isolated conta
 - **Packages**: Instance containers send apt through the node's egress proxy, so a setup step can run `sudo apt-get install …` without proxy settings.
 - **Names**: Instance containers have no DNS server of their own. The Instance image turns off DNS from DHCP and leaves the system resolver without DNS servers, so names resolve only through the node's egress proxy, the internet door of the [Orbit Proxy](/concepts/orbit-proxy). Boot does not wait for the network to be online: the Conn Server and Schedule units start once the network is configured. When the image changes, [`node:converge`](/api/node/converge) builds it again and brings existing containers up to date.
 - **Machine ID**: the Instance image holds an empty `/etc/machine-id`, so each container writes its own at its first start. The build empties it after the build container has stopped, because a running container holds its ID read-only until systemd saves it. A copy of a seed gets its own ID before it starts.
-- **Background and dev services** run inside the container through the [Process family](/concepts/processes): during `instance:create`, the Gateway records one Process per matching development Project process, and `orbit-agent` installs and starts them alongside FrankenPHP inside the single whole `instance.create` action.
-- **Conn Server** runs in every development Instance container on loopback, published on the node's private address through an Incus proxy device at a Gateway-reserved port; [`instance:list`](/api/instance/list) and [`instance:show`](/api/instance/show) return its `conn` (`environment_id` and `url`).
+- **Background and dev services** run inside the container through the [Process family](/concepts/processes): during `instance:create`, the Hub records one Process per matching development Project process, and `orbit-agent` installs and starts them alongside FrankenPHP inside the single whole `instance.create` action.
+- **Conn Server** runs in every development Instance container on loopback, published on the node's private address through an Incus proxy device at a Hub-reserved port; [`instance:list`](/api/instance/list) and [`instance:show`](/api/instance/show) return its `conn` (`environment_id` and `url`).
 
 ### Development vs. production Instances
 
@@ -115,26 +115,26 @@ See [Production instances](/concepts/production-instances) for the full release 
 
 ## Nested-fleet defaults
 
-A Project can run its development Instances with an inner Orbit fleet: an inner Gateway and the app nodes it manages, in an Incus that runs inside the Instance. Orbit's own Project uses this: its default Instance, Orbit's default instance, is named `default` like every Project's. It is opt in per Instance, so a Project's plain Instances never change.
+A Project can run its development Instances with an inner Orbit fleet: an inner Hub and the app nodes it manages, in an Incus that runs inside the Instance. Orbit's own Project uses this: its default Instance, Orbit's default instance, is named `default` like every Project's. It is opt in per Instance, so a Project's plain Instances never change.
 
 1. On the node, set `nested_fleet: true` and `nested_fleet_source` with [`node:update`](/api/node/update) (`settings`), then run [`node:converge`](/api/node/converge). The node gets a separate Incus project, `<prefix>-nested`, for nested Instances. The shared Instance project keeps its restrictions. For Orbit's default instance the source is `orbit-instances-nested/orbit-base`. A staged default needs this source and never falls back to the Instance image.
-2. Set the Project's `nested_fleet` with [`project:update`](/api/project/update): the inner Gateway's `api` address and its `nodes`.
-3. Stage a default with [`instance:create`](/api/instance/create) and `stage: "default"`, under a name of its own such as `orbit-default`. The staged default is created from the newest matched pair of `nested_fleet_source`: a `base-*` snapshot that both the container and its inner volume hold. Before its seed, the create brings the inner fleet onto the commit and proves it: the inner Gateway runs the commit's build, every node runs the Gateway's agent, one full inner converge follows any change, and every node reports `healthy`. Its seed is a pair: one `seed-<commit>` snapshot of the container and one of its inner volume.
+2. Set the Project's `nested_fleet` with [`project:update`](/api/project/update): the inner Hub's `api` address and its `nodes`.
+3. Stage a default with [`instance:create`](/api/instance/create) and `stage: "default"`, under a name of its own such as `orbit-default`. The staged default is created from the newest matched pair of `nested_fleet_source`: a `base-*` snapshot that both the container and its inner volume hold. Before its seed, the create brings the inner fleet onto the commit and proves it: the inner Hub runs the commit's build, every node runs the Hub's agent, one full inner converge follows any change, and every node reports `healthy`. Its seed is a pair: one `seed-<commit>` snapshot of the container and one of its inner volume.
 4. Make it the default with [`instance:promote`](/api/instance/promote). The staged name changes to `default`, and the previous default stays, with its plain copies, as `default-<id>` for rollback. Promote it again to roll back. Automatic deployment does not move with the name: enable it on the new default with [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable).
 
-The fleet steps run the canonical fan-out tooling the source pair carries: `/usr/local/sbin/orbit-runtime-refresh` and `/usr/local/sbin/fanout-fleet`. A pair made by older tooling fails the fleet check. The source pair must be kept refreshed by that tooling, which also runs the host-side runtime steps. A runtime whose Gateway does not come up with its database and NATS fails the check instead of being seeded. Each step and the whole phase have a bounded budget, and the Gateway waits for a nested create or deploy that much longer.
+The fleet steps run the canonical fan-out tooling the source pair carries: `/usr/local/sbin/orbit-runtime-refresh` and `/usr/local/sbin/fanout-fleet`. A pair made by older tooling fails the fleet check. The source pair must be kept refreshed by that tooling, which also runs the host-side runtime steps. A runtime whose Hub does not come up with its database and NATS fails the check instead of being seeded. Each step and the whole phase have a bounded budget, and the Hub waits for a nested create or deploy that much longer.
 
 Copies of a nested default get their own inner volume and run the same fleet check. Deploys check the fleet before each seed retake. A failure keeps the previous pair. A nested Instance does not transfer.
 
 ### Where the inner runtime comes from
 
-The fleet check reuses the inner runtime whenever it can prove the runtime fits the commit, and builds only what it must. The inner Gateway counts as running a runtime only when its `orbit-hub` and `nats-server` units run the binaries that runtime holds. Right after the check starts the inner guests, it waits for those units and for each node's agent to come up rather than for a fixed time; a unit that failed to start is not waited on.
+The fleet check reuses the inner runtime whenever it can prove the runtime fits the commit, and builds only what it must. The inner Hub counts as running a runtime only when its `orbit-hub` and `nats-server` units run the binaries that runtime holds. Right after the check starts the inner guests, it waits for those units and for each node's agent to come up rather than for a fixed time; a unit that failed to start is not waited on.
 
 - **Kept:** the runtime stays when the Instance's provenance record, written after each successful check, names that runtime and the commit; when the runtime's `VERSION` names the commit and it holds the workspace's own build; when a publish of the commit already completed before an earlier attempt failed; or when, for a clean checkout, the release planner of the recorded commit on `main` finds that neither binary changed. The planner always comes from that `main` commit, never from the checked-out branch. A copy at its seed's commit keeps its seed's runtime this way on any branch, and so does a deploy of a commit that only changes documentation.
 - **Published:** otherwise each binary comes from the recorded runtime when it is unchanged, or else from the newest `builds-main` pair at a `main` commit whose planner finds it unchanged. The node's `orbit-agent` downloads the pair with the Project's read access, so no credential enters the Instance, and checks it against its published checksum before and after it reaches the Instance.
 - **Built:** a binary with neither source is built in the Instance with `cargo build --locked --release`.
 
-After a publish, the check confirms that the inner Gateway holds and runs exactly the published binaries. When a publish is cut off before its check passes, the next attempt completes it without building again.
+After a publish, the check confirms that the inner Hub holds and runs exactly the published binaries. When a publish is cut off before its check passes, the next attempt completes it without building again.
 
 A nested Instance's [`instance:create`](/api/instance/create) and [`instance:deploy`](/api/instance/deploy) results carry the check's answer as `fleet`:
 
@@ -142,7 +142,7 @@ A nested Instance's [`instance:create`](/api/instance/create) and [`instance:dep
 | --- | --- |
 | `commit` | The commit the inner fleet was brought onto. |
 | `started` | The inner guests the check started. |
-| `changed` | What changed: `runtime` (a publish) and `agents` (nodes switched to the Gateway's agent). |
+| `changed` | What changed: `runtime` (a publish) and `agents` (nodes switched to the Hub's agent). |
 | `converged` | Whether a full inner converge ran. |
 | `runtime.kept` | Why the runtime stayed: `record`, `version`, `pending` or `unchanged`; `null` after a publish. |
 | `runtime.gateway`, `runtime.agent` | Each binary's source: `from` is `published` (with `commit` and `sha256`), `build` (with `commit`), or `version` (with `commit`). |
@@ -206,7 +206,7 @@ See [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for how [`inst
 - **Databases:** Attach a managed database with [`instance:database:add`](/api/instance/database-add) (`instance.database_add` Operation) to open the container's path to the server and write `DB_*` keys into `.env`, and detach with [`instance:database:remove`](/api/instance/database-remove). See [Databases](/concepts/databases).
 - **Websocket apps:** Attach a realtime app with [`instance:websocket:add`](/api/instance/websocket-add) (`instance.websocket_add` Operation) to write `BROADCAST_CONNECTION` and `REVERB_*` keys into `.env`, and detach with [`instance:websocket:remove`](/api/instance/websocket-remove). See [Websockets](/concepts/websockets).
 
-Because the Gateway owns these attachments, Orbit refuses to destroy a database or websocket app while an Instance still attaches it.
+Because the Hub owns these attachments, Orbit refuses to destroy a database or websocket app while an Instance still attaches it.
 
 ## Next steps
 

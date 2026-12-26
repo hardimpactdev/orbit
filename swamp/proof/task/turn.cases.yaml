@@ -166,11 +166,11 @@ cases:
       - "a second task:turn (marker B) edits the same copy on the same Conn thread: the same URL serves A and B, and no second copy or Route exists"
       - "replaying the turn's request UUID with the same prompt is deduplicated: the same run, no new turn and no model call; another prompt under it is refused 409 tasks.idempotency_conflict"
       - "between turns the task is idle and ready to finish, with no tasks.check, tasks.publish or pull request before Finish"
-      - "the idle copy sleeps and the next HTTPS request to its preview wakes it; after a Gateway restart the task is still idle with the same candidate, copy and preview"
+      - "the idle copy sleeps and the next HTTPS request to its preview wakes it; after a Hub restart the task is still idle with the same candidate, copy and preview"
     summary: >-
       Start an interactive web task whose agent edits through a scripted provider, check marker A on its private HTTPS
       preview, add marker B in a second turn, replay that turn's request UUID, and see A and B on the same URL after
-      the copy slept and the Gateway restarted, with nothing delivered.
+      the copy slept and the Hub restarted, with nothing delivered.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}

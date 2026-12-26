@@ -11,7 +11,7 @@ Moves one PostgreSQL, MySQL, or Valkey database server, with all its data, to an
 
 ```sh
 curl -X POST -H "Content-Type: application/json" \
-  -d '{"node": "db-2"}' https://gateway.example/api/v1/database-servers/main-pg/transfer
+  -d '{"node": "db-2"}' https://hub.example/api/v1/database-servers/main-pg/transfer
 ```
 
 ## Request
@@ -29,7 +29,7 @@ curl -X POST -H "Content-Type: application/json" \
 
 ### Admission
 
-The Gateway admits a transfer only when nothing else can write to the server or its attached Instances while it moves:
+The Hub admits a transfer only when nothing else can write to the server or its attached Instances while it moves:
 
 - The server is `active` and no other Operation owns it.
 - Both nodes hold an active `database` role and are online. The destination is a different node, has a private IPv4 `host`, and does not publish the server's port yet.
@@ -39,15 +39,15 @@ In one transaction it claims the server, marks it `transferring`, and records it
 
 ### Steps
 
-1. The source drops the server from its list of servers to start after a reboot and stops the server's container. This cold stop is the point after which no write reaches the data, for every engine. The source then archives the stopped data volume `<prefix>-<slug>-data` into its own out-bucket and leaves the volume itself untouched. The Gateway checks the archive's size and SHA-256, copies it into the destination's in-bucket, and drops the source's copy. See [NATS access and sealed orders](/concepts/nodes-and-roles#nats-access-and-sealed-orders).
-2. The destination refuses when it already has a container or volume for the slug. It reads the archive through the Gateway, checks its size and SHA-256, restores the volume, and starts the server on its private address and Instance bridge with the same image, port, and admin password. It verifies the admin login and the engine version and adds the server to its own reboot list. When any of this fails, it removes the container and volume it made.
-3. The Gateway switches ownership in one transaction: the server's `node`, `address`, and `bridge_address` move to the destination and its previous status comes back. From this point the destination is the only copy that takes writes, and the transfer never returns to the source.
+1. The source drops the server from its list of servers to start after a reboot and stops the server's container. This cold stop is the point after which no write reaches the data, for every engine. The source then archives the stopped data volume `<prefix>-<slug>-data` into its own out-bucket and leaves the volume itself untouched. The Hub checks the archive's size and SHA-256, copies it into the destination's in-bucket, and drops the source's copy. See [NATS access and sealed orders](/concepts/nodes-and-roles#nats-access-and-sealed-orders).
+2. The destination refuses when it already has a container or volume for the slug. It reads the archive through the Hub, checks its size and SHA-256, restores the volume, and starts the server on its private address and Instance bridge with the same image, port, and admin password. It verifies the admin login and the engine version and adds the server to its own reboot list. When any of this fails, it removes the container and volume it made.
+3. The Hub switches ownership in one transaction: the server's `node`, `address`, and `bridge_address` move to the destination and its previous status comes back. From this point the destination is the only copy that takes writes, and the transfer never returns to the source.
 4. For each attached Instance, the Instance's node re-renders its `.env` and its container network access for the server's new address and reloads the Instance's units, as [`instance:database:add`](/api/instance/database-add) does.
 5. The source removes the stopped container and its data volume, so a later server with the same slug on that node starts empty.
 
 ### Failures
 
-A failure before the ownership switch leaves the server on the source with no data lost. The Gateway drops the archive from both buckets, removes anything the import made on the destination, and has the source start its container again on the untouched volume, verify the admin login and engine version, and put the server back on its reboot list. The server gets back its previous status and the Operation fails.
+A failure before the ownership switch leaves the server on the source with no data lost. The Hub drops the archive from both buckets, removes anything the import made on the destination, and has the source start its container again on the untouched volume, verify the admin login and engine version, and put the server back on its reboot list. The server gets back its previous status and the Operation fails.
 
 After the switch, each step is tried again with fresh order IDs. When rebinding an attached Instance keeps failing, the Operation fails with `database.server_transfer_incomplete`: the server runs on the destination and the source stays stopped. When only retiring the source fails, the Operation fails with `database.server_transfer_cleanup_failed` and the server runs on the destination.
 

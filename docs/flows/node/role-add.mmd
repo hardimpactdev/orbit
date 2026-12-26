@@ -10,8 +10,8 @@ sequenceDiagram
   %% lane M icon=server pill=target tone=purple
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no local CLI validation or --converge flag; convergence runs via node:converge) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and sealed JetStream role.add order/receipt replace Swamp, Ansible phases, Tool Managers phase, Analytics, Swamp role, PHP pools, Metrics, CI-runner, and run-folder cleanup — whole-action JetStream orders (ADR 0271) and roles.md decisions
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub and sealed JetStream role.add order/receipt replace Swamp, Ansible phases, Tool Managers phase, Analytics, Swamp role, PHP pools, Metrics, CI-runner, and run-folder cleanup — whole-action JetStream orders (ADR 0271) and roles.md decisions
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   participant M as Fleet nodes<br/>role participants
@@ -77,7 +77,7 @@ sequenceDiagram
       Note over N: Install the role<br/>OS check · idempotent steps · digest
       %%> What it does:
       %%> - checks `/etc/os-release` first on every host-mutating role (`role.os_unsupported` if not Ubuntu 26.04 `resolute`) before touching the host
-      %%> - persists Gateway `settings` at `/var/lib/orbit/agent/role-settings.json` and runs idempotent steps under the node's role lock (`app-dev`: Incus container host, `orbit-proxy` egress proxy, Caddy, shared runtime; `app-prod`: Incus container host, `orbit-proxy` egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `mail-dev`: Caddy, Mailpit with SMTP on the node's WireGuard address and its UI on loopback, beside a Mailpit the node still runs itself, installed only once both answer; `ingress`: Caddy; `hub` or `gateway`: no extra node software; a rename only moves the node's role record to the new name, with no step, removal or restart)
+      %%> - persists Hub `settings` at `/var/lib/orbit/agent/role-settings.json` and runs idempotent steps under the node's role lock (`app-dev`: Incus container host, `orbit-proxy` egress proxy, Caddy, shared runtime; `app-prod`: Incus container host, `orbit-proxy` egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `mail-dev`: Caddy, Mailpit with SMTP on the node's WireGuard address and its UI on loopback, beside a Mailpit the node still runs itself, installed only once both answer; `ingress`: Caddy; `hub` or `gateway`: no extra node software; a rename only moves the node's role record to the new name, with no step, removal or restart)
       %%> - for `app-dev`: uses a ZFS child-dataset pool `<zfs_parent_dataset>/<pool>` (refusing a bare zpool; fails `instance.host_unavailable` on a real node with no pool and no `zfs_parent_dataset`; on a nested node creates a tagged btrfs pool in `/var/lib/orbit/instance-pool` and runs Incus without AppArmor), sets the ZFS ARC cap (`/etc/modprobe.d/orbit-instances-zfs.conf`), creates the per-node Incus project and `orbitinst0` bridge, applies IPv4/MAC NIC filtering behind the default-reject guard ACL (`3128`, `8319` and the `mail-dev` holder's SMTP listener), runs `orbit-agent proxy` in `orbit-proxy.service` as `orbit-proxy` with socket-boundary private TLD/IPv4/IPv6 blocking (forwarding to `instance_proxy` when set), and configures Caddy loopback HTTP forwarding when `caddy_http_port != 80`
       %%> - an app role (`app-dev`, `app-prod`) order carries the Hub's approved provider CLIs (`provider_clis`), so a new machine installs the approved Claude Code, Codex, Antigravity and Grok releases with its shared runtime before its first agent work; a CLI that does not install is reported by the node (`conn.provider_install_failed`) and never fails the role's other steps
       %%> - On Linux Instance hosts, one unprivileged proxy serves internet on 3128 and Orbit services on 8319. Both use the same bridge owners and separate dialers. The proxy socket unit holds both queues across binary replacements. The previous process pauses accepts until the external readiness checks finish. If the promoted process stalls, the installer or converge signals the previous process directly to resume both queues and verifies both ports and the services response on the restored PID. Existing transfers keep running. During the drain, the previous process supervises the promoted child so both doors recover if it exits before the transfers finish. Rollback restores the stable unit so the next update can reload it. With models disabled, model routes return `404 model_route_not_found` and annotations use the egress snapshot’s Hub origin when the guard snapshot is absent.
@@ -90,7 +90,7 @@ sequenceDiagram
       opt role needs certificates (being built)
         Note over GW: Sign role certificates (being built)
         %%> Status:
-        %%> - being built: signing role certificates on the Gateway CA before site publication
+        %%> - being built: signing role certificates on the Hub CA before site publication
       end
       %% not built yet: fleet role-site publication and private DNS publication during node:role:add
       opt role publishes fleet sites or private DNS (being built)

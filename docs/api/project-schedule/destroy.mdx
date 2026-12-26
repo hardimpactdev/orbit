@@ -8,7 +8,7 @@ description: "Delete a Project schedule."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Deletes the Project schedule record from the Gateway database and returns `200 OK` with the deleted record (including `spec.command`). Makes no node contact and starts no Operation. Schedules already recorded from it stay on their Instances with `project_schedule_id` set to `null`.
+- **Execution**: Deletes the Project schedule record from the Hub database and returns `200 OK` with the deleted record (including `spec.command`). Makes no node contact and starts no Operation. Schedules already recorded from it stay on their Instances with `project_schedule_id` set to `null`.
 - **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar`, and `timeout_seconds`.
 
 ## Flow

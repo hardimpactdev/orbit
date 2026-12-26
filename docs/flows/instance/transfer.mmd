@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:transfer
   %% kind: instance.transfer
   %% deviation: HTTP/MCP caller with {node} body replaces CLI downtime confirmation (--force) and WireGuard access grants
-  %% deviation: Incus container export/import through the nodes' own JetStream object store buckets (source out-bucket, Gateway copy, destination in-bucket read through the Gateway relay) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
+  %% deviation: Incus container export/import through the nodes' own JetStream object store buckets (source out-bucket, Hub copy, destination in-bucket read through the Hub relay) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
   %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
   %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch)
   %% deviation: production Instances move between app-prod nodes with the same orders (flavor production), carrying the live release container, the instance-{id}-shared volume and the release state in one export; old, preparation and built snapshots stay behind
@@ -18,7 +18,7 @@ sequenceDiagram
   %% lane D icon=server pill=destination tone=purple
   %% lane W icon=server pill=worker tone=green
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant S as Source node<br/>orbit-agent
   participant D as Destination node<br/>orbit-agent
   participant W as Worker node<br/>orbit-agent
@@ -40,7 +40,7 @@ sequenceDiagram
   %%> - each node, and a split Instance's `worker_node`, with an active `app-prod` role (`409 instance.host_unavailable`) and online (`409 instance.node_inactive`); neither the destination nor the `worker_node` being removed (`409 node.removing`); and no production Instance of the same Project on the destination (`409 instance.production_exists`)
   %%> - `active` with a `live` release (`409 instance.lifecycle_conflict`), and no deploy (running or queued), rollback, environment change, other lifecycle Operation, or Process or Schedule Operation on it (`409 instance.lifecycle_busy`)
   alt refused
-    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Gateway cannot identify the peer.
+    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Hub cannot identify the peer.
     %% outcome: forbidden-origin | GW | 403 | peer.origin_forbidden | The browser origin is forbidden.
     %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks Node access.
     %% outcome: missing-instance | GW | 404 | not_found | The Instance does not exist.
@@ -87,7 +87,7 @@ sequenceDiagram
       %%> A restart between the copy and its record finds the source copy again, and keeps a destination copy whose size and digest match.
       GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
       %%> What it does:
-      %%> - reads the export from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
+      %%> - reads the export from `orbit-in-{dest}` through the Hub's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
       D->>GW: Require a current egress snapshot including the incoming Instance
       Note over D: Persist before starting the guest or fail import and roll back
       %%> - before the first start, writes the destination's bridge gateway and stored development mail target into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
@@ -149,7 +149,7 @@ sequenceDiagram
       D->>GW: Require a current egress snapshot including the incoming Instance
       Note over D: Persist before starting the guest or fail import and roll back
       %%> What it does:
-      %%> - reads the export through the Gateway's object relay, verifies SHA-256 and byte length (`instance.transfer_archive_mismatch`), and refuses a shared volume, Instance folder, or release container it did not make (`instance.transfer_destination_exists`)
+      %%> - reads the export through the Hub's object relay, verifies SHA-256 and byte length (`instance.transfer_archive_mismatch`), and refuses a shared volume, Instance folder, or release container it did not make (`instance.transfer_destination_exists`)
       %%> - imports `instance-{id}-shared` into the releases pool and the `live` release container into `orbit-releases`, writes `/var/lib/orbit/production/{id}/` with the `live` link, `.release/inventory.json` (with no `old`), and `.release/<container>.json`, and verifies the release's artifact digest against it
       %%> - writes the `.env` rendered for the destination node, installs the production Process units and Schedule timers disabled, starts the release, and reserves the address the destination's bridge gives it
       %%> - checks readiness: `HEAD` equals the live commit, FrankenPHP runs without PCOV or PHP Data Bridge, and `/up` or `/` answers three consecutive exact `200`s within 60 s (`deployment.not_ready`)

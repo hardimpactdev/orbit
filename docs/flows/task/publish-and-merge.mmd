@@ -1,6 +1,6 @@
 sequenceDiagram
   %% kind: tasks.publish_and_merge
-  %% internal: `tasks.publish_and_merge` names the Gateway's reactions from a task's final approval to its merged or closed pull request; it is not a public API command, HTTP endpoint or MCP tool. Its steps run as the internal Operations `tasks.sync`, `tasks.publish`, `tasks.pr_ready` and, with `auto_merge`, `tasks.pr_merge`
+  %% internal: `tasks.publish_and_merge` names the Hub's reactions from a task's final approval to its merged or closed pull request; it is not a public API command, HTTP endpoint or MCP tool. Its steps run as the internal Operations `tasks.sync`, `tasks.publish`, `tasks.pr_ready` and, with `auto_merge`, `tasks.pr_merge`
   %% internal: trusted GitHub feedback and merge rounds act only on a published pull request; `task:request-changes` on a published approval starts the same fixup round as trusted feedback (see `task/request-changes`)
   %% internal: Task reactions run with or without auto_merge. Merge admission requires it.
   %% internal: red CI is read on any signed check event for a published head, green or red, so a failed run that ends before a passing one still counts; a round is recorded as the fix-up source `checks:<head>` in `task_feedback_fixups`, which also counts the task's red CI rounds
@@ -12,7 +12,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=external tone=teal
   participant I as Task Instance<br/>Conn Server · agents
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   participant GH as GitHub<br/>pull request · webhooks
   I-->>G: Passing Project and objective checks · candidate commit
@@ -20,7 +20,7 @@ sequenceDiagram
   G->>GH: Restore draft before pushing a revision · tasks.sync · tasks.publish
   %%> - For a revision, verify ancestry and require the recorded publication SHA at the remote ref update. A reset or deletion blocks the push.
   %%> - Automated tasks export a checked bundle. Interactive tasks publish after approval.
-  %%> - the task container holds no GitHub credential: the Gateway pushes, never the agents
+  %%> - the task container holds no GitHub credential: the Hub pushes, never the agents
   alt push fails
     GH--xG: Export or push refused
     G->>D: Flag needs_attention<br/>publish_failed · Instance kept
@@ -199,7 +199,7 @@ sequenceDiagram
     else task:complete while waiting_for_review
       G->>GH: Confirm the task's recorded pull request if merge evidence is missing
       GH-->>G: Merged · merged_at · base · head
-    else Gateway startup
+    else Hub startup
       G->>D: Resume unfinished recorded merges only
       %%> - A missing webhook can be recovered by live reconciliation or task:complete. Queue or merge submission alone does not confirm completion.
     end
@@ -247,11 +247,11 @@ sequenceDiagram
     end
     G-)G: Follow merge_commit_sha into the live release<br/>after the end · the task Instance is not kept for it
     %%> What it does:
-    %%> - each live release that settles is compared with the Project's merged tasks through GitHub's compare of the two commits: a `hub.release` for a Project on the Gateway's release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`), never its default Instance; for any other Project a deploy or rollback of its production Instance, or of its default when it has none; a feature or task Instance never counts
+    %%> - each live release that settles is compared with the Project's merged tasks through GitHub's compare of the two commits: a `hub.release` for a Project on the Hub's release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`), never its default Instance; for any other Project a deploy or rollback of its production Instance, or of its default when it has none; a feature or task Instance never counts
     %%> - a verified release containing `merge_commit_sha` records `deployed_at`, `deploy_commit`, `deploy_release_id` (`hub_release:<id>` or `deployment:<id>`) and `deploy_outcome` `verified` on `task:show`; a recorded `deployed_at` is never overwritten
     %%> - a failed release that brought it (in the release, not in the commit that kept serving) records `deploy_outcome` `failed` and leaves `deployed_at` null; a switch back or rollback that took it out of service clears `deployed_at` and records `rolled_back`; a later verified release containing it verifies it again
     %%> - a compare GitHub could not answer changes nothing; a task merged before `merge_commit_sha` was recorded is never followed; a release reads every merged task it may concern, however old, page by page, and a rollback skips without a compare a task whose verified release the restored commit holds
-    %%> - the signal is sent once the release's record commits and can be lost to a restart, and `hub.release` restarts the Gateway itself, so each Gateway start replays, per release source and in order, its latest verified deploy, every rollback after it and the latest failed deploy after it, and so does a newly recorded `merge_commit_sha` for its Project; an older release replayed never undoes a newer one's outcome
+    %%> - the signal is sent once the release's record commits and can be lost to a restart, and `hub.release` restarts the Hub itself, so each Hub start replays, per release source and in order, its latest verified deploy, every rollback after it and the latest failed deploy after it, and so does a newly recorded `merge_commit_sha` for its Project; an older release replayed never undoes a newer one's outcome
   else no task published the pull request · auto_merge on
     GH-)G: pull_request · check · dequeued · merge_group<br/>or the reconciliation tick lists open pull requests
     %%> Checks:

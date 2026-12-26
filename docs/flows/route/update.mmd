@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Serving node<br/>web proxy
   C->>GW: route:update<br/>PATCH /api/v1/routes/{route}
@@ -21,7 +21,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - non-empty JSON object with valid `domain` (at least two labels, no wildcards), `publication`, and optional `web_root: null` (`422 validation.failed`)
-  %%> - private domain ends in Gateway domain suffix; domain is not a reserved platform hostname (`409 route.domain_conflict`); Route exists (`404 not_found`) and is `active` (`409 route.target_conflict`)
+  %%> - private domain ends in Hub domain suffix; domain is not a reserved platform hostname (`409 route.domain_conflict`); Route exists (`404 not_found`) and is `active` (`409 route.target_conflict`)
   %%> - serving node holds an active web proxy role and is online, and for a `public` Route one of `app-dev`, `app-prod`, `websocket`, or `ingress`, not `mail-dev` alone (`409 route.executor_unavailable`), no other Operation holds the Route or its Instance (`409 operation.target_busy`), and new domain is free (`409 route.domain_conflict`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
@@ -46,7 +46,7 @@ sequenceDiagram
     %%> What it does:
     %%> - loads the node's whole Caddy configuration with the new domain and publication through the admin socket; the old domain goes in the same step
     opt TLS probe, edge firewall, and private DNS (not built yet)
-      %% not built yet: TLS SNI probe before cutover, and moving private DNS on VPN node with 31 s DNS grace wait for domains outside the Gateway suffix
+      %% not built yet: TLS SNI probe before cutover, and moving private DNS on VPN node with 31 s DNS grace wait for domains outside the Hub suffix
       A->>N: Probe TLS · update edge · move DNS (31 s)<br/>not built yet
     end
     alt converge succeeds

@@ -11,14 +11,14 @@ sequenceDiagram
   %% lane S icon=server pill=target tone=purple
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and Conn Server naming instead of Laravel API and T3 server — plain Orbit naming
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub and Conn Server naming instead of Laravel API and T3 server — plain Orbit naming
+  participant GW as Hub<br/>orbit-hub
   %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp runs, vault copies, mktemp private directories, WebSocket RPC, and curl on serve — whole-action JetStream orders (ADR 0271)
   participant B as NATS JetStream<br/>orders · receipts
   participant A as Node agent<br/>orbit-agent
   participant S as Conn Server<br/>host or Instance container
   %% not built yet: explicit POST /api/v1/conn/environments/{environment}/pairings/revoke caller with optional node_id and pairing_id
-  C->>GW: Revoke pairings<br/>POST …/{environment}/pairings/revoke (or Gateway trigger)
+  C->>GW: Revoke pairings<br/>POST …/{environment}/pairings/revoke (or Hub trigger)
   %%> Triggered by:
   %%> - `POST /api/v1/conn/environments/{environment}/pairings/revoke` (MCP `conn-pairing-revoke`), `node:access:remove` revoking access to the serving node, or a withdrawn held pairing from an uncertain `conn.session_hold`
   opt node_id (API)
@@ -33,9 +33,9 @@ sequenceDiagram
   end
   Note over GW: Select pairings to revoke<br/>conn.pairing_revoke · server lock
   %%> Requirements:
-  %%> - the `conn` extension is enabled; the environment is recorded and the Gateway's admin session there has not expired (`conn.session_expired`)
+  %%> - the `conn` extension is enabled; the environment is recorded and the Hub's admin session there has not expired (`conn.session_expired`)
   %%> - the serving node's `orbit-agent` is online and reports revoke support (`conn.executor_unavailable`)
-  %%> - no other revocation runs for this environment; the Gateway holds one lock per server
+  %%> - no other revocation runs for this environment; the Hub holds one lock per server
   %%> What it does:
   %%> - captures each selected pairing's ID, exact client label, held subject (`orbit-held-session`), issue window when non-held, and any unused link ID
   %%> - withdraws any open held pairing immediately (`session` cleared, `withdrawn_at` set) so `conn:environment:session` stops serving it at once; if its hold still runs, records that
@@ -50,7 +50,7 @@ sequenceDiagram
   %%> - an invalid or failed inventory lookup refuses before any revoke
   Note over A: Select matching sessions<br/>subject: orbit-held-session · exact label
   %%> What it does:
-  %%> - matches held sessions by subject `orbit-held-session` and exact client label, preserving the Gateway admin session and other nodes' sessions
+  %%> - matches held sessions by subject `orbit-held-session` and exact client label, preserving the Hub admin session and other nodes' sessions
   A->>S: Revoke the sessions
   %%> How:
   %%> - revokes each matched session on the Conn Server; sessions already absent from the live list are confirmed absent

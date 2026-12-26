@@ -5,14 +5,14 @@ openapi: "/openapi.json POST /api/v1/nodes/whoami/enroll"
 description: "Adopt orbit-agent on the calling Linux or macOS WireGuard peer in place, without deleting the node."
 ---
 
-Call this from the node itself. Orbit identifies the caller by its WireGuard address, issues a one-time NATS nkey seed, and marks the existing node record as running Technician (`orbit-agent`). Use this to adopt Technician on an agentless Linux node the Gateway cannot reach over SSH. Do not delete the node and re-add it: that would drop its WireGuard peer, access grants, Conn environments, held sessions, and exporters.
+Call this from the node itself. Orbit identifies the caller by its WireGuard address, issues a one-time NATS nkey seed, and marks the existing node record as running Orbit Agent (`orbit-agent`). Use this to adopt Orbit Agent on an agentless Linux node the Hub cannot reach over SSH. Do not delete the node and re-add it: that would drop its WireGuard peer, access grants, Conn environments, held sessions, and exporters.
 
-Fresh Linux machines that the Gateway can bootstrap over SSH still use [`node:add`](/api/node/add). The Gateway's own serving host can adopt Technician either here or with [`node:add`](/api/node/add). iPhone and iPad peers (`platform: ipados`) stay operator devices.
+Fresh Linux machines that the Hub can bootstrap over SSH still use [`node:add`](/api/node/add). The Hub's own serving host can adopt Orbit Agent either here or with [`node:add`](/api/node/add). iPhone and iPad peers (`platform: ipados`) stay operator devices.
 
 ```bash
 umask 077
 response=$(mktemp)
-curl -fsS -X POST "https://gateway.orbit/api/v1/nodes/whoami/enroll" -o "$response"
+curl -fsS -X POST "https://hub.orbit/api/v1/nodes/whoami/enroll" -o "$response"
 ```
 
 The request must originate at the node's WireGuard address. The private response file holds `credentials.nats_seed` once. Remove it after saving the seed.
@@ -20,19 +20,19 @@ The request must originate at the node's WireGuard address. The private response
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity (`Scope::Peer`). A node access grant is not required. HTTP only: the answer carries a secret, so this is not an MCP tool.
-- **Idempotency**: Starts no Operation. A node whose `nats_key` is empty, or whose agent has never checked in, may call this again to recover a seed lost during setup. After the agent has connected, a new key needs `{"reenroll": true}` from a caller with Gateway authority (`409` `node.already_enrolled` otherwise; `403` `node_access.required` without Gateway authority).
+- **Idempotency**: Starts no Operation. A node whose `nats_key` is empty, or whose agent has never checked in, may call this again to recover a seed lost during setup. After the agent has connected, a new key needs `{"reenroll": true}` from a caller with Hub authority (`409` `node.already_enrolled` otherwise; `403` `node_access.required` without Hub authority).
 - **Platform**: `linux` and `macos` are admitted. Any other platform, including `ipados`, returns `422` (`validation.failed`).
 - **What stays on the node record**: name, `host`, `wireguard_ip`, WireGuard public key, `lan_ip`, roles, `node_access` grants, `conn_node_environments` (including `is_primary_agent`), held sessions, and `metrics_exporters`. Orbit does not SSH, does not run `node.setup`, and does not change WireGuard or VPN peers.
 - **What changes**: `agent` becomes `true`, a fresh public `nats_key` is stored, `seal_key` is cleared so the next presence put binds the running agent's seal, and the core `orbit-agent` Tool row is inserted if missing.
 - **After you install the seed**: start `orbit-agent` with `ORBIT_NODE`, `ORBIT_NATS_URL`, `ORBIT_SUBJECT_PREFIX`, and `ORBIT_NATS_CREDENTIALS` pointing at the seed file (root, mode `0600`). The first presence put marks the node online. Host Conn session issue (`conn.host_session_issue`) then works for clients that hold a grant to this node.
 
-## Adopt Technician on an existing agentless Linux node
+## Adopt Orbit Agent on an existing agentless Linux node
 
-Run the block in an interactive root Bash shell on the node. It makes its own enrollment request over WireGuard. Skip the standalone request above. You need systemd, GNU coreutils and tar, curl, jq, OpenSSL, and `update-ca-certificates`. The node must already trust the Gateway's HTTPS certificate.
+Run the block in an interactive root Bash shell on the node. It makes its own enrollment request over WireGuard. Skip the standalone request above. You need systemd, GNU coreutils and tar, curl, jq, OpenSSL, and `update-ca-certificates`. The node must already trust the Hub's HTTPS certificate.
 
 - Stage the [promoted Linux release](/concepts/fleet-releases) for this architecture in a root-only directory. Enter its local tarball path, full commit and tarball SHA-256 from the promotion. Use lowercase hexadecimal for the commit and both checksums.
-- Get the expected SHA-256 of the Fleet Root CA **PEM file** independently from the Hub administrator. A certificate fingerprint hashes different bytes. Host Conn registration reads `/usr/local/share/ca-certificates/orbit-fleet-root.crt` to trust the Hub, and `fleet_root_ca` compares that file's bytes with the Gateway's PEM. Having only `orbit-root.crt` leaves both checks without the required file.
-- Choose `enroll` for an agentless node. Choose `repair` if Technician already connected and its working seed and environment are still in `/etc/orbit`. This preserves them without requesting another key.
+- Get the expected SHA-256 of the Fleet Root CA **PEM file** independently from the Hub administrator. A certificate fingerprint hashes different bytes. Host Conn registration reads `/usr/local/share/ca-certificates/orbit-fleet-root.crt` to trust the Hub, and `fleet_root_ca` compares that file's bytes with the Hub's PEM. Having only `orbit-root.crt` leaves both checks without the required file.
+- Choose `enroll` for an agentless node. Choose `repair` if Orbit Agent already connected and its working seed and environment are still in `/etc/orbit`. This preserves them without requesting another key.
 
 Linux resolves the running executable to `/opt/orbit-agent/<commit>/bin/orbit-agent`. The agent reports that commit and checks the version folder during rollouts. A real `current` directory causes persistent `agent/orbit-agent` drift and blocks updates with `tool.agent_not_in_runtime`. The block moves that directory aside before switching the symlink, since a rename cannot replace a directory with a link.
 
@@ -60,7 +60,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 cp -- "$archive" "$tmp/agent.tar.gz"
 printf '%s  %s\n' "$agent_sha" "$tmp/agent.tar.gz" | sha256sum -c -
 tar -xOzf "$tmp/agent.tar.gz" orbit-agent > "$tmp/orbit-agent"
-curl -fsS https://gateway.orbit/api/v1/ca/root -o "$tmp/root.crt"
+curl -fsS https://hub.orbit/api/v1/ca/root -o "$tmp/root.crt"
 openssl x509 -inform PEM -in "$tmp/root.crt" -noout
 printf '%s  %s\n' "$ca_sha" "$tmp/root.crt" | sha256sum -c -
 install -o root -g root -m 0644 "$tmp/root.crt" /usr/local/share/ca-certificates/orbit-fleet-root.crt
@@ -100,7 +100,7 @@ read -r -p 'Proceed with this firewall policy? Type yes to continue: ' confirm
 [[ $confirm == yes ]]
 
 if [[ $action == enroll ]]; then
-  curl -fsS -X POST https://gateway.orbit/api/v1/nodes/whoami/enroll -o "$tmp/response"
+  curl -fsS -X POST https://hub.orbit/api/v1/nodes/whoami/enroll -o "$tmp/response"
   jq -er '.credentials.nats_seed | strings | select(length > 0)' "$tmp/response" > "$tmp/nats.nkey"
   jq -er '.data |
     "ORBIT_NATS_URL=\(.nats_url)",
@@ -149,7 +149,7 @@ If the preview fails, you decline the policy, or startup fails, use the printed 
 
 1. Run `systemctl show --property=LoadState --value orbit-agent.service`. Unless it returns `not-found`, run `systemctl stop orbit-agent.service` and wait for it to finish, even if the agent is between restarts. If either command fails, stop here.
 2. Under `/opt/orbit-agent`, unlink only the new `current` symlink. If the backup contains the same commit folder, move the replacement aside and restore that folder. Move the saved `current` directory or symlink back if present.
-3. Restore the saved unit to `/etc/systemd/system/orbit-agent.service` and any saved seed and environment to `/etc/orbit` with their original permissions. If there was no previous unit, disable and remove only the unit you installed. Keep any newly issued credentials private for retry. Restoring local files cannot reverse a key change on the Gateway.
+3. Restore the saved unit to `/etc/systemd/system/orbit-agent.service` and any saved seed and environment to `/etc/orbit` with their original permissions. If there was no previous unit, disable and remove only the unit you installed. Keep any newly issued credentials private for retry. Restoring local files cannot reverse a key change on the Hub.
 4. Run `systemctl daemon-reload`. If the previous service was running, run `systemctl restart orbit-agent.service` and check `systemctl is-active orbit-agent.service`.
 
 ## Flow
@@ -161,8 +161,8 @@ If the preview fails, you decline the policy, or startup fails, use the printed 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden` | Unknown WireGuard peer or forbidden cross-origin browser request. |
-| `403` | `node_access.required` | `reenroll: true` without Gateway authority. |
-| `409` | `node.already_enrolled` | The node's agent has connected. A new key needs `reenroll: true` from a caller with Gateway authority. |
+| `403` | `node_access.required` | `reenroll: true` without Hub authority. |
+| `409` | `node.already_enrolled` | The node's agent has connected. A new key needs `reenroll: true` from a caller with Hub authority. |
 | `409` | `operation.target_busy` | Another node lifecycle, role, or converge Operation already holds this node. |
 | `422` | `validation.failed` | Malformed body, or the node's platform is not `linux` or `macos`. |
 | `500` | `internal` | Internal database error. |

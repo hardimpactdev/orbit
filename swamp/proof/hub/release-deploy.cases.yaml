@@ -9,7 +9,7 @@ baseline: [operations]
 parallel: 1
 batches:
   managed-release-rollback:
-    summary: Fresh clone Gateway with a healthy proof release and its retained predecessor.
+    summary: Fresh clone Hub with a healthy proof release and its retained predecessor.
     budget_seconds: 900
 
 cases:
@@ -31,7 +31,7 @@ cases:
     exclusive: true
     covers: [source-unavailable, checksum, sqlite-backup, transient-unit, health-rollback, automation-pause]
     timeout: 240
-    summary: Without a GitHub App the Gateway refuses a remote deploy before admission. A bad local digest still pauses releases and an unhealthy binary switches back.
+    summary: Without a GitHub App the Hub refuses a remote deploy before admission. A bad local digest still pauses releases and an unhealthy binary switches back.
     setup:
       - managed_gateway: {as: previous}
     stages:

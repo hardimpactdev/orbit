@@ -15,7 +15,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [health, unauthenticated]
-    summary: GET /health answers 200 {"status":"ok"} from app-prod without a Gateway grant and starts no Operation.
+    summary: GET /health answers 200 {"status":"ok"} from app-prod without a Hub grant and starts no Operation.
     act:
       - api:
           method: GET
@@ -86,7 +86,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, auth]
-    summary: GET /api/v1/hub/status refuses a peer without a Gateway grant and refuses a cross-origin request.
+    summary: GET /api/v1/hub/status refuses a peer without a Hub grant and refuses a cross-origin request.
     act:
       - api:
           method: GET

@@ -12,7 +12,7 @@ By default a rollback changes only the binary and keeps the current database. Se
 To recover the Hub's data on a new host, [restore a Hub backup](/guides/restore-a-hub) instead.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/hub/releases/1/rollback"
+curl -s -X POST "$HUB/api/v1/hub/releases/1/rollback"
 ```
 
 ## Behavior

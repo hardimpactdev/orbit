@@ -14,7 +14,7 @@ cases:
     batch: fresh-fleet
     covers: [main, read-only]
     summary: >-
-      The Gateway caller reads a well-formed snapshot with its row caps; Gateway authority alone lists no other node's
+      The Hub caller reads a well-formed snapshot with its row caps; Hub authority alone lists no other node's
       environment. Nothing starts.
     act:
       - api:

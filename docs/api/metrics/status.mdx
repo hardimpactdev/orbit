@@ -8,20 +8,20 @@ description: "Show the Metrics stack and per-node exporter status."
 Inspect the Prometheus/Grafana stack state and per-node exporter status across the fleet.
 
 ```bash
-curl -s "$GATEWAY/api/v1/metrics/status"
+curl -s "$HUB/api/v1/metrics/status"
 ```
 
 Each entry in `data.exporters` includes the configured `mode` (`host`, `external`, or `docker`) and `port` (the `node_exporter` port). The `online` field reports whether the Orbit agent is online. An external exporter can report `running` while `online` is `false`.
 
 Disabled selections stay in the list with `enabled: false` and both exporter states set to `missing`. Discovery omits their scrape targets.
 
-The Gateway probes enabled host and external exporters concurrently at `/metrics`. A valid response reports `running`. For a host exporter, a refused connection or invalid response reports `missing`, and a timeout, network error, or changed WireGuard address reports `unreachable`. External mode uses `stopped` and `unknown` for the same outcomes.
+The Hub probes enabled host and external exporters concurrently at `/metrics`. A valid response reports `running`. For a host exporter, a refused connection or invalid response reports `missing`, and a timeout, network error, or changed WireGuard address reports `unreachable`. External mode uses `stopped` and `unknown` for the same outcomes.
 
 Host mode reports cAdvisor from its managed Docker Process. It reports `missing` on macOS and when Docker was unavailable during Linux convergence. External mode also reports cAdvisor as `missing`. Docker mode reads both exporters from their managed Processes.
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `metrics` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `metrics-status` when `metrics` is enabled.
 
@@ -29,5 +29,5 @@ Host mode reports cAdvisor from its managed Docker Process. It reports `missing`
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `metrics` switch is off. |

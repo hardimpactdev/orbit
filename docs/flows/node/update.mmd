@@ -11,7 +11,7 @@ sequenceDiagram
   %% lane V icon=server pill=vpn tone=purple
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; Swamp lane dropped because apps folder, reboot_hold, primary_agent, nested_fleet, instance_host, and ci were dropped with their features. The Target Node lane is used only by a dns_server_override change, which re-converges that one node's WireGuard peer.
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   participant R as Cluster Router<br/>orbit-agent · Caddy
@@ -21,9 +21,9 @@ sequenceDiagram
   %%> Input:
   %%> - node:update takes at least one of `name`, `platform`, `wireguard_ip`, `lan_ip`, `wireguard_public_key`, `settings`, or `dns_server_override`
   %%> - `dns_server_override` is the node's private resolver: an IPv4 address, or `null` to clear it back to the active `dns` node's WireGuard address; omitting it keeps the stored value
-  %%> - node:settings takes the role settings fields directly and needs Gateway authority for every field (403 node_access.required otherwise). A grant to the node reaches node:update only
-  %%> - Only Gateway authority can set or clear `remote_control` (403 otherwise). A macOS node takes a boolean or null (422 validation.failed otherwise). The default is off. Clearing sends an explicit off on node:converge. Changing a Mac to another platform removes the setting. Hub delivers the latest signed Remote Control release through macos.app_install only to opted-in Macs.
-  %%> - Only Gateway authority can set or clear `devices` (Simulators) and `devices_allow_agents` (403 otherwise). A macOS node takes a boolean or null for each (422 validation.failed otherwise). Both are off by default and independent of `remote_control`: either service works alone. `devices_allow_agents` opens nothing while `devices` is off, and turning it off ends agent access only. Changing a Mac to another platform removes them.
+  %%> - node:settings takes the role settings fields directly and needs Hub authority for every field (403 node_access.required otherwise). A grant to the node reaches node:update only
+  %%> - Only Hub authority can set or clear `remote_control` (403 otherwise). A macOS node takes a boolean or null (422 validation.failed otherwise). The default is off. Clearing sends an explicit off on node:converge. Changing a Mac to another platform removes the setting. Hub delivers the latest signed Remote Control release through macos.app_install only to opted-in Macs.
+  %%> - Only Hub authority can set or clear `devices` (Simulators) and `devices_allow_agents` (403 otherwise). A macOS node takes a boolean or null for each (422 validation.failed otherwise). Both are off by default and independent of `remote_control`: either service works alone. `devices_allow_agents` opens nothing while `devices` is off, and turning it off ends agent access only. Changing a Mac to another platform removes them.
   %%> - `settings` (and node:settings) may carry `max_concurrent_vms`, the most task VMs a macOS node runs at once, and `task_instances` / `task_slots`, which opt a Linux `app-dev` node into Orbit task Instances and set its ceiling of awake task Instances (feature Instances never count)
   Note over GW: Validate, lock the node
   %%> Requirements:
@@ -35,11 +35,11 @@ sequenceDiagram
   %%> - only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`)
   %%> - only an operator device takes a WireGuard key (`409 node.wireguard_key_managed`); never the vpn node or the hub's key (`409 node.wireguard_key_hub`), never another node's (`409 node.wireguard_key_taken`)
   %%> - both requests are refused while another Operation holds the node (`409 operation.target_busy`), except one that changes only `remote_control`, `devices` or `devices_allow_agents`: it is saved while the Mac converges, and the Mac converges again afterwards
-  %%> - a `dns_server_override` change needs Gateway authority (`403`). A malformed or public address, or one that is neither the active `dns` node's WireGuard address nor its recorded `lan_ip`, is `422 validation.failed`; there is no global resolver and no fallback resolver
+  %%> - a `dns_server_override` change needs Hub authority (`403`). A malformed or public address, or one that is neither the active `dns` node's WireGuard address nor its recorded `lan_ip`, is `422 validation.failed`; there is no global resolver and no fallback resolver
   %%> - a `dns_server_override` change needs exactly one node holding an `active` `dns` role (`409 dns.owner_missing` with none, `409 dns.owner_ambiguous` with several); the VPN hub's address is never used instead
   %%> - only a managed Linux VPN peer takes a resolver, never the `vpn` or `dns` node, an operator device or an agentless node (`409 node.dns_server_override_unmanaged`); a `lan_ip` resolver is proven from the node, so the node must be online (`409 node.offline`)
   %%> - the `dns` node keeps its `lan_ip` while a node resolves there (`409 node.dns_server_override_in_use`)
-  %%> - a `wireguard_ip` change needs Gateway authority (`403`); only an agentless node or a non-Linux agent takes one (`409 node.wireguard_ip_managed`), never the serving host (`409 node.serving_host`), and never an address another node holds
+  %%> - a `wireguard_ip` change needs Hub authority (`403`); only an agentless node or a non-Linux agent takes one (`409 node.wireguard_ip_managed`), never the serving host (`409 node.serving_host`), and never an address another node holds
   %%> - two members of a Cluster never share a `lan_ip` (`409 cluster.lan_ip_conflict`)
   %%> - in a Cluster, `409 cluster.router_change_required` refuses: any address or Caddy port change while a Router change is unfinished; any address or Caddy port change in an active direct-mode Cluster; a Caddy port change in an active Cluster with a Router, also beside an address change; and a `wireguard_ip` change of the active Router itself, also beside a `lan_ip`, which needs a Router change
   %%> - a member of an active Router Cluster that serves private Routes and would have no WireGuard address after the request keeps its `lan_ip` (`409 cluster.lan_ip_required`); a `wireguard_ip` in the same request counts
@@ -63,7 +63,7 @@ sequenceDiagram
     Note over GW: Save the records<br/>one transaction
     %%> What it does:
     %%> - saves the changes in one transaction
-    %%> - a rename moves the node's records. Run `node:converge` to apply changed settings, except the Mac switches (below) and `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in Gateway at once without `node:converge`; lowering `task_slots` or setting `task_instances` to `false` only governs future admissions and never stops existing running Instances
+    %%> - a rename moves the node's records. Run `node:converge` to apply changed settings, except the Mac switches (below) and `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in Hub at once without `node:converge`; lowering `task_slots` or setting `task_instances` to `false` only governs future admissions and never stops existing running Instances
     %%> - a `lan_ip` change of a member of an active Router Cluster also records the member's unfinished Cluster refresh with its earlier LAN addresses and the upstream the Router proxies its private Routes to before the change; an unfinished refresh keeps the upstream it recorded
     %%> - while that refresh is unfinished, every live Router rebuild (Route publication, membership change, another member's refresh, the Router's own LAN change) proxies the member's private Routes to that recorded upstream, never to an address the Router has not reached yet
     %%> - an active Router's `lan_ip` change records its earlier LAN addresses for cleanup. The same Router stays active
@@ -95,7 +95,7 @@ sequenceDiagram
       %%> - a `lan_ip` resolver carries a check: the node resolves the `dns` node's name `<dns node>.<vpn domain>` at the new resolver on its WireGuard link, and a public name off the link
       N-->>B: Publish receipt<br/>public key · dns.checked
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
-      %%> - the send, the proof and any rollback run in a Gateway task of their own: a caller that disconnects, or a request the route's 120 s limit ends, never leaves an unproven resolver stored
+      %%> - the send, the proof and any rollback run in a Hub task of their own: a caller that disconnects, or a request the route's 120 s limit ends, never leaves an unproven resolver stored
       alt lan_ip resolver unproven
         %% path: resolver-unreachable
         GW->>B: Restore the previous resolver<br/>node.wireguard_converge
@@ -134,7 +134,7 @@ sequenceDiagram
         %%> Failure:
         %%> - the address and the unfinished change stay saved
         %%> Retry:
-        %%> - send the same request again; a Gateway restart resumes the change holding the Cluster
+        %%> - send the same request again; a Hub restart resumes the change holding the Cluster
         %%> - activating the Cluster, changing its Router or routing mode, or deactivating it ends the change, and no member keeps the old address
       else probes passed
         GW->>B: Members admit only the Router's current addresses<br/>cluster.caddy_configure · member_sources

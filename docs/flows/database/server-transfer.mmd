@@ -1,7 +1,7 @@
 sequenceDiagram
   %% command: database:server:transfer
   %% kind: database_server.transfer
-  %% deviation: cold Docker volume export/import through the nodes' own JetStream object store buckets (source out-bucket, Gateway copy, destination in-bucket read through the Gateway relay) moves PostgreSQL, MySQL, and Valkey servers in one path; no per-engine SQL dump
+  %% deviation: cold Docker volume export/import through the nodes' own JetStream object store buckets (source out-bucket, Hub copy, destination in-bucket read through the Hub relay) moves PostgreSQL, MySQL, and Valkey servers in one path; no per-engine SQL dump
   %% deviation: whole-action orders over NATS JetStream (database_server.transfer_export, database_server.transfer_import, instance.connection_environment, database_server.transfer_retire, database_server.transfer_restore) with journaled receipts
   %% not built yet: hot replication transfer and whole database role relocation
   autonumber
@@ -11,7 +11,7 @@ sequenceDiagram
   %% lane D icon=database pill=destination tone=purple
   %% lane I icon=server pill=instances tone=green
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant S as Source node<br/>orbit-agent · Docker
   participant D as Destination node<br/>orbit-agent · Docker
   participant I as Instance nodes<br/>orbit-agent · Incus
@@ -40,7 +40,7 @@ sequenceDiagram
     GW->>D: database_server.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.database-server.transfer-import.0
     %%> What it does:
     %%> - refuses when a container or volume for the slug already exists on the destination (`database.server_transfer_destination_exists`)
-    %%> - reads the archive from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`) and verifies SHA-256 and byte length (`database.server_transfer_archive_mismatch`)
+    %%> - reads the archive from `orbit-in-{dest}` through the Hub's object relay (`orbit.agent.{dest}.object`) and verifies SHA-256 and byte length (`database.server_transfer_archive_mismatch`)
     %%> - restores `<prefix>-<slug>-data`, pulls the pinned image, starts the permanent container on the destination's private address and Instance bridge, and verifies the admin login and engine version
     %%> - adds the slug to the destination's active servers file
     %%> - when a step fails, removes the container and the volume this import made

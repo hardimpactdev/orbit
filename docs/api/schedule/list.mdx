@@ -8,7 +8,7 @@ description: "List Schedules, without their commands."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. Schedules are ordered by `name`, then `id`. Every list item leaves `command` out; use [`schedule:show`](/api/schedule/show) to read the command.
+- **Execution**: Reads the Hub database and returns `200 OK` with no node contact and no Operation. Schedules are ordered by `name`, then `id`. Every list item leaves `command` out; use [`schedule:show`](/api/schedule/show) to read the command.
 - **Query parameters** (unknown parameters are refused with `422 validation_failed`):
   - `target_type`: optional; only `instance` is accepted (any other value answers `422 schedule.target_invalid`).
   - `target_id`: optional numeric Instance ID to filter by.

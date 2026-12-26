@@ -1,16 +1,16 @@
 ---
 title: "Architecture"
-description: "How the Conn monorepo separates the shared Rust core, Commander on Mac (GPUI) and iPhone (SwiftUI), and the Linux-independent Factory server."
+description: "How the Conn monorepo separates the shared Rust core, Conn for Mac (GPUI) and iPhone (SwiftUI), and the Linux-independent Conn Server."
 ---
 
-The `conn/` directory contains the shared Rust core, separate workspaces for Commander on Mac (Desktop) and Factory (Server), and the SwiftUI Xcode project for Commander on iPhone. Keeping separate workspaces is deliberate: Linux and musl releases of `conn-server` never compile or resolve macOS GPUI, AppKit, or CEF dependencies, while Commander on Mac and on iPhone share one GPUI-free Rust core.
+The `conn/` directory contains the shared Rust core, separate workspaces for Conn for Mac (Desktop) and Conn Server (Server), and the SwiftUI Xcode project for Conn for iPhone. Keeping separate workspaces is deliberate: Linux and musl releases of `conn-server` never compile or resolve macOS GPUI, AppKit, or CEF dependencies, while Conn for Mac and on iPhone share one GPUI-free Rust core.
 
 ```text
 conn/ (Conn product root)
 ├── crates/                     # Workspace 1: Shared GPUI-free Rust core (Commander on Mac + iPhone)
 │   ├── conn-client             # Dedicated Tokio WebSocket RPC client (/ws?orchestrationProtocol=2)
 │   ├── conn-state              # Pure Rust reducers for workspaces, threads, turns, and panels
-│   ├── conn-orbit              # Orbit Hub (Gateway) HTTPS client, profile sync, Tasks & NATS WSS realtime
+│   ├── conn-orbit              # Orbit Hub HTTPS client, profile sync, Tasks & NATS WSS realtime
 │   ├── conn-ffi                # UniFFI bridge compiling ConnCore.xcframework for iOS
 │   ├── conn-theme              # Theme palettes, role colors, and shell tokens
 │   ├── conn-panel-proto        # Line-delimited JSON protocol for out-of-process declarative panels
@@ -42,7 +42,7 @@ conn/ (Conn product root)
 
 ## Primary thread execution flow
 
-Every client action — whether started from Commander on Mac, Commander on iPhone, or an MCP tool call — flows through `conn-server`'s typed `MethodTable` into `conn-engine`'s SQLite event log before starting provider work. Click any step below for exact implementation details.
+Every client action — whether started from Conn for Mac, Conn for iPhone, or an MCP tool call — flows through `conn-server`'s typed `MethodTable` into `conn-engine`'s SQLite event log before starting provider work. Click any step below for exact implementation details.
 
 <div className="flow-at" data-chart="thread-lifecycle"></div>
 
@@ -50,12 +50,12 @@ Every client action — whether started from Commander on Mac, Commander on iPho
 
 ### 1. Wire contract ownership (`conn-ws` & `conn-contract`)
 
-The server workspace owns the canonical protocol types (`apps/server/crates/conn-contract`) and Effect 4 RPC wire framing (`apps/server/crates/conn-ws`). Both the Conn shared core (`crates/`) and Commander on Mac (`apps/gpui/`) import them by relative path. Any protocol change starts in `conn-contract` or `conn-ws` and must preserve compatibility with installed clients and saved SQLite state.
+The server workspace owns the canonical protocol types (`apps/server/crates/conn-contract`) and Effect 4 RPC wire framing (`apps/server/crates/conn-ws`). Both the Conn shared core (`crates/`) and Conn for Mac (`apps/gpui/`) import them by relative path. Any protocol change starts in `conn-contract` or `conn-ws` and must preserve compatibility with installed clients and saved SQLite state.
 
 ### 2. Non-blocking UI threads on both clients
 
-- **Commander on Mac (GPUI):** GPUI runs on macOS's main thread without Tokio. `conn-client` and `conn-orbit` run on a dedicated Tokio runtime and push snapshots/events across bounded channels into pure `conn-state` reducers, notifying GPUI entities only when state changes.
-- **Commander on iPhone (SwiftUI):** `crates/conn-ffi` exposes the exact same `conn-client`, `conn-state`, and `conn-orbit` crates through UniFFI (`ConnCore.xcframework`). SwiftUI views observe `CoreStore` snapshots without duplicating WebSocket framing, state reduction, or Orbit sync merge rules.
+- **Conn for Mac (GPUI):** GPUI runs on macOS's main thread without Tokio. `conn-client` and `conn-orbit` run on a dedicated Tokio runtime and push snapshots/events across bounded channels into pure `conn-state` reducers, notifying GPUI entities only when state changes.
+- **Conn for iPhone (SwiftUI):** `crates/conn-ffi` exposes the exact same `conn-client`, `conn-state`, and `conn-orbit` crates through UniFFI (`ConnCore.xcframework`). SwiftUI views observe `CoreStore` snapshots without duplicating WebSocket framing, state reduction, or Orbit sync merge rules.
 
 ### 3. On-demand heavy runtimes
 
@@ -63,14 +63,14 @@ Heavy native runtimes are isolated and loaded only when needed so idle memory st
 
 - **Chromium (`conn-web`):** CEF is loaded on demand via `dlopen` when a browser tab or web-panel add-on opens, rather than at app startup.
 - **Language servers (`conn-files`):** `phpactor` and `laravel-lsp` start lazily per workspace (capped at 8 concurrent workspaces, 90-second idle shutdown) and only when PHP/Laravel definitions are requested.
-- **Headless preview Chrome (`conn-preview`):** Only launches as a fallback when no Commander on Mac browser is connected to Factory.
+- **Headless preview Chrome (`conn-preview`):** Only launches as a fallback when no Conn for Mac browser is connected to Conn Server.
 
 ### 4. Orbit Hub integration without node credentials
 
-When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches the Hub at `https://hub.orbit` over WireGuard with plain HTTPS and **no bearer token** (the Hub identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. The Hub issues held sessions into each Factory, and no session bearer reaches logs. Where each client keeps them:
+When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches the Hub at `https://hub.orbit` over WireGuard with plain HTTPS and **no bearer token** (the Hub identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. The Hub issues held sessions into each Conn Server, and no session bearer reaches logs. Where each client keeps them:
 
-- **Factory** keeps the held sessions it reads for linked environments in memory only.
-- **Commander on Mac** caches them in `orbit-sessions.json` under Application Support (`conn-gpui/`, file mode `0600`) so it reconnects after a relaunch.
-- **Commander on iPhone** stores them in the iOS Keychain (`KeychainStore`).
+- **Conn Server** keeps the held sessions it reads for linked environments in memory only.
+- **Conn for Mac** caches them in `orbit-sessions.json` under Application Support (`conn-gpui/`, file mode `0600`) so it reconnects after a relaunch.
+- **Conn for iPhone** stores them in the iOS Keychain (`KeychainStore`).
 
-Orbit owns the [Hub (Gateway) architecture](https://github.com/hardimpactdev/orbit/blob/main/docs/architecture.mdx) and [Gateway API](https://github.com/hardimpactdev/orbit/blob/main/docs/api/overview.mdx). Conn owns the [Factory wire protocol](/reference/wire-protocol) and the [Live Streaming & Rust-Native vNext Architecture](/concepts/streaming-and-vnext-architecture) decision record.
+Orbit owns the [Hub architecture](https://github.com/hardimpactdev/orbit/blob/main/docs/architecture.mdx) and [Hub API](https://github.com/hardimpactdev/orbit/blob/main/docs/api/overview.mdx). Conn owns the [Conn Server wire protocol](/reference/wire-protocol) and the [Live Streaming & Rust-Native vNext Architecture](/concepts/streaming-and-vnext-architecture) decision record.

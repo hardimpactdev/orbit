@@ -17,7 +17,7 @@ The Hub keeps every annotation in one store, numbered per Project. Each annotati
 
 - its owner thread, `(environment_id, thread_id)`, because a thread ID is unique only within its environment;
 - `instance_id`, the Instance its destination resolved to;
-- `capture_environment_id`, the Factory environment where the capture was made.
+- `capture_environment_id`, the Conn Server environment where the capture was made.
 
 Every device and thread reads the same list, so a capture made on one machine can be claimed by an agent on another. Conn's own local annotations, which never leave the machine, are separate and unchanged.
 
@@ -29,7 +29,7 @@ The Orbit-services door is planned. No annotation route is forwarded through it 
 
 A caller on a node reaches the Hub over WireGuard, and the Hub knows it by its WireGuard address. A process inside an Instance has no WireGuard address of its own, so it cannot call the Hub that way. A Mac VM guest (an Instance cloned from a VM template) has no other route to the Hub at all.
 
-Inside an Instance, Annotator and the Instance's Factory (Conn Server) will call the Hub through their host's **Orbit-services door**, the same listener on the bridge address and port `8319` that serves the [container model forwarder](/concepts/ai-router#container-model-forwarder):
+Inside an Instance, Annotator and the Instance's Conn Server will call the Hub through their host's **Orbit-services door**, the same listener on the bridge address and port `8319` that serves the [container model forwarder](/concepts/ai-router#container-model-forwarder):
 
 1. The caller will send the request to `http://<bridge>:8319` with the Hub path unchanged, and with the Instance credential as `Authorization: Bearer`.
 2. The host will check the credential and forward only the annotation routes below. It will send the request to the Hub as the host node, with its node proof and `X-Orbit-Instance: <id>`.
@@ -52,7 +52,7 @@ Once built, the door will forward these Hub routes and no others. This is planne
 
 ### Rollout
 
-Mac VMs will use the door first, because they have no other way to reach the Hub. Each new guest already gets `~/.config/orbit/instance` in the same format as a container's `/etc/orbit/instance`, and its `~/.config/orbit/model.env` names `ORBIT_SERVICES_URL=http://192.168.64.1:8319` and the absolute path of that file as `ORBIT_INSTANCE_FILE`. An order from a Gateway that does not send the Instance's Project gets neither the file nor `ORBIT_INSTANCE_FILE`. Conn Server does not read `ORBIT_INSTANCE_FILE` yet, and the door forwards no Hub route yet. Both are planned.
+Mac VMs will use the door first, because they have no other way to reach the Hub. Each new guest already gets `~/.config/orbit/instance` in the same format as a container's `/etc/orbit/instance`, and its `~/.config/orbit/model.env` names `ORBIT_SERVICES_URL=http://192.168.64.1:8319` and the absolute path of that file as `ORBIT_INSTANCE_FILE`. An order from a Hub that does not send the Instance's Project gets neither the file nor `ORBIT_INSTANCE_FILE`. Conn Server does not read `ORBIT_INSTANCE_FILE` yet, and the door forwards no Hub route yet. Both are planned.
 
 Linux containers call the Hub directly over their node's identity today. A later switch will move them to the same door. This is planned and follows the merge of the forwarder into the Orbit Proxy.
 
@@ -81,7 +81,7 @@ A reassignment replaces any pending delivery. Removal cancels it. The Hub ignore
 The Hub resends ready deliveries for a Node on each new main agent connection, including the first connection it sees after a restart. When an Instance wakes, the Hub resends only deliveries owned by that Instance’s environment. Each background pass sends each ready delivery once, oldest first. The Hub never schedules resends on a timer.
 
 <Note>
-Technician forwarding and Factory posting are being built. The Factory will post one message per annotation ID and revision.
+Orbit Agent forwarding and Conn Server posting are being built. The Conn Server will post one message per annotation ID and revision.
 </Note>
 
 ### Screenshot timing

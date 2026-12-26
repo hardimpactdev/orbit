@@ -170,7 +170,7 @@ impl FakePanelsPort {
             if files_action.is_some() && targets.len() != 1 {
                 return Err(PanelPortError {
                     reason: "rejected",
-                    message: "Open this thread in Conn GPUI to use Files.".into(),
+                    message: "Open this thread in Conn for Mac to use Files.".into(),
                 });
             }
             let connection = files_action

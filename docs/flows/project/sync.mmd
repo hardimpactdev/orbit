@@ -5,8 +5,8 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=policy tone=blue
   %% lane D icon=database pill=records tone=purple
-  participant C as HTTP / MCP<br/>Commander client · MCP tools
-  participant G as Gateway<br/>orbit-gateway
+  participant C as HTTP / MCP<br/>Conn client · MCP tools
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>projects · project_thread_filings · node_access
   C->>G: Read the bulk sync snapshot<br/>GET /api/v1/project-sync
   %%> Request:
@@ -18,8 +18,8 @@ sequenceDiagram
   %%> - both callers pass the same visibility filter below; no caller-supplied profile or environment identity counts as access
   G->>D: Read the snapshot in one read transaction<br/>environments · projects · filings
   %%> What it reads:
-  %%> - the environments the caller reaches: an Instance's or a host Node's Conn Server whose serving node is the caller or a node it holds a direct grant to; Gateway authority alone does not reach them
-  %%> - the Projects the caller reaches (Gateway authority, being or holding a grant to the Project's own node or a node hosting one of its Instances) and every Project filed in a reached environment
+  %%> - the environments the caller reaches: an Instance's or a host Node's Conn Server whose serving node is the caller or a node it holds a direct grant to; Hub authority alone does not reach them
+  %%> - the Projects the caller reaches (Hub authority, being or holding a grant to the Project's own node or a node hosting one of its Instances) and every Project filed in a reached environment
   %%> - every filing in a reached environment: `environment_id`, `thread_id`, `project_id`, `updated_at`
   %%> - set-based queries in one transaction, so every filing names a Project in the same snapshot
   alt within the row cap

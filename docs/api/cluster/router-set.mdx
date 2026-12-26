@@ -8,12 +8,12 @@ description: "Set or cut over the Cluster Router node with ordered zero-downtime
 Assign or move a Cluster's Router node. When cutting over from an existing Router, Orbit converges Caddy over `admin.sock` on the new Router (with Fleet Root CA leaf certificates), probes it on its client-facing HTTPS port 443, points Cluster names to the new Router's WireGuard address (`10.44.x.x`) for all clients, waits for the DNS TTL plus one second, and only then withdraws routes from the previous Router.
 
 ```bash
-curl -s -X PUT "$GATEWAY/api/v1/clusters/dev/router/beast"
+curl -s -X PUT "$HUB/api/v1/clusters/dev/router/beast"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Sync or async**: Returns `200 OK` if unchanged or inactive, or `202 Accepted` with an Operation ID when converging the new Router and private DNS.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-router-set`.
 - **Inactive Cluster**: Orbit installs the Fleet Root CA on the node and records it as the Router without serving traffic or changing DNS. Activating the Cluster stages and probes it as below.
@@ -30,7 +30,7 @@ curl -s -X PUT "$GATEWAY/api/v1/clusters/dev/router/beast"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Cluster or node not found. |
 | `409` | `operation.target_busy` or conflict | Another Operation holds the Cluster or Router node. |
 | `409` | `cluster.router_node_invalid`, `node.unreachable`, `cluster.router_transition_conflict`, `cluster.router_busy` | The node is not a managed Linux member with a WireGuard IPv4 address, is offline, another Router change is unfinished, or a private Route publication is in progress. |

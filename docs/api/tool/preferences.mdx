@@ -8,7 +8,7 @@ description: "Read the order and muted managers used for package search."
 Select a fleet platform with `platform=macos` or `platform=linux`, or supply a node name to see its effective preferences.
 
 ```sh
-curl "https://gateway.example/api/v1/tool-preferences?node=mac-1"
+curl "https://hub.example/api/v1/tool-preferences?node=mac-1"
 ```
 
 The response includes `priority`, `muted` and their `source`. A `node` override takes precedence over the `fleet` setting. With neither, `default` uses the following order and mutes no managers.

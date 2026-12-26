@@ -6,10 +6,10 @@ sequenceDiagram
   %% lane G icon=gateway pill=schedules tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>Conn Desktop · iOS · API client
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>pr_sources · projects
   C->>G: Trigger pull request sync<br/>POST /api/v1/pull-requests/refresh
-  Note over G: Check WireGuard peer, Gateway access & optional scope<br/>403 · 422
+  Note over G: Check WireGuard peer, Hub access & optional scope<br/>403 · 422
   G->>D: Read current sync freshness
   Note over G: Enqueue or join coalesced PrObserver pass<br/>all tracked projects, one project, or one PR
   G-->>C: 202 Refresh queued<br/>queued · sync

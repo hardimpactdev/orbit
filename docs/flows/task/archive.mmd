@@ -1,16 +1,16 @@
 sequenceDiagram
   %% command: task:archive
   %% scope: an explicit request to archive one ended task. Orbit never archives a task by itself: completion, cancellation and a merged pull request leave its conversation history in place
-  %% internal: Station's redacted conversation exports reach the Gateway on their own path; this chart shows only how an archived task refuses them
-  %% not built yet: Station sending its redacted conversation exports to the Gateway; the database guard that refuses them once a task is archived is built
+  %% internal: Conn Server's redacted conversation exports reach the Hub on their own path; this chart shows only how an archived task refuses them
+  %% not built yet: Conn Server sending its redacted conversation exports to the Hub; the database guard that refuses them once a task is archived is built
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane S icon=server pill=instance tone=amber
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools · Hub
-  participant S as Station<br/>redacted conversation exports
-  participant G as Gateway<br/>tasks extension
+  participant S as Conn Server<br/>redacted conversation exports
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records · temporary history · annotations
   C->>G: task:archive<br/>POST /api/v1/tasks/{task}/archive
   %%> Request:
@@ -18,7 +18,7 @@ sequenceDiagram
   %%> - MCP: `tools/call` `task-archive` with `{ "task": <id> }`
   Note over G: Authenticate and check the task<br/>switch · task lock · top-level · ended
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`): a subtask's history is archived with its task
   %%> - the task is `completed`, `failed` or `cancelled` (`409 tasks.not_archivable`): an active task keeps its history
@@ -33,8 +33,8 @@ sequenceDiagram
     %%> What it does:
     %%> - records `archived_at` on the task
     %%> - deletes the message content and tool activity of every recorded conversation of the task: every agent, every subtask, every attempt including correction and conflict rounds, and every child thread captured under them
-    %%> - keeps the task record, each agent's and conversation's metadata, numeric usage and costs, line diffs, delivery and review receipts, findings, Gateway checks, the pull request and the retained revision
-    %%> - has the Gateway purge every annotation bound to the task or one of its subtasks: records each ID in `archived_annotation_tasks`, empties each raw capture payload to `{}` (no `origin`, `app_bundle_id`, `panel_id` or `details`), deletes each `annotation_assets` row and queues its file in `annotation_purge_files`; the number, status, comment, summary, owner, binding and request receipts stay
+    %%> - keeps the task record, each agent's and conversation's metadata, numeric usage and costs, line diffs, delivery and review receipts, findings, Hub checks, the pull request and the retained revision
+    %%> - has the Hub purge every annotation bound to the task or one of its subtasks: records each ID in `archived_annotation_tasks`, empties each raw capture payload to `{}` (no `origin`, `app_bundle_id`, `panel_id` or `details`), deletes each `annotation_assets` row and queues its file in `annotation_purge_files`; the number, status, comment, summary, owner, binding and request receipts stay
     %%> - no file is unlinked inside the transaction, which can still roll back
     %%> - the deletion is permanent and cannot be undone
     alt the transaction fails
@@ -50,7 +50,7 @@ sequenceDiagram
       G->>D: Unlink the queued screenshot files<br/>annotation_purge_files
       %%> What it does:
       %%> - each file is unlinked after the commit and its outbox row deleted; a file already gone counts as unlinked
-      %%> - a file that cannot be unlinked stays queued and is only logged: the archive still answers `200`, and the next unlink and Gateway startup retry it
+      %%> - a file that cannot be unlinked stays queued and is only logged: the archive still answers `200`, and the next unlink and Hub startup retry it
       G-->>C: 200 OK<br/>the archived task · archived_at
     end
   end

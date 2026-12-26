@@ -72,7 +72,7 @@ cases:
     batch: enrolled-nodes
     covers: [repeat, label, rule_exists]
     summary: >-
-      Repeating an existing allow reuses its rule id, updates only its label in the Gateway, and answers outcome
+      Repeating an existing allow reuses its rule id, updates only its label in the Hub, and answers outcome
       rule_exists without changing the node table.
     act:
       - api:

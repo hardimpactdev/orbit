@@ -1,14 +1,14 @@
 sequenceDiagram
   %% command: instance:promote
   %% kind: instance.promote
-  %% deviation: new in Orbit: makes a staged nested default the Project's default, or brings back the default a promotion replaced (the rollback); Gateway records only, no node action and no Operation
+  %% deviation: new in Orbit: makes a staged nested default the Project's default, or brings back the default a promotion replaced (the rollback); Hub records only, no node action and no Operation
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=state tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant GW as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>GW: instance:promote<br/>POST /api/v1/instances/{instance}/promote
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/promote` with no body

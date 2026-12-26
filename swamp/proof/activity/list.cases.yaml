@@ -55,7 +55,7 @@ cases:
     batch: no-grant
     read_only: true
     covers: [auth, refused]
-    summary: Listing activities from app-prod without a Gateway grant returns 403 node_access.required.
+    summary: Listing activities from app-prod without a Hub grant returns 403 node_access.required.
     act:
       - api:
           method: GET

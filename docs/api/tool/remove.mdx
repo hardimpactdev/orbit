@@ -5,21 +5,21 @@ openapi: "/openapi.json DELETE /api/v1/tools/{tool}"
 description: "Remove a Tool from a node and delete its record."
 ---
 
-Use `tool:remove` to take a Tool off a node. The agent removes a package Orbit owns. For a package Orbit does not own, it only updates the repository's preference, and the package stays. When the agent succeeds, the Gateway deletes the Tool record.
+Use `tool:remove` to take a Tool off a node. The agent removes a package Orbit owns. For a package Orbit does not own, it only updates the repository's preference, and the package stays. When the agent succeeds, the Hub deletes the Tool record.
 
 ```sh
-curl -X DELETE https://gateway.example/api/v1/tools/7
+curl -X DELETE https://hub.example/api/v1/tools/7
 ```
 
 The agent Tool cannot be removed (`409 tool.core`). A Tool that a [Process](/concepts/processes) runs cannot be removed while that Process names it (`409 tool.in_use`); [`tool:show`](/api/tool/show) lists those Processes.
 
 ## What happens
 
-1. The Gateway checks the Tool, holds the node, marks the Tool `removing`, records a `tool.remove` Operation, and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, and `package`.
+1. The Hub checks the Tool, holds the node, marks the Tool `removing`, records a `tool.remove` Operation, and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, and `package`.
 2. It checks that the node is online and publishes a `tool.remove` order (`orbit.agent.{node}.orders`) with the Tool and the repository's other owned packages.
 3. The agent removes the package as described in [apt Tools](/concepts/tools#apt-tools) or [Release Tools](/concepts/tools#release-tools). An apt removal never purges or autoremoves, and is refused when it would remove another package (`tool.removal_plan_unsafe`). A release removal drops the link and Orbit's version folders and leaves the unit alone.
-   A Tool for a [reserved package](/concepts/tools#reserved-packages) is given up instead: the Gateway clears its ownership first, and the agent only forgets the record (`outcome: record_only`). The agent refuses to remove a reserved package Orbit claims to own (`tool.package_role_owned`, `tool.package_protected`).
-4. On success the Gateway deletes the Tool record. On failure the Tool stays, `failed` with `failed_operation: "remove"`. Converge leaves such a Tool out and [`tool:install`](/api/tool/install) refuses it until `tool:remove` succeeds.
+   A Tool for a [reserved package](/concepts/tools#reserved-packages) is given up instead: the Hub clears its ownership first, and the agent only forgets the record (`outcome: record_only`). The agent refuses to remove a reserved package Orbit claims to own (`tool.package_role_owned`, `tool.package_protected`).
+4. On success the Hub deletes the Tool record. On failure the Tool stays, `failed` with `failed_operation: "remove"`. Converge leaves such a Tool out and [`tool:install`](/api/tool/install) refuses it until `tool:remove` succeeds.
 
 On success, `result` is the agent's answer: `package`, `manager`, `status: "removed"`, `outcome` (`applied`, `unchanged`, or `record_only`), and `package_removed`.
 

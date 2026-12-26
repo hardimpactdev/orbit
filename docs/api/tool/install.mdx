@@ -5,12 +5,12 @@ openapi: "/openapi.json POST /api/v1/tools"
 description: "Install an apt package or a release binary on a node as a Tool Orbit owns."
 ---
 
-Use `tool:install` to put a package on a node and have Orbit keep it there: an apt package, optionally from a signed [apt repository](/api/tool/apt-repository-add), or a binary from a checksummed release tarball such as the Conn Server. The Gateway records the [Tool](/concepts/tools), holds the node, and sends one `tool.install` action to the node's agent.
+Use `tool:install` to put a package on a node and have Orbit keep it there: an apt package, optionally from a signed [apt repository](/api/tool/apt-repository-add), or a binary from a checksummed release tarball such as the Conn Server. The Hub records the [Tool](/concepts/tools), holds the node, and sends one `tool.install` action to the node's agent.
 
 ```sh
 curl -H "Content-Type: application/json" \
   -d '{"node":"web-1","manager":"apt","package":"jq"}' \
-  https://gateway.example/api/v1/tools
+  https://hub.example/api/v1/tools
 ```
 
 A release Tool needs an exact version and its tarball:
@@ -21,7 +21,7 @@ curl -H "Content-Type: application/json" \
        "release":{"url":"https://example.com/conn-server-1.2.0.tar.gz",
                   "sha256":"<64 lowercase hex>","source":"bin/conn-server",
                   "unit":"conn-server.service"}}' \
-  https://gateway.example/api/v1/tools
+  https://hub.example/api/v1/tools
 ```
 
 To apply a release to the node's core agent Tool, use `manager: "agent"` and `package: "orbit-agent"` with an exact `desired_version` and a [release pin](#release-pin). Orbit updates the existing Tool record. If the agent swaps versions, the Operation waits for [confirmation from the node](/api/tool/update#updating-the-agent).
@@ -52,12 +52,12 @@ The body is a JSON object. Unknown fields are refused (`422 validation_failed`).
 
 ## What happens
 
-1. The Gateway validates the body, refuses a [reserved package](/concepts/tools#reserved-packages) the node's agent reports, checks the constraint, the node and any named repository, and holds the node.
+1. The Hub validates the body, refuses a [reserved package](/concepts/tools#reserved-packages) the node's agent reports, checks the constraint, the node and any named repository, and holds the node.
 2. It records the Tool as `installing`. When the node already has a Tool with this manager and package, it stores the new intent on that record instead; an `installed` Tool becomes `updating`.
 3. It records a `tool.install` Operation and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, `package`, `desired_version`, `version_constraint`, and `repository`.
-4. The Gateway checks that the node is online and publishes a `tool.install` order on NATS JetStream (`orbit.agent.{node}.orders`), with its params sealed to the node's key. The order carries the Tool, its repository with the login, the repository's owned packages, and the Processes that run the Tool (`processes`).
+4. The Hub checks that the node is online and publishes a `tool.install` order on NATS JetStream (`orbit.agent.{node}.orders`), with its params sealed to the node's key. The order carries the Tool, its repository with the login, the repository's owned packages, and the Processes that run the Tool (`processes`).
 5. The agent installs the package as described in [apt Tools](/concepts/tools#apt-tools) or [Release Tools](/concepts/tools#release-tools), cycles and checks any dependent Processes after a change, and answers with a receipt on `orbit.agent.{node}.receipts`.
-6. On success the Tool becomes `installed` with its `installed_version`, and Orbit owns the package. On failure it becomes `failed` with `failed_operation: "install"` and the `error_code`. When installing over an already `installed` owned Tool and a Process check rolls it back (`tool.upgrade_rolled_back`), the Gateway restores the previous intent: the Tool stays `installed` at its old version and pin, with `error_code: "tool.upgrade_rolled_back"`. Run `tool:install` again to retry.
+6. On success the Tool becomes `installed` with its `installed_version`, and Orbit owns the package. On failure it becomes `failed` with `failed_operation: "install"` and the `error_code`. When installing over an already `installed` owned Tool and a Process check rolls it back (`tool.upgrade_rolled_back`), the Hub restores the previous intent: the Tool stays `installed` at its old version and pin, with `error_code: "tool.upgrade_rolled_back"`. Run `tool:install` again to retry.
 
 The agent never takes over a package Orbit does not own: a package that is already present fails with `tool.package_already_installed`. Use [`tool:adopt`](/api/tool/adopt) for it instead.
 
@@ -91,13 +91,13 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 | `422` | `validation_failed` | The body is not a JSON object, or has a missing or unknown field. |
 | `422` | `tool.manager_unsupported` | The Tool Manager cannot write packages on this node. |
 | `422` | `tool.package_invalid` | `package` or an apt `desired_version` is invalid, or an apt Tool has a `release`. |
-| `422` | `tool.release_invalid` | A release or agent Tool lacks a valid `desired_version` or `release`, or a macOS `agent` pin is not the Gateway's verified retained signed `darwin-arm64` pin for a 40-character commit SHA. |
+| `422` | `tool.release_invalid` | A release or agent Tool lacks a valid `desired_version` or `release`, or a macOS `agent` pin is not the Hub's verified retained signed `darwin-arm64` pin for a 40-character commit SHA. |
 | `422` | `tool.constraint_invalid` | `version_constraint` is not a valid range, or the Tool is not an apt Tool. |
 | `422` | `tool.version_constraint_blocked` | `desired_version` is outside `version_constraint`. |
 | `422` | `tool.repository_invalid` | A `repository` is named for a non-apt Tool. |
 | `422` | `tool.repository_missing` | The node has no repository with this name. |
 | `500` | `internal` | Internal database error. |
-| `502` | `hub.agent_asset_unavailable` | The Gateway could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
+| `502` | `hub.agent_asset_unavailable` | The Hub could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
 | `503` | `hub.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while admitting a macOS `agent` Tool pin. |
 
 The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored on the Tool. Common codes:

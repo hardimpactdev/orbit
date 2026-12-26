@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=jwks tone=green
   participant C as GitHub Actions<br/>plan job (OIDC)
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant GH as GitHub OIDC<br/>JWKS
   participant D as Database<br/>ci_runner_leases
   C->>GW: Request atomic runner leases<br/>POST /api/v1/ci/runner-lease

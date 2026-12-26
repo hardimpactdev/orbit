@@ -596,7 +596,7 @@ cases:
     timeout: 1800
     covers: [production, failed, rollback, resume, single-job-effect]
     summary: >-
-      When the Gateway restarts after the first recorded rollback step of a failed production transfer, the resumed
+      When the Hub restarts after the first recorded rollback step of a failed production transfer, the resumed
       job finishes the rollback and never resumes the move: the source serves its live release with its Route,
       Process and Schedule timer, the destination keeps nothing, and each Schedule tick runs once.
     setup:

@@ -3,7 +3,7 @@ title: "Live events"
 description: "How Orbit streams committed record changes over NATS to authenticated panels and clients, with subjects, envelopes, event types, and reconnect rules."
 ---
 
-The Gateway publishes a live event whenever a fleet record commits a change so panels and clients stay current without polling. HTTP and MCP remain the only ways to mutate state; live events only notify subscribers that data they loaded has changed.
+The Hub publishes a live event whenever a fleet record commits a change so panels and clients stay current without polling. HTTP and MCP remain the only ways to mutate state; live events only notify subscribers that data they loaded has changed.
 
 ## Discovery
 
@@ -12,7 +12,7 @@ Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an auth
 ```json
 {
   "data": {
-    "url": "wss://gateway.orbit:4223",
+    "url": "wss://hub.orbit:4223",
     "subject": "orbit.events.>",
     "events": [
       "node.created",
@@ -44,7 +44,7 @@ Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an auth
 }
 ```
 
-`url` comes from `ORBIT_REALTIME_URL` on the Gateway and is `null` until configured. `subject` is `<prefix>.events.>` (default `orbit.events.>`). The response holds no secrets.
+`url` comes from `ORBIT_REALTIME_URL` on the Hub and is `null` until configured. `subject` is `<prefix>.events.>` (default `orbit.events.>`). The response holds no secrets.
 
 ## Connecting and authenticating
 
@@ -61,7 +61,7 @@ for await (const msg of nc.subscribe(subject)) {
 }
 ```
 
-The Gateway's NATS auth callout verifies the signed grant's signature, expiry, subject prefix, and WireGuard peer address, and issues a user credential valid until `expires_at` (15 minutes from mint) with least-privilege permissions:
+The Hub's NATS auth callout verifies the signed grant's signature, expiry, subject prefix, and WireGuard peer address, and issues a user credential valid until `expires_at` (15 minutes from mint) with least-privilege permissions:
 
 - **Subscribe only:** allowed only on `<prefix>.events.>` (default `orbit.events.>`).
 - **No publish:** publishing to any subject is denied.
@@ -69,7 +69,7 @@ The Gateway's NATS auth callout verifies the signed grant's signature, expiry, s
 - **Invalid or expired grant:** refused immediately.
 - **Renewal:** before or when the 15-minute grant expires, call `POST /api/v1/realtime/auth` for a new grant and reconnect.
 
-Browser clients require a WebSocket listener on the Gateway's NATS server alongside `ORBIT_REALTIME_URL`.
+Browser clients require a WebSocket listener on the Hub's NATS server alongside `ORBIT_REALTIME_URL`.
 
 ## Subjects and envelope
 
@@ -96,7 +96,7 @@ Each committed change publishes to `<prefix>.events.<type>` (for example `orbit.
 | `at` | UTC timestamp when the change committed. |
 | `data` | A fixed, secret-free snapshot of the record captured at commit time, or a short identifying snapshot for `*.deleted` events. |
 
-The Gateway reads each change's fixed JSON snapshot in the same database transaction as the write and publishes it only after that transaction commits. Rolled-back changes send nothing, and committed changes go out in commit order even if a later write updates or deletes the record before delivery. A transaction never waits on NATS. Snapshots never include Operation `input` or `result`, Process `spec` or runtime configuration, Instance `.env` values, or Activity `properties`. Every string value in `data` also runs through secret redaction before publish.
+The Hub reads each change's fixed JSON snapshot in the same database transaction as the write and publishes it only after that transaction commits. Rolled-back changes send nothing, and committed changes go out in commit order even if a later write updates or deletes the record before delivery. A transaction never waits on NATS. Snapshots never include Operation `input` or `result`, Process `spec` or runtime configuration, Instance `.env` values, or Activity `properties`. Every string value in `data` also runs through secret redaction before publish.
 
 ## Event types
 
@@ -124,14 +124,14 @@ The Gateway reads each change's fixed JSON snapshot in the same database transac
 Notes on specific families:
 
 - **Kernel status.** A change to the running release, installed image or security result triggers `node.updated`. A new sampling time alone sends no event. Treat missing or `null` [kernel status](/concepts/node-maintenance#kernel-status) as unknown. Read [`node:show`](/api/node/show) for current evidence because an event snapshot can go stale.
-- **Node rename.** After commit, the Gateway sends `node.deleted` for the old name and then `node.updated` for the new name. Remove the old entry before applying the new snapshot.
+- **Node rename.** After commit, the Hub sends `node.deleted` for the old name and then `node.updated` for the new name. Remove the old entry before applying the new snapshot.
 - **Node liveness:** Operator nodes report `agent.state: "agentless"`, `agent.since: null`, and `health: "agentless"` in node snapshots. A routine heartbeat sends no event. `node.updated` fires once when a node comes online (a presence put) and once when it goes offline (15 seconds after its last put), and when its metadata, keys, or roles change. `last_seen` in the snapshot is the node's last presence put when the event was made; later heartbeats do not update it, so read [`node:show`](/api/node/show) for the current value.
 - **Tool observation:** Updating `updates_checked_at` on a no-op periodic check does not emit `tool.updated`. The event fires when `installed_version`, `display_name`, `available_version`, `needs_quit`, status, pin, intent, or the first-ever `updates_checked_at` changes.
 - **Activity:** Successful read calls are excluded from `activity.created`, matching the default [`activity:list`](/api/activity/list) view, and `properties` is never included in live events.
 
 ## No replay
 
-Live events are ephemeral notices with no replay stream. An event the Gateway could not publish (NATS was unreachable, or the Gateway stopped first) is not sent again. Follow this sequence in clients:
+Live events are ephemeral notices with no replay stream. An event the Hub could not publish (NATS was unreachable, or the Hub stopped first) is not sent again. Follow this sequence in clients:
 
 1. Connect and subscribe to `<prefix>.events.>`.
 2. Load current lists over HTTP ([`node:list`](/api/node/list), [`instance:list`](/api/instance/list), [`route:list`](/api/route/list), [`process:list`](/api/process/list), [`operation:list`](/api/operation/list), [`activity:list`](/api/activity/list)).
@@ -140,13 +140,13 @@ Live events are ephemeral notices with no replay stream. An event the Gateway co
 
 ## Live events vs. managed Websockets
 
-Orbit's own live record events stream directly over NATS from the Gateway. Managed [Websockets](/concepts/websockets) (Reverb on `websocket` nodes) provide realtime channels for your Projects' applications and are not used for Orbit's own fleet updates.
+Orbit's own live record events stream directly over NATS from the Hub. Managed [Websockets](/concepts/websockets) (Reverb on `websocket` nodes) provide realtime channels for your Projects' applications and are not used for Orbit's own fleet updates.
 
 ## Next steps
 
 - Inspect the discovery and grant endpoints in [`realtime:show`](/api/realtime/show) and [`realtime:auth`](/api/realtime/auth).
-- Read how the Gateway drives state changes in [Operations](/concepts/operations).
-- See how NATS connects the Gateway, agents, and live-event clients in [Architecture](/architecture).
+- Read how the Hub drives state changes in [Operations](/concepts/operations).
+- See how NATS connects the Hub, agents, and live-event clients in [Architecture](/architecture).
 
 ---
 

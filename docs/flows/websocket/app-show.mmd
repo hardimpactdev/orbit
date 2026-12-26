@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label and explicit Database lane — plain Orbit naming and SQLite store
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label and explicit Database lane — plain Orbit naming and SQLite store
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: websocket:app:show<br/>GET /api/v1/websocket-apps/{app}
   %%> Request:
   %%> - `GET /api/v1/websocket-apps/{app}`

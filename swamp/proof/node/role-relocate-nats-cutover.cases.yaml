@@ -11,9 +11,9 @@ cases:
   - id: relocate-nats-broker-off-the-hub
     batch: enrolled-nodes
     pending: >-
-      Live two-broker cutover: it fences the clone's only broker and restarts its Gateway, so it runs in a dedicated
+      Live two-broker cutover: it fences the clone's only broker and restarts its Hub, so it runs in a dedicated
       feature Instance harness with its own broker, never on the shared fan-out clone, Beast's default Instance or
-      production. The fake-agent Gateway tests (relocate::nats) prove the same flow in-process.
+      production. The fake-agent Hub tests (relocate::nats) prove the same flow in-process.
     exclusive: true
     timeout: 1800
     covers: [main, relocate, nats, restart, local-agentless-source, firewall]
@@ -21,7 +21,7 @@ cases:
       POST /api/v1/nodes/app-prod/roles/nats/relocate with force: true moves the populated broker off the local
       agentless serving Hub: the destination installs passively, the fleet's switch is staged, the Hub fences and
       exports its broker in-process, serves the store over WireGuard HTTPS, commits the new broker row and restarts
-      the Gateway, which resumes on the new broker, confirms every agent, drops the gateway role's nats-agent and
+      the Hub, which resumes on the new broker, confirms every agent, drops the gateway role's nats-agent and
       nats-ws ports and retires the fenced broker.
     act:
       - api:

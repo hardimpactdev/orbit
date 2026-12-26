@@ -210,7 +210,7 @@ cases:
     exclusive: true
     covers: [pgsql, kept-volume, password-reset]
     timeout: 600
-    summary: Recreating the PostgreSQL server keeps the data and replaces the previous admin login with the Gateway's new password.
+    summary: Recreating the PostgreSQL server keeps the data and replaces the previous admin login with the Hub's new password.
     setup:
       - api:
           method: POST

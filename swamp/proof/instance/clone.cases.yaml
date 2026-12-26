@@ -1,6 +1,6 @@
 # Swamp proof cases for Slice 6 production pipeline: `instance:clone`.
 # Ported from hardimpactdev/orbit swamp/proof/instance/clone.cases.yaml,
-# adapted to Orbit's Gateway -> NATS -> agent release-container pipeline (shared volume
+# adapted to Orbit's Hub -> NATS -> agent release-container pipeline (shared volume
 # and a private Caddy Route).
 command: instance:clone
 chart: instance/create-production

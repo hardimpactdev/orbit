@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Target node<br/>apt · release · runtime folder
   C->>GW: tool:converge<br/>POST /api/v1/nodes/{node}/tools/converge
@@ -37,7 +37,7 @@ sequenceDiagram
     A-->>GW: Publish receipt<br/>one result per Tool
     opt the agent Tool swaps
       N-->>GW: Heartbeat<br/>install.id · outcome
-      %%> The Gateway waits up to 120 s for the heartbeat that reports the swap (including managed proxy refresh on Linux).
+      %%> The Hub waits up to 120 s for the heartbeat that reports the swap (including managed proxy refresh on Linux).
     end
     alt every Tool passes
       Note over GW: Record each Tool<br/>installed · succeeded

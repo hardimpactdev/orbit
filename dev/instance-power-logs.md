@@ -1,4 +1,4 @@
-# Slice 5 agent work: sleep, wake, transfer and logs (contracts for the Gateway)
+# Slice 5 agent work: sleep, wake, transfer and logs (contracts for the Hub)
 
 Every action below is a normal `ActionRequest` on `<prefix>.agent.<node>.action` (`{id, kind, params}`) and answers an `ActionResult` (`{id, ok, output, error}`). Errors are strings; a stable code, when there is one, starts the string (`instance.container_stopped: ...`).
 
@@ -11,19 +11,19 @@ Every action below is a normal `ActionRequest` on `<prefix>.agent.<node>.action`
 
 For idle sleep, the agent reads Caddy's `GET /metrics` on the admin socket and dates visits from growth in `caddy_http_requests_total{host=...}` (`metrics.per_host`). A drop establishes a new baseline.
 
-Errors the Gateway acts on: `instance.container_sleep_incomplete` (the container is unavailable and keeps its state: send `instance.wake`), `instance.container_frozen_unmanaged`, `instance.container_freeze_failed`, `instance.web_unready` (the sites stay on `wake.sock`), `instance.restore_readers_busy`. Both actions are safe to repeat; the agent holds one lock per Instance.
+Errors the Hub acts on: `instance.container_sleep_incomplete` (the container is unavailable and keeps its state: send `instance.wake`), `instance.container_frozen_unmanaged`, `instance.container_freeze_failed`, `instance.web_unready` (the sites stay on `wake.sock`), `instance.restore_readers_busy`. Both actions are safe to repeat; the agent holds one lock per Instance.
 
 ### Local wake
 
 Before sleep, the agent patches the development Route with the upstream `unix//run/<prefix>/wake.sock` through Caddy's admin socket. The wake server looks up the Instance by `Host`, shares one wake per Instance, runs the same power path as `instance.wake` under the Instance's hold, patches the upstream back to the container, and proxies the held visits. A development visit waits until the wake ends. The production hook has a 10 s hold and returns `503` with `Retry-After: 30` on timeout.
 
-Idle sleep runs on each app-dev agent (`wake::idle`, `ORBIT_HIBERNATION_*`). The default idle window is 1 hour, the default check interval is 10 minutes, and automatic sleep is off by default. The agent reports local sleeps and wakes with `PowerNotice`. The Gateway also reconciles power from the node-state KV watch.
+Idle sleep runs on each app-dev agent (`wake::idle`, `ORBIT_HIBERNATION_*`). The default idle window is 1 hour, the default check interval is 10 minutes, and automatic sleep is off by default. The agent reports local sleeps and wakes with `PowerNotice`. The Hub also reconciles power from the node-state KV watch.
 
 The agent stores sleep state under `/var/lib/<prefix>/agent/power/<id>`. A sleeping Instance's staged Route environment goes in `/var/lib/<prefix>/agent/dev-env/<id>.json` until wake applies it. `instance.destroy` clears both.
 
 ## Transfer
 
-The archive is an instance-only Incus backup compressed with zstd and exported over the local Incus socket. It travels through the JetStream object store bucket `<prefix>-transfers` (`orbit_proto::subject::transfer_bucket`, max age 1 day), so the NATS server needs JetStream and room for one export (at most 16 GiB). The node needs `zstd` and a project that allows backups; the app-dev role sets up both. The Gateway waits up to 2 hours for an export or an import (`TRANSFER_ACTION_TIMEOUT`), since the agent gives each move up to an hour.
+The archive is an instance-only Incus backup compressed with zstd and exported over the local Incus socket. It travels through the JetStream object store bucket `<prefix>-transfers` (`orbit_proto::subject::transfer_bucket`, max age 1 day), so the NATS server needs JetStream and room for one export (at most 16 GiB). The node needs `zstd` and a project that allows backups; the app-dev role sets up both. The Hub waits up to 2 hours for an export or an import (`TRANSFER_ACTION_TIMEOUT`), since the agent gives each move up to an hour.
 
 | Kind | Node | Params | Output |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ The archive is an instance-only Incus backup compressed with zstd and exported o
 
 `transfer` is 8 to 64 letters, digits, `-` or `_` (use the Operation id). Export stops the container (a frozen one is started first) and drops its sleep state; it stays on the source, stopped. Import refuses an existing container (`instance.transfer_destination_exists`), checks SHA-256 and size (`instance.transfer_archive_mismatch`), imports into the destination's pool, writes this node's bridge gateway and stored mail target into the container (egress runtime and apt files, FrankenPHP with `web`, mail proxy services) while it is stopped (every boot of a development container writes the egress and mail files for its node too), starts it, deletes the object, and deletes only its own container when the start fails. Restore starts the source container and deletes the object; it answers once the container has an address, before its units finish starting.
 
-Gateway flow, as Orbit's `instance:transfer` chart with Swamp replaced by NATS:
+Hub flow, as Orbit's `instance:transfer` chart with Swamp replaced by NATS:
 
 1. Admission as Orbit's (both nodes `app-dev`, distinct, Instance active and development, no other lifecycle work).
 2. `instance.transfer_export` on the source. Downtime starts.
@@ -53,14 +53,14 @@ A failure in steps 3 to 5 runs `instance.transfer_restore` on the source (and `i
 
 `process.logs` stays as it is. Stream sources: `{"type": "instance", "instance_id", "application", "flavor"}` (the agent reads the container's root folder; links resolve inside the container) and `{"type": "process", "process_id", "name"}` (the unit must carry the Process marker). Stream ids are 32 lowercase hex characters. At most 16 streams; invalid entries are refused one by one.
 
-`log.streams_apply` carries the whole list the node should serve. The Gateway sends it when a viewer opens, renews or closes a stream, and at least every 15 seconds while any stream is open; after 60 seconds without a list the agent ends every stream with `list_unavailable`. A stream the list still names after it ended is not read again; its end is sent again.
+`log.streams_apply` carries the whole list the node should serve. The Hub sends it when a viewer opens, renews or closes a stream, and at least every 15 seconds while any stream is open; after 60 seconds without a list the agent ends every stream with `list_unavailable`. A stream the list still names after it ended is not read again; its end is sent again.
 
-Events go to `<prefix>.logs.<node>.<stream>` (`orbit_proto::subject::log_stream`), each a JSON frame of at most 10,000 bytes (Reverb's cap, so the Gateway can relay a frame as it is):
+Events go to `<prefix>.logs.<node>.<stream>` (`orbit_proto::subject::log_stream`), each a JSON frame of at most 10,000 bytes (Reverb's cap, so the Hub can relay a frame as it is):
 
 - `{"event": "log.lines", "data": {"stream", "sequence", "lines", "dropped", "skipped", "first_done"?}}`: `sequence` starts at 1; `first_done: true` marks the end of the first lines.
 - `{"event": "log.ended", "data": {"stream", "reason"}}`: `source_unavailable` or `list_unavailable`.
 
-The Gateway subscribes to the stream's subject, redacts stored environment values, and relays frames on the HTTP NDJSON response. The Process journal uses Incus exec websockets for an Instance unit and stops the guest reader when the stream closes.
+The Hub subscribes to the stream's subject, redacts stored environment values, and relays frames on the HTTP NDJSON response. The Process journal uses Incus exec websockets for an Instance unit and stops the guest reader when the stream closes.
 
 ## Ported from old Orbit
 
@@ -79,4 +79,4 @@ The Gateway subscribes to the stream's subject, redacts stored environment value
 | `feat/gateway-rust-migration`: `apps/agent/crates/power/src/{incus,lib,tests}.rs` (project-scoped operation wait, `Incus::at`, the stopped-and-same-container check after a swap-full stop, `has_frozen_limits`) | `crates/power/src/{incus,lib,tests}.rs` |
 | `feat/gateway-rust-migration`: `apps/agent/crates/contract/src/redact.rs` (bare GitHub tokens, wrapped error-box pieces, JWTs, `redact_credentials`) and its corpus cases | `crates/redact/src/lib.rs`, `crates/redact/tests/redaction_cases.json` |
 
-Left out: the branch's `SleepGuest`, `BoundIncus`, `sleep_bound` and `SLEEP_TARGET_CHANGED` (the Gateway pinned the guest's project, name and UUID in a signed order; Orbit's agent reads the guest and sleeps it in one action under its per-Instance lock, and its Gateway records no Incus UUID); the branch's `firewall` fact in `apps/agent/src/facts.rs` (it reports the whole-node nftables policy status file and the ufw backend flag, both left out of Orbit's firewall); the power crate's legacy Python helper discard and its executor-core journal tests (Orbit has no signed-order executor); the nested-fleet "never stop" rule (Orbit has no nested project); the Docker log source (Orbit has no Docker Processes); Schedule log sources (out of scope); `hibernation.rs` dependency prune and restore (host checkouts only); `commands/instances.rs` Laravel route inspection (not needed by these actions); `instance.complete` and `instance.restore` (their node work is `instance.start`, `route.caddy_converge` and the database actions, which exist); `instance.mail_update` (needs the node Mailpit endpoint and forwarders, not built in Orbit).
+Left out: the branch's `SleepGuest`, `BoundIncus`, `sleep_bound` and `SLEEP_TARGET_CHANGED` (the Hub pinned the guest's project, name and UUID in a signed order; Orbit's agent reads the guest and sleeps it in one action under its per-Instance lock, and its Hub records no Incus UUID); the branch's `firewall` fact in `apps/agent/src/facts.rs` (it reports the whole-node nftables policy status file and the ufw backend flag, both left out of Orbit's firewall); the power crate's legacy Python helper discard and its executor-core journal tests (Orbit has no signed-order executor); the nested-fleet "never stop" rule (Orbit has no nested project); the Docker log source (Orbit has no Docker Processes); Schedule log sources (out of scope); `hibernation.rs` dependency prune and restore (host checkouts only); `commands/instances.rs` Laravel route inspection (not needed by these actions); `instance.complete` and `instance.restore` (their node work is `instance.start`, `route.caddy_converge` and the database actions, which exist); `instance.mail_update` (needs the node Mailpit endpoint and forwarders, not built in Orbit).

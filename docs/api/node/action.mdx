@@ -6,7 +6,7 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
 ---
 
 <Note>
-  This is a debugging endpoint for agent actions that do not yet have dedicated Gateway endpoints. Every action with its own endpoint is refused here so Gateway records stay accurate.
+  This is a debugging endpoint for agent actions that do not yet have dedicated Hub endpoints. Every action with its own endpoint is refused here so Hub records stay accurate.
 </Note>
 
 ## Behavior
@@ -18,7 +18,7 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
   - Schedules: `schedule.enable`, `schedule.disable`, `schedule.run`
   - Firewall: `firewall.allow`, `firewall.deny`, `firewall.remove`, `firewall.list`
   - Tools: `tool.manager_list`
-- **Secret guard**: The Gateway stores `{"kind", "params"}` as the Operation's `input`. Before admitting the request, it checks the serialized payload with the shared redactor and refuses any payload that contains a password, token, key, or credential in a URL (`422 validation_failed`).
+- **Secret guard**: The Hub stores `{"kind", "params"}` as the Operation's `input`. Before admitting the request, it checks the serialized payload with the shared redactor and refuses any payload that contains a password, token, key, or credential in a URL (`422 validation_failed`).
 - **Execution**:
   1. Validates `kind` against the allow-list and checks `params` for secrets (`422 validation_failed`).
   2. Verifies the node exists in SQLite (`404 not_found`).
@@ -31,7 +31,7 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
 <div className="flow-at" data-chart="node/action"></div>
 
 <Accordion title="Changes from Orbit">
-- Added as a debugging endpoint for allow-listed agent actions that do not yet have dedicated Gateway endpoints.
+- Added as a debugging endpoint for allow-listed agent actions that do not yet have dedicated Hub endpoints.
 - Uses strict allow-list and secret-redaction checks (`422 validation_failed`), and NATS JetStream orders (`orbit.agent.<node>.orders`) and receipts (`orbit.agent.<node>.receipts`) with `node.action` Operations.
 </Accordion>
 
