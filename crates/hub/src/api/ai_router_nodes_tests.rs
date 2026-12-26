@@ -55,7 +55,10 @@ struct Cliproxy {
     version: Mutex<u64>,
     /// A key another writer adds right before the next conditional write.
     meanwhile: Mutex<Option<String>>,
-    away: Mutex<bool>,
+    /// How many requests it turned away since it went away. None while it answers.
+    away: Mutex<Option<usize>>,
+    /// A key another writer adds right after a read that found no list.
+    appears: Mutex<Option<String>>,
 }
 
 type Shared = State<Arc<Cliproxy>>;
@@ -86,25 +89,46 @@ impl Cliproxy {
 
     fn refused(&self, headers: &HeaderMap) -> Option<StatusCode> {
         assert_eq!(headers["authorization"], format!("Bearer {MANAGEMENT}"));
-        self.away
-            .lock()
-            .unwrap()
-            .then_some(StatusCode::SERVICE_UNAVAILABLE)
+        let mut away = self.away.lock().unwrap();
+        *away.as_mut()? += 1;
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    fn leaves(&self) {
+        *self.away.lock().unwrap() = Some(0);
+    }
+
+    /// Answers again, once the Hub's own attempt in the background failed. Only a later one can succeed.
+    async fn returns(&self) {
+        until("the Hub tries while the router is away", || {
+            self.away.lock().unwrap().is_some_and(|tries| tries > 0)
+        })
+        .await;
+        *self.away.lock().unwrap() = None;
     }
 
     async fn list(State(router): Shared, headers: HeaderMap) -> axum::response::Response {
         if let Some(refused) = router.refused(&headers) {
             return refused.into_response();
         }
-        match router.keys.lock().unwrap().clone() {
-            Some(keys) => (router.etag(), Json(keys)).into_response(),
-            None => (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response(),
+        let mut keys = router.keys.lock().unwrap();
+        if let Some(keys) = &*keys {
+            return (router.etag(), Json(keys)).into_response();
         }
+        if let Some(other) = router.appears.lock().unwrap().take() {
+            *keys = Some(vec![other]);
+            *router.version.lock().unwrap() += 1;
+        }
+        (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response()
     }
 
     async fn config(State(router): Shared, headers: HeaderMap) -> axum::response::Response {
         assert!(router.refused(&headers).is_none());
-        (router.etag(), Json(json!({"config-version": 8}))).into_response()
+        let mut config = json!({"config-version": 8, "api-keys": {"codex": []}});
+        if let Some(keys) = &*router.keys.lock().unwrap() {
+            config["access"] = json!({"api-keys": keys});
+        }
+        (router.etag(), Json(config)).into_response()
     }
 
     async fn replace(
@@ -218,12 +242,24 @@ impl Hub {
     }
 }
 
-/// Runs the extension's periodic key check.
+/// How many node keys the Hub still accounts for, those of nodes that left included.
+async fn node_keys() -> i64 {
+    db::sql("SELECT count(*) FROM ai_router_node_keys")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Runs the extension's periodic key check as the Hub schedules it.
 async fn tick() {
     for extension in crate::extensions::registry().iter() {
         if extension.slug() == "ai-router" {
             for work in extension.scheduled_work() {
-                (work.tick)().await.unwrap();
+                crate::extensions::schedule::tick("ai-router", work)
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -336,7 +372,7 @@ async fn a_node_leaves_while_the_router_is_away_and_its_key_is_deleted_later(app
     hub.ensure("beast").await;
     let old = hub.key("beast", &old_seal).await;
 
-    *router.away.lock().unwrap() = true;
+    router.leaves();
     remove(&app, "beast").await;
     assert!(router.holds(&old));
     // Another machine takes the name. It waits for its own key and never gets the old one.
@@ -348,7 +384,7 @@ async fn a_node_leaves_while_the_router_is_away_and_its_key_is_deleted_later(app
     assert!(!refused.message.contains(&old));
     assert_eq!(hub.router("beast", &seal).await, None);
 
-    *router.away.lock().unwrap() = false;
+    router.returns().await;
     tick().await;
     let new = hub.key("beast", &seal).await;
     assert_ne!(new, old);
@@ -384,38 +420,311 @@ async fn the_last_nodes_removal_never_leaves_the_router_open(app: Application) {
     assert!(left[0].starts_with("orbit-closed-"), "{left:?}");
 }
 
+/// The router already lost its list when the node left. The key is only settled once the router asks for keys again.
+#[laravel::test(app = crate::app::testing)]
+async fn a_list_that_is_already_empty_is_closed_before_a_retirement_ends(app: Application) {
+    let (router, url) = Cliproxy::start(Some(&[])).await;
+    setup(&url).await;
+    db::extensions::set("ai-router", true).await.unwrap();
+    let hub = Hub::of(&app).await;
+    // An empty list, one with a blank key only, which the router ignores, and none at all.
+    for (name, left) in [
+        ("empty", Some(vec![])),
+        ("blank", Some(vec![" ".to_owned()])),
+        ("absent", None),
+    ] {
+        node(name, "10.44.0.41").await;
+        hub.ensure(name).await;
+        router.keys.lock().unwrap().clone_from(&left);
+        router.leaves();
+        remove(&app, name).await;
+        assert_eq!(node_keys().await, 1, "{name}");
+        router.returns().await;
+        tick().await;
+        assert!(
+            router
+                .keys()
+                .iter()
+                .any(|key| key.starts_with("orbit-closed-")),
+            "{name}: {:?}",
+            router.keys()
+        );
+        assert_eq!(node_keys().await, 0, "{name}");
+    }
+}
+
+/// The version the Hub writes against must be the one its list came from.
+#[laravel::test(app = crate::app::testing)]
+async fn a_list_that_appears_while_the_hub_reads_keeps_its_keys(app: Application) {
+    let (router, url) = Cliproxy::start(None).await;
+    *router.appears.lock().unwrap() = Some("someone-elses".into());
+    setup(&url).await;
+    db::extensions::set("ai-router", true).await.unwrap();
+    let hub = Hub::of(&app).await;
+    let seal = node("first", "10.44.0.41").await;
+    hub.ensure("first").await;
+    let key = hub.key("first", &seal).await;
+    assert_eq!(router.keys(), ["someone-elses", &key]);
+}
+
+/// Only the cleanup goes on while the switch is off: nothing is given to a node then.
+#[laravel::test(app = crate::app::testing)]
+async fn a_removed_nodes_key_ends_while_the_extension_is_off(app: Application) {
+    let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    setup(&url).await;
+    db::extensions::set("ai-router", true).await.unwrap();
+    let hub = Hub::of(&app).await;
+    let (gone, stays) = (
+        node("gone", "10.44.0.41").await,
+        node("stays", "10.44.0.42").await,
+    );
+    hub.ensure("gone").await;
+    hub.ensure("stays").await;
+    let gone = hub.key("gone", &gone).await;
+    let kept = hub.key("stays", &stays).await;
+
+    db::extensions::set("ai-router", false).await.unwrap();
+    router.leaves();
+    remove(&app, "gone").await;
+    // The operator took the other node's key away meanwhile.
+    *router.keys.lock().unwrap() = Some(vec![OPERATOR.into(), gone.clone()]);
+    node("new", "10.44.0.43").await;
+    router.returns().await;
+    tick().await;
+    assert_eq!(router.keys(), [OPERATOR], "the switch is off");
+    hub.ensure("new").await;
+    tick().await;
+    assert_eq!(router.keys(), [OPERATOR], "the switch is off");
+
+    db::extensions::set("ai-router", true).await.unwrap();
+    tick().await;
+    assert!(router.holds(&kept) && !router.holds(&gone));
+    assert_eq!(router.keys().len(), 3);
+}
+
+/// A live broker, a Hub on it, and node `first` that follows the Hub with its own access state.
+struct Following {
+    live: Live,
+    app: Application,
+    nats_key: KeyPair,
+    client: async_nats::Client,
+    connection: orbit_ai_forwarder::Connection,
+    access: Arc<Access>,
+}
+
+const PREFIX: &str = "alt";
+
+impl Following {
+    async fn start() -> Self {
+        let nats_key = KeyPair::new_user();
+        let live = Live::start(&[("first", &nats_key)]).await;
+        let nats = live.gateway.clone();
+        let app = crate::app::testing_builder(move |state| {
+            state.nats = nats.clone();
+            state.subject_prefix = PREFIX.into();
+        })
+        .create();
+        let (options, connection) = connection_options(
+            nats_key.seed().unwrap(),
+            orbit_proto::subject::inbox("first"),
+            Arc::default(),
+        );
+        let client = options.connect(&live.url).await.unwrap();
+        Self {
+            live,
+            app,
+            nats_key,
+            client,
+            connection,
+            access: Arc::default(),
+        }
+    }
+
+    /// Registers the node in the Hub and follows it from now on.
+    async fn enroll(&self) {
+        node("first", "10.44.0.41").await;
+        db::set_nats_key("first", &self.nats_key.public_key())
+            .await
+            .unwrap();
+        // New NATS credentials take the seal key along; the next heartbeat brings the node's own.
+        let seal = SealKey::generate();
+        db::record_seal_key("first", &seal.public()).await.unwrap();
+        let (client, connection, access) = (
+            self.client.clone(),
+            self.connection.clone(),
+            Arc::clone(&self.access),
+        );
+        tokio::spawn(async move {
+            let open = move |sealed: &str| String::from_utf8(seal.open_sealed(sealed).ok()?).ok();
+            follow(&client, PREFIX, "first", connection, &access, &open).await
+        });
+    }
+
+    fn router(&self) -> Option<(String, String)> {
+        let router = self.access.upstreams().1?;
+        Some((router.url, router.key.expose().to_owned()))
+    }
+}
+
+/// `ai-router:setup` for `url`, through the API.
+async fn post_setup(app: &Application, url: &str) -> (StatusCode, serde_json::Value) {
+    call(
+        &state(app).await,
+        Method::POST,
+        "/api/v1/ai-router",
+        Some(json!({"cliproxy_url": url, "cliproxy_management_key": MANAGEMENT})),
+    )
+    .await
+}
+
+/// The Hub stops between giving up one router and forgetting its keys, or cannot read what it gives up. Either way no
+/// node gets the next router's address with a key of the previous one.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_router_change_is_one_step_and_carries_no_key_over() {
+    let node = Following::start().await;
+    let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    let (next, next_url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    node.app
+        .scope(async || {
+            node.enroll().await;
+            setup(&url).await;
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            until("the first router", || node.router().is_some()).await;
+            let first = node.router().unwrap();
+            let unchanged = async |why: &str| {
+                let hub = Hub::of(&node.app).await;
+                let state = (hub.fixture.state)(&*hub.host, "first").await.unwrap();
+                assert_eq!(state.router.unwrap().url, url, "{why}");
+                assert_eq!(node_keys().await, 1, "{why}");
+                assert_eq!(router.keys(), [OPERATOR, &first.1], "{why}");
+                assert_eq!(next.keys(), [OPERATOR], "{why}");
+            };
+            let sql = async |statement: &'static str| {
+                db::sql(statement).unwrap().statement().await.unwrap();
+            };
+
+            sql("CREATE TRIGGER stopped BEFORE DELETE ON ai_router_node_keys
+                 BEGIN SELECT RAISE(ABORT, 'stopped'); END")
+            .await;
+            let (status, body) = post_setup(&node.app, &next_url).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            unchanged("a change that stopped half way").await;
+            sql("DROP TRIGGER stopped").await;
+
+            sql("CREATE TABLE kept AS SELECT management_key FROM ai_router_setups").await;
+            sql("UPDATE ai_router_setups SET management_key = 'unreadable'").await;
+            let (status, body) = post_setup(&node.app, &next_url).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(!body.to_string().contains(&first.1));
+            unchanged("a setup the Hub cannot read").await;
+            sql("UPDATE ai_router_setups SET management_key = (SELECT management_key FROM kept)")
+                .await;
+
+            let (status, body) = post_setup(&node.app, &next_url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            until("the next router", || {
+                node.router().is_some_and(|(at, _)| at == next_url)
+            })
+            .await;
+            assert_ne!(node.router().unwrap().1, first.1);
+            assert_eq!(router.keys(), [OPERATOR]);
+            assert!(!next.holds(&first.1));
+
+            // A setup the Hub cannot read can still be removed, with its keys.
+            sql("UPDATE ai_router_setups SET management_key = 'unreadable'").await;
+            crate::api::extensions::enable("ai-router").await.ok();
+            let (status, body) = call(
+                &state(&node.app).await,
+                Method::DELETE,
+                "/api/v1/ai-router",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(node_keys().await, 0);
+        })
+        .await;
+}
+
+/// A Mac runs Instances from its first task clone on, and its last snapshot is older than that. The router is away when
+/// the clone gets its credential.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_the_first_clone_of_a_mac_gets_its_router_after_a_failed_registration() {
+    let node = Following::start().await;
+    let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    let prefix = PREFIX;
+    node.app
+        .scope(async || {
+            node.enroll().await;
+            db::delete_role("first", "app-dev").await.unwrap();
+            db::node_settings::set_platform("first", "macos")
+                .await
+                .unwrap();
+            setup(&url).await;
+            let mut models = node.access.models();
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            tokio::time::timeout(LIMIT, models.wait_for(|on| *on == Some(true)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(node_keys().await, 0, "a Mac without a clone needs no key");
+
+            router.leaves();
+            let clone =
+                orbit_hub_test_support::instance_on("first", "task", "laravel-app", "active").await;
+            db::instances::set_vm_template(clone, "mac-base")
+                .await
+                .unwrap();
+            let mut asked = node
+                .live
+                .gateway
+                .subscribe(orbit_ai_forwarder::access_subject(prefix, "first"))
+                .await
+                .unwrap();
+            node.live.gateway.flush().await.unwrap();
+            let credentials = CredentialClient::new(node.client.clone(), prefix, "first");
+            assert!(matches!(
+                credentials.fetch(clone).await,
+                CredentialDecision::Issued { .. }
+            ));
+            // The node learns that a key is on its way, and the Hub tries to make it.
+            tokio::time::timeout(LIMIT, futures::StreamExt::next(&mut asked))
+                .await
+                .expect("the node asks for a new snapshot")
+                .unwrap();
+            tokio::time::timeout(LIMIT, async {
+                while node_keys().await == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(node.router(), None);
+
+            // The periodic check registers the key and sends it, before the node asks again.
+            router.returns().await;
+            tick().await;
+            until("the key reaches the Mac", || node.router().is_some()).await;
+            assert!(router.holds(&node.router().unwrap().1));
+        })
+        .await;
+}
+
 /// A node over the live broker: the real follower and the real forwarder, on the Hub's own answers.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_a_node_follows_its_credentials_and_reaches_the_router_without_the_hub() {
-    const PREFIX: &str = "alt";
-    let nats_key = KeyPair::new_user();
-    let live = Live::start(&[("first", &nats_key)]).await;
+    let node = Following::start().await;
+    let access = Arc::clone(&node.access);
     let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
-    let nats = live.gateway.clone();
-    let app = crate::app::testing_builder(move |state| {
-        state.nats = nats.clone();
-        state.subject_prefix = PREFIX.into();
-    })
-    .create();
-    let (options, connection) = connection_options(
-        nats_key.seed().unwrap(),
-        orbit_proto::subject::inbox("first"),
-        Arc::default(),
-    );
-    let client = options.connect(&live.url).await.unwrap();
-    let access = Arc::new(Access::default());
-
     let (next_router, next_url) = Cliproxy::start(Some(&[OPERATOR])).await;
-    let held = app
+    let held = node
+        .app
         .scope(async || {
-            node("first", "10.44.0.41").await;
-            db::set_nats_key("first", &nats_key.public_key())
-                .await
-                .unwrap();
-            // New NATS credentials take the seal key along; the next heartbeat brings the node's own.
-            let seal = SealKey::generate();
-            db::record_seal_key("first", &seal.public()).await.unwrap();
+            // The node is up before the Hub answers: it asks again until it does.
+            node.enroll().await;
             let default =
                 orbit_hub_test_support::instance_on("first", "shop", "laravel-app", "active").await;
             let task =
@@ -423,17 +732,8 @@ async fn live_nats_a_node_follows_its_credentials_and_reaches_the_router_without
             // A task Instance is restricted. It has no guard and needs none.
             db::instances::restrict_guest(task).await.unwrap();
             setup(&url).await;
-            let hub = Hub::of(&app).await;
+            let hub = Hub::of(&node.app).await;
 
-            // The node is up before the Hub answers: it asks again until it does.
-            let follower = {
-                let (client, access) = (client.clone(), Arc::clone(&access));
-                tokio::spawn(async move {
-                    let open =
-                        move |sealed: &str| String::from_utf8(seal.open_sealed(sealed).ok()?).ok();
-                    follow(&client, PREFIX, "first", connection, &access, &open).await
-                })
-            };
             let mut models = access.models();
             crate::api::extensions::enable("ai-router").await.unwrap();
             tokio::time::timeout(LIMIT, models.wait_for(|on| *on == Some(true)))
@@ -447,8 +747,8 @@ async fn live_nats_a_node_follows_its_credentials_and_reaches_the_router_without
             assert_eq!(sent.url, url);
             assert_eq!(router.keys(), [OPERATOR, sent.key.expose()]);
 
-            let node = CredentialClient::new(client.clone(), PREFIX, "first");
-            let fetch = async |id: i64| match node.fetch(id).await {
+            let credentials = CredentialClient::new(node.client.clone(), PREFIX, "first");
+            let fetch = async |id: i64| match credentials.fetch(id).await {
                 CredentialDecision::Issued { credential, .. } => credential,
                 other => panic!("Instance {id}: {other:?}"),
             };
@@ -477,7 +777,7 @@ async fn live_nats_a_node_follows_its_credentials_and_reaches_the_router_without
                 extension.teardown_instance(task).await.unwrap();
             }
             is("a destroy ends it", &second, Admission::Refused).await;
-            assert_eq!(node.fetch(task).await, CredentialDecision::Revoked);
+            assert_eq!(credentials.fetch(task).await, CredentialDecision::Revoked);
             assert_eq!(access.admit(&kept), Admission::Admitted(default));
 
             // The switch reaches the node, and turning it on again brings everything back.
@@ -490,16 +790,7 @@ async fn live_nats_a_node_follows_its_credentials_and_reaches_the_router_without
             assert_eq!(access.upstreams().1.unwrap(), sent);
 
             // Another router: the node's key ends at the first one, and the node moves to its new key by itself.
-            let s = state(&app).await;
-            let (status, body) = call(
-                &s,
-                Method::POST,
-                "/api/v1/ai-router",
-                Some(json!({
-                    "cliproxy_url": next_url, "cliproxy_management_key": MANAGEMENT,
-                })),
-            )
-            .await;
+            let (status, body) = post_setup(&node.app, &next_url).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             until("the node uses the next router", || {
                 access
@@ -512,13 +803,12 @@ async fn live_nats_a_node_follows_its_credentials_and_reaches_the_router_without
             let moved = access.upstreams().1.unwrap();
             assert_ne!(moved.key, sent.key);
             assert_eq!(next_router.keys(), [OPERATOR, moved.key.expose()]);
-            drop(follower);
             (default, kept)
         })
         .await;
 
     // The Hub and its broker are gone. The node keeps serving the Instance it has.
-    drop((app, live));
+    drop(node);
     let (instance, key) = held;
     let state = Arc::clone(&access);
     let forwarder = Forwarder::new(Arc::clone(&access), move || {

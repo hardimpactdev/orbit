@@ -326,6 +326,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
                 .with_code("action.unknown"))
         }
     };
+    readmit(ctx, req, &result);
     // A failed order may still have started or removed a container.
     if matches!(
         req.kind.as_str(),
@@ -346,11 +347,71 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     finalize(req.id, &req.kind, result)
 }
 
+/// A destroy here ends the Instance's model access ([`instance::destroy`]), also when it fails. Only an order that made
+/// the Instance here again gives it back, such as the import of one that moved away before.
+fn readmit(ctx: &Context, req: &ActionRequest, result: &Result<serde_json::Value, ActionError>) {
+    if result.is_ok()
+        && matches!(
+            req.kind.as_str(),
+            action::INSTANCE_CREATE | action::INSTANCE_TRANSFER_IMPORT
+        )
+        && let Some(id) = req.params["instance_id"].as_i64()
+    {
+        ctx.model_access.readmit(id);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use uuid::Uuid;
+
+    /// The failed destroy left a container that Hub still knows, so everything short of making the Instance here again
+    /// keeps it out.
+    #[test]
+    fn only_a_successful_create_or_import_ends_a_local_eviction() {
+        use orbit_ai_forwarder::{Admission, InstanceCredential, Snapshot, Version};
+        let ctx = ctx();
+        let key = InstanceCredential::new(format!("instance-7.{}", "A".repeat(43)));
+        let state = Snapshot {
+            version: Version {
+                hub: Uuid::nil(),
+                revision: 1,
+            },
+            origin: None,
+            models: true,
+            router: None,
+            router_pending: false,
+            credentials: [(7, key.digest())].into(),
+            unissued: Default::default(),
+            instances: [7].into(),
+        };
+        ctx.model_access.replace(state, &|_| None);
+        let settled = |kind: &str, result: Result<serde_json::Value, ActionError>| {
+            ctx.model_access.evict(7);
+            let params = json!({"instance_id": 7});
+            let req = ActionRequest {
+                id: Uuid::nil(),
+                kind: kind.into(),
+                params,
+            };
+            readmit(&ctx, &req, &result);
+            ctx.model_access.admit(&key)
+        };
+        for kind in [
+            action::INSTANCE_DESTROY,
+            action::INSTANCE_WAKE,
+            action::INSTANCE_TRANSFER_RESTORE,
+            action::NODE_CONVERGE,
+        ] {
+            assert_eq!(settled(kind, Ok(json!({}))), Admission::Refused, "{kind}");
+        }
+        for kind in [action::INSTANCE_CREATE, action::INSTANCE_TRANSFER_IMPORT] {
+            assert_eq!(settled(kind, Err("no".into())), Admission::Refused);
+            assert_eq!(settled(kind, Ok(json!({}))), Admission::Admitted(7));
+        }
+    }
 
     pub(crate) fn ctx() -> Context {
         let state = std::env::temp_dir()

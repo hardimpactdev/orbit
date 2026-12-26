@@ -36,6 +36,21 @@ pub(crate) struct Upstreams {
     pub(crate) router: Option<Router>,
 }
 
+/// Lets no other user enter the agent's state folder `dir`, above the folder that holds the checks socket: whoever can
+/// connect there can ask for the node's router key. The door itself enters before it drops its privileges.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn seal_state_folder(dir: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let meta = dir.symlink_metadata()?;
+    // SAFETY: `geteuid` returns this process's effective user id and cannot fail.
+    let own = meta.uid() == unsafe { libc::geteuid() };
+    anyhow::ensure!(meta.is_dir() && own, "unsafe agent state folder");
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct Agent(pub(crate) PathBuf);
 
@@ -130,5 +145,31 @@ where
                 let _ = tokio::time::timeout(Duration::from_secs(10), checks.answer(socket)).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use super::seal_state_folder;
+
+    #[test]
+    fn no_other_user_can_enter_the_state_folder_above_the_checks_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("agent");
+        std::fs::create_dir(&state).unwrap();
+        let mode = || state.metadata().unwrap().permissions().mode() & 0o7777;
+        for open in [0o755, 0o750, 0o711, 0o700] {
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(open)).unwrap();
+            seal_state_folder(&state).unwrap();
+            assert_eq!(mode(), 0o700, "{open:o}");
+        }
+        // Neither a link nor another user's folder is the agent's own.
+        let link = dir.path().join("link");
+        symlink(&state, &link).unwrap();
+        assert!(seal_state_folder(&link).is_err());
+        assert!(seal_state_folder(std::path::Path::new("/proc/1")).is_err());
+        assert!(seal_state_folder(&dir.path().join("missing")).is_err());
     }
 }

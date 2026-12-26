@@ -38,9 +38,13 @@ fn advance(revision: &mut u64) -> Version {
 
 /// Tells `node` about a change that is already recorded. A node that misses it reconnects, which brings a snapshot.
 pub(crate) async fn push(host: &dyn Host, node: &str, change: Change) {
-    let mut revision = SEQUENCE.1.lock().await;
+    send(host, node, &mut *SEQUENCE.1.lock().await, change).await;
+}
+
+/// Sends the next update of the sequence, which the caller holds.
+async fn send(host: &dyn Host, node: &str, revision: &mut u64, change: Change) {
     let update = Update {
-        version: advance(&mut revision),
+        version: advance(revision),
         change,
     };
     let sent = async {
@@ -117,9 +121,11 @@ async fn answer_state(host: &dyn Host, request: NodeRequest) -> HostResult<()> {
         reply.json(&state).await.map_err(|_| unavailable())?;
         state.router_pending
     };
-    // The router can take seconds to answer, or be away. The node has everything else by now.
+    // The router can take seconds to answer, or be away. The node has everything else by now, and asks again.
     if pending {
-        send_router(host, &node).await?;
+        let accepted = router_keys::ensure(host, &node).await?;
+        deliver(host, accepted).await?;
+        push_router(host, &node).await?;
     }
     Ok(())
 }
@@ -135,11 +141,12 @@ async fn state(host: &dyn Host, node: &str, version: Version) -> HostResult<Snap
         router_pending: false,
         credentials: BTreeMap::new(),
         unissued: BTreeSet::new(),
+        instances: BTreeSet::new(),
     };
     let Some(facts) = facts.filter(runs_instances) else {
         return Ok(state);
     };
-    (state.credentials, state.unissued) = InstanceCredentials::on_node(&facts).await?;
+    InstanceCredentials::on_node(&facts, &mut state).await?;
     if state.models {
         state.router = match router_keys::registered(host, node).await? {
             Some(router) => seal(node, router).await?,
@@ -157,13 +164,33 @@ pub(crate) async fn current_state(host: &dyn Host, node: &str) -> HostResult<Sna
     state(host, node, advance(&mut revision)).await
 }
 
-/// Creates the node's router key when it has none, and sends it with the router's URL.
-async fn send_router(host: &dyn Host, node: &str) -> HostResult<()> {
-    let router = router_keys::ensure(host, node).await?;
-    if let Some(router) = seal(node, router).await? {
-        push(host, node, Change::Router { router }).await;
+/// Sends `node` its router and key as recorded now. It reads them inside the sequence, so a router the Hub gives up
+/// meanwhile never arrives after its successor. False when there is nothing to send yet.
+async fn push_router(host: &dyn Host, node: &str) -> HostResult<bool> {
+    let mut revision = SEQUENCE.1.lock().await;
+    let router = match router_keys::registered(host, node).await? {
+        Some(router) => seal(node, router).await?,
+        None => None,
+    };
+    let Some(router) = router else {
+        return Ok(false);
+    };
+    send(host, node, &mut revision, Change::Router { router }).await;
+    Ok(true)
+}
+
+/// Sends each node the key the router accepts from now on. The node may have stopped asking for it.
+async fn deliver(host: &dyn Host, accepted: Vec<String>) -> HostResult<()> {
+    for node in accepted {
+        push_router(host, &node).await?;
     }
     Ok(())
+}
+
+/// Brings the router's node keys up to date ([`router_keys::reconcile`]) and sends each new one to its node.
+pub(crate) async fn reconcile_routers(host: &dyn Host) -> HostResult<()> {
+    let accepted = router_keys::reconcile(host).await?;
+    deliver(host, accepted).await
 }
 
 /// Seals the key to the node, as every secret the Hub sends to a node. None before the node reported its seal key.
@@ -191,9 +218,10 @@ async fn answer_credential(host: &dyn Host, request: NodeRequest) -> HostResult<
         .json(&decision)
         .await
         .map_err(|_| unavailable())?;
-    // The first clone of a Mac makes it a node that runs Instances, after its last snapshot.
-    if provisioned && serves_models(host).await? {
-        send_router(host, &request.node).await?;
+    // The first clone of a Mac makes it a node that runs Instances, after its last snapshot. Without a key to send, a new
+    // snapshot tells the node that one is on its way, and the node asks until it has it.
+    if provisioned && serves_models(host).await? && !push_router(host, &request.node).await? {
+        push(host, &request.node, Change::Resync).await;
     }
     Ok(())
 }

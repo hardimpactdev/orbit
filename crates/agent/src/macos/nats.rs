@@ -1471,8 +1471,8 @@ fn conn_host_session_issue(ctx: &MacContext, params: &Value) -> Result<Value, St
 }
 
 /// Runs a VMPal lifecycle order as the `primary_user` and turns its outcome into the order's result. The clone's AI
-/// forwarder registration follows the outcome: a create admits it before the model files land, and a failed create or
-/// any destroy revokes it.
+/// forwarder registration follows the order: a create admits it before the model files land, a failed create revokes it,
+/// and a destroy revokes it before VMPal does anything.
 fn vmpal_result(
     run_id: Uuid,
     ctx: &MacContext,
@@ -1481,13 +1481,10 @@ fn vmpal_result(
     run: impl FnOnce(Option<u32>, &Path, &Value) -> Result<Value, ActionError>,
 ) -> ActionResult {
     let state_dir = Path::new(&ctx.state_dir);
-    let uid = vmpal_run_as(ctx.primary_user.as_deref());
-    let outcome = uid.and_then(|uid| run(uid, state_dir, params));
-    crate::orders::finalize(
-        run_id,
-        kind,
-        ai_forwarder::settle_order(kind, params, outcome),
-    )
+    let outcome = ai_forwarder::run_order(kind, params, || {
+        vmpal_run_as(ctx.primary_user.as_deref()).and_then(|uid| run(uid, state_dir, params))
+    });
+    crate::orders::finalize(run_id, kind, outcome)
 }
 
 /// Reads a missing address only when the forwarder sees a shared-network request.

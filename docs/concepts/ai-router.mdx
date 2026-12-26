@@ -93,7 +93,7 @@ Each `app-dev` node, and each Mac that runs task VMs, serves model requests on t
 
 The Hub creates one CLIProxyAPI client key for each node that runs Instances, through CLIProxyAPI's management API. It stores the key encrypted and sends it to that node only, sealed to the node's own key. The node keeps it in memory. The key never enters a container, a log, an error message or an API response.
 
-Removing a node, or deleting its key in CLIProxyAPI, stops that node and no other. If CLIProxyAPI does not answer while you remove a node, the removal still succeeds, and the Hub deletes the key when the router is back. Every five minutes the Hub also puts back a node key that is missing from the router. Node keys start with `orbit-node-`.
+Removing a node, or deleting its key in CLIProxyAPI, stops that node and no other. If CLIProxyAPI does not answer while you remove a node, the removal still succeeds, and the Hub deletes the key when the router is back, even if you disabled `ai-router` meanwhile. While `ai-router` is enabled, the Hub also checks every five minutes for a node key that is missing from the router and puts it back. Node keys start with `orbit-node-`.
 
 CLIProxyAPI accepts every client while its list of client keys is empty. The Hub therefore never leaves the list empty: when the last key goes, it adds one that nobody holds, starting with `orbit-closed-`.
 
@@ -105,7 +105,7 @@ Each node keeps the active credentials of its own Instances in memory and checks
 
 - Running Instances keep their models while the Hub or the message broker is away.
 - A new Instance gets its first credential when the Hub is back.
-- A destroyed Instance is refused as soon as its node starts the destroy, even if the Hub is away.
+- A destroyed Instance is refused as soon as its node starts the destroy, even if the Hub is away. If the destroy fails, the Instance stays refused until the node's agent restarts.
 - An agent that restarts while the Hub is away answers `503` until the Hub is back.
 
 ### Forwarder refusals

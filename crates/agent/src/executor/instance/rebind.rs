@@ -1030,19 +1030,11 @@ impl CredentialSource for Hub<'_> {
             &self.0.subject_prefix,
             &self.0.node,
         );
-        let decision = nats.runtime.block_on(async {
+        nats.runtime.block_on(async {
             tokio::time::timeout(CREDENTIAL_LIMIT, hub.fetch(instance_id))
                 .await
                 .unwrap_or(orbit_ai_forwarder::CredentialDecision::Unavailable)
-        });
-        // An Instance that comes back to this node, such as after a move, was destroyed here before.
-        if matches!(
-            decision,
-            orbit_ai_forwarder::CredentialDecision::Issued { .. }
-        ) {
-            self.0.model_access.readmit(instance_id);
-        }
-        decision
+        })
     }
 }
 
@@ -2450,6 +2442,60 @@ mod tests {
         assert_eq!(provision(&hub, "instance-07"), Provision::Withdrawn);
         hub.unavailable.set(true);
         assert_eq!(provision(&hub, "instance-1"), Provision::Unknown);
+    }
+
+    /// A reconciliation fetches the credential of every container it finds, also of one whose destroy failed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_fetched_credential_never_ends_a_local_eviction() {
+        use futures::StreamExt as _;
+        use orbit_ai_forwarder::{
+            Admission, CredentialDecision, InstanceCredential, Snapshot, Version,
+        };
+        let nats = crate::test_nats::Nats::start().await;
+        let client = async_nats::connect(&nats.url).await.unwrap();
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.nats = Some(crate::executor::Nats {
+            client: client.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let key = InstanceCredential::new(format!("instance-7.{}", "A".repeat(43)));
+        let subject = orbit_ai_forwarder::credential_subject(&ctx.subject_prefix, &ctx.node);
+        let mut requests = client.subscribe(subject).await.unwrap();
+        client.flush().await.unwrap();
+        let issued = serde_json::to_vec(&CredentialDecision::Issued {
+            instance_id: 7,
+            credential: key.clone(),
+        })
+        .unwrap();
+        tokio::spawn(async move {
+            let request = requests.next().await.unwrap();
+            client
+                .publish(request.reply.unwrap(), issued.into())
+                .await
+                .unwrap();
+        });
+        let state = Snapshot {
+            version: Version {
+                hub: uuid::Uuid::nil(),
+                revision: 1,
+            },
+            origin: None,
+            models: true,
+            router: None,
+            router_pending: false,
+            credentials: [(7, key.digest())].into(),
+            unissued: Default::default(),
+            instances: [7].into(),
+        };
+        ctx.model_access.replace(state, &|_| None);
+        ctx.model_access.evict(7);
+        let access = std::sync::Arc::clone(&ctx.model_access);
+        let fetched = tokio::task::spawn_blocking(move || Hub(&ctx).fetch(7))
+            .await
+            .unwrap();
+        assert!(matches!(fetched, CredentialDecision::Issued { .. }));
+        assert_eq!(access.admit(&key), Admission::Refused);
     }
 
     /// A Hub answer that does not name the asking Instance never lands in its container.

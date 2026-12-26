@@ -63,6 +63,7 @@ impl Extension for UpCloud {
         static WORK: [ScheduledWork; 1] = [ScheduledWork {
             period: Duration::from_secs(180),
             tick: || Box::pin(sync::check(None)),
+            while_disabled: false,
         }];
         &WORK
     }

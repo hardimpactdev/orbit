@@ -83,10 +83,12 @@ pub(super) async fn setup(
 ) -> HostResult<Json<Data<Status>>> {
     let input = SetupInput::parse(&body)?;
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
-    let db = host.database()?;
-    // A record this Hub can no longer decrypt must not stop its replacement.
-    let previous = load_config(&*host).await.unwrap_or_default();
-    let router = router_origin(&input.url).to_owned();
+    // A record this Hub cannot read refuses the setup: its node keys must not reach another router. `ai-router:destroy`
+    // still removes it.
+    let previous = load_config(&*host).await?;
+    let moves = previous
+        .as_ref()
+        .is_none_or(|previous| router_origin(&previous.url) != router_origin(&input.url));
     let management_key = encrypt(input.management_key).await?;
     let client_key = match input.client_key {
         Some(key) => Some(encrypt(key).await?),
@@ -103,7 +105,7 @@ pub(super) async fn setup(
         .map_err(|_| snapshot_unavailable())?;
 
     let save = async {
-        db.query(
+        host.database()?.query(
             "INSERT INTO ai_router_setups (id, router_url, management_key, client_key, created_at, updated_at)
              VALUES (1, ?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT (id) DO UPDATE SET router_url = excluded.router_url, management_key = excluded.management_key,
@@ -118,9 +120,10 @@ pub(super) async fn setup(
         Ok(())
     };
     // The nodes' keys belong to one router. The next one gives each node its own again.
-    match previous.filter(|previous| router_origin(&previous.url) != router) {
-        Some(previous) => router_keys::leave(&*host, &previous, save).await?,
-        None => save.await?,
+    if moves {
+        router_keys::leave(&*host, previous.as_ref(), save).await?;
+    } else {
+        save.await?;
     }
     responder.start(&host).await?;
     announce(&*host).await?;
@@ -139,14 +142,25 @@ pub(super) async fn destroy(
             format!("The {dependent} extension needs ai-router. Disable it first."),
         ));
     }
-    // A record this Hub can no longer decrypt must not stop its replacement.
-    let previous = load_config(&*host).await.unwrap_or_default();
+    // A record this Hub cannot read goes too, with every node key it holds.
+    let previous = load_config(&*host).await.unwrap_or_else(|_| {
+        tracing::warn!(
+            "the AI Router setup is unreadable; remove the orbit-node keys at the router"
+        );
+        None
+    });
     let result = collector
         .while_stopped(async {
-            match &previous {
-                Some(previous) => router_keys::leave(&*host, previous, remove(&*host)).await,
-                None => remove(&*host).await,
-            }
+            delete_snapshot(&*host).await?;
+            let forget = async {
+                host.database()?
+                    .query("DELETE FROM ai_router_setups WHERE id = 1")
+                    .statement()
+                    .await
+                    .map_err(database_error)?;
+                Ok(())
+            };
+            router_keys::leave(&*host, previous.as_ref(), forget).await
         })
         .await;
     if result.is_err() {
@@ -158,19 +172,13 @@ pub(super) async fn destroy(
     Ok(Data::json(Status::unconfigured(&*host)))
 }
 
-async fn remove(host: &dyn Host) -> HostResult<()> {
+async fn delete_snapshot(host: &dyn Host) -> HostResult<()> {
     // Clean up even without a row, in case a prior setup stopped after JetStream created the bucket.
     match jetstream::new(host.nats()?).delete_key_value(BUCKET).await {
-        Ok(result) if result.success => (),
-        Err(error) if bucket_missing(&error) => (),
-        _ => return Err(snapshot_unavailable()),
+        Ok(result) if result.success => Ok(()),
+        Err(error) if bucket_missing(&error) => Ok(()),
+        _ => Err(snapshot_unavailable()),
     }
-    host.database()?
-        .query("DELETE FROM ai_router_setups WHERE id = 1")
-        .statement()
-        .await
-        .map_err(database_error)?;
-    Ok(())
 }
 
 pub(crate) async fn encrypt(plain: String) -> HostResult<Encrypted<String>> {

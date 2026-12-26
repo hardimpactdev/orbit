@@ -8,10 +8,8 @@
 //! source's.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use std::collections::{BTreeMap, BTreeSet};
-
 use laravel::crypt::Encrypted;
-use orbit_ai_forwarder::{Change, CredentialDecision, InstanceCredential};
+use orbit_ai_forwarder::{Change, CredentialDecision, InstanceCredential, Snapshot};
 use orbit_extension::{Host, HostResult, InstanceFacts, NodeFacts, Refusal};
 
 use crate::node_access::{announce, linux_app_dev, push, serves_models};
@@ -53,37 +51,40 @@ impl InstanceCredentials {
         })
     }
 
-    /// The digests of the active credentials of the development Instances on `node`, and for a Mac the Instances that
-    /// never got a credential.
+    /// Fills `state` with the development Instances the Hub records on `node`: all of them, the digests of their active
+    /// credentials and, for a Mac, the ones that never got a credential.
     ///
     /// # Errors
     ///
     /// Refuses when the records cannot be read.
-    pub(crate) async fn on_node(
-        node: &NodeFacts,
-    ) -> HostResult<(BTreeMap<i64, String>, BTreeSet<i64>)> {
+    pub(crate) async fn on_node(node: &NodeFacts, state: &mut Snapshot) -> HostResult<()> {
         let rows = orbit_hub_core::db::sql(
-            "SELECT i.id, c.credential_sha256, c.issued_at IS NULL AND c.revoked_at IS NULL
+            "SELECT i.id, c.credential_sha256, c.issued_at IS NULL AND c.revoked_at IS NULL,
+                    i.status = 'destroying'
              FROM instances i LEFT JOIN ai_router_instance_credentials c ON c.instance_id = i.id
-             WHERE i.node = ?1 AND i.kind <> 'production' AND i.status <> 'destroying'",
+             WHERE i.node = ?1 AND i.kind <> 'production'",
         )
         .map_err(|_| unavailable())?
         .bind(&node.name)
         .select()
         .await
         .map_err(|_| unavailable())?;
-        let (mut active, mut unissued) = (BTreeMap::new(), BTreeSet::new());
         for row in rows {
             let id: i64 = row.try_get(0).map_err(|_| unavailable())?;
             let digest: Option<String> = row.try_get(1).map_err(|_| unavailable())?;
             let never_issued: bool = row.try_get(2).map_err(|_| unavailable())?;
+            let destroying: bool = row.try_get(3).map_err(|_| unavailable())?;
+            state.instances.insert(id);
+            if destroying {
+                continue;
+            }
             if let Some(digest) = digest {
-                active.insert(id, digest);
+                state.credentials.insert(id, digest);
             } else if node.platform == "macos" && never_issued {
-                unissued.insert(id);
+                state.unissued.insert(id);
             }
         }
-        Ok((active, unissued))
+        Ok(())
     }
 
     /// Revokes the Instance's credential durably, even one never issued. Only [`Self::reissue`] restores access.

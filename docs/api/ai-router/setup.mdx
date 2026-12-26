@@ -20,7 +20,7 @@ curl -s -X POST "$GATEWAY/api/v1/ai-router" \
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
-- **Node keys**: The Hub creates a CLIProxyAPI client key for each node that runs Instances. Changing `cliproxy_url` deletes the nodes' keys at the previous router and creates new ones at the next. If the previous router does not answer, remove its `orbit-node-` keys there yourself. See [One router key per node](/concepts/ai-router#one-router-key-per-node).
+- **Node keys**: The Hub creates a CLIProxyAPI client key for each node that runs Instances. Changing `cliproxy_url` deletes the nodes' keys at the previous router and creates new ones at the next. If the previous router does not answer, remove its `orbit-node-` keys there yourself. If the Hub cannot decrypt the stored setup, it refuses a new one with `500 internal` and changes nothing. Call [`ai-router:destroy`](/api/ai-router/destroy) first, then set it up again. See [One router key per node](/concepts/ai-router#one-router-key-per-node).
 - **Encrypted storage**: Stores `cliproxy_management_key`, and `cliproxy_client_key` if you send one, encrypted in `ai_router_setups`. Credentials are covered by `APP_KEY` rotation even while the extension is disabled, and are never returned in responses or Activity records.
 - **Snapshot bucket and collector**: Ensures the NATS KV bucket `orbit_ai_router_snapshot` exists and notifies the in-process collector to collect immediately.
 - **Model families**: On a new setup no family has a released version. A family name such as `opus` is unavailable until you [release a version](/api/ai-router/model-release). Exact model IDs work at once. Running setup again keeps the released versions and pins.
@@ -33,4 +33,5 @@ curl -s -X POST "$GATEWAY/api/v1/ai-router" \
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `409` | `extension.disabled` | The `ai-router` extension switch is off. |
 | `422` | `validation.failed` | Missing or invalid `cliproxy_url` or key fields. |
+| `500` | `internal` | The Hub cannot read or store the setup. |
 | `503` | `service_unavailable` | NATS is unreachable. |

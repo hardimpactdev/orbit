@@ -37,9 +37,10 @@ pub(crate) fn start() -> laravel::Result<()> {
 }
 
 pub(crate) async fn tick(slug: &str, work: &ScheduledWork) -> HostResult<()> {
-    if crate::db::extensions::is_enabled(slug)
-        .await
-        .map_err(crate::api::ApiError::from)?
+    if work.while_disabled
+        || crate::db::extensions::is_enabled(slug)
+            .await
+            .map_err(crate::api::ApiError::from)?
     {
         (work.tick)().await?;
     }

@@ -396,13 +396,9 @@ pub(crate) fn admit(
     instance_id: u64,
     address: Option<&str>,
 ) -> Result<Zeroizing<String>, String> {
-    let env = admit_in(&CLONES, instance_id, address, |id| {
+    admit_in(&CLONES, instance_id, address, |id| {
         tokio::runtime::Handle::current().block_on(client.fetch(id))
-    })?;
-    if let Ok(id) = i64::try_from(instance_id) {
-        ACCESS.readmit(id);
-    }
-    Ok(env)
+    })
 }
 
 /// Applies a clone lifecycle outcome to the forwarder registry.
@@ -411,7 +407,7 @@ pub(crate) fn admit(
 /// `ai_router: {base_url}`, so the credential never reaches the Operation's output. A failed create revokes the
 /// admission, because the lifecycle already removed the clone. A destroy revokes it whatever the outcome, so a clone
 /// that could not be deleted still stops reaching the Gateway.
-pub(crate) fn settle(
+fn settle(
     clones: &Clones,
     kind: &str,
     params: &Value,
@@ -449,18 +445,39 @@ pub(crate) fn settle(
     }
 }
 
-/// [`settle`] on the node's registry.
-pub(crate) fn settle_order(
+/// Runs a clone lifecycle order and settles its outcome on the node's registry ([`settle`]).
+pub(crate) fn run_order(
     kind: &str,
     params: &Value,
-    outcome: Result<Value, ActionError>,
+    run: impl FnOnce() -> Result<Value, ActionError>,
 ) -> Result<Value, ActionError> {
+    run_order_in(&ACCESS, &CLONES, kind, params, run)
+}
+
+/// A destroy ends the clone's credential and its bridge address before anything that can wait for the VM or fail. Only
+/// a create that succeeded gives a clone access again.
+fn run_order_in(
+    access: &Access,
+    clones: &Clones,
+    kind: &str,
+    params: &Value,
+    run: impl FnOnce() -> Result<Value, ActionError>,
+) -> Result<Value, ActionError> {
+    let clone = instance_id(params).and_then(|id| Some((id, i64::try_from(id).ok()?)));
     if kind == action::INSTANCE_DESTROY
-        && let Some(id) = instance_id(params).and_then(|id| i64::try_from(id).ok())
+        && let Some((clone, id)) = clone
     {
-        ACCESS.evict(id);
+        access.evict(id);
+        clones.revoke(clone);
     }
-    settle(&CLONES, kind, params, outcome)
+    let outcome = settle(clones, kind, params, run());
+    if kind == action::INSTANCE_CREATE
+        && outcome.is_ok()
+        && let Some((_, id)) = clone
+    {
+        access.readmit(id);
+    }
+    outcome
 }
 
 pub(crate) fn restore(dir: &Path, host: &dyn vmpal::Host, nkey: &Path) -> anyhow::Result<()> {
@@ -868,6 +885,49 @@ mod tests {
         request(&clones, KEY, admitted, 403, "model_peer_unknown").await;
         clones.register(8, Some(IP));
         request(&clones, KEY, admitted, 403, "model_key_mismatch").await;
+    }
+
+    /// VMPal can wait for the VM's lock or a slow deletion while the Hub is away. The clone is out before that starts, and
+    /// stays out when the deletion fails.
+    #[tokio::test]
+    async fn mac_credential_ends_before_the_destroy_runs_and_stays_ended_when_it_fails() {
+        use orbit_ai_forwarder::{Snapshot, Version};
+        let (access, clones) = (Access::default(), Clones::new());
+        let key = InstanceCredential::new(KEY.into());
+        let state = |revision| Snapshot {
+            version: Version {
+                hub: uuid::Uuid::nil(),
+                revision,
+            },
+            origin: None,
+            models: true,
+            router: None,
+            router_pending: false,
+            credentials: [(7, key.digest())].into(),
+            unissued: Default::default(),
+            instances: [7].into(),
+        };
+        access.replace(state(1), &|_| None);
+        clones.register(7, Some(IP));
+        assert_eq!(access.admit(&key), Admission::Admitted(7));
+        let params = json!({"instance_id": 7});
+        let run = |kind, outcome: fn() -> Result<Value, ActionError>| {
+            run_order_in(&access, &clones, kind, &params, outcome)
+        };
+        run_order_in(&access, &clones, action::INSTANCE_DESTROY, &params, || {
+            assert_eq!(access.admit(&key), Admission::Refused);
+            assert!(!clones.admits("instance-7"));
+            failed()
+        })
+        .unwrap_err();
+        // The Hub still records the clone. Neither its snapshot nor a wake lets it in again.
+        access.replace(state(2), &|_| None);
+        run(action::INSTANCE_WAKE, || Ok(json!({"address": IP}))).unwrap();
+        assert_eq!(access.admit(&key), Admission::Refused);
+        run(action::INSTANCE_CREATE, failed).unwrap_err();
+        assert_eq!(access.admit(&key), Admission::Refused);
+        run(action::INSTANCE_CREATE, created).unwrap();
+        assert_eq!(access.admit(&key), Admission::Admitted(7));
     }
 
     #[tokio::test]

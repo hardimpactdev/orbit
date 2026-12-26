@@ -82,6 +82,8 @@ pub struct Snapshot {
     /// Instances of a macOS node that never got a credential: clones from before the Hub issued them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unissued: BTreeSet<i64>,
+    /// Every development Instance the Hub records on this node, whatever its state.
+    pub instances: BTreeSet<i64>,
 }
 
 /// One change to a node's access state.
@@ -110,11 +112,13 @@ pub enum Change {
         /// The new credential's [`InstanceCredential::digest`].
         digest: String,
     },
-    /// An Instance's credential ended.
+    /// An Instance's credential ended: its container is gone.
     Revoked {
         /// The Instance.
         instance_id: i64,
     },
+    /// The node should ask for a new [`Snapshot`].
+    Resync,
 }
 
 /// Whether a presented credential admits its request.
@@ -138,7 +142,8 @@ struct State {
     router: Option<Router>,
     credentials: BTreeMap<i64, String>,
     unissued: BTreeSet<i64>,
-    /// Instances destroyed on this node. A late message about one never admits it again.
+    /// Instances whose destroy started on this node, until the Hub confirms that they are gone. Nothing else the Hub
+    /// sends admits one again: a destroy that fails leaves a container the Hub still knows.
     evicted: BTreeSet<i64>,
 }
 
@@ -195,6 +200,8 @@ impl Access {
             state.router = router;
             state.credentials = snapshot.credentials;
             state.unissued = snapshot.unissued;
+            // The Hub no longer records these here, so nothing it sends can admit them again.
+            state.evicted.retain(|id| snapshot.instances.contains(id));
         }
         self.models.send_replace(Some(snapshot.models));
         complete
@@ -228,7 +235,9 @@ impl Access {
             Change::Revoked { instance_id } => {
                 state.unissued.remove(&instance_id);
                 state.credentials.remove(&instance_id);
+                state.evicted.remove(&instance_id);
             }
+            Change::Resync => return false,
         }
         true
     }
@@ -238,7 +247,8 @@ impl Access {
         self.state().evicted.insert(instance_id);
     }
 
-    /// Ends an [`evict`](Self::evict): the node provisions this Instance again.
+    /// Ends an [`evict`](Self::evict). Only a create or an import of this Instance that succeeded here may call it, never
+    /// a reconciliation: that also reaches the container a failed destroy left.
     pub fn readmit(&self, instance_id: i64) {
         self.state().evicted.remove(&instance_id);
     }
@@ -308,6 +318,10 @@ pub(crate) mod tests {
                 .map(|key| (key.instance_id().unwrap(), key.digest()))
                 .collect(),
             unissued: BTreeSet::new(),
+            instances: credentials
+                .iter()
+                .filter_map(|key| key.instance_id())
+                .collect(),
         }
     }
 
@@ -379,6 +393,37 @@ pub(crate) mod tests {
         // An Instance that moved back to this node is provisioned here again.
         access.readmit(7);
         assert_eq!(access.admit(&gone), Admission::Admitted(7));
+    }
+
+    /// The Hub leaves a credential out while it destroys the Instance and lists it again when that failed. Only its word
+    /// that the Instance is gone ends the eviction, so the list never grows without end.
+    #[test]
+    fn an_eviction_lasts_until_the_hub_no_longer_records_the_instance() {
+        let access = Access::default();
+        let (failed, moved, revoked) = (key(7, 'A'), key(8, 'A'), key(9, 'A'));
+        access.replace(snapshot(1, &[&failed, &moved, &revoked]), &open);
+        for id in [7, 8, 9] {
+            access.evict(id);
+        }
+        // 7 is being destroyed, 8 is gone from this node.
+        let mut destroying = snapshot(2, &[&revoked]);
+        destroying.instances.insert(7);
+        access.replace(destroying, &open);
+        assert_eq!(access.state().evicted, [7, 9].into());
+        // The destroy of 7 failed: the Hub serves its credential again, and this node still refuses it.
+        access.replace(snapshot(3, &[&failed, &revoked]), &open);
+        let again = Change::Issued {
+            instance_id: 7,
+            digest: failed.digest(),
+        };
+        assert!(access.apply(update(4, again), &open));
+        assert_eq!(access.admit(&failed), Admission::Refused);
+        assert!(access.apply(update(5, Change::Revoked { instance_id: 9 }), &open));
+        assert_eq!(access.state().evicted, [7].into());
+        assert!(!access.apply(update(6, Change::Resync), &open));
+        access.replace(snapshot(7, &[]), &open);
+        assert!(access.state().evicted.is_empty());
+        assert_eq!(access.admit(&failed), Admission::Refused);
     }
 
     #[test]

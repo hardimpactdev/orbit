@@ -60,7 +60,7 @@ async fn host() -> HostResult<Inject<dyn Host>> {
 async fn reconcile_keys(host: Inject<dyn Host>) -> HostResult<()> {
     if node_access::configured(&*host).await? {
         laravel::task::spawn(async move {
-            if let Err(error) = router_keys::reconcile(&*host).await {
+            if let Err(error) = node_access::reconcile_routers(&*host).await {
                 tracing::warn!(code = error.code, "AI Router node keys not up to date");
             }
         });
@@ -150,7 +150,9 @@ impl Extension for AiRouter {
         const {
             &[ScheduledWork {
                 period: Duration::from_mins(5),
-                tick: || Box::pin(async { router_keys::reconcile(&*host().await?).await }),
+                tick: || Box::pin(async { node_access::reconcile_routers(&*host().await?).await }),
+                // A node can leave while the switch is off and the router is away. Its key still has to end.
+                while_disabled: true,
             }]
         }
     }

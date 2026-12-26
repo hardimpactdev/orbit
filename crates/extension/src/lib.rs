@@ -214,13 +214,15 @@ pub struct OfflineCommand {
     pub run: fn(Connection, Vec<OsString>) -> BoxFuture<'static, laravel::Result<String>>,
 }
 
-/// A Gateway-local job scheduled by an extension while its switch is on.
+/// A Gateway-local job scheduled by an extension.
 #[derive(Debug)]
 pub struct ScheduledWork {
     /// Time between ticks. The first run is one period after Gateway startup.
     pub period: Duration,
     /// Runs one tick, in the Gateway application context.
     pub tick: fn() -> BoxFuture<'static, HostResult<()>>,
+    /// Whether it also runs while the switch is off, such as cleanup outside Orbit that must still finish.
+    pub while_disabled: bool,
 }
 
 /// An optional Gateway feature behind one switch.

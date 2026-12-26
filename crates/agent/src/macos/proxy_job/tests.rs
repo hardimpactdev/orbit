@@ -41,6 +41,7 @@ fn checks(
         router_pending: false,
         credentials: [(7, InstanceCredential::new(KEY.into()).digest())].into(),
         unissued: Default::default(),
+        instances: [7].into(),
     };
     assert!(access.replace(state, &|sealed| Some(sealed.to_owned())));
     let checks = Checks {
@@ -459,6 +460,23 @@ async fn proxy_job_not_ready_restores_in_process_listener() {
         response(TcpStream::connect(addr).await.unwrap()).await,
         "old"
     );
+}
+
+/// `checks.sock` answers with the router key, and every `nobody` process shares its group.
+#[test]
+fn proxy_job_state_folder_keeps_other_nobody_processes_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("agent");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    let storage = ProxyState::prepare(&state, &Clones::new()).unwrap();
+    assert!(matches!(storage, ProxyState::Shared(..)));
+    assert_eq!(state.metadata().unwrap().mode() & 0o777, 0o700);
+    // A state folder that is not the agent's own exposes no socket.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+    let storage = ProxyState::prepare(&link, &Clones::new()).unwrap();
+    assert!(storage.checks(PROOF_VALUE).is_err());
 }
 
 #[tokio::test]

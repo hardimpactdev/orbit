@@ -32,7 +32,7 @@ use super::{
     host, lan_peers,
     vmpal::{BRIDGE, INTERNET},
 };
-use crate::proxy_checks::Agent;
+use crate::proxy_checks::{Agent, seal_state_folder};
 
 const HANDOVER: Duration = Duration::from_secs(30);
 // Darwin's unprivileged nobody uid and gid (both -2).
@@ -109,7 +109,7 @@ fn shared_directory(dir: &Path) -> anyhow::Result<Publish> {
     Ok(file)
 }
 
-/// If the job directory is unsafe, keep the agent's snapshots private. Never
+/// If the job directory or the state folder above it is unsafe, keep the agent's snapshots private. Never
 /// follow its symlinks or pass that path to the policy writer.
 enum ProxyState {
     Shared(PathBuf, Publish),
@@ -119,7 +119,7 @@ enum ProxyState {
 impl ProxyState {
     fn prepare(state: &Path, clones: &Clones) -> anyhow::Result<Self> {
         let dir = state.join("proxy");
-        let (storage, file) = match shared_directory(&dir) {
+        let (storage, file) = match seal_state_folder(state).and_then(|()| shared_directory(&dir)) {
             Ok(file) => (Self::Shared(dir, file), file),
             Err(error) => {
                 tracing::warn!(%error, "using private in-process proxy state");

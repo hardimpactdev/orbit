@@ -60,6 +60,18 @@ impl AccountSwitch {
     }
 }
 
+/// The client keys in the router's whole configuration. Every other field, the providers' keys included, is dropped.
+#[derive(Deserialize)]
+struct ClientAccess {
+    access: Option<AccessSection>,
+}
+
+#[derive(Deserialize)]
+struct AccessSection {
+    #[serde(rename = "api-keys")]
+    api_keys: Option<Vec<String>>,
+}
+
 #[derive(Deserialize)]
 struct AuthFiles {
     files: Vec<AuthFile>,
@@ -376,14 +388,15 @@ impl<'a> Management<'a> {
                     next.push(key.expose());
                 }
             }
-            if next == current {
-                return Ok(());
-            }
-            // An empty list turns the router's client authentication off. A key that nobody holds keeps it closed.
+            // An empty list turns the router's client authentication off, also one that was empty before, and the router
+            // ignores blank keys. A key that nobody holds closes it.
             let closed;
-            if next.is_empty() {
+            if next.iter().all(|key| key.trim().is_empty()) {
                 closed = random_key("orbit-closed")?;
                 next.push(closed.expose());
+            }
+            if next == current {
+                return Ok(());
             }
             let written = checked(
                 self.request(Method::PUT, CLIENT_KEYS)
@@ -418,10 +431,17 @@ impl<'a> Management<'a> {
                         .map_err(|_| FetchError::Response)?;
                 Ok((keys.unwrap_or_default(), etag))
             }
-            // A router without the list answers no version for it, so take the whole configuration's.
+            // A router without the list answers no version for it. Take both from the whole configuration: another writer
+            // can have added the list by then.
             Err(FetchError::Status(StatusCode::NOT_FOUND)) => {
                 let reply = checked(self.request(Method::GET, "config")).await?;
-                Ok((Vec::new(), etag(&reply)?))
+                let etag = etag(&reply)?;
+                let config: ClientAccess =
+                    orbit_http::read_bounded_json(reply, MANAGEMENT_BODY_LIMIT)
+                        .await
+                        .map_err(|_| FetchError::Response)?;
+                let keys = config.access.and_then(|access| access.api_keys);
+                Ok((keys.unwrap_or_default(), etag))
             }
             Err(error) => Err(error),
         }
